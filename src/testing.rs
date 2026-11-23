@@ -175,6 +175,15 @@ fn validate_json_schema_value(
             validate_json_schema_value(value, candidate, root_schema, path)?;
         }
     }
+    if let Some(denied) = schema.get("not") {
+        let matches = match denied {
+            Value::Bool(accepts) => *accepts,
+            _ => validate_json_schema_value(value, denied, root_schema, path).is_ok(),
+        };
+        if matches {
+            return Err(format!("{path} matched a forbidden schema branch"));
+        }
+    }
 
     if let Some(expected) = schema.get("const")
         && !json_schema_values_equal(value, expected)

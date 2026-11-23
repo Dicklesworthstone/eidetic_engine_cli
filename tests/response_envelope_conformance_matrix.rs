@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use regex_lite::Regex;
+use ee::testing::validate_json_schema_instance;
 use serde_json::{Value, json};
 
 type TestResult = Result<(), String>;
@@ -569,7 +569,7 @@ fn schema_declares_id(schema: &Value, schema_id: &str) -> bool {
 fn bd_1wtsb_representative_artifacts_validate_against_declared_schemas() -> TestResult {
     for case in schema_cases()? {
         let schema = schema_doc(case.schema_file)?;
-        validate_json_schema(&case.value, &schema, &schema, "$")
+        validate_json_schema_instance(&case.value, &schema)
             .map_err(|error| format!("{}: {error}", case.requirement_id))?;
     }
     Ok(())
@@ -611,7 +611,7 @@ fn replay_and_diff_goldens_structurally_validate_against_current_schemas() -> Te
                 .join("pack")
                 .join(golden_file),
         )?;
-        validate_json_schema(&golden, &schema, &schema, "$")
+        validate_json_schema_instance(&golden, &schema)
             .map_err(|error| format!("{golden_file} against {schema_file}: {error}"))?;
     }
     Ok(())
@@ -655,7 +655,7 @@ fn pack_diff_v3_schema_enforces_typed_identity_and_revision_contract() -> TestRe
             .ok_or_else(|| format!("missing revision pointer {pointer}"))?;
         *slot = replacement;
     }
-    validate_json_schema(&evidence, &schema, &schema, "$")
+    validate_json_schema_instance(&evidence, &schema)
         .map_err(|error| format!("valid native evidence diff rejected: {error}"))?;
 
     for pointer in entity_pointers {
@@ -664,7 +664,7 @@ fn pack_diff_v3_schema_enforces_typed_identity_and_revision_contract() -> TestRe
             .pointer_mut(pointer)
             .ok_or_else(|| format!("missing entity pointer {pointer}"))?;
         *slot = json!({"kind": "evidence_span", "id": "mem_00000000000000000000000001"});
-        if validate_json_schema(&malformed, &schema, &schema, "$").is_ok() {
+        if validate_json_schema_instance(&malformed, &schema).is_ok() {
             return Err(format!(
                 "validator accepted mismatched kind and ID at {pointer}"
             ));
@@ -685,7 +685,7 @@ fn pack_diff_v3_schema_enforces_typed_identity_and_revision_contract() -> TestRe
             "memoryId".to_owned(),
             json!("mem_00000000000000000000000001"),
         );
-        if validate_json_schema(&malformed, &schema, &schema, "$").is_ok() {
+        if validate_json_schema_instance(&malformed, &schema).is_ok() {
             return Err(format!("validator accepted legacy memoryId at {pointer}"));
         }
     }
@@ -703,7 +703,7 @@ fn pack_diff_v3_schema_enforces_typed_identity_and_revision_contract() -> TestRe
         if object.remove(field).is_none() {
             return Err(format!("missing required fixture field {pointer}/{field}"));
         }
-        if validate_json_schema(&malformed, &schema, &schema, "$").is_ok() {
+        if validate_json_schema_instance(&malformed, &schema).is_ok() {
             return Err(format!("validator accepted missing {pointer}/{field}"));
         }
     }
@@ -717,7 +717,7 @@ fn pack_diff_v3_schema_enforces_typed_identity_and_revision_contract() -> TestRe
             .pointer_mut(pointer)
             .ok_or_else(|| format!("missing revision pointer {pointer}"))?;
         *slot = json!("blake3:not-a-revision");
-        if validate_json_schema(&malformed, &schema, &schema, "$").is_ok() {
+        if validate_json_schema_instance(&malformed, &schema).is_ok() {
             return Err(format!(
                 "validator accepted malformed revision at {pointer}"
             ));
@@ -762,7 +762,7 @@ fn replay_schema_validation_enforces_public_scalar_and_collection_constraints() 
             .pointer_mut(pointer)
             .ok_or_else(|| format!("missing mutation pointer {pointer}"))?;
         *slot = replacement;
-        if validate_json_schema(&malformed, &schema, &schema, "$").is_ok() {
+        if validate_json_schema_instance(&malformed, &schema).is_ok() {
             return Err(format!("validator accepted malformed {label}"));
         }
     }
@@ -790,7 +790,7 @@ fn replay_schema_validation_enforces_public_scalar_and_collection_constraints() 
         if let Some(evidence_id) = evidence_id {
             item.insert("evidenceSpanId".to_owned(), json!(evidence_id));
         }
-        validate_json_schema(&native, &schema, &schema, "$")
+        validate_json_schema_instance(&native, &schema)
             .map_err(|error| format!("validator rejected native {kind} selected item: {error}"))?;
 
         let mut fabricated_memory_alias = native.clone();
@@ -802,7 +802,7 @@ fn replay_schema_validation_enforces_public_scalar_and_collection_constraints() 
                 "memoryId".to_owned(),
                 json!("mem_00000000000000000000000001"),
             );
-        if validate_json_schema(&fabricated_memory_alias, &schema, &schema, "$").is_ok() {
+        if validate_json_schema_instance(&fabricated_memory_alias, &schema).is_ok() {
             return Err(format!(
                 "validator accepted native {kind} with a fabricated memoryId"
             ));
@@ -814,7 +814,7 @@ fn replay_schema_validation_enforces_public_scalar_and_collection_constraints() 
             .and_then(Value::as_object_mut)
             .ok_or("missing native selected item fixture")?
             .remove("entityId");
-        if validate_json_schema(&missing_identity, &schema, &schema, "$").is_ok() {
+        if validate_json_schema_instance(&missing_identity, &schema).is_ok() {
             return Err(format!("validator accepted native {kind} without entityId"));
         }
     }
@@ -828,7 +828,7 @@ fn replay_schema_validation_enforces_public_scalar_and_collection_constraints() 
         (json!(2), json!({"type": "integer", "maximum": 1})),
     ];
     for (value, keyword_schema) in keyword_cases {
-        if validate_json_schema(&value, &keyword_schema, &keyword_schema, "$").is_ok() {
+        if validate_json_schema_instance(&value, &keyword_schema).is_ok() {
             return Err(format!(
                 "validator accepted {value} against constraint {keyword_schema}"
             ));
@@ -921,268 +921,8 @@ fn bd_1wtsb_validator_rejects_unexpected_envelope_fields() -> TestResult {
         .expect("object")
         .insert("legacy_success".to_owned(), Value::Bool(true));
 
-    match validate_json_schema(&value, &schema, &schema, "$") {
+    match validate_json_schema_instance(&value, &schema) {
         Ok(()) => Err("validator accepted unknown top-level envelope field".to_owned()),
         Err(_) => Ok(()),
-    }
-}
-
-fn validate_json_schema(
-    value: &Value,
-    schema: &Value,
-    root_schema: &Value,
-    path: &str,
-) -> TestResult {
-    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
-        let target = resolve_ref(root_schema, reference)?;
-        return validate_json_schema(value, target, root_schema, path);
-    }
-
-    if let Some(options) = schema.get("oneOf").and_then(Value::as_array) {
-        if options
-            .iter()
-            .any(|candidate| validate_json_schema(value, candidate, root_schema, path).is_ok())
-        {
-            return Ok(());
-        }
-        return Err(format!("{path} did not match any oneOf branch"));
-    }
-
-    if let Some(options) = schema.get("anyOf").and_then(Value::as_array) {
-        if options
-            .iter()
-            .any(|candidate| validate_json_schema(value, candidate, root_schema, path).is_ok())
-        {
-            return Ok(());
-        }
-        return Err(format!("{path} did not match any anyOf branch"));
-    }
-
-    if let Some(all_of) = schema.get("allOf").and_then(Value::as_array) {
-        for candidate in all_of {
-            validate_json_schema(value, candidate, root_schema, path)?;
-        }
-    }
-
-    if let Some(denied) = schema.get("not")
-        && validate_json_schema(value, denied, root_schema, path).is_ok()
-    {
-        return Err(format!("{path} matched a forbidden schema branch"));
-    }
-
-    if let Some(expected) = schema.get("const")
-        && value != expected
-    {
-        return Err(format!("{path} expected const {expected}, got {value}"));
-    }
-
-    if let Some(enum_values) = schema.get("enum").and_then(Value::as_array)
-        && !enum_values.iter().any(|candidate| candidate == value)
-    {
-        return Err(format!(
-            "{path} value {value} is not in enum {enum_values:?}"
-        ));
-    }
-
-    if let Some(expected_types) = schema_types(schema)
-        && !expected_types
-            .iter()
-            .any(|expected_type| json_type_matches(value, expected_type))
-    {
-        return Err(format!(
-            "{path} expected type {:?}, got {}",
-            expected_types,
-            json_type_name(value)
-        ));
-    }
-
-    if let Some(string) = value.as_str() {
-        let length = string.chars().count();
-        if let Some(min_length) = schema.get("minLength").and_then(Value::as_u64)
-            && length < min_length as usize
-        {
-            return Err(format!("{path} has fewer than {min_length} characters"));
-        }
-        if let Some(max_length) = schema.get("maxLength").and_then(Value::as_u64)
-            && length > max_length as usize
-        {
-            return Err(format!("{path} has more than {max_length} characters"));
-        }
-        if let Some(pattern) = schema.get("pattern").and_then(Value::as_str) {
-            let regex = Regex::new(pattern).map_err(|error| {
-                format!("{path} schema has invalid pattern {pattern:?}: {error}")
-            })?;
-            if !regex.is_match(string) {
-                return Err(format!(
-                    "{path} value {string:?} does not match {pattern:?}"
-                ));
-            }
-        }
-        if schema.get("format").and_then(Value::as_str) == Some("date-time")
-            && chrono::DateTime::parse_from_rfc3339(string).is_err()
-        {
-            return Err(format!(
-                "{path} value {string:?} is not an RFC 3339 date-time"
-            ));
-        }
-    }
-
-    if let Some(number) = value.as_f64() {
-        if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64)
-            && number < minimum
-        {
-            return Err(format!("{path} value {number} is below minimum {minimum}"));
-        }
-        if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64)
-            && number > maximum
-        {
-            return Err(format!("{path} value {number} is above maximum {maximum}"));
-        }
-        if let Some(minimum) = schema.get("exclusiveMinimum").and_then(Value::as_f64)
-            && number <= minimum
-        {
-            return Err(format!(
-                "{path} value {number} is not above exclusive minimum {minimum}"
-            ));
-        }
-        if let Some(maximum) = schema.get("exclusiveMaximum").and_then(Value::as_f64)
-            && number >= maximum
-        {
-            return Err(format!(
-                "{path} value {number} is not below exclusive maximum {maximum}"
-            ));
-        }
-    }
-
-    if let Some(object) = value.as_object() {
-        if let Some(min_properties) = schema.get("minProperties").and_then(Value::as_u64)
-            && object.len() < min_properties as usize
-        {
-            return Err(format!("{path} has fewer than {min_properties} properties"));
-        }
-        if let Some(max_properties) = schema.get("maxProperties").and_then(Value::as_u64)
-            && object.len() > max_properties as usize
-        {
-            return Err(format!("{path} has more than {max_properties} properties"));
-        }
-        if let Some(required) = schema.get("required").and_then(Value::as_array) {
-            for field in required {
-                let field = field
-                    .as_str()
-                    .ok_or_else(|| format!("{path} schema required entry is not a string"))?;
-                if !object.contains_key(field) {
-                    return Err(format!("{path} missing required field {field}"));
-                }
-            }
-        }
-
-        let properties = schema.get("properties").and_then(Value::as_object);
-        for (key, child) in object {
-            let child_path = format!("{path}.{key}");
-            if let Some(property_schema) = properties.and_then(|props| props.get(key)) {
-                validate_json_schema(child, property_schema, root_schema, &child_path)?;
-                continue;
-            }
-            match schema.get("additionalProperties") {
-                Some(Value::Bool(false)) => {
-                    return Err(format!("{path} contains unexpected field {key}"));
-                }
-                Some(Value::Bool(true)) | None => {}
-                Some(Value::Object(property_schema)) => {
-                    validate_json_schema(
-                        child,
-                        &Value::Object(property_schema.clone()),
-                        root_schema,
-                        &child_path,
-                    )?;
-                }
-                Some(other) => {
-                    return Err(format!(
-                        "{path} has unsupported additionalProperties schema {other}"
-                    ));
-                }
-            }
-        }
-    }
-
-    if let Some(array) = value.as_array() {
-        if let Some(min_items) = schema.get("minItems").and_then(Value::as_u64)
-            && array.len() < min_items as usize
-        {
-            return Err(format!("{path} has fewer than {min_items} items"));
-        }
-        if let Some(max_items) = schema.get("maxItems").and_then(Value::as_u64)
-            && array.len() > max_items as usize
-        {
-            return Err(format!("{path} has more than {max_items} items"));
-        }
-        if schema.get("uniqueItems").and_then(Value::as_bool) == Some(true) {
-            for (index, item) in array.iter().enumerate() {
-                if array[..index].iter().any(|existing| existing == item) {
-                    return Err(format!("{path}[{index}] duplicates an earlier item"));
-                }
-            }
-        }
-        if let Some(prefix_items) = schema.get("prefixItems").and_then(Value::as_array) {
-            for (index, item_schema) in prefix_items.iter().enumerate() {
-                if let Some(item) = array.get(index) {
-                    validate_json_schema(
-                        item,
-                        item_schema,
-                        root_schema,
-                        &format!("{path}[{index}]"),
-                    )?;
-                }
-            }
-        }
-        if let Some(item_schema) = schema.get("items") {
-            for (index, item) in array.iter().enumerate() {
-                validate_json_schema(item, item_schema, root_schema, &format!("{path}[{index}]"))?;
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn resolve_ref<'a>(root_schema: &'a Value, reference: &str) -> Result<&'a Value, String> {
-    let pointer = reference
-        .strip_prefix('#')
-        .ok_or_else(|| format!("unsupported non-local $ref {reference}"))?;
-    root_schema
-        .pointer(pointer)
-        .ok_or_else(|| format!("unresolved $ref {reference}"))
-}
-
-fn schema_types(schema: &Value) -> Option<Vec<&str>> {
-    match schema.get("type")? {
-        Value::String(single) => Some(vec![single.as_str()]),
-        Value::Array(values) => Some(values.iter().filter_map(Value::as_str).collect()),
-        _ => None,
-    }
-}
-
-fn json_type_matches(value: &Value, expected: &str) -> bool {
-    match expected {
-        "null" => value.is_null(),
-        "boolean" => value.is_boolean(),
-        "number" => value.is_number(),
-        "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-        "string" => value.is_string(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        _ => false,
-    }
-}
-
-fn json_type_name(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
     }
 }
