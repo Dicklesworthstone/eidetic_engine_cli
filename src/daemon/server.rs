@@ -5259,10 +5259,8 @@ fn daemon_search_global_witness(
         // independently retained producer. A live-only witness cannot key it.
         return None;
     }
-    let publication = crate::core::search::coalescible_global_generation(
-        &paths.index_dir,
-        store.generation,
-    )?;
+    let publication =
+        crate::core::search::coalescible_global_generation(&paths.index_dir, store.generation)?;
     Some(format!("hybrid {store:?} {publication}"))
 }
 
@@ -11333,8 +11331,11 @@ mod tests {
         assert!(daemon_pack_search_singleflight_key(&options, false, None).is_none());
         assert_eq!(keys(&excluded), excluded_keys);
         for policy in ["include_global = false", "participate = false"] {
-            fs::write(workspace_path.join(".ee/config.toml"), format!("[memory]\n{policy}\n"))
-                .expect("disable global store in workspace policy");
+            fs::write(
+                workspace_path.join(".ee/config.toml"),
+                format!("[memory]\n{policy}\n"),
+            )
+            .expect("disable global store in workspace policy");
             assert!(daemon_search_singleflight_key(&options, None, &[], None).is_some());
             assert!(daemon_pack_search_singleflight_key(&options, false, None).is_some());
         }
@@ -11381,17 +11382,25 @@ mod tests {
         };
         let publish = || {
             let report = crate::core::index::rebuild_index(&rebuild).expect("publish global index");
-            assert_eq!(report.status, crate::core::index::IndexRebuildStatus::Success);
+            assert_eq!(
+                report.status,
+                crate::core::index::IndexRebuildStatus::Success
+            );
         };
         assert_eq!(keys(&request), (None, None), "unpublished global vectors");
         publish();
         let original = keys(&request);
         assert!(original.0.is_some() && original.1.is_some());
         assert_eq!(original, keys(&request));
-        let generation = global.total_workspace_generation().expect("source generation");
+        let generation = global
+            .total_workspace_generation()
+            .expect("source generation");
         // Keep the displaced bytes alive so the replacement cannot reuse the inode.
-        fs::rename(&paths.index_dir, paths.root.join("first-global-publication"))
-            .expect("displace first publication");
+        fs::rename(
+            &paths.index_dir,
+            paths.root.join("first-global-publication"),
+        )
+        .expect("displace first publication");
         publish();
         assert_eq!(global.total_workspace_generation().unwrap(), generation);
         let replacement = keys(&request);

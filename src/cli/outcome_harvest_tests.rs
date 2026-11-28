@@ -852,9 +852,8 @@ fn trace_schema_export_covers_the_golden_and_an_empty_live_trace() -> TestResult
     let (exit, stdout, stderr) = invoke(&["ee", "schema", "export", schema_id, "--json"]);
     assert_eq!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
     let schema: serde_json::Value = serde_json::from_str(&stdout)?;
-    let documented: serde_json::Value = serde_json::from_str(include_str!(
-        "../../docs/schemas/ee.outcome.trace.v1.json"
-    ))?;
+    let documented: serde_json::Value =
+        serde_json::from_str(include_str!("../../docs/schemas/ee.outcome.trace.v1.json"))?;
     assert_eq!(schema, documented);
     let golden: serde_json::Value = serde_json::from_str(include_str!(
         "../../tests/fixtures/golden/journal_capture/outcome_trace.json.golden"

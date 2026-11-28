@@ -1156,7 +1156,10 @@ fn explicit_semantic_search_admits_only_compatible_published_global_vectors() {
     };
     let lexical_witness = capture(&lexical).expect("lexical source witness");
     assert_eq!(capture(&instant), Some(lexical_witness.clone()));
-    let source_generation = global.db.get_workspace_generation(&global.workspace).unwrap();
+    let source_generation = global
+        .db
+        .get_workspace_generation(&global.workspace)
+        .unwrap();
 
     let publish = |dimension| {
         let _guard = crate::core::index::install_test_workspace_embedder(
@@ -1176,18 +1179,17 @@ fn explicit_semantic_search_admits_only_compatible_published_global_vectors() {
         crate::core::index::IndexRebuildStatus::Success
     );
     assert_eq!(
-        global.db.get_workspace_generation(&global.workspace).unwrap(),
+        global
+            .db
+            .get_workspace_generation(&global.workspace)
+            .unwrap(),
         source_generation,
     );
     assert_eq!(capture(&lexical), Some(lexical_witness.clone()));
-    assert!(global_handoff::validate(
-        &lexical_witness,
-        &options,
-        reference_time,
-        &fixture.db,
-        &[],
-    )
-    .is_none());
+    assert!(
+        global_handoff::validate(&lexical_witness, &options, reference_time, &fixture.db, &[],)
+            .is_none()
+    );
     for (mode, strict) in [
         (SearchSourceMode::SemanticOnly, true),
         (SearchSourceMode::Hybrid, true),
