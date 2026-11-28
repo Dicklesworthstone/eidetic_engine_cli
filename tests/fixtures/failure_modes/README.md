@@ -233,6 +233,7 @@ in the same commit, keeping the catalog complete by construction.
 | `integrity_schema_migration_required` | diag integrity | medium | bd-17c65.10.6 (J6) |
 | `integrity_schema_check_unavailable` | diag integrity | medium | bd-17c65.10.6 (J6) |
 | `integrity_provenance_sample_unavailable` | diag integrity | medium | bd-17c65.10.6 (J6) |
+| `integrity_workspace_unresolved` | diag integrity | medium | bd-17c65.10.6 (J6) |
 | `tripwire_inputs_incomplete` | tripwire check, preflight | warning | bd-17c65.10.6 (J6) |
 | `orient_doctor_skipped` | orient | info | bd-orient-fast-content-iubub (O) |
 | `orient_fast_recent_unavailable` | orient | warning | bd-orient-fast-content-iubub (O) |
