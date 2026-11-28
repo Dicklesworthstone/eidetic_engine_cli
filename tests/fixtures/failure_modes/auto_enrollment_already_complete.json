@@ -7,8 +7,6 @@
   },
   "surfaces": ["mesh auto-enroll"],
   "severity": "info",
-  "not_yet_emitted": true,
-  "not_yet_emitted_reason": "No production code references this code. plan_auto_enrollment reports the no-op as outcome already_complete without adding this degraded entry.",
   "repair_present": true,
   "trigger": {
     "description": "SRR6.46.3 auto-enrollment ran against a workspace that already carries a materialized peer group for the current tailnet. The pre-flight idempotency check refuses to re-materialize over an existing matching set; the code surfaces so the operator sees the no-op was intentional rather than a silent skip.",
@@ -24,6 +22,7 @@
     "code": "auto_enrollment_already_complete",
     "severity": "info",
     "message_contains": ["already", "complete"],
-    "repair_contains": "ee mesh"
+    "repair_contains": "ee mesh",
+    "repair_string": "No action is needed; run `ee mesh status --workspace <path> --json` to inspect the peer group."
   }
 }

@@ -548,8 +548,9 @@ fn not_yet_emitted_fixture_sections_say_so() -> TestResult {
             ));
         }
     }
-    // Non-vacuity: bd-uhq97 marked 17 fixtures. Zero means the field was
-    // renamed or the fixtures were not read, not that every code is emitted.
+    // Non-vacuity: bd-uhq97 marked 17 fixtures, and wiring an emitter unmarks
+    // one. Zero means the field was renamed or the fixtures were not read, not
+    // that every code is emitted.
     if marked == 0 {
         return Err(format!(
             "no fixture under {} is marked not_yet_emitted; this check measured nothing",

@@ -561,6 +561,20 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
             ),
         );
     }
+    // The idempotence check matched the existing peer group, so nothing is
+    // re-materialized. Say so, rather than skipping silently: the onboarding
+    // contract promises this code on a re-run.
+    if outcome == AutoEnrollmentOutcome::AlreadyComplete {
+        push_degradation_once(
+            &mut degraded,
+            AutoEnrollmentDegradation::new(
+                AUTO_ENROLLMENT_ALREADY_COMPLETE_CODE,
+                crate::models::DegradationSeverity::Info,
+                "auto-enrollment is already complete: the existing peer group matches the discovered peer set",
+                "No action is needed; run `ee mesh status --workspace <path> --json` to inspect the peer group.",
+            ),
+        );
+    }
 
     for peer in &selected {
         let is_explained = input.options.explain
@@ -983,6 +997,13 @@ mod tests {
         assert_eq!(result.lane_policy.body, "deny");
         assert!(result.materialization.writes_peer_rows);
         assert_eq!(result.materialization.peers_to_upsert.len(), 1);
+        assert!(
+            !result
+                .degraded
+                .iter()
+                .any(|item| item.code == AUTO_ENROLLMENT_ALREADY_COMPLETE_CODE),
+            "a first materialization is not a no-op"
+        );
     }
 
     #[test]
@@ -1038,6 +1059,16 @@ mod tests {
         assert_eq!(
             result.materialization.outcome_to_record,
             MaterializationOutcome::AuditOnly
+        );
+        // bd-uhq97: the re-run says it was a deliberate no-op.
+        assert!(
+            result.degraded.iter().any(|item| {
+                item.code == AUTO_ENROLLMENT_ALREADY_COMPLETE_CODE
+                    && item.severity == crate::models::DegradationSeverity::Info
+                    && item.message.contains("already complete")
+                    && item.repair.contains("ee mesh")
+            }),
+            "an idempotent re-run must report auto_enrollment_already_complete"
         );
     }
 

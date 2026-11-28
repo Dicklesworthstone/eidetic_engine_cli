@@ -804,10 +804,6 @@ ee daemon --foreground --once --workspace . --json
 
 **Introduced by:** bd-2e4xa (epic SRR6.46)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** No production code references this code. plan_auto_enrollment reports the no-op as outcome already_complete without adding this degraded entry.
-
 **Trigger.** SRR6.46.3 auto-enrollment ran against a workspace that already carries a materialized peer group for the current tailnet. The pre-flight idempotency check refuses to re-materialize over an existing matching set; the code surfaces so the operator sees the no-op was intentional rather than a silent skip.
 
 **Setup.**
@@ -827,7 +823,7 @@ ee mesh auto-enroll --workspace . --json
 
 **Expected emission.** Message contains: `already ... complete`
 
-**Repair hint.** `ee mesh`
+**Repair hint.** No action is needed; run `ee mesh status --workspace <path> --json` to inspect the peer group.
 
 **Fixture.** [`tests/fixtures/failure_modes/auto_enrollment_already_complete.json`](../tests/fixtures/failure_modes/auto_enrollment_already_complete.json)
 
@@ -19824,5 +19820,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:fb263a72c924ac59fbb8ff3d547509cbfcdbfc4d3e9e653de1962ef4a78e211c -->
-<!-- degraded-codes-fingerprint body=sha256:680c464cb3020ed0a13a566eaafc107820a8851507d1dfe087d6c4e4cea5379b -->
+<!-- degraded-codes-fingerprint inputs=sha256:ce89306df0964021fe2d0f3bf89f59ef966279831a9208e3e724374256800ada -->
+<!-- degraded-codes-fingerprint body=sha256:cf71d13d504afe01cca5fcd4e32446a56a7f4c455b74b4ec73541836ff2d6eb5 -->
