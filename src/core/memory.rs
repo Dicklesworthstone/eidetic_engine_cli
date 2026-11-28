@@ -5554,20 +5554,24 @@ fn remember_write_immune_hold(
         let end_of_window = rows.len() < page_size as usize;
         before_id = rows.last().map(|row| row.id.clone());
         let remaining = limit - prior.len();
-        prior.extend(rows.into_iter().filter_map(|row| {
-            if row.id == memory_id
-                || super::memory_scope::memory_producer_agent(&row).as_deref()
-                    != Some(current.source_id.as_str())
-            {
-                return None;
-            }
-            let created_ms = chrono::DateTime::parse_from_rfc3339(&row.created_at)
-                .ok()
-                .and_then(|created| u64::try_from(created.timestamp_millis()).ok())?;
-            (window_start_ms..=window_end_ms)
-                .contains(&created_ms)
-                .then_some((row, created_ms))
-        }).take(remaining));
+        prior.extend(
+            rows.into_iter()
+                .filter_map(|row| {
+                    if row.id == memory_id
+                        || super::memory_scope::memory_producer_agent(&row).as_deref()
+                            != Some(current.source_id.as_str())
+                    {
+                        return None;
+                    }
+                    let created_ms = chrono::DateTime::parse_from_rfc3339(&row.created_at)
+                        .ok()
+                        .and_then(|created| u64::try_from(created.timestamp_millis()).ok())?;
+                    (window_start_ms..=window_end_ms)
+                        .contains(&created_ms)
+                        .then_some((row, created_ms))
+                })
+                .take(remaining),
+        );
         if end_of_window {
             break;
         }

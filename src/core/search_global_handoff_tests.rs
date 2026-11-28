@@ -1094,10 +1094,16 @@ fn explicit_semantic_search_admits_only_compatible_published_global_vectors() {
     let assert_global_withheld = |report: &SearchReport| {
         assert!(!report.results.iter().any(|hit| hit.doc_id == id));
         assert!(
-            report.degraded.iter().any(|entry| entry.code == "global_index_unavailable")
+            report
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "global_index_unavailable")
         );
         assert!(
-            !report.degraded.iter().any(|entry| entry.code == "global_live_snapshot_lexical")
+            !report
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "global_live_snapshot_lexical")
         );
     };
     assert_global_withheld(&search(&options));
@@ -1152,7 +1158,12 @@ fn explicit_semantic_search_admits_only_compatible_published_global_vectors() {
     );
     assert_global_withheld(&search(&options));
     options.query = BODY.to_owned();
-    assert!(search(&options).results.iter().any(|hit| hit.doc_id == local));
+    assert!(
+        search(&options)
+            .results
+            .iter()
+            .any(|hit| hit.doc_id == local)
+    );
 
     options.source_mode = SearchSourceMode::LexicalOnly;
     options.query = "cobalt".to_owned();

@@ -663,7 +663,13 @@ fn calibration_cli_rejects_missing_bounds_and_recording_flags() -> TestResult {
         (vec!["calibration", "--since", SINCE], "--until"),
         (
             vec![
-                "--signal", "helpful", "calibration", "--since", SINCE, "--until", UNTIL,
+                "--signal",
+                "helpful",
+                "calibration",
+                "--since",
+                SINCE,
+                "--until",
+                UNTIL,
             ],
             "calibration cannot be combined",
         ),

@@ -12110,13 +12110,12 @@ async fn run_search_inner_with_performance(
             )
             .await;
             search_checkpoint(cx)?;
-            let embed_backend = if empty_generation
-                && global_hits.iter().any(|hit| hit.fast_score.is_some())
-            {
-                EmbedBackend::NeuralLocal
-            } else {
-                embed_backend
-            };
+            let embed_backend =
+                if empty_generation && global_hits.iter().any(|hit| hit.fast_score.is_some()) {
+                    EmbedBackend::NeuralLocal
+                } else {
+                    embed_backend
+                };
             let admitted_global_ids: BTreeSet<String> =
                 global_source_memories.keys().cloned().collect();
             if let Some(preloaded) = preloaded_memories.as_deref_mut() {
