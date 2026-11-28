@@ -7,6 +7,8 @@
   },
   "surfaces": ["workspace hygiene"],
   "severity": "medium",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "No production code references this code. ee swarm brief emits only git_unavailable, and ee workspace hygiene outside a git checkout returns a configuration error.",
   "repair_present": true,
   "trigger": {
     "description": "Workspace hygiene is invoked in a directory that is not inside a git repository.",

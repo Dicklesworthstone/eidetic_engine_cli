@@ -7,6 +7,8 @@
   },
   "surfaces": ["mesh cache", "context", "mesh status", "doctor"],
   "severity": "high",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "plan_policy_gated_lazy_body_fetch (src/mesh/cache.rs) is called only from its own module's tests, and there is no ee mesh cache command.",
   "repair_present": true,
   "trigger": {
     "description": "A cached peer body exists locally, but its recorded local body hash differs from the expected remote content hash, so ee quarantines the cached body and reports the mismatch instead of using potentially corrupted or stale peer content.",

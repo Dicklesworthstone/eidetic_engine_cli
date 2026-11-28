@@ -497,3 +497,72 @@ fn retired_fixture_sections_are_marked_retired() -> TestResult {
         ))
     }
 }
+
+/// A fixture marked `not_yet_emitted` documents a registered code that no
+/// production path reaches (bd-uhq97). Its section must say so, because its
+/// `Surfaces` line names commands that never produce it; an unmarked section
+/// must not, or a stale marker would outlive the emitter that retires it.
+#[test]
+fn not_yet_emitted_fixture_sections_say_so() -> TestResult {
+    const STATUS: &str = "**Status:** not yet emitted. No production path reaches this code, \
+         so the surfaces above are where it is specified to appear, not where it appears today.";
+    let dir = fixtures_dir();
+    let entries = fs::read_dir(&dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    let doc_text = fs::read_to_string(doc_path())
+        .map_err(|e| format!("read {}: {e}", doc_path().display()))?;
+    let mut marked = 0_usize;
+    let mut errors = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read entry under {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let value = read_fixture_json(&path)?;
+        let Some(code) = value.get("code").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let flag = |field: &str| {
+            value
+                .get(field)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        };
+        // A retired section already says no production path emits it.
+        let pending = flag("not_yet_emitted") && !flag("retired");
+        // every_fixture_has_a_doc_section owns a missing section.
+        let Some(section) = doc_section(&doc_text, code) else {
+            continue;
+        };
+        let says_pending = section.contains(STATUS);
+        if pending {
+            marked += 1;
+            if !says_pending {
+                errors.push(format!(
+                    "`{code}` is marked not_yet_emitted but its section lacks `{STATUS}`"
+                ));
+            }
+        } else if says_pending {
+            errors.push(format!(
+                "`{code}` section says it is not yet emitted, but its fixture is not marked"
+            ));
+        }
+    }
+    // Non-vacuity: bd-uhq97 marked 17 fixtures. Zero means the field was
+    // renamed or the fixtures were not read, not that every code is emitted.
+    if marked == 0 {
+        return Err(format!(
+            "no fixture under {} is marked not_yet_emitted; this check measured nothing",
+            dir.display()
+        ));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} not_yet_emitted doc section(s) failed validation:\n  - {}",
+            errors.len(),
+            errors.join("\n  - "),
+        ))
+    }
+}

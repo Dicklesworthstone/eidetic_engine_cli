@@ -7,6 +7,8 @@
   },
   "surfaces": ["mesh auto-enroll"],
   "severity": "warning",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "No production code references this code. Auto-enrollment takes no advisory lock, so a concurrent attempt is not detected.",
   "repair_present": true,
   "trigger": {
     "description": "SRR6.46.3 auto-enrollment detected a sibling process already holding the workspace's auto-enrollment advisory lock — typically a parallel `ee mesh auto-enroll` invocation, the SRR6.46.5 daemon job racing the foreground CLI, or a stale lockfile from a prior crashed process. Auto-enrollment refuses to interleave two materialization attempts onto the same workspace; the second caller backs off and surfaces the contention so the operator can serialize the work.",

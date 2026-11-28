@@ -7,6 +7,8 @@
   },
   "surfaces": ["diag artifacts"],
   "severity": "warning",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "AGENT_MAIL_ARCHIVE_DEGRADED_CODE in src/models/degradation.rs is never used, so ee diag artifacts cannot emit it.",
   "repair_present": true,
   "trigger": {
     "description": "Agent Mail archive exists but is above the artifact-retention budget or TTL.",

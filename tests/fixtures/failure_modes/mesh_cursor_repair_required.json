@@ -7,6 +7,8 @@
   },
   "surfaces": ["mesh import", "mesh status", "doctor"],
   "severity": "critical",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "It is declared only in src/mesh/anti_entropy_model.rs, which is outside the library's module tree; only tests/mesh_anti_entropy_model.rs compiles it. Its repair names ee mesh repair, which does not exist.",
   "repair_present": true,
   "trigger": {
     "description": "Replay crashed after durably inserting a contiguous peer event but before advancing the peer cursor, so status and doctor must require cursor repair before more sync.",

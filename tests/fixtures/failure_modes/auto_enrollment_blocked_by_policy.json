@@ -7,6 +7,8 @@
   },
   "surfaces": ["mesh auto-enroll"],
   "severity": "warning",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "No production code references this code. A peer set that policy excludes entirely is reported as auto_enrollment_no_eligible_peers.",
   "repair_present": true,
   "trigger": {
     "description": "SRR6.46.3 auto-enrollment ran against a workspace whose IntendedLanePolicy or operator-supplied include/exclude overrides disqualify every discovered peer (all candidates land in an excluded set or the policy decision returns Block for the discovered universe). Auto-enrollment refuses to silently widen the policy; the operator sees the policy block surfaced rather than the absence misread as `_no_eligible_peers`.",

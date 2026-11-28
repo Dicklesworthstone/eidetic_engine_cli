@@ -251,6 +251,10 @@ ee agent status --workspace . --only not-a-real-agent --json
 
 **Introduced by:** bd-1zb7k.11.5 (epic P)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** AGENT_MAIL_ARCHIVE_DEGRADED_CODE in src/models/degradation.rs is never used, so ee diag artifacts cannot emit it.
+
 **Trigger.** Agent Mail archive exists but is above the artifact-retention budget or TTL.
 
 **Setup.**
@@ -800,6 +804,10 @@ ee daemon --foreground --once --workspace . --json
 
 **Introduced by:** bd-2e4xa (epic SRR6.46)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** No production code references this code. plan_auto_enrollment reports the no-op as outcome already_complete without adding this degraded entry.
+
 **Trigger.** SRR6.46.3 auto-enrollment ran against a workspace that already carries a materialized peer group for the current tailnet. The pre-flight idempotency check refuses to re-materialize over an existing matching set; the code surfaces so the operator sees the no-op was intentional rather than a silent skip.
 
 **Setup.**
@@ -866,6 +874,10 @@ ee mesh auto-enroll --workspace . --json
 
 **Introduced by:** bd-2e4xa (epic SRR6.46)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** No production code references this code. A peer set that policy excludes entirely is reported as auto_enrollment_no_eligible_peers.
+
 **Trigger.** SRR6.46.3 auto-enrollment ran against a workspace whose IntendedLanePolicy or operator-supplied include/exclude overrides disqualify every discovered peer (all candidates land in an excluded set or the policy decision returns Block for the discovered universe). Auto-enrollment refuses to silently widen the policy; the operator sees the policy block surfaced rather than the absence misread as `_no_eligible_peers`.
 
 **Setup.**
@@ -897,6 +909,10 @@ ee mesh auto-enroll --workspace . --exclude '*' --json
 **Surfaces:** mesh auto-enroll
 
 **Introduced by:** bd-2e4xa (epic SRR6.46)
+
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** No production code references this code. Auto-enrollment takes no advisory lock, so a concurrent attempt is not detected.
 
 **Trigger.** SRR6.46.3 auto-enrollment detected a sibling process already holding the workspace's auto-enrollment advisory lock — typically a parallel `ee mesh auto-enroll` invocation, the SRR6.46.5 daemon job racing the foreground CLI, or a stale lockfile from a prior crashed process. Auto-enrollment refuses to interleave two materialization attempts onto the same workspace; the second caller backs off and surfaces the contention so the operator can serialize the work.
 
@@ -4146,6 +4162,10 @@ ee schema list --cursor <captured-cursor> --max-output-tokens 150 --json
 
 **Introduced by:** bd-17c65.14.13 (epic N)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** apply_cusum_observation and schedule_cusum_regime_change_maintenance (src/steward/mod.rs) are called only from that file's tests, so the CUSUM detector never runs.
+
 **Trigger.** A workspace has fewer than 30 activity observations, so the CUSUM baseline is still underpowered and regime-change scheduling should stay conservative.
 
 **Setup.**
@@ -4176,6 +4196,10 @@ scripts/e2e_overhaul/cusum_maintenance.sh
 **Surfaces:** daemon, maintenance run
 
 **Introduced by:** bd-17c65.14.13 (epic N)
+
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** apply_cusum_observation and schedule_cusum_regime_change_maintenance (src/steward/mod.rs) are called only from that file's tests, so the CUSUM detector never runs.
 
 **Trigger.** A workspace activity signal crosses the configured CUSUM threshold and schedules event-driven steward work.
 
@@ -5539,6 +5563,10 @@ ee diag dependencies --workspace . --json
 
 **Introduced by:** bd-36bbk.1.13 (epic SRR6.46)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** evaluate_discovery_cache (src/mesh/discovery_cache.rs) is called only from its own module's tests, and no discovery cache is stored: ee mesh status reports autoEnrollment.discoveryCache.status as not_probed_in_this_mode.
+
 **Trigger.** Tailscale identity flipped between a cached SRR6.46.13 discovery-cache write and the next status lookup (operator logged out of tailnet A and into tailnet B on the same machine, or migrated to a new tailnet). evaluate_discovery_cache returns DiscoveryCacheRefreshReason::TailnetChanged at src/mesh/discovery_cache.rs:192-194, which surfaces the discovery_cache_invalidated_tailnet_changed degraded code so callers know the cached peer set no longer corresponds to the current tailnet identity and a fresh probe will run.
 
 **Setup.**
@@ -5570,6 +5598,10 @@ ee mesh status --workspace . --json
 **Surfaces:** mesh status, mesh sync --once
 
 **Introduced by:** bd-36bbk.1.13 (epic SRR6.46)
+
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** evaluate_discovery_cache (src/mesh/discovery_cache.rs) is called only from its own module's tests, and no discovery cache is stored: ee mesh status reports autoEnrollment.discoveryCache.status as not_probed_in_this_mode.
 
 **Trigger.** The workspace_id observed on lookup differs from the workspace_id captured in the persisted SRR6.46.13 discovery-cache entry (e.g. the operator pointed the same .ee/ directory at a different workspace registration, restored a backup taken under a different workspace identity, or the cache was copied across workspace roots). evaluate_discovery_cache returns DiscoveryCacheRefreshReason::WorkspaceMismatch at src/mesh/discovery_cache.rs:189-191, surfacing discovery_cache_stale_due_to_workspace_mismatch so callers know the cached peer set must not be trusted for the current workspace and a fresh probe will run.
 
@@ -6438,6 +6470,10 @@ ee hook git-readiness --repository-root <repo-with-git-status-unavailable> --jso
 **Surfaces:** workspace hygiene
 
 **Introduced by:** bd-1eq3l.11 (epic WH)
+
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** No production code references this code. ee swarm brief emits only git_unavailable, and ee workspace hygiene outside a git checkout returns a configuration error.
 
 **Trigger.** Workspace hygiene is invoked in a directory that is not inside a git repository.
 
@@ -10965,6 +11001,10 @@ printf '%s\n' '<previous-authentic-bearer>' | ee mesh grant peer_example123 --la
 
 **Introduced by:** bd-112qm (epic SRR6)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** No production code references this code. There is no ee mesh audit command, and nothing reads the mesh audit ledger back or checks its hash chain; only compute_mesh_audit_event and append_mesh_audit_event are called.
+
 **Trigger.** A mesh audit event row is present but its canonical event hash or previous-event hash does not match the redaction-safe details payload.
 
 **Setup.**
@@ -10995,6 +11035,10 @@ ee audit verify --workspace . --json
 **Surfaces:** mesh audit, support bundle
 
 **Introduced by:** bd-112qm (epic SRR6)
+
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** No production code references this code. There is no ee mesh audit command, and nothing reads the mesh audit ledger back or checks its hash chain; only compute_mesh_audit_event and append_mesh_audit_event are called.
 
 **Trigger.** A mesh command or support-bundle projection cannot find any mesh audit ledger rows for a workspace that has mesh export/import state.
 
@@ -11120,6 +11164,10 @@ accept an inbound mesh session
 
 **Introduced by:** bd-nw0v3.3 (epic SRR6.16)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** plan_policy_gated_lazy_body_fetch (src/mesh/cache.rs) is called only from its own module's tests, and there is no ee mesh cache command.
+
 **Trigger.** A cached peer body exists locally, but its recorded local body hash differs from the expected remote content hash, so ee quarantines the cached body and reports the mismatch instead of using potentially corrupted or stale peer content.
 
 **Setup.**
@@ -11151,6 +11199,10 @@ ee context 'peer body evidence' --workspace . --memory-scope swarm --json
 **Surfaces:** mesh import, mesh status, doctor
 
 **Introduced by:** bd-3a2q4 (epic SRR6.32)
+
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** It is declared only in src/mesh/anti_entropy_model.rs, which is outside the library's module tree; only tests/mesh_anti_entropy_model.rs compiles it. Its repair names ee mesh repair, which does not exist.
 
 **Trigger.** Replay crashed after durably inserting a contiguous peer event but before advancing the peer cursor, so status and doctor must require cursor repair before more sync.
 
@@ -11213,6 +11265,10 @@ ee mesh status --workspace . --json
 **Surfaces:** mesh import, mesh status, doctor
 
 **Introduced by:** bd-3a2q4 (epic SRR6.32)
+
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** It is declared only in src/mesh/anti_entropy_model.rs, which is outside the library's module tree; only tests/mesh_anti_entropy_model.rs compiles it. Its repair names ee mesh repair, which does not exist.
 
 **Trigger.** A peer event is malformed, hash-mismatched, policy-denied, or schema-incompatible and must be retained as quarantine evidence without advancing the import cursor.
 
@@ -19242,6 +19298,10 @@ ee workspace hygiene --workspace . --json
 
 **Introduced by:** bd-1eq3l.11 (epic WH)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** The WORKSPACE_HYGIENE_BEADS_RESERVED_CODE constant in src/models/degradation.rs is never used. ee workspace hygiene emits its own workspace_hygiene_beads_* codes from src/core/hygiene_beads_state.rs instead.
+
 **Trigger.** Workspace hygiene detects active Beads metadata or file reservations that make a path unsafe to stage now.
 
 **Setup.**
@@ -19303,6 +19363,10 @@ ee workspace hygiene --workspace . --json
 
 **Introduced by:** bd-1eq3l.11 (epic WH)
 
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** The WORKSPACE_HYGIENE_BEADS_UNAVAILABLE_CODE constant in src/models/degradation.rs is never used. ee workspace hygiene emits its own workspace_hygiene_beads_* codes from src/core/hygiene_beads_state.rs instead.
+
 **Trigger.** Workspace hygiene cannot collect Beads status, assignment, dependency, or export-divergence metadata.
 
 **Setup.**
@@ -19332,6 +19396,10 @@ ee workspace hygiene --workspace . --json
 **Surfaces:** workspace hygiene
 
 **Introduced by:** bd-1eq3l.11 (epic WH)
+
+**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
+
+**Why not yet.** The WORKSPACE_HYGIENE_CONFIG_INVALID_CODE constant in src/models/degradation.rs is never used.
 
 **Trigger.** Workspace hygiene finds invalid local configuration for scratch/generated path classification.
 
@@ -19756,5 +19824,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:b06a6a439a59b7ac019a12a04ee665d503769890ac943e04f10de2e0be6243cb -->
-<!-- degraded-codes-fingerprint body=sha256:568cc0ebc38df00af4952d37df70025f5d5f348291022eaf098aea6eaffaacdd -->
+<!-- degraded-codes-fingerprint inputs=sha256:fb263a72c924ac59fbb8ff3d547509cbfcdbfc4d3e9e653de1962ef4a78e211c -->
+<!-- degraded-codes-fingerprint body=sha256:680c464cb3020ed0a13a566eaafc107820a8851507d1dfe087d6c4e4cea5379b -->

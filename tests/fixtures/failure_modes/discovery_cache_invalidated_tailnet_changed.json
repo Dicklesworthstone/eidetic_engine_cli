@@ -7,6 +7,8 @@
   },
   "surfaces": ["mesh status", "mesh sync --once"],
   "severity": "info",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "evaluate_discovery_cache (src/mesh/discovery_cache.rs) is called only from its own module's tests, and no discovery cache is stored: ee mesh status reports autoEnrollment.discoveryCache.status as not_probed_in_this_mode.",
   "repair_present": true,
   "trigger": {
     "description": "Tailscale identity flipped between a cached SRR6.46.13 discovery-cache write and the next status lookup (operator logged out of tailnet A and into tailnet B on the same machine, or migrated to a new tailnet). evaluate_discovery_cache returns DiscoveryCacheRefreshReason::TailnetChanged at src/mesh/discovery_cache.rs:192-194, which surfaces the discovery_cache_invalidated_tailnet_changed degraded code so callers know the cached peer set no longer corresponds to the current tailnet identity and a fresh probe will run.",
