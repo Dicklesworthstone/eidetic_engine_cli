@@ -204,6 +204,23 @@ impl PackL2Cache {
             }
         };
 
+        // A capped read can contain only a prefix of the file. Reject oversize
+        // before hashing that prefix as though it were the complete entry.
+        let byte_len = bytes.len() as u64;
+        if byte_len > self.options.max_entry_bytes {
+            if allow_mutations {
+                remove_cache_entry_best_effort(&path);
+            }
+            return Ok(PackL2CacheLookup::Miss(PackL2CacheMiss {
+                key: key.to_owned(),
+                path,
+                reason: PackL2CacheMissReason::TooLarge {
+                    byte_len,
+                    max_entry_bytes: self.options.max_entry_bytes,
+                },
+            }));
+        }
+
         if let Some(expected_body_hash_prefix) = body_hash_prefix_from_path(&path) {
             let actual_body_hash_prefix = body_hash_prefix(&bytes);
             if actual_body_hash_prefix != expected_body_hash_prefix {
@@ -219,21 +236,6 @@ impl PackL2Cache {
                     },
                 }));
             }
-        }
-
-        let byte_len = bytes.len() as u64;
-        if byte_len > self.options.max_entry_bytes {
-            if allow_mutations {
-                remove_cache_entry_best_effort(&path);
-            }
-            return Ok(PackL2CacheLookup::Miss(PackL2CacheMiss {
-                key: key.to_owned(),
-                path,
-                reason: PackL2CacheMissReason::TooLarge {
-                    byte_len,
-                    max_entry_bytes: self.options.max_entry_bytes,
-                },
-            }));
         }
 
         let entry = match decode_pack_l2_cache_entry(&bytes, self.options.max_entry_bytes) {
@@ -493,8 +495,12 @@ impl PackL2Cache {
             uncompressed_bytes: uncompressed_byte_len,
             compression_latency_ms,
         };
-        if byte_len > self.options.max_entry_bytes {
-            if dictionary.is_some() {
+        // Admission must match both reader limits: a small compressed envelope
+        // can still contain a payload too large for bounded decompression.
+        if byte_len > self.options.max_entry_bytes
+            || uncompressed_byte_len > self.options.max_entry_bytes
+        {
+            if dictionary.is_some() && uncompressed_byte_len <= self.options.max_entry_bytes {
                 return self.put_compressed_with_dictionary_at_traced(
                     key,
                     pack_json,
@@ -1319,11 +1325,9 @@ fn decode_compressed_pack_l2_cache_entry(
     }
     let dictionary_bytes = decode_pack_l2_dictionary_bytes(entry.compression.dictionary.as_ref())?;
     if entry.compression.uncompressed_byte_len > max_decompressed_entry_bytes {
-        return Err(PackL2CacheMissReason::CompressionDecode {
-            message: format!(
-                "uncompressed byte length {} exceeds the {max_decompressed_entry_bytes}-byte decompression cap",
-                entry.compression.uncompressed_byte_len
-            ),
+        return Err(PackL2CacheMissReason::TooLarge {
+            byte_len: entry.compression.uncompressed_byte_len,
+            max_entry_bytes: max_decompressed_entry_bytes,
         });
     }
     let capacity = usize::try_from(entry.compression.uncompressed_byte_len).map_err(|_| {
@@ -2273,6 +2277,96 @@ mod tests {
     }
 
     #[test]
+    fn compressed_v2_decoded_entry_cap_matches_write_and_read_admission() -> TestResult {
+        let key = "blake3:compressed-decoded-cap";
+        let pack = json!({"payload": "x".repeat(4096)});
+        let decoded_len = serde_json::to_vec(&pack)
+            .map_err(|error| error.to_string())?
+            .len() as u64;
+        let max_entry_bytes = decoded_len - 1;
+        let (_temp, bounded_cache) = cache_with_options(
+            PackL2CacheOptions::new(8192, Duration::from_secs(60))
+                .with_max_entry_bytes(max_entry_bytes),
+        )?;
+
+        let rejected = bounded_cache
+            .put_compressed_at(key, &pack, 100)
+            .map_err(|error| error.to_string())?;
+        assert!(
+            rejected.byte_len <= max_entry_bytes,
+            "the compressed envelope must fit so the decoded cap is exercised"
+        );
+        assert_eq!(rejected.uncompressed_byte_len, decoded_len);
+        assert_eq!(
+            rejected.outcome,
+            PackL2WriteOutcome::SkippedTooLarge { max_entry_bytes }
+        );
+        assert!(rejected.compression.is_some());
+        assert!(
+            !bounded_cache.root().exists(),
+            "rejected payloads must not create cache files or directories"
+        );
+
+        let exact_cache = PackL2Cache::new(
+            bounded_cache.root(),
+            PackL2CacheOptions::new(8192, Duration::from_secs(60))
+                .with_max_entry_bytes(decoded_len),
+        );
+        let stored = exact_cache
+            .put_compressed_at(key, &pack, 100)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(stored.outcome, PackL2WriteOutcome::Stored);
+        assert_eq!(
+            hit_json(
+                exact_cache
+                    .get_at(key, 120)
+                    .map_err(|error| error.to_string())?,
+            )?,
+            pack
+        );
+
+        // A valid entry written under a larger cap is an ordinary miss under
+        // the smaller cap. Read-only lookup must leave it available to readers
+        // whose configured cap still permits it.
+        let expected_reason = PackL2CacheMissReason::TooLarge {
+            byte_len: decoded_len,
+            max_entry_bytes,
+        };
+        let (lookup, phases) = capture_pack_l2_phases(|| bounded_cache.peek(key));
+        assert_eq!(
+            lookup.map_err(|error| error.to_string())?,
+            PackL2CacheLookup::Miss(PackL2CacheMiss {
+                key: key.to_owned(),
+                path: stored.path.clone(),
+                reason: expected_reason.clone(),
+            })
+        );
+        assert_eq!(phases, ["lookup", "miss"]);
+        assert!(!expected_reason.is_corruption());
+        assert!(stored.path.exists(), "peek must retain the oversized entry");
+        assert_eq!(
+            hit_json(
+                exact_cache
+                    .get_at(key, 120)
+                    .map_err(|error| error.to_string())?,
+            )?,
+            pack
+        );
+        assert_eq!(
+            bounded_cache
+                .get_at(key, 120)
+                .map_err(|error| error.to_string())?,
+            PackL2CacheLookup::Miss(PackL2CacheMiss {
+                key: key.to_owned(),
+                path: stored.path.clone(),
+                reason: expected_reason,
+            })
+        );
+        assert!(!stored.path.exists(), "get must prune the oversized entry");
+        Ok(())
+    }
+
+    #[test]
     fn compressed_v2_entry_at_max_entry_bytes_plus_one_is_skipped_with_event() -> TestResult {
         let key = "blake3:compressed-oversized-entry";
         let stored_at_epoch_seconds = 100;
@@ -2512,9 +2606,11 @@ mod tests {
         let key = "blake3:old-oversized-entry";
         let pack = json!({"hash": "old-entry", "items": [{"id": "mem_old_oversized"}]});
         let bytes = raw_entry_bytes(key, pack, 100)?;
+        // Reading cap + 1 bytes must truncate this valid body-hashed entry.
+        // Hashing the prefix would incorrectly classify it as corruption.
         let max_entry_bytes = (bytes.len() as u64)
-            .checked_sub(1)
-            .ok_or_else(|| "test entry should have non-zero serialized length".to_owned())?;
+            .checked_sub(2)
+            .ok_or_else(|| "test entry should contain at least two bytes".to_owned())?;
         let (_temp, cache) = cache_with_options(
             PackL2CacheOptions::new(4096, Duration::from_secs(60))
                 .with_max_entry_bytes(max_entry_bytes),
@@ -2529,7 +2625,7 @@ mod tests {
                 key: key.to_owned(),
                 path: path.clone(),
                 reason: PackL2CacheMissReason::TooLarge {
-                    byte_len: bytes.len() as u64,
+                    byte_len: max_entry_bytes.saturating_add(1),
                     max_entry_bytes,
                 },
             })
@@ -2714,14 +2810,15 @@ mod tests {
         let lookup = cache.get_at(key, 120).map_err(|error| error.to_string())?;
 
         match lookup {
-            PackL2CacheLookup::Miss(PackL2CacheMiss {
-                reason: PackL2CacheMissReason::CompressionDecode { message },
-                ..
-            }) => {
-                assert!(
-                    message.contains("decompression cap"),
-                    "oversized compressed miss should cite decompression cap: {message}"
+            PackL2CacheLookup::Miss(miss) => {
+                assert_eq!(
+                    miss.reason,
+                    PackL2CacheMissReason::TooLarge {
+                        byte_len: max_entry_bytes.saturating_add(1),
+                        max_entry_bytes,
+                    }
                 );
+                assert!(!miss.reason.is_corruption());
             }
             other => {
                 return Err(format!(
@@ -3444,6 +3541,31 @@ mod tests {
                 return Err(format!("dictionary-compressed entry should hit: {miss:?}"));
             }
         }
+
+        let max_entry_bytes = 64 * 1024;
+        let (_oversized_temp, bounded_cache) = cache_with_options(
+            PackL2CacheOptions::new(256 * 1024, Duration::from_secs(60))
+                .with_max_entry_bytes(max_entry_bytes),
+        )?;
+        let oversized_pack = json!({"payload": "x".repeat(64 * 1024)});
+        let rejected = bounded_cache
+            .put_compressed_with_dictionary_at(key, &oversized_pack, Some(&loaded), 100)
+            .map_err(|error| error.to_string())?;
+        assert!(rejected.byte_len <= max_entry_bytes);
+        assert!(rejected.uncompressed_byte_len > max_entry_bytes);
+        assert_eq!(
+            rejected.outcome,
+            PackL2WriteOutcome::SkippedTooLarge { max_entry_bytes }
+        );
+        assert_eq!(
+            rejected
+                .compression
+                .as_ref()
+                .and_then(|compression| compression.dictionary_id.as_deref()),
+            Some(dict_id.as_str()),
+            "removing the dictionary cannot make an oversized decoded payload fit"
+        );
+        assert!(!bounded_cache.root().exists());
         Ok(())
     }
 
