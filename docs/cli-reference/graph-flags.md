@@ -19,7 +19,7 @@ These flags are accepted by every command:
 | `--robot` | boolean | false | Uses agent-oriented output defaults; currently implies JSON where supported. |
 | `--format <FORMAT>` | `human`, `json`, `toon`, `jsonl`, `compact`, `hook`, `markdown`, `mermaid` | `human` | Selects the renderer. Graph exports and Mermaid-style outputs should use explicit formats. |
 | `--fields <PRESET|FIELD_LIST>` | preset or comma-separated canonical fields | `standard` generally; `summary` for bare JSON-like `status` and `swarm brief` | Narrows or expands JSON fields for agent consumers. |
-| `--cards <LEVEL>` | `none`, `summary`, `math`, `full` | `math` | Controls card verbosity for human-oriented renderers. |
+| `--cards <LEVEL>` | `none`, `summary`, `math`, `full` | `math` | Accepted for every command, but no command emits cards yet, so it has no effect. |
 | `--schema` | boolean | false | Prints the JSON schema for the response envelope and exits. |
 | `--schema-version <VERSION>` | `v0`, `v1` | `v1` | Selects the response envelope schema version. |
 | `--meta` | boolean | false | Includes additional response-envelope metadata. |
@@ -27,7 +27,7 @@ These flags are accepted by every command:
 Example:
 
 ```bash
-ee --fields standard --cards summary --meta graph pagerank \
+ee --fields standard --meta graph pagerank \
   --workspace . --limit 5 --json
 ```
 

@@ -478,7 +478,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "TOKENS")]
     pub max_output_tokens: Option<u64>,
 
-    /// Control cards output verbosity (none/summary/math/full).
+    /// Card verbosity (none/summary/math/full). Accepted, but no command emits cards yet, so it has no effect (bd-edh3n).
     #[arg(long, global = true, value_enum, default_value_t = CardsLevel::Math)]
     pub cards: CardsLevel,
 
