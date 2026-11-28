@@ -9763,9 +9763,15 @@ pub(crate) async fn prepare_empty_search_generation(
         {
             return Ok(None);
         }
-        // Reuse ordinary snapshot admission rather than treating a zero count
-        // as permission to open corrupt, incompatible or redirected assets.
-        let selected = match lease.index_for_snapshot(cx, &index_dir, source_generation) {
+        // The status probe already checked this workspace's selected producer.
+        // Pin the complete empty snapshot without consulting another workspace's
+        // warmed process default; no query vectors are combined with this tier.
+        let selected = match lease.index_for_snapshot_with_identity(
+            cx,
+            &index_dir,
+            source_generation,
+            None,
+        ) {
             Ok(selected) => selected,
             Err(crate::core::index::IndexRebuildError::Cancelled(reason)) => {
                 return Err(SearchError::Cancelled(reason));
@@ -19829,6 +19835,108 @@ mod tests {
                         .is_empty()
                 );
             }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn empty_search_preparation_uses_workspace_producer_with_foreign_process_default() {
+            const CHILD: &str = "EE_TEST_EMPTY_SEARCH_WORKSPACE_PRODUCER";
+            const SENTINEL: &str = "empty workspace reads preserved their selected producer";
+            if std::env::var_os(CHILD).is_none() {
+                let isolated = tempfile::tempdir().expect("isolated configuration");
+                let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args([
+                        "--exact",
+                        "core::search::tests::empty_generations::empty_search_preparation_uses_workspace_producer_with_foreign_process_default",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .env("EE_EMBED_BACKEND", "local")
+                    .env("EE_EMBED_DOWNLOAD", "off")
+                    .env_remove("EE_EMBED_MODEL_DIR")
+                    .env_remove("EE_EMBED_MODEL_PATH")
+                    .env("XDG_CONFIG_HOME", isolated.path().join("config"))
+                    .env("XDG_CACHE_HOME", isolated.path().join("cache"))
+                    .env("XDG_DATA_HOME", isolated.path().join("data"))
+                    .env("XDG_STATE_HOME", isolated.path().join("state"))
+                    .output()
+                    .expect("isolated empty-generation test");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains(SENTINEL),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            let foreign = Arc::new(SemanticFixture::new(128, "other-workspace-producer"));
+            crate::core::index::install_test_process_embedder(EmbedderStack::from_parts(
+                foreign.clone(),
+                None,
+            ));
+            let fixture = Fixture::new();
+            let selected = Arc::new(SemanticFixture::new(512, "empty-workspace-producer"));
+            let _selection = crate::core::index::install_test_workspace_embedder(
+                &fixture.workspace_id,
+                EmbedderStack::from_parts(selected.clone(), None),
+            );
+            // An empty semantic generation may retain its declared model after
+            // the last source is withdrawn. Its identity agrees with this
+            // workspace, while the unrelated process default is incompatible.
+            VectorIndex::create(
+                &fixture.index().join("vector.fast.idx"),
+                selected.id(),
+                selected.dimension(),
+            )
+            .expect("workspace empty tier")
+            .finish()
+            .expect("finish workspace empty tier");
+            fixture.edit_metadata(|value| {
+                value["storedModelId"] = serde_json::json!(selected.id());
+                value["storedDimension"] = serde_json::json!(selected.dimension());
+            });
+            assert!(
+                crate::core::index::validate_index_corpus_compatibility(fixture.index())
+                    .expect_err("foreign process model must disagree")
+                    .contains("embedding dimensions cannot be mixed")
+            );
+            crate::core::index::validate_index_corpus_compatibility_with_embedder(
+                fixture.index(),
+                selected.as_ref(),
+            )
+            .expect("workspace model must agree");
+            assert!(empty_search_generation_hint(fixture.index()));
+            assert!(
+                admits_model_free_empty_search(&fixture),
+                "a foreign process model must not defeat workspace empty-generation admission"
+            );
+            let durable_snapshot = || {
+                let mut files = fixture.snapshot();
+                files.retain(|path, _| !path.to_string_lossy().ends_with("-shm"));
+                files
+            };
+            let before = durable_snapshot();
+            for mode in [
+                SearchSourceMode::SemanticOnly,
+                SearchSourceMode::Hybrid,
+                SearchSourceMode::LexicalOnly,
+            ] {
+                let mut options = fixture.options.clone();
+                options.source_mode = mode;
+                let handoff = run_pack_search(&options).expect("empty workspace pack read");
+                assert_eq!(handoff.report.status, SearchStatus::NoResults);
+                assert_eq!(handoff.report.source_mode_applied, mode);
+                assert!(!handoff.report.source_mode_fallback);
+                let diag = run_diag_search(&options).expect("empty workspace diagnostic read");
+                assert_eq!(diag.final_report.status, SearchStatus::NoResults);
+                assert_eq!(diag.final_report.source_mode_applied, mode);
+                assert!(diag.pre_fusion.semantic_fast.results.is_empty());
+            }
+            assert_eq!(selected.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(foreign.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(durable_snapshot(), before, "empty reads mutated durable state");
+            println!("{SENTINEL}");
         }
 
         #[test]
