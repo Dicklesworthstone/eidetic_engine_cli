@@ -229,7 +229,7 @@ output:
 
 ```bash
 ./scripts/build_degraded_codes_doc.sh --check        # 0.25s, the verify.sh stage
-./scripts/build_degraded_codes_doc.sh --self-test    # 6.6s, 18 arms, NOT a stage
+./scripts/build_degraded_codes_doc.sh --self-test    # 6.6s, 20 arms, NOT a stage
 ```
 
 Re-measured 2026-11-08: the grep now matches **35** stages, not the 31 recorded
