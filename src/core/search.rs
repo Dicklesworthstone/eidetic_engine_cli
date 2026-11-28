@@ -9766,18 +9766,14 @@ pub(crate) async fn prepare_empty_search_generation(
         // The status probe already checked this workspace's selected producer.
         // Pin the complete empty snapshot without consulting another workspace's
         // warmed process default; no query vectors are combined with this tier.
-        let selected = match lease.index_for_snapshot_with_identity(
-            cx,
-            &index_dir,
-            source_generation,
-            None,
-        ) {
-            Ok(selected) => selected,
-            Err(crate::core::index::IndexRebuildError::Cancelled(reason)) => {
-                return Err(SearchError::Cancelled(reason));
-            }
-            Err(_) => return Ok(None),
-        };
+        let selected =
+            match lease.index_for_snapshot_with_identity(cx, &index_dir, source_generation, None) {
+                Ok(selected) => selected,
+                Err(crate::core::index::IndexRebuildError::Cancelled(reason)) => {
+                    return Err(SearchError::Cancelled(reason));
+                }
+                Err(_) => return Ok(None),
+            };
         if selected != index_dir {
             return Ok(None);
         }
@@ -19935,7 +19931,11 @@ mod tests {
             }
             assert_eq!(selected.calls.load(Ordering::Relaxed), 0);
             assert_eq!(foreign.calls.load(Ordering::Relaxed), 0);
-            assert_eq!(durable_snapshot(), before, "empty reads mutated durable state");
+            assert_eq!(
+                durable_snapshot(),
+                before,
+                "empty reads mutated durable state"
+            );
             println!("{SENTINEL}");
         }
 

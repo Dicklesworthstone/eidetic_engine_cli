@@ -7353,13 +7353,12 @@ fn remember_candidate_cluster(
                 {
                     continue;
                 }
-                let candidate_tags =
-                    connection
-                        .get_memory_tags(&memory.id)
-                        .map_err(|error| DomainError::Storage {
-                            message: format!("Failed to load curation neighbor tags: {error}"),
-                            repair: Some("ee doctor --json".to_owned()),
-                        })?;
+                let candidate_tags = connection.get_memory_tags(&memory.id).map_err(|error| {
+                    DomainError::Storage {
+                        message: format!("Failed to load curation neighbor tags: {error}"),
+                        repair: Some("ee doctor --json".to_owned()),
+                    }
+                })?;
                 if !required_tags.is_empty()
                     && !candidate_tags
                         .iter()
@@ -19592,9 +19591,7 @@ mod tests {
             }
             let trigger = remember_curation_growth_id(0);
             let neighbor = remember_curation_growth_id(1);
-            let members = (0..=3)
-                .map(remember_curation_growth_id)
-                .collect::<Vec<_>>();
+            let members = (0..=3).map(remember_curation_growth_id).collect::<Vec<_>>();
             remember_curation_withdraw_test_source(&connection, &input, &trigger, posture)?;
             let (cluster, queries) = crate::db::capture_query_sql_for_test(|| {
                 remember_candidate_cluster(
