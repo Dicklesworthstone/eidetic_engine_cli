@@ -7105,6 +7105,53 @@ fn propose_curation_candidate_for_remember(
 
     connection
         .with_transaction(|| {
+            // A proposal is a new derivation. Sources may have been sealed,
+            // held, or tombstoned after cluster planning released its snapshot.
+            // Recheck all sidecars before hydrating any source body under this
+            // transaction's write owner. Include the trigger even if coherence
+            // selected another cluster: it also informed the proposal.
+            let source_ids = std::iter::once(memory_id)
+                .chain(member_memory_ids.iter().map(String::as_str))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            let withheld = super::curate::source_admission::withheld_memory_ids(
+                connection,
+                &prepared.workspace_id,
+                &source_ids,
+            )
+            .map_err(|issue| crate::db::DbError::MalformedRow {
+                operation: DbOperation::Query,
+                message: format!(
+                    "Could not verify remember-time curation source authority: {}",
+                    issue.code
+                ),
+            })?;
+            if !withheld.is_empty() {
+                return Err(crate::db::DbError::MalformedRow {
+                    operation: DbOperation::Query,
+                    message: "Remember-time curation source authority changed before persistence"
+                        .to_owned(),
+                });
+            }
+            for source_id in source_ids {
+                let source = connection.get_memory(source_id)?.ok_or_else(|| {
+                    crate::db::DbError::MalformedRow {
+                        operation: DbOperation::Query,
+                        message: format!(
+                            "Remember-time curation source {source_id} is no longer available"
+                        ),
+                    }
+                })?;
+                if source.workspace_id != prepared.workspace_id || source.tombstoned_at.is_some() {
+                    return Err(crate::db::DbError::MalformedRow {
+                        operation: DbOperation::Query,
+                        message: format!(
+                            "Remember-time curation source {source_id} is no longer eligible"
+                        ),
+                    });
+                }
+            }
             connection.insert_curation_candidate(
                 &candidate_id,
                 &CreateCurationCandidateInput {
@@ -7241,55 +7288,94 @@ fn remember_candidate_cluster(
 ) -> Result<Vec<StoredMemory>, DomainError> {
     let required_tags = memory_input.tags.iter().cloned().collect::<BTreeSet<_>>();
     let mut seen = BTreeSet::new();
-    let mut cluster = Vec::new();
-    let candidate_ids = std::iter::once(memory_id.to_owned())
+    let mut candidate_ids = std::iter::once(memory_id.to_owned())
         .chain(member_ids)
         .filter(|id| seen.insert(id.clone()));
 
-    // Small get_memories_batch calls are individual primary-key seeks. Read
-    // them lazily so a full cluster never fetches the unused tail of a page.
-    for candidate_id in candidate_ids {
-        let Some(memory) =
-            connection
-                .get_memory(&candidate_id)
-                .map_err(|error| DomainError::Storage {
-                    message: format!("Failed to load curation neighbor memory: {error}"),
-                    repair: Some("ee doctor --json".to_owned()),
-                })?
-        else {
-            continue;
-        };
-        if memory.workspace_id != workspace_id
-            || memory.tombstoned_at.is_some()
-            || memory.level != memory_input.level
-            || memory.kind != memory_input.kind
-        {
-            continue;
+    // Automatic remember-time proposals share the same live authority as
+    // explicit derivations. Check sidecars before hydrating bodies, including
+    // inherited seals on revisions, and keep those reads in one snapshot.
+    super::curate::source_admission::with_snapshot(connection, || {
+        let mut cluster = Vec::new();
+        'candidates: loop {
+            let page = candidate_ids
+                .by_ref()
+                .take(REMEMBER_CURATION_NEIGHBOR_LIMIT + 1)
+                .collect::<Vec<_>>();
+            if page.is_empty() {
+                break;
+            }
+            let source_ids = page.iter().map(String::as_str).collect::<Vec<_>>();
+            let withheld = super::curate::source_admission::withheld_memory_ids(
+                connection,
+                workspace_id,
+                &source_ids,
+            )
+            .map_err(|issue| DomainError::Storage {
+                message: format!(
+                    "Could not verify remember-time curation source authority: {}",
+                    issue.code
+                ),
+                repair: Some("ee doctor --json".to_owned()),
+            })?;
+            // The trigger supplies content and tags to later proposal stages.
+            // Excluding only its body from the cluster would still let a held
+            // or sealed write initiate a new derivation from its neighbors.
+            if withheld.contains(memory_id) {
+                return Ok(Vec::new());
+            }
+
+            // Keep body hydration lazy: authority checks may inspect a page,
+            // but a full cluster never fetches its unused body tail.
+            for candidate_id in &page {
+                if withheld.contains(candidate_id) {
+                    continue;
+                }
+                let Some(memory) =
+                    connection
+                        .get_memory(candidate_id)
+                        .map_err(|error| DomainError::Storage {
+                            message: format!("Failed to load curation neighbor memory: {error}"),
+                            repair: Some("ee doctor --json".to_owned()),
+                        })?
+                else {
+                    continue;
+                };
+                if memory.workspace_id != workspace_id
+                    || memory.tombstoned_at.is_some()
+                    || memory.level != memory_input.level
+                    || memory.kind != memory_input.kind
+                {
+                    continue;
+                }
+                if memory_input.workflow_id.is_some()
+                    && memory.workflow_id != memory_input.workflow_id
+                {
+                    continue;
+                }
+                let candidate_tags =
+                    connection
+                        .get_memory_tags(&memory.id)
+                        .map_err(|error| DomainError::Storage {
+                            message: format!("Failed to load curation neighbor tags: {error}"),
+                            repair: Some("ee doctor --json".to_owned()),
+                        })?;
+                if !required_tags.is_empty()
+                    && !candidate_tags
+                        .iter()
+                        .any(|tag| required_tags.contains(tag.as_str()))
+                {
+                    continue;
+                }
+                cluster.push(memory);
+                if cluster.len() > REMEMBER_CURATION_NEIGHBOR_LIMIT {
+                    break 'candidates;
+                }
+            }
         }
-        if memory_input.workflow_id.is_some() && memory.workflow_id != memory_input.workflow_id {
-            continue;
-        }
-        let candidate_tags =
-            connection
-                .get_memory_tags(&memory.id)
-                .map_err(|error| DomainError::Storage {
-                    message: format!("Failed to load curation neighbor tags: {error}"),
-                    repair: Some("ee doctor --json".to_owned()),
-                })?;
-        if !required_tags.is_empty()
-            && !candidate_tags
-                .iter()
-                .any(|tag| required_tags.contains(tag.as_str()))
-        {
-            continue;
-        }
-        cluster.push(memory);
-        if cluster.len() > REMEMBER_CURATION_NEIGHBOR_LIMIT {
-            break;
-        }
-    }
-    sort_by_ulid_payload_or_lexical(&mut cluster, |memory| memory.id.as_str());
-    Ok(cluster)
+        sort_by_ulid_payload_or_lexical(&mut cluster, |memory| memory.id.as_str());
+        Ok(cluster)
+    })
 }
 
 fn remember_candidate_coherent_cluster(
@@ -19383,9 +19469,18 @@ mod tests {
             expected,
             "first-seen search ranking survives overlap and duplicate IDs",
         )?;
+        let body_reads = queries
+            .iter()
+            .filter(|sql| sql.starts_with("SELECT id, workspace_id, level, kind, content,"))
+            .count();
+        assert_eq!(
+            body_reads,
+            REMEMBER_CURATION_NEIGHBOR_LIMIT + 1,
+            "authority checks must not hydrate the unused body tail",
+        );
         assert!(
-            queries.len() <= 2 * (REMEMBER_CURATION_NEIGHBOR_LIMIT + 1),
-            "a full cluster reads only its memory rows and tags: {} queries",
+            queries.len() <= 2 * (REMEMBER_CURATION_NEIGHBOR_LIMIT + 1) + 2,
+            "a full cluster adds only the bounded seal and review checks to its body/tag reads: {} queries",
             queries.len(),
         );
         Ok(())
@@ -19429,6 +19524,235 @@ mod tests {
                 .collect(),
             "missing, foreign, tombstoned, wrong-kind, wrong-level and unrelated rows stay out",
         )
+    }
+
+    fn remember_curation_withdraw_test_source(
+        connection: &DbConnection,
+        input: &CreateMemoryInput,
+        memory_id: &str,
+        posture: &str,
+    ) -> TestResult {
+        match posture {
+            "sealed" => connection.insert_memory_seal(
+                memory_id,
+                &crate::models::memory_seal_commitment(input.content.as_bytes()),
+                "2026-05-24T00:05:00Z",
+            ),
+            "held" => connection.insert_feedback_quarantine(
+                &format!("fq_{}", memory_id.trim_start_matches("mem_")),
+                &crate::db::CreateFeedbackQuarantineInput {
+                    workspace_id: input.workspace_id.clone(),
+                    source_id: "remember-curation-authority".to_owned(),
+                    target_type: "memory".to_owned(),
+                    target_id: memory_id.to_owned(),
+                    signal: "harmful".to_owned(),
+                    weight: 1.0,
+                    source_type: "automated_check".to_owned(),
+                    proposed_event_id: None,
+                    recorded_at: "2026-05-24T00:05:00Z".to_owned(),
+                    reason: "Source is awaiting review.".to_owned(),
+                    event_reason: None,
+                    evidence_json: None,
+                    session_id: None,
+                    raw_event_hash: format!("blake3:{}", "a".repeat(64)),
+                },
+            ),
+            _ => return Err(format!("unknown source posture {posture}")),
+        }
+        .map_err(|error| error.to_string())
+    }
+
+    fn remember_curation_release_test_source(
+        connection: &DbConnection,
+        memory_id: &str,
+        posture: &str,
+    ) -> TestResult {
+        let changed = match posture {
+            "sealed" => connection.mark_memory_seal_revealed(memory_id, "2026-05-24T00:06:00Z"),
+            "held" => connection.update_feedback_quarantine_status(
+                &format!("fq_{}", memory_id.trim_start_matches("mem_")),
+                "released",
+                Some("remember-curation-reviewer"),
+                None,
+            ),
+            _ => return Err(format!("unknown source posture {posture}")),
+        }
+        .map_err(|error| error.to_string())?;
+        ensure(changed, true, "source authority changed")
+    }
+
+    #[test]
+    fn remember_curation_withholds_trigger_and_neighbor_bodies_until_reviewed() -> TestResult {
+        for posture in ["sealed", "held"] {
+            let (connection, input) = remember_curation_growth_fixture()?;
+            for ordinal in 0..=3 {
+                connection
+                    .insert_memory(&remember_curation_growth_id(ordinal), &input)
+                    .map_err(|error| error.to_string())?;
+            }
+            let trigger = remember_curation_growth_id(0);
+            let neighbor = remember_curation_growth_id(1);
+            let members = (0..=3)
+                .map(remember_curation_growth_id)
+                .collect::<Vec<_>>();
+            remember_curation_withdraw_test_source(&connection, &input, &trigger, posture)?;
+            let (cluster, queries) = crate::db::capture_query_sql_for_test(|| {
+                remember_candidate_cluster(
+                    &connection,
+                    &input.workspace_id,
+                    &trigger,
+                    &input,
+                    members.clone(),
+                )
+            });
+            assert!(cluster.map_err(|error| error.message())?.is_empty());
+            assert!(
+                !queries
+                    .iter()
+                    .any(|sql| sql.starts_with("SELECT id, workspace_id, level, kind, content,")),
+                "a withheld trigger must stop before any source body is read",
+            );
+
+            remember_curation_release_test_source(&connection, &trigger, posture)?;
+            remember_curation_withdraw_test_source(&connection, &input, &neighbor, posture)?;
+            let (cluster, queries) = crate::db::capture_query_sql_for_test(|| {
+                remember_candidate_cluster(
+                    &connection,
+                    &input.workspace_id,
+                    &trigger,
+                    &input,
+                    members.clone(),
+                )
+            });
+            let cluster = cluster.map_err(|error| error.message())?;
+            assert_eq!(
+                cluster
+                    .iter()
+                    .map(|memory| memory.id.clone())
+                    .collect::<Vec<_>>(),
+                [0, 2, 3]
+                    .into_iter()
+                    .map(remember_curation_growth_id)
+                    .collect::<Vec<_>>(),
+                "eligible neighbors must survive a withheld earlier neighbor",
+            );
+            assert_eq!(
+                queries
+                    .iter()
+                    .filter(|sql| sql.starts_with("SELECT id, workspace_id, level, kind, content,"))
+                    .count(),
+                3,
+                "the withheld neighbor's body must never be hydrated",
+            );
+
+            remember_curation_release_test_source(&connection, &neighbor, posture)?;
+            let released = remember_candidate_cluster(
+                &connection,
+                &input.workspace_id,
+                &trigger,
+                &input,
+                members.clone(),
+            )
+            .map_err(|error| error.message())?;
+            assert_eq!(
+                released
+                    .into_iter()
+                    .map(|memory| memory.id)
+                    .collect::<Vec<_>>(),
+                members,
+                "verified reveal or review release restores source admission",
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remember_auto_proposal_requires_current_source_authority() -> TestResult {
+        for posture in ["sealed", "held"] {
+            let (connection, input) = remember_curation_growth_fixture()?;
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            for ordinal in 0..3 {
+                connection
+                    .insert_memory(&remember_curation_growth_id(ordinal), &input)
+                    .map_err(|error| error.to_string())?;
+            }
+            let trigger = remember_curation_growth_id(0);
+            let neighbor = remember_curation_growth_id(1);
+            let prepared = PreparedRememberMemory {
+                memory_id: MemoryId::from_uuid(uuid::Uuid::from_u128(0)),
+                workspace_id: input.workspace_id.clone(),
+                workspace_path: temp.path().to_path_buf(),
+                database_path: temp.path().join("unused-search.db"),
+                index_dir: temp.path().join("unused-index"),
+                content: input.content.clone(),
+                workflow_id: None,
+                level: MemoryLevel::Procedural,
+                kind: MemoryKind::Rule,
+                typed_fields_json: None,
+                attempt_family: None,
+                creation_companions: PreparedRememberCreationCompanions::default(),
+                confidence: input.confidence,
+                tags: input.tags.clone(),
+                provenance_uri: None,
+                policy_bypass: None,
+                valid_from: None,
+                valid_to: None,
+                validity_status: "current".to_owned(),
+                validity_window_kind: "unbounded".to_owned(),
+            };
+
+            for withheld_source in [&trigger, &neighbor] {
+                remember_curation_withdraw_test_source(
+                    &connection,
+                    &input,
+                    withheld_source,
+                    posture,
+                )?;
+                let report = propose_curation_candidate_for_remember(
+                    &connection,
+                    &prepared,
+                    &trigger,
+                    &input,
+                    true,
+                    false,
+                )
+                .map_err(|error| error.message())?;
+                assert!(report.candidate.is_none(), "{posture}: {withheld_source}");
+                assert!(
+                    connection
+                        .list_curation_candidates(&input.workspace_id, None, None, None)
+                        .map_err(|error| error.to_string())?
+                        .is_empty(),
+                    "withheld evidence must not become a durable proposal",
+                );
+                remember_curation_release_test_source(&connection, withheld_source, posture)?;
+            }
+
+            let report = propose_curation_candidate_for_remember(
+                &connection,
+                &prepared,
+                &trigger,
+                &input,
+                true,
+                false,
+            )
+            .map_err(|error| error.message())?;
+            assert_eq!(report.status, "proposed");
+            let candidate = report.candidate.ok_or("eligible proposal missing")?;
+            assert_eq!(
+                candidate.member_memory_ids,
+                (0..3).map(remember_curation_growth_id).collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                connection
+                    .list_curation_candidates(&input.workspace_id, None, None, None)
+                    .map_err(|error| error.to_string())?
+                    .len(),
+                1,
+                "released sources retain the ordinary proposal behavior",
+            );
+        }
+        Ok(())
     }
 
     #[test]
