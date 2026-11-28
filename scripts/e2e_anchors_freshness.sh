@@ -123,7 +123,7 @@ if ee_supports memory show; then
         assert_jq "$show_out" '(.data.freshness.state // "") | test("changed|stale|suspect")' \
             "memory show reports a non-current freshness state after the symbol changed"
     else
-        log_drop 1 "ee memory show has no freshness block (bd-49mts; left when bd-1n0np.3.8 was force-closed): when wired, assert data.freshness.state == symbol_changed/stale"
+        log_drop 1 "ee memory show has no freshness block (bd-49mts; left when bd-1n0np.3.8 was force-closed). Per-memory freshness is already reported by 'ee memory drift MEMORY_ID --json': assert the drifted state there, or here if memory show gains the block"
     fi
 else
     log_drop 1 "ee memory show absent; freshness-status assertion skipped"
