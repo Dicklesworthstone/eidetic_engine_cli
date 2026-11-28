@@ -42850,7 +42850,7 @@ mod memory_link_arg_shape_tests {
     use clap::Parser;
 
     use super::{
-        DomainError, MEMORY_SUBCOMMANDS, MemoryLinkArgs, MemoryLinkMode, memory_link_mode_from_args,
+        DomainError, MemoryLinkArgs, MemoryLinkMode, did_you_mean, memory_link_mode_from_args,
     };
 
     fn args_from(argv: &[&str]) -> MemoryLinkArgs {
@@ -42953,7 +42953,8 @@ mod memory_link_arg_shape_tests {
     }
 
     /// did-you-mean can only guide `ee memory <typo>` if every real
-    /// subcommand is listed; `link` was missing.
+    /// subcommand is a candidate; `link` was once missing from a hand-kept
+    /// list, which the parser's own tree has since replaced.
     #[test]
     fn memory_subcommands_list_covers_link_and_siblings() {
         for expected in [
@@ -42971,9 +42972,10 @@ mod memory_link_arg_shape_tests {
             "demote-global",
             "outcome-global",
         ] {
-            assert!(
-                MEMORY_SUBCOMMANDS.contains(&expected),
-                "MEMORY_SUBCOMMANDS is missing {expected}"
+            assert_eq!(
+                did_you_mean(expected, Some("memory")).as_deref(),
+                Some(expected),
+                "did-you-mean under `memory` cannot reach {expected}"
             );
         }
     }
@@ -72923,261 +72925,6 @@ fn render_economy_prune_plan_human(report: &crate::core::economy::EconomyPrunePl
 // EE-040: Read-only Invocation Normalization and Did-You-Mean Errors
 // ============================================================================
 
-/// Canonical command names for did-you-mean suggestions.
-const COMMAND_NAMES: &[&str] = &[
-    "agent",
-    "agent-docs",
-    "analyze",
-    "artifact",
-    "audit",
-    "backup",
-    "bootstrap",
-    "capabilities",
-    "cache",
-    "causal",
-    "certificate",
-    "check",
-    "claim",
-    "config",
-    "coordination",
-    "context",
-    "curate",
-    "daemon",
-    "diag",
-    "doctor",
-    "demo",
-    "economy",
-    "eval",
-    "export",
-    "focus",
-    "graph",
-    "handoff",
-    "health",
-    "help",
-    "init",
-    "import",
-    "index",
-    "install",
-    "introspect",
-    "lab",
-    "learn",
-    "lens",
-    "maintenance",
-    "memory",
-    "migrate",
-    "mesh",
-    "mcp",
-    "model",
-    "outcome",
-    "outcome-quarantine",
-    "orient",
-    "pack",
-    "perf",
-    "plan",
-    "playbook",
-    "preflight",
-    "proof",
-    "proximity",
-    "profile",
-    "procedure",
-    "recorder",
-    "reflect",
-    "remember",
-    "resume",
-    "rehearse",
-    "review",
-    "rule",
-    "schema",
-    "search",
-    "share",
-    "situation",
-    "status",
-    "support",
-    "swarm",
-    "timeline",
-    "tripwire",
-    "update",
-    "verification",
-    "verify",
-    "version",
-    "workspace",
-    "why",
-];
-
-/// Subcommand names for nested commands.
-const AGENT_SUBCOMMANDS: &[&str] = &["detect", "status", "sources", "scan"];
-const ANALYZE_SUBCOMMANDS: &[&str] = &["science-status", "drift", "clustering"];
-const ARTIFACT_SUBCOMMANDS: &[&str] = &["register", "inspect", "list"];
-const AUDIT_SUBCOMMANDS: &[&str] = &["timeline", "show", "diff", "verify"];
-const BACKUP_SUBCOMMANDS: &[&str] = &["create", "list", "inspect", "restore", "verify"];
-const BOOTSTRAP_SUBCOMMANDS: &[&str] = &["docs", "apply"];
-const CACHE_SUBCOMMANDS: &[&str] = &["hotset-manifest", "prewarm"];
-const CAUSAL_SUBCOMMANDS: &[&str] = &["trace", "compare", "estimate", "promote-plan"];
-const CERTIFICATE_SUBCOMMANDS: &[&str] = &["list", "show", "verify"];
-const CLAIM_SUBCOMMANDS: &[&str] = &["list", "show", "verify"];
-const CONFIG_SUBCOMMANDS: &[&str] = &["show", "get", "set"];
-const COORDINATION_SUBCOMMANDS: &[&str] = &["evidence"];
-const COORDINATION_EVIDENCE_SUBCOMMANDS: &[&str] = &["ingest"];
-const CURATE_SUBCOMMANDS: &[&str] = &[
-    "candidates",
-    "show",
-    "validate",
-    "apply",
-    "accept",
-    "reject",
-    "snooze",
-    "merge",
-    "disposition",
-    "retire",
-    "tombstone",
-    "untombstone",
-    "propose-derived",
-];
-const DEMO_SUBCOMMANDS: &[&str] = &["list", "run", "verify"];
-const DIAG_SUBCOMMANDS: &[&str] = &[
-    "advisory-lock",
-    "causal-edge",
-    "claims",
-    "curation-candidate",
-    "database-skew",
-    "dependencies",
-    "graph",
-    "graph-snapshot",
-    "integrity",
-    "memory-validity",
-    "model-registry",
-    "pack-latest",
-    "pack-record",
-    "quarantine",
-    "search",
-    "streams",
-    "tripwire",
-    "write-owner",
-    "write-spool",
-];
-const ECONOMY_SUBCOMMANDS: &[&str] = &["report", "score", "simulate", "prune-plan"];
-const EVAL_SUBCOMMANDS: &[&str] = &["run", "list"];
-const FOCUS_SUBCOMMANDS: &[&str] = &["show", "set", "add", "remove", "clear", "explain"];
-const GRAPH_SUBCOMMANDS: &[&str] = &[
-    "pagerank",
-    "betweenness",
-    "hits",
-    "louvain",
-    "communities",
-    "k-core",
-    "articulation",
-    "path",
-    "explain-link",
-    "export",
-    "centrality-refresh",
-    "feature-enrichment",
-    "neighborhood",
-];
-const HANDOFF_SUBCOMMANDS: &[&str] = &[
-    "completion-audit",
-    "preview",
-    "create",
-    "inspect",
-    "resume",
-    "rotate-key",
-];
-const IMPORT_SUBCOMMANDS: &[&str] = &["cass", "jsonl", "eidetic-legacy"];
-const INDEX_SUBCOMMANDS: &[&str] = &[
-    "rebuild",
-    "reembed",
-    "status",
-    "vacuum",
-    "backfill-tags",
-    "backfill-anchors",
-];
-const INSTALL_SUBCOMMANDS: &[&str] = &["check", "plan"];
-const LAB_SUBCOMMANDS: &[&str] = &["capture", "replay", "counterfactual"];
-const LEARN_SUBCOMMANDS: &[&str] = &[
-    "agenda",
-    "uncertainty",
-    "cluster",
-    "experiment",
-    "observe",
-    "close",
-    "summary",
-];
-const LEARN_EXPERIMENT_SUBCOMMANDS: &[&str] = &["propose", "run"];
-const LENS_SUBCOMMANDS: &[&str] = &["list", "explain"];
-const MAINTENANCE_SUBCOMMANDS: &[&str] = &[
-    "run",
-    "graph-snapshot-prune",
-    "graph-witnesses-prune",
-    "status",
-];
-// Mirrors every `MemoryCommand` variant so did-you-mean can guide a typo to
-// any real subcommand. `link` in particular was missing, which made
-// `ee memory link list <id>` doubly opaque: the word `list` was swallowed as
-// a positional MEMORY_ID and did-you-mean had nothing to suggest.
-const MEMORY_SUBCOMMANDS: &[&str] = &[
-    "anchors",
-    "expire",
-    "drift",
-    "level",
-    "link",
-    "list",
-    "show",
-    "history",
-    "revise",
-    "reveal",
-    "tags",
-    "promote-global",
-    "demote-global",
-    "outcome-global",
-];
-const MIGRATE_SUBCOMMANDS: &[&str] = &["status", "run"];
-const MESH_SUBCOMMANDS: &[&str] = &[
-    "init", "peers", "peer", "status", "export", "import", "sync",
-];
-const MESH_PEER_SUBCOMMANDS: &[&str] =
-    &["add", "list", "show", "rotate", "revoke", "unknown-attempt"];
-const MCP_SUBCOMMANDS: &[&str] = &["manifest", "serve-stdio", "validate"];
-const MODEL_SUBCOMMANDS: &[&str] = &["status", "list"];
-const OUTCOME_SUBCOMMANDS: &[&str] = &["trace", "harvest"];
-const OUTCOME_QUARANTINE_SUBCOMMANDS: &[&str] = &["list", "release"];
-const PERF_SUBCOMMANDS: &[&str] = &["compare", "budget"];
-const PERF_BUDGET_SUBCOMMANDS: &[&str] = &["check"];
-const PLAN_SUBCOMMANDS: &[&str] = &["goal", "recipe", "explain"];
-const PLAN_RECIPE_SUBCOMMANDS: &[&str] = &["list", "save", "show"];
-const PLAYBOOK_SUBCOMMANDS: &[&str] = &["extract", "list", "export", "import"];
-const PREFLIGHT_SUBCOMMANDS: &[&str] = &["run", "show", "close", "check", "guard"];
-const PROOF_SUBCOMMANDS: &[&str] = &["admit", "status"];
-const PROFILE_SUBCOMMANDS: &[&str] = &["config"];
-const PROFILE_CONFIG_SUBCOMMANDS: &[&str] = &["plan", "apply"];
-const PROCEDURE_SUBCOMMANDS: &[&str] = &[
-    "propose", "show", "list", "export", "promote", "verify", "drift",
-];
-const RECORDER_SUBCOMMANDS: &[&str] = &["start", "event", "finish", "tail", "import"];
-const REFLECT_SUBCOMMANDS: &[&str] = &["propose", "ingest", "request-ledger"];
-const REFLECT_REQUEST_LEDGER_SUBCOMMANDS: &[&str] = &["diagnostics"];
-const REHEARSE_SUBCOMMANDS: &[&str] = &["plan", "run", "inspect", "promote-plan"];
-const REVIEW_SUBCOMMANDS: &[&str] = &["session"];
-const RULE_SUBCOMMANDS: &[&str] = &["add", "list", "show", "mark", "protect", "update"];
-const SCHEMA_SUBCOMMANDS: &[&str] = &["list", "export"];
-const SHARE_SUBCOMMANDS: &[&str] = &["preview"];
-const SITUATION_SUBCOMMANDS: &[&str] = &["classify", "compare", "link", "show", "explain"];
-const SUPPORT_SUBCOMMANDS: &[&str] = &["bundle", "inspect"];
-const SESSION_BUDGET_SUBCOMMANDS: &[&str] = &["plan"];
-const SWARM_SUBCOMMANDS: &[&str] = &["brief", "next-action", "repair-plan", "work-packet"];
-const TASK_FRAME_SUBCOMMANDS: &[&str] = &["create", "show", "update", "close", "subgoal"];
-const TASK_FRAME_SUBGOAL_SUBCOMMANDS: &[&str] = &["add"];
-const TRIPWIRE_SUBCOMMANDS: &[&str] = &["list", "check"];
-const VERIFICATION_SUBCOMMANDS: &[&str] = &[
-    "ingest",
-    "record",
-    "proofs",
-    "broker",
-    "rch",
-    "closeout",
-    "closure-guidance",
-];
-const VERIFICATION_RCH_SUBCOMMANDS: &[&str] = &["ingest", "blockers", "runs"];
-const WORKSPACE_SUBCOMMANDS: &[&str] = &["resolve", "list", "alias", "rebind", "hygiene"];
-
 /// Read-only normalized representation of a CLI invocation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NormalizedInvocation {
@@ -74050,17 +73797,28 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
 }
 
 /// Suggest similar commands for a typo.
+///
+/// Candidates are the visible subcommands of `parent_command` (the top level
+/// when `None`), read from the parser itself. Hand-kept name tables used to
+/// stand in for it and drifted: by 2026-11-28 they lacked 36 top-level
+/// commands and children of 27 groups.
 #[must_use]
 pub fn did_you_mean(input: &str, parent_command: Option<&str>) -> Option<String> {
-    let candidates = parent_command
-        .and_then(subcommands_for_path)
-        .unwrap_or(COMMAND_NAMES);
+    let root = Cli::command();
+    let parent = match parent_command {
+        Some(path) => cli_subcommand_at(&root, path)?,
+        None => &root,
+    };
 
     let input_lower = input.to_lowercase();
     let threshold = (input.len() / 2).clamp(2, 3);
 
     let mut best: Option<(&str, usize)> = None;
-    for &candidate in candidates {
+    for candidate in parent
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set())
+        .map(clap::Command::get_name)
+    {
         let distance = levenshtein_distance(&input_lower, candidate);
         if distance <= threshold {
             match best {
@@ -74076,80 +73834,28 @@ pub fn did_you_mean(input: &str, parent_command: Option<&str>) -> Option<String>
     best.map(|(name, _)| name.to_string())
 }
 
-fn subcommands_for_path(command_path: &str) -> Option<&'static [&'static str]> {
-    match command_path {
-        "agent" => Some(AGENT_SUBCOMMANDS),
-        "analyze" => Some(ANALYZE_SUBCOMMANDS),
-        "artifact" => Some(ARTIFACT_SUBCOMMANDS),
-        "audit" => Some(AUDIT_SUBCOMMANDS),
-        "backup" => Some(BACKUP_SUBCOMMANDS),
-        "bootstrap" => Some(BOOTSTRAP_SUBCOMMANDS),
-        "cache" => Some(CACHE_SUBCOMMANDS),
-        "causal" => Some(CAUSAL_SUBCOMMANDS),
-        "certificate" => Some(CERTIFICATE_SUBCOMMANDS),
-        "claim" => Some(CLAIM_SUBCOMMANDS),
-        "config" => Some(CONFIG_SUBCOMMANDS),
-        "coordination" => Some(COORDINATION_SUBCOMMANDS),
-        "coordination evidence" => Some(COORDINATION_EVIDENCE_SUBCOMMANDS),
-        "curate" => Some(CURATE_SUBCOMMANDS),
-        "demo" => Some(DEMO_SUBCOMMANDS),
-        "diag" => Some(DIAG_SUBCOMMANDS),
-        "economy" => Some(ECONOMY_SUBCOMMANDS),
-        "eval" => Some(EVAL_SUBCOMMANDS),
-        "focus" => Some(FOCUS_SUBCOMMANDS),
-        "graph" => Some(GRAPH_SUBCOMMANDS),
-        "handoff" => Some(HANDOFF_SUBCOMMANDS),
-        "import" => Some(IMPORT_SUBCOMMANDS),
-        "index" => Some(INDEX_SUBCOMMANDS),
-        "install" => Some(INSTALL_SUBCOMMANDS),
-        "lab" => Some(LAB_SUBCOMMANDS),
-        "learn" => Some(LEARN_SUBCOMMANDS),
-        "learn experiment" => Some(LEARN_EXPERIMENT_SUBCOMMANDS),
-        "lens" => Some(LENS_SUBCOMMANDS),
-        "maintenance" => Some(MAINTENANCE_SUBCOMMANDS),
-        "memory" => Some(MEMORY_SUBCOMMANDS),
-        "migrate" => Some(MIGRATE_SUBCOMMANDS),
-        "mesh" => Some(MESH_SUBCOMMANDS),
-        "mesh peer" => Some(MESH_PEER_SUBCOMMANDS),
-        "mcp" => Some(MCP_SUBCOMMANDS),
-        "model" => Some(MODEL_SUBCOMMANDS),
-        "outcome" => Some(OUTCOME_SUBCOMMANDS),
-        "outcome-quarantine" => Some(OUTCOME_QUARANTINE_SUBCOMMANDS),
-        "perf" => Some(PERF_SUBCOMMANDS),
-        "perf budget" => Some(PERF_BUDGET_SUBCOMMANDS),
-        "plan" => Some(PLAN_SUBCOMMANDS),
-        "plan recipe" => Some(PLAN_RECIPE_SUBCOMMANDS),
-        "playbook" => Some(PLAYBOOK_SUBCOMMANDS),
-        "preflight" => Some(PREFLIGHT_SUBCOMMANDS),
-        "proof" => Some(PROOF_SUBCOMMANDS),
-        "profile" => Some(PROFILE_SUBCOMMANDS),
-        "profile config" => Some(PROFILE_CONFIG_SUBCOMMANDS),
-        "procedure" => Some(PROCEDURE_SUBCOMMANDS),
-        "recorder" => Some(RECORDER_SUBCOMMANDS),
-        "reflect" => Some(REFLECT_SUBCOMMANDS),
-        "reflect request-ledger" => Some(REFLECT_REQUEST_LEDGER_SUBCOMMANDS),
-        "rehearse" => Some(REHEARSE_SUBCOMMANDS),
-        "review" => Some(REVIEW_SUBCOMMANDS),
-        "rule" => Some(RULE_SUBCOMMANDS),
-        "schema" => Some(SCHEMA_SUBCOMMANDS),
-        "session-budget" => Some(SESSION_BUDGET_SUBCOMMANDS),
-        "share" => Some(SHARE_SUBCOMMANDS),
-        "situation" => Some(SITUATION_SUBCOMMANDS),
-        "support" => Some(SUPPORT_SUBCOMMANDS),
-        "swarm" => Some(SWARM_SUBCOMMANDS),
-        "task-frame" => Some(TASK_FRAME_SUBCOMMANDS),
-        "task-frame subgoal" => Some(TASK_FRAME_SUBGOAL_SUBCOMMANDS),
-        "tripwire" => Some(TRIPWIRE_SUBCOMMANDS),
-        "verification" | "verify" => Some(VERIFICATION_SUBCOMMANDS),
-        "verification rch" | "verify rch" => Some(VERIFICATION_RCH_SUBCOMMANDS),
-        "workspace" => Some(WORKSPACE_SUBCOMMANDS),
-        _ => None,
-    }
+/// Resolve a space-separated command path such as `"plan recipe"` in the
+/// parser's tree. Aliases and hidden commands resolve too.
+fn cli_subcommand_at<'a>(root: &'a clap::Command, command_path: &str) -> Option<&'a clap::Command> {
+    command_path
+        .split(' ')
+        .try_fold(root, |command, segment| command.find_subcommand(segment))
 }
 
 /// Extract a likely invalid subcommand from args for suggestion lookup.
+///
+/// Walks the parser's own tree, so a valid command is never reported as the
+/// invalid token. The returned parent is the canonical command path.
 fn extract_invalid_subcommand(args: &[OsString]) -> Option<(String, Option<String>)> {
+    extract_invalid_subcommand_in(&Cli::command(), args)
+}
+
+fn extract_invalid_subcommand_in(
+    root: &clap::Command,
+    args: &[OsString],
+) -> Option<(String, Option<String>)> {
     let args_str: Vec<&str> = args.iter().filter_map(|s| s.to_str()).collect();
+    let mut command = root;
     let mut parent_path: Option<String> = None;
     let mut skip_next_format_value = false;
 
@@ -74168,29 +73874,23 @@ fn extract_invalid_subcommand(args: &[OsString]) -> Option<(String, Option<Strin
         if arg.starts_with("--format=") || arg.starts_with('-') {
             continue;
         }
-
-        if let Some(parent) = parent_path.as_deref() {
-            if let Some(subcommands) = subcommands_for_path(parent) {
-                if !subcommands.contains(&arg) {
-                    return Some((arg.to_string(), Some(parent.to_string())));
-                }
-
-                let nested_path = format!("{parent} {arg}");
-                if subcommands_for_path(&nested_path).is_some() {
-                    parent_path = Some(nested_path);
-                    continue;
-                }
+        if !command.has_subcommands() {
+            break;
+        }
+        let Some(subcommand) = command.find_subcommand(arg) else {
+            // A group that also takes a positional (`ee outcome <target>`)
+            // may be reading a value here rather than a mistyped subcommand.
+            if parent_path.is_some() && command.get_positionals().next().is_some() {
                 break;
             }
-        } else if COMMAND_NAMES.contains(&arg) {
-            if subcommands_for_path(arg).is_some() {
-                parent_path = Some(arg.to_string());
-                continue;
-            }
-            break;
-        } else {
-            return Some((arg.to_string(), None));
-        }
+            return Some((arg.to_string(), parent_path));
+        };
+        let name = subcommand.get_name();
+        parent_path = Some(match parent_path {
+            Some(parent) => format!("{parent} {name}"),
+            None => name.to_owned(),
+        });
+        command = subcommand;
     }
     None
 }
@@ -74221,8 +73921,14 @@ fn enhance_error_with_suggestion(error: &clap::Error, args: &[OsString]) -> Opti
 
     let (invalid, parent) = extract_invalid_subcommand(args)?;
     let suggestion = did_you_mean(&invalid, parent.as_deref())?;
+    // write_parse_error turns this text into the repair `ee <command>`, so a
+    // nested suggestion must carry its parent path.
+    let command = match parent {
+        Some(parent) => format!("{parent} {suggestion}"),
+        None => suggestion,
+    };
 
-    Some(format!("did you mean `{suggestion}`?"))
+    Some(format!("did you mean `{command}`?"))
 }
 
 /// Detect unknown long-form flags that are near-misses for a known global
@@ -74418,6 +74124,7 @@ impl InvocationHints {
         let mut hints = Self::default();
         let args_str: Vec<&str> = args.iter().filter_map(|s| s.to_str()).collect();
 
+        let root = Cli::command();
         let mut seen_command = false;
 
         for arg in &args_str {
@@ -74449,7 +74156,7 @@ impl InvocationHints {
                 }
             }
 
-            if !arg.starts_with('-') && COMMAND_NAMES.contains(arg) {
+            if !seen_command && !arg.starts_with('-') && root.find_subcommand(arg).is_some() {
                 seen_command = true;
                 hints.detected_command = Some((*arg).to_string());
             }
@@ -107277,7 +106984,17 @@ demos:
         let (exit, stdout, stderr) = invoke(&["ee", "backup", "restor", "--json"]);
         ensure_equal(&exit, &ProcessExitCode::Usage, "backup typo exit")?;
         ensure_contains(&stdout, "ee.error.v2", "error schema")?;
-        ensure_contains(&stdout, "did you mean `restore`", "backup restore hint")?;
+        ensure_contains(
+            &stdout,
+            "did you mean `backup restore`",
+            "backup restore hint",
+        )?;
+        // The repair is built from the hint, so it must name the whole path.
+        ensure_contains(
+            &stdout,
+            "\"repair\":\"ee backup restore\"",
+            "backup restore repair",
+        )?;
         ensure(stderr.is_empty(), "json error stderr must be empty")
     }
 
@@ -107286,8 +107003,75 @@ demos:
         let (exit, stdout, stderr) = invoke(&["ee", "learn", "experiment", "rn", "--json"]);
         ensure_equal(&exit, &ProcessExitCode::Usage, "learn experiment typo exit")?;
         ensure_contains(&stdout, "ee.error.v2", "error schema")?;
-        ensure_contains(&stdout, "did you mean `run`", "learn experiment run hint")?;
+        ensure_contains(
+            &stdout,
+            "did you mean `learn experiment run`",
+            "learn experiment run hint",
+        )?;
+        ensure_contains(
+            &stdout,
+            "\"repair\":\"ee learn experiment run\"",
+            "learn experiment run repair",
+        )?;
         ensure(stderr.is_empty(), "json error stderr must be empty")
+    }
+
+    #[test]
+    fn valid_command_with_unknown_flag_is_not_redirected_to_another_command() -> TestResult {
+        // The hand-kept name tables lacked `ask`, so its first word was read
+        // as the typo and `ee ask --bogus` was told "did you mean `pack`?",
+        // with `ee pack` as the repair.
+        let (exit, stdout, stderr) = invoke(&["ee", "ask", "--bogus", "--json"]);
+        ensure_equal(&exit, &ProcessExitCode::Usage, "unknown flag exit")?;
+        ensure_contains(&stdout, "ee.error.v2", "error schema")?;
+        ensure(
+            !stdout.contains("did you mean"),
+            format!("a valid command must not get a subcommand hint: {stdout}"),
+        )?;
+        ensure(stderr.is_empty(), "json error stderr must be empty")
+    }
+
+    #[test]
+    fn extract_invalid_subcommand_never_flags_a_valid_command() -> TestResult {
+        // Measured against the old tables: 210 of 565 public commands given
+        // one bad flag were reported as an invalid subcommand, 32 of them
+        // with a hint naming a different command.
+        let root = Cli::command();
+        let entries = super::public_cli_command_entries();
+        ensure(
+            entries.len() > 500,
+            format!("public command inventory: {}", entries.len()),
+        )?;
+        for entry in entries {
+            let mut args = vec![OsString::from("ee")];
+            args.extend(entry.name.split(' ').map(OsString::from));
+            args.push(OsString::from("--bogus"));
+            ensure_equal(
+                &super::extract_invalid_subcommand_in(&root, &args),
+                &None,
+                &format!("ee {} --bogus", entry.name),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn group_positional_is_not_read_as_a_mistyped_subcommand() -> TestResult {
+        // `ee outcome <target>` takes a value where its subcommands go.
+        let args: Vec<OsString> = ["ee", "outcome", "mem_123", "--bogus"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        ensure_equal(
+            &super::extract_invalid_subcommand(&args),
+            &None,
+            "outcome target is a value",
+        )?;
+        ensure_equal(
+            &super::did_you_mean("calibraton", Some("outcome")),
+            &Some("calibration".to_string()),
+            "outcome calibraton -> calibration",
+        )
     }
 
     #[test]
