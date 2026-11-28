@@ -5834,7 +5834,7 @@ fn collect_outcome_calibration(
                 options.event_limit
             ),
             repair: Some(
-                "Narrow the since/until window or raise the event limit (maximum 100000)."
+                "Rerun with a narrower window or a higher limit (maximum 100000): ee outcome calibration --since <RFC3339> --until <RFC3339> --event-limit 100000 --json"
                     .to_owned(),
             ),
         });
@@ -5893,7 +5893,7 @@ fn collect_outcome_calibration(
             if audits.len() > remaining as usize {
                 return Err(DomainError::Usage {
                     message: format!("Outcome calibration historical-audit scan exceeds its {audit_limit}-row budget (four times event-limit); no partial report was returned."),
-                    repair: Some("Raise the event limit (maximum 100000), or narrow the window to include fewer distinct targets. A target's lifetime prediction history is scanned regardless of the window.".to_owned()),
+                    repair: Some("Rerun with a higher limit (maximum 100000), or a window that includes fewer distinct targets; a target's lifetime prediction history is scanned regardless of the window: ee outcome calibration --since <RFC3339> --until <RFC3339> --event-limit 100000 --json".to_owned()),
                 });
             }
             scanned_audit_rows += audits.len() as u32;
@@ -5997,7 +5997,7 @@ fn collect_outcome_calibration(
                     "Outcome calibration exceeds its {MAX_OUTCOME_CALIBRATION_CLASSES}-class report budget; no partial report was returned."
                 ),
                 repair: Some(
-                    "Narrow the since/until window to include fewer distinct recorded situation classes."
+                    "Rerun with a window that includes fewer distinct recorded situation classes: ee outcome calibration --since <RFC3339> --until <RFC3339> --json"
                         .to_owned(),
                 ),
             });
