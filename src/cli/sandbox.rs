@@ -16,7 +16,7 @@ use std::path::Path;
 use clap::{Args, Subcommand};
 
 use crate::core::memory::{
-    RememberMemoryOptions, remember_memory, remember_sandbox_import, screen_sandbox_import,
+    RememberMemoryOptions, remember_sandbox_proposal, screen_sandbox_import,
 };
 use crate::core::sandbox::{
     SandboxDiffSurface, SandboxProposal, SandboxSession, assemble_sandbox_diff, content_hash,
@@ -140,13 +140,82 @@ pub struct ProposeOutcome {
     pub notes: Vec<String>,
 }
 
-fn load_session(workspace: &Path, name: &str) -> SandboxSession {
-    SandboxSession::load(&SandboxSession::session_path(workspace, name))
+// A legacy session consists solely of the flattened proposal list. Once an
+// apply starts, each additive proposal also owns a stable replay identity.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SessionDocument {
+    #[serde(flatten)]
+    session: SandboxSession,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    apply_keys: Vec<String>,
 }
 
-fn save_session(workspace: &Path, name: &str, session: &SandboxSession) -> Result<(), DomainError> {
-    session
-        .save(&SandboxSession::session_path(workspace, name))
+impl SessionDocument {
+    fn prepare_apply_keys(&mut self) -> Result<Vec<uuid::Uuid>, DomainError> {
+        let count = self
+            .session
+            .proposals
+            .iter()
+            .filter(|proposal| !matches!(proposal, SandboxProposal::Retire { .. }))
+            .count();
+        let invalid = || DomainError::Storage {
+            message: "Sandbox apply checkpoint contains invalid proposal identities.".to_owned(),
+            repair: Some("Inspect the session and restore a consistent checkpoint before retrying.".to_owned()),
+        };
+        if self.apply_keys.len() > count {
+            return Err(invalid());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut keys = Vec::with_capacity(count);
+        for value in &self.apply_keys {
+            let key = uuid::Uuid::parse_str(value).map_err(|_| invalid())?;
+            if !seen.insert(key) {
+                return Err(invalid());
+            }
+            keys.push(key);
+        }
+        while keys.len() < count {
+            let key = uuid::Uuid::now_v7();
+            self.apply_keys.push(key.to_string());
+            keys.push(key);
+        }
+        Ok(keys)
+    }
+
+    fn remaining(&self, applied: usize) -> Self {
+        Self {
+            session: remaining_after_applied_additives(&self.session, applied),
+            apply_keys: self.apply_keys[applied..].to_vec(),
+        }
+    }
+}
+
+fn load_session(workspace: &Path, name: &str) -> Result<SandboxSession, DomainError> {
+    Ok(load_document(workspace, name)?.session)
+}
+
+fn load_document(workspace: &Path, name: &str) -> Result<SessionDocument, DomainError> {
+    crate::core::sandbox::read_session_document(&SandboxSession::session_path(workspace, name)).map_err(|error| {
+        DomainError::Storage {
+            message: format!("Cannot read sandbox session `{name}`: {error}"),
+            repair: Some(format!("Inspect .ee/sandbox/{name}.json before retrying.")),
+        }
+    })
+}
+
+/// Hold a stable sidecar inode across load, mutation and atomic replacement.
+/// Applying proposals takes the same lock through the durable writes and the
+/// final checkpoint. Readers only need the atomically published JSON.
+fn lock_session(workspace: &Path, name: &str) -> Result<std::fs::File, DomainError> {
+    crate::core::sandbox::lock_session_file(&SandboxSession::session_path(workspace, name))
+        .map_err(|error| DomainError::Storage {
+            message: format!("Cannot lock sandbox session `{name}`: {error}"),
+            repair: Some("Check that <workspace>/.ee/sandbox is writable.".to_owned()),
+        })
+}
+
+fn save_session(workspace: &Path, name: &str, document: &SessionDocument) -> Result<(), DomainError> {
+    crate::core::sandbox::write_session_document(&SandboxSession::session_path(workspace, name), document)
         .map_err(|error| DomainError::Storage {
             message: format!("Failed to persist sandbox session `{name}`: {error}"),
             repair: Some("Check that <workspace>/.ee/sandbox is writable.".to_owned()),
@@ -159,18 +228,19 @@ pub fn propose_remember(
     args: &SandboxRememberArgs,
 ) -> Result<ProposeOutcome, DomainError> {
     let name = session_name(&args.session)?;
-    let mut session = load_session(workspace, &name);
-    session.proposals.push(SandboxProposal::Remember {
+    let _writer = lock_session(workspace, &name)?;
+    let mut document = load_document(workspace, &name)?;
+    document.session.proposals.push(SandboxProposal::Remember {
         memory_id: synthetic_memory_id(&args.content),
         content: args.content.clone(),
         content_hash: content_hash(&args.content),
         level: args.level.clone().unwrap_or_else(default_level),
         kind: args.kind.clone().unwrap_or_else(default_kind),
     });
-    save_session(workspace, &name, &session)?;
+    save_session(workspace, &name, &document)?;
     Ok(ProposeOutcome {
         session_name: name,
-        session,
+        session: document.session,
         notes: Vec::new(),
     })
 }
@@ -189,19 +259,20 @@ pub fn propose_import(
     args: &SandboxImportArgs,
 ) -> Result<ProposeOutcome, DomainError> {
     let name = session_name(&args.session)?;
+    let _writer = lock_session(workspace, &name)?;
     let screen = screen_session_import(workspace, &name, &args.content)?;
-    let mut session = load_session(workspace, &name);
-    session.proposals.push(SandboxProposal::Import {
+    let mut document = load_document(workspace, &name)?;
+    document.session.proposals.push(SandboxProposal::Import {
         memory_id: synthetic_memory_id(&screen.content),
         content_hash: content_hash(&screen.content),
         content: screen.content,
         level: args.level.clone().unwrap_or_else(default_level),
         kind: args.kind.clone().unwrap_or_else(default_kind),
     });
-    save_session(workspace, &name, &session)?;
+    save_session(workspace, &name, &document)?;
     Ok(ProposeOutcome {
         session_name: name,
-        session,
+        session: document.session,
         notes: if screen.redacted {
             vec!["Secret-like content was redacted before entering the sandbox overlay.".to_owned()]
         } else {
@@ -292,12 +363,13 @@ pub fn propose_curate(
         });
     }
     let name = session_name(&args.session)?;
-    let mut session = load_session(workspace, &name);
+    let _writer = lock_session(workspace, &name)?;
+    let mut document = load_document(workspace, &name)?;
     let mut added_retire_proposals = 0_usize;
     for memory_id in &args.retire {
         let trimmed = memory_id.trim();
         if !trimmed.is_empty() {
-            session.proposals.push(SandboxProposal::Retire {
+            document.session.proposals.push(SandboxProposal::Retire {
                 memory_id: trimmed.to_owned(),
             });
             added_retire_proposals += 1;
@@ -310,10 +382,10 @@ pub fn propose_curate(
             repair: Some("Pass --retire <id> (repeatable) to propose retirements.".to_owned()),
         });
     }
-    save_session(workspace, &name, &session)?;
+    save_session(workspace, &name, &document)?;
     Ok(ProposeOutcome {
         session_name: name,
-        session,
+        session: document.session,
         notes: Vec::new(),
     })
 }
@@ -324,7 +396,7 @@ pub fn build_diff(
     args: &SandboxDiffArgs,
 ) -> Result<(String, SandboxDiffSurface), DomainError> {
     let name = session_name(&args.session)?;
-    let session = load_session(workspace, &name);
+    let session = load_session(workspace, &name)?;
     let baseline = baseline_memories(workspace)?;
     Ok((name, assemble_sandbox_diff(&baseline, &session)))
 }
@@ -336,7 +408,7 @@ fn baseline_memories(workspace: &Path) -> Result<Vec<(String, String)>, DomainEr
         return Ok(Vec::new());
     }
     let connection =
-        DbConnection::open_file(&database_path).map_err(|error| DomainError::Storage {
+        DbConnection::open_file_read_only(&database_path).map_err(|error| DomainError::Storage {
             message: format!("Failed to open workspace database: {error}"),
             repair: Some("ee doctor --workspace . --json".to_owned()),
         })?;
@@ -380,17 +452,21 @@ pub fn apply_session(
     args: &SandboxApplyArgs,
 ) -> Result<ApplyOutcome, DomainError> {
     let name = session_name(&args.session)?;
-    let mut session = load_session(workspace, &name);
-    if preflight_session_imports(workspace, &name, &mut session)? {
-        // Replace legacy raw secrets in scratch before the authoritative write.
-        // A denied preflight leaves the original session available for review.
-        save_session(workspace, &name, &session)?;
+    let _writer = lock_session(workspace, &name)?;
+    let mut document = load_document(workspace, &name)?;
+    let screened = preflight_session_imports(workspace, &name, &mut document.session)?;
+    let prior_key_count = document.apply_keys.len();
+    let keys = document.prepare_apply_keys()?;
+    if screened || keys.len() != prior_key_count {
+        // The receipt IDs must survive a crash after the database commits.
+        // Publish screened content and identities together before the first write.
+        save_session(workspace, &name, &document)?;
     }
 
     let mut persisted = Vec::new();
     let mut retire_pending = Vec::new();
     let mut applied_additive_count = 0_usize;
-    for proposal in &session.proposals {
+    for proposal in &document.session.proposals {
         match proposal {
             SandboxProposal::Remember {
                 content,
@@ -423,24 +499,24 @@ pub fn apply_session(
                     auto_link: false,
                     propose_candidates: false,
                 };
-                let result = if import_source.is_some() {
-                    remember_sandbox_import(&options)
-                } else {
-                    remember_memory(&options)
-                };
-                let report = match result {
-                    Ok(report) => report,
+                let result = remember_sandbox_proposal(
+                    &options,
+                    keys[applied_additive_count],
+                    import_source.is_some(),
+                );
+                let memory_id = match result {
+                    Ok(memory_id) => memory_id,
                     Err(error) => {
                         return Err(record_partial_apply_failure(
                             workspace,
                             &name,
-                            &session,
+                            &document,
                             applied_additive_count,
                             error,
                         ));
                     }
                 };
-                persisted.push(report.memory_id.to_string());
+                persisted.push(memory_id);
                 applied_additive_count += 1;
             }
             SandboxProposal::Retire { memory_id } => retire_pending.push(memory_id.clone()),
@@ -456,7 +532,7 @@ pub fn apply_session(
     }
 
     // Clear the applied additive proposals; keep un-promoted retires.
-    let remaining = remaining_after_applied_additives(&session, applied_additive_count);
+    let remaining = document.remaining(applied_additive_count);
     save_session(workspace, &name, &remaining)?;
 
     Ok(ApplyOutcome {
@@ -470,7 +546,7 @@ pub fn apply_session(
 fn record_partial_apply_failure(
     workspace: &Path,
     name: &str,
-    session: &SandboxSession,
+    document: &SessionDocument,
     applied_additive_count: usize,
     apply_error: DomainError,
 ) -> DomainError {
@@ -478,7 +554,7 @@ fn record_partial_apply_failure(
         return apply_error;
     }
 
-    let remaining = remaining_after_applied_additives(session, applied_additive_count);
+    let remaining = document.remaining(applied_additive_count);
     match save_session(workspace, name, &remaining) {
         Ok(()) => DomainError::Storage {
             message: format!(
@@ -493,7 +569,7 @@ fn record_partial_apply_failure(
                 "Sandbox apply failed after {applied_additive_count} additive proposal(s) persisted; also failed to update the scratch session: {cleanup_error}. Original apply error: {apply_error}"
             ),
             repair: Some(
-                "Inspect <workspace>/.ee/sandbox and avoid retrying the same session until the persisted proposals are reconciled."
+                "Restore write access to <workspace>/.ee/sandbox and retry the same session using its saved proposal identities."
                     .to_owned(),
             ),
         },
@@ -667,6 +743,53 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_proposals_preserve_every_writer_in_the_same_session() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for ordinal in 0..8 {
+                let workspace = workspace.path();
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    propose_curate(workspace, &SandboxCurateArgs {
+                        retire: vec![format!("mem_{ordinal}")],
+                        session: None,
+                    }).expect("append proposal");
+                });
+            }
+        });
+        let stored = load_session(workspace.path(), "default").expect("complete session");
+        let mut ids = Vec::new();
+        for proposal in stored.proposals {
+            let SandboxProposal::Retire { memory_id } = proposal else {
+                panic!("unexpected proposal");
+            };
+            ids.push(memory_id);
+        }
+        ids.sort();
+        assert_eq!(ids, (0..8).map(|n| format!("mem_{n}")).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn unreadable_session_is_preserved_by_proposal_and_apply() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let path = SandboxSession::session_path(workspace.path(), "default");
+        std::fs::create_dir_all(path.parent().expect("session directory")).expect("mkdir");
+        let damaged = b"{\"proposals\":[";
+        std::fs::write(&path, damaged).expect("damaged fixture");
+        let result = propose_curate(workspace.path(), &SandboxCurateArgs {
+            retire: vec!["mem_a".to_owned()],
+            session: None,
+        });
+        assert!(matches!(result, Err(DomainError::Storage { .. })));
+        let result = apply_session(workspace.path(), &SandboxApplyArgs { session: None });
+        assert!(matches!(result, Err(DomainError::Storage { .. })));
+        assert_eq!(std::fs::read(path).expect("original session").as_slice(), damaged);
+        assert!(!workspace.path().join(".ee/ee.db").exists());
+    }
+
+    #[test]
     fn sandbox_import_admits_benign_evidence_and_command_warnings_without_db_mutation() {
         let workspace = tempfile::tempdir().expect("tempdir");
         for content in [
@@ -779,6 +902,52 @@ mod tests {
     }
 
     #[test]
+    fn replay_after_database_commit_returns_the_original_manual_and_imported_ids() {
+        let workspace = tempfile::tempdir().expect("tempdir");
+        let root = workspace.path();
+        initialize_workspace(root);
+        propose_remember(root, &SandboxRememberArgs {
+            content: "Check the release manifest before publishing.".to_owned(),
+            level: None,
+            kind: None,
+            session: None,
+        }).expect("manual proposal");
+        propose_import(root, &import_args("The reviewed manifest has three entries."))
+            .expect("import proposal");
+
+        // Capture exactly the durable scratch state that survives if the
+        // process dies between committing the memories and clearing the file.
+        let mut document = super::load_document(root, "default").expect("session");
+        let keys = document.prepare_apply_keys().expect("prepare identities");
+        assert_eq!(keys.len(), 2);
+        assert_ne!(keys[0], keys[1]);
+        super::save_session(root, "default", &document).expect("persist identities");
+        let path = SandboxSession::session_path(root, "default");
+        let bytes = std::fs::read(&path).expect("stored checkpoint");
+        let save = document.session.save(&path).expect_err("legacy save must preserve receipts");
+        assert_eq!(save.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&path).expect("unchanged checkpoint"), bytes);
+        let args = SandboxApplyArgs { session: None };
+        let first = apply_session(root, &args).expect("apply");
+        assert_eq!(first.persisted.len(), 2);
+
+        super::save_session(root, "default", &document).expect("simulate interrupted checkpoint");
+        // A later append retains both outstanding identities, even if it
+        // proposes identical content intentionally as a fresh occurrence.
+        propose_import(root, &import_args("The reviewed manifest has three entries."))
+            .expect("append while recovery is pending");
+        let second = apply_session(root, &args).expect("recover and apply");
+        assert_eq!(&second.persisted[..2], first.persisted.as_slice());
+        assert_eq!(second.persisted.len(), 3);
+        assert_ne!(second.persisted[1], second.persisted[2]);
+        let db = DbConnection::open_file_read_only(&root.join(".ee/ee.db")).expect("database");
+        let creations = db.list_audit_by_action(crate::db::audit_actions::MEMORY_CREATE, None)
+            .expect("creation audits");
+        assert_eq!(creations.len(), 3);
+        assert!(load_session(root, "default").expect("checkpoint").proposals.is_empty());
+    }
+
+    #[test]
     fn sandbox_apply_preflights_every_import_before_writing_and_preserves_denied_session() {
         let workspace = tempfile::tempdir().expect("tempdir");
         initialize_workspace(workspace.path());
@@ -838,7 +1007,7 @@ mod tests {
         )
         .expect("manual proposal");
         let secret = format!("ghp_{}", "Q".repeat(36));
-        let mut legacy_session = load_session(workspace.path(), "default");
+        let mut legacy_session = load_session(workspace.path(), "default").expect("valid sandbox session");
         legacy_session.proposals.push(SandboxProposal::Import {
             memory_id: "sandbox_mem_legacy".to_owned(),
             content: format!("Build succeeded; fixture credential label-{secret}."),
@@ -899,7 +1068,7 @@ mod tests {
             "sandbox_import_ingestion_security"
         );
         assert_eq!(details["ingestionSecurity"]["redacted"], true);
-        let session = load_session(workspace.path(), "default");
+        let session = load_session(workspace.path(), "default").expect("valid sandbox session");
         assert!(session.proposals.is_empty());
         assert!(!render_apply_json(&outcome).contains(&secret));
     }
@@ -1001,7 +1170,7 @@ mod tests {
             ]
         );
 
-        let stored = load_session(workspace.path(), "trim-retire");
+        let stored = load_session(workspace.path(), "trim-retire").expect("valid sandbox session");
         assert_eq!(stored.proposals, outcome.session.proposals);
     }
 
