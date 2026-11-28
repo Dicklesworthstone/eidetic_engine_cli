@@ -1491,6 +1491,6 @@ data:
     enabledFeatures: 5
     totalFeatures: 9
     unimplementedCapabilities: 2
-    availableCommands: 563
-    totalCommands: 564
+    availableCommands: 564
+    totalCommands: 565
 degraded[0]:
