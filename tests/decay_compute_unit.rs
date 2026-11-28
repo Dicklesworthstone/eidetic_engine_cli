@@ -76,6 +76,23 @@ fn default_half_lives_are_the_documented_learn_decay_defaults() {
     ] {
         assert_eq!(documented(key), value, "{key}");
     }
+
+    // "The half-lives" are the ones in the Memory Model level table, so hold
+    // its cells to the same defaults.
+    for cell in [
+        format!("| fastest ({}-day half-life) |", defaults.working),
+        format!(
+            "| medium ({} days for events, {} for failures) |",
+            defaults.episodic_event, defaults.episodic_failure
+        ),
+        format!("| slow ({} days) |", defaults.semantic_fact),
+        format!("| slowest ({} days) |", defaults.procedural_rule),
+    ] {
+        assert!(
+            readme.contains(&cell),
+            "README Memory Model table should carry the default half-life cell {cell:?}"
+        );
+    }
 }
 
 #[test]

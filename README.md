@@ -2273,9 +2273,12 @@ Each workspace has its own store. Commands that take `--workspace` read and writ
 
 The half-lives are the `[learn.decay]` defaults shown under Configuration. Decay
 maintenance applies the same rule at every level: a memory whose freshness ×
-confidence × utility falls below `demote_threshold` moves down one level
-(`procedural` -> `semantic` -> `episodic`), and below `forget_threshold` it is
-tombstoned. Contradiction does not drive decay.
+confidence × utility falls below `demote_threshold` is demoted, which halves its
+importance and moves it down one level (`procedural` -> `semantic` ->
+`episodic`; `episodic` and `working` keep their level), and below
+`forget_threshold` it is tombstoned. Contradiction has no decay path of its
+own: a `contradiction` outcome is harmful feedback, which lowers the memory's
+confidence, one factor of that product.
 
 Level changes are explicit lifecycle transitions, not silent rewrites. Automatic
 paths include workflow close (`working` -> `episodic`), curate apply for repeated
