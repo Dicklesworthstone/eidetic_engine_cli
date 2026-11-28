@@ -1295,6 +1295,26 @@ fn explicit_semantic_search_admits_only_compatible_published_global_vectors() {
     assert_global_lexical(&mismatched, "source_mode_fallback");
     assert_eq!(mismatched.source_mode_applied, SearchSourceMode::Hybrid);
     assert!(!mismatched.source_mode_fallback, "the workspace ran hybrid");
+    // README "the global lane loads no second model" (rfm-037, bd-1blfb).
+    // Offer the global store's workspace a model that matches its published
+    // 512-dimension vectors. The lane may score only with the request's
+    // producer, so the global hit must stay unscored by any model.
+    let second_model = crate::core::index::install_test_workspace_embedder(
+        &global.workspace,
+        EmbedderStack::from_parts(Arc::new(SemanticIdentityFixture::new(512)), None),
+    );
+    let offered = search(&options);
+    drop(second_model);
+    let hit = offered
+        .results
+        .iter()
+        .find(|hit| hit.doc_id == id)
+        .expect("global lexical hit with a second model available");
+    assert!(
+        hit.fast_score.is_none() && hit.quality_score.is_none(),
+        "the global lane scored with a model other than the request's producer"
+    );
+    assert_eq!(offered.source_mode_applied, SearchSourceMode::Hybrid);
     options.query = BODY.to_owned();
     assert!(
         search(&options)
