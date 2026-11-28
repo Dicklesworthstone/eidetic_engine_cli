@@ -1174,7 +1174,7 @@ the closed daemon hot-mode surface.
 | `daemon_warming` | warning | bd-reality-core-convergence-1azkt.79 — `ee.daemon.search` / `ee.daemon.context` refused a `failIfWarming` request in 1 RTT while startup search warm-up is still in flight |
 | `daemon_write_params_invalid` | medium | bd-oja31 / bd-nnheo — `ee.daemon.write` parameters failed strict decoding |
 
-#### Integrity / schema (17)
+#### Integrity / schema (18)
 | Code | Severity | Bead |
 |------|----------|------|
 | `shard_fanout_apply_plan_blocked` | high | bd-nnheo (classified); src/db/migrate.rs refuses the shard fan-out migration when the planner reports blockers |
@@ -1191,6 +1191,7 @@ the closed daemon hot-mode surface.
 | `integrity_reference_issues` | medium | bd-17c65.12.2 (L1) |
 | `integrity_schema_check_unavailable` | medium | bd-17c65.12.2 (L1) |
 | `integrity_schema_migration_required` | high | bd-17c65.12.5 (L4) |
+| `integrity_workspace_unresolved` | medium | 96a385161 (no bead) — an explicit `--database` has no binding for the addressed workspace |
 | `stale_schema_version` | high | bd-17c65.12.5 (L4) |
 | `strict_mode_no_salt_file` | critical | bd-17c65.13.6 (M5) |
 | `tampered_hash` | critical | bd-17c65.13.6 (M5) |

@@ -1315,6 +1315,17 @@ run_fixture_scenario() {
                 --workspace "$bad_integrity_workspace" \
                 --json 2>/dev/null || true)
             ;;
+        integrity_workspace_unresolved)
+            local bound_integrity_workspace unbound_integrity_workspace
+            bound_integrity_workspace="$EPIC_WORKSPACE/j6-integrity-bound"
+            unbound_integrity_workspace="$EPIC_WORKSPACE/j6-integrity-unbound"
+            ee_global init --workspace "$bound_integrity_workspace" --json >/dev/null
+            mkdir -p "$unbound_integrity_workspace"
+            SCENARIO_OUTPUT=$(ee_global diag integrity \
+                --workspace "$unbound_integrity_workspace" \
+                --database "$bound_integrity_workspace/.ee/ee.db" \
+                --json 2>/dev/null || true)
+            ;;
         graph_snapshot_missing)
             local missing_graph_workspace
             missing_graph_workspace="$EPIC_WORKSPACE/j6-graph-snapshot-missing"
