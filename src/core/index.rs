@@ -12734,7 +12734,8 @@ pub(crate) fn admitted_index_matches_fast_embedder(
         stored_semantic_identity(&metadata),
         Some((embedder.id(), dimension)),
     )
-    .is_none() && verify_vector_producer(&index, &selected, "fast").is_ok())
+    .is_none()
+        && verify_vector_producer(&index, &selected, "fast").is_ok())
 }
 
 fn verify_index_vector_producers(
@@ -18439,8 +18440,14 @@ mod tests {
             index_dir: Some(index_dir.clone()),
         };
         let before = index_regular_file_snapshot(&index_dir)?;
-        assert!(admitted_index_matches_fast_embedder(&index_dir, original.fast())?);
-        assert!(!admitted_index_matches_fast_embedder(&index_dir, changed.fast())?);
+        assert!(admitted_index_matches_fast_embedder(
+            &index_dir,
+            original.fast()
+        )?);
+        assert!(!admitted_index_matches_fast_embedder(
+            &index_dir,
+            changed.fast()
+        )?);
         {
             let _selection =
                 install_test_workspace_embedder(&fixture.workspace_id, original.clone());

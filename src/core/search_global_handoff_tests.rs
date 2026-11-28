@@ -1116,7 +1116,10 @@ fn explicit_semantic_search_admits_only_compatible_published_global_vectors() {
         assert!(hit.fast_score.is_none() && hit.quality_score.is_none());
         assert!(report.degraded.iter().any(|entry| entry.code == reason));
         assert!(
-            !report.degraded.iter().any(|entry| entry.code == "global_index_unavailable")
+            !report
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "global_index_unavailable")
         );
     };
     assert_global_withheld(&search(&options));
@@ -1211,10 +1214,18 @@ fn explicit_semantic_search_admits_only_compatible_published_global_vectors() {
     assert!(recovered.hits.iter().any(|hit| {
         hit.doc_id == id && hit.lexical_score.is_some() && hit.fast_score.is_none()
     }));
-    assert!(degraded.iter().any(|entry| entry.code == "source_mode_fallback"));
+    assert!(
+        degraded
+            .iter()
+            .any(|entry| entry.code == "source_mode_fallback")
+    );
     let (refused, degraded) = run_global(true);
     assert!(refused.applied.is_none() && refused.hits.is_empty());
-    assert!(degraded.iter().any(|entry| entry.code == "global_index_unavailable"));
+    assert!(
+        degraded
+            .iter()
+            .any(|entry| entry.code == "global_index_unavailable")
+    );
 
     options.query = "cobalt -absentterm".to_owned();
     assert!(search(&options).results.iter().any(|hit| hit.doc_id == id));

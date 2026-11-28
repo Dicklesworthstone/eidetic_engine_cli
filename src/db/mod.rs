@@ -63979,7 +63979,14 @@ UPDATE memories
         let signals = db.list_sprt_source_signals(owner, "source-A")?;
         assert_eq!(
             signals,
-            ["positive", "helpful", "harmful", "neutral", "confirmation", "contradiction"]
+            [
+                "positive",
+                "helpful",
+                "harmful",
+                "neutral",
+                "confirmation",
+                "contradiction"
+            ]
         );
         let mut historical: Vec<_> = db
             .list_feedback_events(owner)?

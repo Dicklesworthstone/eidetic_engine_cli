@@ -12122,7 +12122,9 @@ async fn run_search_inner_with_performance(
                 _ => source_mode,
             };
             let embed_backend = if empty_generation
-                && global_run.applied.is_some_and(SearchSourceMode::uses_embeddings)
+                && global_run
+                    .applied
+                    .is_some_and(SearchSourceMode::uses_embeddings)
             {
                 EmbedBackend::NeuralLocal
             } else {

@@ -4246,7 +4246,9 @@ fn sprt_quarantine_decision_preview(
     let signals = connection
         .list_sprt_source_signals(workspace_id, source_id)
         .map_err(|error| DomainError::Storage {
-            message: format!("Failed to inspect source feedback history for SPRT quarantine: {error}"),
+            message: format!(
+                "Failed to inspect source feedback history for SPRT quarantine: {error}"
+            ),
             repair: Some("ee doctor".to_owned()),
         })?;
     let observations = signals

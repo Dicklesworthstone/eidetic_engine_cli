@@ -2028,7 +2028,11 @@ impl IntegrityDiagnosticsReport {
         let connection = match opened {
             Ok(connection) => connection,
             Err((message, repair)) => {
-                checks.push(IntegrityDiagnosticCheck::error("database_open", message, repair));
+                checks.push(IntegrityDiagnosticCheck::error(
+                    "database_open",
+                    message,
+                    repair,
+                ));
                 degraded.push(IntegrityDiagnosticDegradation {
                     code: "integrity_database_open_failed",
                     severity: "high",
@@ -2155,7 +2159,8 @@ impl IntegrityDiagnosticsReport {
             let workspace_id = match binding {
                 Ok(id) => id,
                 Err(message) => {
-                    let repair = Some("Pass --workspace for a workspace registered in this database.");
+                    let repair =
+                        Some("Pass --workspace for a workspace registered in this database.");
                     checks.push(IntegrityDiagnosticCheck::warning(
                         "workspace_binding",
                         message.clone(),
@@ -2173,14 +2178,20 @@ impl IntegrityDiagnosticsReport {
                             dry_run: options.dry_run,
                             memory_id: INTEGRITY_CANARY_MEMORY_ID,
                             status: IntegrityCanaryStatus::Skipped,
-                            message: "Canary skipped because its workspace could not be resolved.".to_owned(),
+                            message: "Canary skipped because its workspace could not be resolved."
+                                .to_owned(),
                             repair,
                         }
                     } else {
                         IntegrityCanaryReport::not_requested()
                     };
                     return Self::finalize(
-                        options, database_path, checks, provenance_sample, canary, degraded,
+                        options,
+                        database_path,
+                        checks,
+                        provenance_sample,
+                        canary,
+                        degraded,
                     );
                 }
             };
@@ -2428,7 +2439,8 @@ fn maybe_create_canary(
             dry_run: options.dry_run,
             memory_id: INTEGRITY_CANARY_MEMORY_ID,
             status: IntegrityCanaryStatus::Failed,
-            message: "The store's existing integrity canary belongs to another workspace.".to_owned(),
+            message: "The store's existing integrity canary belongs to another workspace."
+                .to_owned(),
             repair: None,
         },
         Ok(existing) if options.dry_run => IntegrityCanaryReport {
@@ -7611,9 +7623,16 @@ mod tests {
         )?;
 
         let second = IntegrityDiagnosticsReport::gather(&options);
-        ensure(first.workspace_id.as_str(), TEST_WORKSPACE_ID, "resolved canary owner")?;
         ensure(
-            second.provenance_sample.as_ref().map(|sample| sample.checked_count),
+            first.workspace_id.as_str(),
+            TEST_WORKSPACE_ID,
+            "resolved canary owner",
+        )?;
+        ensure(
+            second
+                .provenance_sample
+                .as_ref()
+                .map(|sample| sample.checked_count),
             Some(1),
             "second run samples the canary in the addressed workspace",
         )?;
@@ -7847,7 +7866,10 @@ mod tests {
             "reference issues must not report an ok integrity status",
         )?;
         ensure(
-            report.provenance_sample.as_ref().map(|sample| sample.checked_count),
+            report
+                .provenance_sample
+                .as_ref()
+                .map(|sample| sample.checked_count),
             Some(1),
             "the shared store samples only the addressed workspace",
         )?;
@@ -7859,8 +7881,16 @@ mod tests {
             create_canary: true,
             dry_run: false,
         });
-        ensure(unmatched.provenance_sample.is_none(), true, "no unscoped sample")?;
-        ensure(unmatched.canary.status, IntegrityCanaryStatus::Skipped, "no unscoped write")?;
+        ensure(
+            unmatched.provenance_sample.is_none(),
+            true,
+            "no unscoped sample",
+        )?;
+        ensure(
+            unmatched.canary.status,
+            IntegrityCanaryStatus::Skipped,
+            "no unscoped write",
+        )?;
         let reference_check = report
             .checks
             .iter()

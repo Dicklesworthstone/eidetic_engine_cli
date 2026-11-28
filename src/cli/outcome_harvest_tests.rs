@@ -836,7 +836,11 @@ fn trace_never_creates_a_missing_custom_database() -> TestResult {
         "--database",
         database.to_str().ok_or("non-UTF-8 database")?,
     ]);
-    assert_eq!(exit, ProcessExitCode::WorkspaceStoreMissing, "{stdout}\n{stderr}");
+    assert_eq!(
+        exit,
+        ProcessExitCode::WorkspaceStoreMissing,
+        "{stdout}\n{stderr}"
+    );
     assert!(!database.exists());
     Ok(())
 }

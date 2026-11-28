@@ -351,18 +351,14 @@ pub(crate) fn read_session_document<T: serde::de::DeserializeOwned + Default>(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
-pub(crate) fn write_session_document(
-    path: &Path,
-    value: &impl Serialize,
-) -> std::io::Result<()> {
+pub(crate) fn write_session_document(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     let parent = path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer_pretty(staged.as_file_mut(), value)
-        .map_err(std::io::Error::other)?;
+    serde_json::to_writer_pretty(staged.as_file_mut(), value).map_err(std::io::Error::other)?;
     staged.as_file().sync_all()?;
     staged.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]

@@ -160,7 +160,10 @@ impl SessionDocument {
             .count();
         let invalid = || DomainError::Storage {
             message: "Sandbox apply checkpoint contains invalid proposal identities.".to_owned(),
-            repair: Some("Inspect the session and restore a consistent checkpoint before retrying.".to_owned()),
+            repair: Some(
+                "Inspect the session and restore a consistent checkpoint before retrying."
+                    .to_owned(),
+            ),
         };
         if self.apply_keys.len() > count {
             return Err(invalid());
@@ -195,31 +198,38 @@ fn load_session(workspace: &Path, name: &str) -> Result<SandboxSession, DomainEr
 }
 
 fn load_document(workspace: &Path, name: &str) -> Result<SessionDocument, DomainError> {
-    crate::core::sandbox::read_session_document(&SandboxSession::session_path(workspace, name)).map_err(|error| {
-        DomainError::Storage {
+    crate::core::sandbox::read_session_document(&SandboxSession::session_path(workspace, name))
+        .map_err(|error| DomainError::Storage {
             message: format!("Cannot read sandbox session `{name}`: {error}"),
             repair: Some(format!("Inspect .ee/sandbox/{name}.json before retrying.")),
-        }
-    })
+        })
 }
 
 /// Hold a stable sidecar inode across load, mutation and atomic replacement.
 /// Applying proposals takes the same lock through the durable writes and the
 /// final checkpoint. Readers only need the atomically published JSON.
 fn lock_session(workspace: &Path, name: &str) -> Result<std::fs::File, DomainError> {
-    crate::core::sandbox::lock_session_file(&SandboxSession::session_path(workspace, name))
-        .map_err(|error| DomainError::Storage {
+    crate::core::sandbox::lock_session_file(&SandboxSession::session_path(workspace, name)).map_err(
+        |error| DomainError::Storage {
             message: format!("Cannot lock sandbox session `{name}`: {error}"),
             repair: Some("Check that <workspace>/.ee/sandbox is writable.".to_owned()),
-        })
+        },
+    )
 }
 
-fn save_session(workspace: &Path, name: &str, document: &SessionDocument) -> Result<(), DomainError> {
-    crate::core::sandbox::write_session_document(&SandboxSession::session_path(workspace, name), document)
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to persist sandbox session `{name}`: {error}"),
-            repair: Some("Check that <workspace>/.ee/sandbox is writable.".to_owned()),
-        })
+fn save_session(
+    workspace: &Path,
+    name: &str,
+    document: &SessionDocument,
+) -> Result<(), DomainError> {
+    crate::core::sandbox::write_session_document(
+        &SandboxSession::session_path(workspace, name),
+        document,
+    )
+    .map_err(|error| DomainError::Storage {
+        message: format!("Failed to persist sandbox session `{name}`: {error}"),
+        repair: Some("Check that <workspace>/.ee/sandbox is writable.".to_owned()),
+    })
 }
 
 /// `ee sandbox remember` — append a synthetic-memory proposal (no durable write).
@@ -407,11 +417,12 @@ fn baseline_memories(workspace: &Path) -> Result<Vec<(String, String)>, DomainEr
     if !database_path.exists() {
         return Ok(Vec::new());
     }
-    let connection =
-        DbConnection::open_file_read_only(&database_path).map_err(|error| DomainError::Storage {
+    let connection = DbConnection::open_file_read_only(&database_path).map_err(|error| {
+        DomainError::Storage {
             message: format!("Failed to open workspace database: {error}"),
             repair: Some("ee doctor --workspace . --json".to_owned()),
-        })?;
+        }
+    })?;
     let canonical = workspace
         .canonicalize()
         .unwrap_or_else(|_| workspace.to_path_buf());
@@ -752,10 +763,14 @@ mod tests {
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    propose_curate(workspace, &SandboxCurateArgs {
-                        retire: vec![format!("mem_{ordinal}")],
-                        session: None,
-                    }).expect("append proposal");
+                    propose_curate(
+                        workspace,
+                        &SandboxCurateArgs {
+                            retire: vec![format!("mem_{ordinal}")],
+                            session: None,
+                        },
+                    )
+                    .expect("append proposal");
                 });
             }
         });
@@ -778,14 +793,20 @@ mod tests {
         std::fs::create_dir_all(path.parent().expect("session directory")).expect("mkdir");
         let damaged = b"{\"proposals\":[";
         std::fs::write(&path, damaged).expect("damaged fixture");
-        let result = propose_curate(workspace.path(), &SandboxCurateArgs {
-            retire: vec!["mem_a".to_owned()],
-            session: None,
-        });
+        let result = propose_curate(
+            workspace.path(),
+            &SandboxCurateArgs {
+                retire: vec!["mem_a".to_owned()],
+                session: None,
+            },
+        );
         assert!(matches!(result, Err(DomainError::Storage { .. })));
         let result = apply_session(workspace.path(), &SandboxApplyArgs { session: None });
         assert!(matches!(result, Err(DomainError::Storage { .. })));
-        assert_eq!(std::fs::read(path).expect("original session").as_slice(), damaged);
+        assert_eq!(
+            std::fs::read(path).expect("original session").as_slice(),
+            damaged
+        );
         assert!(!workspace.path().join(".ee/ee.db").exists());
     }
 
@@ -906,14 +927,21 @@ mod tests {
         let workspace = tempfile::tempdir().expect("tempdir");
         let root = workspace.path();
         initialize_workspace(root);
-        propose_remember(root, &SandboxRememberArgs {
-            content: "Check the release manifest before publishing.".to_owned(),
-            level: None,
-            kind: None,
-            session: None,
-        }).expect("manual proposal");
-        propose_import(root, &import_args("The reviewed manifest has three entries."))
-            .expect("import proposal");
+        propose_remember(
+            root,
+            &SandboxRememberArgs {
+                content: "Check the release manifest before publishing.".to_owned(),
+                level: None,
+                kind: None,
+                session: None,
+            },
+        )
+        .expect("manual proposal");
+        propose_import(
+            root,
+            &import_args("The reviewed manifest has three entries."),
+        )
+        .expect("import proposal");
 
         // Capture exactly the durable scratch state that survives if the
         // process dies between committing the memories and clearing the file.
@@ -924,7 +952,10 @@ mod tests {
         super::save_session(root, "default", &document).expect("persist identities");
         let path = SandboxSession::session_path(root, "default");
         let bytes = std::fs::read(&path).expect("stored checkpoint");
-        let save = document.session.save(&path).expect_err("legacy save must preserve receipts");
+        let save = document
+            .session
+            .save(&path)
+            .expect_err("legacy save must preserve receipts");
         assert_eq!(save.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(std::fs::read(&path).expect("unchanged checkpoint"), bytes);
         let args = SandboxApplyArgs { session: None };
@@ -934,17 +965,26 @@ mod tests {
         super::save_session(root, "default", &document).expect("simulate interrupted checkpoint");
         // A later append retains both outstanding identities, even if it
         // proposes identical content intentionally as a fresh occurrence.
-        propose_import(root, &import_args("The reviewed manifest has three entries."))
-            .expect("append while recovery is pending");
+        propose_import(
+            root,
+            &import_args("The reviewed manifest has three entries."),
+        )
+        .expect("append while recovery is pending");
         let second = apply_session(root, &args).expect("recover and apply");
         assert_eq!(&second.persisted[..2], first.persisted.as_slice());
         assert_eq!(second.persisted.len(), 3);
         assert_ne!(second.persisted[1], second.persisted[2]);
         let db = DbConnection::open_file_read_only(&root.join(".ee/ee.db")).expect("database");
-        let creations = db.list_audit_by_action(crate::db::audit_actions::MEMORY_CREATE, None)
+        let creations = db
+            .list_audit_by_action(crate::db::audit_actions::MEMORY_CREATE, None)
             .expect("creation audits");
         assert_eq!(creations.len(), 3);
-        assert!(load_session(root, "default").expect("checkpoint").proposals.is_empty());
+        assert!(
+            load_session(root, "default")
+                .expect("checkpoint")
+                .proposals
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1007,7 +1047,8 @@ mod tests {
         )
         .expect("manual proposal");
         let secret = format!("ghp_{}", "Q".repeat(36));
-        let mut legacy_session = load_session(workspace.path(), "default").expect("valid sandbox session");
+        let mut legacy_session =
+            load_session(workspace.path(), "default").expect("valid sandbox session");
         legacy_session.proposals.push(SandboxProposal::Import {
             memory_id: "sandbox_mem_legacy".to_owned(),
             content: format!("Build succeeded; fixture credential label-{secret}."),
