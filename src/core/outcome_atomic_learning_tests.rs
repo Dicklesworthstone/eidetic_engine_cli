@@ -2630,10 +2630,24 @@ fn quarantine_release_rechecks_memory_workspace_and_liveness_before_learning() {
         let memory = fixture.db.get_memory(MEMORY).unwrap();
         let prior = fixture.posterior();
         let audits = fixture.audit_count();
-        assert!(matches!(
-            review_feedback_quarantine(&fixture.release_options(&quarantine_id)),
-            Err(DomainError::Storage { .. })
-        ));
+        // Since 0526a47e8 a release returns the admission recheck's own error.
+        // A memory moved to another workspace fails that recheck as a policy
+        // denial. A tombstoned memory passes it and is refused by the learning
+        // step's liveness check, which is still a storage error.
+        let refused = review_feedback_quarantine(&fixture.release_options(&quarantine_id));
+        if tombstone {
+            assert!(
+                matches!(refused, Err(DomainError::Storage { .. })),
+                "{:?}",
+                refused.as_ref().err()
+            );
+        } else {
+            assert!(
+                matches!(refused, Err(DomainError::PolicyDenied { .. })),
+                "{:?}",
+                refused.as_ref().err()
+            );
+        }
         assert_eq!(fixture.posterior(), prior);
         assert_eq!(fixture.db.get_memory(MEMORY).unwrap(), memory);
         assert_eq!(
