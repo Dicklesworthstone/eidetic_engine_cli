@@ -2833,6 +2833,9 @@ pub fn review_feedback_quarantine(
         if row.status == "released" && !options.reject && !options.dry_run {
             complete_released_feedback_proposal(&connection, &row, options.actor, &mut report);
         }
+        if row.status == "rejected" && options.reject && !options.dry_run {
+            complete_rejected_feedback_proposal(&connection, &row, options.actor, &mut report);
+        }
         return Ok(report);
     }
     if row.is_write_immune_hold() {
@@ -2864,11 +2867,9 @@ pub fn review_feedback_quarantine(
 
     if options.reject {
         let summary = reject_feedback_quarantine_audited(&connection, &row, options.actor)?;
-        return Ok(outcome_quarantine_review_report(
-            &prepared,
-            &quarantine_id,
-            summary,
-        ));
+        let mut report = outcome_quarantine_review_report(&prepared, &quarantine_id, summary);
+        complete_rejected_feedback_proposal(&connection, &row, options.actor, &mut report);
+        return Ok(report);
     }
 
     let (event_id, feedback_input) = quarantined_feedback_event(&row, None)?;
@@ -2922,6 +2923,51 @@ fn complete_released_feedback_proposal(
             &row.workspace_id,
             &row.target_id,
             event_id,
+            actor,
+            &mut OutcomeIdSource::Ambient,
+        )
+    })();
+    match proposed {
+        Ok(Some(entry)) => report.degraded.push(entry),
+        Ok(None) => {}
+        Err(error) => report
+            .degraded
+            .push(anti_pattern_proposal_failed_degradation(&error)),
+    }
+}
+
+// A pending hold defers the memory's anti-pattern proposal (0a41622a9), and
+// release completes it above. Rejecting the hold discards its event, so a
+// quorum the accepted events already reach is proposed now, not when an
+// unrelated harmful event next arrives. The proposer rechecks quorum and any
+// remaining pending hold in its own writer snapshot. The trigger it records is
+// the latest accepted harmful event, the one that would otherwise have
+// completed the quorum.
+fn complete_rejected_feedback_proposal(
+    connection: &DbConnection,
+    row: &StoredFeedbackQuarantine,
+    actor: Option<&str>,
+    report: &mut OutcomeQuarantineReviewReport,
+) {
+    if row.target_type != "memory" || row.is_write_immune_hold() {
+        return;
+    }
+    let proposed = (|| {
+        let events = connection
+            .list_feedback_events_for_target("memory", &row.target_id)
+            .map_err(anti_pattern_feedback_storage_error)?;
+        let evidence = anti_pattern_feedback(&events, &row.workspace_id, &row.target_id);
+        if !evidence.has_quorum() {
+            return Ok(None);
+        }
+        let Some(trigger) = evidence.harmful_events.last().map(|event| event.id.clone()) else {
+            return Ok(None);
+        };
+        maybe_propose_anti_pattern_candidate(
+            connection,
+            &row.workspace_id,
+            &row.target_id,
+            &trigger,
             actor,
             &mut OutcomeIdSource::Ambient,
         )
@@ -10263,9 +10309,10 @@ mod tests {
                 .all(|entry| entry.code != ANTI_PATTERN_PROPOSED_CODE)
         );
         assert!(!candidate_exists()?);
-        // Rejecting the hold discards the held event; the next accepted,
-        // independent event completes the proposal without it.
-        review_feedback_quarantine(&OutcomeQuarantineReviewOptions {
+        // Rejecting the hold discards the held event. The accepted events
+        // already reach quorum without it, so the review itself completes the
+        // deferred proposal rather than leaving it for the next harmful event.
+        let review = review_feedback_quarantine(&OutcomeQuarantineReviewOptions {
             workspace_path: dir.path(),
             database_path: Some(&database),
             quarantine_id: &quarantine_id,
@@ -10274,13 +10321,20 @@ mod tests {
             dry_run: false,
         })
         .map_err(|error| error.message())?;
+        assert!(
+            review
+                .degraded
+                .iter()
+                .any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE)
+        );
+        // A later independent event finds the proposal already made.
         let report = record_outcome(&anti_pattern_outcome_options(&database, 815, "source-d"))
             .map_err(|error| error.message())?;
         assert!(
             report
                 .degraded
                 .iter()
-                .any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE)
+                .all(|entry| entry.code != ANTI_PATTERN_PROPOSED_CODE)
         );
         let candidate = connection
             .get_curation_candidate(OUTCOME_TEST_WORKSPACE_ID, &id)
