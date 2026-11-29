@@ -19820,5 +19820,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:6479d494bb8a08077984cbe126d594a24102a0c83eb28065057d8e7eb02476c2 -->
-<!-- degraded-codes-fingerprint body=sha256:61c3ec564ac5ada948dc4672201a2aa0debe5da79d61fa3887f07bd83ce90b37 -->
+<!-- degraded-codes-fingerprint inputs=sha256:2c618ca663fa6d8ddb78e98f7f0b092e7dda63032783657bdc589b898402ea04 -->
+<!-- degraded-codes-fingerprint body=sha256:2d4b575077812a260251bade000abb82d01ae03767543bbdd39c4a4bd3a60b5e -->
