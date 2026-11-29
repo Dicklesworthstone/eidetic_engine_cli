@@ -597,6 +597,68 @@ fn remember_near_duplicates_from_embed_dedup_decision(
     })
 }
 
+fn recheck_remember_advisory_review(
+    connection: &DbConnection,
+    workspace_id: &str,
+    memory_id: &str,
+    near_duplicates: &mut Vec<RememberNearDuplicate>,
+    suggested_links: &mut Vec<RememberSuggestedLink>,
+    suggested_link_status: &mut String,
+    suggested_link_degradations: &mut Vec<RememberSuggestedLinkDegradation>,
+) {
+    if near_duplicates.is_empty() && suggested_links.is_empty() {
+        return;
+    }
+
+    // Review can change after candidate selection and primary persistence.
+    // Recheck advisory eligibility at report time; actual stored link effects
+    // remain in auto_links even if their targets have since entered review.
+    let candidates = std::iter::once(memory_id)
+        .chain(
+            near_duplicates
+                .iter()
+                .map(|candidate| candidate.memory_id.as_str()),
+        )
+        .chain(
+            suggested_links
+                .iter()
+                .map(|link| link.target_memory_id.as_str()),
+        )
+        .collect::<Vec<_>>();
+    match connection.pending_memory_review_ids(workspace_id, &candidates) {
+        Ok(held) => {
+            if held.contains(memory_id) {
+                near_duplicates.clear();
+                suggested_links.clear();
+            } else {
+                near_duplicates.retain(|candidate| !held.contains(&candidate.memory_id));
+                suggested_links.retain(|link| !held.contains(&link.target_memory_id));
+            }
+            if suggested_links.is_empty() && suggested_link_status.as_str() == "ready" {
+                *suggested_link_status = "no_candidates".to_owned();
+            }
+        }
+        Err(error) => {
+            near_duplicates.clear();
+            suggested_links.clear();
+            *suggested_link_status = "degraded".to_owned();
+            if !suggested_link_degradations
+                .iter()
+                .any(|entry| entry.code == "remember_link_suggestion_failed")
+            {
+                suggested_link_degradations.push(RememberSuggestedLinkDegradation {
+                    code: "remember_link_suggestion_failed".to_owned(),
+                    severity: "low".to_owned(),
+                    message: format!(
+                        "Remembered the memory, but could not verify review status for its advisory candidates: {error}"
+                    ),
+                    repair: "Run `ee doctor --json` and inspect memory review authority.".to_owned(),
+                });
+            }
+        }
+    }
+}
+
 /// A staged adjacent-memory suggestion returned from `ee remember`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RememberSuggestedLink {
@@ -1970,7 +2032,8 @@ fn remember_memory_outcome_inner_with_store_and_batch_session(
         &embed_dedup_probe,
         is_batch_session.then_some(session),
     )?;
-    let near_duplicates = remember_near_duplicates_from_embed_dedup_decision(&embed_dedup_decision);
+    let mut near_duplicates =
+        remember_near_duplicates_from_embed_dedup_decision(&embed_dedup_decision);
     let embed_dedup_link_id = embed_dedup_decision
         .link
         .as_ref()
@@ -2070,7 +2133,7 @@ fn remember_memory_outcome_inner_with_store_and_batch_session(
             ),
         };
 
-    let (mut suggested_links, mut suggested_link_status, suggested_link_degradations) =
+    let (mut suggested_links, mut suggested_link_status, mut suggested_link_degradations) =
         match suggest_links_for_remember_with_batch_session(
             &connection,
             &prepared.workspace_id,
@@ -2235,6 +2298,15 @@ fn remember_memory_outcome_inner_with_store_and_batch_session(
             repair: Some("ee doctor --json".to_owned()),
         })?
         .map(|memory| memory.created_at);
+    recheck_remember_advisory_review(
+        &connection,
+        &prepared.workspace_id,
+        &memory_id,
+        &mut near_duplicates,
+        &mut suggested_links,
+        &mut suggested_link_status,
+        &mut suggested_link_degradations,
+    );
     let report = RememberMemoryReport {
         version: env!("CARGO_PKG_VERSION"),
         memory_id: prepared.memory_id,
@@ -5482,7 +5554,16 @@ fn record_remembered_memory_in_txn(
     if let Some(family) = attempt_family {
         connection.set_memory_attempt_family(memory_id, family)?;
     }
-    if let (Some(link), Some(link_id)) = (embed_dedup_decision.link.as_ref(), embed_dedup_link_id) {
+    if write_immune_hold.is_none()
+        && let (Some(link), Some(link_id)) =
+            (embed_dedup_decision.link.as_ref(), embed_dedup_link_id)
+        && connection
+            .pending_memory_review_ids(
+                &memory_input.workspace_id,
+                &[memory_id, link.target_memory_id.as_str()],
+            )?
+            .is_empty()
+    {
         connection.insert_memory_link(
             link_id,
             &CreateMemoryLinkInput {
@@ -5867,7 +5948,7 @@ fn finish_remember_memory_after_primary_commit(
         memory_input,
         producer,
         policy_bypass,
-        near_duplicates,
+        mut near_duplicates,
         defer_index_processing,
         auto_link,
         propose_candidates,
@@ -5917,7 +5998,7 @@ fn finish_remember_memory_after_primary_commit(
             ),
         };
 
-    let (mut suggested_links, mut suggested_link_status, suggested_link_degradations) =
+    let (mut suggested_links, mut suggested_link_status, mut suggested_link_degradations) =
         match suggest_links_for_remember(
             connection,
             &prepared.workspace_id,
@@ -6071,6 +6152,15 @@ fn finish_remember_memory_after_primary_commit(
             repair: Some("ee doctor --json".to_owned()),
         })?
         .map(|memory| memory.created_at);
+    recheck_remember_advisory_review(
+        connection,
+        &prepared.workspace_id,
+        &memory_id,
+        &mut near_duplicates,
+        &mut suggested_links,
+        &mut suggested_link_status,
+        &mut suggested_link_degradations,
+    );
     Ok(RememberMemoryReport {
         version: env!("CARGO_PKG_VERSION"),
         memory_id: prepared.memory_id,
@@ -6193,7 +6283,7 @@ fn remember_embed_dedup_decision_from_probe_with_batch_session(
     };
 
     let started = Instant::now();
-    let candidates = if let Some(session) = batch_session {
+    let mut candidates = if let Some(session) = batch_session {
         if session.simhash_entries.borrow().is_none() {
             let loaded = connection
                 .list_workspace_memory_simhashes(&memory_input.workspace_id)
@@ -6226,6 +6316,19 @@ fn remember_embed_dedup_decision_from_probe_with_batch_session(
                 repair: Some("Run `ee doctor --json` and inspect the memories table.".to_owned()),
             })?
     };
+    let held = connection
+        .pending_memory_review_ids(
+            &memory_input.workspace_id,
+            &candidates
+                .iter()
+                .map(|candidate| candidate.memory_id.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to verify embed-dedup review status: {error}"),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+    candidates.retain(|candidate| !held.contains(&candidate.memory_id));
     if candidates.is_empty() {
         trace_remember_embed_dedup_decision(
             &memory_input.workspace_id,
@@ -6691,9 +6794,26 @@ fn create_auto_links_for_remember(
             message: format!("Failed to query workflow memories for auto-linking: {error}"),
             repair: Some("ee doctor".to_owned()),
         })?;
+    let held = connection
+        .pending_memory_review_ids(
+            workspace_id,
+            &std::iter::once(memory_id)
+                .chain(candidates.iter().map(|candidate| candidate.id.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to verify workflow auto-link review status: {error}"),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+    if held.contains(memory_id) {
+        return Ok(Vec::new());
+    }
     let mut auto_links = Vec::new();
 
     for candidate in candidates {
+        if held.contains(&candidate.id) {
+            continue;
+        }
         let exists = connection
             .memory_link_exists_between(memory_id, &candidate.id)
             .map_err(|error| DomainError::Storage {
@@ -6742,8 +6862,14 @@ fn create_auto_links_for_remember(
         })
         .to_string();
 
-        connection
+        let created = connection
             .with_transaction(|| {
+                if !connection
+                    .pending_memory_review_ids(workspace_id, &[memory_id, &candidate.id])?
+                    .is_empty()
+                {
+                    return Ok(false);
+                }
                 connection.insert_memory_link(&link_id, &input)?;
                 connection.insert_audit(
                     &audit_id,
@@ -6755,12 +6881,16 @@ fn create_auto_links_for_remember(
                         target_id: Some(link_id.clone()),
                         details: Some(audit_details.clone()),
                     },
-                )
+                )?;
+                Ok(true)
             })
             .map_err(|error| DomainError::Storage {
                 message: format!("Failed to create workflow auto-link: {error}"),
                 repair: Some("ee doctor".to_owned()),
             })?;
+        if !created {
+            continue;
+        }
 
         auto_links.push(RememberAutoLink {
             link_id,
@@ -6797,6 +6927,20 @@ fn persist_high_confidence_cotag_links(
         return Ok(Vec::new());
     }
 
+    let held = connection
+        .pending_memory_review_ids(
+            workspace_id,
+            &std::iter::once(memory_id)
+                .chain(suggested.iter().map(|link| link.target_memory_id.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to verify co-tag auto-link review status: {error}"),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+    if held.contains(memory_id) {
+        return Ok(Vec::new());
+    }
     let mut created = Vec::new();
     for link in suggested {
         if created.len() >= REMEMBER_AUTO_COTAG_LINK_LIMIT {
@@ -6804,6 +6948,7 @@ fn persist_high_confidence_cotag_links(
         }
         if link.score < REMEMBER_AUTO_COTAG_LINK_MIN_SCORE
             || existing_auto_link_targets.contains(&link.target_memory_id)
+            || held.contains(&link.target_memory_id)
         {
             continue;
         }
@@ -6863,8 +7008,17 @@ fn persist_high_confidence_cotag_links(
         })
         .to_string();
 
-        connection
+        let persisted = connection
             .with_transaction(|| {
+                if !connection
+                    .pending_memory_review_ids(
+                        workspace_id,
+                        &[memory_id, link.target_memory_id.as_str()],
+                    )?
+                    .is_empty()
+                {
+                    return Ok(false);
+                }
                 connection.insert_memory_link(&link_id, &input)?;
                 connection.insert_audit(
                     &audit_id,
@@ -6876,12 +7030,16 @@ fn persist_high_confidence_cotag_links(
                         target_id: Some(link_id.clone()),
                         details: Some(audit_details.clone()),
                     },
-                )
+                )?;
+                Ok(true)
             })
             .map_err(|error| DomainError::Storage {
                 message: format!("Failed to create co-tag auto-link: {error}"),
                 repair: Some("ee doctor".to_owned()),
             })?;
+        if !persisted {
+            continue;
+        }
 
         created.push(RememberAutoLink {
             link_id,
@@ -7802,13 +7960,27 @@ fn suggest_links_for_remember_with_batch_session(
         }
     }
 
+    let pending_review_ids = |candidate_ids: &[String]| {
+        connection
+            .pending_memory_review_ids(
+                workspace_id,
+                &std::iter::once(memory_id)
+                    .chain(candidate_ids.iter().map(String::as_str))
+                    .collect::<Vec<_>>(),
+            )
+            .map_err(|error| DomainError::Storage {
+                message: format!("Failed to verify link suggestion review status: {error}"),
+                repair: Some("ee doctor --json".to_owned()),
+            })
+    };
     let single_tag_fast_path = tags.len() == 1;
     let mut matches: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for tag in tags {
         let fast_limit = REMEMBER_SUGGESTED_LINK_LIMIT
             .saturating_add(existing_targets.len())
             .saturating_add(2);
-        let tagged_memory_ids = if single_tag_fast_path {
+        let mut has_full_bounded_prefix = false;
+        let mut tagged_memory_ids = if single_tag_fast_path {
             let canonical_tag = crate::models::canonicalize_tag_filter(tag);
             let cached = batch_session.and_then(|session| {
                 session
@@ -7851,6 +8023,7 @@ fn suggest_links_for_remember_with_batch_session(
                     .iter()
                     .all(|id| id.len() == 30 && id.starts_with("mem_"))
             {
+                has_full_bounded_prefix = bounded.len() >= fast_limit;
                 bounded
             } else {
                 connection
@@ -7870,12 +8043,37 @@ fn suggest_links_for_remember_with_batch_session(
                     repair: Some("ee doctor --json".to_owned()),
                 })?
         };
+        let mut held = pending_review_ids(&tagged_memory_ids)?;
+        if held.contains(memory_id) {
+            return Ok(Vec::new());
+        }
+        if has_full_bounded_prefix && !held.is_empty() {
+            // Held rows can consume the bounded prefix. The batch cache may
+            // also contain later additions without the intervening peers, so
+            // widen before ranking even when enough cached rows remain.
+            tagged_memory_ids =
+                connection
+                    .list_memories_by_tag(workspace_id, tag)
+                    .map_err(|error| DomainError::Storage {
+                        message: format!(
+                            "Failed to query memories by tag for suggestions: {error}"
+                        ),
+                        repair: Some("ee doctor --json".to_owned()),
+                    })?;
+            held = pending_review_ids(&tagged_memory_ids)?;
+            if held.contains(memory_id) {
+                return Ok(Vec::new());
+            }
+        }
         let canonical_mem_ids = single_tag_fast_path
             && tagged_memory_ids
                 .iter()
                 .all(|id| id.len() == 30 && id.starts_with("mem_"));
         for target_memory_id in tagged_memory_ids {
-            if target_memory_id == memory_id || existing_targets.contains(&target_memory_id) {
+            if target_memory_id == memory_id
+                || existing_targets.contains(&target_memory_id)
+                || held.contains(&target_memory_id)
+            {
                 continue;
             }
             matches
@@ -16557,6 +16755,241 @@ mod tests {
         connection.close().map_err(|error| error.to_string())
     }
 
+    #[test]
+    fn remember_embed_dedup_rechecks_target_review_authority() -> TestResult {
+        let (connection, input) = remember_curation_growth_fixture()?;
+        let target_id = remember_curation_growth_id(1);
+        let probe = remember_embed_dedup_probe(
+            &input,
+            EmbedDedupConfig {
+                enabled: true,
+                hamming_k: 0,
+                cosine_floor: 0.99,
+            },
+        );
+        let fresh = remember_embed_dedup_decision_from_probe(&connection, &input, &probe)
+            .map_err(|error| error.message())?;
+        connection
+            .insert_memory_with_content_simhash(
+                &target_id,
+                &input,
+                fresh.content_simhash.ok_or("missing fixture SimHash")?,
+            )
+            .map_err(|error| error.to_string())?;
+        let admitted = remember_embed_dedup_decision_from_probe(&connection, &input, &probe)
+            .map_err(|error| error.message())?;
+        assert_eq!(
+            admitted.link.as_ref().map(|link| &link.target_memory_id),
+            Some(&target_id)
+        );
+
+        remember_curation_withdraw_test_source(&connection, &input, &target_id, "held")?;
+        let held = remember_embed_dedup_decision_from_probe(&connection, &input, &probe)
+            .map_err(|error| error.message())?;
+        assert!(
+            held.link.is_none(),
+            "a held target cannot supply a reuse link"
+        );
+        assert!(remember_near_duplicates_from_embed_dedup_decision(&held).is_empty());
+
+        remember_curation_release_test_source(&connection, &target_id, "held")?;
+        let released = remember_embed_dedup_decision_from_probe(&connection, &input, &probe)
+            .map_err(|error| error.message())?;
+        assert_eq!(
+            released.link, admitted.link,
+            "release restores the same admitted neighbor"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn remember_dedup_persistence_rejects_stale_targets_and_new_source_holds() -> TestResult {
+        use crate::core::write_owner::{
+            WRITE_IMMUNE_QUARANTINE_DECISION_SCHEMA_V1, WriteImmuneQuarantineDecision,
+            WriteImmuneQuarantineReason, build_write_immune_quarantine_input,
+        };
+
+        for hold_source in [false, true] {
+            let (connection, input) = remember_curation_growth_fixture()?;
+            let target_id = remember_curation_growth_id(1);
+            let memory_id = remember_curation_growth_id(2);
+            connection
+                .insert_memory_with_content_simhash(&target_id, &input, [1_u8; 16])
+                .map_err(|error| error.to_string())?;
+            // This decision was prepared while the target was still admitted.
+            let decision = RememberEmbedDedupDecision::reused(
+                [2_u8; 16],
+                RememberEmbedDedupLink {
+                    target_memory_id: target_id.clone(),
+                    hamming_distance: 3,
+                    cosine_similarity: 0.992,
+                    cosine_floor: 0.97,
+                },
+            );
+            let hold = if hold_source {
+                let decision = WriteImmuneQuarantineDecision {
+                    schema: WRITE_IMMUNE_QUARANTINE_DECISION_SCHEMA_V1,
+                    source_id: "looping-agent".to_owned(),
+                    action: "quarantine",
+                    whitelisted: false,
+                    reasons: vec![WriteImmuneQuarantineReason {
+                        code: "writes_per_window_exceeded",
+                        observed: 121.0,
+                        limit: 120.0,
+                    }],
+                    write_count: 121,
+                    near_duplicate_ratio: 0.0,
+                    missing_evidence_ratio: 0.0,
+                    high_trust_missing_evidence_ratio: 0.0,
+                };
+                let mut quarantine = build_write_immune_quarantine_input(
+                    &decision,
+                    &input.workspace_id,
+                    &memory_id,
+                    "2026-11-29T01:00:00Z",
+                    "blake3:pending",
+                    None,
+                )
+                .ok_or("write-immune fixture decision")?;
+                quarantine.raw_event_hash =
+                    crate::core::outcome::write_immune_quarantine_hash(&quarantine);
+                Some(PreparedRememberWriteImmuneHold {
+                    report: RememberWriteImmuneHold {
+                        quarantine_id: crate::core::outcome::generate_feedback_quarantine_id(),
+                        source_id: decision.source_id,
+                        reason_codes: vec!["writes_per_window_exceeded".to_owned()],
+                    },
+                    input: quarantine,
+                    audit_id: crate::db::generate_audit_id(),
+                })
+            } else {
+                remember_curation_withdraw_test_source(&connection, &input, &target_id, "held")?;
+                None
+            };
+            let index_input = CreateSearchIndexJobInput {
+                workspace_id: input.workspace_id.clone(),
+                job_type: SearchIndexJobType::SingleDocument,
+                document_source: Some("memory".to_owned()),
+                document_id: Some(memory_id.clone()),
+                documents_total: 1,
+            };
+            store_remembered_memory_with_retry(
+                &connection,
+                &memory_id,
+                "audit_embeddedupnew0000000000001",
+                "sidx_embeddedupnew0000000000000",
+                &input,
+                None,
+                None,
+                &decision,
+                Some("link_embeddedupnew0000000000000"),
+                &remember_audit_details(&memory_id, &input, None, None),
+                &index_input,
+                None,
+                None,
+                None,
+                &PreparedRememberCreationCompanions::default(),
+                hold.as_ref(),
+            )
+            .map_err(|error| error.message())?;
+            assert!(
+                connection
+                    .get_memory(&memory_id)
+                    .map_err(|error| error.to_string())?
+                    .is_some()
+            );
+            assert!(
+                connection
+                    .list_all_memory_links(None)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            );
+            if let Some(hold) = hold {
+                assert!(
+                    connection
+                        .get_feedback_quarantine(&hold.report.quarantine_id)
+                        .map_err(|error| error.to_string())?
+                        .is_some(),
+                    "the hold commits with its memory"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remember_auto_links_wait_for_source_and_target_review() -> TestResult {
+        for workflow_links in [false, true] {
+            let (connection, mut input) = remember_curation_growth_fixture()?;
+            input.workflow_id = Some("wf-review-links".to_owned());
+            let source_id = remember_curation_growth_id(0);
+            let live_id = remember_curation_growth_id(1);
+            let held_id = remember_curation_growth_id(2);
+            for id in [&source_id, &live_id, &held_id] {
+                connection
+                    .insert_memory(id, &input)
+                    .map_err(|error| error.to_string())?;
+            }
+            // Capture suggestions before the holds, exercising persistence's
+            // own authority check rather than relying on suggestion filtering.
+            let suggested = suggest_links_for_remember(
+                &connection,
+                &input.workspace_id,
+                &source_id,
+                &input.tags,
+            )
+            .map_err(|error| error.message())?;
+            assert_eq!(suggested.len(), 2);
+            let create_links = || {
+                if workflow_links {
+                    create_auto_links_for_remember(
+                        &connection,
+                        &input.workspace_id,
+                        &source_id,
+                        input.workflow_id.as_deref(),
+                        true,
+                    )
+                } else {
+                    persist_high_confidence_cotag_links(
+                        &connection,
+                        &input.workspace_id,
+                        &source_id,
+                        true,
+                        &BTreeSet::new(),
+                        &suggested,
+                    )
+                }
+            };
+
+            remember_curation_withdraw_test_source(&connection, &input, &source_id, "held")?;
+            assert!(create_links().map_err(|error| error.message())?.is_empty());
+            assert!(
+                connection
+                    .list_all_memory_links(None)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            );
+            remember_curation_release_test_source(&connection, &source_id, "held")?;
+            remember_curation_withdraw_test_source(&connection, &input, &held_id, "held")?;
+            let admitted = create_links().map_err(|error| error.message())?;
+            assert_eq!(admitted.len(), 1);
+            assert_eq!(admitted[0].target_memory_id, live_id);
+
+            remember_curation_release_test_source(&connection, &held_id, "held")?;
+            let released = create_links().map_err(|error| error.message())?;
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].target_memory_id, held_id);
+            assert_eq!(
+                connection
+                    .list_all_memory_links(None)
+                    .map_err(|error| error.to_string())?
+                    .len(),
+                2
+            );
+        }
+        Ok(())
+    }
+
     fn freshness_memory(content: &str, provenance_uri: Option<String>) -> StoredMemory {
         StoredMemory {
             id: "mem_0000000000000000000000fresh".to_owned(),
@@ -20118,6 +20551,215 @@ mod tests {
                 .any(|suggestion| suggestion.target_memory_id == "mem_existing"),
             false,
             "existing link suppressed",
+        )
+    }
+
+    #[test]
+    fn remember_final_advisories_recheck_review_after_candidate_selection() -> TestResult {
+        let (connection, input) = remember_curation_growth_fixture()?;
+        let source_id = remember_curation_growth_id(0);
+        let target_id = remember_curation_growth_id(1);
+        let live_id = remember_curation_growth_id(2);
+        for memory_id in [&source_id, &target_id, &live_id] {
+            connection
+                .insert_memory(memory_id, &input)
+                .map_err(|error| error.to_string())?;
+        }
+        let near_candidates = remember_near_duplicates_from_embed_dedup_decision(
+            &RememberEmbedDedupDecision::reused(
+                [1_u8; 16],
+                RememberEmbedDedupLink {
+                    target_memory_id: target_id.clone(),
+                    hamming_distance: 0,
+                    cosine_similarity: 0.99,
+                    cosine_floor: 0.95,
+                },
+            ),
+        );
+        let suggested_candidates =
+            suggest_links_for_remember(&connection, &input.workspace_id, &source_id, &input.tags)
+                .map_err(|error| error.message())?;
+        assert_eq!(suggested_candidates.len(), 2);
+        let recheck = || {
+            let mut near_duplicates = near_candidates.clone();
+            let mut suggested_links = suggested_candidates.clone();
+            let mut status = "ready".to_owned();
+            let mut degradations = Vec::new();
+            recheck_remember_advisory_review(
+                &connection,
+                &input.workspace_id,
+                &source_id,
+                &mut near_duplicates,
+                &mut suggested_links,
+                &mut status,
+                &mut degradations,
+            );
+            (near_duplicates, suggested_links, status, degradations)
+        };
+
+        remember_curation_withdraw_test_source(&connection, &input, &target_id, "held")?;
+        let (near_duplicates, suggested_links, status, degradations) = recheck();
+        assert!(
+            near_duplicates.is_empty(),
+            "a late target hold removes stale duplicate advice"
+        );
+        assert_eq!(suggested_links.len(), 1);
+        assert_eq!(suggested_links[0].target_memory_id, live_id);
+        assert_eq!(status, "ready");
+        assert!(degradations.is_empty());
+
+        remember_curation_release_test_source(&connection, &target_id, "held")?;
+        let (near_duplicates, suggested_links, status, degradations) = recheck();
+        assert_eq!(near_duplicates, near_candidates);
+        assert_eq!(suggested_links, suggested_candidates);
+        assert_eq!(status, "ready");
+        assert!(degradations.is_empty());
+
+        remember_curation_withdraw_test_source(&connection, &input, &source_id, "held")?;
+        let (near_duplicates, suggested_links, status, degradations) = recheck();
+        assert!(near_duplicates.is_empty());
+        assert!(suggested_links.is_empty());
+        assert_eq!(status, "no_candidates");
+        assert!(degradations.is_empty());
+
+        remember_curation_release_test_source(&connection, &source_id, "held")?;
+        connection
+            .execute_raw(
+                "ALTER TABLE feedback_quarantine RENAME TO unavailable_feedback_quarantine",
+            )
+            .map_err(|error| error.to_string())?;
+        let (near_duplicates, suggested_links, status, degradations) = recheck();
+        assert!(near_duplicates.is_empty());
+        assert!(suggested_links.is_empty());
+        assert_eq!(status, "degraded");
+        assert_eq!(degradations.len(), 1);
+        assert_eq!(degradations[0].code, "remember_link_suggestion_failed");
+        assert_eq!(degradations[0].severity, "low");
+        Ok(())
+    }
+
+    #[test]
+    fn remember_link_suggestions_refill_held_prefix_and_refresh_cached_review_state() -> TestResult
+    {
+        let (connection, mut input) = remember_curation_growth_fixture()?;
+        input.tags = vec!["release".to_owned()];
+        let held_count = REMEMBER_SUGGESTED_LINK_LIMIT + 2;
+        for ordinal in 0..held_count + REMEMBER_SUGGESTED_LINK_LIMIT {
+            let memory_id = remember_curation_growth_id(ordinal as u32);
+            connection
+                .insert_memory(&memory_id, &input)
+                .map_err(|error| error.to_string())?;
+            if ordinal < held_count {
+                remember_curation_withdraw_test_source(&connection, &input, &memory_id, "held")?;
+            }
+        }
+        let source_id = remember_curation_growth_id(u32::MAX);
+        connection
+            .insert_memory(&source_id, &input)
+            .map_err(|error| error.to_string())?;
+        let live_ids = (held_count..held_count + REMEMBER_SUGGESTED_LINK_LIMIT)
+            .map(|ordinal| remember_curation_growth_id(ordinal as u32))
+            .collect::<Vec<_>>();
+        let suggestions =
+            suggest_links_for_remember(&connection, &input.workspace_id, &source_id, &input.tags)
+                .map_err(|error| error.message())?;
+        ensure(
+            suggestions
+                .into_iter()
+                .map(|link| link.target_memory_id)
+                .collect::<Vec<_>>(),
+            live_ids.clone(),
+            "live peers beyond the held bounded prefix remain available",
+        )?;
+
+        let session = RememberBatchStoreSession {
+            database_path: PathBuf::from(":memory:"),
+            connection,
+            workspace_id: input.workspace_id.clone(),
+            write_immune_thresholds: Default::default(),
+            simhash_entries: std::cell::RefCell::new(None),
+            simhash_embeddings: std::cell::RefCell::new(BTreeMap::new()),
+            single_tag_bounded_ids: std::cell::RefCell::new(BTreeMap::new()),
+        };
+        let suggest_cached = || {
+            suggest_links_for_remember_with_batch_session(
+                &session.connection,
+                &input.workspace_id,
+                &source_id,
+                &input.tags,
+                Some(&session),
+            )
+            .map(|links| {
+                links
+                    .into_iter()
+                    .map(|link| link.target_memory_id)
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| error.message())
+        };
+        ensure(
+            suggest_cached()?,
+            live_ids.clone(),
+            "the batch cache also refills the held prefix",
+        )?;
+
+        // Later writes can fill the cached survivor count while omitting the
+        // earlier live peers that follow the original bounded prefix.
+        for ordinal in 100..100 + REMEMBER_SUGGESTED_LINK_LIMIT {
+            let memory_id = remember_curation_growth_id(ordinal as u32);
+            session
+                .connection
+                .insert_memory(&memory_id, &input)
+                .map_err(|error| error.to_string())?;
+            session.record_stored_memory(
+                &memory_id,
+                &input.tags,
+                &RememberEmbedDedupProbe::Disabled,
+            );
+        }
+        ensure(
+            suggest_cached()?,
+            live_ids.clone(),
+            "later cached additions do not displace earlier live peers",
+        )?;
+
+        let released_target = remember_curation_growth_id(0);
+        remember_curation_release_test_source(&session.connection, &released_target, "held")?;
+        let after_release = std::iter::once(released_target.clone())
+            .chain(
+                live_ids
+                    .iter()
+                    .take(REMEMBER_SUGGESTED_LINK_LIMIT - 1)
+                    .cloned(),
+            )
+            .collect::<Vec<_>>();
+        ensure(
+            suggest_cached()?,
+            after_release,
+            "released cached targets re-enter deterministic ordering",
+        )?;
+
+        remember_curation_withdraw_test_source(&session.connection, &input, &live_ids[0], "held")?;
+        let after_new_hold = std::iter::once(released_target)
+            .chain(live_ids.iter().skip(1).cloned())
+            .collect::<Vec<_>>();
+        ensure(
+            suggest_cached()?,
+            after_new_hold.clone(),
+            "expanded candidates receive a fresh review lookup",
+        )?;
+
+        remember_curation_withdraw_test_source(&session.connection, &input, &source_id, "held")?;
+        ensure(
+            suggest_cached()?.is_empty(),
+            true,
+            "a held source outside the cached prefix receives no suggestions",
+        )?;
+        remember_curation_release_test_source(&session.connection, &source_id, "held")?;
+        ensure(
+            suggest_cached()?,
+            after_new_hold,
+            "source release restores eligible suggestions without resetting the cache",
         )
     }
 
