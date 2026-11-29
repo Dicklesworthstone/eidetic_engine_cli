@@ -2956,7 +2956,10 @@ mod tests {
             "Cafe\u{301}".to_owned(),
             "scope:prod".to_owned(),
         ];
-        req.scope_b_tags = vec!["CAFÉ".to_owned(), "scope:prod".to_owned()];
+        // Tag::parse NFC-normalizes and lowercases ASCII only; non-ASCII
+        // letters keep their case. So "CAF" + precomposed é equals NFC of
+        // "Cafe" + combining acute, while "CAFÉ" would stay distinct.
+        req.scope_b_tags = vec!["CAF\u{e9}".to_owned(), "scope:prod".to_owned()];
         assert!(matches!(
             plan_conflict_resolution(&fixture_surface(), &req),
             ConflictResolutionOutcome::InvalidRequest { .. }
