@@ -282,7 +282,7 @@ assert_jq "$stale_status_out" '.success == true and .data.dbGeneration != null' 
 # since 353c5137a, so "ready" is a truthful answer here as well as "missing" and
 # "stale". The invariant is that health agrees with the two generations.
 printf '  [INFO] index status after curate apply: %s\n' \
-    "$(json_value "$stale_status_out" '{health: .data.health, dbGeneration: .data.dbGeneration, indexGeneration: .data.indexGeneration} | tojson')"
+    "$(json_value "$stale_status_out" '{health: .data.health, dbGeneration: .data.dbGeneration, indexGeneration: .data.indexGeneration} | tojson')" >&2
 assert_jq "$stale_status_out" '.success == true and .data.dbGeneration != null and ((.data.health == "missing" and .data.indexGeneration == null) or (.data.health == "stale" and .data.dbGeneration > .data.indexGeneration) or (.data.health == "ready" and .data.dbGeneration == .data.indexGeneration))' \
     "index status after curate apply reports a health that agrees with its generations"
 coalesce_out="$(ee_json --workspace "$WS" daemon --foreground --once --job index_coalesce --json)"
