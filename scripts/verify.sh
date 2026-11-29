@@ -2568,6 +2568,8 @@ run_stage "Basic E2E Scripts" "./scripts/e2e_test.sh"
 # Gate 6.05: Agent-facing output budget guard for status and swarm brief.
 run_stage "Output Budget E2E (bd-kua65)" "./scripts/e2e_output_budget.sh"
 
+run_stage "Prompt Budget E2E (bd-1zb7k.19.3)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/prompt_budget.sh"
+
 # Gate 6.055: Output-token governor contract — deterministic corpus,
 # ceiling sweep across the wired surfaces, exact-count cursor drains,
 # mid-pagination staleness, and EE_MAX_OUTPUT_TOKENS equivalence

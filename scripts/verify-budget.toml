@@ -1102,6 +1102,12 @@ expected_seconds_p50 = 5
 regression_factor = 1.5
 
 [[stage]]
+name = "Prompt Budget E2E (bd-1zb7k.19.3)"
+# Native real-binary wall times: 0.40, 0.10, 0.15, 0.10, 0.12 seconds.
+expected_seconds_p50 = 1
+regression_factor = 1.5
+
+[[stage]]
 name = "Output Governor E2E (bd-7lvbg.4)"
 expected_seconds_p50 = 5
 regression_factor = 1.5

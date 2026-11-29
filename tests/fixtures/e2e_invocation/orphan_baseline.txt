@@ -145,7 +145,6 @@ e2e_overhaul/networkx_differential.sh
 e2e_overhaul/pack_binary.sh
 e2e_overhaul/perf_explain_latency.sh
 e2e_overhaul/perf_parity.sh
-e2e_overhaul/prompt_budget.sh
 e2e_overhaul/proof_broker_admission.sh
 e2e_overhaul/regression_causality.sh
 e2e_overhaul/singleflight_burst.sh

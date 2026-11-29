@@ -4,9 +4,8 @@
 # Runs `ee perf prompt-budget --trace <golden> --json` against the
 # committed fixture trace and asserts the response shape:
 #
-#   - schema == ee.prompt_budget_report.v1
-#   - top-level keys: traceHash, traceMalformedLines, total*, avoidable*,
-#     categories[], suggestedActions[], degraded[]
+#   - ee.response.v2 success envelope carrying an ee.prompt_budget_report.v1
+#   - report keys cover the trace, byte and token estimates, and waste categories
 #   - report contains no raw query / memory content (only hashes, ids,
 #     counts, sizes per the bead privacy contract)
 #
@@ -34,7 +33,7 @@ if [ -n "${EE_BINARY_WITNESS:-}" ]; then
 fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TRACE_FIXTURE="${EE_PROMPT_BUDGET_TRACE:-$REPO_ROOT/tests/fixtures/golden/perf_forensics/prompt_budget_trace.jsonl}"
-EVENT_DIR="${EE_TEST_EVENT_DIR:-${TMPDIR:-/tmp}/ee-prompt-budget-events}"
+EVENT_DIR="${EE_TEST_EVENT_DIR:-$(mktemp -d "${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}/ee-prompt-budget-events.XXXXXX")}"
 EVENT_LOG="$EVENT_DIR/prompt_budget.jsonl"
 BEAD_ID="bd-1zb7k.19.3"
 SURFACE="prompt_budget"
@@ -87,20 +86,26 @@ emit_event "run" "begin" "ee perf prompt-budget --trace=$TRACE_FIXTURE --json"
 # capture (the assignment completes; only the status is non-zero), so printing
 # it costs one line and is the whole difference between a triagable failure and
 # a silent one.
-report_json="$("$EE_BIN" perf prompt-budget --trace "$TRACE_FIXTURE" --json)" || {
+response_json="$("$EE_BIN" perf prompt-budget --trace "$TRACE_FIXTURE" --json)" || {
     printf 'prompt_budget: `ee perf prompt-budget` failed. ee writes ee.error.v2 to STDOUT, so the envelope is what the capture holds:\n%s\n' \
-        "$report_json" >&2
+        "$response_json" >&2
     exit 1
 }
 
-schema="$(printf '%s' "$report_json" | jq -r '.schema')"
-if [ "$schema" != "ee.prompt_budget_report.v1" ]; then
-  emit_event "run" "fail" "schema=$schema"
-  printf 'error: schema=%s, expected ee.prompt_budget_report.v1\n' "$schema" >&2
+if ! report_json="$(jq -ce '
+    select(.schema == "ee.response.v2" and .success == true
+        and .data.schema == "ee.prompt_budget_report.v1")
+    | .data.report
+    | select(.schema == "ee.prompt_budget_report.v1")
+  ' <<< "$response_json")"; then
+  emit_event "run" "fail" "missing prompt-budget success envelope or report schema"
+  printf 'error: expected ee.prompt_budget_report.v1 inside an ee.response.v2 success envelope\n' >&2
   exit 3
 fi
 
-for key in traceHash totalBytes avoidableBytes categories suggestedActions; do
+for key in traceHash totalEvents totalResponseBytes totalTokenEstimate \
+    avoidableBytes avoidableTokenEstimate topWasteCategories \
+    affectedCommandSequences suggestedActions degraded; do
   if [ "$(printf '%s' "$report_json" | jq -r --arg k "$key" 'has($k)')" != "true" ]; then
     emit_event "shape" "fail" "missing $key"
     printf 'error: report missing key %s\n' "$key" >&2
@@ -112,7 +117,7 @@ emit_event "shape" "ok" "schema + top-level keys present"
 # Privacy contract: refuse if any obviously-sensitive substring leaked.
 # (The fixture is synthetic; we just verify the report's serialization
 # does not carry raw query text under category labels.)
-if printf '%s' "$report_json" | grep -qE '"raw_query"|"raw_memory_content"'; then
+if grep -qE '"raw_query"|"raw_memory_content"' <<< "$response_json"; then
   emit_event "privacy" "fail" "raw_query / raw_memory_content key present"
   printf 'error: report includes raw_query / raw_memory_content fields\n' >&2
   exit 4
