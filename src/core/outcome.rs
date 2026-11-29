@@ -10243,7 +10243,7 @@ mod tests {
 
     #[test]
     fn anti_pattern_quarantined_feedback_cannot_complete_a_proposal() -> TestResult {
-        let (_dir, database) = seed_outcome_database("ee-anti-pattern-quarantine")?;
+        let (dir, database) = seed_outcome_database("ee-anti-pattern-quarantine")?;
         for (index, source) in [(811, "source-a"), (812, "source-b")] {
             record_outcome(&anti_pattern_outcome_options(&database, index, source))
                 .map_err(|error| error.message())?;
@@ -10252,16 +10252,43 @@ mod tests {
         refused.harmful_per_source_per_hour = 1;
         let report = record_outcome(&refused).map_err(|error| error.message())?;
         assert_eq!(report.status, OutcomeRecordStatus::Quarantined);
+        let quarantine_id = report
+            .quarantine
+            .and_then(|summary| summary.id)
+            .ok_or("quarantine id")?;
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
         let id =
             super::anti_pattern_candidate_id(OUTCOME_TEST_WORKSPACE_ID, OUTCOME_TEST_MEMORY_ID);
-        assert!(
-            connection
+        let candidate_exists = || -> Result<bool, String> {
+            Ok(connection
                 .get_curation_candidate(OUTCOME_TEST_WORKSPACE_ID, &id)
                 .map_err(|error| error.to_string())?
-                .is_none()
-        );
+                .is_some())
+        };
+        assert!(!candidate_exists()?);
+        // Since 0a41622a9 a pending review holds the memory: accepted feedback
+        // that reaches quorum without the held event still waits for it.
         let report = record_outcome(&anti_pattern_outcome_options(&database, 814, "source-c"))
+            .map_err(|error| error.message())?;
+        assert!(
+            report
+                .degraded
+                .iter()
+                .all(|entry| entry.code != ANTI_PATTERN_PROPOSED_CODE)
+        );
+        assert!(!candidate_exists()?);
+        // Rejecting the hold discards the held event; the next accepted,
+        // independent event completes the proposal without it.
+        review_feedback_quarantine(&OutcomeQuarantineReviewOptions {
+            workspace_path: dir.path(),
+            database_path: Some(&database),
+            quarantine_id: &quarantine_id,
+            reject: true,
+            actor: Some("anti-pattern-reviewer"),
+            dry_run: false,
+        })
+        .map_err(|error| error.message())?;
+        let report = record_outcome(&anti_pattern_outcome_options(&database, 815, "source-d"))
             .map_err(|error| error.message())?;
         assert!(
             report
