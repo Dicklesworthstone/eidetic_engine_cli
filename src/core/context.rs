@@ -5526,6 +5526,22 @@ fn push_selected_context_memory_drift_degradations(
     if draft.items.is_empty() {
         return;
     }
+    // Context callers may opt out of the outer source snapshot. Canonical
+    // anchors and durable locators still need one coherent view; borrow an
+    // existing read/write transaction without ending the caller's ownership.
+    let snapshot = match crate::core::search::RevisionReadSnapshot::begin_or_borrow(connection) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            push_degradation(
+                degraded,
+                "memory_drift_source_unverifiable",
+                ContextResponseSeverity::Medium,
+                "Context pack could not pin selected code-anchor freshness inputs.".to_owned(),
+                Some("ee doctor --json".to_owned()),
+            );
+            return;
+        }
+    };
     let mut hints = Vec::new();
     let mut read_errors = 0usize;
     let local_workspace_id = crate::core::workspace::bound_workspace_id_or_hash(
@@ -5562,6 +5578,15 @@ fn push_selected_context_memory_drift_degradations(
                 }
             }
         };
+        let Some(workspace_id) = local_workspace_id.as_deref() else {
+            unavailable_memories.insert(memory_id.as_str());
+            continue;
+        };
+        // Apply ownership after either source path: a shared database can
+        // return a foreign row even when it was absent from preloaded rows.
+        if memory.workspace_id != workspace_id {
+            continue;
+        }
         memories.insert(memory_id.as_str(), memory);
     }
     let selected_memory_refs = memories.keys().copied().collect::<Vec<_>>();
@@ -5571,15 +5596,21 @@ fn push_selected_context_memory_drift_degradations(
     let mut anchors = connection
         .list_memory_anchors_batch(&selected_memory_refs)
         .ok();
+    let mut code_sources = connection
+        .list_memory_code_anchor_sources_batch(&selected_memory_refs)
+        .ok();
     // GH #49: share git facts and computed hints for duplicate selected items.
     let git = GitDriftProbe::new(workspace_path);
     let mut selected_hints = BTreeMap::new();
     for (memory_id, memory) in &memories {
-        let hint = if let Some(anchors) = anchors.as_mut() {
+        let hint = if let (Some(anchors), Some(code_sources)) =
+            (anchors.as_mut(), code_sources.as_mut())
+        {
             Ok(memory_drift_selection_hint_for_memory_with_anchors(
                 &git,
                 memory,
                 anchors.remove(*memory_id).unwrap_or_default(),
+                &code_sources.remove(*memory_id).unwrap_or_default(),
             ))
         } else {
             memory_drift_selection_hint_for_memory(connection, &git, memory)
@@ -5632,6 +5663,15 @@ fn push_selected_context_memory_drift_degradations(
                 "Context pack could not inspect provenance drift status for {read_errors} selected memor{suffix}.",
                 suffix = if read_errors == 1 { "y" } else { "ies" },
             ),
+            Some("ee doctor --json".to_owned()),
+        );
+    }
+    if snapshot.finish().is_err() {
+        push_degradation(
+            degraded,
+            "memory_drift_source_unverifiable",
+            ContextResponseSeverity::Medium,
+            "Context pack could not release its freshness source snapshot.".to_owned(),
             Some("ee doctor --json".to_owned()),
         );
     }
@@ -8458,6 +8498,25 @@ fn context_pack_l2_mutable_state_bypass_reason(
     None
 }
 
+fn context_pack_l2_requires_live_freshness(connection: &DbConnection) -> bool {
+    let external_freshness = connection.query(
+        "SELECT EXISTS(SELECT 1 FROM memories WHERE provenance_uri LIKE 'file:%'), \
+                EXISTS(SELECT 1 FROM memory_anchors), \
+                EXISTS(SELECT 1 FROM memory_code_anchor_sources)",
+        &[],
+    );
+    // Durable locators survive projection loss. Their unknown freshness must
+    // be observed on assembly too; a lost anchor row cannot authorize replay.
+    // Missing/older tables and unreadable state conservatively bypass L2.
+    !external_freshness.is_ok_and(|rows| {
+        rows.first().is_some_and(|row| {
+            row.get(0).and_then(SqlValue::as_i64) == Some(0)
+                && row.get(1).and_then(SqlValue::as_i64) == Some(0)
+                && row.get(2).and_then(SqlValue::as_i64) == Some(0)
+        })
+    })
+}
+
 fn context_pack_l2_prepare(
     options: &ContextPackOptions,
     connection: &DbConnection,
@@ -8485,17 +8544,7 @@ fn context_pack_l2_prepare(
     // File-backed evidence and live code anchors are checked during assembly,
     // independently of database generations. Do not replay their freshness
     // until those external inputs have a bounded cache identity as well.
-    let external_freshness = connection.query(
-        "SELECT EXISTS(SELECT 1 FROM memories WHERE provenance_uri LIKE 'file:%'), \
-                EXISTS(SELECT 1 FROM memory_anchors)",
-        &[],
-    );
-    if !external_freshness.is_ok_and(|rows| {
-        rows.first().is_some_and(|row| {
-            row.get(0).and_then(SqlValue::as_i64) == Some(0)
-                && row.get(1).and_then(SqlValue::as_i64) == Some(0)
-        })
-    }) {
+    if context_pack_l2_requires_live_freshness(connection) {
         tracing::debug!(target: "ee::pack_l2", event = "pack_l2_cache_bypassed", reason = "external_evidence_freshness");
         return None;
     }

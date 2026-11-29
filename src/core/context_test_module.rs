@@ -13784,6 +13784,249 @@ pub fn unrelated_context() -> u64 {{
         Ok(())
     }
 
+    #[test]
+    fn selected_context_drift_uses_persisted_bindings_and_keeps_orphans_out_of_l2() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+        let (ids, memories) = selected_context_drift_fixture(&connection, root, 1, false)?;
+        let memory = &memories[&ids[0].to_string()];
+        assert!(!super::context_pack_l2_requires_live_freshness(&connection));
+        let source = crate::models::CreateMemoryAnchorInput::from_code_surface(
+            &memory.id,
+            crate::models::MemoryAnchorKind::Path,
+            "src/absent.rs",
+            root,
+            "memory.anchors",
+        )
+        .ok_or("explicit context locator")?;
+        connection
+            .with_transaction(|| {
+                connection.attach_memory_code_anchor_sources(
+                    &memory.workspace_id,
+                    &memory.id,
+                    &[source],
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        let mut draft = selected_context_drift_draft(&[ids[0], ids[0]])?;
+        let mut degraded = Vec::new();
+        super::push_selected_context_memory_drift_degradations(
+            &connection,
+            root,
+            &memories,
+            &mut draft,
+            &mut degraded,
+        );
+        assert!(draft.items.iter().all(|item| {
+            item.freshness_facets.len() == 1 && item.freshness_facets[0].freshness == "missing"
+        }));
+        assert!(
+            degraded
+                .iter()
+                .any(|entry| entry.code == "memory_drift_source_missing")
+        );
+        assert!(super::context_pack_l2_requires_live_freshness(&connection));
+        connection
+            .execute_raw(&format!(
+                "DELETE FROM memory_anchors WHERE memory_id = '{}'",
+                memory.id
+            ))
+            .map_err(|error| error.to_string())?;
+        assert!(
+            connection
+                .list_memory_anchors(&memory.id)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        assert!(
+            super::context_pack_l2_requires_live_freshness(&connection),
+            "a durable orphan locator still needs live freshness assembly"
+        );
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let mut orphan_draft = selected_context_drift_draft(&[ids[0]])?;
+        let mut orphan_degraded = Vec::new();
+        super::push_selected_context_memory_drift_degradations(
+            &connection,
+            root,
+            &memories,
+            &mut orphan_draft,
+            &mut orphan_degraded,
+        );
+        assert_eq!(
+            orphan_draft.items[0].freshness_facets[0].freshness,
+            "unknown"
+        );
+        assert!(orphan_degraded.iter().any(|entry| {
+            entry.code == "memory_drift_source_unverifiable"
+                && entry.message.contains("code_anchor_state_unavailable")
+        }));
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        // A foreign row returned by a shared store is excluded after loading,
+        // including when it was absent from the preloaded-memory map.
+        let foreign_workspace = WorkspaceId::from_uuid(uuid::Uuid::from_u128(34_800)).to_string();
+        let foreign_id = MemoryId::from_uuid(uuid::Uuid::from_u128(34_801));
+        connection
+            .insert_workspace(
+                &foreign_workspace,
+                &CreateWorkspaceInput {
+                    path: root.join("other-workspace").display().to_string(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .insert_memory(
+                &foreign_id.to_string(),
+                &CreateMemoryInput {
+                    workspace_id: foreign_workspace.clone(),
+                    level: "working".to_owned(),
+                    kind: "fact".to_owned(),
+                    content: "Foreign anchored memory.".to_owned(),
+                    workflow_id: None,
+                    confidence: 0.9,
+                    utility: 0.8,
+                    importance: 0.7,
+                    provenance_uri: None,
+                    trust_class: "agent_assertion".to_owned(),
+                    trust_subclass: None,
+                    tags: Vec::new(),
+                    valid_from: None,
+                    valid_to: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let foreign_source = crate::models::CreateMemoryAnchorInput::from_stored_code_surface(
+            &foreign_id.to_string(),
+            crate::models::MemoryAnchorKind::Path,
+            "src/foreign.rs",
+            crate::models::MemoryAnchorSource::Explicit,
+            "memory.anchors",
+        )
+        .ok_or("foreign source binding")?;
+        connection
+            .with_transaction(|| {
+                connection.attach_memory_code_anchor_sources(
+                    &foreign_workspace,
+                    &foreign_id.to_string(),
+                    &[foreign_source],
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        for preload_foreign in [false, true] {
+            let mut preloaded = memories.clone();
+            if preload_foreign {
+                preloaded.insert(
+                    foreign_id.to_string(),
+                    connection
+                        .get_memory(&foreign_id.to_string())
+                        .map_err(|error| error.to_string())?
+                        .ok_or("foreign memory")?,
+                );
+            }
+            let mut scoped = selected_context_drift_draft(&[ids[0], foreign_id])?;
+            let mut scoped_degraded = Vec::new();
+            super::push_selected_context_memory_drift_degradations(
+                &connection,
+                root,
+                &preloaded,
+                &mut scoped,
+                &mut scoped_degraded,
+            );
+            assert_eq!(scoped.items[0].freshness_facets.len(), 1);
+            assert!(scoped.items[1].freshness_facets.is_empty());
+            assert!(
+                !scoped_degraded
+                    .iter()
+                    .any(|entry| entry.message.contains(&foreign_id.to_string()))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_context_drift_binding_read_failure_preserves_healthy_items_and_caller_transaction()
+    -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+        let (ids, memories) = selected_context_drift_fixture(&connection, root, 2, false)?;
+        for id in &ids {
+            let memory = &memories[&id.to_string()];
+            let source = crate::models::CreateMemoryAnchorInput::from_code_surface(
+                &memory.id,
+                crate::models::MemoryAnchorKind::Path,
+                "src/absent.rs",
+                root,
+                "memory.anchors",
+            )
+            .ok_or("explicit context locator")?;
+            connection
+                .with_transaction(|| {
+                    connection.attach_memory_code_anchor_sources(
+                        &memory.workspace_id,
+                        &memory.id,
+                        &[source],
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        connection.begin().map_err(|error| error.to_string())?;
+        connection.execute_raw(&format!(
+            "UPDATE memory_code_anchor_sources SET normalized_value = 'src/changed-locator.rs' WHERE memory_id = '{}'", ids[0]
+        )).map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let selected = [ids[0], ids[1], ids[0]];
+        let mut expected = selected_context_drift_draft(&selected)?;
+        let mut actual = expected.clone();
+        let mut expected_degraded = Vec::new();
+        let mut actual_degraded = Vec::new();
+        selected_context_drift_point_reference(
+            &connection,
+            root,
+            &memories,
+            &mut expected,
+            &mut expected_degraded,
+        );
+        super::push_selected_context_memory_drift_degradations(
+            &connection,
+            root,
+            &memories,
+            &mut actual,
+            &mut actual_degraded,
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(actual_degraded, expected_degraded);
+        assert!(actual.items[0].freshness_facets.is_empty());
+        assert!(actual.items[2].freshness_facets.is_empty());
+        assert_eq!(actual.items[1].freshness_facets[0].freshness, "missing");
+        assert!(actual_degraded.iter().any(|entry| {
+            entry.code == "memory_drift_source_unverifiable"
+                && entry.message.contains("2 selected memories")
+        }));
+        assert!(
+            connection.begin().is_err(),
+            "borrowed writer transaction remains open"
+        );
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        connection.rollback().map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     fn attempt_family_pack_guard_fixture(
         connection: &DbConnection,
         count: usize,

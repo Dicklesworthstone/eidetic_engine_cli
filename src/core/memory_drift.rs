@@ -17,8 +17,8 @@ use crate::db::{
 };
 use crate::models::memory_anchor::MemoryAnchorFreshnessTransition;
 use crate::models::{
-    DomainError, MemoryAnchorFreshnessState, MemoryAnchorKind, MemoryAnchorSource,
-    StoredMemoryAnchor, extract_memory_anchor_surfaces,
+    DomainError, ExtractedAnchorSurface, MemoryAnchorFreshnessState, MemoryAnchorKind,
+    MemoryAnchorSource, StoredMemoryAnchor, extract_memory_anchor_surfaces,
 };
 
 pub const MEMORY_DRIFT_SNAPSHOT_SCHEMA_V1: &str = "ee.memory_drift.snapshot.v1";
@@ -2016,14 +2016,17 @@ pub fn memory_drift_selection_hint_for_memory(
     Ok(selected_memory_drift_hint(memory, hint))
 }
 
-/// Evaluate selected memory drift from anchors read in the same source snapshot.
-/// The caller must distinguish an empty successful read from unavailable anchors.
+/// Evaluate selected memory drift from anchors and durable locators read in
+/// the same source snapshot. Unavailable bindings must not become an empty
+/// successful read: they may be the only locator for an explicitly attached
+/// anchor whose path is absent from the immutable memory body.
 pub(crate) fn memory_drift_selection_hint_for_memory_with_anchors(
     git: &GitDriftProbe,
     memory: &StoredMemory,
     anchors: Vec<StoredMemoryAnchor>,
+    code_sources: &[ExtractedAnchorSurface],
 ) -> Option<MemoryDriftSelectionHint> {
-    let hint = memory_drift_report_hint_from_memory_and_anchors(git, memory, anchors);
+    let hint = memory_drift_report_hint_from_memory_and_anchors(git, memory, anchors, code_sources);
     selected_memory_drift_hint(memory, hint)
 }
 
@@ -2052,14 +2055,70 @@ fn memory_drift_report_hint_from_memory(
     git: &GitDriftProbe,
     memory: &StoredMemory,
 ) -> Result<MemoryDriftSelectionHint, DomainError> {
+    let snapshot =
+        super::search::RevisionReadSnapshot::begin_or_borrow(connection).map_err(|_| {
+            DomainError::Storage {
+                message: "Failed to pin code-anchor inputs for memory drift report.".to_owned(),
+                repair: Some("ee doctor --json".to_owned()),
+            }
+        })?;
+    let hint = memory_drift_report_hint_from_memory_in_snapshot(connection, git, memory)?;
+    snapshot.finish().map_err(|_| DomainError::Storage {
+        message: "Failed to release memory drift source snapshot.".to_owned(),
+        repair: Some("ee doctor --json".to_owned()),
+    })?;
+    Ok(hint)
+}
+
+fn memory_drift_report_hint_from_memory_in_snapshot(
+    connection: &DbConnection,
+    git: &GitDriftProbe,
+    memory: &StoredMemory,
+) -> Result<MemoryDriftSelectionHint, DomainError> {
     let anchors = connection
         .list_memory_anchors(&memory.id)
         .map_err(|error| DomainError::Storage {
             message: format!("Failed to list memory anchors for drift report: {error}"),
             repair: Some("ee doctor --json".to_owned()),
         })?;
+    let code_sources = connection
+        .list_memory_code_anchor_sources(&memory.id)
+        .map_err(|_| DomainError::Storage {
+            message: "Failed to read code-anchor locators for memory drift report.".to_owned(),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+    if !anchors.is_empty() || !code_sources.is_empty() {
+        let root = git.workspace_path();
+        let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let workspace_id = super::workspace::bound_workspace_id_or_hash(
+            connection,
+            &super::workspace::stable_workspace_id(&canonical_root),
+            &[root, canonical_root.as_path()],
+        )?;
+        if memory.workspace_id != workspace_id {
+            // A shared store may contain another repository's identical
+            // relative locator. That path must never be checked in this root.
+            return Ok(MemoryDriftSelectionHint::new(
+                &memory.id,
+                MemoryDriftStatus::Unverifiable,
+                "code_anchor_workspace_mismatch",
+                0,
+            )
+            .with_code_anchor_context(
+                memory_drift_code_anchors(&anchors, MemoryDriftStatus::Unverifiable),
+                captured_commit_for_memory(memory, &anchors),
+                None,
+                None,
+                Vec::new(),
+                true,
+            ));
+        }
+    }
     Ok(memory_drift_report_hint_from_memory_and_anchors(
-        git, memory, anchors,
+        git,
+        memory,
+        anchors,
+        &code_sources,
     ))
 }
 
@@ -2067,10 +2126,16 @@ fn memory_drift_report_hint_from_memory_and_anchors(
     git: &GitDriftProbe,
     memory: &StoredMemory,
     anchors: Vec<StoredMemoryAnchor>,
+    code_sources: &[ExtractedAnchorSurface],
 ) -> MemoryDriftSelectionHint {
     let captured_commit = captured_commit_for_memory(memory, &anchors);
-    let live_resolution =
-        resolve_live_code_anchor_freshness(git, memory, anchors, captured_commit.as_deref());
+    let live_resolution = resolve_live_code_anchor_freshness(
+        git,
+        memory,
+        anchors,
+        code_sources,
+        captured_commit.as_deref(),
+    );
     let anchors = live_resolution.anchors;
     let mut hint = memory_drift_report_hint_from_provenance_status(
         &memory.id,
@@ -2088,9 +2153,9 @@ fn memory_drift_report_hint_from_memory_and_anchors(
     {
         hint = MemoryDriftSelectionHint::new(&memory.id, status, reason, 0);
     }
-    let stale_anchor = !anchors.is_empty()
-        && (anchor_status.is_some()
-            || matches!(
+    let stale_anchor = anchor_status.is_some()
+        || (!anchors.is_empty()
+            && matches!(
                 hint.drift_status,
                 MemoryDriftStatus::Changed
                     | MemoryDriftStatus::MissingSource
@@ -2136,22 +2201,46 @@ fn resolve_live_code_anchor_freshness(
     git: &GitDriftProbe,
     memory: &StoredMemory,
     mut anchors: Vec<StoredMemoryAnchor>,
+    code_sources: &[ExtractedAnchorSurface],
     captured_commit: Option<&str>,
 ) -> LiveCodeAnchorResolution {
-    let normalized_values = normalized_code_anchor_values(memory);
-    let mut status = None;
+    let normalized_values = normalized_code_anchor_values(memory, code_sources);
+    // Durable bindings outlive the rebuildable anchor projection. A missing
+    // canonical row cannot prove freshness or provide capture clocks; report
+    // the gap rather than dropping the binding or fabricating Current state.
+    let missing_anchor_state = code_sources.iter().any(|source| {
+        code_anchor_source_belongs_to_memory(source, memory)
+            && !anchors.iter().any(|anchor| {
+                anchor.anchor_kind == source.anchor.anchor_kind
+                    && anchor.anchor_value_hash == source.anchor.anchor_value_hash
+            })
+    });
+    let mut status = missing_anchor_state.then_some((
+        MemoryDriftStatus::Unverifiable,
+        "code_anchor_state_unavailable",
+    ));
 
     for anchor in &mut anchors {
         if anchor.anchor_kind != MemoryAnchorKind::Path {
             continue;
         }
-        let Some(normalized_path) =
-            normalized_values.get(&(anchor.anchor_kind, anchor.anchor_value_hash.clone()))
-        else {
-            continue;
-        };
-        let observed = observe_path_anchor_freshness(git, normalized_path, anchor, captured_commit);
-        anchor.freshness_state = observed.freshness_state;
+        let observed =
+            match normalized_values.get(&(anchor.anchor_kind, anchor.anchor_value_hash.clone())) {
+                Some(normalized_path) => {
+                    observe_path_anchor_freshness(git, normalized_path, anchor, captured_commit)
+                }
+                // A canonical state alone cannot locate the file. This also
+                // covers legacy redacted anchors and lost durable bindings.
+                None => observed_path_anchor_status(
+                    MemoryDriftStatus::Unverifiable,
+                    "code_anchor_locator_unavailable",
+                ),
+            };
+        // Checking bytes is not an explicit revalidation decision. Preserve
+        // canonical suspect/stale authority even when the live file matches.
+        if observed.freshness_state.rank() > anchor.freshness_state.rank() {
+            anchor.freshness_state = observed.freshness_state;
+        }
         if observed.status != MemoryDriftStatus::Current {
             status = max_memory_drift_status(status, Some((observed.status, observed.reason)));
         }
@@ -2162,8 +2251,9 @@ fn resolve_live_code_anchor_freshness(
 
 fn normalized_code_anchor_values(
     memory: &StoredMemory,
+    code_sources: &[ExtractedAnchorSurface],
 ) -> BTreeMap<(MemoryAnchorKind, String), String> {
-    extract_memory_anchor_surfaces(
+    let mut values = extract_memory_anchor_surfaces(
         &memory.id,
         &memory.content,
         MemoryAnchorSource::Remember,
@@ -2179,7 +2269,37 @@ fn normalized_code_anchor_values(
             surface.normalized_value,
         )
     })
-    .collect()
+    .collect::<BTreeMap<_, _>>();
+    // A durable explicit/backfilled locator does not have to occur in the
+    // memory body. Keep the canonical anchor's state and capture provenance;
+    // the source binding supplies only the missing, hash-bound locator.
+    for source in code_sources {
+        if code_anchor_source_belongs_to_memory(source, memory) {
+            values.insert(
+                (
+                    source.anchor.anchor_kind,
+                    source.anchor.anchor_value_hash.clone(),
+                ),
+                source.normalized_value.clone(),
+            );
+        }
+    }
+    values
+}
+
+fn code_anchor_source_belongs_to_memory(
+    source: &ExtractedAnchorSurface,
+    memory: &StoredMemory,
+) -> bool {
+    source.anchor.memory_id == memory.id
+        && matches!(
+            source.anchor.anchor_kind,
+            MemoryAnchorKind::Path | MemoryAnchorKind::Symbol
+        )
+        && crate::models::memory_anchor_value_hash(
+            source.anchor.anchor_kind,
+            &source.normalized_value,
+        ) == source.anchor.anchor_value_hash
 }
 
 struct ObservedPathAnchorFreshness {
@@ -2195,7 +2315,15 @@ fn observe_path_anchor_freshness(
     captured_commit: Option<&str>,
 ) -> ObservedPathAnchorFreshness {
     let relative_path = Path::new(normalized_path);
-    if !is_safe_workspace_relative_path(relative_path) {
+    if !is_safe_workspace_relative_path(relative_path)
+        || crate::models::memory_anchor::normalize_code_anchor_value(
+            MemoryAnchorKind::Path,
+            normalized_path,
+            Some(git.workspace_path()),
+        )
+        .as_deref()
+            != Some(normalized_path)
+    {
         return observed_path_anchor_status(
             MemoryDriftStatus::Unverifiable,
             "code_anchor_path_unverifiable",
@@ -4383,6 +4511,7 @@ mod tests {
             &GitDriftProbe::new(repo),
             &memory,
             vec![anchor],
+            &[],
         );
         assert_eq!(hint.drift_status, MemoryDriftStatus::Changed);
         assert_eq!(hint.top_reason, "code_anchor_hash_changed");
@@ -4460,6 +4589,7 @@ mod tests {
             &GitDriftProbe::new(workspace),
             &memory,
             vec![anchor],
+            &[],
         );
         assert_eq!(hint.drift_status, MemoryDriftStatus::Unverifiable);
         assert_eq!(hint.top_reason, "code_anchor_mtime_newer_than_anchor");
@@ -4473,6 +4603,344 @@ mod tests {
         assert_eq!(hint.anchors[0].freshness_state, "suspect");
         assert_eq!(hint.anchors[0].freshness, "unknown");
         assert!(hint.anchors[0].stale_anchor);
+        Ok(())
+    }
+
+    fn persist_drift_path_binding(
+        connection: &DbConnection,
+        workspace_id: &str,
+        workspace_path: &Path,
+        memory_id: &str,
+        path: &str,
+        captured_commit: Option<&str>,
+    ) -> Result<StoredMemory, String> {
+        let memory_id = crate::testing::mem(memory_id);
+        let mut input = recent_pack_test_memory_input(
+            workspace_id,
+            "Durable guidance whose body contains no code locator.",
+        );
+        input.provenance_uri = captured_commit.map(|commit| format!("git-sha://{commit}"));
+        connection
+            .insert_memory(&memory_id, &input)
+            .map_err(|error| error.to_string())?;
+        connection.execute_raw(&format!(
+            "UPDATE memories SET provenance_verification_status = 'verified' WHERE id = '{memory_id}'"
+        )).map_err(|error| error.to_string())?;
+        let binding = crate::models::CreateMemoryAnchorInput::from_code_surface(
+            &memory_id,
+            MemoryAnchorKind::Path,
+            path,
+            workspace_path,
+            "memory.anchors",
+        )
+        .ok_or("valid explicit drift binding")?;
+        connection
+            .with_transaction(|| {
+                connection.attach_memory_code_anchor_sources(workspace_id, &memory_id, &[binding])
+            })
+            .map_err(|error| error.to_string())?;
+        connection
+            .get_memory(&memory_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "bound drift memory missing".to_owned())
+    }
+
+    #[test]
+    fn persisted_path_bindings_recheck_current_changed_and_missing_sources_without_body_locators()
+    -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
+        for path in ["src/current.rs", "src/changed.rs"] {
+            std::fs::write(root.join(path), "pub fn original() {}\n")
+                .map_err(|error| error.to_string())?;
+        }
+        run_memory_drift_git(root, &["init", "-q", "-b", "main"])?;
+        run_memory_drift_git(root, &["config", "user.email", "ee-test@example.test"])?;
+        run_memory_drift_git(root, &["config", "user.name", "ee test"])?;
+        run_memory_drift_git(root, &["add", "src/current.rs", "src/changed.rs"])?;
+        run_memory_drift_git(
+            root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "baseline",
+            ],
+        )?;
+        let captured = git_output(root, &["rev-parse", "--verify", "HEAD"])
+            .and_then(|output| first_hex_commit(&output))
+            .ok_or("captured commit")?;
+        let (connection, workspace_id) = recent_pack_test_connection(root)?;
+        let mut fixtures = Vec::new();
+        for (id, path, status) in [
+            (
+                "mem_explicit_current",
+                "src/current.rs",
+                MemoryDriftStatus::Current,
+            ),
+            (
+                "mem_explicit_changed",
+                "src/changed.rs",
+                MemoryDriftStatus::Changed,
+            ),
+            (
+                "mem_explicit_missing",
+                "src/missing.rs",
+                MemoryDriftStatus::MissingSource,
+            ),
+        ] {
+            let memory = persist_drift_path_binding(
+                &connection,
+                &workspace_id,
+                root,
+                id,
+                path,
+                Some(&captured),
+            )?;
+            assert!(!memory.content.contains(path));
+            fixtures.push((memory, path, status));
+        }
+        std::fs::write(root.join("src/changed.rs"), "pub fn changed() {}\n")
+            .map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        connection
+            .begin_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        let ids = fixtures
+            .iter()
+            .map(|(memory, _, _)| memory.id.as_str())
+            .collect::<Vec<_>>();
+        let mut anchors = connection
+            .list_memory_anchors_batch(&ids)
+            .map_err(|error| error.to_string())?;
+        let mut bindings = connection
+            .list_memory_code_anchor_sources_batch(&ids)
+            .map_err(|error| error.to_string())?;
+        let probe = GitDriftProbe::new(root);
+        for (memory, path, status) in &fixtures {
+            let hint = memory_drift_report_hint_from_memory(&connection, &probe, memory)
+                .map_err(|error| error.to_string())?;
+            let batched = memory_drift_report_hint_from_memory_and_anchors(
+                &probe,
+                memory,
+                anchors
+                    .remove(&memory.id)
+                    .ok_or("batched canonical anchor")?,
+                &bindings
+                    .remove(&memory.id)
+                    .ok_or("batched durable locator")?,
+            );
+            assert_eq!(&hint.drift_status, status, "{path}");
+            assert_eq!(hint, batched, "scalar/batch parity for {path}");
+            assert_eq!(hint.anchors.len(), 1);
+            assert_eq!(
+                selected_memory_drift_hint(memory, hint.clone()).is_some(),
+                *status != MemoryDriftStatus::Current
+            );
+            assert!(
+                !serde_json::to_string(&hint)
+                    .map_err(|error| error.to_string())?
+                    .contains(path)
+            );
+        }
+        assert!(
+            connection.begin_read_snapshot().is_err(),
+            "borrowed snapshot retained"
+        );
+        connection
+            .rollback_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        for (memory, _, _) in &fixtures {
+            assert_eq!(
+                connection
+                    .list_memory_anchors(&memory.id)
+                    .map_err(|error| error.to_string())?[0]
+                    .freshness_state,
+                MemoryAnchorFreshnessState::Current,
+                "read must not persist its observation"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_binding_preserves_canonical_staleness_and_reports_lost_or_corrupt_authority()
+    -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
+        std::fs::write(root.join("src/kept.rs"), "pub fn kept() {}\n")
+            .map_err(|error| error.to_string())?;
+        let (connection, workspace_id) = recent_pack_test_connection(root)?;
+        let memory = persist_drift_path_binding(
+            &connection,
+            &workspace_id,
+            root,
+            "mem_explicit_authority",
+            "src/kept.rs",
+            None,
+        )?;
+        connection.execute_raw(&format!(
+            "UPDATE memory_anchors SET freshness_state = 'stale', updated_at = '9999-01-01T00:00:00Z' WHERE memory_id = '{}'", memory.id
+        )).map_err(|error| error.to_string())?;
+        let hint =
+            memory_drift_report_hint_from_memory(&connection, &GitDriftProbe::new(root), &memory)
+                .map_err(|error| error.to_string())?;
+        assert_eq!(hint.drift_status, MemoryDriftStatus::StaleAnchor);
+        assert_eq!(hint.anchors[0].freshness_state, "stale");
+        connection
+            .execute_raw(&format!(
+                "DELETE FROM memory_anchors WHERE memory_id = '{}'",
+                memory.id
+            ))
+            .map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let hint =
+            memory_drift_selection_hint_for_memory(&connection, &GitDriftProbe::new(root), &memory)
+                .map_err(|error| error.to_string())?
+                .ok_or("orphan locator must remain visible")?;
+        assert_eq!(hint.drift_status, MemoryDriftStatus::Unverifiable);
+        assert_eq!(hint.top_reason, "code_anchor_state_unavailable");
+        assert!(
+            hint.anchors.is_empty(),
+            "do not invent canonical capture metadata"
+        );
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        connection.execute_raw(&format!(
+            "UPDATE memory_code_anchor_sources SET normalized_value = 'src/different.rs' WHERE memory_id = '{}'", memory.id
+        )).map_err(|error| error.to_string())?;
+        let error =
+            memory_drift_report_hint_from_memory(&connection, &GitDriftProbe::new(root), &memory)
+                .expect_err("mismatched source hash cannot become an empty locator map");
+        assert!(!error.to_string().contains("src/different.rs"));
+        assert!(
+            connection
+                .list_memory_code_anchor_sources_batch(&[&memory.id])
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_path_without_a_locator_remains_explicitly_unverifiable() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        let (connection, workspace_id) = recent_pack_test_connection(root)?;
+        let memory = persist_drift_path_binding(
+            &connection,
+            &workspace_id,
+            root,
+            "missing_durable_locator",
+            "src/absent.rs",
+            None,
+        )?;
+        connection
+            .execute_raw(&format!(
+                "DELETE FROM memory_code_anchor_sources WHERE memory_id = '{}'",
+                memory.id
+            ))
+            .map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let hint =
+            memory_drift_selection_hint_for_memory(&connection, &GitDriftProbe::new(root), &memory)
+                .map_err(|error| error.to_string())?
+                .ok_or("a surviving anchor must not silently claim freshness without a locator")?;
+        assert_eq!(hint.drift_status, MemoryDriftStatus::Unverifiable);
+        assert_eq!(hint.top_reason, "code_anchor_locator_unavailable");
+        assert_eq!(hint.anchors.len(), 1);
+        assert_eq!(hint.anchors[0].freshness_state, "suspect");
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        assert_eq!(
+            connection
+                .list_memory_anchors(&memory.id)
+                .map_err(|error| error.to_string())?[0]
+                .freshness_state,
+            MemoryAnchorFreshnessState::Current,
+            "read must not rewrite the last stored freshness decision"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn persisted_binding_never_resolves_a_foreign_workspaces_relative_path() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().join("owner");
+        let other_root = temp.path().join("other");
+        std::fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&other_root).map_err(|error| error.to_string())?;
+        let (connection, workspace_id) = recent_pack_test_connection(&root)?;
+        let memory = persist_drift_path_binding(
+            &connection,
+            &workspace_id,
+            &root,
+            "mem_foreign_locator",
+            "src/absent.rs",
+            None,
+        )?;
+        let probe = GitDriftProbe::new(&other_root);
+        let hint = memory_drift_report_hint_from_memory(&connection, &probe, &memory)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(hint.drift_status, MemoryDriftStatus::Unverifiable);
+        assert_eq!(hint.top_reason, "code_anchor_workspace_mismatch");
+        assert_eq!(probe.git_invocations(), 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_path_binding_rejects_a_symlink_escape_after_attachment() -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let outside = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
+        std::fs::write(root.join("src/lib.rs"), "pub fn local() {}\n")
+            .map_err(|error| error.to_string())?;
+        std::fs::write(outside.path().join("lib.rs"), "pub fn outside() {}\n")
+            .map_err(|error| error.to_string())?;
+        let (connection, workspace_id) = recent_pack_test_connection(root)?;
+        let memory = persist_drift_path_binding(
+            &connection,
+            &workspace_id,
+            root,
+            "mem_escaped_locator",
+            "src/lib.rs",
+            None,
+        )?;
+        std::fs::rename(root.join("src"), root.join("original-src"))
+            .map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(outside.path(), root.join("src"))
+            .map_err(|error| error.to_string())?;
+        let hint =
+            memory_drift_report_hint_from_memory(&connection, &GitDriftProbe::new(root), &memory)
+                .map_err(|error| error.to_string())?;
+        assert_eq!(hint.drift_status, MemoryDriftStatus::Unverifiable);
+        assert_eq!(hint.top_reason, "code_anchor_path_unverifiable");
+        assert_eq!(hint.anchors[0].freshness_state, "suspect");
         Ok(())
     }
 
@@ -4573,6 +5041,7 @@ mod tests {
                 &probe,
                 memory,
                 vec![anchor.clone()],
+                &[],
             ));
             independent_invocations += probe.git_invocations();
         }
@@ -4585,6 +5054,7 @@ mod tests {
                     &shared_probe,
                     memory,
                     vec![anchor.clone()],
+                    &[],
                 )
             })
             .collect::<Vec<_>>();
@@ -4620,8 +5090,12 @@ mod tests {
         let probe = GitDriftProbe::new(workspace);
         for id in ["mem_1", "mem_2", "mem_3"] {
             let (memory, anchor) = git_probe_test_memory(id, captured, "src/a.rs");
-            let hint =
-                memory_drift_report_hint_from_memory_and_anchors(&probe, &memory, vec![anchor]);
+            let hint = memory_drift_report_hint_from_memory_and_anchors(
+                &probe,
+                &memory,
+                vec![anchor],
+                &[],
+            );
             assert_eq!(hint.drift_status, MemoryDriftStatus::Unverifiable);
             assert_eq!(hint.top_reason, "code_anchor_capture_unavailable");
             assert_eq!(hint.current_commit, None);

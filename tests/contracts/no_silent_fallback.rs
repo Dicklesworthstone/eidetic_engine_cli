@@ -3644,18 +3644,11 @@ const INVENTORY_RULES: &[InventoryRule] = &[
         "FAILS CLOSED: the default feeds `serde_json::from_str(\"\")`, which immediately errors and maps to `malformed_evidence_input(\"invalid stored evidence security metadata\")?`.",
     ),
     allowed_in(
-        "NSF-DB-CODE-ANCHOR-SOURCES-PRE-V133",
-        "src/db/mod.rs",
-        "list_memory_code_anchor_sources",
-        "if self.schema_version()?.unwrap_or(0) < V133_MEMORY_CODE_ANCHOR_SOURCES.version() {",
-        "After `schema_version()?` succeeds, read-only inspection on a pre-V133 store where `memory_code_anchor_sources` does not exist yet returns no durable code-anchor source rows without mutating the older schema.",
-    ),
-    allowed_in(
         "NSF-DB-CODE-ANCHOR-SOURCES-MAP-MISS",
         "src/db/mod.rs",
         "list_memory_code_anchor_sources",
         ".unwrap_or_default()",
-        "After `code_anchor_sources_for_memories(&[memory_id])?` succeeds, a map miss means that memory has no durable code-anchor source rows.",
+        "After `list_memory_code_anchor_sources_batch(&[memory_id])?` succeeds, a map miss means that memory has no durable code-anchor source rows. The batch propagates schema and binding-read failures; pre-V133 stores have no source table and return an empty successful map without migration.",
     ),
     allowed_in(
         "NSF-DB-ANCHOR-REFRESH-DURABLE-BINDINGS",
@@ -3748,7 +3741,7 @@ const INVENTORY_RULES: &[InventoryRule] = &[
         "src/core/context.rs",
         "push_selected_context_memory_drift_degradations",
         "anchors.remove(*memory_id).unwrap_or_default(),",
-        "list_memory_anchors_batch inserts a memory only when it has at least one anchor row, so a memory missing from the batch map has no anchors, which is the answer the isolated per-memory read gives too. A FAILED batch is not this case: `.ok()` turns it into None, and every memory then takes memory_drift_selection_hint_for_memory, whose read errors stay per-item diagnostics.",
+        "Two sites, multiplicity 2: canonical anchors and durable code-source bindings are defaulted only after BOTH batch reads succeeded. Each map contains a memory only when it has rows, so a missing entry means no matching anchors or locators. If EITHER batch fails, every memory takes memory_drift_selection_hint_for_memory instead; isolated read errors stay per-item diagnostics and healthy memories keep their hints.",
     ),
     allowed_in(
         "NSF-CORE-PACK-CANDIDATE-SEAL-BATCH-FALLBACK",

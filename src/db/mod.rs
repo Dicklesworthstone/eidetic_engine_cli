@@ -27893,16 +27893,44 @@ impl DbConnection {
         &self,
         memory_id: &str,
     ) -> Result<Vec<ExtractedAnchorSurface>> {
-        if self.schema_version()?.unwrap_or(0) < V133_MEMORY_CODE_ANCHOR_SOURCES.version() {
-            return Ok(Vec::new());
-        }
         Ok(self
-            .code_anchor_sources_for_memories(&[memory_id])?
+            .list_memory_code_anchor_sources_batch(&[memory_id])?
             .remove(memory_id)
-            .unwrap_or_default()
+            .unwrap_or_default())
+    }
+
+    /// Read validated durable locators for selected memories in bounded pages.
+    /// The caller owns the source snapshot; a malformed binding fails the
+    /// whole read instead of becoming an absent locator or a partial map.
+    /// Older schemas have no durable bindings and keep text-anchor fallback.
+    pub(crate) fn list_memory_code_anchor_sources_batch(
+        &self,
+        memory_ids: &[&str],
+    ) -> Result<BTreeMap<String, Vec<ExtractedAnchorSurface>>> {
+        let mut sources = BTreeMap::new();
+        if memory_ids.is_empty()
+            || self.schema_version()?.unwrap_or(0) < V133_MEMORY_CODE_ANCHOR_SOURCES.version()
+        {
+            return Ok(sources);
+        }
+        let ids = memory_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|(surface, _, _)| surface)
-            .collect())
+            .collect::<Vec<_>>();
+        for page in ids.chunks(MEMORY_INDEX_METADATA_BATCH_SIZE) {
+            for (memory_id, bindings) in self.code_anchor_sources_for_memories(page)? {
+                sources.insert(
+                    memory_id,
+                    bindings
+                        .into_iter()
+                        .map(|(surface, _, _)| surface)
+                        .collect(),
+                );
+            }
+        }
+        Ok(sources)
     }
 
     /// One bounded source query also loads canonical freshness, without turning
@@ -46348,6 +46376,37 @@ mod code_anchor_recovery_tests {
             .unwrap();
         let memory = db.get_memory(MEMORY).unwrap().unwrap();
         (db, memory)
+    }
+
+    #[test]
+    fn code_anchor_source_batch_matches_scalar_without_creating_an_absent_schema() {
+        let empty = DbConnection::open_memory().unwrap();
+        let (result, queries) =
+            capture_query_sql_for_test(|| empty.list_memory_code_anchor_sources_batch(&[]));
+        assert!(result.unwrap().is_empty());
+        assert!(queries.is_empty());
+        assert!(
+            empty
+                .list_memory_code_anchor_sources_batch(&[MEMORY])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!empty.migration_table_exists().unwrap());
+
+        let (db, _) = fixture();
+        db.begin_read_snapshot().unwrap();
+        let expected = db.list_memory_code_anchor_sources(MEMORY).unwrap();
+        let batch = db
+            .list_memory_code_anchor_sources_batch(&[
+                MEMORY,
+                "mem_00000000000000000000000999",
+                MEMORY,
+            ])
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[MEMORY], expected);
+        assert!(db.begin_read_snapshot().is_err());
+        db.rollback_read_snapshot().unwrap();
     }
 
     fn path_query(path: &str) -> RecallQuery {
