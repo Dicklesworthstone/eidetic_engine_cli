@@ -19395,7 +19395,7 @@ ee workspace hygiene --workspace . --json
 
 **Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
 
-**Why not yet.** The WORKSPACE_HYGIENE_CONFIG_INVALID_CODE constant in src/models/degradation.rs is never used.
+**Why not yet.** The WORKSPACE_HYGIENE_CONFIG_INVALID_CODE constant in src/models/degradation.rs is never used. The classifier reads its patterns from the EE_WORKSPACE_HYGIENE_*_PATTERNS environment variables, not a config file, and an invalid value fails ee workspace hygiene closed with a configuration error (workspace_hygiene_classifier_config in src/core/workspace.rs) rather than reporting this code.
 
 **Trigger.** Workspace hygiene finds invalid local configuration for scratch/generated path classification.
 
@@ -19820,5 +19820,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:ce89306df0964021fe2d0f3bf89f59ef966279831a9208e3e724374256800ada -->
-<!-- degraded-codes-fingerprint body=sha256:cf71d13d504afe01cca5fcd4e32446a56a7f4c455b74b4ec73541836ff2d6eb5 -->
+<!-- degraded-codes-fingerprint inputs=sha256:a94b4952cb1ea5e0695c771498398eb298a46e548f7a834cc28a9fc8140bd1c5 -->
+<!-- degraded-codes-fingerprint body=sha256:7b0351ac79de097b6d93534d36cb05a99e93ec37c6e36276639c5fe796a1d969 -->

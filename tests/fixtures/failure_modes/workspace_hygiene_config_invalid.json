@@ -8,7 +8,7 @@
   "surfaces": ["workspace hygiene"],
   "severity": "medium",
   "not_yet_emitted": true,
-  "not_yet_emitted_reason": "The WORKSPACE_HYGIENE_CONFIG_INVALID_CODE constant in src/models/degradation.rs is never used.",
+  "not_yet_emitted_reason": "The WORKSPACE_HYGIENE_CONFIG_INVALID_CODE constant in src/models/degradation.rs is never used. The classifier reads its patterns from the EE_WORKSPACE_HYGIENE_*_PATTERNS environment variables, not a config file, and an invalid value fails ee workspace hygiene closed with a configuration error (workspace_hygiene_classifier_config in src/core/workspace.rs) rather than reporting this code.",
   "repair_present": true,
   "trigger": {
     "description": "Workspace hygiene finds invalid local configuration for scratch/generated path classification.",
