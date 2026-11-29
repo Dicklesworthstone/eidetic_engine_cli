@@ -2350,10 +2350,7 @@ pub(crate) fn typed_memory_graph_edges(
     let held = pending_review_graph_memories_by_owner(conn, &active_memory_workspaces)?;
     active_memory_workspaces.retain(|id, _| !held.contains(id));
     let rows = typed_memory_graph_rows(conn, workspace_filter, &active_memory_workspaces)?;
-    let edges = build_typed_memory_graph_edges(
-        &rows,
-        &active_memory_workspaces,
-    );
+    let edges = build_typed_memory_graph_edges(&rows, &active_memory_workspaces);
     snapshot.finish()?;
     Ok(edges)
 }
@@ -2736,9 +2733,7 @@ fn filter_pending_review_links(
     let held = pending_review_graph_memory_ids(conn, &candidates)?;
     Ok(links
         .into_iter()
-        .filter(|link| {
-            !held.contains(&link.src_memory_id) && !held.contains(&link.dst_memory_id)
-        })
+        .filter(|link| !held.contains(&link.src_memory_id) && !held.contains(&link.dst_memory_id))
         .collect())
 }
 
@@ -2788,7 +2783,9 @@ fn pending_review_graph_memories_by_owner(
     for (workspace, ids) in by_workspace {
         held.extend(
             conn.pending_memory_review_ids(workspace, &ids)
-                .map_err(|error| GraphError::storage("verify graph memory review authority", error))?,
+                .map_err(|error| {
+                    GraphError::storage("verify graph memory review authority", error)
+                })?,
         );
     }
     Ok(held)
@@ -9171,7 +9168,10 @@ mod tests {
             },
         ))?;
         assert_eq!(frontier.node_count, 0);
-        let inspection = graph_result(super::inspect_memory_link_snapshot(&connection, WORKSPACE_ID))?;
+        let inspection = graph_result(super::inspect_memory_link_snapshot(
+            &connection,
+            WORKSPACE_ID,
+        ))?;
         assert_eq!(inspection.validation.current_generation, 0);
         // Neither successful readers nor their nested guards may commit or
         // discard the caller's pending write.
@@ -9190,7 +9190,9 @@ mod tests {
         connection
             .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_graph_review")
             .map_err(|error| error.to_string())?;
-        assert!(super::build_memory_graph(&connection, &super::ProjectionOptions::default()).is_err());
+        assert!(
+            super::build_memory_graph(&connection, &super::ProjectionOptions::default()).is_err()
+        );
         connection.begin().map_err(|error| error.to_string())?;
         connection.rollback().map_err(|error| error.to_string())?;
         connection.close().map_err(|error| error.to_string())
@@ -9200,7 +9202,12 @@ mod tests {
     #[test]
     fn pending_review_blocks_stored_frontier_and_typed_edges_until_release() -> TestResult {
         let connection = open_empty_projection_db()?;
-        insert_memory_with_kind(&connection, MEMORY_A, "decision", "Keep the reviewed decision.")?;
+        insert_memory_with_kind(
+            &connection,
+            MEMORY_A,
+            "decision",
+            "Keep the reviewed decision.",
+        )?;
         insert_memory(&connection, MEMORY_B, "Pending review bridge.")?;
         insert_memory(&connection, MEMORY_C, "Independent eligible memory.")?;
         connection
@@ -9250,7 +9257,10 @@ mod tests {
         assert_eq!(frontier.node_count, 2);
         assert!(!frontier.graph.has_edge(MEMORY_A, MEMORY_B));
         assert_eq!(
-            connection.list_all_memory_links(None).map_err(|error| error.to_string())?.len(),
+            connection
+                .list_all_memory_links(None)
+                .map_err(|error| error.to_string())?
+                .len(),
             2,
             "admission preserves the original links for review"
         );
@@ -9288,11 +9298,23 @@ mod tests {
             WORKSPACE_ID,
             &super::CentralityRefreshOptions::default(),
         ))?;
-        assert!(graph_result(super::inspect_memory_link_snapshot(&connection, WORKSPACE_ID))?
-            .validation.is_usable());
+        assert!(
+            graph_result(super::inspect_memory_link_snapshot(
+                &connection,
+                WORKSPACE_ID
+            ))?
+            .validation
+            .is_usable()
+        );
         hold_graph_memory(&connection, MEMORY_B)?;
-        let held = graph_result(super::inspect_memory_link_snapshot(&connection, WORKSPACE_ID))?;
-        assert_eq!(held.validation.result, super::SnapshotValidationResult::Stale);
+        let held = graph_result(super::inspect_memory_link_snapshot(
+            &connection,
+            WORKSPACE_ID,
+        ))?;
+        assert_eq!(
+            held.validation.result,
+            super::SnapshotValidationResult::Stale
+        );
         assert_eq!(held.validation.current_generation, 0);
         connection
             .update_feedback_quarantine_status(
@@ -9302,12 +9324,20 @@ mod tests {
                 None,
             )
             .map_err(|error| error.to_string())?;
-        assert!(graph_result(super::inspect_memory_link_snapshot(&connection, WORKSPACE_ID))?
-            .validation.is_usable());
+        assert!(
+            graph_result(super::inspect_memory_link_snapshot(
+                &connection,
+                WORKSPACE_ID
+            ))?
+            .validation
+            .is_usable()
+        );
         connection
             .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_graph_review")
             .map_err(|error| error.to_string())?;
-        assert!(super::build_memory_graph(&connection, &super::ProjectionOptions::default()).is_err());
+        assert!(
+            super::build_memory_graph(&connection, &super::ProjectionOptions::default()).is_err()
+        );
         assert!(super::inspect_memory_link_snapshot(&connection, WORKSPACE_ID).is_err());
         connection.close().map_err(|error| error.to_string())
     }

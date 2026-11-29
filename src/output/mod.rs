@@ -34,7 +34,10 @@ use crate::core::memory::{
 };
 use crate::core::outcome::{OutcomeQuarantineListReport, OutcomeQuarantineReviewReport};
 use crate::core::quarantine::{QuarantineDegradation, QuarantineEntry, QuarantineReport};
-use crate::core::recorder::RECORDER_EVENTS_LIST_SCHEMA_V1;
+use crate::core::recorder::{
+    RECORDER_EVENTS_LIST_SCHEMA_V1, RECORDER_IMPORT_PLAN_SCHEMA_V1,
+    RECORDER_IMPORT_RESULT_SCHEMA_V1,
+};
 use crate::core::rule::{
     PlaybookExtractReport, RULE_ADD_SCHEMA_V1, RULE_LIST_SCHEMA_V1, RULE_MARK_SCHEMA_V1,
     RULE_SHOW_SCHEMA_V1, RULE_UPDATE_SCHEMA_V1, RuleAddReport, RuleListReport, RuleMarkReport,
@@ -12219,6 +12222,20 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             category: "recorder",
             definition: recorder_events_list_schema_definition,
         },
+        SchemaEntry {
+            id: RECORDER_IMPORT_PLAN_SCHEMA_V1,
+            version: "1",
+            description: "Read-only recorder source mapping plan",
+            category: "recorder",
+            definition: recorder_import_plan_schema_definition,
+        },
+        SchemaEntry {
+            id: RECORDER_IMPORT_RESULT_SCHEMA_V1,
+            version: "1",
+            description: "Atomic recorder import or identical mapped-chain replay receipt",
+            category: "recorder",
+            definition: recorder_import_result_schema_definition,
+        },
         // ─── R-009 (Pass 2): public registry entries for schemas that existed
         //     in docs/schemas/ but were missing from `ee schema list --json`.
         //     Each entry uses `include_str!` to embed the schema JSON at
@@ -14602,6 +14619,65 @@ fn recorder_events_list_schema_definition() -> String {
             "totalCount": { "type": "integer", "minimum": 0 },
             "events": { "type": "array", "items": { "type": "object" } },
             "filters": { "type": "object" }
+        }
+    })
+    .to_string()
+}
+
+fn recorder_import_plan_schema_definition() -> String {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": RECORDER_IMPORT_PLAN_SCHEMA_V1,
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema", "command", "dryRun", "source", "run", "summary",
+            "mutations", "events", "warnings"
+        ],
+        "properties": {
+            "schema": { "const": RECORDER_IMPORT_PLAN_SCHEMA_V1 },
+            "command": { "const": "recorder import" },
+            "dryRun": { "const": true },
+            "source": { "type": "object" },
+            "run": { "type": "object" },
+            "summary": { "type": "object" },
+            "mutations": { "type": "array", "items": { "type": "object" } },
+            "events": { "type": "array", "items": { "type": "object" } },
+            "warnings": { "type": "array", "items": { "type": "string" } }
+        }
+    })
+    .to_string()
+}
+
+fn recorder_import_result_schema_definition() -> String {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": RECORDER_IMPORT_RESULT_SCHEMA_V1,
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema", "command", "sourceType", "sourceId", "runId", "agentId",
+            "workspaceId", "dryRun", "replayed", "eventsImported", "eventsRejected",
+            "payloadBytes", "redactedCount", "chainComplete", "startedAt", "endedAt", "warnings"
+        ],
+        "properties": {
+            "schema": { "const": RECORDER_IMPORT_RESULT_SCHEMA_V1 },
+            "command": { "const": "recorder import" },
+            "sourceType": { "enum": ["cass", "eidetic_legacy", "recorder", "manual"] },
+            "sourceId": { "type": "string" },
+            "runId": { "type": "string" },
+            "agentId": { "type": "string" },
+            "workspaceId": { "type": ["string", "null"] },
+            "dryRun": { "type": "boolean" },
+            "replayed": { "type": "boolean" },
+            "eventsImported": { "type": "integer", "minimum": 0 },
+            "eventsRejected": { "type": "integer", "minimum": 0 },
+            "payloadBytes": { "type": "integer", "minimum": 0 },
+            "redactedCount": { "type": "integer", "minimum": 0 },
+            "chainComplete": { "type": "boolean" },
+            "startedAt": { "type": "string", "format": "date-time" },
+            "endedAt": { "type": "string", "format": "date-time" },
+            "warnings": { "type": "array", "items": { "type": "string" } }
         }
     })
     .to_string()
@@ -27886,6 +27962,8 @@ mod tests {
             crate::steward::MAINTENANCE_JOB_SHOW_SCHEMA_V1,
             crate::steward::MAINTENANCE_JOB_ROW_SCHEMA_V1,
             crate::core::recorder::RECORDER_EVENTS_LIST_SCHEMA_V1,
+            crate::core::recorder::RECORDER_IMPORT_PLAN_SCHEMA_V1,
+            crate::core::recorder::RECORDER_IMPORT_RESULT_SCHEMA_V1,
             crate::db::EVIDENCE_SECURITY_RESCREEN_REPORT_SCHEMA_V1,
         ];
 

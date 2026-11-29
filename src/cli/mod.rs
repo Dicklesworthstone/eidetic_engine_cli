@@ -9051,7 +9051,7 @@ pub enum RecorderCommand {
     /// Append or replay redacted agent workload flight-recorder traces.
     #[command(subcommand)]
     Flight(FlightRecorderCommand),
-    /// Plan a read-only recorder import from connector output.
+    /// Import a CASS event snapshot, or preview connector mapping with --dry-run.
     Import(RecorderImportArgs),
     /// Query recorded events from the event store.
     #[command(subcommand)]
@@ -9453,7 +9453,7 @@ pub struct RecorderFollowArgs {
 /// Arguments for `ee recorder import`.
 #[derive(Clone, Debug, Eq, Parser, PartialEq)]
 pub struct RecorderImportArgs {
-    /// Import source type: cass, eidetic_legacy, recorder, manual.
+    /// Source connector: cass; other kinds support empty --dry-run plans only.
     #[arg(long, default_value = "cass", value_name = "TYPE")]
     pub source_type: String,
 
@@ -9465,7 +9465,7 @@ pub struct RecorderImportArgs {
     #[arg(long, value_name = "PATH")]
     pub input: Option<PathBuf>,
 
-    /// Agent ID to attach to the planned imported recorder run.
+    /// Agent ID to attach to the imported recorder run.
     #[arg(long, value_name = "AGENT_ID")]
     pub agent_id: Option<String>,
 
@@ -9477,7 +9477,7 @@ pub struct RecorderImportArgs {
     #[arg(long, value_name = "WORKSPACE_ID")]
     pub workspace_id: Option<String>,
 
-    /// Maximum source events to map into the dry-run plan.
+    /// Maximum source events to map into the import.
     #[arg(long, default_value_t = crate::core::recorder::DEFAULT_RECORDER_IMPORT_LIMIT)]
     pub max_events: usize,
 
@@ -9489,7 +9489,7 @@ pub struct RecorderImportArgs {
     #[arg(long, action = ArgAction::SetTrue)]
     pub redact: bool,
 
-    /// Required: render the import plan without writing recorder storage.
+    /// Render the import plan without opening or writing recorder storage.
     #[arg(long, action = ArgAction::SetTrue)]
     pub dry_run: bool,
 }
@@ -31855,18 +31855,6 @@ where
     W: Write,
     E: Write,
 {
-    if !args.dry_run {
-        let error = crate::core::recorder::RecorderImportError {
-            code: crate::core::recorder::RecorderImportErrorCode::DryRunRequired,
-            message: "Recorder import requires --dry-run until the CLI wires non-dry-run imports to the persisted recorder store.".to_owned(),
-            repair: "Use ee recorder import --source-id <source> --dry-run --json.".to_owned(),
-            details: Box::new(serde_json::json!({
-                "dryRun": false,
-            })),
-        };
-        return write_recorder_import_error(cli.renderer(), stdout, stderr, &error);
-    }
-
     let source_type = match args.source_type.parse::<crate::models::ImportSourceType>() {
         Ok(source_type) => source_type,
         Err(_) => {
@@ -31924,23 +31912,44 @@ where
         dry_run: args.dry_run,
     };
 
-    let report = match crate::core::recorder::plan_recorder_import(&options) {
+    if !args.dry_run
+        && let Err(error) = crate::core::recorder::validate_recorder_import_execution(&options)
+    {
+        return write_recorder_import_error(cli.renderer(), stdout, stderr, &error);
+    }
+    // Validate the complete source before opening a write connection. Preview
+    // remains usable in an uninitialized workspace and never migrates a store.
+    let plan = match crate::core::recorder::plan_recorder_import(&options) {
         Ok(report) => report,
         Err(error) => {
             return write_recorder_import_error(cli.renderer(), stdout, stderr, &error);
         }
     };
+    let (data, human_summary) = if args.dry_run {
+        (plan.data_json(), plan.human_summary())
+    } else {
+        let connection = match open_recorder_database_for_write(cli) {
+            Ok(connection) => connection,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+        let report = match crate::core::recorder::execute_recorder_import(&options, &connection) {
+            Ok(report) => report,
+            Err(error) => {
+                return write_recorder_import_error(cli.renderer(), stdout, stderr, &error);
+            }
+        };
+        (report.data_json(), report.human_summary())
+    };
 
     match cli.renderer() {
         output::Renderer::Human | output::Renderer::Markdown => {
-            write_stdout(stdout, &report.human_summary())
+            write_stdout(stdout, &human_summary)
         }
-        output::Renderer::Toon => write_stdout(stdout, &(report.human_summary() + "\n")),
+        output::Renderer::Toon => write_stdout(stdout, &(human_summary + "\n")),
         output::Renderer::Json
         | output::Renderer::Jsonl
         | output::Renderer::Compact
         | output::Renderer::Hook => {
-            let data = report.data_json();
             let json = serde_json::json!({
                 "schema": crate::models::RESPONSE_SCHEMA_V2,
                 "success": true,

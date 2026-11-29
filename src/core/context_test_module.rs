@@ -2563,9 +2563,7 @@ mod tests {
     fn ppr_context_fixture(
         snapshot_status: crate::db::GraphSnapshotStatus,
     ) -> Result<PprContextFixture, String> {
-        use crate::db::{
-            CreateMemoryLinkInput, MemoryLinkRelation, MemoryLinkSource,
-        };
+        use crate::db::{CreateMemoryLinkInput, MemoryLinkRelation, MemoryLinkSource};
 
         let temp_root = std::env::temp_dir();
         let tempdir = tempfile::Builder::new()
@@ -6834,7 +6832,8 @@ pub fn unrelated_context() -> u64 {{
                 0.5,
                 &Ok(true),
                 &mut Vec::new(),
-            ).reranked_candidates,
+            )
+            .reranked_candidates,
             3,
         );
         let snapshot = fixture
@@ -6865,7 +6864,8 @@ pub fn unrelated_context() -> u64 {{
                 &mut hits_fixture_candidates(&fixture)?,
                 &Ok(true),
                 &mut Vec::new(),
-            ).boosted_candidates,
+            )
+            .boosted_candidates,
             2,
         );
         hold_context_graph_memory(&fixture, fixture.neighbor)?;
@@ -6880,7 +6880,8 @@ pub fn unrelated_context() -> u64 {{
                 0.5,
                 &Ok(true),
                 &mut degraded,
-            ).reranked_candidates,
+            )
+            .reranked_candidates,
             0,
         );
         assert_eq!(
@@ -6891,7 +6892,8 @@ pub fn unrelated_context() -> u64 {{
                 &mut held,
                 &Ok(true),
                 &mut degraded,
-            ).boosted_candidates,
+            )
+            .boosted_candidates,
             0,
         );
         assert_eq!(held[1].relevance.into_inner(), 0.2);
@@ -6920,7 +6922,8 @@ pub fn unrelated_context() -> u64 {{
                 0.5,
                 &Ok(true),
                 &mut degraded,
-            ).reranked_candidates,
+            )
+            .reranked_candidates,
             3,
         );
         assert_eq!(released[1].relevance, warm[1].relevance);
@@ -6933,7 +6936,8 @@ pub fn unrelated_context() -> u64 {{
                 &mut hits_fixture_candidates(&fixture)?,
                 &Ok(true),
                 &mut degraded,
-            ).boosted_candidates,
+            )
+            .boosted_candidates,
             2,
         );
         let released_tree = super::context_proximity_tree_with_cache(&fixture.connection, &cache)
@@ -6962,11 +6966,16 @@ pub fn unrelated_context() -> u64 {{
                 0.5,
                 &Ok(true),
                 &mut degraded,
-            ).reranked_candidates,
+            )
+            .reranked_candidates,
             0,
         );
         assert_eq!(unavailable[1].relevance.into_inner(), 0.2);
-        assert!(degraded.iter().any(|item| item.code == "context_graph_snapshot_unavailable"));
+        assert!(
+            degraded
+                .iter()
+                .any(|item| item.code == "context_graph_snapshot_unavailable")
+        );
         Ok(())
     }
 
@@ -6998,29 +7007,56 @@ pub fn unrelated_context() -> u64 {{
             max_hops: 2,
             ..Default::default()
         };
-        let workspaces = BTreeSet::from([
-            WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
-        ]);
+        let workspaces =
+            BTreeSet::from([WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string()]);
         let (before, _, _) = super::graph_hint_nodes(
-            &fixture.connection, &hints, &workspaces, false, &mut Vec::new(),
+            &fixture.connection,
+            &hints,
+            &workspaces,
+            false,
+            &mut Vec::new(),
         );
         assert_eq!(before.len(), 3);
         hold_context_graph_memory(&fixture, fixture.neighbor)?;
         let (held, _, _) = super::graph_hint_nodes(
-            &fixture.connection, &hints, &workspaces, false, &mut Vec::new(),
+            &fixture.connection,
+            &hints,
+            &workspaces,
+            false,
+            &mut Vec::new(),
         );
-        assert_eq!(held.into_keys().collect::<Vec<_>>(), [fixture.seed.to_string()]);
+        assert_eq!(
+            held.into_keys().collect::<Vec<_>>(),
+            [fixture.seed.to_string()]
+        );
         let held_seed = crate::models::QueryGraphHints {
             seed_memories: vec![fixture.neighbor.to_string()],
             ..hints.clone()
         };
-        assert!(super::graph_hint_nodes(
-            &fixture.connection, &held_seed, &workspaces, false, &mut Vec::new(),
-        ).0.is_empty());
+        assert!(
+            super::graph_hint_nodes(
+                &fixture.connection,
+                &held_seed,
+                &workspaces,
+                false,
+                &mut Vec::new(),
+            )
+            .0
+            .is_empty()
+        );
         release_context_graph_memory(&fixture)?;
-        assert_eq!(super::graph_hint_nodes(
-            &fixture.connection, &hints, &workspaces, false, &mut Vec::new(),
-        ).0.len(), 3);
+        assert_eq!(
+            super::graph_hint_nodes(
+                &fixture.connection,
+                &hints,
+                &workspaces,
+                false,
+                &mut Vec::new(),
+            )
+            .0
+            .len(),
+            3
+        );
         Ok(())
     }
 
@@ -7039,7 +7075,8 @@ pub fn unrelated_context() -> u64 {{
                         workspace_id: workspace_id.clone(),
                         level: "episodic".to_owned(),
                         kind: "failure".to_owned(),
-                        content: "The quasar upload failed after the release receipt expired.".to_owned(),
+                        content: "The quasar upload failed after the release receipt expired."
+                            .to_owned(),
                         workflow_id: None,
                         confidence: 0.9,
                         utility: 0.8,
@@ -7108,11 +7145,18 @@ pub fn unrelated_context() -> u64 {{
         };
         let before = score_neighbor()?;
         hold_context_graph_memory(&fixture, typed_neighbor)?;
-        let inspection = crate::graph::inspect_memory_link_snapshot(&fixture.connection, &workspace_id)
-            .map_err(|error| error.to_string())?;
-        assert!(inspection.validation.is_usable(), "explicit edges are unchanged");
+        let inspection =
+            crate::graph::inspect_memory_link_snapshot(&fixture.connection, &workspace_id)
+                .map_err(|error| error.to_string())?;
+        assert!(
+            inspection.validation.is_usable(),
+            "explicit edges are unchanged"
+        );
         let held = score_neighbor()?;
-        assert!(held > before, "a held typed neighbor must stop consuming graph rank");
+        assert!(
+            held > before,
+            "a held typed neighbor must stop consuming graph rank"
+        );
         release_context_graph_memory(&fixture)?;
         assert!((score_neighbor()? - before).abs() < 1.0e-6);
         Ok(())

@@ -435,7 +435,7 @@ fn recorder_import_dry_run_maps_cass_view_without_mutation() -> TestResult {
 }
 
 #[test]
-fn recorder_import_requires_dry_run_with_stable_error_code() -> TestResult {
+fn recorder_import_requires_source_input_before_opening_store() -> TestResult {
     let output = run_ee(&[
         "recorder",
         "import",
@@ -445,7 +445,11 @@ fn recorder_import_requires_dry_run_with_stable_error_code() -> TestResult {
         "/sessions/cass-a.jsonl",
         "--json",
     ])?;
-    ensure_equal(&output.status.code(), &Some(1), "exit code")?;
+    ensure_equal(
+        &output.status.code(),
+        &Some(5),
+        "missing source input exit code",
+    )?;
     ensure(output.stderr.is_empty(), "json error stderr empty")?;
     let value = stdout_json(&output)?;
     ensure_equal(
@@ -455,8 +459,157 @@ fn recorder_import_requires_dry_run_with_stable_error_code() -> TestResult {
     )?;
     ensure_equal(
         &value["error"]["code"],
-        &serde_json::json!("recorder_import_dry_run_required"),
+        &serde_json::json!("recorder_import_invalid_source_shape"),
         "stable error code",
+    )
+}
+
+#[test]
+fn recorder_import_persists_auditable_events_and_replays_without_duplicates() -> TestResult {
+    let (tempdir, workspace) = initialized_recorder_workspace()?;
+    let input_path = tempdir.path().join("cass-import.json");
+    fs::write(
+        &input_path,
+        serde_json::json!({
+            "lines": [
+                {"line": 1, "content": "password=recorder-import-private-fixture"},
+                {"line": 2, "content": "{\"type\":\"tool_use\",\"name\":\"shell\"}"},
+            ]
+        })
+        .to_string(),
+    )
+    .map_err(|error| error.to_string())?;
+    let input = input_path.to_string_lossy().into_owned();
+    let import_args = [
+        "--workspace",
+        workspace.as_str(),
+        "--json",
+        "recorder",
+        "import",
+        "--source-type",
+        "cass",
+        "--source-id",
+        "cass://persisted-import-fixture",
+        "--input",
+        input.as_str(),
+        "--agent-id",
+        "codex",
+        "--session-id",
+        "import-session",
+    ];
+    let first = run_ee(&import_args)?;
+    ensure_command_success(&first, "recorder import")?;
+    ensure(first.stderr.is_empty(), "import JSON stderr empty")?;
+    ensure(
+        !String::from_utf8_lossy(&first.stdout).contains("recorder-import-private-fixture"),
+        "import must not echo source content",
+    )?;
+    let first = stdout_json(&first)?;
+    ensure_equal(
+        &first["data"]["schema"],
+        &serde_json::json!("ee.recorder.import_result.v1"),
+        "result schema",
+    )?;
+    ensure_equal(
+        &first["data"]["eventsImported"],
+        &serde_json::json!(2),
+        "new event count",
+    )?;
+    ensure_equal(
+        &first["data"]["replayed"],
+        &serde_json::json!(false),
+        "first import is new",
+    )?;
+    let run_id = first["data"]["runId"]
+        .as_str()
+        .ok_or("import run ID")?
+        .to_owned();
+    let list = || {
+        run_ee(&[
+            "--workspace",
+            workspace.as_str(),
+            "--json",
+            "recorder",
+            "events",
+            "list",
+            "--run-id",
+            run_id.as_str(),
+        ])
+    };
+    let listed = list()?;
+    ensure_command_success(&listed, "fresh-process event list")?;
+    let listed = stdout_json(&listed)?;
+    ensure_equal(
+        &listed["data"]["count"],
+        &serde_json::json!(2),
+        "durable event count",
+    )?;
+    let events = listed["data"]["events"].as_array().ok_or("stored events")?;
+    let first_event = events
+        .iter()
+        .find(|event| event["sequence"].as_u64() == Some(1))
+        .ok_or("first stored event")?;
+    let second_event = events
+        .iter()
+        .find(|event| event["sequence"].as_u64() == Some(2))
+        .ok_or("second stored event")?;
+    ensure_equal(
+        &first_event["chainStatus"],
+        &serde_json::json!("root"),
+        "first chain link",
+    )?;
+    ensure_equal(
+        &second_event["chainStatus"],
+        &serde_json::json!("linked"),
+        "second chain link",
+    )?;
+
+    let replay = run_ee(&import_args)?;
+    ensure_command_success(&replay, "identical mapped-chain replay")?;
+    let replay = stdout_json(&replay)?;
+    ensure_equal(
+        &replay["data"]["replayed"],
+        &serde_json::json!(true),
+        "replay receipt",
+    )?;
+    ensure_equal(
+        &replay["data"]["eventsImported"],
+        &serde_json::json!(0),
+        "replay creates no events",
+    )?;
+    ensure_equal(
+        &replay["data"]["startedAt"],
+        &first["data"]["startedAt"],
+        "original start timestamp",
+    )?;
+    ensure_equal(
+        &replay["data"]["endedAt"],
+        &first["data"]["endedAt"],
+        "original end timestamp",
+    )?;
+
+    fs::write(
+        &input_path,
+        r#"{"lines":[{"line":1,"content":"changed source"}]}"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let conflict = run_ee(&import_args)?;
+    ensure_equal(
+        &conflict.status.code(),
+        &Some(5),
+        "changed source refuses import",
+    )?;
+    ensure_equal(
+        &stdout_json(&conflict)?["error"]["code"],
+        &serde_json::json!("recorder_import_conflict"),
+        "changed source conflict",
+    )?;
+    let after = list()?;
+    ensure_command_success(&after, "event list after conflict")?;
+    ensure_equal(
+        &stdout_json(&after)?["data"]["events"],
+        &listed["data"]["events"],
+        "replay and refusal preserve accepted chain",
     )
 }
 
@@ -619,7 +772,7 @@ fn procedure_export_reports_not_found_for_missing_record() -> TestResult {
     assert_procedure_not_found(&output, procedure_id)
 }
 
-fn ensure_procedure_export_success(output: &Output, context: &str) -> TestResult {
+fn ensure_command_success(output: &Output, context: &str) -> TestResult {
     let stdout =
         ee::policy::redact_git_capture_text(&String::from_utf8_lossy(&output.stdout)).content;
     let stderr =
@@ -665,7 +818,7 @@ fn procedure_export_redacts_persisted_content_in_every_public_format() -> TestRe
             "--json",
         ])
         .map_err(|error| ee::policy::redact_git_capture_text(&error).content)?;
-        ensure_procedure_export_success(&proposed, "procedure proposal")?;
+        ensure_command_success(&proposed, "procedure proposal")?;
         let proposed_json = stdout_json(&proposed)?;
         let procedure_id = proposed_json["procedureId"]
             .as_str()
@@ -686,7 +839,7 @@ fn procedure_export_redacts_persisted_content_in_every_public_format() -> TestRe
                 &path_arg,
                 "--json",
             ])?;
-            ensure_procedure_export_success(&exported, "procedure export")?;
+            ensure_command_success(&exported, "procedure export")?;
             ensure(
                 exported.stderr.is_empty(),
                 "export JSON stderr must be empty",

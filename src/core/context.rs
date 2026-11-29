@@ -12427,7 +12427,8 @@ fn apply_personalized_pagerank_rerank(
         }
     }
 
-    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "PPR rerank") else {
+    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "PPR rerank")
+    else {
         return PersonalizedPageRankRerankMetrics::default();
     };
     let workspace_ids = graph_context_workspace_ids(connection, workspace_path, degraded);
@@ -12499,7 +12500,8 @@ fn apply_personalized_pagerank_rerank(
         .map(|(memory_id, weight)| (memory_id.to_string(), *weight))
         .collect::<BTreeMap<_, _>>();
     let policy = crate::graph::ppr::PersonalizedPageRankPolicy::default();
-    let mut ppr_params = crate::graph::ppr::personalized_pagerank_cache_params(policy, &seed_weights);
+    let mut ppr_params =
+        crate::graph::ppr::personalized_pagerank_cache_params(policy, &seed_weights);
     // The live PPR graph also includes typed-field edges, which are not in
     // memory_links snapshot metrics. Review changes must invalidate cached
     // scores even when the explicit source projection stays byte-identical.
@@ -12531,7 +12533,9 @@ fn apply_personalized_pagerank_rerank(
                     degraded,
                     "context_graph_snapshot_unavailable",
                     ContextResponseSeverity::Low,
-                    format!("PPR rerank skipped because its source graph could not be read: {error}"),
+                    format!(
+                        "PPR rerank skipped because its source graph could not be read: {error}"
+                    ),
                     Some("ee graph centrality-refresh".to_owned()),
                 );
                 return PersonalizedPageRankRerankMetrics::default();
@@ -13131,7 +13135,8 @@ fn apply_context_profile_hits_boost(
     // pushes a degradation on a miss, and its text and code both name the PPR
     // rerank. Borrowing it here would report a HITS skip as a PPR skip, which
     // sends a reader to the wrong subsystem. Same lookup, own attribution.
-    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "HITS boost") else {
+    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "HITS boost")
+    else {
         return ContextProfileHitsBoostMetrics::default();
     };
     let workspace_ids = graph_context_workspace_ids(connection, workspace_path, degraded);
@@ -14499,7 +14504,9 @@ fn context_graph_read_snapshot<'a>(
                 degraded,
                 "context_graph_snapshot_unavailable",
                 ContextResponseSeverity::Low,
-                format!("{surface} skipped because a consistent graph source view could not be opened."),
+                format!(
+                    "{surface} skipped because a consistent graph source view could not be opened."
+                ),
                 Some("ee doctor --json".to_owned()),
             );
             None
@@ -14570,7 +14577,9 @@ fn graph_hint_nodes(
     include_tombstoned: bool,
     degraded: &mut Vec<ContextResponseDegradation>,
 ) -> (BTreeMap<String, GraphHintEvidence>, usize, usize) {
-    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "Graph traversal") else {
+    let Some(source_snapshot) =
+        context_graph_read_snapshot(connection, degraded, "Graph traversal")
+    else {
         return (BTreeMap::new(), 0, 0);
     };
     let mut nodes = BTreeMap::new();
