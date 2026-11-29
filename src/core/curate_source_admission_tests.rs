@@ -396,10 +396,11 @@ fn reflection_ingest_rechecks_source_authority_but_preserves_accepted_replays() 
         assert_eq!(receipt.validation.source_lock, "not_checked");
         // Every source read now fails, proving a completed replay is only a
         // receipt lookup, including the DB's stale-CreateCandidate replay path.
-        fixture
-            .connection
-            .execute_raw("ALTER TABLE memory_seals RENAME TO withheld_seals")
-            .map_err(|error| error.to_string())?;
+        crate::core::search::simulate_ddl(
+            &fixture.connection,
+            "ALTER TABLE memory_seals RENAME TO withheld_seals",
+            "withhold seals",
+        )?;
         let replay = persist_reflection_result_ingest_decision(
             &fixture.connection,
             &fixture.workspace_id,
@@ -461,10 +462,11 @@ fn historical_revealed_and_review_released_sources_remain_eligible() -> TestResu
 #[test]
 fn derivation_source_authority_fails_closed_without_releasing_owned_transaction() -> TestResult {
     let fixture = SourceFixture::new(0x73_500)?;
-    fixture
-        .connection
-        .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_reviews")
-        .map_err(|error| error.to_string())?;
+    crate::core::search::simulate_ddl(
+        &fixture.connection,
+        "ALTER TABLE feedback_quarantine RENAME TO unavailable_reviews",
+        "withhold feedback reviews",
+    )?;
     curate_core::persist_curation_transaction(
         &fixture.connection,
         "test authority snapshot",
@@ -599,9 +601,15 @@ impl ProceduralFixture {
                     raw_event_hash: format!("blake3:{}", "b".repeat(64)),
                 },
             ),
-            "unavailable" => self
-                .connection
-                .execute_raw("ALTER TABLE memory_seals RENAME TO unavailable_procedural_seals"),
+            // Fixture DDL on a used connection can meet fsqlite's empty-page
+            // snapshot refusal (bd-calibration-ddl-snapshot-flake-9zzf9).
+            "unavailable" => {
+                return crate::core::search::simulate_ddl(
+                    &self.connection,
+                    "ALTER TABLE memory_seals RENAME TO unavailable_procedural_seals",
+                    "withhold procedural seals",
+                );
+            }
             _ => return Err(format!("unknown source posture {posture}")),
         }
         .map_err(|error| error.to_string())
