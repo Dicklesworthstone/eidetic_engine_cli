@@ -331,9 +331,18 @@ impl ValidatedGlobalPackSnapshot {
             .collect::<BTreeMap<_, _>>();
         let mut admitted =
             admit_global_store_search_hits(options, selected, global_hits, Some(memories));
+        // Canonical retrieval passes global hits through the source
+        // visibility boundary, which writes validity_window_kind, drops an
+        // unset valid_to and attaches the row's provenance chain. The caller
+        // takes these hits out before that boundary, so apply the same two
+        // annotators here from the pinned rows, or a rehydrated hit loses its
+        // provenance attribution.
+        let reference_time = options.as_of.unwrap_or_else(Utc::now);
         for hit in &mut admitted {
             if let Some(memory) = global_rows.get(hit.doc_id.as_str()) {
                 mark_hit_scope(hit, options.memory_scope, memory);
+                mark_hit_validity(hit, &memory.valid_from, &memory.valid_to, reference_time);
+                let _ = annotate_hit_memory_drift(hit, memory);
             }
             if let Some(metadata) = hit
                 .metadata
