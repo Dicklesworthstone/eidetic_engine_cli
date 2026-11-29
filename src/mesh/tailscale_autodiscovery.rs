@@ -1248,4 +1248,198 @@ mod tests {
             serde_json::to_string_pretty(&report).expect("serialize drifted autodiscovery report");
         assert_ne!(drifted, expected);
     }
+
+    /// A fully unresponsive tailnet: every hello times out after exactly the
+    /// timeout it was given.
+    #[derive(Default)]
+    struct TimeoutEveryPeer {
+        timeouts_ms: Vec<u64>,
+    }
+
+    impl TailscaleHelloProbe for TimeoutEveryPeer {
+        fn probe(
+            &mut self,
+            _peer: &TailscalePeerReport,
+            timeout_ms: u64,
+            _remaining_budget_ms: u64,
+        ) -> TailscalePeerHelloProbe {
+            self.timeouts_ms.push(timeout_ms);
+            TailscalePeerHelloProbe::Timeout {
+                elapsed_ms: timeout_ms,
+            }
+        }
+    }
+
+    #[test]
+    fn autodiscovery_fifty_unresponsive_peers_stop_at_the_total_budget() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/tailscale_autodiscovery/fifty_peers_budget.json"
+        ))
+        .expect("parse fifty_peers_budget fixture");
+        let peer_count = usize::try_from(fixture["peerCount"].as_u64().expect("fixture peerCount"))
+            .expect("peerCount fits usize");
+        let expected_degraded: Vec<&str> = fixture["expectedDegraded"]
+            .as_array()
+            .expect("fixture expectedDegraded")
+            .iter()
+            .map(|code| code.as_str().expect("degraded code is a string"))
+            .collect();
+
+        let allowlist = BTreeSet::new();
+        let denylist = BTreeSet::new();
+        let discovery = config(
+            "workspace-alpha",
+            DiscoveryMode::ServiceTag,
+            &allowlist,
+            &denylist,
+        );
+        let peers = (0..peer_count)
+            .map(|index| peer(&format!("nodekey:peer-{index:02}"), &[EE_MESH_SERVICE_TAG]))
+            .collect();
+        let mut probe = TimeoutEveryPeer::default();
+
+        let report =
+            autodiscover_tailscale_peers(Some(&local_report(peers)), &discovery, &mut probe);
+
+        // Each probe is capped at the budget that remains, so the probes spend
+        // the total budget exactly and the last one is shortened to fit.
+        let expected_probes = usize::try_from(
+            discovery
+                .total_budget_ms
+                .div_ceil(discovery.peer_probe_timeout_ms),
+        )
+        .expect("probe count fits usize");
+        assert!(
+            expected_probes < peer_count,
+            "the scenario must leave peers unprobed, or it does not exercise the budget"
+        );
+        assert_eq!(probe.timeouts_ms.len(), expected_probes);
+        assert_eq!(
+            usize::try_from(report.probed_peer_count).expect("probed count fits usize"),
+            expected_probes
+        );
+        assert_eq!(
+            probe.timeouts_ms.iter().sum::<u64>(),
+            discovery.total_budget_ms
+        );
+        assert!(
+            probe
+                .timeouts_ms
+                .iter()
+                .all(|timeout| *timeout <= discovery.peer_probe_timeout_ms)
+        );
+
+        // Every peer is accounted for: the probed ones timed out, and the rest
+        // were skipped once the budget ran out.
+        assert_eq!(report.eligible_peer_count, 0);
+        assert_eq!(report.skipped_peers.len(), peer_count);
+        assert!(
+            report
+                .skipped_peers
+                .iter()
+                .all(|skipped| skipped.reason == "probe_timeout")
+        );
+
+        // Many timeouts still report each code once, and an exhausted budget is
+        // not misreported as a tailnet with no ee peers.
+        let codes: Vec<&str> = report.degraded.iter().map(|item| item.code).collect();
+        assert_eq!(codes, expected_degraded);
+    }
+
+    #[test]
+    fn autodiscovery_three_peers_mixed_fixture_classifies_each_peer() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/tailscale_autodiscovery/three_peers_mixed.json"
+        ))
+        .expect("parse three_peers_mixed fixture");
+        let cases: Vec<(String, String)> = fixture["peers"]
+            .as_array()
+            .expect("fixture peers")
+            .iter()
+            .map(|case| {
+                (
+                    case["nodeKey"]
+                        .as_str()
+                        .expect("fixture nodeKey")
+                        .to_owned(),
+                    case["expected"]
+                        .as_str()
+                        .expect("fixture expected")
+                        .to_owned(),
+                )
+            })
+            .collect();
+
+        let allowlist = BTreeSet::new();
+        let denylist = BTreeSet::new();
+        let mut probe = FakeProbe::default();
+        for (node_key, expected) in &cases {
+            let outcome = match expected.as_str() {
+                "eligible" => TailscalePeerHelloProbe::Granted {
+                    response: response(node_key, &["workspace-alpha"]),
+                    latency_ms: 10,
+                },
+                "no_discovery_consent_or_non_ee" => TailscalePeerHelloProbe::Declined {
+                    code: HelloErrorCode::DiscoveryConsentDenied,
+                    latency_ms: 10,
+                },
+                "workspace_mismatch" => TailscalePeerHelloProbe::Granted {
+                    response: response(node_key, &["workspace-beta"]),
+                    latency_ms: 10,
+                },
+                other => panic!("three_peers_mixed: no probe outcome for expectation {other}"),
+            };
+            probe = probe.with(node_key, outcome);
+        }
+
+        let report = autodiscover_tailscale_peers(
+            Some(&local_report(
+                cases
+                    .iter()
+                    .map(|(node_key, _)| peer(node_key, &[EE_MESH_SERVICE_TAG]))
+                    .collect(),
+            )),
+            &config(
+                "workspace-alpha",
+                DiscoveryMode::ServiceTag,
+                &allowlist,
+                &denylist,
+            ),
+            &mut probe,
+        );
+
+        for (node_key, expected) in &cases {
+            let eligible = report
+                .ee_capable_peers
+                .iter()
+                .any(|candidate| &candidate.node_key == node_key);
+            let skip_reason = report
+                .skipped_peers
+                .iter()
+                .find(|skipped| &skipped.node_key == node_key)
+                .map(|skipped| skipped.reason.as_str());
+            match expected.as_str() {
+                "eligible" => assert!(
+                    eligible && skip_reason.is_none(),
+                    "{node_key} must be eligible, got skip reason {skip_reason:?}"
+                ),
+                "no_discovery_consent_or_non_ee" => assert!(
+                    !eligible && matches!(skip_reason, Some("no_discovery_consent" | "non_ee")),
+                    "{node_key} must be skipped for consent or as non-ee, got {skip_reason:?}"
+                ),
+                "workspace_mismatch" => assert!(
+                    !eligible && skip_reason == Some("workspace_mismatch"),
+                    "{node_key} must be skipped for a workspace mismatch, got {skip_reason:?}"
+                ),
+                other => panic!("three_peers_mixed: no check for expectation {other}"),
+            }
+        }
+        assert_eq!(report.eligible_peer_count, 1);
+        assert!(
+            report
+                .degraded
+                .iter()
+                .any(|item| item.code == PEER_DISCOVERY_WORKSPACE_MISMATCH_CODE)
+        );
+    }
 }
