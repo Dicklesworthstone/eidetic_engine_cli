@@ -2014,6 +2014,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
                 "memoryIndexJobId",
                 "linkAuditId",
                 "expireAuditId",
+                "warnings",
                 "subscribe",
             ],
             FieldProfile::Full => &["*"],
@@ -2233,12 +2234,15 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
         // Mirrors field_presets in docs/schemas/ee.orient.v1.json, which
         // dd21a2a62 published after this arm was written; matrix.json keeps
         // the two equal. nextCommands is in every preset because orientation
-        // exists to say what to run next.
+        // exists to say what to run next. embed_backend is in every non-full
+        // preset too: retrieval_presets_never_strip_embedding_backend_attribution
+        // holds search, pack, context and orient to that.
         "orient" => match preset {
             FieldProfile::Minimal => &[
                 "schema",
                 "command",
                 "mode",
+                "embed_backend",
                 "workspace",
                 "task",
                 "nextCommands",
@@ -2247,6 +2251,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
                 "schema",
                 "command",
                 "mode",
+                "embed_backend",
                 "workspace",
                 "task",
                 "fastContent",
