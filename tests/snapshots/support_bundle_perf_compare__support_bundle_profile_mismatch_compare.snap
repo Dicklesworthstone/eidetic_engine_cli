@@ -18,7 +18,7 @@ expression: snapshot_value(&report)?
       "commandFamily": "support_bundle",
       "metrics": {
         "bundle.files_found_count": {
-          "value": 7.0,
+          "value": 9.0,
           "unit": "count",
           "volatility": "stable",
           "sourceField": "metrics.bundle.files_found_count"
@@ -30,7 +30,7 @@ expression: snapshot_value(&report)?
           "sourceField": "metrics.bundle.hash_mismatch_count"
         },
         "bundle.manifest_file_count": {
-          "value": 7.0,
+          "value": 9.0,
           "unit": "count",
           "volatility": "stable",
           "sourceField": "metrics.bundle.manifest_file_count"
@@ -42,7 +42,7 @@ expression: snapshot_value(&report)?
           "sourceField": "metrics.bundle.redaction_reason_count"
         },
         "bundle.total_size_bytes": {
-          "value": 970.0,
+          "value": 1308.0,
           "unit": "bytes",
           "volatility": "resource",
           "sourceField": "metrics.bundle.total_size_bytes"
@@ -89,11 +89,23 @@ expression: snapshot_value(&report)?
           "volatility": "stable",
           "sourceField": "metrics.section.profile_evidence.present"
         },
+        "section.swarm_brief_summary.present": {
+          "value": 1.0,
+          "unit": "bool",
+          "volatility": "stable",
+          "sourceField": "metrics.section.swarm_brief_summary.present"
+        },
         "section.swarm_contention_reports.present": {
           "value": 1.0,
           "unit": "bool",
           "volatility": "stable",
           "sourceField": "metrics.section.swarm_contention_reports.present"
+        },
+        "section.swarm_replay_summary.present": {
+          "value": 1.0,
+          "unit": "bool",
+          "volatility": "stable",
+          "sourceField": "metrics.section.swarm_replay_summary.present"
         },
         "section.write_queue_report.present": {
           "value": 1.0,
@@ -146,8 +158,18 @@ expression: snapshot_value(&report)?
           "confidence": null
         },
         {
+          "field": "section.swarm_brief_summary.present",
+          "source": "swarm_brief_summary.json",
+          "confidence": null
+        },
+        {
           "field": "section.swarm_contention_reports.present",
           "source": "scale_benchmark_summary.json",
+          "confidence": null
+        },
+        {
+          "field": "section.swarm_replay_summary.present",
+          "source": "swarm_replay_summary.json",
           "confidence": null
         },
         {
@@ -170,7 +192,7 @@ expression: snapshot_value(&report)?
       "commandFamily": "support_bundle",
       "metrics": {
         "bundle.files_found_count": {
-          "value": 7.0,
+          "value": 9.0,
           "unit": "count",
           "volatility": "stable",
           "sourceField": "metrics.bundle.files_found_count"
@@ -182,7 +204,7 @@ expression: snapshot_value(&report)?
           "sourceField": "metrics.bundle.hash_mismatch_count"
         },
         "bundle.manifest_file_count": {
-          "value": 7.0,
+          "value": 9.0,
           "unit": "count",
           "volatility": "stable",
           "sourceField": "metrics.bundle.manifest_file_count"
@@ -194,7 +216,7 @@ expression: snapshot_value(&report)?
           "sourceField": "metrics.bundle.redaction_reason_count"
         },
         "bundle.total_size_bytes": {
-          "value": 961.0,
+          "value": 1299.0,
           "unit": "bytes",
           "volatility": "resource",
           "sourceField": "metrics.bundle.total_size_bytes"
@@ -241,11 +263,23 @@ expression: snapshot_value(&report)?
           "volatility": "stable",
           "sourceField": "metrics.section.profile_evidence.present"
         },
+        "section.swarm_brief_summary.present": {
+          "value": 1.0,
+          "unit": "bool",
+          "volatility": "stable",
+          "sourceField": "metrics.section.swarm_brief_summary.present"
+        },
         "section.swarm_contention_reports.present": {
           "value": 1.0,
           "unit": "bool",
           "volatility": "stable",
           "sourceField": "metrics.section.swarm_contention_reports.present"
+        },
+        "section.swarm_replay_summary.present": {
+          "value": 1.0,
+          "unit": "bool",
+          "volatility": "stable",
+          "sourceField": "metrics.section.swarm_replay_summary.present"
         },
         "section.write_queue_report.present": {
           "value": 1.0,
@@ -298,8 +332,18 @@ expression: snapshot_value(&report)?
           "confidence": null
         },
         {
+          "field": "section.swarm_brief_summary.present",
+          "source": "swarm_brief_summary.json",
+          "confidence": null
+        },
+        {
           "field": "section.swarm_contention_reports.present",
           "source": "scale_benchmark_summary.json",
+          "confidence": null
+        },
+        {
+          "field": "section.swarm_replay_summary.present",
+          "source": "swarm_replay_summary.json",
           "confidence": null
         },
         {
@@ -314,15 +358,15 @@ expression: snapshot_value(&report)?
     "result": "unchanged",
     "confidence": "medium",
     "worstSeverity": "medium",
-    "deltaCount": 15,
+    "deltaCount": 17,
     "regressionCount": 0,
     "improvementCount": 0
   },
   "deltas": [
     {
       "metric": "bundle.files_found_count",
-      "baselineValue": 7.0,
-      "candidateValue": 7.0,
+      "baselineValue": 9.0,
+      "candidateValue": 9.0,
       "delta": 0.0,
       "deltaPercent": 0.0,
       "direction": "unchanged",
@@ -343,8 +387,8 @@ expression: snapshot_value(&report)?
     },
     {
       "metric": "bundle.manifest_file_count",
-      "baselineValue": 7.0,
-      "candidateValue": 7.0,
+      "baselineValue": 9.0,
+      "candidateValue": 9.0,
       "delta": 0.0,
       "deltaPercent": 0.0,
       "direction": "unchanged",
@@ -365,10 +409,10 @@ expression: snapshot_value(&report)?
     },
     {
       "metric": "bundle.total_size_bytes",
-      "baselineValue": 970.0,
-      "candidateValue": 961.0,
+      "baselineValue": 1308.0,
+      "candidateValue": 1299.0,
       "delta": -9.0,
-      "deltaPercent": -0.9278350515463918,
+      "deltaPercent": -0.6880733944954129,
       "direction": "decreased",
       "severity": "low",
       "ownerHint": "unknown",
@@ -452,7 +496,29 @@ expression: snapshot_value(&report)?
       "volatility": "stable"
     },
     {
+      "metric": "section.swarm_brief_summary.present",
+      "baselineValue": 1.0,
+      "candidateValue": 1.0,
+      "delta": 0.0,
+      "deltaPercent": 0.0,
+      "direction": "unchanged",
+      "severity": "low",
+      "ownerHint": "unknown",
+      "volatility": "stable"
+    },
+    {
       "metric": "section.swarm_contention_reports.present",
+      "baselineValue": 1.0,
+      "candidateValue": 1.0,
+      "delta": 0.0,
+      "deltaPercent": 0.0,
+      "direction": "unchanged",
+      "severity": "low",
+      "ownerHint": "unknown",
+      "volatility": "stable"
+    },
+    {
+      "metric": "section.swarm_replay_summary.present",
       "baselineValue": 1.0,
       "candidateValue": 1.0,
       "delta": 0.0,
@@ -490,10 +556,11 @@ expression: snapshot_value(&report)?
     {
       "code": "profile_mismatch",
       "severity": "medium",
-      "artifactSide": "both",
-      "affectedField": "profile",
       "message": "Profile mismatch: baseline=portable, candidate=swarm",
-      "repair": "Compare artifacts from the same profile"
+      "repair": "Compare artifacts from the same profile",
+      "sources": [
+        "perf_compare"
+      ]
     }
   ],
   "nextCommands": []

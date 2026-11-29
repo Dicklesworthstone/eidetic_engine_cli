@@ -18,7 +18,7 @@ expression: snapshot_value(&summary)?
   "metrics": {
     "bundle.files_found_count": {
       "kind": "measured",
-      "value": 7.0,
+      "value": 9.0,
       "unit": "count"
     },
     "bundle.hash_mismatch_count": {
@@ -28,7 +28,7 @@ expression: snapshot_value(&summary)?
     },
     "bundle.manifest_file_count": {
       "kind": "measured",
-      "value": 7.0,
+      "value": 9.0,
       "unit": "count"
     },
     "bundle.redaction_reason_count": {
@@ -38,7 +38,7 @@ expression: snapshot_value(&summary)?
     },
     "bundle.total_size_bytes": {
       "kind": "measured",
-      "value": 970.0,
+      "value": 1308.0,
       "unit": "bytes"
     },
     "cache.database_memory_count": {
@@ -76,7 +76,17 @@ expression: snapshot_value(&summary)?
       "value": 1.0,
       "unit": "bool"
     },
+    "section.swarm_brief_summary.present": {
+      "kind": "measured",
+      "value": 1.0,
+      "unit": "bool"
+    },
     "section.swarm_contention_reports.present": {
+      "kind": "measured",
+      "value": 1.0,
+      "unit": "bool"
+    },
+    "section.swarm_replay_summary.present": {
       "kind": "measured",
       "value": 1.0,
       "unit": "bool"
@@ -120,7 +130,15 @@ expression: snapshot_value(&summary)?
       "sourcePath": "[BUNDLE_PATH]"
     },
     {
+      "field": "section.swarm_brief_summary.present",
+      "sourcePath": "[BUNDLE_PATH]"
+    },
+    {
       "field": "section.swarm_contention_reports.present",
+      "sourcePath": "[BUNDLE_PATH]"
+    },
+    {
+      "field": "section.swarm_replay_summary.present",
       "sourcePath": "[BUNDLE_PATH]"
     },
     {

@@ -66,7 +66,17 @@ expression: snapshot_value(&summary)?
       "value": 1.0,
       "unit": "bool"
     },
+    "section.swarm_brief_summary.present": {
+      "kind": "measured",
+      "value": 0.0,
+      "unit": "bool"
+    },
     "section.swarm_contention_reports.present": {
+      "kind": "measured",
+      "value": 0.0,
+      "unit": "bool"
+    },
+    "section.swarm_replay_summary.present": {
       "kind": "measured",
       "value": 0.0,
       "unit": "bool"
@@ -125,6 +135,22 @@ expression: snapshot_value(&summary)?
       "fieldPath": "files.scale_write_queue_report.json",
       "message": "Support bundle section `write_queue_report` is missing (`scale_write_queue_report.json`).",
       "repair": "Regenerate the support bundle and ensure `scale_write_queue_report.json` is present."
+    },
+    {
+      "code": "missing_metric",
+      "severity": "medium",
+      "artifactId": "support-bundle:partial-portable",
+      "fieldPath": "files.swarm_brief_summary.json",
+      "message": "Support bundle section `swarm_brief_summary` is missing (`swarm_brief_summary.json`).",
+      "repair": "Regenerate the support bundle and ensure `swarm_brief_summary.json` is present."
+    },
+    {
+      "code": "missing_metric",
+      "severity": "medium",
+      "artifactId": "support-bundle:partial-portable",
+      "fieldPath": "files.swarm_replay_summary.json",
+      "message": "Support bundle section `swarm_replay_summary` is missing (`swarm_replay_summary.json`).",
+      "repair": "Regenerate the support bundle and ensure `swarm_replay_summary.json` is present."
     }
   ],
   "redaction": "redacted",
@@ -154,7 +180,15 @@ expression: snapshot_value(&summary)?
       "sourcePath": "[BUNDLE_PATH]"
     },
     {
+      "field": "section.swarm_brief_summary.present",
+      "sourcePath": "[BUNDLE_PATH]"
+    },
+    {
       "field": "section.swarm_contention_reports.present",
+      "sourcePath": "[BUNDLE_PATH]"
+    },
+    {
+      "field": "section.swarm_replay_summary.present",
       "sourcePath": "[BUNDLE_PATH]"
     },
     {
