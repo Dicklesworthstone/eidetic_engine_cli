@@ -12427,38 +12427,54 @@ fn apply_personalized_pagerank_rerank(
         }
     }
 
+    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "PPR rerank") else {
+        return PersonalizedPageRankRerankMetrics::default();
+    };
     let workspace_ids = graph_context_workspace_ids(connection, workspace_path, degraded);
     let Some(snapshot) = latest_valid_memory_links_snapshot(connection, &workspace_ids, degraded)
     else {
         return PersonalizedPageRankRerankMetrics::default();
     };
-    let current_generation = match current_memory_links_snapshot_generation(connection) {
-        Ok(generation) => generation,
-        Err(message) => {
+    // Validate the exact admitted source projection before consulting PPR's
+    // result cache. Equal link counts and a stored `valid` flag cannot detect
+    // a review hold, an endpoint edit, or an old snapshot with unknown filters.
+    match crate::graph::inspect_stored_memory_link_snapshot(
+        connection,
+        &snapshot.workspace_id,
+        Some(&snapshot),
+    ) {
+        Ok(inspection)
+            if inspection.source_selection_known && inspection.validation.is_usable() => {}
+        Ok(inspection) => {
+            let posture = if inspection.source_selection_known {
+                inspection.validation.result.as_str()
+            } else {
+                "source_selection_unknown"
+            };
+            push_degradation(
+                degraded,
+                GRAPH_PPR_SNAPSHOT_STALE_CODE,
+                ContextResponseSeverity::Medium,
+                format!(
+                    "PPR rerank skipped because graph snapshot {} is {posture}; its scores do not establish current admitted source links.",
+                    snapshot.id
+                ),
+                Some("ee graph snapshot refresh --workspace .".to_string()),
+            );
+            return PersonalizedPageRankRerankMetrics::default();
+        }
+        Err(error) => {
             push_degradation(
                 degraded,
                 "context_graph_snapshot_unavailable",
                 ContextResponseSeverity::Low,
                 format!(
-                    "PPR rerank skipped because graph source generation could not be checked: {message}"
+                    "PPR rerank skipped because graph source authority could not be checked: {error}"
                 ),
                 Some("ee graph centrality-refresh".to_string()),
             );
             return PersonalizedPageRankRerankMetrics::default();
         }
-    };
-    if current_generation != snapshot.source_generation {
-        push_degradation(
-            degraded,
-            GRAPH_PPR_SNAPSHOT_STALE_CODE,
-            ContextResponseSeverity::Medium,
-            format!(
-                "PPR rerank skipped because graph snapshot {} is generation {} but memory_links is generation {}.",
-                snapshot.id, snapshot.source_generation, current_generation
-            ),
-            Some("ee graph snapshot refresh --workspace .".to_string()),
-        );
-        return PersonalizedPageRankRerankMetrics::default();
     }
 
     let seed_map = personalized_pagerank_seed_map(search_report, candidates);
@@ -12483,7 +12499,50 @@ fn apply_personalized_pagerank_rerank(
         .map(|(memory_id, weight)| (memory_id.to_string(), *weight))
         .collect::<BTreeMap<_, _>>();
     let policy = crate::graph::ppr::PersonalizedPageRankPolicy::default();
-    let ppr_params = crate::graph::ppr::personalized_pagerank_cache_params(policy, &seed_weights);
+    let mut ppr_params = crate::graph::ppr::personalized_pagerank_cache_params(policy, &seed_weights);
+    // The live PPR graph also includes typed-field edges, which are not in
+    // memory_links snapshot metrics. Review changes must invalidate cached
+    // scores even when the explicit source projection stays byte-identical.
+    let review_identity = match connection.pending_feedback_quarantine_fingerprint(None) {
+        Ok(identity) => identity,
+        Err(_) => {
+            push_degradation(
+                degraded,
+                "context_graph_snapshot_unavailable",
+                ContextResponseSeverity::Low,
+                "PPR rerank skipped because pending memory review authority could not be verified.",
+                Some("ee outcome quarantine list --json".to_owned()),
+            );
+            return PersonalizedPageRankRerankMetrics::default();
+        }
+    };
+    ppr_params["pendingReviewIdentity"] = serde_json::json!(review_identity);
+    // A pooled pinned reader keeps the lazy cache fast path. When this call
+    // owns the view, stage graph inputs with the identity and release it before
+    // the cache runner can persist an advisory result on a read-write handle.
+    let prepared_graph = if source_snapshot.owns_snapshot() {
+        match crate::graph::build_memory_graph(
+            connection,
+            &crate::graph::ProjectionOptions::default(),
+        ) {
+            Ok(projection) => Some(projection.graph),
+            Err(error) => {
+                push_degradation(
+                    degraded,
+                    "context_graph_snapshot_unavailable",
+                    ContextResponseSeverity::Low,
+                    format!("PPR rerank skipped because its source graph could not be read: {error}"),
+                    Some("ee graph centrality-refresh".to_owned()),
+                );
+                return PersonalizedPageRankRerankMetrics::default();
+            }
+        }
+    } else {
+        None
+    };
+    if !finish_context_graph_read_snapshot(source_snapshot, degraded, "PPR rerank") {
+        return PersonalizedPageRankRerankMetrics::default();
+    }
     let cache_spec = crate::graph::algorithms::AlgorithmResultCacheSpec {
         conn: connection,
         workspace_id: &snapshot.workspace_id,
@@ -12499,6 +12558,9 @@ fn apply_personalized_pagerank_rerank(
         &seed_weights,
         policy,
         || {
+            if let Some(graph) = prepared_graph {
+                return Ok(graph);
+            }
             crate::graph::build_memory_graph(
                 connection,
                 &crate::graph::ProjectionOptions::default(),
@@ -13069,6 +13131,9 @@ fn apply_context_profile_hits_boost(
     // pushes a degradation on a miss, and its text and code both name the PPR
     // rerank. Borrowing it here would report a HITS skip as a PPR skip, which
     // sends a reader to the wrong subsystem. Same lookup, own attribution.
+    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "HITS boost") else {
+        return ContextProfileHitsBoostMetrics::default();
+    };
     let workspace_ids = graph_context_workspace_ids(connection, workspace_path, degraded);
     let mut snapshot = None;
     for workspace_id in &workspace_ids {
@@ -13189,6 +13254,9 @@ fn apply_context_profile_hits_boost(
         })
         .collect::<HashMap<_, _>>();
 
+    if !finish_context_graph_read_snapshot(source_snapshot, degraded, "HITS boost") {
+        return ContextProfileHitsBoostMetrics::default();
+    }
     let base_weight = 1.0 - total_weight;
     let mut boosted_candidates = 0_usize;
     for candidate in candidates {
@@ -13839,14 +13907,11 @@ fn context_proximity_tree_with_cache(
     // Read visibility and graph inputs together before consulting the process-wide
     // cache. Row counts/timestamps miss in-place edits and collide across stores.
     // Building from this same projection also prevents a key/data read race.
-    let links = connection
-        .list_all_memory_links(None)
-        .map_err(|error| ContextProximityTreeError::Graph(error.to_string()))?
-        .into_iter()
-        .filter(|link| {
-            crate::graph::memory_link_mesh_metadata_visible(link.metadata_json.as_deref())
-        })
-        .collect::<Vec<_>>();
+    let links = crate::graph::graph_projection_links(
+        connection,
+        &crate::graph::ProjectionOptions::default(),
+    )
+    .map_err(|error| ContextProximityTreeError::Graph(error.to_string()))?;
     let projection_hash = context_proximity_graph_hash(&links);
     {
         let guard = cache
@@ -14011,19 +14076,6 @@ fn latest_valid_memory_links_snapshot(
     None
 }
 
-fn current_memory_links_snapshot_generation(connection: &DbConnection) -> Result<u32, String> {
-    let visible_count = connection
-        .list_all_memory_links(None)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|link| {
-            crate::graph::memory_link_mesh_metadata_visible(link.metadata_json.as_deref())
-        })
-        .count();
-    u32::try_from(visible_count)
-        .map_err(|_| format!("visible memory link count {visible_count} does not fit u32"))
-}
-
 fn personalized_pagerank_seed_map(
     search_report: &SearchReport,
     candidates: &[PackCandidate],
@@ -14176,16 +14228,13 @@ fn apply_graph_hints(
         if memory.tombstoned_at.is_some() && !include_tombstoned {
             continue;
         }
-        if !matches!(
-            context_memory_seal_admission(
-                connection,
-                memory,
-                degraded,
-                "context_candidate_memory_batch_unavailable",
-                ContextResponseSeverity::Medium,
-                "Graph candidate admission",
-            ),
-            ContextMemorySealAdmission::Admit
+        if !context_graph_memory_admitted(
+            connection,
+            memory,
+            degraded,
+            "context_candidate_memory_batch_unavailable",
+            ContextResponseSeverity::Medium,
+            "Graph candidate admission",
         ) {
             continue;
         }
@@ -14438,6 +14487,82 @@ fn graph_context_workspace_ids(
     workspace_ids
 }
 
+fn context_graph_read_snapshot<'a>(
+    connection: &'a DbConnection,
+    degraded: &mut Vec<ContextResponseDegradation>,
+    surface: &str,
+) -> Option<crate::graph::GraphReadSnapshot<'a>> {
+    match crate::graph::GraphReadSnapshot::begin_or_borrow(connection) {
+        Ok(snapshot) => Some(snapshot),
+        Err(_) => {
+            push_degradation(
+                degraded,
+                "context_graph_snapshot_unavailable",
+                ContextResponseSeverity::Low,
+                format!("{surface} skipped because a consistent graph source view could not be opened."),
+                Some("ee doctor --json".to_owned()),
+            );
+            None
+        }
+    }
+}
+
+fn finish_context_graph_read_snapshot(
+    snapshot: crate::graph::GraphReadSnapshot<'_>,
+    degraded: &mut Vec<ContextResponseDegradation>,
+    surface: &str,
+) -> bool {
+    if snapshot.finish().is_ok() {
+        return true;
+    }
+    push_degradation(
+        degraded,
+        "context_graph_snapshot_unavailable",
+        ContextResponseSeverity::Low,
+        format!("{surface} skipped because its graph source view could not be released."),
+        Some("ee doctor --json".to_owned()),
+    );
+    false
+}
+
+fn context_graph_memory_admitted(
+    connection: &DbConnection,
+    memory: &StoredMemory,
+    degraded: &mut Vec<ContextResponseDegradation>,
+    lookup_degradation_code: &str,
+    lookup_degradation_severity: ContextResponseSeverity,
+    lookup_surface: &str,
+) -> bool {
+    if !matches!(
+        context_memory_seal_admission(
+            connection,
+            memory,
+            degraded,
+            lookup_degradation_code,
+            lookup_degradation_severity,
+            lookup_surface,
+        ),
+        ContextMemorySealAdmission::Admit
+    ) {
+        return false;
+    }
+    match connection.pending_memory_review_ids(&memory.workspace_id, &[memory.id.as_str()]) {
+        Ok(held) => !held.contains(&memory.id),
+        Err(_) => {
+            push_degradation(
+                degraded,
+                lookup_degradation_code,
+                lookup_degradation_severity,
+                format!(
+                    "{lookup_surface} could not verify pending memory review authority; the graph candidate was excluded."
+                ),
+                Some("ee outcome quarantine list --json".to_owned()),
+            );
+            false
+        }
+    }
+}
+
 fn graph_hint_nodes(
     connection: &DbConnection,
     graph: &crate::models::QueryGraphHints,
@@ -14445,6 +14570,9 @@ fn graph_hint_nodes(
     include_tombstoned: bool,
     degraded: &mut Vec<ContextResponseDegradation>,
 ) -> (BTreeMap<String, GraphHintEvidence>, usize, usize) {
+    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "Graph traversal") else {
+        return (BTreeMap::new(), 0, 0);
+    };
     let mut nodes = BTreeMap::new();
     let mut frontier = BTreeSet::new();
     let mut missing_seeds = 0_usize;
@@ -14498,16 +14626,13 @@ fn graph_hint_nodes(
         if seed_memory.tombstoned_at.is_some() && !include_tombstoned {
             continue;
         }
-        if !matches!(
-            context_memory_seal_admission(
-                connection,
-                seed_memory,
-                degraded,
-                "context_graph_neighborhood_unavailable",
-                ContextResponseSeverity::Low,
-                "Graph seed admission",
-            ),
-            ContextMemorySealAdmission::Admit
+        if !context_graph_memory_admitted(
+            connection,
+            seed_memory,
+            degraded,
+            "context_graph_neighborhood_unavailable",
+            ContextResponseSeverity::Low,
+            "Graph seed admission",
         ) {
             continue;
         }
@@ -14604,16 +14729,13 @@ fn graph_hint_nodes(
             if neighbor_memory.tombstoned_at.is_some() && !include_tombstoned {
                 continue;
             }
-            if !matches!(
-                context_memory_seal_admission(
-                    connection,
-                    neighbor_memory,
-                    degraded,
-                    "context_graph_neighborhood_unavailable",
-                    ContextResponseSeverity::Low,
-                    "Graph neighbor admission",
-                ),
-                ContextMemorySealAdmission::Admit
+            if !context_graph_memory_admitted(
+                connection,
+                neighbor_memory,
+                degraded,
+                "context_graph_neighborhood_unavailable",
+                ContextResponseSeverity::Low,
+                "Graph neighbor admission",
             ) {
                 continue;
             }
@@ -14637,6 +14759,9 @@ fn graph_hint_nodes(
         frontier = next_frontier;
     }
 
+    if !finish_context_graph_read_snapshot(source_snapshot, degraded, "Graph traversal") {
+        return (BTreeMap::new(), 0, missing_seeds);
+    }
     (nodes, traversed_edges, missing_seeds)
 }
 

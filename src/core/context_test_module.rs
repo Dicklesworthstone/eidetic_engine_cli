@@ -2564,8 +2564,7 @@ mod tests {
         snapshot_status: crate::db::GraphSnapshotStatus,
     ) -> Result<PprContextFixture, String> {
         use crate::db::{
-            CreateGraphSnapshotInput, CreateMemoryLinkInput, GraphSnapshotType, MemoryLinkRelation,
-            MemoryLinkSource,
+            CreateMemoryLinkInput, MemoryLinkRelation, MemoryLinkSource,
         };
 
         let temp_root = std::env::temp_dir();
@@ -2642,26 +2641,17 @@ mod tests {
                 },
             )
             .map_err(|error| error.to_string())?;
-        connection
-            .insert_graph_snapshot(
-                "gsnap_0000000000000000000000901",
-                &CreateGraphSnapshotInput {
-                    workspace_id: workspace_id.clone(),
-                    snapshot_version: 1,
-                    schema_version: "ee.graph.snapshot.v1".to_string(),
-                    graph_type: GraphSnapshotType::MemoryLinks,
-                    node_count: 3,
-                    edge_count: 1,
-                    metrics_json: "{}".to_string(),
-                    content_hash: "blake3:context-ppr".to_string(),
-                    source_generation: 1,
-                    expires_at: None,
-                },
-            )
-            .map_err(|error| error.to_string())?;
+        let snapshot = crate::graph::refresh_graph_snapshot(
+            &connection,
+            &workspace_id,
+            &crate::graph::CentralityRefreshOptions::default(),
+        )
+        .map_err(|error| error.to_string())?
+        .snapshot
+        .ok_or_else(|| "PPR fixture must publish its real source graph".to_owned())?;
         if snapshot_status != crate::db::GraphSnapshotStatus::Valid {
             connection
-                .update_graph_snapshot_status("gsnap_0000000000000000000000901", snapshot_status)
+                .update_graph_snapshot_status(&snapshot.id, snapshot_status)
                 .map_err(|error| error.to_string())?;
         }
 
@@ -2855,6 +2845,10 @@ mod tests {
     #[test]
     fn context_hits_refuses_legacy_snapshot_with_unknown_source_selection() -> TestResult {
         let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        fixture
+            .connection
+            .execute_raw("UPDATE graph_snapshots SET metrics_json = '{}'")
+            .map_err(|error| error.to_string())?;
         let mut candidates = hits_fixture_candidates(&fixture)?;
         let mut degraded = Vec::new();
         let metrics = super::apply_context_profile_hits_boost(
@@ -6575,27 +6569,12 @@ pub fn unrelated_context() -> u64 {{
                 },
             )
             .map_err(|error| error.to_string())?;
-        fixture
-            .connection
-            .insert_graph_snapshot(
-                "gsnap_0000000000000000000000902",
-                &crate::db::CreateGraphSnapshotInput {
-                    workspace_id: WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
-                    // graph_snapshots enforces UNIQUE(workspace_id, graph_type,
-                    // snapshot_version); this second seed-set fixture row must
-                    // occupy its own version slot.
-                    schema_version: "ee.graph.snapshot.v1".to_string(),
-                    graph_type: crate::db::GraphSnapshotType::MemoryLinks,
-                    snapshot_version: 2,
-                    node_count: 3,
-                    edge_count: 2,
-                    metrics_json: "{}".to_string(),
-                    content_hash: "blake3:context-ppr-second-seed".to_string(),
-                    source_generation: 2,
-                    expires_at: None,
-                },
-            )
-            .map_err(|error| error.to_string())?;
+        crate::graph::refresh_graph_snapshot(
+            &fixture.connection,
+            &WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
+            &crate::graph::CentralityRefreshOptions::default(),
+        )
+        .map_err(|error| error.to_string())?;
         let mut first_candidates = vec![
             ppr_candidate(fixture.seed, 0.10)?,
             ppr_candidate(fixture.neighbor, 0.10)?,
@@ -6795,6 +6774,347 @@ pub fn unrelated_context() -> u64 {{
             degraded.is_empty(),
             "enabled proximity should not degrade: {degraded:?}"
         );
+        Ok(())
+    }
+
+    fn hold_context_graph_memory(fixture: &PprContextFixture, memory_id: MemoryId) -> TestResult {
+        fixture
+            .connection
+            .insert_feedback_quarantine(
+                "fq_00000000000000000000000901",
+                &crate::db::CreateFeedbackQuarantineInput {
+                    workspace_id: WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
+                    source_id: "private-context-review-source".to_owned(),
+                    target_type: "memory".to_owned(),
+                    target_id: memory_id.to_string(),
+                    signal: "harmful".to_owned(),
+                    weight: 1.0,
+                    source_type: "outcome_observed".to_owned(),
+                    proposed_event_id: None,
+                    recorded_at: Utc::now().to_rfc3339(),
+                    reason: "private-context-review-reason".to_owned(),
+                    event_reason: None,
+                    evidence_json: None,
+                    session_id: None,
+                    raw_event_hash: format!("blake3:{}", "b".repeat(64)),
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn release_context_graph_memory(fixture: &PprContextFixture) -> TestResult {
+        assert!(
+            fixture
+                .connection
+                .update_feedback_quarantine_status(
+                    "fq_00000000000000000000000901",
+                    "released",
+                    Some("context-reviewer"),
+                    None,
+                )
+                .map_err(|error| error.to_string())?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn context_graph_boosts_revalidate_holds_before_reusing_snapshots_and_trees() -> TestResult {
+        let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        let cache = RwLock::new(None);
+        let before = super::context_proximity_tree_with_cache(&fixture.connection, &cache)
+            .map_err(|error| format!("{error:?}"))?;
+        let search = ppr_search_report(vec![ppr_hit(fixture.seed, 0.9, None)]);
+        let mut warm = hits_fixture_candidates(&fixture)?;
+        assert_eq!(
+            super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut warm,
+                0.5,
+                &Ok(true),
+                &mut Vec::new(),
+            ).reranked_candidates,
+            3,
+        );
+        let snapshot = fixture
+            .connection
+            .get_latest_graph_snapshot(
+                &WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
+                crate::db::GraphSnapshotType::MemoryLinks,
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or("missing graph fixture snapshot")?;
+        assert!(
+            !fixture
+                .connection
+                .list_graph_algorithm_results(
+                    &snapshot.workspace_id,
+                    &snapshot.id,
+                    Some("personalized_pagerank"),
+                )
+                .map_err(|error| error.to_string())?
+                .is_empty(),
+            "owned source views finish before optional PPR cache persistence",
+        );
+        assert_eq!(
+            super::apply_context_profile_hits_boost(
+                &fixture.connection,
+                &fixture.workspace_path,
+                ContextPackProfile::Grounding,
+                &mut hits_fixture_candidates(&fixture)?,
+                &Ok(true),
+                &mut Vec::new(),
+            ).boosted_candidates,
+            2,
+        );
+        hold_context_graph_memory(&fixture, fixture.neighbor)?;
+        let mut held = hits_fixture_candidates(&fixture)?;
+        let mut degraded = Vec::new();
+        assert_eq!(
+            super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut held,
+                0.5,
+                &Ok(true),
+                &mut degraded,
+            ).reranked_candidates,
+            0,
+        );
+        assert_eq!(
+            super::apply_context_profile_hits_boost(
+                &fixture.connection,
+                &fixture.workspace_path,
+                ContextPackProfile::Grounding,
+                &mut held,
+                &Ok(true),
+                &mut degraded,
+            ).boosted_candidates,
+            0,
+        );
+        assert_eq!(held[1].relevance.into_inner(), 0.2);
+        let held_tree = super::context_proximity_tree_with_cache(&fixture.connection, &cache)
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(!Arc::ptr_eq(&before, &held_tree));
+        assert_eq!(
+            crate::graph::gomory_hu::query_min_cut(
+                &held_tree,
+                &fixture.seed.to_string(),
+                &fixture.neighbor.to_string(),
+            ),
+            None,
+        );
+        assert!(!format!("{degraded:?}").contains("private-context-review"));
+
+        release_context_graph_memory(&fixture)?;
+        let mut released = hits_fixture_candidates(&fixture)?;
+        degraded.clear();
+        assert_eq!(
+            super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut released,
+                0.5,
+                &Ok(true),
+                &mut degraded,
+            ).reranked_candidates,
+            3,
+        );
+        assert_eq!(released[1].relevance, warm[1].relevance);
+        assert!(degraded.is_empty());
+        assert_eq!(
+            super::apply_context_profile_hits_boost(
+                &fixture.connection,
+                &fixture.workspace_path,
+                ContextPackProfile::Grounding,
+                &mut hits_fixture_candidates(&fixture)?,
+                &Ok(true),
+                &mut degraded,
+            ).boosted_candidates,
+            2,
+        );
+        let released_tree = super::context_proximity_tree_with_cache(&fixture.connection, &cache)
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            crate::graph::gomory_hu::query_min_cut(
+                &released_tree,
+                &fixture.seed.to_string(),
+                &fixture.neighbor.to_string(),
+            ),
+            Some(1.0),
+        );
+        fixture
+            .connection
+            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_context_review")
+            .map_err(|error| error.to_string())?;
+        assert!(super::context_proximity_tree_with_cache(&fixture.connection, &cache).is_err());
+        let mut unavailable = hits_fixture_candidates(&fixture)?;
+        degraded.clear();
+        assert_eq!(
+            super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut unavailable,
+                0.5,
+                &Ok(true),
+                &mut degraded,
+            ).reranked_candidates,
+            0,
+        );
+        assert_eq!(unavailable[1].relevance.into_inner(), 0.2);
+        assert!(degraded.iter().any(|item| item.code == "context_graph_snapshot_unavailable"));
+        Ok(())
+    }
+
+    #[test]
+    fn context_graph_hints_do_not_traverse_pending_review_bridges() -> TestResult {
+        let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        fixture
+            .connection
+            .insert_memory_link(
+                "link_00000000000000000000000913",
+                &crate::db::CreateMemoryLinkInput {
+                    src_memory_id: fixture.neighbor.to_string(),
+                    dst_memory_id: fixture.orphan.to_string(),
+                    relation: crate::db::MemoryLinkRelation::Supports,
+                    weight: 1.0,
+                    confidence: 1.0,
+                    directed: true,
+                    evidence_count: 1,
+                    last_reinforced_at: None,
+                    source: crate::db::MemoryLinkSource::Agent,
+                    created_by: None,
+                    metadata_json: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let hints = crate::models::QueryGraphHints {
+            enabled: true,
+            seed_memories: vec![fixture.seed.to_string()],
+            max_hops: 2,
+            ..Default::default()
+        };
+        let workspaces = BTreeSet::from([
+            WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
+        ]);
+        let (before, _, _) = super::graph_hint_nodes(
+            &fixture.connection, &hints, &workspaces, false, &mut Vec::new(),
+        );
+        assert_eq!(before.len(), 3);
+        hold_context_graph_memory(&fixture, fixture.neighbor)?;
+        let (held, _, _) = super::graph_hint_nodes(
+            &fixture.connection, &hints, &workspaces, false, &mut Vec::new(),
+        );
+        assert_eq!(held.into_keys().collect::<Vec<_>>(), [fixture.seed.to_string()]);
+        let held_seed = crate::models::QueryGraphHints {
+            seed_memories: vec![fixture.neighbor.to_string()],
+            ..hints.clone()
+        };
+        assert!(super::graph_hint_nodes(
+            &fixture.connection, &held_seed, &workspaces, false, &mut Vec::new(),
+        ).0.is_empty());
+        release_context_graph_memory(&fixture)?;
+        assert_eq!(super::graph_hint_nodes(
+            &fixture.connection, &hints, &workspaces, false, &mut Vec::new(),
+        ).0.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn context_ppr_review_identity_invalidates_cached_typed_edge_influence() -> TestResult {
+        let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        let seed = MemoryId::from_uuid(uuid::Uuid::from_u128(904));
+        let typed_neighbor = MemoryId::from_uuid(uuid::Uuid::from_u128(905));
+        let workspace_id = WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string();
+        for memory_id in [seed, typed_neighbor] {
+            fixture
+                .connection
+                .insert_memory(
+                    &memory_id.to_string(),
+                    &CreateMemoryInput {
+                        workspace_id: workspace_id.clone(),
+                        level: "episodic".to_owned(),
+                        kind: "failure".to_owned(),
+                        content: "The quasar upload failed after the release receipt expired.".to_owned(),
+                        workflow_id: None,
+                        confidence: 0.9,
+                        utility: 0.8,
+                        importance: 0.7,
+                        provenance_uri: None,
+                        trust_class: "human_explicit".to_owned(),
+                        trust_subclass: None,
+                        tags: Vec::new(),
+                        valid_from: None,
+                        valid_to: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            fixture
+                .connection
+                .set_memory_typed_fields_json(
+                    &memory_id.to_string(),
+                    Some(r#"{"family":"quasar upload retries"}"#),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        fixture
+            .connection
+            .insert_memory_link(
+                "link_00000000000000000000000914",
+                &crate::db::CreateMemoryLinkInput {
+                    src_memory_id: seed.to_string(),
+                    dst_memory_id: fixture.seed.to_string(),
+                    relation: crate::db::MemoryLinkRelation::Supports,
+                    weight: 1.0,
+                    confidence: 1.0,
+                    directed: true,
+                    evidence_count: 1,
+                    last_reinforced_at: None,
+                    source: crate::db::MemoryLinkSource::Agent,
+                    created_by: None,
+                    metadata_json: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        crate::graph::refresh_graph_snapshot(
+            &fixture.connection,
+            &workspace_id,
+            &crate::graph::CentralityRefreshOptions::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        let search = ppr_search_report(vec![ppr_hit(seed, 0.9, None)]);
+        let score_neighbor = || -> Result<f32, String> {
+            let mut candidates = vec![
+                ppr_candidate(seed, 0.8)?,
+                ppr_candidate(fixture.neighbor, 0.2)?,
+            ];
+            let mut degraded = Vec::new();
+            let metrics = super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut candidates,
+                1.0,
+                &Ok(true),
+                &mut degraded,
+            );
+            assert_eq!(metrics.reranked_candidates, 2);
+            assert!(degraded.is_empty(), "{degraded:?}");
+            Ok(candidates[1].relevance.into_inner())
+        };
+        let before = score_neighbor()?;
+        hold_context_graph_memory(&fixture, typed_neighbor)?;
+        let inspection = crate::graph::inspect_memory_link_snapshot(&fixture.connection, &workspace_id)
+            .map_err(|error| error.to_string())?;
+        assert!(inspection.validation.is_usable(), "explicit edges are unchanged");
+        let held = score_neighbor()?;
+        assert!(held > before, "a held typed neighbor must stop consuming graph rank");
+        release_context_graph_memory(&fixture)?;
+        assert!((score_neighbor()? - before).abs() < 1.0e-6);
         Ok(())
     }
 
