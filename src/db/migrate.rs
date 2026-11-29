@@ -1868,6 +1868,11 @@ mod tests {
         source
             .insert_memory_seal_for_recovery(&seal)
             .map_err(|error| error.to_string())?;
+        // Fan-out refuses a source with a non-empty WAL (1bf15e2ce), as the
+        // sibling tests already account for.
+        source
+            .wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
         drop(source);
 
         let plan = plan_shard_fanout_migration_from_database(

@@ -130,6 +130,31 @@ impl Fixture {
         queued.quarantine.and_then(|summary| summary.id).unwrap()
     }
 
+    /// Before 6342d4d94 admission held a zero-weight harmful observation over
+    /// the burst cap. It is audit-only and recorded now, but such a hold can
+    /// still be pending in an existing store. Admission writes the weighted
+    /// hold in a donor store; the planted row is that row with `weight` and
+    /// the hash of that payload, inserted the way recovery restores a row.
+    fn plant_legacy_zero_weight_hold(&self, weight: f32) -> String {
+        assert_eq!(weight, 0.0, "only a zero weight was ever held this way");
+        let donor = Self::new();
+        donor.seed_before_retirement();
+        let quarantine_id = donor.queue_harmful_feedback();
+        let mut row = donor
+            .db
+            .get_feedback_quarantine(&quarantine_id)
+            .unwrap()
+            .unwrap();
+        let (event_id, mut input) = quarantined_feedback_event(&row, None).unwrap();
+        input.weight = weight;
+        row.weight = weight;
+        row.raw_event_hash = raw_feedback_event_hash(&event_id, &input).unwrap();
+        self.db
+            .insert_feedback_quarantine_for_recovery(&row)
+            .unwrap();
+        quarantine_id
+    }
+
     fn release_options<'a>(&'a self, quarantine_id: &'a str) -> OutcomeQuarantineReviewOptions<'a> {
         OutcomeQuarantineReviewOptions {
             workspace_path: self._root.path(),
@@ -593,11 +618,12 @@ fn zero_weight_procedure_quarantine_release_preserves_maturity_and_learning_hist
         assert_eq!(before.maturity, "mature");
         options.event_id = Some(EVENT.to_owned());
         options.weight = Some(weight);
-        let queued = record_outcome(&options).unwrap();
-        assert_eq!(queued.status, OutcomeRecordStatus::Quarantined);
+        // Admission now records this observation even over the cap
+        // (harmful_burst_ignores_zero_weight_observations_before_and_after_limit),
+        // so release is checked against a hold from before that.
+        let quarantine_id = fixture.plant_legacy_zero_weight_hold(weight);
         assert_eq!(fixture.procedure(), before);
         assert!(fixture.db.get_feedback_event(EVENT).unwrap().is_none());
-        let quarantine_id = queued.quarantine.and_then(|summary| summary.id).unwrap();
         let release = fixture.release_options(&quarantine_id);
         let counts = fixture.counts();
         let report = review_feedback_quarantine(&release).unwrap();

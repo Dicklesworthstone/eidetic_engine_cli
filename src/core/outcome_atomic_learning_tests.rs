@@ -325,6 +325,31 @@ impl Fixture {
         queued.quarantine.and_then(|summary| summary.id).unwrap()
     }
 
+    /// Before 6342d4d94 admission held a zero-weight harmful observation over
+    /// the burst cap. It is audit-only and recorded now, but such a hold can
+    /// still be pending in an existing store. Admission writes the weighted
+    /// hold in a donor store; the planted row is that row with `weight` and
+    /// the hash of that payload, inserted the way recovery restores a row.
+    fn plant_legacy_zero_weight_hold(&self, weight: f32) -> (String, String) {
+        assert_eq!(weight, 0.0, "only a zero weight was ever held this way");
+        let donor = Self::with_workspace(self.workspace_id);
+        let source_type = donor.harmful_options().source_type;
+        let quarantine_id = donor.queue_harmful_feedback(&source_type);
+        let mut row = donor
+            .db
+            .get_feedback_quarantine(&quarantine_id)
+            .unwrap()
+            .unwrap();
+        let (event_id, mut input) = quarantined_feedback_event(&row, None).unwrap();
+        input.weight = weight;
+        row.weight = weight;
+        row.raw_event_hash = raw_feedback_event_hash(&event_id, &input).unwrap();
+        self.db
+            .insert_feedback_quarantine_for_recovery(&row)
+            .unwrap();
+        (quarantine_id, row.raw_event_hash)
+    }
+
     fn release_options<'a>(&'a self, quarantine_id: &'a str) -> OutcomeQuarantineReviewOptions<'a> {
         OutcomeQuarantineReviewOptions {
             workspace_path: self._root.path(),
@@ -2976,11 +3001,10 @@ fn signed_zero_quarantine_replays_preserve_identity_and_hash_integrity() {
         );
         options.event_id = Some(HELD_EVENT.to_owned());
         options.weight = Some(original_weight);
-        let queued = record_outcome(&options).unwrap();
-        assert_eq!(queued.status, OutcomeRecordStatus::Quarantined);
-        let quarantine = queued.quarantine.unwrap();
-        let quarantine_id = quarantine.id.unwrap();
-        let raw_hash = quarantine.raw_event_hash.unwrap();
+        // Admission now records this observation even over the cap
+        // (harmful_burst_ignores_zero_weight_observations_before_and_after_limit),
+        // so replay and review are checked against a hold from before that.
+        let (quarantine_id, raw_hash) = fixture.plant_legacy_zero_weight_hold(original_weight);
         let pending = fixture.persisted_feedback_state();
 
         for released in [false, true] {
