@@ -10511,6 +10511,16 @@ pub(crate) fn current_embedding_posture(
     embedding_posture_for_document_count(db, workspace_id, index_dir, documents_total)
 }
 
+/// Read embedding posture using the caller's already-open source snapshot.
+pub(crate) fn current_embedding_posture_in_current_snapshot(
+    db: &DbConnection,
+    workspace_id: &str,
+    index_dir: &Path,
+) -> Result<EmbeddingPosture, DbError> {
+    let (counts, _) = current_index_corpus_counts_in_current_snapshot(db, workspace_id)?;
+    embedding_posture_for_document_count(db, workspace_id, index_dir, counts.total())
+}
+
 /// Resolve the selected registry identity without counting the corpus or
 /// loading weights. Lifecycle inspection shares posture's matching rule.
 pub(crate) fn selected_embedding_registry_model_id(

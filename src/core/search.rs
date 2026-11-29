@@ -44,7 +44,7 @@ use crate::runtime::determinism::{Deterministic, Seed};
 use super::degraded_aggregation::{DegradationAggregationInput, aggregate_degraded_entries};
 use super::index::{
     EmbeddingPosture, IndexHealth, IndexProcessingOptions, IndexProcessingStatus, IndexStatusError,
-    IndexStatusOptions, IndexStatusReport, current_embedding_posture,
+    IndexStatusOptions, IndexStatusReport, current_embedding_posture_in_current_snapshot,
     embedder_reports_pending_model2vec_download, get_index_status_in_current_snapshot,
     get_index_status_with_connection, prepare_search_embedder_for_workspace,
     process_index_jobs_coalesced_with_cx_bounded,
@@ -10151,7 +10151,11 @@ async fn run_similar_with_cx_and_posture(
     let posture_is_overridden = embedding_posture_override.is_some();
     let mut embedding_posture = match embedding_posture_override {
         Some(posture) => posture,
-        None => current_embedding_posture(&connection, &target.workspace_id, &index_dir)?,
+        None => current_embedding_posture_in_current_snapshot(
+            &connection,
+            &target.workspace_id,
+            &index_dir,
+        )?,
     };
     let initial_semantic_request_capable = similar_semantic_request_capable(&embedding_posture);
     let lexical_fallback = !initial_semantic_request_capable;
@@ -10210,8 +10214,11 @@ async fn run_similar_with_cx_and_posture(
     if !posture_is_overridden
         && initial_semantic_request_capable
         && !embedding_posture.semantic
-        && let Ok(updated) =
-            current_embedding_posture(&connection, &target.workspace_id, &index_dir)
+        && let Ok(updated) = current_embedding_posture_in_current_snapshot(
+            &connection,
+            &target.workspace_id,
+            &index_dir,
+        )
     {
         embedding_posture = updated;
     }
