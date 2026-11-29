@@ -12776,14 +12776,13 @@ mod tests {
     }
 
     fn graph_snapshot_tempdir(prefix: &str) -> Result<tempfile::TempDir, String> {
-        tempfile::Builder::new()
-            .prefix(prefix)
-            .tempdir_in("/tmp")
-            .or_else(|_| {
-                tempfile::Builder::new()
-                    .prefix(prefix)
-                    .tempdir_in(std::env::current_dir()?)
-            })
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(prefix);
+        // The database rejects symlinked ancestors, including /tmp on macOS.
+        std::env::temp_dir()
+            .canonicalize()
+            .and_then(|root| builder.tempdir_in(root))
+            .or_else(|_| builder.tempdir_in(std::env::current_dir()?.canonicalize()?))
             .map_err(|error| error.to_string())
     }
 
