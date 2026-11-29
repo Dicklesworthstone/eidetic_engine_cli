@@ -59,7 +59,7 @@ fn concurrent_outcome_results(
                             // the writer. Their authoritative reads run later.
                             assert!(get_existing_event(connection, &event_id).unwrap().is_none());
                             assert_eq!(harmful_quarantine_preview(
-                                connection, WORKSPACE, "harmful", Some(&source), limit, window,
+                                connection, WORKSPACE, "harmful", 1.0, Some(&source), limit, window,
                             ).unwrap().is_some(), already_at_cap);
                             let sprt = sprt_quarantine_decision_preview(
                                 connection, WORKSPACE, "harmful", 1.0, Some(&source),
@@ -2908,10 +2908,12 @@ fn pending_feedback_retry_preserves_identity_after_policy_or_window_changes() {
             )).unwrap();
         }
         assert!(
+            // Any positive weight: the preview skips only zero-weight events.
             harmful_quarantine_preview(
                 &fixture.db,
                 WORKSPACE,
                 "harmful",
+                1.0,
                 options.source_id.as_deref(),
                 options.harmful_per_source_per_hour,
                 options.harmful_burst_window_seconds,
