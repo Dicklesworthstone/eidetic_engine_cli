@@ -100,7 +100,7 @@ impl HarvestFixture {
                 pack_id: pack_id.clone(),
                 memory_id: memory_id.clone(),
                 rank: 1,
-                section: "facts".to_owned(),
+                section: "evidence".to_owned(),
                 estimated_tokens: 30,
                 relevance: 0.9,
                 utility: 0.8,
