@@ -2,7 +2,8 @@
   "schema": "ee.failure_mode_fixture.v1",
   "code": "write_immune_quarantined",
   "introduced_by": {
-    "bead": "bd-write-immune-inert-in-production-qnc87"
+    "bead": "bd-write-immune-inert-in-production-qnc87",
+    "epic_letter": "P1"
   },
   "surfaces": ["remember"],
   "severity": "warning",

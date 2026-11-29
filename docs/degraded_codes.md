@@ -19686,7 +19686,7 @@ cargo test --lib srr3_fake_runner_rejects_partial_fsync_publication -- --nocaptu
 
 **Surfaces:** remember
 
-**Introduced by:** bd-write-immune-inert-in-production-qnc87
+**Introduced by:** bd-write-immune-inert-in-production-qnc87 (epic P1)
 
 **Trigger.** A named agent's ee remember lands in an hour where that agent has already written at least 19 memories in the workspace, and more than half of the window repeats earlier writes (or it exceeds 500 writes). The memory is stored with a pending feedback quarantine hold, so search, context packs and curation withhold it until the hold is reviewed.
 
@@ -19820,5 +19820,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:a94b4952cb1ea5e0695c771498398eb298a46e548f7a834cc28a9fc8140bd1c5 -->
-<!-- degraded-codes-fingerprint body=sha256:7b0351ac79de097b6d93534d36cb05a99e93ec37c6e36276639c5fe796a1d969 -->
+<!-- degraded-codes-fingerprint inputs=sha256:6479d494bb8a08077984cbe126d594a24102a0c83eb28065057d8e7eb02476c2 -->
+<!-- degraded-codes-fingerprint body=sha256:61c3ec564ac5ada948dc4672201a2aa0debe5da79d61fa3887f07bd83ce90b37 -->
