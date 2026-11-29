@@ -45,8 +45,8 @@ use crate::db::{
     CreateAuditInput, CreateCurationCandidateInput, CreateFeedbackEventInput,
     CreateFeedbackQuarantineInput, CreateOutcomeEvidenceInput, DbConnection, FeedbackCounts,
     OutcomeEvidenceSource, StoredFeedbackEvent, StoredFeedbackQuarantine,
-    UpsertAgentContextProfileInput, audit_actions, feedback_scoring, generate_audit_id,
-    generate_audit_id_seeded,
+    UpsertAgentContextProfileInput, WRITE_IMMUNE_QUARANTINE_HASH_PREFIX, audit_actions,
+    feedback_scoring, generate_audit_id, generate_audit_id_seeded,
 };
 use crate::models::degradation::{HARMFUL_BURST_QUARANTINE_CODE, SPRT_QUARANTINE_CODE};
 use crate::models::{
@@ -1238,6 +1238,7 @@ fn record_outcome_inner(
             &connection,
             &target.workspace_id,
             &signal,
+            weight,
             source_id.as_deref(),
             options.harmful_per_source_per_hour,
             options.harmful_burst_window_seconds,
@@ -2834,7 +2835,7 @@ pub fn review_feedback_quarantine(
         }
         return Ok(report);
     }
-    if is_write_immune_quarantine(&row) {
+    if row.is_write_immune_hold() {
         let summary = review_write_immune_quarantine(&connection, &row, options)?;
         return Ok(outcome_quarantine_review_report(
             &prepared,
@@ -2895,7 +2896,7 @@ fn complete_released_feedback_proposal(
     if row.target_type != "memory"
         || !is_harmful_signal(&row.signal)
         || row.weight <= 0.0
-        || is_write_immune_quarantine(row)
+        || row.is_write_immune_hold()
     {
         return;
     }
@@ -2934,8 +2935,6 @@ fn complete_released_feedback_proposal(
     }
 }
 
-const WRITE_IMMUNE_QUARANTINE_HASH_PREFIX: &str = "blake3:write-immune-v1:";
-
 /// Bind a memory hold to its complete immutable payload. The tagged hash keeps
 /// a damaged hold from being mistaken for an observed harmful feedback event.
 pub(crate) fn write_immune_quarantine_hash(input: &CreateFeedbackQuarantineInput) -> String {
@@ -2959,20 +2958,6 @@ pub(crate) fn write_immune_quarantine_hash(input: &CreateFeedbackQuarantineInput
         "{WRITE_IMMUNE_QUARANTINE_HASH_PREFIX}{}",
         blake3::hash(payload.to_string().as_bytes()).to_hex()
     )
-}
-
-fn is_write_immune_quarantine(row: &StoredFeedbackQuarantine) -> bool {
-    row.raw_event_hash
-        .starts_with(WRITE_IMMUNE_QUARANTINE_HASH_PREFIX)
-        || row.reason.starts_with("write-immune advisory quarantine:")
-        || (row.proposed_event_id.is_none()
-            && row.source_type == super::write_owner::WRITE_IMMUNE_QUARANTINE_SOURCE_TYPE
-            && row.evidence_json.as_deref().is_some_and(|raw| {
-                serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|evidence| {
-                    evidence.get("schema").and_then(serde_json::Value::as_str)
-                        == Some(super::write_owner::WRITE_IMMUNE_QUARANTINE_DECISION_SCHEMA_V1)
-                })
-            }))
 }
 
 fn validate_write_immune_quarantine(row: &StoredFeedbackQuarantine) -> Result<(), DomainError> {
@@ -4171,11 +4156,12 @@ fn harmful_quarantine_preview(
     connection: &DbConnection,
     workspace_id: &str,
     signal: &str,
+    weight: f32,
     source_id: Option<&str>,
     limit: u32,
     window_seconds: u32,
 ) -> Result<Option<OutcomeQuarantineSummary>, DomainError> {
-    if !is_harmful_signal(signal) {
+    if weight <= 0.0 || !is_harmful_signal(signal) {
         return Ok(None);
     }
     let Some(source_id) = source_id else {
@@ -11208,6 +11194,94 @@ mod tests {
     }
 
     #[test]
+    fn harmful_burst_ignores_zero_weight_observations_before_and_after_limit() -> TestResult {
+        for signal in ["harmful", "negative", "contradiction", "inaccurate"] {
+            let (_dir, database) = seed_outcome_database("ee-outcome-burst-zero-weight")?;
+            let options = |index: u32, weight: f32| OutcomeRecordOptions {
+                database_path: &database,
+                target_type: "session".to_owned(),
+                target_id: OUTCOME_TEST_SESSION_ID.to_owned(),
+                workspace_id: None,
+                signal: signal.to_owned(),
+                weight: Some(weight),
+                source_type: "outcome_observed".to_owned(),
+                source_id: Some("burst-source".to_owned()),
+                reason: Some(
+                    "Audit-only observations carry no harmful learning weight.".to_owned(),
+                ),
+                evidence_json: None,
+                session_id: None,
+                event_id: Some(format!("fb_{:026}", 5_300 + index)),
+                actor: Some("test".to_owned()),
+                agent_name: None,
+                dry_run: false,
+                harmful_per_source_per_hour: 1,
+                harmful_burst_window_seconds: DEFAULT_HARMFUL_BURST_WINDOW_SECONDS,
+                prompt_injection_guard: true,
+            };
+            // Zero-weight ledger entries cannot spend the source's first
+            // learning observation, nor can they themselves be held once the
+            // genuine harmful budget is exhausted.
+            for (index, weight) in [(0, 0.0), (1, -0.0), (2, 1.0), (3, 0.0), (4, -0.0)] {
+                let report =
+                    record_outcome(&options(index, weight)).map_err(|error| error.message())?;
+                assert_eq!(
+                    report.status,
+                    OutcomeRecordStatus::Recorded,
+                    "{signal} #{index}"
+                );
+                assert!(report.quarantine.is_none());
+            }
+            let mut preview = options(5, 0.0);
+            preview.dry_run = true;
+            assert!(
+                record_outcome(&preview)
+                    .map_err(|error| error.message())?
+                    .quarantine
+                    .is_none()
+            );
+            let held = record_outcome(&options(5, 1.0)).map_err(|error| error.message())?;
+            assert_eq!(held.status, OutcomeRecordStatus::Quarantined);
+            assert_eq!(
+                held.quarantine.as_ref().and_then(|row| row.observed_count),
+                Some(2)
+            );
+            assert!(
+                held.degraded
+                    .iter()
+                    .any(|entry| entry.code == HARMFUL_BURST_QUARANTINE_CODE)
+            );
+            let replay = record_outcome(&options(3, 0.0)).map_err(|error| error.message())?;
+            assert_eq!(replay.status, OutcomeRecordStatus::AlreadyRecorded);
+
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let events = connection
+                .list_feedback_events(OUTCOME_TEST_WORKSPACE_ID)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                events.len(),
+                5,
+                "audit-only observations remain in the ledger"
+            );
+            assert_eq!(events.iter().filter(|event| event.weight == 0.0).count(), 4);
+            let source_counts = connection
+                .list_harmful_feedback_source_counts_since(
+                    OUTCOME_TEST_WORKSPACE_ID,
+                    "2000-01-01T00:00:00Z",
+                )
+                .map_err(|error| error.to_string())?;
+            assert_eq!(source_counts.len(), 1);
+            assert_eq!(source_counts[0].source_id, "burst-source");
+            assert_eq!(
+                source_counts[0].harmful_count, 1,
+                "source health matches admission"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn harmful_burst_quarantine_row_preserves_observed_payload() -> TestResult {
         let (_dir, database) = seed_outcome_database("ee-outcome-quarantine-payload")?;
         let first = record_outcome(&OutcomeRecordOptions {
@@ -12236,6 +12310,128 @@ mod tests {
     }
 
     #[test]
+    fn write_immune_memory_holds_do_not_quarantine_real_source_outcomes() -> TestResult {
+        for limit in [1, 100] {
+            let (_dir, database) = seed_outcome_database("ee-write-immune-source-admission")?;
+            let held = queue_write_immune_memory_hold(&database)?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            // Retain each recognition path, including a damaged hold whose
+            // hash or reason no longer identifies its kind. The review path
+            // refuses those payloads; admission must not call them outcomes.
+            for variant in 0..3 {
+                let mut row = held.clone();
+                row.id = format!("fq_{:026}", 810 + variant);
+                match variant {
+                    0 => {
+                        row.reason = "damaged reason".to_owned();
+                        row.evidence_json = None;
+                    }
+                    1 => {
+                        row.raw_event_hash = "blake3:damaged".to_owned();
+                        row.evidence_json = None;
+                    }
+                    _ => {
+                        row.raw_event_hash = "blake3:damaged".to_owned();
+                        row.reason = "damaged reason".to_owned();
+                    }
+                }
+                assert!(row.is_write_immune_hold());
+                connection
+                    .insert_feedback_quarantine_for_recovery(&row)
+                    .map_err(|error| error.to_string())?;
+            }
+            let pending_before = connection
+                .list_feedback_quarantine(OUTCOME_TEST_WORKSPACE_ID, Some("pending"))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(pending_before.len(), 4);
+            assert!(
+                connection
+                    .list_sprt_source_signals(OUTCOME_TEST_WORKSPACE_ID, "looping-agent")
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            );
+            assert_eq!(
+                connection
+                    .count_pending_quarantine_for_source_since(
+                        OUTCOME_TEST_WORKSPACE_ID,
+                        "looping-agent",
+                        "2000-01-01T00:00:00Z"
+                    )
+                    .map_err(|error| error.to_string())?,
+                0
+            );
+            let options = |index: u32| OutcomeRecordOptions {
+                database_path: &database,
+                target_type: "session".to_owned(),
+                target_id: OUTCOME_TEST_SESSION_ID.to_owned(),
+                workspace_id: None,
+                signal: "harmful".to_owned(),
+                weight: Some(1.0),
+                source_type: "outcome_observed".to_owned(),
+                source_id: Some("looping-agent".to_owned()),
+                reason: Some(
+                    "An explicit outcome is separate from memory-write review.".to_owned(),
+                ),
+                evidence_json: None,
+                session_id: None,
+                event_id: Some(format!("fb_{:026}", 5_400 + index)),
+                actor: Some("test".to_owned()),
+                agent_name: None,
+                dry_run: false,
+                harmful_per_source_per_hour: limit,
+                // Include the fixture's explicit historic timestamp in the
+                // burst check, so the rate arm would also see all four holds.
+                harmful_burst_window_seconds: u32::MAX,
+                prompt_injection_guard: true,
+            };
+            let accepted = if limit == 1 { 1 } else { 3 };
+            for index in 0..accepted {
+                assert_eq!(
+                    record_outcome(&options(index))
+                        .map_err(|error| error.message())?
+                        .status,
+                    OutcomeRecordStatus::Recorded
+                );
+            }
+            let quarantined =
+                record_outcome(&options(accepted)).map_err(|error| error.message())?;
+            assert_eq!(quarantined.status, OutcomeRecordStatus::Quarantined);
+            let expected_code = if limit == 1 {
+                HARMFUL_BURST_QUARANTINE_CODE
+            } else {
+                SPRT_QUARANTINE_CODE
+            };
+            assert!(
+                quarantined
+                    .degraded
+                    .iter()
+                    .any(|entry| entry.code == expected_code)
+            );
+            assert_eq!(
+                connection
+                    .count_pending_quarantine_for_source_since(
+                        OUTCOME_TEST_WORKSPACE_ID,
+                        "looping-agent",
+                        "2000-01-01T00:00:00Z"
+                    )
+                    .map_err(|error| error.to_string())?,
+                1,
+                "only real held outcomes consume source admission"
+            );
+            for row in pending_before {
+                assert_eq!(
+                    connection
+                        .get_feedback_quarantine(&row.id)
+                        .map_err(|error| error.to_string())?,
+                    Some(row)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn write_immune_quarantine_release_approves_memory_without_harmful_feedback() -> TestResult {
         let (dir, database) = seed_outcome_database("ee-write-immune-release")?;
         let held = queue_write_immune_memory_hold(&database)?;
@@ -13252,7 +13448,7 @@ fn assemble_outcome_trace(
     } = rows;
     let quarantine: Vec<_> = quarantine
         .into_iter()
-        .filter(|row| !is_write_immune_quarantine(row))
+        .filter(|row| !row.is_write_immune_hold())
         .map(|row| OutcomeTraceQuarantine {
             quarantine_id: row.id,
             status: row.status,

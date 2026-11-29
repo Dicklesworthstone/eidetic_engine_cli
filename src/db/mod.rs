@@ -21095,6 +21095,42 @@ pub struct StoredFeedbackQuarantine {
     pub released_feedback_event_id: Option<String>,
 }
 
+pub(crate) const WRITE_IMMUNE_QUARANTINE_HASH_PREFIX: &str = "blake3:write-immune-v1:";
+
+impl StoredFeedbackQuarantine {
+    /// A write-immune row holds a memory for review; it is not an observed
+    /// harmful outcome. Recognition also covers partially damaged payloads so
+    /// neither review nor source admission can reinterpret a hold as feedback.
+    pub(crate) fn is_write_immune_hold(&self) -> bool {
+        is_write_immune_quarantine_payload(
+            &self.raw_event_hash,
+            &self.reason,
+            self.proposed_event_id.as_deref(),
+            &self.source_type,
+            self.evidence_json.as_deref(),
+        )
+    }
+}
+
+fn is_write_immune_quarantine_payload(
+    raw_event_hash: &str,
+    reason: &str,
+    proposed_event_id: Option<&str>,
+    source_type: &str,
+    evidence_json: Option<&str>,
+) -> bool {
+    raw_event_hash.starts_with(WRITE_IMMUNE_QUARANTINE_HASH_PREFIX)
+        || reason.starts_with("write-immune advisory quarantine:")
+        || (proposed_event_id.is_none()
+            && source_type == "automated_check"
+            && evidence_json.is_some_and(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|evidence| {
+                    evidence.get("schema").and_then(serde_json::Value::as_str)
+                        == Some("ee.write_immune.quarantine_decision.v1")
+                })
+            }))
+}
+
 /// Harmful feedback counts grouped by source for status reporting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeedbackSourceHarmfulCount {
@@ -24558,8 +24594,9 @@ impl DbConnection {
     }
 
     /// The source's historical SPRT inputs, ordered by stored timestamp text and ID.
-    /// One statement reads accepted events and pending holds together. Reasons,
-    /// evidence, and events belonging to other sources never leave the query.
+    /// One statement reads accepted events and pending outcome holds together.
+    /// Write-immune memory holds are classified with the same metadata as the
+    /// review path, then discarded before constructing the observation stream.
     pub(crate) fn list_sprt_source_signals(
         &self,
         workspace_id: &str,
@@ -24567,11 +24604,15 @@ impl DbConnection {
     ) -> Result<Vec<String>> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT signal, weight FROM (
-                SELECT signal, weight, created_at AS observed_at, id AS entry_id, 0 AS ledger_order
+            "SELECT signal, weight, ledger_order, raw_event_hash, quarantine_reason,
+                    proposed_event_id, quarantine_source_type, quarantine_evidence_json FROM (
+                SELECT signal, weight, created_at AS observed_at, id AS entry_id, 0 AS ledger_order,
+                       NULL AS raw_event_hash, NULL AS quarantine_reason, NULL AS proposed_event_id,
+                       NULL AS quarantine_source_type, NULL AS quarantine_evidence_json
                 FROM feedback_events WHERE workspace_id = ?1 AND source_id = ?2
                 UNION ALL
-                SELECT signal, weight, recorded_at AS observed_at, id AS entry_id, 1 AS ledger_order
+                SELECT signal, weight, recorded_at AS observed_at, id AS entry_id, 1 AS ledger_order,
+                       raw_event_hash, reason, proposed_event_id, source_type, evidence_json
                 FROM feedback_quarantine
                 WHERE workspace_id = ?1 AND source_id = ?2 AND status = 'pending'
              ) AS history
@@ -24583,7 +24624,7 @@ impl DbConnection {
         )?;
         let mut signals = Vec::with_capacity(rows.len());
         for row in rows {
-            if feedback_weight_from_row(&row, 1) > 0.0 {
+            if feedback_source_row_is_observation(&row)? {
                 signals.push(required_text(&row, 0, DbOperation::Query, "signal")?.to_owned());
             }
         }
@@ -24986,7 +25027,8 @@ impl DbConnection {
         })
     }
 
-    /// Count harmful feedback events from one source in a bounded time window.
+    /// Count nonzero harmful observations from one source in a bounded window.
+    /// Raw zero-weight events remain available in the feedback ledger summary.
     pub fn count_harmful_feedback_for_source_since(
         &self,
         workspace_id: &str,
@@ -24995,11 +25037,12 @@ impl DbConnection {
     ) -> Result<u32> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT COUNT(*) FROM feedback_events WHERE workspace_id = ?1 AND source_id = ?2 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?3",
+            "SELECT COUNT(*) FROM feedback_events WHERE workspace_id = ?1 AND source_id = ?2 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?3 AND weight > ?4",
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(source_id.to_string()),
                 Value::Text(since.to_string()),
+                feedback_observation_weight_floor(),
             ],
         )?;
         rows.first().map_or(Ok(0), |row| {
@@ -25007,7 +25050,7 @@ impl DbConnection {
         })
     }
 
-    /// Count pending quarantined harmful feedback events from one source.
+    /// Count pending nonzero harmful outcomes, excluding memory-write holds.
     pub fn count_pending_quarantine_for_source_since(
         &self,
         workspace_id: &str,
@@ -25016,19 +25059,25 @@ impl DbConnection {
     ) -> Result<u32> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT COUNT(*) FROM feedback_quarantine WHERE workspace_id = ?1 AND source_id = ?2 AND status = 'pending' AND recorded_at >= ?3",
+            "SELECT signal, weight, 1 AS ledger_order, raw_event_hash, reason,
+                    proposed_event_id, source_type, evidence_json
+             FROM feedback_quarantine
+             WHERE workspace_id = ?1 AND source_id = ?2 AND status = 'pending'
+               AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate')
+               AND recorded_at >= ?3 AND weight > ?4",
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(source_id.to_string()),
                 Value::Text(since.to_string()),
+                feedback_observation_weight_floor(),
             ],
         )?;
-        rows.first().map_or(Ok(0), |row| {
-            required_u32(row, 0, DbOperation::Query, "count")
+        rows.iter().try_fold(0_u32, |count, row| {
+            Ok(count.saturating_add(u32::from(feedback_source_row_is_observation(row)?)))
         })
     }
 
-    /// List harmful feedback counts by source in a bounded time window.
+    /// List accepted, nonzero harmful observations grouped by source.
     pub fn list_harmful_feedback_source_counts_since(
         &self,
         workspace_id: &str,
@@ -25036,10 +25085,11 @@ impl DbConnection {
     ) -> Result<Vec<FeedbackSourceHarmfulCount>> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT COALESCE(source_id, 'source:unknown') AS source_id, COUNT(*) AS harmful_count FROM feedback_events WHERE workspace_id = ?1 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?2 GROUP BY COALESCE(source_id, 'source:unknown') ORDER BY harmful_count DESC, source_id ASC",
+            "SELECT COALESCE(source_id, 'source:unknown') AS source_id, COUNT(*) AS harmful_count FROM feedback_events WHERE workspace_id = ?1 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?2 AND weight > ?3 GROUP BY COALESCE(source_id, 'source:unknown') ORDER BY harmful_count DESC, source_id ASC",
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(since.to_string()),
+                feedback_observation_weight_floor(),
             ],
         )?;
         rows.iter()
@@ -25597,6 +25647,32 @@ fn feedback_weight_from_row(row: &Row, column: usize) -> f32 {
         .and_then(|value| value.as_f64())
         .map(|value| value as f32)
         .unwrap_or(1.0)
+}
+
+/// SQL's strict lower bound for a weight that survives the ledger's f32
+/// decoding. Half the smallest subnormal rounds to zero (ties to even).
+fn feedback_observation_weight_floor() -> Value {
+    Value::Double(f64::from(f32::from_bits(1)) / 2.0)
+}
+
+/// Decode the common source-admission projection: signal, weight, ledger kind,
+/// and the quarantine metadata needed to distinguish a memory hold. Accepted
+/// feedback rows carry ledger kind 0 and never need quarantine metadata.
+fn feedback_source_row_is_observation(row: &Row) -> Result<bool> {
+    let weight = feedback_weight_from_row(row, 1);
+    if !weight.is_finite() || weight <= 0.0 {
+        return Ok(false);
+    }
+    if row.get(2).and_then(Value::as_i64) == Some(0) {
+        return Ok(true);
+    }
+    Ok(!is_write_immune_quarantine_payload(
+        required_text(row, 3, DbOperation::Query, "raw_event_hash")?,
+        required_text(row, 4, DbOperation::Query, "reason")?,
+        optional_text(row, 5)?,
+        required_text(row, 6, DbOperation::Query, "source_type")?,
+        optional_text(row, 7)?,
+    ))
 }
 
 fn stored_feedback_event_from_row(row: &Row) -> Result<StoredFeedbackEvent> {
@@ -27538,6 +27614,62 @@ fn stored_journal_entry_from_row(row: &Row) -> Result<StoredJournalEntry> {
 }
 
 impl DbConnection {
+    /// Resolve memory review holds without reading private feedback bodies.
+    /// The caller owns the snapshot spanning its source and authority reads.
+    /// Graph projection and memory retrieval share this exact admission rule.
+    pub(crate) fn pending_memory_review_ids(
+        &self,
+        workspace_id: &str,
+        candidate_ids: &[&str],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        use std::collections::BTreeSet;
+
+        let unavailable = || DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "Could not verify pending memory review authority".to_owned(),
+        };
+        let candidates = candidate_ids.iter().copied().collect::<BTreeSet<_>>();
+        if candidates.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut held = BTreeSet::new();
+        if candidates.len() <= 256 {
+            let ids = candidates.into_iter().collect::<Vec<_>>();
+            for page in ids.chunks(256) {
+                let slots = (2..page.len() + 2)
+                    .map(|index| format!("?{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT DISTINCT target_id FROM feedback_quarantine WHERE workspace_id = ?1 AND target_type = 'memory' AND status = 'pending' AND target_id IN ({slots}) ORDER BY target_id ASC"
+                );
+                let mut values = vec![Value::Text(workspace_id.to_owned())];
+                values.extend(page.iter().map(|id| Value::Text((*id).to_owned())));
+                for row in self.query(&sql, &values).map_err(|_| unavailable())? {
+                    let id = row.get(0).and_then(Value::as_str).ok_or_else(unavailable)?;
+                    if page.binary_search(&id).is_err() {
+                        return Err(unavailable());
+                    }
+                    held.insert(id.to_owned());
+                }
+            }
+        } else {
+            for row in self
+                .query(
+                    "SELECT DISTINCT target_id FROM feedback_quarantine WHERE workspace_id = ?1 AND target_type = 'memory' AND status = 'pending' ORDER BY target_id ASC",
+                    &[Value::Text(workspace_id.to_owned())],
+                )
+                .map_err(|_| unavailable())?
+            {
+                let id = row.get(0).and_then(Value::as_str).ok_or_else(unavailable)?;
+                if candidates.contains(id) {
+                    held.insert(id.to_owned());
+                }
+            }
+        }
+        Ok(held)
+    }
+
     /// Insert a new memory and its tags.
     pub fn insert_memory(&self, id: &str, input: &CreateMemoryInput) -> Result<()> {
         let now = Utc::now().to_rfc3339();
@@ -64006,6 +64138,42 @@ UPDATE memories
             historical.into_iter().map(|row| row.2).collect::<Vec<_>>()
         );
         assert!(db.list_sprt_source_signals(owner, "missing")?.is_empty());
+        assert_eq!(
+            db.count_harmful_feedback_for_source_since(owner, "source-A", "2026-01-01")?,
+            0,
+            "zero and f32-underflow weights cannot consume the harmful rate budget"
+        );
+        assert_eq!(
+            db.count_pending_quarantine_for_source_since(owner, "source-A", "2026-01-01")?,
+            2,
+            "legacy nonzero harmful holds remain source observations"
+        );
+        db.execute(
+            "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash) VALUES ('fq_00000000000000000000000007', ?1, 'source-A', 'source', 'task', 'harmful', ?3, 'outcome_observed', ?2, 'fixture', 'blake3:test')",
+            &[
+                Value::Text(owner.to_owned()),
+                Value::Text(first.to_owned()),
+                Value::Double(1.0e-100),
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash) VALUES ('fq_00000000000000000000000008', ?1, 'source-A', 'source', 'task', 'harmful', 0.0, 'outcome_observed', ?2, 'fixture', 'blake3:test')",
+            &[Value::Text(owner.to_owned()), Value::Text(first.to_owned())],
+        )?;
+        assert_eq!(
+            db.count_pending_quarantine_for_source_since(owner, "source-A", "2026-01-01")?,
+            2,
+            "zero and f32-underflow pending weights are not harmful observations"
+        );
+        let harmful_counts = db.list_harmful_feedback_source_counts_since(owner, "2026-01-01")?;
+        assert_eq!(
+            harmful_counts
+                .iter()
+                .map(|row| (row.source_id.as_str(), row.harmful_count))
+                .collect::<Vec<_>>(),
+            [("source-a", 1), ("source:unknown", 1)],
+            "source health uses the same weighted population as rate admission"
+        );
         Ok(())
     }
 

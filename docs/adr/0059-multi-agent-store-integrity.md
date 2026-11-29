@@ -53,20 +53,27 @@ the harvester (ADR 0055) exists.
 **B, as built (bd-write-immune-inert-in-production-qnc87).** `ee remember` does
 not pass through the write-owner actor, and each invocation is its own process,
 so an in-memory window would only ever hold one write. The check therefore runs
-inside `ee remember`, just before the workspace write lock, over a window rebuilt
-from the stored rows the same agent wrote in the last hour. A concurrent write
-still in flight is missed, which can only withhold a hold. Three things differ
-from the design above:
+under the workspace write lock, over a window rebuilt from the stored rows the
+same agent wrote in the last hour. Daemon remembers use the same window and
+workspace lease. Within a coalesced daemon transaction, each remember is checked
+after its predecessors have been inserted, and its memory, hold, audit and index
+job share the transaction's commit or rollback. Three things differ from the
+design above:
 
 - **Scope.** Only manual writes from a named agent are evaluated. An anonymous
   write names no source to hold, and a sandbox import is bulk by design. Inside
-  `ee remember --batch` only the near-duplicate ratio can trip.
+  `ee remember --batch` only the near-duplicate ratio can trip. Automatic daemon
+  coalescing retains both thresholds: grouping independent RPC writes does not
+  turn them into an explicit bulk-capture request. The caller's agent identity,
+  rather than the daemon process's identity, selects the window.
 - **Thresholds.** Nothing trips until the window holds 20 writes. Then a write is
   held when more than half of the window repeats earlier writes, or when the
   window exceeds 500 writes. Both evidence ratios are off for remember: a
   remember without `--source` records no provenance, and a named agent's manual
   remember is stored as `human_explicit`, so either ratio would hold every
-  agent's twentieth ordinary write. No whitelist is configured yet.
+  agent's twentieth ordinary write. The workspace's
+  `[feedback].write_immune_writes_per_hour`, `write_immune_near_duplicate_ratio`
+  and `write_immune_source_whitelist` can override the rate, ratio and exemptions.
 - **The hold.** The memory is stored unchanged, and a pending
   `feedback_quarantine` row targeting it is written in the same transaction.
   Search, context packs and curation already withhold a memory with a pending
@@ -104,6 +111,9 @@ from the design above:
 - Write-immune unit + property (bd-1n0np.8.8): non-anomalous source never
   quarantined and the global path never stalls under randomized interleavings;
   anomalous burst always held.
+- Daemon transaction regressions cover same-batch and cross-batch source windows,
+  caller isolation, whitelist and anonymous exemptions, rate ceilings, and atomic
+  rollback of a memory with its hold and audit.
 - e2e `scripts/e2e_read_fence.sh` (multi-generation logging) and
   `scripts/e2e_write_immune.sh` (multi-source burst logging).
 - Perf budget (bd-1n0np.8.12): default consistency-block overhead negligible.
