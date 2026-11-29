@@ -19684,7 +19684,7 @@ cargo test --lib srr3_fake_runner_rejects_partial_fsync_publication -- --nocaptu
 
 **Severity:** warning
 
-**Surfaces:** remember
+**Surfaces:** remember, daemon write
 
 **Introduced by:** bd-write-immune-inert-in-production-qnc87
 

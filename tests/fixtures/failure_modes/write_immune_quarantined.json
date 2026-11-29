@@ -4,7 +4,7 @@
   "introduced_by": {
     "bead": "bd-write-immune-inert-in-production-qnc87"
   },
-  "surfaces": ["remember"],
+  "surfaces": ["remember", "daemon write"],
   "severity": "warning",
   "repair_present": true,
   "trigger": {

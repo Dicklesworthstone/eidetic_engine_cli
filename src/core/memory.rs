@@ -1959,7 +1959,11 @@ fn remember_memory_outcome_inner_with_store_and_batch_session(
         is_batch_session,
         &session.write_immune_thresholds,
         &memory_id,
-    )?;
+    )
+    .map_err(|error| DomainError::Storage {
+        message: format!("Failed to read the write-immune window: {error}"),
+        repair: Some("ee doctor --json".to_owned()),
+    })?;
     let embed_dedup_decision = remember_embed_dedup_decision_from_probe_with_batch_session(
         &connection,
         &memory_input,
@@ -2667,7 +2671,7 @@ const REMEMBER_WORKSPACE_LOCK_MAX_WAIT: Duration = Duration::from_secs(300);
 const REMEMBER_ADVISORY_LOCK_REPAIR_COMMAND: &str =
     "ee diag advisory-lock --workspace . --resource-type workspace --release --json";
 
-struct RememberWorkspaceWriteLock<'a> {
+pub(crate) struct RememberWorkspaceWriteLock<'a> {
     connection: &'a DbConnection,
     lock_id: AdvisoryLockId,
     holder_id: String,
@@ -2727,7 +2731,7 @@ impl Drop for RememberWorkspaceWriteLock<'_> {
     }
 }
 
-fn acquire_remember_workspace_lock<'a>(
+pub(crate) fn acquire_remember_workspace_lock<'a>(
     connection: &'a DbConnection,
     workspace_id: &str,
     memory_id: &str,
@@ -3737,6 +3741,7 @@ struct RememberFinishInput {
     auto_link: bool,
     propose_candidates: bool,
     write_replay_guard: RememberWriteReplayGuard,
+    write_immune_hold: Option<PreparedRememberWriteImmuneHold>,
 }
 
 pub(crate) struct PreparedRememberTxnWrite {
@@ -3746,6 +3751,7 @@ pub(crate) struct PreparedRememberTxnWrite {
     embed_dedup_link_id: Option<String>,
     audit_details: String,
     index_input: CreateSearchIndexJobInput,
+    write_immune_thresholds: crate::core::write_owner::WriteImmuneQuarantineConfig,
 }
 
 impl PreparedRememberTxnWrite {
@@ -5303,6 +5309,7 @@ fn build_prepared_remember_txn_write(
     let typed_fields_json = prepared.typed_fields_json.clone();
 
     Ok(PreparedRememberTxnWrite {
+        write_immune_thresholds: remember_write_immune_thresholds(&prepared.workspace_path),
         finish: RememberFinishInput {
             prepared,
             memory_id,
@@ -5316,6 +5323,7 @@ fn build_prepared_remember_txn_write(
             auto_link: options.auto_link,
             propose_candidates: options.propose_candidates,
             write_replay_guard,
+            write_immune_hold: None,
         },
         typed_fields_json,
         embed_dedup_decision,
@@ -5401,8 +5409,41 @@ pub(crate) fn record_prepared_remember_txn_write_in_txn(
         None,
         None,
         &write.finish.prepared.creation_companions,
-        None,
+        write.finish.write_immune_hold.as_ref(),
     )
+}
+
+/// A daemon's coalesced remembers use the same durable source window as a
+/// direct remember. Evaluate each row inside the batch transaction so earlier
+/// inserts count, and keep the workspace lease until the transaction commits so
+/// a direct writer cannot decide against a partially committed batch.
+pub(crate) fn record_prepared_remember_txn_write_with_write_immune_in_txn(
+    connection: &DbConnection,
+    write: &mut PreparedRememberTxnWrite,
+    guard: &RememberWorkspaceWriteLock<'_>,
+) -> crate::db::Result<()> {
+    let input = &write.finish.memory_input;
+    let operation = crate::core::write_owner::WriteOperation::MemoryCreate {
+        workspace_id: input.workspace_id.clone(),
+        content: input.content.clone(),
+        level: input.level.clone(),
+        kind: input.kind.clone(),
+        tags: input.tags.clone(),
+        source_id: write.finish.producer.identity.agent_name.clone(),
+        trust_class: input.trust_class.clone(),
+        provenance_uri: input.provenance_uri.clone(),
+        observed_at_ms: u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0),
+    };
+    write.finish.write_immune_hold = remember_write_immune_hold(
+        guard,
+        &operation,
+        RememberWriteOrigin::Manual,
+        // Internal RPC coalescing is not an explicit bulk-capture request.
+        false,
+        &write.write_immune_thresholds,
+        write.memory_id(),
+    )?;
+    record_prepared_remember_txn_write_in_txn(connection, write)
 }
 
 #[allow(
@@ -5524,7 +5565,7 @@ fn remember_write_immune_hold(
     is_batch_session: bool,
     thresholds: &crate::core::write_owner::WriteImmuneQuarantineConfig,
     memory_id: &str,
-) -> Result<Option<PreparedRememberWriteImmuneHold>, DomainError> {
+) -> crate::db::Result<Option<PreparedRememberWriteImmuneHold>> {
     use crate::core::write_owner::{
         DEFAULT_WRITE_STREAM_NEAR_DUPLICATE_HAMMING, DEFAULT_WRITE_STREAM_WINDOW_MS,
         REMEMBER_WRITE_IMMUNE_MIN_WRITES, WriteOperation, WriteStreamObservation,
@@ -5568,20 +5609,14 @@ fn remember_write_immune_hold(
     let mut before_id = None;
     let mut prior = Vec::new();
     while prior.len() < limit {
-        let rows = guard
-            .connection
-            .list_write_source_candidates(
-                workspace_id,
-                &min_id,
-                &max_id,
-                before_id.as_deref(),
-                &current.source_id,
-                page_size,
-            )
-            .map_err(|error| DomainError::Storage {
-                message: format!("Failed to read the write-immune window: {error}"),
-                repair: Some("ee doctor --json".to_owned()),
-            })?;
+        let rows = guard.connection.list_write_source_candidates(
+            workspace_id,
+            &min_id,
+            &max_id,
+            before_id.as_deref(),
+            &current.source_id,
+            page_size,
+        )?;
         let end_of_window = rows.len() < page_size as usize;
         before_id = rows.last().map(|row| row.id.clone());
         let remaining = limit - prior.len();
@@ -5837,6 +5872,7 @@ fn finish_remember_memory_after_primary_commit(
         auto_link,
         propose_candidates,
         mut write_replay_guard,
+        write_immune_hold,
     } = finish;
 
     append_remember_audit_jsonl(&prepared, &audit_id, &memory_id, &memory_input)?;
@@ -6076,9 +6112,7 @@ fn finish_remember_memory_after_primary_commit(
         curation_candidate_status,
         curation_candidate_degradations,
         near_duplicates,
-        // `ee decide` and daemon transactional writes do not run the
-        // write-immune check; only `ee remember` does (ADR 0059).
-        write_immune_hold: None,
+        write_immune_hold: write_immune_hold.map(|hold| hold.report),
     })
 }
 
@@ -25472,7 +25506,7 @@ mod tests {
             &crate::core::write_owner::remember_write_immune_config(),
             &id,
         )
-        .map_err(|error| error.message())?;
+        .map_err(|error| error.to_string())?;
         ensure(
             held.map(|hold| hold.report.reason_codes),
             Some(vec!["near_duplicate_ratio_exceeded".to_owned()]),

@@ -6630,10 +6630,33 @@ fn execute_daemon_txn_batch(
             }
         }
     }
+    // The actor serializes its own queue, while direct CLI remembers use the
+    // durable workspace lease. Share that lease so neither path can decide a
+    // write-immune window before a concurrent writer commits. Acquire one per
+    // workspace in a stable order rather than letting a batch contend with
+    // its own earlier memory.
+    let mut workspace_lock_holders = BTreeMap::new();
+    for entry in &prepared_entries {
+        if let PreparedDaemonTxnBatchEntry::Remember(write) = entry {
+            workspace_lock_holders
+                .entry(write.workspace_id().to_owned())
+                .or_insert_with(|| write.memory_id().to_owned());
+        }
+    }
+    let mut workspace_write_locks = BTreeMap::new();
+    for (workspace_id, holder_id) in workspace_lock_holders {
+        let guard = crate::core::memory::acquire_remember_workspace_lock(
+            &connection,
+            &workspace_id,
+            &holder_id,
+        )?;
+        workspace_write_locks.insert(workspace_id, guard);
+    }
+
     let mut results = connection
         .with_transaction(|| {
             let mut out = Vec::with_capacity(prepared_entries.len());
-            for entry in &prepared_entries {
+            for entry in &mut prepared_entries {
                 match entry {
                     PreparedDaemonTxnBatchEntry::Journal(entry) => {
                         let workspace_id = crate::core::journal::ensure_workspace(
@@ -6680,9 +6703,17 @@ fn execute_daemon_txn_batch(
                         });
                     }
                     PreparedDaemonTxnBatchEntry::Remember(write) => {
-                        crate::core::memory::record_prepared_remember_txn_write_in_txn(
+                        let guard = workspace_write_locks
+                            .get(write.workspace_id())
+                            .ok_or_else(|| crate::db::DbError::MalformedRow {
+                                operation: crate::db::DbOperation::Execute,
+                                message: "daemon remember batch lost its workspace write lease"
+                                    .to_owned(),
+                            })?;
+                        crate::core::memory::record_prepared_remember_txn_write_with_write_immune_in_txn(
                             &connection,
                             write,
+                            guard,
                         )?;
                         out.push(WriteResult::Success {
                             entity_id: Some(write.memory_id().to_owned()),
@@ -6696,6 +6727,10 @@ fn execute_daemon_txn_batch(
             message: format!("daemon transaction batch failed: {error}"),
             repair: Some("retry the write".to_string()),
         })?;
+    // The memory and any hold are now visible together. Like direct remember,
+    // release source-write leases before optional follow-up work and index
+    // publication, which can wait for a separate publisher or load a model.
+    drop(workspace_write_locks);
 
     let mut index_drains: BTreeMap<String, (PathBuf, PathBuf)> = BTreeMap::new();
     for (index, entry) in prepared_entries.into_iter().enumerate() {
@@ -15707,6 +15742,62 @@ mod tests {
             }
         }
 
+        fn operation_for_agent(
+            &self,
+            content: &str,
+            agent: Option<&str>,
+        ) -> crate::core::write_owner::WriteOperation {
+            let mut params = self.params(content);
+            params.agent_name = agent.map(str::to_owned);
+            crate::core::write_owner::WriteOperation::Custom {
+                operation_type: DaemonWriteParams::ACTOR_OPERATION_TYPE.to_owned(),
+                payload: params.to_payload(),
+            }
+        }
+
+        fn seed_recent_memories(
+            &self,
+            content: &str,
+            agent: Option<&str>,
+            count: u32,
+        ) -> Vec<String> {
+            let connection = crate::db::DbConnection::open_file(&self.database_path)
+                .expect("seed write-immune window");
+            connection
+                .with_transaction(|| {
+                    let mut ids = Vec::new();
+                    for _ in 0..count {
+                        let id = crate::models::MemoryId::now().to_string();
+                        connection.insert_memory(
+                            &id,
+                            &crate::db::CreateMemoryInput {
+                                workspace_id: self.workspace_id.clone(),
+                                level: "semantic".to_owned(),
+                                kind: "fact".to_owned(),
+                                content: content.to_owned(),
+                                workflow_id: None,
+                                confidence: 0.73,
+                                utility: 0.5,
+                                importance: 0.5,
+                                provenance_uri: Some("manual://daemon-report".to_owned()),
+                                trust_class: "human_explicit".to_owned(),
+                                trust_subclass:
+                                    crate::core::memory_scope::remember_trust_subclass_for_agent(
+                                        "ee remember",
+                                        agent,
+                                    ),
+                                tags: Vec::new(),
+                                valid_from: None,
+                                valid_to: None,
+                            },
+                        )?;
+                        ids.push(id);
+                    }
+                    Ok(ids)
+                })
+                .expect("commit source window")
+        }
+
         fn assert_no_source_write(&self) {
             let connection = crate::db::DbConnection::open_file_read_only(&self.database_path)
                 .expect("inspect untouched source");
@@ -15769,6 +15860,270 @@ mod tests {
                 "reporting must never repeat the committed source write"
             );
         }
+    }
+
+    #[test]
+    fn daemon_remember_quarantines_floods_within_and_across_batches_without_pooling_callers() {
+        let fixture = DaemonRememberReportFixture::new();
+        let content = "Retry the quasar upload step only after checking the release receipt.";
+        let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
+        fs::write(
+            fixture.workspace_path.join(".ee/config.toml"),
+            "[feedback]\nwrite_immune_source_whitelist = [\"trusted-importer\"]\n",
+        )
+        .expect("write source whitelist");
+        fixture.seed_recent_memories(content, Some("flood-agent"), minimum - 2);
+        fixture.seed_recent_memories(content, Some("trusted-importer"), minimum - 1);
+        fixture.seed_recent_memories(content, None, minimum - 1);
+
+        let callers = [
+            Some("flood-agent"),
+            Some("flood-agent-extra"),
+            Some("trusted-importer"),
+            None,
+            Some("flood-agent"),
+        ];
+        let operations = callers
+            .iter()
+            .map(|agent| fixture.operation_for_agent(content, *agent))
+            .collect::<Vec<_>>();
+        let results = execute_daemon_txn_batch(&operations).expect("coalesced remembers");
+        let mut held_id = None;
+        let mut allowed_ids = Vec::new();
+        for (index, result) in results.iter().enumerate() {
+            let crate::core::write_owner::WriteResult::MemoryCommitted { memory } = result else {
+                panic!("expected committed memory, got {result:?}");
+            };
+            let report = memory.report.as_ref().expect("full remember report");
+            assert_eq!(
+                report.producer.identity.agent_name.as_deref(),
+                callers[index]
+            );
+            if index == callers.len() - 1 {
+                let hold = report
+                    .write_immune_hold
+                    .as_ref()
+                    .expect("twentieth source write held");
+                assert_eq!(hold.source_id, "flood-agent");
+                assert_eq!(hold.reason_codes, ["near_duplicate_ratio_exceeded"]);
+                held_id = Some(memory.memory_id.clone());
+                let wire = daemon_write_result_json(result.clone());
+                assert_eq!(wire["success"], true);
+                assert_eq!(wire["persisted"], true);
+                assert_eq!(
+                    wire["remember"]["data"]["write_immune_hold"]["quarantine_id"],
+                    hold.quarantine_id
+                );
+                assert!(
+                    wire["degraded"]
+                        .as_array()
+                        .expect("degraded array")
+                        .iter()
+                        .any(|item| {
+                            item["code"] == crate::core::memory::REMEMBER_WRITE_IMMUNE_HELD_CODE
+                        })
+                );
+            } else {
+                assert!(
+                    report.write_immune_hold.is_none(),
+                    "unexpected hold for {callers:?}"
+                );
+                allowed_ids.push(memory.memory_id.clone());
+            }
+        }
+        let held_id = held_id.expect("held memory ID");
+        // A fresh dispatcher invocation must use persisted observations, not
+        // just the writes retained by the preceding actor batch.
+        let next =
+            execute_daemon_txn_batch(&[fixture.operation_for_agent(content, Some("flood-agent"))])
+                .expect("next source write");
+        let crate::core::write_owner::WriteResult::MemoryCommitted { memory } = &next[0] else {
+            panic!("expected committed memory");
+        };
+        assert!(
+            memory
+                .report
+                .as_ref()
+                .expect("next report")
+                .write_immune_hold
+                .is_some()
+        );
+        let next_held_id = memory.memory_id.clone();
+
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect held writes");
+        let holds = connection
+            .list_feedback_quarantine(&fixture.workspace_id, Some("pending"))
+            .expect("durable holds");
+        assert_eq!(holds.len(), 2);
+        for id in [&held_id, &next_held_id] {
+            assert!(
+                holds
+                    .iter()
+                    .any(|hold| hold.target_type == "memory" && &hold.target_id == id)
+            );
+            assert!(connection.get_memory(id).expect("stored memory").is_some());
+            assert!(
+                connection
+                    .list_feedback_events_for_target("memory", id)
+                    .expect("feedback")
+                    .is_empty()
+            );
+        }
+        drop(connection);
+        let search = crate::core::search::run_search_with_filters(
+            &crate::core::search::SearchOptions {
+                workspace_path: fixture.workspace_path.clone(),
+                database_path: Some(fixture.database_path.clone()),
+                index_dir: None,
+                query: "quasar upload receipt".to_owned(),
+                limit: 100,
+                speed: crate::search::SpeedMode::Instant,
+                explain: false,
+                as_of: None,
+                include_tombstoned: false,
+                include_expired: false,
+                include_future: false,
+                include_stale: false,
+                relevance_floor: Some(0.0),
+                dedup_mode: crate::core::search::SearchDedupMode::DocId,
+                source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
+                strict_source_mode: true,
+                memory_scope: crate::models::MemoryScope::Workspace,
+                no_global: true,
+                strict_scope: false,
+            },
+            None,
+            &[],
+        )
+        .expect("search after daemon quarantine");
+        let retrieved = search
+            .results
+            .iter()
+            .map(|hit| hit.doc_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(!retrieved.contains(held_id.as_str()));
+        assert!(!retrieved.contains(next_held_id.as_str()));
+        for id in &allowed_ids {
+            assert!(
+                retrieved.contains(id.as_str()),
+                "allowed caller memory must stay searchable"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_coalescing_keeps_the_configured_per_source_write_ceiling() {
+        let fixture = DaemonRememberReportFixture::new();
+        let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
+        let content = "Capture the release receipt before starting the next upload.";
+        fs::write(
+            fixture.workspace_path.join(".ee/config.toml"),
+            format!("[feedback]\nwrite_immune_writes_per_hour = {minimum}\nwrite_immune_near_duplicate_ratio = 1.0\n"),
+        )
+        .expect("write source rate ceiling");
+        fixture.seed_recent_memories(content, Some("busy-agent"), minimum - 1);
+        let results = execute_daemon_txn_batch(&[
+            fixture.operation_for_agent(content, Some("busy-agent")),
+            fixture.operation_for_agent(content, Some("busy-agent")),
+        ])
+        .expect("coalesced individual remembers");
+        for (index, result) in results.iter().enumerate() {
+            let crate::core::write_owner::WriteResult::MemoryCommitted { memory } = result else {
+                panic!("expected committed memory, got {result:?}");
+            };
+            let hold = &memory
+                .report
+                .as_ref()
+                .expect("remember report")
+                .write_immune_hold;
+            if index == 0 {
+                assert!(hold.is_none(), "the configured ceiling is inclusive");
+            } else {
+                assert_eq!(
+                    hold.as_ref().expect("rate hold").reason_codes,
+                    ["writes_per_window_exceeded"],
+                    "internal group commit must not acquire the explicit bulk-capture exemption"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_remember_quarantine_rolls_back_with_a_failing_batch_peer() {
+        let fixture = DaemonRememberReportFixture::new();
+        let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
+        let content = "Retry the upload only after validating the release receipt.";
+        let prior = fixture.seed_recent_memories(content, Some("flood-agent"), minimum - 1);
+        let invalid_outcome = crate::core::write_owner::WriteOperation::Custom {
+            operation_type: DaemonOutcomeParams::ACTOR_OPERATION_TYPE.to_owned(),
+            payload: serde_json::to_value(DaemonOutcomeParams {
+                workspace_path: fixture.workspace_path.clone(),
+                event_id: "bad-feedback-id".to_owned(),
+                workspace_id: fixture.workspace_id.clone(),
+                target_type: "memory".to_owned(),
+                target_id: prior[0].clone(),
+                signal: "helpful".to_owned(),
+                weight: 1.0,
+                source_type: "outcome_observed".to_owned(),
+                source_id: Some("reviewer".to_owned()),
+                reason: Some("force rollback after the held memory".to_owned()),
+                evidence_json: None,
+                session_id: None,
+                actor: Some("reviewer".to_owned()),
+                audit_id: crate::db::generate_audit_id(),
+                details: None,
+            })
+            .expect("invalid outcome payload"),
+        };
+        let error = execute_daemon_txn_batch(&[
+            fixture.operation_for_agent(content, Some("flood-agent")),
+            invalid_outcome,
+        ])
+        .expect_err("later invalid feedback must roll back the batch");
+        assert!(error.message().contains("daemon transaction batch failed"));
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect rollback");
+        assert_eq!(
+            connection
+                .list_memories(&fixture.workspace_id, None, true)
+                .expect("memories")
+                .len(),
+            prior.len()
+        );
+        assert!(
+            connection
+                .list_feedback_quarantine(&fixture.workspace_id, None)
+                .expect("quarantine")
+                .is_empty()
+        );
+        assert!(
+            connection
+                .list_audit_entries(Some(&fixture.workspace_id), None)
+                .expect("audits")
+                .is_empty()
+        );
+        assert!(
+            connection
+                .list_search_index_jobs(&fixture.workspace_id, None)
+                .expect("jobs")
+                .is_empty()
+        );
+        drop(connection);
+        let next =
+            execute_daemon_txn_batch(&[fixture.operation_for_agent(content, Some("flood-agent"))])
+                .expect("failed batch releases its lease");
+        let crate::core::write_owner::WriteResult::MemoryCommitted { memory } = &next[0] else {
+            panic!("expected committed memory");
+        };
+        assert!(
+            memory
+                .report
+                .as_ref()
+                .expect("next report")
+                .write_immune_hold
+                .is_some()
+        );
     }
 
     #[test]
