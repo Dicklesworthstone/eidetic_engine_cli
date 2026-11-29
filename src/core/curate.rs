@@ -17180,6 +17180,14 @@ fn candidate_summary_from_parts(
     let peer_evidence = curate_peer_evidence_summary(&stored);
     let trust_class = effective_candidate_trust_class(&stored, &proposal_source);
     let derivation_source_summary = derivation_source_summary_for_stored(&stored);
+    // A derived-memory candidate's type says nothing about what it creates;
+    // its derivation metadata names the level and kind (an episodic summary
+    // proposes a semantic summary memory).
+    let derived_memory_spec = (stored.candidate_type
+        == CandidateType::CreateDerivedMemory.as_str())
+    .then(|| parse_derivation_metadata(&stored).ok())
+    .flatten()
+    .map(|metadata| metadata.memory_spec);
 
     CurateCandidateSummary {
         candidate_id,
@@ -17188,8 +17196,13 @@ fn candidate_summary_from_parts(
         candidate_type,
         target_memory_id: stored.target_memory_id,
         proposed_content: stored.proposed_content,
-        proposed_level: proposed_level_for_candidate_type(&stored.candidate_type),
-        proposed_kind: proposed_kind_for_candidate_type(&stored.candidate_type),
+        proposed_level: derived_memory_spec
+            .as_ref()
+            .map(|spec| spec.level.clone())
+            .or_else(|| proposed_level_for_candidate_type(&stored.candidate_type)),
+        proposed_kind: derived_memory_spec
+            .map(|spec| spec.kind)
+            .or_else(|| proposed_kind_for_candidate_type(&stored.candidate_type)),
         proposed_tags,
         proposed_confidence: stored.proposed_confidence,
         proposed_trust_class: stored.proposed_trust_class,
