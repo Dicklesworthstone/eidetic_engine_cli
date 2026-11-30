@@ -3339,6 +3339,7 @@ mod tests {
         let (quality_hits, _policy_hash) = super::quality_scored_lexical_memory_fallback_hits(
             &connection,
             &search_options,
+            chrono::Utc::now(),
             super::FallbackMemorySelection::NotTombstoned,
             Vec::new(),
             None,
@@ -16208,6 +16209,7 @@ pub fn unrelated_context() -> u64 {{
             super::quality_scored_lexical_memory_fallback_hits(
                 &connection,
                 options,
+                options.as_of.unwrap_or_else(chrono::Utc::now),
                 super::FallbackMemorySelection::NotTombstoned,
                 Vec::new(),
                 None,
@@ -16285,6 +16287,47 @@ pub fn unrelated_context() -> u64 {{
         let (later, _) = run(&options)?;
         assert_eq!(digest(&first), digest(&later));
         options.limit = 1;
+        assert_eq!(run(&options)?.0[0].doc_id, weaker);
+
+        std::fs::write(
+            ee_dir.join("config.toml"),
+            "[retrieval]\nstale_anchor_penalty = 0.5\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let mut anchor = crate::models::CreateMemoryAnchorInput::from_raw(
+            &weaker,
+            crate::models::MemoryAnchorKind::Path,
+            "src/quality.rs",
+            1.0,
+            crate::models::MemoryAnchorSource::Explicit,
+            "fallback quality test",
+            1,
+        )
+        .ok_or_else(|| "expected a valid path anchor".to_owned())?;
+        anchor.freshness_state = crate::models::MemoryAnchorFreshnessState::Stale;
+        connection
+            .upsert_memory_anchors(&[anchor])
+            .map_err(|error| error.to_string())?;
+        options.limit = 2;
+        options.as_of = None;
+        let reference = query_time("2026-05-01T10:50:59.999Z");
+        let (current, _) = super::quality_scored_lexical_memory_fallback_hits(
+            &connection,
+            &options,
+            reference,
+            super::FallbackMemorySelection::NotTombstoned,
+            Vec::new(),
+            None,
+            &mut Vec::new(),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(current[0].doc_id, stronger);
+        assert_eq!(current[1].doc_id, weaker);
+        assert_eq!(
+            current[1].ranking_components_json().ok_or("missing score")?["inputs"]["freshnessDrift"],
+            "stale"
+        );
+        options.as_of = Some(reference);
         assert_eq!(run(&options)?.0[0].doc_id, weaker);
         Ok(())
     }
@@ -16460,6 +16503,7 @@ pub fn unrelated_context() -> u64 {{
         let (hits, _) = super::quality_scored_lexical_memory_fallback_hits(
             &local,
             &options,
+            reference,
             super::FallbackMemorySelection::NotTombstoned,
             memories.clone(),
             feedback.as_ref(),
@@ -16487,6 +16531,7 @@ pub fn unrelated_context() -> u64 {{
         let (limited, _) = super::quality_scored_lexical_memory_fallback_hits(
             &local,
             &options,
+            reference,
             super::FallbackMemorySelection::NotTombstoned,
             memories,
             feedback.as_ref(),
@@ -16549,6 +16594,7 @@ pub fn unrelated_context() -> u64 {{
             let (hits, _) = super::quality_scored_lexical_memory_fallback_hits(
                 &local,
                 &options,
+                reference,
                 super::FallbackMemorySelection::NotTombstoned,
                 memories,
                 feedback.as_ref(),

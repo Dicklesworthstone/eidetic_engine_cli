@@ -3468,7 +3468,8 @@ async fn run_context_pack_attempt(
         let read_connection = checked_context_read_snapshot(&read_pool, &read_snapshot)?;
         let (fallback_hits, quality_policy) = quality_scored_lexical_memory_fallback_hits(
             read_connection,
-            &fallback_options,
+            &search_options,
+            decision_time,
             selection,
             global_memories,
             global_feedback.as_ref(),
@@ -5737,6 +5738,7 @@ fn context_severity_for_memory_drift_hint(
 fn quality_scored_lexical_memory_fallback_hits(
     connection: &DbConnection,
     options: &SearchOptions,
+    reference_time: DateTime<Utc>,
     selection: FallbackMemorySelection<'_>,
     global_memories: Vec<StoredMemory>,
     global_feedback: Option<&crate::core::search::GlobalMemoryFeedbackSnapshot>,
@@ -5744,9 +5746,8 @@ fn quality_scored_lexical_memory_fallback_hits(
 ) -> Result<(Vec<SearchHit>, String), ContextPackError> {
     let config = crate::core::search::resolved_search_scoring_config(&options.workspace_path)
         .map_err(ContextPackError::Search)?;
-    let reference_time = global_feedback
-        .map(|feedback| feedback.reference_time)
-        .unwrap_or_else(|| options.as_of.unwrap_or_else(Utc::now));
+    // Keep the admission clock pinned while preserving explicit historical
+    // intent in options; a current fallback may consume present anchor state.
     let global_ids = global_memories
         .iter()
         .map(|memory| memory.id.clone())

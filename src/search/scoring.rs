@@ -224,6 +224,11 @@ impl SearchScoringConfig {
         // Native evidence now observes its own accepted harmful outcomes.
         // Old search handoffs and pack caches must not reuse neutral signals.
         hasher.update(b"native_evidence_feedback_v1");
+        let floor = stale_anchor_floor(self.stale_anchor_penalty);
+        if floor < 1.0 {
+            hasher.update(b"persisted_code_anchor_freshness_v1");
+            hasher.update(&floor.to_bits().to_le_bytes());
+        }
         format!("blake3:{}", hasher.finalize().to_hex())
     }
 }
@@ -1734,6 +1739,21 @@ mod tests {
         legacy.update(b"native_evidence_feedback_v1");
         let expected_hash = format!("blake3:{}", legacy.finalize().to_hex());
         assert_eq!(config.policy_hash(), expected_hash);
+    }
+
+    #[test]
+    fn policy_hash_binds_only_the_effective_anchor_drift_floor() {
+        let hash = |stale_anchor_penalty| {
+            SearchScoringConfig {
+                stale_anchor_penalty,
+                ..SearchScoringConfig::default()
+            }
+            .policy_hash()
+        };
+        assert_ne!(hash(0.0), hash(0.25));
+        assert_ne!(hash(0.25), hash(0.6));
+        assert_eq!(hash(0.6), hash(1.0));
+        assert_eq!(hash(0.0), SearchScoringConfig::default().policy_hash());
     }
 
     #[test]

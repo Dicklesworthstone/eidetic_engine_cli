@@ -28,9 +28,9 @@ use crate::models::degradation::{
 use crate::models::model_registry::{EmbedBackend, ModelPurpose, ModelRegistryStatus};
 use crate::models::query::{EqlQuery, EqlSpeedMode, EqlTagsMode};
 use crate::models::{
-    DomainError, EvidenceId, GLOBAL_MEMORY_SCOPE_TAG, MemoryAnchorSource, MemoryId, MemoryScope,
-    MemoryScopeStats, ProvenanceUri, TrustClass, UnitScore, degraded_recovery_actions,
-    extract_precision_memory_anchors,
+    DomainError, EvidenceId, GLOBAL_MEMORY_SCOPE_TAG, MemoryAnchorFreshnessState, MemoryAnchorKind,
+    MemoryAnchorSource, MemoryId, MemoryScope, MemoryScopeStats, ProvenanceUri, TrustClass,
+    UnitScore, degraded_recovery_actions, extract_precision_memory_anchors,
 };
 use crate::obs::audit_events::query_hash as audit_query_hash;
 use crate::pack::{
@@ -67,7 +67,7 @@ use crate::search::plan_cache::{
 use crate::search::scoring::{
     AnchorMatchCandidateSignals, RetrievalMaturity, SEARCH_SCORING_POLICY_V1,
     SearchScoreComponents, SearchScoringConfig, SearchScoringSignals, anchor_match_score,
-    recency_age_days, recency_unix_minute,
+    recency_age_days, recency_unix_minute, stale_anchor_floor,
 };
 use crate::search::{
     NativeReranker, Reranker, SpeedMode, TwoTierConfig, TwoTierIndex, TwoTierSearcher,
@@ -2290,6 +2290,10 @@ impl PackSearchHandoff {
                 |(fusion_weights, scoring_config)| {
                     fusion_weights == self.fusion_weights
                         && scoring_config.policy_hash() == self.quality_scoring_policy
+                        // Anchor transitions can reorder candidates omitted from this handoff.
+                        // The source generation does not attest the mutable anchor table.
+                        && (options.as_of.is_some()
+                            || stale_anchor_floor(scoring_config.stale_anchor_penalty) == 1.0)
                 },
             )
             && resolve_search_rerank_config(&options.workspace_path)
@@ -5212,11 +5216,24 @@ pub(crate) struct SearchFeedbackSnapshot<'a> {
 /// Accepted harmful feedback projected while the owning global store's body,
 /// revision and seal snapshot is held. Neither indexed metadata nor a local
 /// workspace's ledger can establish this separate source's observations.
-#[derive(Debug)]
 pub(crate) struct GlobalMemoryFeedbackSnapshot {
     pub(crate) reference_time: DateTime<Utc>,
     workspace_id: String,
     harmful_counts: BTreeMap<String, u32>,
+    // Keep the same admitted source through candidate scoring; freshness must
+    // never be borrowed from a local collision or a later global transaction.
+    anchor_source: Option<super::global_store::GlobalStoreReadSnapshot>,
+}
+
+impl std::fmt::Debug for GlobalMemoryFeedbackSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GlobalMemoryFeedbackSnapshot")
+            .field("reference_time", &self.reference_time)
+            .field("workspace_id", &self.workspace_id)
+            .field("harmful_counts", &self.harmful_counts)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GlobalMemoryFeedbackSnapshot {
@@ -5229,6 +5246,7 @@ impl GlobalMemoryFeedbackSnapshot {
             reference_time,
             workspace_id: String::new(),
             harmful_counts: BTreeMap::new(),
+            anchor_source: None,
         };
         if let Some(first) = memories.first() {
             snapshot.workspace_id = first.workspace_id.clone();
@@ -8208,7 +8226,18 @@ impl ScoreExplanation {
                     ),
                     ("graphCentrality", "1 when graph centrality is not observed"),
                     ("redundancy", "1 when redundancy is not observed"),
-                    ("freshnessDrift", "1 when anchor freshness is not observed"),
+                    (
+                        "freshnessDrift",
+                        if observed
+                            .and_then(|fields| fields.get("freshnessDrift"))
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            "worst persisted path/symbol anchor: current = 1, suspect = (1 + floor) / 2, stale = floor"
+                        } else {
+                            "1 when anchor freshness is not observed"
+                        },
+                    ),
                     (
                         "anchorMatch",
                         "min(0.04 * exact_matches, anchor_match_bias_cap, 0.08) from live memory content; 0 when unobserved",
@@ -12099,6 +12128,8 @@ async fn run_search_inner_with_performance(
                 memory_filters,
                 read_connection,
                 &global_memory_policy,
+                options.as_of.is_none()
+                    && stale_anchor_floor(scoring_config.stale_anchor_penalty) < 1.0,
                 scoring_candidate_limit,
                 &mut degraded,
                 Some(&mut global_source_memories),
@@ -12278,6 +12309,7 @@ async fn run_search_inner_with_performance(
                 &mut degraded,
             );
             drop(feedback_snapshot);
+            drop(global_feedback_snapshot);
             trace.record_elapsed("search::qualityScoring", quality_start);
             let truncate_start = Instant::now();
             truncate_hits_to_limit(&mut above_floor, effective_limit);
@@ -15063,8 +15095,11 @@ fn resolved_search_configuration(
         crate::core::config_surface::merged_workspace_config(workspace_path).map_err(|error| {
             SearchError::Configuration(format!("Failed to load search configuration: {error}"))
         })?;
-    let scoring = SearchScoringConfig::from_config(&config.values.scoring)
+    let mut scoring = SearchScoringConfig::from_config(&config.values.scoring)
         .map_err(SearchError::Configuration)?;
+    if let Some(penalty) = config.values.retrieval.stale_anchor_penalty {
+        scoring.stale_anchor_penalty = penalty as f32;
+    }
     Ok((
         SearchFusionWeights::from_config(&config.values.search),
         scoring,
@@ -15123,6 +15158,33 @@ fn evidence_feedback_counts_for_scoring(
             .evidence_harmful_feedback_counts_at(workspace_id, &owned_refs, reference_time)
             .map_err(|_| ())
     }
+}
+
+// The candidate IDs have already passed the owning store's admission gates.
+fn candidate_code_anchor_freshness(
+    connection: Option<&DbConnection>,
+    ids: &[&str],
+) -> Result<BTreeMap<String, MemoryAnchorFreshnessState>, ()> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = connection
+        .ok_or(())?
+        .list_memory_anchors_batch(ids)
+        .map_err(|_| ())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, anchors)| {
+            let state = anchors
+                .into_iter()
+                .filter(|anchor| {
+                    matches!(anchor.anchor_kind, MemoryAnchorKind::Path | MemoryAnchorKind::Symbol)
+                })
+                .map(|anchor| anchor.freshness_state)
+                .max_by_key(|state| state.rank())?;
+            Some((id, state))
+        })
+        .collect())
 }
 
 /// Apply domain policy only after live source, seal, scope and mesh admission.
@@ -15249,6 +15311,37 @@ pub(crate) fn apply_quality_scoring_with_feedback(
             None
         }
     };
+    let mut anchor_freshness = BTreeMap::new();
+    let mut historical_anchor_freshness_unavailable = false;
+    if stale_anchor_floor(config.stale_anchor_penalty) < 1.0 {
+        let global_ids: Vec<&str> = memory_refs
+            .iter()
+            .copied()
+            .filter(|id| {
+                resolve_local_memory(id).is_none()
+                    && admitted_global_ids.is_some_and(|ids| ids.contains(*id))
+            })
+            .collect();
+        if options.as_of.is_some() {
+            // These rows describe the present projection. Replaced or deleted
+            // anchors cannot establish the full set at an earlier instant.
+            historical_anchor_freshness_unavailable = !local_ids.is_empty() || !global_ids.is_empty();
+        } else {
+            let global_source = global_feedback_snapshot
+                .filter(|snapshot| snapshot.reference_time == reference_time)
+                .and_then(|snapshot| snapshot.anchor_source.as_ref())
+                .map(super::global_store::GlobalStoreReadSnapshot::connection);
+            for result in [
+                candidate_code_anchor_freshness(read_connection, &local_ids),
+                candidate_code_anchor_freshness(global_source, &global_ids),
+            ] {
+                match result {
+                    Ok(states) => anchor_freshness.extend(states),
+                    Err(()) => unavailable = true,
+                }
+            }
+        }
+    }
     let local_ids: BTreeSet<&str> = local_ids.into_iter().collect();
     let policy = config.policy_hash();
     let reference_unix_minute = recency_unix_minute(reference_time);
@@ -15282,6 +15375,7 @@ pub(crate) fn apply_quality_scoring_with_feedback(
         let mut harmful_count = None;
         let mut scope_match = None;
         let mut anchor_match = None;
+        let mut freshness_drift = None;
         let entity_type;
         if let Some(memory) = resolve_local_memory(&hit.doc_id)
             .or_else(|| preloaded_memories.and_then(|memories| memories.get(&hit.doc_id)))
@@ -15306,12 +15400,18 @@ pub(crate) fn apply_quality_scoring_with_feedback(
                     .as_ref()
                     .and_then(|counts| counts.get(&hit.doc_id).copied());
                 scope_match = Some(true);
+                freshness_drift = anchor_freshness.get(&hit.doc_id).copied();
             } else if resolve_local_memory(&hit.doc_id).is_none()
                 && admitted_global_ids.is_some_and(|ids| ids.contains(&hit.doc_id))
             {
                 harmful_count = global_feedback_snapshot
                     .and_then(|feedback| feedback.harmful_count(memory, reference_time));
                 unavailable |= harmful_count.is_none();
+                if global_feedback_snapshot
+                    .is_some_and(|snapshot| snapshot.workspace_id == memory.workspace_id)
+                {
+                    freshness_drift = anchor_freshness.get(&hit.doc_id).copied();
+                }
                 scope_match = Some(options.memory_scope == MemoryScope::Global);
             }
             let admitted_anchor_source = local_ids.contains(hit.doc_id.as_str())
@@ -15391,6 +15491,7 @@ pub(crate) fn apply_quality_scoring_with_feedback(
         signals.harmful_count = harmful_count.unwrap_or(0);
         signals.scope_match = scope_match.unwrap_or(false);
         signals.anchor_match = anchor_match.map(|score| score.value);
+        signals.freshness_drift = freshness_drift;
         let components = SearchScoreComponents::from_signals(signals, config);
         let scoring = serde_json::json!({
             "schema": SEARCH_SCORING_POLICY_V1,
@@ -15404,13 +15505,13 @@ pub(crate) fn apply_quality_scoring_with_feedback(
                 "recency": age_days.is_some(), "confidence": confidence.is_some(),
                 "utility": utility.is_some(), "maturity": maturity.is_some(),
                 "harmfulPenalty": harmful_count.is_some(), "scopeMatch": scope_match.is_some(),
-                "graphCentrality": false, "redundancy": false, "freshnessDrift": false,
+                "graphCentrality": false, "redundancy": false, "freshnessDrift": freshness_drift.is_some(),
                 "anchorMatch": anchor_match.is_some(), "beadAffinity": false
             },
             "inputs": {
                 "ageDays": age_days, "confidence": confidence, "utility": utility,
                 "maturity": maturity, "harmfulCount": harmful_count, "scopeMatch": scope_match,
-                "graphCentrality": null, "redundancy": null, "freshnessDrift": null,
+                "graphCentrality": null, "redundancy": null, "freshnessDrift": freshness_drift.map(|state| state.as_str()),
                 "anchorMatch": anchor_match.map(|score| score.value),
                 "anchorMatchExactMatches": anchor_match.map(|score| score.exact_matches),
                 "anchorMatchCapped": anchor_match.map(|score| score.capped),
@@ -15439,16 +15540,27 @@ pub(crate) fn apply_quality_scoring_with_feedback(
             hit.explanation = Some(explanation);
         }
     }
-    if unavailable
+    if (unavailable || historical_anchor_freshness_unavailable)
         && !degraded
             .iter()
             .any(|entry| entry.code == "search_quality_signals_unavailable")
     {
+        let mut message = if unavailable {
+            "Some authoritative quality signals could not be read; their ranking multipliers are neutral and marked unobserved.".to_owned()
+        } else {
+            String::new()
+        };
+        if historical_anchor_freshness_unavailable {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str("Historical code-anchor freshness is unavailable. Its ranking multiplier is neutral.");
+        }
         degraded.push(SearchDegradation {
             code: "search_quality_signals_unavailable".to_owned(),
             severity: "warning".to_owned(),
-            message: "Some authoritative quality signals could not be read; their ranking multipliers are neutral and marked unobserved.".to_owned(),
-            repair: Some("ee doctor --json".to_owned()),
+            message,
+            repair: unavailable.then(|| "ee doctor --json".to_owned()),
         });
     }
     sort_search_hits_by_score_order(hits);
@@ -15654,6 +15766,7 @@ pub(crate) fn sort_search_hits_by_score_order(hits: &mut [SearchHit]) {
 /// index selection and scoring, including during concurrent publication.
 struct GlobalStoreSearchSnapshot {
     source: super::global_store::GlobalStoreReadSnapshot,
+    retain_anchor_source: bool,
     generation: Option<u64>,
     memories: Vec<StoredMemory>,
     feedback: GlobalMemoryFeedbackSnapshot,
@@ -15741,6 +15854,7 @@ fn read_global_search_memories(
         reference_time,
         workspace_id: String::new(),
         harmful_counts: BTreeMap::new(),
+        anchor_source: None,
     };
     let memories = source.read_memories_with_observer_at(
         options.include_tombstoned,
@@ -15775,6 +15889,7 @@ fn read_global_search_memories(
     )?;
     Ok(Some(GlobalStoreSearchSnapshot {
         source,
+        retain_anchor_source: false,
         generation,
         memories,
         feedback,
@@ -15835,6 +15950,10 @@ pub(crate) fn global_store_fallback_memories(
     ) {
         return Ok((Vec::new(), None));
     }
+    let scoring = resolved_search_scoring_config(&options.workspace_path)?;
+    if stale_anchor_floor(scoring.stale_anchor_penalty) < 1.0 {
+        snapshot.feedback.anchor_source = Some(snapshot.source);
+    }
     Ok((snapshot.memories, Some(snapshot.feedback)))
 }
 
@@ -15861,6 +15980,7 @@ async fn global_store_frankensearch_hits(
     memory_filters: SearchMemoryFilters<'_>,
     local_connection: Option<&DbConnection>,
     memory_config: &crate::config::MemoryConfig,
+    observe_anchor_drift: bool,
     effective_limit: u32,
     degraded: &mut Vec<SearchDegradation>,
     preloaded_memories: Option<&mut BTreeMap<String, StoredMemory>>,
@@ -15904,6 +16024,7 @@ async fn global_store_frankensearch_hits(
     let Some((paths, mut snapshot)) = admitted else {
         return GlobalSearchResult::default();
     };
+    snapshot.retain_anchor_source = observe_anchor_drift;
     if !admit_global_memories_for_local_snapshot(local_connection, &mut snapshot.memories, degraded)
     {
         return GlobalSearchResult::default();
@@ -15939,6 +16060,7 @@ async fn global_store_snapshot_frankensearch_hits(
 ) -> GlobalSearchResult {
     let GlobalStoreSearchSnapshot {
         source,
+        retain_anchor_source,
         generation,
         memories,
         feedback,
@@ -15946,7 +16068,12 @@ async fn global_store_snapshot_frankensearch_hits(
     let Some(source_generation) = generation else {
         return GlobalSearchResult::default();
     };
-    *feedback_snapshot = Some(feedback);
+    let feedback = feedback_snapshot.insert(feedback);
+    let source = if retain_anchor_source {
+        &*feedback.anchor_source.insert(source)
+    } else {
+        &source
+    };
 
     if memories.is_empty() {
         return GlobalSearchResult::default();
@@ -16318,8 +16445,6 @@ async fn global_store_snapshot_frankensearch_hits(
     let historical_start = Instant::now();
     supplement_global_tombstone_hits(cx, options, &memories, &mut raw_hits, degraded).await;
     trace.record_elapsed("search::globalTombstoneSnapshotRetrieve", historical_start);
-    drop(source);
-
     GlobalSearchResult {
         hits: admit_global_store_search_hits(options, memories, raw_hits, preloaded_memories),
         applied: Some(global_applied),

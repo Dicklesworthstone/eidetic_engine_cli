@@ -749,6 +749,134 @@ fn real_search_orders_equal_lexical_memories_by_each_authoritative_quality_signa
     }
 }
 
+fn put_anchor_state(
+    db: &DbConnection,
+    id: &str,
+    kind: MemoryAnchorKind,
+    value: &str,
+    state: MemoryAnchorFreshnessState,
+) {
+    let mut anchor = crate::models::CreateMemoryAnchorInput::from_raw(
+        id,
+        kind,
+        value,
+        1.0,
+        MemoryAnchorSource::Explicit,
+        "quality scoring test",
+        1,
+    )
+    .unwrap();
+    anchor.freshness_state = state;
+    db.upsert_memory_anchors(&[anchor]).unwrap();
+}
+
+#[test]
+fn operator_anchor_penalty_ranks_persisted_code_states_and_abstains_for_history() {
+    use MemoryAnchorFreshnessState::{Current, Stale, Suspect};
+    use MemoryAnchorKind::{EnvVar, Path, Symbol};
+
+    let fixture = Fixture::new();
+    let created = Utc::now() - chrono::Duration::days(1);
+    let stale = fixture.memory(1, 1.0, 1.0, created);
+    let suspect = fixture.memory(2, 1.0, 1.0, created);
+    let current = fixture.memory(3, 1.0, 1.0, created);
+    let other = fixture.memory(4, 1.0, 1.0, created);
+    let _embedder = fixture.publish_index();
+    put_anchor_state(&fixture.db, &stale, Path, "src/stale.rs", Stale);
+    put_anchor_state(&fixture.db, &stale, Symbol, "fresh_symbol", Current);
+    put_anchor_state(&fixture.db, &suspect, Path, "src/suspect.rs", Suspect);
+    put_anchor_state(&fixture.db, &current, Path, "src/current.rs", Current);
+    put_anchor_state(&fixture.db, &other, EnvVar, "RUST_LOG", Stale);
+
+    let neutral = fixture.search();
+    assert_eq!(neutral.results.len(), 4);
+    for hit in &neutral.results {
+        let scoring = hit.ranking_components_json().unwrap();
+        assert_eq!(scoring["observedSignals"]["freshnessDrift"], false);
+        assert_eq!(scoring["components"]["freshnessDrift"], 1.0);
+    }
+
+    std::fs::write(
+        fixture.root.join(".ee/config.toml"),
+        "[memory]\ninclude_global = false\n[retrieval]\nstale_anchor_penalty = 0.5\n",
+    )
+    .unwrap();
+    let options = fixture.options();
+    let enabled = run_pack_search(&options).unwrap();
+    assert!(!enabled.snapshot_matches(&options, &fixture.db));
+    let hits = &enabled.report.results;
+    assert_eq!(hits.len(), 4);
+    assert_eq!(hits[2].doc_id, suspect);
+    assert_eq!(hits[3].doc_id, stale);
+    assert!(hits[0].ranking_score() > hits[2].ranking_score());
+    assert!(hits[2].ranking_score() > hits[3].ranking_score());
+    for (id, state, factor) in [
+        (&stale, Some("stale"), 0.5),
+        (&suspect, Some("suspect"), 0.75),
+        (&current, Some("current"), 1.0),
+        (&other, None, 1.0),
+    ] {
+        let hit = hits.iter().find(|hit| &hit.doc_id == id).unwrap();
+        let scoring = hit.ranking_components_json().unwrap();
+        assert_eq!(scoring["observedSignals"]["freshnessDrift"], state.is_some());
+        assert_eq!(scoring["inputs"]["freshnessDrift"], serde_json::json!(state));
+        assert_eq!(scoring["components"]["freshnessDrift"], factor);
+    }
+
+    // Re-scoring a returned candidate must discard previous quality metadata.
+    let mut hits = hits.clone();
+    let historical = SearchOptions {
+        as_of: Some(created),
+        ..options
+    };
+    let config = resolved_search_scoring_config(&fixture.root).unwrap();
+    let mut degraded = Vec::new();
+    apply_quality_scoring(
+        &historical,
+        &mut hits,
+        config,
+        created,
+        Some(&fixture.db),
+        None,
+        None,
+        &mut degraded,
+    );
+    assert!(
+        degraded
+            .iter()
+            .any(|entry| entry.code == "search_quality_signals_unavailable"
+                && entry.message.contains("Historical code-anchor freshness")
+                && entry.repair.is_none())
+    );
+    for hit in &hits {
+        let scoring = hit.ranking_components_json().unwrap();
+        assert_eq!(scoring["observedSignals"]["freshnessDrift"], false);
+        assert!(scoring["inputs"]["freshnessDrift"].is_null());
+        assert_eq!(scoring["components"]["freshnessDrift"], 1.0);
+    }
+
+    fixture.db.execute_raw("DROP TABLE memory_anchors").unwrap();
+    let mut degraded = Vec::new();
+    apply_quality_scoring(
+        &fixture.options(),
+        &mut hits,
+        config,
+        Utc::now(),
+        Some(&fixture.db),
+        None,
+        None,
+        &mut degraded,
+    );
+    assert!(
+        degraded
+            .iter()
+            .any(|entry| entry.code == "search_quality_signals_unavailable")
+    );
+    assert!(hits.iter().all(|hit| {
+        hit.ranking_components_json().unwrap()["observedSignals"]["freshnessDrift"] == false
+    }));
+}
+
 #[test]
 fn exact_artifact_anchors_rank_live_memories_and_explain_matches_and_neutral_controls() {
     let fixture = Fixture::new();
@@ -2312,6 +2440,40 @@ fn global_feedback_changes_search_quality_and_preserves_local_collisions() {
         .unwrap();
     assert_eq!(scoring["inputs"]["harmfulCount"], 4);
     assert_eq!(scoring["inputs"]["confidence"], 1.0);
+
+    put_anchor_state(
+        &global.db,
+        &local_clean,
+        MemoryAnchorKind::Path,
+        "src/global.rs",
+        MemoryAnchorFreshnessState::Stale,
+    );
+    put_anchor_state(
+        &fixture.db,
+        &local_clean,
+        MemoryAnchorKind::Path,
+        "src/local.rs",
+        MemoryAnchorFreshnessState::Current,
+    );
+    put_anchor_state(
+        &global.db,
+        &clean,
+        MemoryAnchorKind::Path,
+        "src/global.rs",
+        MemoryAnchorFreshnessState::Stale,
+    );
+    std::fs::write(
+        fixture.root.join(".ee/config.toml"),
+        "[memory]\ninclude_global = true\n[retrieval]\nstale_anchor_penalty = 0.5\n",
+    )
+    .unwrap();
+    let report = fixture.search();
+    for (id, expected) in [(&local_clean, "current"), (&clean, "stale")] {
+        let hit = report.results.iter().find(|hit| &hit.doc_id == id).unwrap();
+        let scoring = hit.ranking_components_json().unwrap();
+        assert_eq!(scoring["observedSignals"]["freshnessDrift"], true);
+        assert_eq!(scoring["inputs"]["freshnessDrift"], expected);
+    }
 }
 
 #[test]

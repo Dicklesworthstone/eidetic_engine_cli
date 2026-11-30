@@ -64,6 +64,15 @@ re-verify"), and trust is served by a visible flag, not by suppression.
    steward action (`memory.freshness_transition` / curation path), never a
    retrieval-time penalty.
 
+Search and context-pack ranking use the worst persisted state among each
+candidate's path and symbol anchors when the penalty is enabled. The owning
+store supplies the observation. An anchor-free candidate keeps its neutral
+multiplier. Explicit historical requests also keep the multiplier neutral and
+report when past freshness is unavailable. The current anchor table cannot
+establish which anchors existed at an earlier time. Current packs that fall
+back to lexical retrieval use the same ranking rule. Path and symbol recall
+score the matching anchor selected for each memory.
+
 ## Consequences
 
 - The default `ee recall` and shared retrieval ranking no longer rank drifted
