@@ -9820,6 +9820,14 @@ pub fn render_memory_show_json(report: &MemoryShowReport) -> String {
             });
         }
 
+        if let Some(hint) = &report.freshness {
+            d.field_object("freshness", |f| {
+                f.field_str("state", hint.drift_status.as_str());
+                f.field_str("topReason", &hint.top_reason);
+                f.field_u32("evidenceCount", hint.evidence_count);
+                f.field_raw("anchorCount", &hint.anchors.len().to_string());
+            });
+        }
         if let Some(ref err) = report.error {
             d.field_str("error", err);
         }
@@ -9887,6 +9895,14 @@ pub fn render_memory_show_human(report: &MemoryShowReport) -> String {
 
     let mem = &details.memory;
     let mut output = format!("Memory: {}\n\n", mem.id);
+    if let Some(hint) = &report.freshness {
+        let _ = writeln!(
+            output,
+            "  Freshness: {} ({})",
+            hint.drift_status.as_str(),
+            hint.top_reason
+        );
+    }
     output.push_str(&format!("  Level: {}\n", mem.level));
     output.push_str(&format!("  Kind: {}\n", mem.kind));
     output.push_str(&format!("  Content:\n    {}\n", mem.content));

@@ -4,7 +4,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
@@ -2070,7 +2070,7 @@ fn memory_drift_report_hint_from_memory(
     Ok(hint)
 }
 
-fn memory_drift_report_hint_from_memory_in_snapshot(
+pub(super) fn memory_drift_report_hint_from_memory_in_snapshot(
     connection: &DbConnection,
     git: &GitDriftProbe,
     memory: &StoredMemory,
@@ -2353,19 +2353,20 @@ fn observe_path_anchor_freshness(
         }
     };
 
-    let current_bytes = match fs::read(&source_path) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            return observed_path_anchor_status(
-                MemoryDriftStatus::Unverifiable,
-                "code_anchor_file_unreadable",
-            );
-        }
+    let Ok(file) = fs::File::open(&source_path) else {
+        return observed_path_anchor_status(
+            MemoryDriftStatus::Unverifiable,
+            "code_anchor_file_unreadable",
+        );
     };
-    let current_hash = memory_drift_content_hash(&current_bytes);
-
     if let Some(commit) = captured_commit {
         if let Some(captured_hash) = git.captured_blob_hash(commit, normalized_path) {
+            let Some(current_hash) = source_content_hash(file) else {
+                return observed_path_anchor_status(
+                    MemoryDriftStatus::Unverifiable,
+                    "code_anchor_file_unreadable",
+                );
+            };
             if captured_hash != current_hash {
                 return observed_path_anchor_status(
                     MemoryDriftStatus::Changed,
@@ -2383,6 +2384,8 @@ fn observe_path_anchor_freshness(
         );
     }
 
+    // The timestamp-only check needs a readable source, but has no captured
+    // bytes to compare. Do not read and hash an entire file to inspect its mtime.
     let source_modified_at = metadata.modified().ok().map(DateTime::<Utc>::from);
     let anchor_updated_at = DateTime::parse_from_rfc3339(&anchor.updated_at)
         .ok()
@@ -2604,9 +2607,23 @@ impl GitDriftProbe {
             return cached.clone();
         }
         let object = format!("{commit}:{normalized_path}");
-        let hash = self
-            .git_output_bytes(&["show", &object])
-            .map(|bytes| memory_drift_content_hash(&bytes));
+        self.git_invocations
+            .set(self.git_invocations.get().saturating_add(1));
+        let hash = (|| {
+            let mut child = Command::new("git")
+                .arg("-C")
+                .arg(&self.workspace_path)
+                .args(["cat-file", "blob", &object])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            // Drain the pipe before waiting; even an unreadable stream must be
+            // closed and the process reaped. Failed git output is not evidence.
+            let hash = child.stdout.take().and_then(source_content_hash);
+            child.wait().ok()?.success().then_some(hash).flatten()
+        })();
         self.captured_blob_hashes
             .borrow_mut()
             .insert(key, hash.clone());
@@ -2640,6 +2657,12 @@ fn git_output_bytes(workspace_path: &Path, args: &[&str]) -> Option<Vec<u8>> {
         return None;
     }
     Some(output.stdout)
+}
+
+fn source_content_hash(mut source: impl std::io::Read) -> Option<String> {
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut source, &mut hasher).ok()?;
+    Some(format!("blake3:{}", hasher.finalize().to_hex()))
 }
 
 fn first_hex_commit(input: &str) -> Option<String> {

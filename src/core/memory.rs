@@ -11066,6 +11066,8 @@ pub struct MemoryShowReport {
     pub version: &'static str,
     /// The memory details if found.
     pub memory: Option<MemoryDetails>,
+    /// Live evidence collected against the workspace selected by the caller.
+    pub freshness: Option<super::memory_drift::MemoryDriftSelectionHint>,
     /// Whether the memory was found.
     pub found: bool,
     /// Whether the memory is tombstoned (soft-deleted).
@@ -11082,6 +11084,7 @@ impl MemoryShowReport {
         Self {
             version: env!("CARGO_PKG_VERSION"),
             memory: Some(details),
+            freshness: None,
             found: true,
             is_tombstoned,
             error: None,
@@ -11094,6 +11097,7 @@ impl MemoryShowReport {
         Self {
             version: env!("CARGO_PKG_VERSION"),
             memory: None,
+            freshness: None,
             found: false,
             is_tombstoned: false,
             error: None,
@@ -11106,6 +11110,7 @@ impl MemoryShowReport {
         Self {
             version: env!("CARGO_PKG_VERSION"),
             memory: None,
+            freshness: None,
             found: false,
             is_tombstoned: false,
             error: Some(message),
@@ -11118,11 +11123,24 @@ impl MemoryShowReport {
 /// Returns `None` if the memory does not exist. If `include_tombstoned` is false,
 /// tombstoned memories are treated as not found.
 pub fn get_memory_details(options: &GetMemoryOptions<'_>) -> MemoryShowReport {
+    get_memory_details_with_workspace(options, None)
+}
+
+pub(crate) fn get_memory_details_with_workspace(
+    options: &GetMemoryOptions<'_>,
+    workspace: Option<&Path>,
+) -> MemoryShowReport {
     let conn = match open_migrated_memory_database(options.database_path) {
         Ok(c) => c,
         Err(message) => return MemoryShowReport::error(message),
     };
 
+    // Read the row, sidecars and locator bindings from the same DB snapshot.
+    // Filesystem observations are live. Release the snapshot before the audit.
+    let snapshot = match super::search::RevisionReadSnapshot::begin_or_borrow(&conn) {
+        Ok(snapshot) => snapshot,
+        Err(error) => return MemoryShowReport::error(format!("Failed to read memory: {error}")),
+    };
     let memory = match conn.get_memory(options.memory_id) {
         Ok(Some(m)) => m,
         Ok(None) => return MemoryShowReport::not_found(),
@@ -11163,6 +11181,31 @@ pub fn get_memory_details(options: &GetMemoryOptions<'_>) -> MemoryShowReport {
         }
     };
 
+    let freshness = workspace.map(|workspace| {
+        use super::memory_drift::{
+            GitDriftProbe, MemoryDriftSelectionHint, MemoryDriftStatus,
+            memory_drift_report_hint_from_memory_in_snapshot,
+        };
+        // A damaged locator must never masquerade as a fresh memory or
+        // prevent inspection of the readable memory itself.
+        memory_drift_report_hint_from_memory_in_snapshot(
+            &conn,
+            &GitDriftProbe::new(workspace),
+            &memory,
+        )
+        .unwrap_or_else(|_| {
+            MemoryDriftSelectionHint::new(
+                &memory.id,
+                MemoryDriftStatus::Unverifiable,
+                "freshness_evidence_unavailable",
+                0,
+            )
+        })
+    });
+    if let Err(error) = snapshot.finish() {
+        return MemoryShowReport::error(format!("Failed to release memory read snapshot: {error}"));
+    }
+
     // Bead bd-17c65.7.7 (G8): best-effort audit row so L3 has a
     // last_accessed signal for `ee memory show` / `ee show <mem_id>`
     // alias dispatch and G1 can count show-inspection activity. Failure
@@ -11178,11 +11221,13 @@ pub fn get_memory_details(options: &GetMemoryOptions<'_>) -> MemoryShowReport {
     };
     let _ = conn.insert_audit(&crate::db::generate_audit_id(), &audit_input);
 
-    MemoryShowReport::found(MemoryDetails {
+    let mut report = MemoryShowReport::found(MemoryDetails {
         memory,
         tags,
         typed_fields,
-    })
+    });
+    report.freshness = freshness;
+    report
 }
 
 /// Options for listing memories.

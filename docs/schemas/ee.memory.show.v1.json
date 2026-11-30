@@ -21,6 +21,18 @@
         "found": { "type": "boolean" },
         "is_tombstoned": { "type": "boolean" },
         "memoryId": { "type": "string" },
+        "freshness": {
+          "description": "Live, advisory assessment from the same evaluator as ee memory drift. The state describes the available evidence at inspection time.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["state", "topReason", "evidenceCount", "anchorCount"],
+          "properties": {
+            "state": { "enum": ["current", "changed", "missing_source", "stale_anchor", "unverifiable", "suppressed"] },
+            "topReason": { "type": "string" },
+            "evidenceCount": { "type": "integer", "minimum": 0 },
+            "anchorCount": { "type": "integer", "minimum": 0 }
+          }
+        },
         "memory": { "type": "object", "additionalProperties": { "$ref": "#/$defs/jsonValue" } },
         "error": { "type": "string" }
       }
@@ -29,7 +41,7 @@
   "field_presets": {
     "minimal": ["command", "version", "found", "is_tombstoned"],
     "summary": ["command", "version", "found", "is_tombstoned", "id", "level", "kind"],
-    "standard": ["command", "version", "found", "is_tombstoned", "memory", "error"],
+    "standard": ["command", "version", "found", "is_tombstoned", "memory", "freshness", "error"],
     "full": ["*"]
   },
   "$defs": {

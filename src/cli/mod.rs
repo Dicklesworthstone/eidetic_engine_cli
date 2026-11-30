@@ -198,8 +198,8 @@ use crate::core::memory::{
     RememberGitCaptureOptions, RememberMemoryOptions, RememberMemoryReport, RememberOutcome,
     RememberSealInput, RememberWriteControls, ReviseMemoryOptions, ReviseReason,
     UnchangedRevisionPolicy, WorkflowCloseOptions, WorkflowCloseReport, WorkflowCreateOptions,
-    build_memory_timeline, close_workflow, create_workflow, expire_memory, get_memory_details,
-    list_memories, remember_git_capture_candidate_from_repo,
+    build_memory_timeline, close_workflow, create_workflow, expire_memory,
+    get_memory_details_with_workspace, list_memories, remember_git_capture_candidate_from_repo,
     remember_global_memory_with_creation_companions, remember_memory_batch_stdin,
     remember_memory_with_creation_companions, revise_memory, revise_memory_with_transaction_hook,
     update_memory_level, update_memory_link, update_memory_tags,
@@ -41412,7 +41412,7 @@ where
     }
 
     let MemoryStoreTarget {
-        workspace: _,
+        workspace,
         database_path,
     } = match resolve_memory_store_target(cli, args.global, args.database.as_ref()) {
         Ok(target) => target,
@@ -41427,7 +41427,7 @@ where
         include_tombstoned: true,
     };
 
-    let report = get_memory_details(&options);
+    let report = get_memory_details_with_workspace(&options, Some(&workspace));
 
     if let Some(error) = report.error.as_ref() {
         let domain_error = DomainError::Storage {
