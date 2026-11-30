@@ -2982,30 +2982,37 @@ fn check_workspace(workspace_path: Option<&Path>) -> CheckResult {
     let config_path = workspace_path.join(".ee").join("config.toml");
     match crate::config::read_workspace_config_contents(workspace_path) {
         Ok(Some(contents)) => {
-            // ONLY a syntax error, never a schema complaint. The fixer this
-            // reaches is `fix_workspace_config_malformed_toml`, whose op is
-            // `QuarantineByRename` -- moving a config aside because it holds
-            // one unrecognized key would be a destructive overreaction, and
-            // unknown keys already have their own surface (see
-            // `ConfigKeyPolicy` and tests/e2e_config_unknown_key.rs).
-            //
-            // `ConfigParseError`'s other variants -- UnknownKey, InvalidType,
-            // InvalidValue, PathExpansion -- all describe a file that PARSED
-            // and then failed schema validation. Matching them here would
-            // also make this check fire on fixtures that deliberately carry
-            // profile keys, which is how a narrow detector becomes a
-            // tree-wide snapshot change.
-            if let Err(crate::config::ConfigParseError::Toml { message }) =
-                crate::config::ConfigFile::parse(&contents)
-            {
-                return CheckResult::error(
-                    "workspace",
-                    format!(
-                        "Workspace config at {} is not valid TOML: {message}",
-                        config_path.display()
-                    ),
-                    error_codes::CONFIG_PARSE_ERROR,
-                );
+            use crate::config::{ConfigFile, ConfigParseError};
+            match ConfigFile::parse(&contents) {
+                Err(ConfigParseError::Toml { message }) => {
+                    return CheckResult::error(
+                        "workspace",
+                        format!(
+                            "Workspace config at {} is not valid TOML: {message}",
+                            config_path.display()
+                        ),
+                        error_codes::CONFIG_PARSE_ERROR,
+                    );
+                }
+                Err(
+                    ConfigParseError::InvalidType { key, .. }
+                    | ConfigParseError::InvalidValue { key, .. }
+                    | ConfigParseError::UnknownKey { key, .. },
+                ) => {
+                    // An unknown key or rejected value may be private. Only the
+                    // recognized section name belongs in the diagnostic.
+                    if let Some(section) = crate::config::file::policy_section(&key) {
+                        return CheckResult::error(
+                            "workspace",
+                            format!(
+                                "Workspace config at {} has an invalid setting in [{section}]. Review this section and validate the corrected file with ee config show.",
+                                config_path.display()
+                            ),
+                            error_codes::CONFIG_INVALID_VALUE,
+                        );
+                    }
+                }
+                _ => {}
             }
         }
         Ok(None) => {}
@@ -5351,6 +5358,51 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn rejected_policy_config_requires_review_without_disclosing_values() -> TestResult {
+        use crate::core::doctor_fixers::{FixMode, fix_mode_for_check, unresolved_core_checks};
+
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let ee = temp.path().join(".ee");
+        std::fs::create_dir(&ee).map_err(|error| error.to_string())?;
+        let path = ee.join("config.toml");
+        for (section, contents) in [
+            ("privacy", "[privacy]\nprimer_keyword_gate = 'private-literal'"),
+            (
+                "policy",
+                "[policy.secret_detector]\nallow_regex = ['private-literal[']",
+            ),
+            ("redaction", "[redaction]\nprivate-literal = true"),
+            ("memory", "memory = 'private-literal'"),
+        ] {
+            std::fs::write(&path, contents).map_err(|error| error.to_string())?;
+            let check = check_workspace(Some(temp.path()));
+            ensure(
+                check.error_code,
+                Some(error_codes::CONFIG_INVALID_VALUE),
+                "rejected policy diagnosis",
+            )?;
+            ensure(check.severity, CheckSeverity::Error, "policy severity")?;
+            ensure(
+                check.message.contains(&format!("[{section}]"))
+                    && !check.message.contains("private-literal"),
+                true,
+                "diagnostic identifies only the public section",
+            )?;
+            ensure(
+                fix_mode_for_check(check.error_code.map(|code| code.id), check.name, false),
+                (FixMode::AutoGuidance, Some("policy_safety_inconsistent")),
+                "a schema mismatch may only record guidance",
+            )?;
+            ensure(
+                unresolved_core_checks(&[check]).len(),
+                1,
+                "rejected policy remains unresolved",
+            )?;
+        }
+        Ok(())
+    }
+
     /// NEGATIVE CONTROL for the detector above: it must be keyed on the PARSE
     /// outcome, not on the file's presence. A valid config has to stay
     /// silent, or the check would red every workspace that has one.
@@ -5368,8 +5420,8 @@ mod tests {
         Ok(())
     }
 
-    /// THIRD CONTROL, and the one that pins the narrowing: a config that
-    /// PARSES but fails schema validation must NOT be reported here.
+    /// THIRD CONTROL, and the one that pins the narrowing: an unknown
+    /// non-policy key must not be reported as a TOML syntax failure.
     ///
     /// `ConfigFile::parse` rejects unknown keys as well as bad syntax. If this
     /// check matched every Err, an unrecognized key would dispatch
@@ -5377,7 +5429,7 @@ mod tests {
     /// -- destroying a readable config over a typo. It would also fire on
     /// fixtures that legitimately carry profile keys, turning a narrow
     /// detector into a tree-wide snapshot change. Only
-    /// `ConfigParseError::Toml` may reach the error arm.
+    /// `ConfigParseError::Toml` may authorize quarantine.
     #[test]
     fn unknown_config_key_is_not_a_malformed_toml_finding_bd_bigu7() -> TestResult {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
