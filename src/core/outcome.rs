@@ -3110,14 +3110,11 @@ fn review_write_immune_quarantine(
     let audit_id = generate_audit_id();
     connection
         .with_transaction(|| {
-            if !connection.update_feedback_quarantine_status(
-                &row.id,
-                status,
-                options.actor,
-                None,
-            )? {
+            let Some(reviewed_at) =
+                connection.claim_feedback_quarantine_review(&row.id, status, options.actor, None)?
+            else {
                 return already_reviewed_feedback_quarantine_summary(connection, row, action);
-            }
+            };
             // The review claim may run triggers and follows an earlier read.
             // Recheck both the held bytes and current ownership under the writer
             // transaction before granting admission or changing the memory.
@@ -3193,6 +3190,14 @@ fn review_write_immune_quarantine(
                     target_id: Some(row.id.clone()),
                     details: Some(details),
                 },
+            )?;
+            validate_completed_quarantine_review(
+                connection,
+                row,
+                status,
+                &reviewed_at,
+                options.actor,
+                None,
             )?;
             Ok(QuarantineReviewSummary {
                 action,
@@ -3430,6 +3435,38 @@ fn already_reviewed_feedback_quarantine_summary(
     })
 }
 
+// Both the review UI and the transaction may observe a row with the same ID.
+// Commit only if the reviewed payload, owner and resulting receipt still match
+// after every learning, publication and audit write in this transaction.
+fn validate_completed_quarantine_review(
+    connection: &DbConnection,
+    pending: &StoredFeedbackQuarantine,
+    status: &str,
+    reviewed_at: &str,
+    actor: Option<&str>,
+    event_id: Option<&str>,
+) -> crate::db::Result<()> {
+    let changed = || crate::db::DbError::MalformedRow {
+        operation: crate::db::DbOperation::Query,
+        message: "Quarantine review no longer matches the observed evidence or review receipt."
+            .to_owned(),
+    };
+    let current = connection
+        .get_feedback_quarantine(&pending.id)?
+        .ok_or_else(changed)?;
+    let expected = StoredFeedbackQuarantine {
+        status: status.to_owned(),
+        reviewed_at: Some(reviewed_at.to_owned()),
+        reviewed_by: actor.map(str::to_owned),
+        released_feedback_event_id: event_id.map(str::to_owned),
+        ..pending.clone()
+    };
+    if current != expected {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 fn reject_feedback_quarantine_audited(
     connection: &DbConnection,
     row: &StoredFeedbackQuarantine,
@@ -3439,9 +3476,11 @@ fn reject_feedback_quarantine_audited(
     let details = feedback_quarantine_review_audit_details(row, "rejected", None);
     connection
         .with_transaction(|| {
-            if !connection.update_feedback_quarantine_status(&row.id, "rejected", actor, None)? {
+            let Some(reviewed_at) =
+                connection.claim_feedback_quarantine_review(&row.id, "rejected", actor, None)?
+            else {
                 return already_reviewed_feedback_quarantine_summary(connection, row, "reject");
-            }
+            };
             connection.insert_audit(
                 &audit_id,
                 &CreateAuditInput {
@@ -3454,6 +3493,14 @@ fn reject_feedback_quarantine_audited(
                     target_id: Some(row.id.clone()),
                     details: Some(details.clone()),
                 },
+            )?;
+            validate_completed_quarantine_review(
+                connection,
+                row,
+                "rejected",
+                &reviewed_at,
+                actor,
+                None,
             )?;
             Ok(QuarantineReviewSummary {
                 action: "reject",
@@ -3578,10 +3625,12 @@ fn release_feedback_quarantine_audited(
             // The caller's pending row may predate a competing review. Claim
             // the transition before feedback, rule updates or audit work. The
             // event FK is attached after insertion, within this transaction.
-            if !connection.update_feedback_quarantine_status(&row.id, "released", actor, None)? {
+            let Some(reviewed_at) =
+                connection.claim_feedback_quarantine_review(&row.id, "released", actor, None)?
+            else {
                 return already_reviewed_feedback_quarantine_summary(connection, row, "release")
                     .map_err(QuarantineReleaseError::from);
-            }
+            };
             // Evidence admission and native target ownership can change while
             // feedback is held. Recheck authoritative rows after writer
             // acquisition; failure must also roll back the review claim.
@@ -3617,6 +3666,14 @@ fn release_feedback_quarantine_audited(
                     target_id: Some(row.id.clone()),
                     details: Some(details.clone()),
                 },
+            )?;
+            validate_completed_quarantine_review(
+                connection,
+                row,
+                "released",
+                &reviewed_at,
+                actor,
+                Some(event_id),
             )?;
             Ok(QuarantineReviewSummary {
                 action: "release",
@@ -12729,6 +12786,14 @@ mod tests {
             (
                 true,
                 "CREATE TRIGGER fail_write_immune_review BEFORE INSERT ON search_index_jobs BEGIN SELECT RAISE(ABORT, 'write immune index blocked'); END",
+            ),
+            (
+                false,
+                "CREATE TRIGGER fail_write_immune_review AFTER INSERT ON audit_log WHEN NEW.action = 'feedback.quarantine.release' BEGIN UPDATE feedback_quarantine SET reviewed_at = '2000-01-01T00:00:00Z' WHERE id = NEW.target_id; END",
+            ),
+            (
+                true,
+                "CREATE TRIGGER fail_write_immune_review AFTER INSERT ON audit_log WHEN NEW.action = 'feedback.quarantine.reject' BEGIN UPDATE feedback_quarantine SET reviewed_by = 'other-reviewer' WHERE id = NEW.target_id; END",
             ),
             (
                 false,

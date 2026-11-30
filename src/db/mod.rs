@@ -25321,20 +25321,32 @@ impl DbConnection {
         reviewed_by: Option<&str>,
         released_feedback_event_id: Option<&str>,
     ) -> Result<bool> {
+        self.claim_feedback_quarantine_review(id, status, reviewed_by, released_feedback_event_id)
+            .map(|reviewed_at| reviewed_at.is_some())
+    }
+
+    /// Claim a pending review and return the timestamp bound by this write.
+    pub(crate) fn claim_feedback_quarantine_review(
+        &self,
+        id: &str,
+        status: &str,
+        reviewed_by: Option<&str>,
+        released_feedback_event_id: Option<&str>,
+    ) -> Result<Option<String>> {
         let now = Utc::now().to_rfc3339();
         let affected = self.execute_for(
             DbOperation::Execute,
             "UPDATE feedback_quarantine SET status = ?1, reviewed_at = ?2, reviewed_by = ?3, released_feedback_event_id = ?4 WHERE id = ?5 AND status = 'pending'",
             &[
                 Value::Text(status.to_string()),
-                Value::Text(now),
+                Value::Text(now.clone()),
                 reviewed_by.map_or(Value::Null, |value| Value::Text(value.to_string())),
                 released_feedback_event_id
                     .map_or(Value::Null, |value| Value::Text(value.to_string())),
                 Value::Text(id.to_string()),
             ],
         )?;
-        Ok(affected > 0)
+        Ok((affected > 0).then_some(now))
     }
 
     /// Finish a claimed release after its feedback event has been inserted.

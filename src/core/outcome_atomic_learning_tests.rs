@@ -1379,6 +1379,62 @@ fn rejecting_the_last_of_two_holds_completes_the_deferred_quorum() {
 }
 
 #[test]
+fn quarantine_review_rolls_back_when_its_audit_changes_the_evidence() {
+    for reject in [false, true] {
+        let fixture = Fixture::new();
+        let quarantine_id = fixture.queue_harmful_feedback("outcome_observed");
+        let held = fixture
+            .db
+            .get_feedback_quarantine(&quarantine_id)
+            .unwrap()
+            .unwrap();
+        let mut review = fixture.release_options(&quarantine_id);
+        review.reject = reject;
+        let action = if reject {
+            "feedback.quarantine.reject"
+        } else {
+            "feedback.quarantine.release"
+        };
+        simulate_ddl(
+            &fixture.db,
+            &format!(
+                "CREATE TRIGGER change_reviewed_evidence AFTER INSERT ON audit_log \
+                 WHEN NEW.action = '{action}' BEGIN \
+                 UPDATE feedback_quarantine SET source_id = 'other-source' WHERE id = '{quarantine_id}'; END"
+            ),
+            "install review evidence mutation",
+        )
+        .unwrap();
+        let before = fixture.persisted_feedback_state();
+        let error = review_feedback_quarantine(&review).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("no longer matches the observed evidence")
+        );
+        assert_eq!(fixture.persisted_feedback_state(), before);
+        assert_eq!(
+            fixture.db.get_feedback_quarantine(&quarantine_id).unwrap(),
+            Some(held)
+        );
+
+        simulate_ddl(
+            &fixture.db,
+            "DROP TRIGGER change_reviewed_evidence",
+            "restore quarantine receipts",
+        )
+        .unwrap();
+        let completed = review_feedback_quarantine(&review).unwrap();
+        assert!(completed.changed);
+        assert_eq!(
+            completed.status,
+            if reject { "rejected" } else { "released" }
+        );
+        assert_eq!(completed.feedback_event_id.is_some(), !reject);
+    }
+}
+
+#[test]
 fn anti_pattern_index_insert_failure_preserves_committed_feedback() {
     let fixture = Fixture::new();
     for ordinal in 1..3 {
