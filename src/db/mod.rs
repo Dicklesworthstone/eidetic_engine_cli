@@ -11163,15 +11163,10 @@ CREATE INDEX idx_memories_workspace_content_simhash
 /// `V124_SOURCE_WRITE_STATS` (bd-1n0np.8.5). Compiled migrations must stay
 /// contiguous, so this repair could not take 125 and leave 124 free, which made
 /// three reserved slots consumed by unrelated work (122, 123, 124). bd-zs76e
-/// owned the renumbering and is now closed: the manifest allocates that work
-/// version 135 as `V135_SOURCE_WRITE_STATS`, so nothing is double-booked.
-///
-/// Still PLANNED, not shipped: allocation 135 has `"status": "planned"` and
-/// `"tables": ["source_write_stats"]`, and shipped migrations currently reach
-/// 132. The `source_write_stats` table therefore does not exist, which is why
-/// the write-immune evaluator in core/write_owner.rs has no production
-/// observation feed -- see bd-1n0np.8.13. Do not read this note as evidence
-/// that the table ships.
+/// owned the renumbering and is now closed. The manifest retains version 138
+/// as a `not_stored` documentary reservation. That work shipped an in-memory
+/// observation feed without a `source_write_stats` table; the reservation is
+/// not a compiled migration or evidence that the table ships.
 pub const V124_TIMESTAMP_SPELLING_REPAIR: Migration = Migration::new(
     124,
     "timestamp_spelling_repair",
@@ -12287,6 +12282,31 @@ CREATE INDEX idx_memory_sentinel_results_status
     "blake3:v134_memory_sentinel_json_value_compare_2026_11_27",
 );
 
+/// Workspace-owned recorder associations are independent of immutable event chains.
+pub const V135_RECORDER_LINKS: Migration = Migration::new(
+    135,
+    "recorder_links",
+    r#"
+CREATE TABLE recorder_links (
+    link_id TEXT NOT NULL PRIMARY KEY CHECK (length(trim(link_id)) > 0),
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE CHECK (length(trim(workspace_id)) > 0),
+    run_id TEXT NOT NULL REFERENCES recorder_runs(run_id) ON DELETE CASCADE CHECK (length(trim(run_id)) > 0),
+    link_type TEXT NOT NULL CHECK (link_type IN (
+        'context_pack', 'preflight_run', 'outcome', 'tripwire', 'task_episode'
+    )),
+    artifact_id TEXT NOT NULL CHECK (length(trim(artifact_id)) > 0),
+    metadata TEXT CHECK (metadata IS NULL OR json_valid(metadata)),
+    created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+    UNIQUE (workspace_id, run_id, link_type, artifact_id)
+);
+CREATE INDEX idx_recorder_links_workspace_created
+    ON recorder_links(workspace_id, created_at, link_id);
+CREATE INDEX idx_recorder_links_artifact
+    ON recorder_links(workspace_id, link_type, artifact_id, created_at, link_id);
+"#,
+    "blake3:v135_recorder_links_2026_11_30",
+);
+
 /// All migrations in version order.
 pub const MIGRATIONS: &[Migration] = &[
     V001_INIT_SCHEMA,
@@ -12423,6 +12443,7 @@ pub const MIGRATIONS: &[Migration] = &[
     V132_PACK_RULE_FAILURE_SECTIONS,
     V133_MEMORY_CODE_ANCHOR_SOURCES,
     V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE,
+    V135_RECORDER_LINKS,
 ];
 
 fn compiled_migration(version: u32) -> Option<&'static Migration> {
@@ -44602,7 +44623,136 @@ pub struct StoredRecorderEvent {
     pub created_at: String,
 }
 
+/// A typed association kept outside the immutable recorder event chain.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredRecorderLink {
+    pub link_id: String,
+    pub workspace_id: String,
+    pub run_id: String,
+    pub link_type: String,
+    pub artifact_id: String,
+    pub metadata: Option<String>,
+    pub created_at: String,
+}
+
 impl DbConnection {
+    /// Strict insert; callers own the transaction and typed target validation.
+    pub fn insert_recorder_link(&self, row: &StoredRecorderLink) -> Result<()> {
+        let inserted = self.execute_for(
+            DbOperation::Execute,
+            "INSERT INTO recorder_links (link_id, workspace_id, run_id, link_type, artifact_id, metadata, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+             WHERE EXISTS (SELECT 1 FROM recorder_runs WHERE run_id = ?3 AND (workspace_id = ?2 OR workspace_id IS NULL))",
+            &[
+                Value::Text(row.link_id.clone()),
+                Value::Text(row.workspace_id.clone()),
+                Value::Text(row.run_id.clone()),
+                Value::Text(row.link_type.clone()),
+                Value::Text(row.artifact_id.clone()),
+                row.metadata.clone().map_or(Value::Null, Value::Text),
+                Value::Text(row.created_at.clone()),
+            ],
+        )?;
+        if inserted != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "recorder link run is missing or belongs to another workspace".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn get_recorder_link(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        link_type: &str,
+        artifact_id: &str,
+    ) -> Result<Option<StoredRecorderLink>> {
+        Ok(self
+            .list_recorder_links_filtered(
+                workspace_id,
+                Some(run_id),
+                Some(link_type),
+                Some(artifact_id),
+                1,
+            )?
+            .into_iter()
+            .next())
+    }
+
+    /// Stable chronological listing. A zero limit is reserved for full recovery snapshots.
+    pub fn list_recorder_links_filtered(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        link_type: Option<&str>,
+        artifact_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<StoredRecorderLink>> {
+        if self.schema_version()?.unwrap_or(0) < V135_RECORDER_LINKS.version() {
+            return Ok(Vec::new());
+        }
+        self.query_for(
+            DbOperation::Query,
+            "SELECT link_id, workspace_id, run_id, link_type, artifact_id, metadata, created_at
+             FROM recorder_links WHERE workspace_id = ?1
+             AND (?2 IS NULL OR run_id = ?2) AND (?3 IS NULL OR link_type = ?3)
+             AND (?4 IS NULL OR artifact_id = ?4) ORDER BY created_at ASC, link_id ASC LIMIT ?5",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                run_id.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                link_type.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                artifact_id.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                Value::BigInt(if limit == 0 { -1 } else { i64::from(limit) }),
+            ],
+        )?
+        .iter()
+        .map(stored_recorder_link_from_row)
+        .collect()
+    }
+
+    pub fn count_recorder_links_filtered(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        link_type: Option<&str>,
+        artifact_id: Option<&str>,
+    ) -> Result<u64> {
+        if self.schema_version()?.unwrap_or(0) < V135_RECORDER_LINKS.version() {
+            return Ok(0);
+        }
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT COUNT(*) FROM recorder_links WHERE workspace_id = ?1
+             AND (?2 IS NULL OR run_id = ?2) AND (?3 IS NULL OR link_type = ?3)
+             AND (?4 IS NULL OR artifact_id = ?4)",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                run_id.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                link_type.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                artifact_id.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+            ],
+        )?;
+        let row = rows.first().ok_or_else(|| DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "recorder link count returned no row".to_owned(),
+        })?;
+        required_u64(row, 0, DbOperation::Query, "recorder_link_count")
+    }
+
+    pub(crate) fn list_recorder_links_for_recovery(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<StoredRecorderLink>> {
+        self.list_recorder_links_filtered(workspace_id, None, None, None, 0)
+    }
+
+    pub(crate) fn insert_recorder_link_for_recovery(&self, row: &StoredRecorderLink) -> Result<()> {
+        self.insert_recorder_link(row)
+    }
+
     /// Insert a recorder run record.
     pub fn insert_recorder_run(&self, run_id: &str, input: &CreateRecorderRunInput) -> Result<()> {
         let now = Utc::now().to_rfc3339();
@@ -45007,6 +45157,18 @@ fn sqlite_u64_value(field: &str, value: u64) -> Result<Value> {
         message: format!("{field} {value} exceeds SQLite integer storage"),
     })?;
     Ok(Value::BigInt(value))
+}
+
+fn stored_recorder_link_from_row(row: &Row) -> Result<StoredRecorderLink> {
+    Ok(StoredRecorderLink {
+        link_id: required_text(row, 0, DbOperation::Query, "link_id")?.to_owned(),
+        workspace_id: required_text(row, 1, DbOperation::Query, "workspace_id")?.to_owned(),
+        run_id: required_text(row, 2, DbOperation::Query, "run_id")?.to_owned(),
+        link_type: required_text(row, 3, DbOperation::Query, "link_type")?.to_owned(),
+        artifact_id: required_text(row, 4, DbOperation::Query, "artifact_id")?.to_owned(),
+        metadata: optional_text(row, 5)?.map(str::to_owned),
+        created_at: required_text(row, 6, DbOperation::Query, "created_at")?.to_owned(),
+    })
 }
 
 fn stored_recorder_run_from_row(row: &Row) -> Result<StoredRecorderRun> {
@@ -47656,6 +47818,121 @@ mod tests {
                 .is_err(),
             "a non-identifier table name is refused"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_links_enforce_scope_identity_and_leave_runs_unchanged() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        assert!(
+            connection
+                .list_recorder_links_filtered("workspace-a", None, None, None, 10)?
+                .is_empty()
+        );
+        connection.migrate()?;
+        assert!(connection.migrate()?.is_empty());
+        for workspace in ["workspace-a", "workspace-b"] {
+            connection.insert_workspace(
+                workspace,
+                &CreateWorkspaceInput {
+                    path: format!("/fixture/{workspace}"),
+                    name: None,
+                },
+            )?;
+        }
+        for (run_id, workspace_id) in [
+            ("run-scoped", Some("workspace-a")),
+            ("run-shared", None),
+            ("run-foreign", Some("workspace-b")),
+        ] {
+            connection.insert_recorder_run(
+                run_id,
+                &CreateRecorderRunInput {
+                    workspace_id: workspace_id.map(str::to_owned),
+                    agent_id: "agent-fixture".to_owned(),
+                    session_id: None,
+                    source_type: "synthetic".to_owned(),
+                    source_id: None,
+                    status: "completed".to_owned(),
+                    started_at: "2026-11-30T00:00:00Z".to_owned(),
+                    ended_at: Some("2026-11-30T00:01:00Z".to_owned()),
+                    event_count: 0,
+                    redacted_count: 0,
+                    payload_bytes: 0,
+                    chain_complete: true,
+                },
+            )?;
+        }
+        let before = connection.get_recorder_run("run-scoped")?;
+        let link = super::StoredRecorderLink {
+            link_id: "rlink-a".to_owned(),
+            workspace_id: "workspace-a".to_owned(),
+            run_id: "run-scoped".to_owned(),
+            link_type: "context_pack".to_owned(),
+            artifact_id: "pack-a".to_owned(),
+            metadata: Some("{\"note\":\"kept\"}".to_owned()),
+            created_at: "2026-11-30T00:02:00Z".to_owned(),
+        };
+        connection.insert_recorder_link(&link)?;
+        assert_eq!(
+            connection.get_recorder_link("workspace-a", "run-scoped", "context_pack", "pack-a")?,
+            Some(link.clone())
+        );
+        assert!(
+            connection
+                .get_recorder_link("workspace-b", "run-scoped", "context_pack", "pack-a")?
+                .is_none()
+        );
+        let mut duplicate = link.clone();
+        duplicate.link_id = "rlink-duplicate".to_owned();
+        assert!(connection.insert_recorder_link(&duplicate).is_err());
+        for (field, value) in [
+            ("run", "run-foreign"),
+            ("run", "run-missing"),
+            ("type", "unknown"),
+            ("metadata", "invalid-json"),
+            ("artifact", " "),
+            ("timestamp", " "),
+        ] {
+            let mut invalid = link.clone();
+            invalid.link_id = format!("rlink-invalid-{field}-{value}");
+            invalid.artifact_id = "invalid-fixture".to_owned();
+            match field {
+                "run" => invalid.run_id = value.to_owned(),
+                "type" => invalid.link_type = value.to_owned(),
+                "metadata" => invalid.metadata = Some(value.to_owned()),
+                "artifact" => invalid.artifact_id = value.to_owned(),
+                "timestamp" => invalid.created_at = value.to_owned(),
+                _ => unreachable!(),
+            }
+            assert!(
+                connection.insert_recorder_link(&invalid).is_err(),
+                "accepted {field}"
+            );
+        }
+        let mut shared = link.clone();
+        shared.link_id = "rlink-b".to_owned();
+        shared.run_id = "run-shared".to_owned();
+        connection.insert_recorder_link(&shared)?;
+        assert_eq!(
+            connection.list_recorder_links_filtered("workspace-a", None, None, None, 1)?,
+            vec![link]
+        );
+        assert_eq!(
+            connection.count_recorder_links_filtered(
+                "workspace-a",
+                None,
+                Some("context_pack"),
+                Some("pack-a")
+            )?,
+            2
+        );
+        assert_eq!(
+            connection.count_recorder_links_filtered("workspace-b", None, None, None)?,
+            0
+        );
+        assert_eq!(connection.get_recorder_run("run-scoped")?, before);
+        assert!(connection.list_recorder_events("run-scoped")?.is_empty());
         Ok(())
     }
 

@@ -64,6 +64,7 @@ fn scope(table: &str) -> Option<Scope> {
         | "attempt_family_members"
         | "journal_entries"
         | "search_index_jobs"
+        | "recorder_links"
         | "rch_verify_runs"
         | "error_fingerprints"
         | "error_repair_links"

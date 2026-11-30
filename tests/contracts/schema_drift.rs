@@ -1925,6 +1925,7 @@ mod tests {
         "rationale_traces",
         "rch_verify_runs",
         "recorder_events",
+        "recorder_links",
         "recorder_runs",
         "reflection_request_ledger",
         "remember_idempotency_keys",
@@ -1981,6 +1982,8 @@ mod tests {
         "idx_preflight_bypass_tokens_revoked",
         "idx_preflight_bypass_tokens_scope",
         "idx_preflight_bypass_tokens_workspace",
+        "idx_recorder_links_artifact",
+        "idx_recorder_links_workspace_created",
         "idx_recorder_runs_workspace",
         "idx_search_index_jobs_workspace",
         "idx_workspaces_path",
@@ -2243,6 +2246,10 @@ mod tests {
         AppendixDivergence {
             table: "recorder_events",
             reason: "recorder event chains are persisted separately from sessions",
+        },
+        AppendixDivergence {
+            table: "recorder_links",
+            reason: "typed recorder associations persist without changing immutable event chains",
         },
         AppendixDivergence {
             table: "certificates",

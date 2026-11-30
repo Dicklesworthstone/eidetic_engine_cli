@@ -48,7 +48,12 @@ const LEARNING_TABLES: &[&str] = &[
     "agent_context_profiles",
 ];
 
-const RECORDED_TABLES: &[&str] = &["recorder_runs", "recorder_events", "rch_verify_runs"];
+const RECORDED_TABLES: &[&str] = &[
+    "recorder_runs",
+    "recorder_events",
+    "recorder_links",
+    "rch_verify_runs",
+];
 const PROVENANCE_TABLES: &[&str] = &[
     "rationale_traces",
     "rationale_trace_links",
@@ -257,6 +262,7 @@ impl HistoryExpectation {
                 || [
                     chunk.runs.len(),
                     chunk.events.len(),
+                    chunk.links.len(),
                     chunk.verification.len(),
                 ]
                 .into_iter()
@@ -282,6 +288,13 @@ impl HistoryExpectation {
             for row in chunk.events {
                 self.recorded
                     .insert("recorder_events", &row.event_id, &row)?;
+            }
+            for mut row in chunk.links {
+                if row.workspace_id != chunk.workspace_id {
+                    return Err(recovery_error("Foreign recovered recorder link"));
+                }
+                row.workspace_id.clone_from(&self.workspace_id);
+                self.recorded.insert("recorder_links", &row.link_id, &row)?;
             }
             for entry in chunk.verification {
                 let mut row = entry.row;
@@ -309,6 +322,12 @@ impl HistoryExpectation {
                 actual.insert("recorder_events", &event.event_id, &event)?;
             }
             actual.insert("recorder_runs", &row.run_id, &row)?;
+        }
+        for row in db
+            .list_recorder_links_for_recovery(&self.workspace_id)
+            .map_err(storage_error)?
+        {
+            actual.insert("recorder_links", &row.link_id, &row)?;
         }
         // The last argument only controls ordering, not membership. A fixed
         // instant and identity-keyed fingerprints avoid wall-clock dependence.

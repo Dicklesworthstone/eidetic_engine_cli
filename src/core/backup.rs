@@ -59,7 +59,7 @@ use crate::db::{
     StoredMaintenanceHistory, StoredMemory, StoredMemoryLink, StoredOutcomeEvidence,
     StoredPackHistory, StoredProceduralRule, StoredProcedure, StoredProcedureEvent,
     StoredRationaleTrace, StoredRationaleTraceLink, StoredRchVerifyRun, StoredRecorderEvent,
-    StoredRecorderRun, StoredSearchIndexJob, StoredSession, StoredTaskEpisode,
+    StoredRecorderLink, StoredRecorderRun, StoredSearchIndexJob, StoredSession, StoredTaskEpisode,
     StoredTrustQuarantine, audit_actions,
 };
 use crate::models::{
@@ -985,6 +985,9 @@ impl BackupRestoreReport {
             self.restored_recorded_history.events,
             self.restored_recorded_history.verification
         ) + &format!(
+            "  restored recorder links: {}\n",
+            self.restored_recorded_history.links
+        ) + &format!(
             "  restored error fingerprints/repair links: {}/{}\n",
             self.restored_error_recall.fingerprints, self.restored_error_recall.links
         ) + &format!(
@@ -1748,6 +1751,10 @@ struct BackupRecordedHistory {
     chunk_count: usize,
     runs: Vec<StoredRecorderRun>,
     events: Vec<StoredRecorderEvent>,
+    // Omit the additive field when empty so existing authenticated v1 chunks
+    // retain their exact canonical bytes when decoded and verified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    links: Vec<StoredRecorderLink>,
     verification: Vec<BackupVerificationRun>,
     authentication: Option<AuthenticatedHeader>,
 }
@@ -1765,6 +1772,7 @@ struct BackupVerificationRun {
 pub struct BackupRecordedHistoryCounts {
     pub runs: u32,
     pub events: u32,
+    pub links: u32,
     pub verification: u32,
 }
 
@@ -2366,6 +2374,10 @@ fn reconcile_derived_recovery_inventory(
         (
             "recorder_events",
             captured_derived_record_count(derived, "recorded_history", "events"),
+        ),
+        (
+            "recorder_links",
+            captured_derived_record_count(derived, "recorded_history", "links"),
         ),
         (
             "rch_verify_runs",
@@ -9793,10 +9805,13 @@ fn collect_recorded_history_payloads(
     let mut runs = connection
         .list_recorder_runs_for_recovery(workspace_id)
         .map_err(work_history_error)?;
+    let mut links = connection
+        .list_recorder_links_for_recovery(workspace_id)
+        .map_err(work_history_error)?;
     let mut verification = connection
         .query_rch_verify_runs(workspace_id, None, None, captured_at)
         .map_err(work_history_error)?;
-    if runs.is_empty() && verification.is_empty() {
+    if runs.is_empty() && links.is_empty() && verification.is_empty() {
         return Ok(());
     }
     let references = connection
@@ -9819,6 +9834,19 @@ fn collect_recorded_history_payloads(
         // This reference is outside the event-chain commitment. All committed
         // fields and even broken chains remain exact historical evidence.
         event.source_span_id = event.source_span_id.as_deref().map(reference);
+    }
+    let run_ids: BTreeSet<_> = runs.iter().map(|run| run.run_id.as_str()).collect();
+    for link in &mut links {
+        if !run_ids.contains(link.run_id.as_str()) {
+            return Err(work_history_error(
+                "recorder link has a missing or foreign source run",
+            ));
+        }
+        link.metadata = link
+            .metadata
+            .as_deref()
+            .map(|value| redact_work_history_json(value, redaction))
+            .transpose()?;
     }
     verification.sort_by(|a, b| a.id.cmp(&b.id));
     // Machine labels drive blocker classification and bead filters. Full
@@ -9865,6 +9893,7 @@ fn collect_recorded_history_payloads(
     let count = runs
         .len()
         .max(events.len())
+        .max(links.len())
         .max(verification.len())
         .div_ceil(WORK_HISTORY_CHUNK_ROWS);
     for index in 0..count {
@@ -9878,6 +9907,7 @@ fn collect_recorded_history_payloads(
             chunk_count: count,
             runs: runs[start.min(runs.len())..end.min(runs.len())].to_vec(),
             events: events[start.min(events.len())..end.min(events.len())].to_vec(),
+            links: links[start.min(links.len())..end.min(links.len())].to_vec(),
             verification: verification[start.min(verification.len())..end.min(verification.len())]
                 .to_vec(),
             authentication: None,
@@ -12394,6 +12424,7 @@ fn restore_recorded_history(
             || chunk.chunk_count != count
             || chunk.runs.len() > WORK_HISTORY_CHUNK_ROWS
             || chunk.events.len() > WORK_HISTORY_CHUNK_ROWS
+            || chunk.links.len() > WORK_HISTORY_CHUNK_ROWS
             || chunk.verification.len() > WORK_HISTORY_CHUNK_ROWS
         {
             return Err(work_history_error(
@@ -12427,10 +12458,12 @@ fn restore_recorded_history(
     .ok_or_else(|| work_history_error("missing recorded-history workspace"))?;
     let mut runs = Vec::new();
     let mut events = Vec::new();
+    let mut links = Vec::new();
     let mut verification = Vec::new();
     for chunk in chunks {
         runs.extend(chunk.runs);
         events.extend(chunk.events);
+        links.extend(chunk.links);
         verification.extend(chunk.verification);
     }
     let mut ids = BTreeSet::new();
@@ -12466,6 +12499,24 @@ fn restore_recorded_history(
             ));
         }
     }
+    let mut link_ids = BTreeSet::new();
+    let mut associations = BTreeSet::new();
+    for link in &mut links {
+        if link.workspace_id != source_id
+            || !ids.contains(&link.run_id)
+            || !link_ids.insert(link.link_id.clone())
+            || !associations.insert((
+                link.run_id.clone(),
+                link.link_type.clone(),
+                link.artifact_id.clone(),
+            ))
+        {
+            return Err(work_history_error(
+                "foreign, orphan, or duplicate recovered recorder link",
+            ));
+        }
+        link.workspace_id.clone_from(&workspace_id);
+    }
     let mut ids = BTreeSet::new();
     for entry in &mut verification {
         if entry.row.workspace_id != source_id || !ids.insert(entry.row.id.clone()) {
@@ -12478,12 +12529,14 @@ fn restore_recorded_history(
     db.with_transaction(|| {
         for run in &runs { db.insert_recorder_run_for_recovery(run)?; }
         for event in &events { db.insert_recorder_event_for_recovery(event)?; }
+        for link in &links { db.insert_recorder_link_for_recovery(link)?; }
         for entry in &verification { db.insert_rch_verify_run_for_recovery(&entry.row)?; }
         db.insert_audit(&crate::models::AuditId::now().to_string(), &crate::db::CreateAuditInput {
             workspace_id: Some(workspace_id.clone()), actor: Some("ee backup restore".to_owned()),
             action: "backup.recorded_history_restored".to_owned(), target_type: Some("backup".to_owned()),
             target_id: Some(backup_id.to_owned()), details: Some(json!({
                 "sourceWorkspaceId": source_id, "abandonedRunIds": abandoned,
+                "recorderLinks": links.len(),
                 "redactedVerificationIds": verification.iter().filter(|e| e.redacted).map(|e| &e.row.id).collect::<Vec<_>>(),
                 "reason": "Historical event chains and verification hashes identify original evidence. Redacted text is a display copy. Recording processes are not restored; no verification or event replay was executed."
             }).to_string()),
@@ -12493,6 +12546,7 @@ fn restore_recorded_history(
     Ok(BackupRecordedHistoryCounts {
         runs: u32::try_from(runs.len()).unwrap_or(u32::MAX),
         events: u32::try_from(events.len()).unwrap_or(u32::MAX),
+        links: u32::try_from(links.len()).unwrap_or(u32::MAX),
         verification: u32::try_from(verification.len()).unwrap_or(u32::MAX),
     })
 }
@@ -23301,6 +23355,29 @@ mod tests {
         }
     }
 
+    fn recovery_recorded_link(
+        workspace_id: &str,
+        run: &StoredRecorderRun,
+        n: usize,
+    ) -> StoredRecorderLink {
+        StoredRecorderLink {
+            link_id: format!("rlink_recovery_{n:04}"),
+            workspace_id: workspace_id.to_owned(),
+            run_id: run.run_id.clone(),
+            link_type: [
+                "context_pack",
+                "preflight_run",
+                "outcome",
+                "tripwire",
+                "task_episode",
+            ][n % 5]
+                .to_owned(),
+            artifact_id: format!("artifact_recovery_{n:04}"),
+            metadata: Some(json!({"note": "api_key=recorder-link-canary", "count": n}).to_string()),
+            created_at: "2026-09-01T00:02:00Z".to_owned(),
+        }
+    }
+
     fn recovery_verification(workspace_id: &str, n: usize) -> StoredRchVerifyRun {
         let command = format!("cargo test case_{n} api_key=verification-command-canary");
         let command_hash = blake3::hash(command.as_bytes()).to_hex().to_string();
@@ -23371,7 +23448,10 @@ mod tests {
         let verification = db
             .query_rch_verify_runs(workspace_id, None, None, "1970-01-01T00:00:00Z")
             .map_err(work_history_error)?;
-        Ok(json!({"runs": runs, "events": events, "verification": verification}))
+        let links = db
+            .list_recorder_links_for_recovery(workspace_id)
+            .map_err(work_history_error)?;
+        Ok(json!({"runs": runs, "events": events, "links": links, "verification": verification}))
     }
 
     fn seed_recorded_recovery_state(database: &Path, workspace_id: &str) -> TestResult {
@@ -23392,6 +23472,12 @@ mod tests {
             db.insert_recorder_run_for_recovery(&active)?;
             db.insert_recorder_event_for_recovery(&recovery_recorded_event(&run, 0))?;
             db.insert_recorder_event_for_recovery(&broken)?;
+            db.insert_recorder_link_for_recovery(&recovery_recorded_link(workspace_id, &run, 0))?;
+            db.insert_recorder_link_for_recovery(&recovery_recorded_link(
+                workspace_id,
+                &active,
+                1,
+            ))?;
             db.insert_rch_verify_run_for_recovery(&recovery_verification(workspace_id, 0))?;
             db.insert_rch_verify_run_for_recovery(&recovery_verification(workspace_id, 1))?;
             Ok(())
@@ -23547,6 +23633,21 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_reparented_or_rewritten_recorder_links() -> TestResult {
+        for sql in [
+            "UPDATE recorder_links SET run_id = 'run_recovery_0001'",
+            "UPDATE recorder_links SET artifact_id = 'changed-target'",
+            "UPDATE recorder_links SET metadata = '{\"note\":\"changed\"}'",
+            "UPDATE recorder_links SET link_type = 'outcome'",
+        ] {
+            for late in [false, true] {
+                assert_recorded_change_refused("recorder_links", sql, late)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recovery_rejects_fabricated_verification_success_or_provenance() -> TestResult {
         for sql in [
             "UPDATE rch_verify_runs SET status = 'passed', exit_code = 0",
@@ -23655,6 +23756,11 @@ mod tests {
             active.payload_bytes = 0;
             active.chain_complete = true;
             let events: Vec<_> = (0..129).map(|n| recovery_recorded_event(&run, n)).collect();
+            let links: Vec<_> = (0..129)
+                .map(|n| {
+                    recovery_recorded_link(&workspace_id, if n == 128 { &active } else { &run }, n)
+                })
+                .collect();
             let mut verification: Vec<_> = (0..129)
                 .map(|n| recovery_verification(&workspace_id, n))
                 .collect();
@@ -23675,6 +23781,9 @@ mod tests {
                 db.insert_recorder_run_for_recovery(&active)?;
                 for row in &events {
                     db.insert_recorder_event_for_recovery(row)?;
+                }
+                for row in &links {
+                    db.insert_recorder_link_for_recovery(row)?;
                 }
                 for row in &verification {
                     db.insert_rch_verify_run_for_recovery(row)?;
@@ -23699,6 +23808,7 @@ mod tests {
             for (table, count) in [
                 ("recorder_runs", 2),
                 ("recorder_events", 129),
+                ("recorder_links", 129),
                 ("rch_verify_runs", 129),
             ] {
                 let entry = backup
@@ -23721,6 +23831,7 @@ mod tests {
                 "events and verification cross chunk boundary",
             )?;
             let mut expected_runs = Vec::new();
+            let mut expected_links = Vec::new();
             let mut expected_verification = Vec::new();
             for asset in assets {
                 let bytes = fs::read(Path::new(&backup.backup_path).join(&asset.path))
@@ -23768,6 +23879,7 @@ mod tests {
                     )?;
                 }
                 expected_runs.extend(chunk.runs);
+                expected_links.extend(chunk.links);
                 expected_verification.extend(chunk.verification);
             }
             let restored = restore_backup_to_side_path(&BackupRestoreOptions {
@@ -23785,6 +23897,7 @@ mod tests {
                 &BackupRecordedHistoryCounts {
                     runs: 2,
                     events: 129,
+                    links: 129,
                     verification: 129,
                 },
                 "restored recorded counts",
@@ -23828,6 +23941,15 @@ mod tests {
                     .map_err(|e| e.to_string())?,
                 events.clone(),
                 "exact event hashes, broken chain and timestamps",
+            )?;
+            for expected in &mut expected_links {
+                expected.workspace_id.clone_from(&restored_id);
+            }
+            ensure_equal(
+                db.list_recorder_links_for_recovery(&restored_id)
+                    .map_err(|e| e.to_string())?,
+                expected_links,
+                "typed links and redacted metadata survive with exact run and artifact identities",
             )?;
             let listed = crate::core::recorder::list_recorder_events(
                 &db,
@@ -23971,9 +24093,67 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             source_rows.sort_by(|a, b| a.id.cmp(&b.id));
             ensure_equal(source_rows, verification, "source verification untouched")?;
+            ensure_equal(
+                source
+                    .list_recorder_links_for_recovery(&workspace_id)
+                    .map_err(|e| e.to_string())?,
+                links,
+                "source link metadata untouched",
+            )?;
             source.close().map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn recorded_history_legacy_chunks_keep_authenticated_encoding() -> TestResult {
+        let (tempdir, workspace, database) = fixture().map_err(|e| e.message())?;
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(1)).to_string();
+        // This is the pre-links v1 field order and spelling. Its authentication
+        // must remain valid without rewriting an old archive or source key.
+        let legacy = format!(
+            "{{\"schema\":\"ee.backup.recorded_history.v1\",\"backupId\":\"backup-legacy\",\"workspaceId\":\"{workspace_id}\",\"chunkIndex\":0,\"chunkCount\":1,\"runs\":[],\"events\":[],\"verification\":[],\"authentication\":null}}"
+        );
+        let mut chunk: BackupRecordedHistory =
+            serde_json::from_str(&legacy).map_err(|e| e.to_string())?;
+        ensure(
+            chunk.links.is_empty(),
+            "legacy carrier has no fabricated links",
+        )?;
+        ensure_equal(
+            serde_json::to_string(&chunk).map_err(|e| e.to_string())?,
+            legacy.clone(),
+            "legacy authenticated bytes unchanged",
+        )?;
+        let root = StoreAuthRoot::open_or_create(workspace_keys_dir(&workspace))
+            .map_err(|e| e.to_string())?;
+        chunk.authentication = Some(
+            authenticate_artifact(
+                &root,
+                MacDomain::NativeImportRecordsRoot,
+                &recorded_history_auth_context(&workspace_id),
+                &canonical_record_hash(legacy.as_bytes()),
+                1,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let path = tempdir.path().join("legacy-recorded-history.json");
+        fs::write(
+            &path,
+            serialized_payload_bytes(&chunk).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        ensure_equal(
+            restore_recorded_history(
+                &database,
+                &workspace,
+                "backup-legacy",
+                &[restored_cass_asset(&path, "recorded_history")],
+            )
+            .map_err(|e| e.message())?,
+            BackupRecordedHistoryCounts::default(),
+            "legacy signature is accepted by production restore",
+        )
     }
 
     #[test]
@@ -23990,6 +24170,13 @@ mod tests {
             "orphan_event",
             "duplicate_event",
             "duplicate_sequence",
+            "foreign_link",
+            "orphan_link",
+            "duplicate_link",
+            "duplicate_association",
+            "oversized_links",
+            "invalid_link_type",
+            "invalid_link_metadata",
             "foreign_verification",
             "duplicate_verification",
             "late_constraint",
@@ -24013,6 +24200,7 @@ mod tests {
                 chunk_index: 0,
                 chunk_count: 1,
                 events: vec![recovery_recorded_event(&run, 0)],
+                links: vec![recovery_recorded_link(&workspace_id, &run, 0)],
                 runs: vec![run],
                 verification: vec![BackupVerificationRun {
                     row: recovery_verification(&workspace_id, 0),
@@ -24038,6 +24226,19 @@ mod tests {
                     let mut row = chunk.events[0].clone();
                     row.event_id = "evt_another".to_owned();
                     chunk.events.push(row);
+                }
+                "foreign_link" => chunk.links[0].workspace_id = "foreign".to_owned(),
+                "orphan_link" => chunk.links[0].run_id = "run_missing".to_owned(),
+                "duplicate_link" => chunk.links.push(chunk.links[0].clone()),
+                "duplicate_association" => {
+                    let mut row = chunk.links[0].clone();
+                    row.link_id = "rlink_another".to_owned();
+                    chunk.links.push(row);
+                }
+                "oversized_links" => chunk.links = vec![chunk.links[0].clone(); 129],
+                "invalid_link_type" => chunk.links[0].link_type = "unknown".to_owned(),
+                "invalid_link_metadata" => {
+                    chunk.links[0].metadata = Some("invalid-json".to_owned())
                 }
                 "foreign_verification" => {
                     chunk.verification[0].row.workspace_id = "foreign".to_owned()
@@ -24100,6 +24301,12 @@ mod tests {
                     .map_err(|e| e.to_string())?
                     .is_empty(),
                 "failure leaves no partial events",
+            )?;
+            ensure(
+                db.list_recorder_links_for_recovery(&workspace_id)
+                    .map_err(|e| e.to_string())?
+                    .is_empty(),
+                "failure leaves no partial links",
             )?;
             ensure_equal(
                 db.query_rch_verify_runs(&workspace_id, None, None, "2026-09-02T00:00:00Z")

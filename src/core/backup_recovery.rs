@@ -45,6 +45,7 @@ const REQUIRED_TABLES: &[(&str, &str, &str)] = &[
     ("search_index_jobs", "maintain", "derived_artifact_restore"),
     ("recorder_runs", "maintain", "derived_artifact_restore"),
     ("recorder_events", "maintain", "derived_artifact_restore"),
+    ("recorder_links", "maintain", "derived_artifact_restore"),
     ("rch_verify_runs", "maintain", "derived_artifact_restore"),
     ("error_fingerprints", "maintain", "derived_artifact_restore"),
     ("error_repair_links", "maintain", "derived_artifact_restore"),

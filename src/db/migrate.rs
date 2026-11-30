@@ -457,7 +457,9 @@ enum CopyScope {
     MemoryLinks,
     ArtifactLinks,
     RationaleTraceLinks,
+    RecorderRunsWithLinks,
     RecorderEvents,
+    RecorderEventsWithLinks,
     Skip,
 }
 
@@ -745,7 +747,8 @@ fn workspace_row_counts_with_excluded_audit_id(
     let mut counts = BTreeMap::new();
     for table in ordered_count_tables(tables) {
         let source_columns = table_columns(conn, &table)?;
-        let scope = copy_scope_for_table(&table, &source_columns);
+        let scope =
+            copy_scope_for_table(&table, &source_columns, tables.contains("recorder_links"));
         if scope == CopyScope::Skip {
             continue;
         }
@@ -938,7 +941,11 @@ fn copy_table_for_workspace(
     }
     let source_columns = table_columns_db(target, table, Some("source"))?;
     let target_columns = table_columns_db(target, table, None)?;
-    let scope = copy_scope_for_table(table, &source_columns);
+    let scope = copy_scope_for_table(
+        table,
+        &source_columns,
+        source_tables.contains("recorder_links"),
+    );
     if scope == CopyScope::Skip {
         return Ok(());
     }
@@ -1327,6 +1334,7 @@ fn ordered_copy_tables(
         "rationale_trace_links",
         "recorder_runs",
         "recorder_events",
+        "recorder_links",
         "certificates",
         "trust_quarantine",
         "learning_observations",
@@ -1360,7 +1368,7 @@ fn ordered_copy_tables(
     ordered
 }
 
-fn copy_scope_for_table(table: &str, columns: &[String]) -> CopyScope {
+fn copy_scope_for_table(table: &str, columns: &[String], has_recorder_links: bool) -> CopyScope {
     match table {
         "ee_schema_migrations" | "ee_advisory_locks" => CopyScope::Skip,
         "workspaces" => CopyScope::WorkspaceRegistry,
@@ -1377,6 +1385,8 @@ fn copy_scope_for_table(table: &str, columns: &[String]) -> CopyScope {
         "memory_links" => CopyScope::MemoryLinks,
         "artifact_links" => CopyScope::ArtifactLinks,
         "rationale_trace_links" => CopyScope::RationaleTraceLinks,
+        "recorder_runs" if has_recorder_links => CopyScope::RecorderRunsWithLinks,
+        "recorder_events" if has_recorder_links => CopyScope::RecorderEventsWithLinks,
         "recorder_events" => CopyScope::RecorderEvents,
         _ if columns.iter().any(|column| column == "workspace_id") => CopyScope::WorkspaceColumn,
         _ => CopyScope::Skip,
@@ -1395,6 +1405,7 @@ fn workspace_predicate(
     let artifacts = table_ref(schema, "artifacts");
     let traces = table_ref(schema, "rationale_traces");
     let recorder_runs = table_ref(schema, "recorder_runs");
+    let recorder_links = table_ref(schema, "recorder_links");
     match scope {
         CopyScope::WorkspaceRegistry => Some(format!("row.\"id\" = {workspace}")),
         CopyScope::WorkspaceColumn => Some(format!("row.\"workspace_id\" = {workspace}")),
@@ -1427,6 +1438,12 @@ fn workspace_predicate(
         )),
         CopyScope::RationaleTraceLinks => Some(format!(
             "EXISTS (SELECT 1 FROM {traces} AS t WHERE t.\"trace_id\" = row.\"trace_id\" AND t.\"workspace_id\" = {workspace})"
+        )),
+        CopyScope::RecorderRunsWithLinks => Some(format!(
+            "row.\"workspace_id\" = {workspace} OR (row.\"workspace_id\" IS NULL AND EXISTS (SELECT 1 FROM {recorder_links} AS l WHERE l.\"run_id\" = row.\"run_id\" AND l.\"workspace_id\" = {workspace}))"
+        )),
+        CopyScope::RecorderEventsWithLinks => Some(format!(
+            "EXISTS (SELECT 1 FROM {recorder_runs} AS r WHERE r.\"run_id\" = row.\"run_id\" AND (r.\"workspace_id\" = {workspace} OR (r.\"workspace_id\" IS NULL AND EXISTS (SELECT 1 FROM {recorder_links} AS l WHERE l.\"run_id\" = r.\"run_id\" AND l.\"workspace_id\" = {workspace}))))"
         )),
         CopyScope::RecorderEvents => Some(format!(
             "EXISTS (SELECT 1 FROM {recorder_runs} AS r WHERE r.\"run_id\" = row.\"run_id\" AND r.\"workspace_id\" = {workspace})"
@@ -1841,6 +1858,7 @@ mod tests {
         let source = DbConnection::open_file(&source_path).map_err(|error| error.to_string())?;
         apply_schema_migrations_deterministically(&source).map_err(|error| error.to_string())?;
         seed_two_workspace_source(&source)?;
+        seed_recorder_link_fanout(&source)?;
         let surface = crate::models::CreateMemoryAnchorInput::from_stored_code_surface(
             MEM_A,
             crate::models::MemoryAnchorKind::Path,
@@ -1916,6 +1934,38 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let shard_b = DbConnection::open_file(shard_root.join(format!("{WSP_B}.db")))
             .map_err(|error| error.to_string())?;
+        for (shard, workspace, own_run, foreign_run) in [
+            (&shard_a, WSP_A, "run-a", "run-b"),
+            (&shard_b, WSP_B, "run-b", "run-a"),
+        ] {
+            let runs = shard
+                .list_recorder_runs_for_recovery(workspace)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(runs.len(), 2, "own run and explicitly linked unscoped run");
+            assert!(runs.iter().any(|run| run.run_id == own_run));
+            assert!(
+                runs.iter()
+                    .any(|run| run.run_id == "run-shared" && run.workspace_id.is_none())
+            );
+            assert!(
+                !runs
+                    .iter()
+                    .any(|run| run.run_id == foreign_run || run.run_id == "run-unrelated")
+            );
+            let links = shard
+                .list_recorder_links_for_recovery(workspace)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(links.len(), 2);
+            assert!(links.iter().all(|link| link.workspace_id == workspace));
+            assert_eq!(
+                scalar_count(shard, "SELECT COUNT(*) FROM recorder_events")?,
+                2
+            );
+            assert_eq!(
+                scalar_count(shard, "SELECT COUNT(*) FROM recorder_links")?,
+                2
+            );
+        }
         assert_eq!(
             scalar_count(&shard_a, "SELECT COUNT(*) FROM workspaces")?,
             1
@@ -2073,6 +2123,72 @@ mod tests {
                 0,
                 "failed verification committed rows in {table}"
             );
+        }
+        Ok(())
+    }
+
+    fn seed_recorder_link_fanout(conn: &DbConnection) -> TestResult {
+        for (run_id, workspace_id) in [
+            ("run-a", Some(WSP_A)),
+            ("run-b", Some(WSP_B)),
+            ("run-shared", None),
+            ("run-unrelated", None),
+        ] {
+            conn.insert_recorder_run(
+                run_id,
+                &crate::db::CreateRecorderRunInput {
+                    workspace_id: workspace_id.map(str::to_owned),
+                    agent_id: "agent-fixture".to_owned(),
+                    session_id: None,
+                    source_type: "synthetic".to_owned(),
+                    source_id: None,
+                    status: "completed".to_owned(),
+                    started_at: "2026-11-30T00:00:00Z".to_owned(),
+                    ended_at: Some("2026-11-30T00:01:00Z".to_owned()),
+                    event_count: 1,
+                    redacted_count: 0,
+                    payload_bytes: 0,
+                    chain_complete: true,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            conn.insert_recorder_event(
+                &format!("evt-{run_id}"),
+                &crate::db::CreateRecorderEventInput {
+                    run_id: run_id.to_owned(),
+                    sequence: 1,
+                    event_type: "tool_result".to_owned(),
+                    timestamp: "2026-11-30T00:00:30Z".to_owned(),
+                    payload_hash: None,
+                    payload_bytes: 0,
+                    redaction_status: "clean".to_owned(),
+                    redacted_bytes: 0,
+                    previous_event_hash: None,
+                    event_hash: HASH_A.to_owned(),
+                    chain_status: "root".to_owned(),
+                    source_span_id: None,
+                    source_line_start: None,
+                    source_line_end: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        for (workspace, run, pack) in [
+            (WSP_A, "run-a", PACK_A),
+            (WSP_B, "run-b", PACK_B),
+            (WSP_A, "run-shared", PACK_A),
+            (WSP_B, "run-shared", PACK_B),
+        ] {
+            conn.insert_recorder_link(&crate::db::StoredRecorderLink {
+                link_id: format!("rlink-{workspace}-{run}"),
+                workspace_id: workspace.to_owned(),
+                run_id: run.to_owned(),
+                link_type: "context_pack".to_owned(),
+                artifact_id: pack.to_owned(),
+                metadata: None,
+                created_at: "2026-11-30T00:02:00Z".to_owned(),
+            })
+            .map_err(|error| error.to_string())?;
         }
         Ok(())
     }
