@@ -693,7 +693,7 @@ fn remember_accepts_sec_identifiers_preserves_pii_refusal_and_loads_user_allow_r
 
     fs::write(
         user_config_dir.join("config.toml"),
-        "[policy.secret_detector]\nallow_regex = ['(']\n",
+        "[policy.secret_detector]\nallow_regex = ['private-pattern-sentinel(']\n",
     )
     .map_err(|error| error.to_string())?;
     let malformed = run_ee_with_home(
@@ -727,7 +727,9 @@ fn remember_accepts_sec_identifiers_preserves_pii_refusal_and_loads_user_allow_r
     ensure(
         malformed_message.contains("policy.secret_detector.allow_regex")
             && malformed_message.contains("invalid value")
-            && malformed_message.contains("valid regex"),
+            && malformed_message.contains("valid regex")
+            && !String::from_utf8_lossy(&malformed.stdout).contains("private-pattern-sentinel")
+            && !String::from_utf8_lossy(&malformed.stderr).contains("private-pattern-sentinel"),
         format!("malformed allow_regex error must name the key and regex defect: {malformed_json}"),
     )
 }

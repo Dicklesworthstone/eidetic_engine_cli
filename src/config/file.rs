@@ -3132,7 +3132,7 @@ fn optional_regex_array_path(
             key: key_path_name(sections, key),
             value: pattern.clone(),
             // regex::Error includes the entire pattern, which may be private.
-            message: "expected a valid regular expression".to_string(),
+            message: "expected a valid regex".to_string(),
         })?;
     }
     Ok(Some(patterns))
@@ -5182,7 +5182,7 @@ requires_consent = true
         let diagnostic = error.to_string();
         ensure(
             diagnostic.contains("policy.secret_detector.allow_regex")
-                && diagnostic.contains("regular expression")
+                && diagnostic.contains("valid regex")
                 && !diagnostic.contains("private-literal"),
             "invalid regex diagnostic must identify the key without disclosing the pattern",
         )?;
