@@ -1279,6 +1279,7 @@ pub(crate) const DRY_RUN_CAPABLE: &[&str] = &[
     "rationale attach",
     "recorder event",
     "recorder finish",
+    "recorder link add",
     "recorder start",
     "reflect ingest",
     "reflect propose",
@@ -1904,6 +1905,10 @@ impl EffectManifest {
             CommandEffect::read_only_db(
                 "recorder events list",
                 "List persisted recorder events without mutation",
+            ),
+            CommandEffect::read_only_db(
+                "recorder links list",
+                "List persisted recorder associations in the selected workspace without mutation",
             ),
             CommandEffect::read_only(
                 "recorder flight replay",
@@ -3455,6 +3460,11 @@ impl EffectManifest {
                 "generated recorder run id",
                 "recorder run store",
                 "Persist a recorder run start row",
+            ),
+            CommandEffect::durable_write(
+                "recorder link add",
+                vec!["recorder_links", "audit_log"],
+                "Attach an existing artifact to a recorder run with an immutable audited receipt",
             ),
             CommandEffect::durable_state_write(
                 "recorder event",

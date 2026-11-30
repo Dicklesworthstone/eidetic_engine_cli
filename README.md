@@ -708,6 +708,25 @@ Current top-level groups:
 | `ee preflight check --cmd "<shell command>" --json` | Retrieve advisory risk, failure, and anti-pattern memory for a command; never block execution |
 | `ee verify proofs --json` | Check committed Lean4 and TLA+ proof artifacts |
 
+### Persisted recorder associations
+
+Connect a recorded run to an existing context pack, preflight run, accepted
+outcome (`fb_` ID), tripwire, or task episode in the selected workspace:
+
+```bash
+ee recorder link add <run-id> --type context_pack --artifact-id <pack-id> --json
+ee recorder links list --run-id <run-id> --limit 100 --json
+ee recorder links list --type context_pack --artifact-id <pack-id> --json
+```
+
+Each new association and its audit commit together. Repeating the same request
+returns the original receipt with `replayed: true`; conflicting metadata is
+rejected. Optional `--metadata` accepts JSON and is redacted before storage.
+`--dry-run` produces a deterministic preview without opening or migrating a
+store, so it does not confirm that the target exists. Persisted writes validate
+both identities and workspace ownership. Associations preserve recorder event
+chains and survive authenticated backup, restore, and workspace shard migration.
+
 ### Deferred index publication for individual memories
 
 Use `--defer-index` when a capture should commit its source memory and durable

@@ -270,12 +270,12 @@ pub use recorder::{
     ParseRationaleTraceVisibilityError, ParseRecorderEventTypeError, ParseRecorderRunStatusError,
     ParseRedactionStatusError, PayloadContentType, RATIONALE_TRACE_SCHEMA_V1,
     RECORDER_EVENT_SCHEMA_V1, RECORDER_IMPORT_PLAN_SCHEMA_V1, RECORDER_IMPORT_RESULT_SCHEMA_V1,
-    RECORDER_PAYLOAD_SCHEMA_V1, RECORDER_RUN_SCHEMA_V1, RECORDER_SCHEMA_CATALOG_V1,
-    REDACTION_STATUS_SCHEMA_V1, RationaleTrace, RationaleTraceKind, RationaleTracePosture,
-    RationaleTraceValidationError, RationaleTraceValidationErrorKind, RationaleTraceVisibility,
-    RecorderEvent, RecorderEventChainStatus, RecorderEventType, RecorderFieldSchema,
-    RecorderObjectSchema, RecorderPayload, RecorderRunMeta, RecorderRunStatus, RedactionStatus,
-    RedactionStatusSnapshot, recorder_schema_catalog_json, recorder_schemas,
+    RECORDER_LINKS_SCHEMA_V2, RECORDER_PAYLOAD_SCHEMA_V1, RECORDER_RUN_SCHEMA_V1,
+    RECORDER_SCHEMA_CATALOG_V1, REDACTION_STATUS_SCHEMA_V1, RationaleTrace, RationaleTraceKind,
+    RationaleTracePosture, RationaleTraceValidationError, RationaleTraceValidationErrorKind,
+    RationaleTraceVisibility, RecorderEvent, RecorderEventChainStatus, RecorderEventType,
+    RecorderFieldSchema, RecorderObjectSchema, RecorderPayload, RecorderRunMeta, RecorderRunStatus,
+    RedactionStatus, RedactionStatusSnapshot, recorder_schema_catalog_json, recorder_schemas,
     validate_rationale_summary,
 };
 pub use regression_causality::{

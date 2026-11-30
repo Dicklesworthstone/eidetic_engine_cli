@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ee:schema:recorder-links:v2",
+  "title": "Recorder associations",
+  "description": "Workspace-scoped recorder links, stored independently of immutable recorder event chains. Metadata is canonical redacted JSON encoded as a string. A dry-run validates only the request; an executed write validates persisted endpoint ownership.",
+  "type": "object",
+  "required": ["schema", "command"],
+  "properties": {
+    "schema": {"const": "ee.recorder.links.v2"},
+    "command": {"enum": ["recorder link add", "recorder links list"]},
+    "link": {"$ref": "#/$defs/link"},
+    "dryRun": {"type": "boolean"},
+    "replayed": {"type": "boolean"},
+    "links": {"type": "array", "items": {"$ref": "#/$defs/link"}},
+    "totalCount": {"type": "integer", "minimum": 0}
+  },
+  "oneOf": [
+    {
+      "properties": {"command": {"const": "recorder link add"}},
+      "required": ["link", "dryRun", "replayed"]
+    },
+    {
+      "properties": {"command": {"const": "recorder links list"}},
+      "required": ["links", "totalCount"]
+    }
+  ],
+  "additionalProperties": false,
+  "$defs": {
+    "link": {
+      "type": "object",
+      "required": ["linkId", "runId", "linkType", "artifactId", "createdAt"],
+      "properties": {
+        "linkId": {"type": "string", "pattern": "^link_[a-f0-9]{64}$"},
+        "runId": {"type": "string", "pattern": "^run_[A-Za-z0-9_-]+$"},
+        "linkType": {"enum": ["context_pack", "preflight_run", "outcome", "tripwire", "task_episode"]},
+        "artifactId": {"type": "string", "minLength": 1, "maxLength": 128},
+        "createdAt": {"type": "string", "format": "date-time"},
+        "metadata": {"type": "string", "contentMediaType": "application/json"}
+      },
+      "additionalProperties": false
+    }
+  }
+}

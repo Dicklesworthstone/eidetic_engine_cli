@@ -342,7 +342,7 @@ pub const PREFLIGHT_SCHEMAS: &[SchemaEntry] = &[
     ),
     SchemaEntry::new(
         "recorder_links",
-        "ee.recorder.links.v1",
+        "ee.recorder.links.v2",
         SchemaCategory::Recorder,
     ),
     SchemaEntry::new(

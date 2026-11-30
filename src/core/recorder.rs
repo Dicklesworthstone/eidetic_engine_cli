@@ -1786,8 +1786,9 @@ fn recorder_event_summary_from_stored(
 // EE-403: Recorder Run Links
 // ============================================================================
 
-/// Schema for recorder links response.
-pub const RECORDER_LINKS_SCHEMA_V1: &str = "ee.recorder.links.v1";
+pub use crate::models::RECORDER_LINKS_SCHEMA_V2;
+
+const RECORDER_LINK_AUDIT_ACTION: &str = "recorder.link.add";
 
 /// Type of artifact linked to a recorder run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1815,6 +1816,23 @@ impl RecorderLinkType {
 impl std::fmt::Display for RecorderLinkType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
+    }
+}
+
+impl FromStr for RecorderLinkType {
+    type Err = crate::models::DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().replace('-', "_").to_ascii_lowercase().as_str() {
+            "context_pack" => Ok(Self::ContextPack),
+            "preflight_run" => Ok(Self::PreflightRun),
+            "outcome" => Ok(Self::Outcome),
+            "tripwire" => Ok(Self::Tripwire),
+            "task_episode" => Ok(Self::TaskEpisode),
+            _ => Err(recorder_link_usage(
+                "Link type must be context_pack, preflight_run, outcome, tripwire, or task_episode.",
+            )),
+        }
     }
 }
 
@@ -1865,6 +1883,7 @@ pub struct RecorderLinkAddReport {
     pub schema: &'static str,
     pub link: RecorderLink,
     pub dry_run: bool,
+    pub replayed: bool,
 }
 
 impl RecorderLinkAddReport {
@@ -1876,6 +1895,7 @@ impl RecorderLinkAddReport {
             "command": "recorder link add",
             "link": self.link.to_json(),
             "dryRun": self.dry_run,
+            "replayed": self.replayed,
         })
     }
 
@@ -1885,6 +1905,8 @@ impl RecorderLinkAddReport {
         let mut out = String::with_capacity(256);
         if self.dry_run {
             out.push_str("Recorder Link [DRY RUN]\n");
+        } else if self.replayed {
+            out.push_str("Recorder Link Already Recorded\n");
         } else {
             out.push_str("Recorder Link Added\n");
         }
@@ -1898,29 +1920,296 @@ impl RecorderLinkAddReport {
     }
 }
 
-/// Plan a link between a recorder run and an artifact.
-///
-/// Durable recorder link writes are not wired yet, so this report is always
-/// marked as dry-run even if the caller requests mutation.
-#[must_use]
-pub fn add_link(options: &RecorderLinkAddOptions) -> RecorderLinkAddReport {
-    let timestamp = chrono::Utc::now().to_rfc3339();
-    let link_id = format!("link_{}", uuid::Uuid::now_v7());
-
-    let link = RecorderLink {
-        link_id,
-        run_id: options.run_id.clone(),
-        link_type: options.link_type,
-        artifact_id: options.artifact_id.clone(),
-        created_at: timestamp,
-        metadata: options.metadata.clone(),
-    };
-
-    RecorderLinkAddReport {
-        schema: RECORDER_LINKS_SCHEMA_V1,
-        link,
+/// Validate and redact a deterministic, store-free association preview.
+/// Target existence and ownership are checked only by the persisted write.
+pub fn plan_recorder_link(
+    options: &RecorderLinkAddOptions,
+) -> Result<RecorderLinkAddReport, crate::models::DomainError> {
+    validate_run_id_token(&options.run_id).map_err(|_| {
+        recorder_link_usage(
+            "Pass a recorder run ID returned by `ee recorder start` or `ee recorder import`.",
+        )
+    })?;
+    validate_recorder_artifact_id(options.link_type, &options.artifact_id)?;
+    Ok(RecorderLinkAddReport {
+        schema: RECORDER_LINKS_SCHEMA_V2,
+        link: RecorderLink {
+            link_id: recorder_link_id(None, options),
+            run_id: options.run_id.clone(),
+            link_type: options.link_type,
+            artifact_id: options.artifact_id.clone(),
+            created_at: DRY_RUN_TIMESTAMP.to_owned(),
+            metadata: canonical_recorder_link_metadata(options.metadata.as_deref())?,
+        },
         dry_run: true,
+        replayed: false,
+    })
+}
+
+/// Persist a scoped association and audit atomically without changing the run's
+/// immutable event chain. Exact replays retain the original ID and timestamp;
+/// conflicting metadata must be resolved explicitly rather than overwritten.
+pub fn add_link(
+    connection: &crate::db::DbConnection,
+    workspace_id: &str,
+    options: &RecorderLinkAddOptions,
+) -> Result<RecorderLinkAddReport, crate::models::DomainError> {
+    let plan = plan_recorder_link(options)?;
+    if options.dry_run {
+        return Ok(plan);
     }
+    connection
+        .with_transaction_error(|| -> Result<_, RecorderLinkTransactionError> {
+            validate_recorder_link_targets(connection, workspace_id, options)?;
+            if let Some(stored) = connection.get_recorder_link(
+                workspace_id,
+                &options.run_id,
+                options.link_type.as_str(),
+                &options.artifact_id,
+            )? {
+                if stored.metadata != plan.link.metadata {
+                    return Err(recorder_link_usage(
+                        "This recorder association already exists with different metadata. List its receipt and replay the original metadata; existing links are immutable.",
+                    ).into());
+                }
+                return Ok(RecorderLinkAddReport {
+                    schema: RECORDER_LINKS_SCHEMA_V2,
+                    link: recorder_link_from_stored(stored)?,
+                    dry_run: false,
+                    replayed: true,
+                });
+            }
+
+            let stored = crate::db::StoredRecorderLink {
+                link_id: recorder_link_id(Some(workspace_id), options),
+                workspace_id: workspace_id.to_owned(),
+                run_id: options.run_id.clone(),
+                link_type: options.link_type.as_str().to_owned(),
+                artifact_id: options.artifact_id.clone(),
+                metadata: plan.link.metadata.clone(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            };
+            connection.insert_recorder_link(&stored)?;
+            connection.insert_audit(
+                &crate::db::generate_audit_id(),
+                &crate::db::CreateAuditInput {
+                    workspace_id: Some(workspace_id.to_owned()),
+                    actor: None,
+                    action: RECORDER_LINK_AUDIT_ACTION.to_owned(),
+                    target_type: Some("recorder_link".to_owned()),
+                    target_id: Some(stored.link_id.clone()),
+                    details: Some(json!({
+                        "runId": stored.run_id,
+                        "linkType": stored.link_type,
+                        "artifactId": stored.artifact_id,
+                    }).to_string()),
+                },
+            )?;
+            Ok(RecorderLinkAddReport {
+                schema: RECORDER_LINKS_SCHEMA_V2,
+                link: recorder_link_from_stored(stored)?,
+                dry_run: false,
+                replayed: false,
+            })
+        })
+        .map_err(|error| error.0)
+}
+
+struct RecorderLinkTransactionError(crate::models::DomainError);
+
+impl From<crate::db::DbError> for RecorderLinkTransactionError {
+    fn from(error: crate::db::DbError) -> Self {
+        Self(recorder_link_storage(error))
+    }
+}
+
+impl From<crate::models::DomainError> for RecorderLinkTransactionError {
+    fn from(error: crate::models::DomainError) -> Self {
+        Self(error)
+    }
+}
+
+fn recorder_link_usage(message: &str) -> crate::models::DomainError {
+    crate::models::DomainError::Usage {
+        message: message.to_owned(),
+        repair: Some("Use `ee recorder link add --help` or inspect existing associations with `ee recorder links list --json`.".to_owned()),
+    }
+}
+
+fn recorder_link_storage(error: impl std::fmt::Display) -> crate::models::DomainError {
+    crate::models::DomainError::Storage {
+        message: format!("Failed to access recorder links: {error}"),
+        repair: Some("ee doctor --json".to_owned()),
+    }
+}
+
+fn recorder_link_id(workspace_id: Option<&str>, options: &RecorderLinkAddOptions) -> String {
+    let identity = json!([
+        workspace_id,
+        options.run_id,
+        options.link_type.as_str(),
+        options.artifact_id
+    ]);
+    format!(
+        "link_{}",
+        blake3::hash(identity.to_string().as_bytes()).to_hex()
+    )
+}
+
+fn validate_recorder_artifact_id(
+    link_type: RecorderLinkType,
+    artifact_id: &str,
+) -> Result<(), crate::models::DomainError> {
+    let prefix = match link_type {
+        RecorderLinkType::ContextPack => "pack_",
+        RecorderLinkType::PreflightRun => "pf_",
+        RecorderLinkType::Outcome => "fb_",
+        RecorderLinkType::Tripwire => "tw_",
+        RecorderLinkType::TaskEpisode => "ep_",
+    };
+    if !artifact_id.starts_with(prefix)
+        || artifact_id.len() <= prefix.len()
+        || artifact_id.len() > 128
+        || !artifact_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(recorder_link_usage(
+            "Artifact ID must identify a persisted artifact of the requested type; paths and arbitrary text are not accepted.",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_recorder_link_metadata(
+    metadata: Option<&str>,
+) -> Result<Option<String>, crate::models::DomainError> {
+    let Some(metadata) = metadata else {
+        return Ok(None);
+    };
+    if metadata.len() > DEFAULT_MAX_RECORDER_PAYLOAD_BYTES {
+        return Err(recorder_link_usage(
+            "Recorder link metadata must not exceed 65536 bytes.",
+        ));
+    }
+    let mut value: JsonValue = serde_json::from_str(metadata)
+        .map_err(|_| recorder_link_usage("Recorder link metadata must be valid JSON."))?;
+    redact_recorder_metadata_paths(&mut value)?;
+    value.sort_all_objects();
+    let redacted = crate::policy::screen_external_text_for_ingestion(&value.to_string()).content;
+    let mut value: JsonValue = serde_json::from_str(&redacted).map_err(|_| {
+        recorder_link_usage("Recorder link metadata could not be redacted safely; remove sensitive values and retry.")
+    })?;
+    value.sort_all_objects();
+    Ok(Some(value.to_string()))
+}
+
+fn redact_recorder_metadata_paths(value: &mut JsonValue) -> Result<(), crate::models::DomainError> {
+    match value {
+        JsonValue::String(text) => *text = redact_recorder_source_path_segments(text),
+        JsonValue::Array(values) => {
+            for value in values {
+                redact_recorder_metadata_paths(value)?;
+            }
+        }
+        JsonValue::Object(values) => {
+            for (key, value) in values {
+                if redact_recorder_source_ref(key) != *key {
+                    return Err(recorder_link_usage(
+                        "Recorder link metadata keys must not contain private paths or credentials.",
+                    ));
+                }
+                redact_recorder_metadata_paths(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_recorder_link_targets(
+    connection: &crate::db::DbConnection,
+    workspace_id: &str,
+    options: &RecorderLinkAddOptions,
+) -> Result<(), crate::models::DomainError> {
+    let missing = |resource: &str, id: &str| {
+        crate::models::DomainError::NotFound {
+        resource: resource.to_owned(),
+        id: id.to_owned(),
+        repair: Some("Select an existing recorder run and artifact in the addressed workspace before linking them.".to_owned()),
+    }
+    };
+    connection
+        .get_recorder_run(&options.run_id)
+        .map_err(recorder_link_storage)?
+        .filter(|run| {
+            run.workspace_id
+                .as_deref()
+                .is_none_or(|owner| owner == workspace_id)
+        })
+        .ok_or_else(|| missing("recorder run", &options.run_id))?;
+    let target_workspace = match options.link_type {
+        RecorderLinkType::ContextPack => connection
+            .get_pack_record(&options.artifact_id)
+            .map_err(recorder_link_storage)?
+            .map(|row| Some(row.workspace_id)),
+        RecorderLinkType::Outcome => connection
+            .get_feedback_event(&options.artifact_id)
+            .map_err(recorder_link_storage)?
+            .map(|row| Some(row.workspace_id)),
+        RecorderLinkType::Tripwire => connection
+            .get_tripwire(&options.artifact_id)
+            .map_err(recorder_link_storage)?
+            .map(|row| Some(row.workspace_id)),
+        RecorderLinkType::TaskEpisode => connection
+            .get_task_episode(&options.artifact_id)
+            .map_err(recorder_link_storage)?
+            .map(|row| row.workspace_id),
+        RecorderLinkType::PreflightRun => {
+            let workspace = connection
+                .get_workspace(workspace_id)
+                .map_err(recorder_link_storage)?
+                .ok_or_else(|| missing("workspace", workspace_id))?;
+            let workspace_path =
+                std::fs::canonicalize(&workspace.path).map_err(recorder_link_storage)?;
+            crate::core::preflight::show_preflight(&crate::core::preflight::ShowOptions {
+                workspace: workspace_path,
+                run_id: options.artifact_id.clone(),
+                include_brief: false,
+                include_tripwires: false,
+            })?;
+            Some(Some(workspace_id.to_owned()))
+        }
+    };
+    match target_workspace {
+        Some(Some(owner)) if owner == workspace_id => Ok(()),
+        // Unscoped historical task episodes, like unscoped recorder runs, can
+        // be explicitly associated within the caller's selected workspace.
+        Some(None) => Ok(()),
+        _ => Err(missing(options.link_type.as_str(), &options.artifact_id)),
+    }
+}
+
+fn recorder_link_from_stored(
+    stored: crate::db::StoredRecorderLink,
+) -> Result<RecorderLink, crate::models::DomainError> {
+    let link_type = stored
+        .link_type
+        .parse::<RecorderLinkType>()
+        .map_err(|_| recorder_link_storage("stored link has an unknown artifact type"))?;
+    validate_run_id_token(&stored.run_id)
+        .map_err(|_| recorder_link_storage("stored link has an invalid recorder run ID"))?;
+    validate_recorder_artifact_id(link_type, &stored.artifact_id)
+        .map_err(|_| recorder_link_storage("stored link has an invalid artifact ID"))?;
+    Ok(RecorderLink {
+        link_id: stored.link_id,
+        run_id: stored.run_id,
+        link_type,
+        artifact_id: stored.artifact_id,
+        created_at: stored.created_at,
+        metadata: canonical_recorder_link_metadata(stored.metadata.as_deref())
+            .map_err(|_| recorder_link_storage("stored link metadata is invalid"))?,
+    })
 }
 
 /// Options for listing links.
@@ -1974,13 +2263,50 @@ impl RecorderLinksListReport {
     }
 }
 
-/// List links for a recorder run or artifact when no recorder store is wired.
-///
-/// Until callers supply persisted records, this returns an empty result rather
-/// than sample links.
-#[must_use]
-pub fn list_links(options: &RecorderLinksListOptions) -> RecorderLinksListReport {
-    list_links_from_records(options, &[])
+/// List a bounded page and its matching total from one persisted read snapshot.
+/// Existing caller-owned transactions are preserved, and no migration runs.
+pub fn list_links(
+    connection: &crate::db::DbConnection,
+    workspace_id: &str,
+    options: &RecorderLinksListOptions,
+) -> Result<RecorderLinksListReport, crate::models::DomainError> {
+    if options.limit == 0 {
+        return Err(recorder_link_usage(
+            "Recorder links --limit must be greater than zero.",
+        ));
+    }
+    if let Some(run_id) = &options.run_id {
+        validate_run_id_token(run_id)
+            .map_err(|_| recorder_link_usage("Pass a valid --run-id returned by the recorder."))?;
+    }
+    if let (Some(link_type), Some(artifact_id)) = (options.link_type, &options.artifact_id) {
+        validate_recorder_artifact_id(link_type, artifact_id)?;
+    }
+    let (rows, count) = with_recorder_finish_snapshot(connection, true, || {
+        let count = connection.count_recorder_links_filtered(
+            workspace_id,
+            options.run_id.as_deref(),
+            options.link_type.map(RecorderLinkType::as_str),
+            options.artifact_id.as_deref(),
+        )?;
+        let rows = connection.list_recorder_links_filtered(
+            workspace_id,
+            options.run_id.as_deref(),
+            options.link_type.map(RecorderLinkType::as_str),
+            options.artifact_id.as_deref(),
+            options.limit,
+        )?;
+        Ok((rows, count))
+    })
+    .map_err(recorder_link_storage)?;
+    Ok(RecorderLinksListReport {
+        schema: RECORDER_LINKS_SCHEMA_V2,
+        links: rows
+            .into_iter()
+            .map(recorder_link_from_stored)
+            .collect::<Result<_, _>>()?,
+        total_count: u32::try_from(count).unwrap_or(u32::MAX),
+    })
 }
 
 /// List links from caller-supplied persisted link records.
@@ -2014,7 +2340,7 @@ pub fn list_links_from_records(
     filtered.truncate(limit);
 
     RecorderLinksListReport {
-        schema: RECORDER_LINKS_SCHEMA_V1,
+        schema: RECORDER_LINKS_SCHEMA_V2,
         total_count,
         links: filtered,
     }
@@ -3945,8 +4271,8 @@ mod tests {
     #[test]
     fn links_schema_is_stable() -> TestResult {
         ensure(
-            RECORDER_LINKS_SCHEMA_V1,
-            "ee.recorder.links.v1",
+            RECORDER_LINKS_SCHEMA_V2,
+            "ee.recorder.links.v2",
             "links schema",
         )
     }
@@ -3970,7 +4296,7 @@ mod tests {
             dry_run: false,
         };
 
-        let report = add_link(&options);
+        let report = plan_recorder_link(&options).expect("a well-formed association has a preview");
 
         assert!(report.link.link_id.starts_with("link_"));
         assert_eq!(report.link.run_id, "run_test");
@@ -3988,7 +4314,7 @@ mod tests {
             limit: 10,
         };
 
-        let report = list_links(&options);
+        let report = list_links_from_records(&options, &[]);
 
         assert!(report.links.is_empty());
         assert_eq!(report.total_count, 0);
@@ -4146,6 +4472,249 @@ mod tests {
         ensure(stored_events.len(), 2, "stored events count")?;
         ensure(stored_events[0].sequence, 1, "first event sequence")?;
         ensure(stored_events[1].sequence, 2, "second event sequence")
+    }
+
+    fn recorder_link_fixture()
+    -> Result<(crate::db::DbConnection, String, RecorderLinkAddOptions), String> {
+        let connection =
+            crate::db::DbConnection::open_memory().map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let workspace_id = "wsp_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &crate::db::CreateWorkspaceInput {
+                    path: "/fixture/recorder-links".to_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let mut import = executable_recorder_import_options("cass://recorder-link-fixture");
+        import.workspace_id = Some(workspace_id.clone());
+        let run = execute_recorder_import(&import, &connection).map_err(|error| error.message)?;
+        connection.execute_raw("INSERT INTO pack_records (id, workspace_id, query, profile, max_tokens, used_tokens, item_count, omitted_count, pack_hash, created_at) VALUES ('pack_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'wsp_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'recorder fixture', 'compact', 256, 0, 0, 0, 'fixture-pack-hash', '2026-11-30T00:00:00Z')").map_err(|error| error.to_string())?;
+        Ok((
+            connection,
+            workspace_id,
+            RecorderLinkAddOptions {
+                run_id: run.run_id,
+                link_type: RecorderLinkType::ContextPack,
+                artifact_id: "pack_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                metadata: Some(r#"{"b":2,"a":1}"#.to_owned()),
+                dry_run: false,
+            },
+        ))
+    }
+
+    #[test]
+    fn persisted_recorder_links_replay_receipts_without_touching_events_or_audit() -> TestResult {
+        let (connection, workspace_id, mut options) = recorder_link_fixture()?;
+        let before_events = connection
+            .list_recorder_events(&options.run_id)
+            .map_err(|e| e.to_string())?;
+        let first = add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        assert!(!first.dry_run && !first.replayed);
+        assert_eq!(first.link.metadata.as_deref(), Some(r#"{"a":1,"b":2}"#));
+        let before_replay = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        options.metadata = Some(r#"{ "a": 1, "b": 2 }"#.to_owned());
+        let replay = add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        assert!(replay.replayed && !replay.dry_run);
+        assert_eq!(replay.link.to_json(), first.link.to_json());
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before_replay
+        );
+        assert_eq!(
+            connection
+                .list_recorder_events(&options.run_id)
+                .map_err(|e| e.to_string())?,
+            before_events
+        );
+        assert_eq!(
+            connection
+                .list_audit_by_action(RECORDER_LINK_AUDIT_ACTION, None)
+                .map_err(|e| e.to_string())?
+                .len(),
+            1
+        );
+        options.metadata = Some(r#"{"a":2}"#.to_owned());
+        let error = add_link(&connection, &workspace_id, &options)
+            .expect_err("a conflicting receipt must not overwrite an association");
+        assert!(error.message().contains("different metadata"));
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before_replay
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_link_dry_run_redacts_metadata_without_opening_or_mutating_a_store() -> TestResult {
+        let (connection, workspace_id, mut options) = recorder_link_fixture()?;
+        options.dry_run = true;
+        options.run_id = "run_unstored".to_owned();
+        options.metadata = Some(
+            r#"{"path":"/home/private/notes.txt","token":"ghp_abcdefghijklmnopqrstuvwxyz123456"}"#
+                .to_owned(),
+        );
+        let before = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        let planned = plan_recorder_link(&options).map_err(|e| e.message())?;
+        let repeated = add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        assert_eq!(planned.data_json(), repeated.data_json());
+        let output = planned.data_json().to_string();
+        assert!(!output.contains("abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(!output.contains("/home/private/notes.txt"));
+        assert!(planned.dry_run && !planned.replayed);
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before
+        );
+        options.link_type = RecorderLinkType::PreflightRun;
+        options.artifact_id = "pf_../../private".to_owned();
+        assert!(
+            plan_recorder_link(&options).is_err(),
+            "artifact IDs cannot select a filesystem path"
+        );
+        options.artifact_id = "pf_existing".to_owned();
+        options.metadata = Some("{".to_owned());
+        assert!(
+            plan_recorder_link(&options).is_err(),
+            "invalid metadata fails before persistence"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_links_reject_missing_foreign_targets_and_roll_back_audit_failure() -> TestResult {
+        let (connection, workspace_id, options) = recorder_link_fixture()?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        for invalid in [
+            RecorderLinkAddOptions {
+                run_id: "run_missing".to_owned(),
+                ..options.clone()
+            },
+            RecorderLinkAddOptions {
+                artifact_id: "pack_missing".to_owned(),
+                ..options.clone()
+            },
+        ] {
+            let error = add_link(&connection, &workspace_id, &invalid)
+                .expect_err("unknown endpoints must not create a link");
+            assert!(matches!(error, crate::models::DomainError::NotFound { .. }));
+        }
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before
+        );
+        let foreign = "wsp_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+        connection
+            .insert_workspace(
+                foreign,
+                &crate::db::CreateWorkspaceInput {
+                    path: "/fixture/recorder-foreign".to_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let before_foreign = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        let foreign_error = add_link(&connection, foreign, &options)
+            .expect_err("a scoped run belongs to its own workspace");
+        assert!(matches!(
+            foreign_error,
+            crate::models::DomainError::NotFound { .. }
+        ));
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before_foreign
+        );
+        connection.execute_raw("CREATE TRIGGER reject_recorder_link_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'recorder.link.add' BEGIN SELECT RAISE(ABORT, 'recorder link audit rejected'); END;").map_err(|e| e.to_string())?;
+        let error = add_link(&connection, &workspace_id, &options)
+            .expect_err("audit failure must reject the whole link transaction");
+        assert!(error.message().contains("recorder link audit rejected"));
+        assert_eq!(
+            connection
+                .count_table_rows("recorder_links")
+                .map_err(|e| e.to_string())?,
+            0
+        );
+        assert_eq!(
+            connection
+                .list_audit_by_action(RECORDER_LINK_AUDIT_ACTION, None)
+                .map_err(|e| e.to_string())?
+                .len(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_link_lists_count_before_limit_and_preserve_caller_snapshot() -> TestResult {
+        let (connection, workspace_id, mut options) = recorder_link_fixture()?;
+        add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        connection.execute_raw("INSERT INTO pack_records (id, workspace_id, query, profile, max_tokens, used_tokens, item_count, omitted_count, pack_hash, created_at) VALUES ('pack_bbbbbbbbbbbbbbbbbbbbbbbbbb', 'wsp_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'second recorder fixture', 'compact', 256, 0, 0, 0, 'fixture-second-pack', '2026-11-30T00:00:01Z')").map_err(|e| e.to_string())?;
+        options.artifact_id = "pack_bbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+        add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        let filter = RecorderLinksListOptions {
+            run_id: Some(options.run_id.clone()),
+            link_type: Some(RecorderLinkType::ContextPack),
+            artifact_id: None,
+            limit: 1,
+        };
+        connection
+            .begin_read_snapshot()
+            .map_err(|e| e.to_string())?;
+        let listed = list_links(&connection, &workspace_id, &filter).map_err(|e| e.message())?;
+        assert_eq!(listed.total_count, 2);
+        assert_eq!(listed.links.len(), 1);
+        assert!(
+            connection.begin_read_snapshot().is_err(),
+            "listing must leave the caller's snapshot open"
+        );
+        connection
+            .rollback_read_snapshot()
+            .map_err(|e| e.to_string())?;
+        let exact = list_links(
+            &connection,
+            &workspace_id,
+            &RecorderLinksListOptions {
+                artifact_id: Some(options.artifact_id),
+                ..filter.clone()
+            },
+        )
+        .map_err(|e| e.message())?;
+        assert_eq!(exact.total_count, 1);
+        assert_eq!(exact.links.len(), 1);
+        let foreign = list_links(&connection, "wsp_bbbbbbbbbbbbbbbbbbbbbbbbbb", &filter)
+            .map_err(|e| e.message())?;
+        assert_eq!(foreign.total_count, 0);
+        assert!(foreign.links.is_empty());
+        assert!(
+            list_links(
+                &connection,
+                &workspace_id,
+                &RecorderLinksListOptions { limit: 0, ..filter }
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     fn executable_recorder_import_options(source_id: &str) -> RecorderImportOptions {

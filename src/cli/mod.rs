@@ -9056,6 +9056,77 @@ pub enum RecorderCommand {
     /// Query recorded events from the event store.
     #[command(subcommand)]
     Events(RecorderEventsCommand),
+    /// Attach persisted artifacts to a recorder run with an audited receipt.
+    #[command(subcommand)]
+    Link(RecorderLinkCommand),
+    /// Inspect persisted recorder-to-artifact associations.
+    #[command(subcommand)]
+    Links(RecorderLinksCommand),
+}
+
+/// Subcommands for `ee recorder link`.
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum RecorderLinkCommand {
+    /// Add an immutable association, or replay its original receipt.
+    Add(RecorderLinkAddArgs),
+}
+
+/// Subcommands for `ee recorder links`.
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum RecorderLinksCommand {
+    /// List associations within the selected workspace.
+    List(RecorderLinksListArgs),
+}
+
+/// Arguments for `ee recorder link add`.
+#[derive(Clone, Debug, Eq, Parser, PartialEq)]
+pub struct RecorderLinkAddArgs {
+    /// Existing recorder run ID.
+    pub run_id: String,
+
+    /// Artifact type: context_pack, preflight_run, outcome, tripwire, task_episode.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub link_type: String,
+
+    /// Existing artifact ID (an outcome uses its accepted fb_ feedback ID).
+    #[arg(long, value_name = "ID")]
+    pub artifact_id: String,
+
+    /// Optional JSON metadata, redacted and canonicalized before storage.
+    #[arg(long, value_name = "JSON")]
+    pub metadata: Option<String>,
+
+    /// Preview without opening a store or validating target existence.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Optional explicit database path.
+    #[arg(long)]
+    pub database: Option<PathBuf>,
+}
+
+/// Arguments for `ee recorder links list`.
+#[derive(Clone, Debug, Eq, Parser, PartialEq)]
+pub struct RecorderLinksListArgs {
+    /// Filter by recorder run ID.
+    #[arg(long, value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
+    /// Filter by artifact type.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub link_type: Option<String>,
+
+    /// Filter by artifact ID.
+    #[arg(long, value_name = "ID")]
+    pub artifact_id: Option<String>,
+
+    /// Maximum returned associations; totalCount includes all matching rows.
+    #[arg(long, default_value_t = 100)]
+    pub limit: u32,
+
+    /// Optional explicit database path.
+    #[arg(long)]
+    pub database: Option<PathBuf>,
 }
 
 /// Subcommands for `ee recorder flight`.
@@ -15797,6 +15868,12 @@ where
         }
         Some(Command::Recorder(RecorderCommand::Events(RecorderEventsCommand::List(ref args)))) => {
             handle_recorder_events_list(&cli, args, stdout, stderr)
+        }
+        Some(Command::Recorder(RecorderCommand::Link(RecorderLinkCommand::Add(ref args)))) => {
+            handle_recorder_link_add(&cli, args, stdout, stderr)
+        }
+        Some(Command::Recorder(RecorderCommand::Links(RecorderLinksCommand::List(ref args)))) => {
+            handle_recorder_links_list(&cli, args, stdout, stderr)
         }
         Some(Command::Rationale(RationaleCommand::Attach(ref args))) => {
             handle_rationale_attach(&cli, args, stdout, stderr)
@@ -31959,6 +32036,100 @@ where
                 "degraded": top_level_degraded_from_data(&data),
             });
             write_stdout(stdout, &(json.to_string() + "\n"))
+        }
+    }
+}
+
+fn handle_recorder_link_add<W: Write, E: Write>(
+    cli: &Cli,
+    args: &RecorderLinkAddArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode {
+    let link_type = match args.link_type.parse() {
+        Ok(link_type) => link_type,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let options = crate::core::recorder::RecorderLinkAddOptions {
+        run_id: args.run_id.clone(),
+        link_type,
+        artifact_id: args.artifact_id.clone(),
+        metadata: args.metadata.clone(),
+        dry_run: args.dry_run,
+    };
+    // Validation precedes opening a writer; dry-run stays usable without init.
+    let plan = match crate::core::recorder::plan_recorder_link(&options) {
+        Ok(plan) => plan,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let report = if args.dry_run {
+        plan
+    } else {
+        let (connection, workspace_id, _) =
+            match open_workspace_database_for_write(cli, args.database.as_deref()) {
+                Ok(opened) => opened,
+                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+            };
+        match crate::core::recorder::add_link(&connection, &workspace_id, &options) {
+            Ok(report) => report,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        }
+    };
+    write_recorder_links_response(cli, &report.data_json(), &report.human_summary(), stdout)
+}
+
+fn handle_recorder_links_list<W: Write, E: Write>(
+    cli: &Cli,
+    args: &RecorderLinksListArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode {
+    let link_type = match args.link_type.as_deref().map(str::parse).transpose() {
+        Ok(link_type) => link_type,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let connection = match open_recorder_database(cli, args.database.as_deref()) {
+        Ok(connection) => connection,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let workspace_id = match bound_cli_workspace_id(&connection, &cli.resolve_workspace()) {
+        Ok(workspace_id) => workspace_id,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let options = crate::core::recorder::RecorderLinksListOptions {
+        run_id: args.run_id.clone(),
+        link_type,
+        artifact_id: args.artifact_id.clone(),
+        limit: args.limit,
+    };
+    let report = match crate::core::recorder::list_links(&connection, &workspace_id, &options) {
+        Ok(report) => report,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    write_recorder_links_response(cli, &report.data_json(), &report.human_summary(), stdout)
+}
+
+fn write_recorder_links_response<W: Write>(
+    cli: &Cli,
+    data: &serde_json::Value,
+    human_summary: &str,
+    stdout: &mut W,
+) -> ProcessExitCode {
+    match cli.renderer() {
+        output::Renderer::Human | output::Renderer::Markdown => write_stdout(stdout, human_summary),
+        renderer => {
+            let response = serde_json::json!({
+                "schema": crate::models::RESPONSE_SCHEMA_V2,
+                "success": true,
+                "data": data,
+                "degraded": [],
+            })
+            .to_string();
+            if renderer == output::Renderer::Toon {
+                write_stdout(stdout, &(output::render_toon_from_json(&response) + "\n"))
+            } else {
+                write_stdout(stdout, &(response + "\n"))
+            }
         }
     }
 }
@@ -73485,6 +73656,12 @@ impl NormalizedInvocation {
                     RecorderCommand::Events(ev) => match ev {
                         RecorderEventsCommand::List(_) => "recorder events list".to_string(),
                     },
+                    RecorderCommand::Link(RecorderLinkCommand::Add(_)) => {
+                        "recorder link add".to_string()
+                    }
+                    RecorderCommand::Links(RecorderLinksCommand::List(_)) => {
+                        "recorder links list".to_string()
+                    }
                 },
                 Command::Rationale(rat) => match rat {
                     RationaleCommand::Attach(_) => "rationale attach".to_string(),
@@ -77530,6 +77707,62 @@ mod tests {
         ensure(
             socket_path.exists(),
             "daemon stop must not unlink a socket unless an ee daemon answers",
+        )
+    }
+
+    #[test]
+    fn recorder_link_add_dry_run_uses_dispatcher_without_creating_a_store() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = temp.path().to_string_lossy().into_owned();
+        let (exit, stdout, stderr) = invoke(&[
+            "ee",
+            "--workspace",
+            &workspace,
+            "recorder",
+            "link",
+            "add",
+            "run_fixture",
+            "--type",
+            "context_pack",
+            "--artifact-id",
+            "pack_fixture",
+            "--dry-run",
+            "--json",
+        ]);
+        ensure_equal(
+            &exit,
+            &ProcessExitCode::Success,
+            "recorder link preview exit",
+        )?;
+        ensure(
+            stderr.is_empty(),
+            "recorder link preview stderr stays empty",
+        )?;
+        let value: serde_json::Value =
+            serde_json::from_str(&stdout).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &value["schema"],
+            &serde_json::json!(crate::models::RESPONSE_SCHEMA_V2),
+            "recorder link preview response schema",
+        )?;
+        ensure_equal(
+            &value["data"]["schema"],
+            &serde_json::json!(crate::models::RECORDER_LINKS_SCHEMA_V2),
+            "recorder link preview data schema",
+        )?;
+        ensure_equal(
+            &value["data"]["dryRun"],
+            &serde_json::json!(true),
+            "preview mode",
+        )?;
+        ensure_equal(
+            &value["data"]["replayed"],
+            &serde_json::json!(false),
+            "preview is not a replay",
+        )?;
+        ensure(
+            !temp.path().join(".ee").exists(),
+            "recorder link dry-run must not initialize a database or writer-fence directory",
         )
     }
 

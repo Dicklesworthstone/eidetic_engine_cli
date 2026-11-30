@@ -36,7 +36,7 @@ use crate::core::outcome::{OutcomeQuarantineListReport, OutcomeQuarantineReviewR
 use crate::core::quarantine::{QuarantineDegradation, QuarantineEntry, QuarantineReport};
 use crate::core::recorder::{
     RECORDER_EVENTS_LIST_SCHEMA_V1, RECORDER_IMPORT_PLAN_SCHEMA_V1,
-    RECORDER_IMPORT_RESULT_SCHEMA_V1,
+    RECORDER_IMPORT_RESULT_SCHEMA_V1, RECORDER_LINKS_SCHEMA_V2,
 };
 use crate::core::rule::{
     PlaybookExtractReport, RULE_ADD_SCHEMA_V1, RULE_LIST_SCHEMA_V1, RULE_MARK_SCHEMA_V1,
@@ -12392,6 +12392,13 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             category: "recorder",
             definition: recorder_import_result_schema_definition,
         },
+        SchemaEntry {
+            id: RECORDER_LINKS_SCHEMA_V2,
+            version: "2",
+            description: "Persisted recorder associations and immutable replay receipts",
+            category: "recorder",
+            definition: recorder_links_schema_definition,
+        },
         // ─── R-009 (Pass 2): public registry entries for schemas that existed
         //     in docs/schemas/ but were missing from `ee schema list --json`.
         //     Each entry uses `include_str!` to embed the schema JSON at
@@ -14803,6 +14810,10 @@ fn recorder_import_plan_schema_definition() -> String {
         }
     })
     .to_string()
+}
+
+fn recorder_links_schema_definition() -> String {
+    include_str!("../../docs/schemas/ee.recorder.links.v2.json").to_owned()
 }
 
 fn recorder_import_result_schema_definition() -> String {
