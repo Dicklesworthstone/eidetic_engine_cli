@@ -227,6 +227,14 @@ pub(in crate::core::backup) fn reconcile_primary(
         .values()
         .map(|family| &family.family_id)
         .collect();
+    // A slot is a ledger primary key shared across concrete revisions.
+    // Pointer-only declarations do not manufacture a member row.
+    let slots: std::collections::BTreeSet<_> = data
+        .attempt_families_by_memory
+        .values()
+        .filter(|family| family.disposition.is_some())
+        .filter_map(|family| family.attempt_index.map(|index| (&family.family_id, index)))
+        .collect();
     for (table, captured) in [
         ("workspaces", 1),
         ("memories", data.memories.len()),
@@ -240,16 +248,7 @@ pub(in crate::core::backup) fn reconcile_primary(
             data.code_anchors_by_memory.values().map(Vec::len).sum(),
         ),
         ("attempt_families", families.len()),
-        (
-            "attempt_family_members",
-            // A declared family can have pointer-only, unslotted memories.
-            // Those preserve the declaration without manufacturing a ledger
-            // member or making a complete recovery point appear partial.
-            data.attempt_families_by_memory
-                .values()
-                .filter(|family| family.attempt_index.is_some() && family.disposition.is_some())
-                .count(),
-        ),
+        ("attempt_family_members", slots.len()),
     ] {
         if let Some(entry) = inventory.entries.iter_mut().find(|row| row.table == table) {
             entry.snapshot_covered = u64::try_from(captured).ok() == Some(entry.row_count);

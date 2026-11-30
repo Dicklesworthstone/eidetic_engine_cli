@@ -125,8 +125,7 @@ fn attempt_family_backup_round_trip(redaction: RedactionLevel, tombstoned: bool)
         disposition: None,
     };
     let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
-    // A revision carries the pointer, while the ledger keeps the original
-    // logical identity. Only the terminal revision may export its slot.
+    // Both revisions carry pointers to a single logical ledger slot.
     assert!(
         db.set_memory_attempt_family(&prior, &selected_family)
             .map_err(|error| error.to_string())?
@@ -255,8 +254,8 @@ fn attempt_family_backup_round_trip(redaction: RedactionLevel, tombstoned: bool)
             .values()
             .filter(|record| record.attempt_family.is_some())
             .count(),
-        3,
-        "three terminal pointers carry only two ledger slots"
+        4,
+        "all four pointers survive while sharing just two ledger slots"
     );
     let mut restored_ids = BTreeMap::new();
     for source in &source_memories {
@@ -269,7 +268,7 @@ fn attempt_family_backup_round_trip(redaction: RedactionLevel, tombstoned: bool)
                 record.superseded_at.as_ref().and_then(Option::as_deref),
                 Some("2026-06-01T00:00:00Z")
             );
-            None
+            Some(&selected_family)
         } else {
             assert_eq!(record.superseded_at, Some(None));
             Some(if source.id == head {
@@ -303,7 +302,7 @@ fn attempt_family_backup_round_trip(redaction: RedactionLevel, tombstoned: bool)
             }
             _ => {
                 return Err(
-                    "terminal family evidence did not round-trip into the archive".to_owned(),
+                    "revision family evidence did not round-trip into the archive".to_owned(),
                 );
             }
         }
@@ -456,7 +455,7 @@ fn backup_tombstoned_attempt_families_round_trip_without_resurrection() -> TestR
 }
 
 #[test]
-fn backup_attempt_family_without_terminal_carrier_remains_incomplete() -> TestResult {
+fn backup_attempt_family_without_any_revision_pointer_remains_incomplete() -> TestResult {
     let (root, workspace, database, _, _, head) = source()?;
     let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
     assert!(
@@ -471,7 +470,9 @@ fn backup_attempt_family_without_terminal_carrier_remains_incomplete() -> TestRe
         )
         .map_err(|error| error.to_string())?
     );
-    db.mark_memory_superseded(&head, "2026-06-02T00:00:00Z")
+    // A superseded revision remains a valid carrier. Remove the only pointer
+    // while leaving both durable ledger rows so coverage must remain partial.
+    db.execute_raw("UPDATE memories SET attempt_family_id = NULL, attempt_family_size = NULL")
         .map_err(|error| error.to_string())?;
     db.close().map_err(|error| error.to_string())?;
     let created = create_backup(&BackupCreateOptions {

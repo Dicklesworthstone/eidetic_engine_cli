@@ -6004,22 +6004,15 @@ fn load_export_data_in_current_snapshot(
                 })?;
         tags_by_memory.extend(tags);
     }
-    // The ledger is keyed by revision-stable logical identity. Carry its
-    // declaration and slot exactly once, on the terminal revision, including
-    // a tombstoned terminal. Retrieval's current-head filter excludes those
-    // rows, but their family evidence is still durable recovery state.
-    // `superseded_at` alone establishes revision history (bd-tmv70); author
-    // expiry and tombstones must not discard the only carrier for a family.
+    // Each revision owns its family pointer, even when its successor has no
+    // pointer or points elsewhere. Shared slots are keyed by logical identity;
+    // the importer reuses the slot when restoring another revision's pointer.
     let superseded_at_by_memory = connection
         .list_memory_supersession_markers(&workspace.id)
         .map_err(work_history_error)?;
-    let terminal_memory_ids = memories
-        .iter()
-        .filter(|memory| !superseded_at_by_memory.contains_key(&memory.id))
-        .map(|memory| memory.id.clone())
-        .collect::<Vec<_>>();
+    let revision_ids = memory_ids.iter().cloned().collect::<Vec<_>>();
     let attempt_family_batch = connection
-        .get_memory_attempt_family_details_batch_in_current_snapshot(&terminal_memory_ids)
+        .get_memory_attempt_family_details_batch_in_current_snapshot(&revision_ids)
         .map_err(|error| DomainError::Storage {
             message: error.to_string(),
             repair: Some("ee db check --workspace .".to_owned()),
@@ -17026,7 +17019,7 @@ mod tests {
     }
 
     #[test]
-    fn revised_family_memory_exports_one_ledger_slot_on_current_head() -> TestResult {
+    fn revised_family_memory_restores_both_pointers_to_one_ledger_slot() -> TestResult {
         let (_tempdir, workspace, database) = fixture().map_err(|error| error.message())?;
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
         let workspace_record =
@@ -17074,14 +17067,15 @@ mod tests {
 
         let export =
             load_export_data(&connection, workspace_record).map_err(|error| error.message())?;
-        ensure(
-            !export.attempt_families_by_memory.contains_key(&original_id),
-            "superseded revision must not duplicate the logical family's ledger slot",
-        )?;
         let current = export
             .attempt_families_by_memory
             .get(&revised_id)
             .ok_or_else(|| "current revision omitted family export block".to_owned())?;
+        ensure_equal(
+            export.attempt_families_by_memory.get(&original_id),
+            Some(current),
+            "both revisions retain the shared logical slot",
+        )?;
         ensure_equal(
             current.attempt_index,
             Some(1),
