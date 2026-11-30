@@ -1321,7 +1321,7 @@ fn releasing_harmful_quorum_proposes_once_and_replay_repairs_optional_failure() 
 }
 
 #[test]
-fn a_second_hold_blocks_a_quorum_proposal_until_release_replay() {
+fn rejecting_the_last_of_two_holds_completes_the_deferred_quorum() {
     let fixture = Fixture::new();
     let first = fixture.queue_harmful_feedback("outcome_observed");
     record_outcome(&fixture.anti_pattern_options(3)).unwrap();
@@ -1351,16 +1351,20 @@ fn a_second_hold_blocks_a_quorum_proposal_until_release_replay() {
     );
     let mut reject = fixture.release_options(&other);
     reject.reject = true;
-    assert_eq!(
-        review_feedback_quarantine(&reject).unwrap().status,
-        "rejected"
+    let rejected = review_feedback_quarantine(&reject).unwrap();
+    assert_eq!(rejected.status, "rejected");
+    assert!(
+        rejected
+            .degraded
+            .iter()
+            .any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE)
     );
     assert!(
         fixture
             .db
             .get_curation_candidate(WORKSPACE, &candidate)
             .unwrap()
-            .is_none()
+            .is_some()
     );
     assert!(
         fixture
@@ -1371,12 +1375,7 @@ fn a_second_hold_blocks_a_quorum_proposal_until_release_replay() {
     );
     let replay = review_feedback_quarantine(&release).unwrap();
     assert_eq!(replay.status, "already_reviewed");
-    assert!(
-        replay
-            .degraded
-            .iter()
-            .any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE)
-    );
+    assert!(replay.degraded.is_empty());
 }
 
 #[test]

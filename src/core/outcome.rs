@@ -1585,7 +1585,7 @@ fn record_outcome_inner(
             &connection,
             &report.workspace_id,
             &report.target_id,
-            event_id,
+            Some(event_id),
             options.actor.as_deref(),
             id_source,
         ) {
@@ -2349,7 +2349,7 @@ fn maybe_propose_anti_pattern_candidate(
     connection: &DbConnection,
     workspace_id: &str,
     target_id: &str,
-    event_id: &str,
+    trigger_event_id: Option<&str>,
     actor: Option<&str>,
     id_source: &mut OutcomeIdSource<'_>,
 ) -> Result<Option<OutcomeDegradation>, DomainError> {
@@ -2361,7 +2361,7 @@ fn maybe_propose_anti_pattern_candidate(
             connection,
             workspace_id,
             target_id,
-            event_id,
+            trigger_event_id,
             actor,
             id_source,
         )
@@ -2382,7 +2382,7 @@ fn propose_anti_pattern_candidate_in_transaction(
     connection: &DbConnection,
     workspace_id: &str,
     target_id: &str,
-    event_id: &str,
+    trigger_event_id: Option<&str>,
     actor: Option<&str>,
     id_source: &mut OutcomeIdSource<'_>,
 ) -> Result<Option<OutcomeDegradation>, DomainError> {
@@ -2398,6 +2398,14 @@ fn propose_anti_pattern_candidate_in_transaction(
     if !evidence.has_quorum() {
         return Ok(None);
     }
+
+    // A hold can clear without supplying a feedback event. Choose its trigger
+    // from the accepted evidence in the same snapshot as the candidate audit.
+    let Some(event_id) = trigger_event_id.or_else(|| {
+        evidence.harmful_events.last().map(|event| event.id.as_str())
+    }) else {
+        return Ok(None);
+    };
 
     let Some(memory) = connection
         .get_memory(target_id)
@@ -2833,18 +2841,22 @@ pub fn review_feedback_quarantine(
         if row.status == "released" && !options.reject && !options.dry_run {
             complete_released_feedback_proposal(&connection, &row, options.actor, &mut report);
         }
-        if row.status == "rejected" && options.reject && !options.dry_run {
-            complete_rejected_feedback_proposal(&connection, &row, options.actor, &mut report);
+        if row.status == "rejected"
+            && options.reject
+            && !options.dry_run
+            && !row.is_write_immune_hold()
+        {
+            complete_deferred_feedback_proposal(&connection, &row, options.actor, &mut report);
         }
         return Ok(report);
     }
     if row.is_write_immune_hold() {
         let summary = review_write_immune_quarantine(&connection, &row, options)?;
-        return Ok(outcome_quarantine_review_report(
-            &prepared,
-            &quarantine_id,
-            summary,
-        ));
+        let mut report = outcome_quarantine_review_report(&prepared, &quarantine_id, summary);
+        if report.status == "released" {
+            complete_deferred_feedback_proposal(&connection, &row, options.actor, &mut report);
+        }
+        return Ok(report);
     }
     if options.dry_run {
         if !options.reject {
@@ -2868,7 +2880,9 @@ pub fn review_feedback_quarantine(
     if options.reject {
         let summary = reject_feedback_quarantine_audited(&connection, &row, options.actor)?;
         let mut report = outcome_quarantine_review_report(&prepared, &quarantine_id, summary);
-        complete_rejected_feedback_proposal(&connection, &row, options.actor, &mut report);
+        if report.status == "rejected" {
+            complete_deferred_feedback_proposal(&connection, &row, options.actor, &mut report);
+        }
         return Ok(report);
     }
 
@@ -2894,11 +2908,11 @@ fn complete_released_feedback_proposal(
     actor: Option<&str>,
     report: &mut OutcomeQuarantineReviewReport,
 ) {
-    if row.target_type != "memory"
-        || !is_harmful_signal(&row.signal)
-        || row.weight <= 0.0
-        || row.is_write_immune_hold()
-    {
+    if row.target_type != "memory" {
+        return;
+    }
+    if row.is_write_immune_hold() {
+        complete_deferred_feedback_proposal(connection, row, actor, report);
         return;
     }
     let Some(event_id) = report.feedback_event_id.as_deref() else {
@@ -2922,7 +2936,7 @@ fn complete_released_feedback_proposal(
             connection,
             &row.workspace_id,
             &row.target_id,
-            event_id,
+            (is_harmful_signal(&row.signal) && row.weight > 0.0).then_some(event_id),
             actor,
             &mut OutcomeIdSource::Ambient,
         )
@@ -2936,42 +2950,25 @@ fn complete_released_feedback_proposal(
     }
 }
 
-// A pending hold defers the memory's anti-pattern proposal (0a41622a9), and
-// release completes it above. Rejecting the hold discards its event, so a
-// quorum the accepted events already reach is proposed now, not when an
-// unrelated harmful event next arrives. The proposer rechecks quorum and any
-// remaining pending hold in its own writer snapshot. The trigger it records is
-// the latest accepted harmful event, the one that would otherwise have
-// completed the quorum.
-fn complete_rejected_feedback_proposal(
+// Rejection and write-immune approval clear a hold without accepting an
+// observation. Other accepted feedback may already have reached quorum.
+fn complete_deferred_feedback_proposal(
     connection: &DbConnection,
     row: &StoredFeedbackQuarantine,
     actor: Option<&str>,
     report: &mut OutcomeQuarantineReviewReport,
 ) {
-    if row.target_type != "memory" || row.is_write_immune_hold() {
+    if row.target_type != "memory" {
         return;
     }
-    let proposed = (|| {
-        let events = connection
-            .list_feedback_events_for_target("memory", &row.target_id)
-            .map_err(anti_pattern_feedback_storage_error)?;
-        let evidence = anti_pattern_feedback(&events, &row.workspace_id, &row.target_id);
-        if !evidence.has_quorum() {
-            return Ok(None);
-        }
-        let Some(trigger) = evidence.harmful_events.last().map(|event| event.id.clone()) else {
-            return Ok(None);
-        };
-        maybe_propose_anti_pattern_candidate(
-            connection,
-            &row.workspace_id,
-            &row.target_id,
-            &trigger,
-            actor,
-            &mut OutcomeIdSource::Ambient,
-        )
-    })();
+    let proposed = maybe_propose_anti_pattern_candidate(
+        connection,
+        &row.workspace_id,
+        &row.target_id,
+        None,
+        actor,
+        &mut OutcomeIdSource::Ambient,
+    );
     match proposed {
         Ok(Some(entry)) => report.degraded.push(entry),
         Ok(None) => {}
@@ -12565,6 +12562,72 @@ mod tests {
             after,
             "review replay cannot add a second audit or feedback event"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn approving_a_write_hold_completes_only_independently_accepted_harmful_feedback() -> TestResult {
+        for fail_proposal in [false, true] {
+            let (dir, database) = seed_outcome_database("ee-write-hold-deferred-quorum")?;
+            let held = queue_write_immune_memory_hold(&database)?;
+            let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let candidate_id =
+                super::anti_pattern_candidate_id(OUTCOME_TEST_WORKSPACE_ID, OUTCOME_TEST_MEMORY_ID);
+            for (index, source) in [(851, "source-a"), (852, "source-b"), (853, "source-c")] {
+                let recorded = record_outcome(&anti_pattern_outcome_options(&database, index, source))
+                    .map_err(|error| error.message())?;
+                assert_eq!(recorded.status, OutcomeRecordStatus::Recorded);
+            }
+            let candidate = || db.get_curation_candidate(OUTCOME_TEST_WORKSPACE_ID, &candidate_id)
+                .map_err(|error| error.to_string());
+            assert!(candidate()?.is_none());
+            let feedback = || db.list_feedback_events_for_target("memory", OUTCOME_TEST_MEMORY_ID)
+                .map_err(|error| error.to_string());
+            let accepted = feedback()?;
+            assert_eq!(accepted.len(), 3);
+            let mut review = OutcomeQuarantineReviewOptions {
+                workspace_path: dir.path(),
+                database_path: Some(&database),
+                quarantine_id: &held.id,
+                reject: false,
+                actor: Some("write-reviewer"),
+                dry_run: true,
+            };
+            let preview = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+            assert_eq!(preview.status, "dry_run");
+            assert!(candidate()?.is_none());
+            if fail_proposal {
+                simulate_ddl(
+                    &db,
+                    "CREATE TRIGGER defer_candidate BEFORE INSERT ON curation_candidates BEGIN SELECT RAISE(ABORT, 'candidate insert unavailable'); END",
+                    "create proposal failure trigger",
+                )?;
+            }
+            review.dry_run = false;
+            let released = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+            assert_eq!(released.status, "released");
+            assert!(released.feedback_event_id.is_none());
+            let proposed = if fail_proposal {
+                assert!(released.degraded.iter().any(|entry| entry.code == "anti_pattern_proposal_failed"));
+                assert!(candidate()?.is_none());
+                simulate_ddl(&db, "DROP TRIGGER defer_candidate", "restore candidate writes")?;
+                let repaired = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+                assert_eq!(repaired.status, "already_reviewed");
+                assert!(!repaired.changed);
+                repaired
+            } else {
+                released
+            };
+            assert!(proposed.degraded.iter().any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE));
+            let stored = candidate()?.ok_or("missing deferred proposal")?;
+            let evidence = accepted.iter().map(|event| event.id.as_str()).collect::<Vec<_>>().join(",");
+            assert_eq!(stored.source_id.as_deref(), Some(evidence.as_str()));
+            let complete = db.logical_table_digests().map_err(|error| error.to_string())?;
+            let replay = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+            assert!(replay.degraded.is_empty());
+            assert_eq!(feedback()?, accepted);
+            assert_eq!(db.logical_table_digests().map_err(|error| error.to_string())?, complete);
+        }
         Ok(())
     }
 
