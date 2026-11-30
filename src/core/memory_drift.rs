@@ -681,6 +681,7 @@ pub(crate) fn sweep_memory_freshness(
         let mut checked = 0_usize;
         let mut skipped = Vec::new();
         let mut transitions = Vec::new();
+        let mut queued_index_jobs = 0_usize;
         for id in &ids {
             checkpoint()?;
             let memory = db
@@ -698,6 +699,7 @@ pub(crate) fn sweep_memory_freshness(
             }
             let sources = db.list_memory_code_anchor_sources(id)?;
             let locators = normalized_code_anchor_values(&memory, &sources);
+            let mut memory_changed = false;
             for anchor in anchors
                 .iter()
                 .filter(|anchor| anchor.anchor_kind == MemoryAnchorKind::Path)
@@ -786,6 +788,7 @@ pub(crate) fn sweep_memory_freshness(
                             "Freshness authority changed during maintenance.",
                         ));
                     }
+                    memory_changed = true;
                     Some(db.insert_memory_freshness_transition_audit(
                         &workspace,
                         options.actor,
@@ -799,6 +802,22 @@ pub(crate) fn sweep_memory_freshness(
                         freshness_sweep_db_error("Freshness transition could not be encoded.")
                     })?;
                 transitions.push(serde_json::json!({"transition": details, "auditId": audit_id}));
+            }
+            if memory_changed {
+                checkpoint()?;
+                let identity = crate::models::MemoryId::now().to_string();
+                let job_id = format!("sidx_{}", identity.trim_start_matches("mem_"));
+                db.insert_search_index_job(
+                    &job_id,
+                    &crate::db::CreateSearchIndexJobInput {
+                        workspace_id: workspace.clone(),
+                        job_type: crate::db::SearchIndexJobType::SingleDocument,
+                        document_source: Some("memory".to_owned()),
+                        document_id: Some(id.clone()),
+                        documents_total: 1,
+                    },
+                )?;
+                queued_index_jobs += 1;
             }
         }
         checkpoint()?;
@@ -821,6 +840,7 @@ pub(crate) fn sweep_memory_freshness(
             "checkedAnchorCount": checked,
             "transitionCount": transitions.len(),
             "appliedTransitionCount": if options.apply { transitions.len() } else { 0 },
+            "queuedIndexJobCount": queued_index_jobs,
             "durableMutation": options.apply && !transitions.is_empty(),
             "nextAfter": next_after,
             "complete": !more && skipped.is_empty(),
@@ -5499,6 +5519,233 @@ mod tests {
         Ok(())
     }
 
+
+    #[test]
+    fn freshness_sweep_advances_only_its_workspace_generation_for_real_transitions()
+    -> Result<(), String> {
+        fn generations(
+            fixture: &FreshnessSweepFixture,
+            other_workspace: &str,
+        ) -> Result<(u64, u64, u64), String> {
+            let db = DbConnection::open_file_read_only(&fixture.database)
+                .map_err(|error| error.to_string())?;
+            let own = db
+                .get_workspace_generation(&fixture.workspace)
+                .map_err(|error| error.to_string())?
+                .ok_or("own workspace generation missing")?;
+            let other = db
+                .get_workspace_generation(other_workspace)
+                .map_err(|error| error.to_string())?
+                .ok_or("other workspace generation missing")?;
+            let total = db
+                .total_workspace_generation()
+                .map_err(|error| error.to_string())?;
+            db.close().map_err(|error| error.to_string())?;
+            Ok((own, other, total))
+        }
+
+        let fixture = FreshnessSweepFixture::new()?;
+        let memory = fixture.bind("sweep_generation", "src/a.rs")?;
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        let other_path = fixture.root.join("other-workspace");
+        let other_workspace = stable_workspace_id(&other_path);
+        db.insert_workspace(
+            &other_workspace,
+            &CreateWorkspaceInput {
+                path: other_path.display().to_string(),
+                name: Some("unaffected shared-store workspace".to_owned()),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let observed = db
+            .list_memory_anchors(&memory.id)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .next()
+            .ok_or("freshness anchor missing")?;
+        db.close().map_err(|error| error.to_string())?;
+        let before = generations(&fixture, &other_workspace)?;
+        fs::write(fixture.root.join("src/a.rs"), "pub fn generation_changed() {}\n")
+            .map_err(|error| error.to_string())?;
+
+        assert_eq!(fixture.report(false, 10)?["transitionCount"], 1);
+        assert_eq!(generations(&fixture, &other_workspace)?, before);
+        assert_eq!(fixture.report(true, 10)?["appliedTransitionCount"], 1);
+        let after = (before.0 + 1, before.1, before.2 + 1);
+        assert_eq!(
+            generations(&fixture, &other_workspace)?,
+            after,
+            "a committed downgrade changes the scoped and daemon store witnesses only"
+        );
+        assert_eq!(fixture.report(true, 10)?["transitionCount"], 0);
+        assert_eq!(generations(&fixture, &other_workspace)?, after);
+
+        // A stale observation cannot issue a second generation bump after
+        // another sweep has already committed this exact transition.
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        let changed = db
+            .with_transaction(|| {
+                db.degrade_memory_anchor_freshness(
+                    &fixture.workspace,
+                    &observed,
+                    MemoryAnchorFreshnessState::Stale,
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        assert!(!changed);
+        db.close().map_err(|error| error.to_string())?;
+        assert_eq!(generations(&fixture, &other_workspace)?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_rolls_back_when_workspace_generation_is_missing() -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let memory = fixture.bind("sweep_missing_generation", "src/a.rs")?;
+        fs::write(fixture.root.join("src/a.rs"), "pub fn changed_without_fence() {}\n")
+            .map_err(|error| error.to_string())?;
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        db.execute(
+            "DELETE FROM workspace_generations WHERE workspace_id = ?1",
+            &[sqlmodel_core::Value::Text(fixture.workspace.clone())],
+        )
+        .map_err(|error| error.to_string())?;
+        let before = db
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+
+        assert_eq!(fixture.report(false, 10)?["transitionCount"], 1);
+        assert!(fixture.report(true, 10).is_err());
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            before,
+            db.logical_table_digests().map_err(|error| error.to_string())?,
+            "missing invalidation authority rolls back the anchor and audit together"
+        );
+        assert!(
+            db.get_workspace_generation(&fixture.workspace)
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+        assert_eq!(
+            db.list_memory_anchors(&memory.id)
+                .map_err(|error| error.to_string())?[0]
+                .freshness_state,
+            MemoryAnchorFreshnessState::Current
+        );
+        db.close().map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_queues_one_index_job_per_changed_memory() -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let memory = fixture.bind("sweep_publication", "src/a.rs")?;
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        let mut second = crate::models::CreateMemoryAnchorInput::from_code_surface(
+            &memory.id,
+            MemoryAnchorKind::Path,
+            "src/b.rs",
+            &fixture.root,
+            "memory.anchors",
+        )
+        .ok_or("second binding")?;
+        second.anchor.provenance = format!("git-sha://{}", fixture.captured);
+        db.with_transaction(|| {
+            db.attach_memory_code_anchor_sources(&fixture.workspace, &memory.id, &[second])
+        })
+        .map_err(|error| error.to_string())?;
+        assert!(
+            db.list_pending_search_index_jobs(&fixture.workspace, None)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        let before = db
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+        for path in ["src/a.rs", "src/b.rs"] {
+            fs::write(fixture.root.join(path), "pub fn awaiting_publication() {}\n")
+                .map_err(|error| error.to_string())?;
+        }
+
+        let preview = fixture.report(false, 10)?;
+        assert_eq!(preview["transitionCount"], 2);
+        assert_eq!(preview["queuedIndexJobCount"], 0);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            before,
+            db.logical_table_digests().map_err(|error| error.to_string())?,
+            "preview must not enqueue publication or alter source state"
+        );
+        db.close().map_err(|error| error.to_string())?;
+
+        let report = fixture.report(true, 10)?;
+        assert_eq!(report["appliedTransitionCount"], 2);
+        assert_eq!(report["queuedIndexJobCount"], 1);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let jobs = db
+            .list_pending_search_index_jobs(&fixture.workspace, None)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            jobs[0].job_type,
+            crate::db::SearchIndexJobType::SingleDocument.as_str()
+        );
+        assert_eq!(jobs[0].document_source.as_deref(), Some("memory"));
+        assert_eq!(jobs[0].document_id.as_deref(), Some(memory.id.as_str()));
+        let applied = db
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+        let repeated = fixture.report(true, 10)?;
+        assert_eq!(repeated["transitionCount"], 0);
+        assert_eq!(repeated["queuedIndexJobCount"], 0);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            applied,
+            db.logical_table_digests().map_err(|error| error.to_string())?,
+            "a repeated sweep neither requeues the memory nor changes its generation"
+        );
+        db.close().map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_rolls_back_source_generation_and_audit_when_index_queue_fails()
+    -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        fixture.bind("sweep_failed_publication", "src/a.rs")?;
+        fs::write(fixture.root.join("src/a.rs"), "pub fn queue_failure() {}\n")
+            .map_err(|error| error.to_string())?;
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        db.execute_raw(
+            "CREATE TRIGGER reject_freshness_reindex BEFORE INSERT ON search_index_jobs
+             BEGIN SELECT RAISE(ABORT, 'freshness reindex failure fixture'); END;",
+        )
+        .map_err(|error| error.to_string())?;
+        let before = db
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+
+        assert!(fixture.report(true, 10).is_err());
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            before,
+            db.logical_table_digests().map_err(|error| error.to_string())?,
+            "unqueueable publication cannot leave an invalidated but unrepairable source"
+        );
+        db.close().map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
     #[test]
     fn freshness_sweep_cursor_advances_past_unchanged_memories_without_the_reverse_index()
     -> Result<(), String> {
@@ -5589,13 +5836,14 @@ mod tests {
         let checks = Cell::new(0);
         let report = sweep_memory_freshness(&fixture.options(true, 10), || {
             checks.set(checks.get() + 1);
-            // Entry, transaction, memory, anchor and pre-write checkpoints
-            // pass; the final checkpoint rolls back the row and its audit.
-            checks.get() >= 6
+            // Entry, transaction, memory, anchor, pre-write and pre-queue
+            // checkpoints pass; cancellation rolls back the anchor, generation,
+            // audit and queued publication together.
+            checks.get() >= 7
         })
         .map_err(|error| error.to_string())?;
         assert!(report.is_none());
-        assert_eq!(checks.get(), 6);
+        assert_eq!(checks.get(), 7);
         let db = DbConnection::open_file_read_only(&fixture.database)
             .map_err(|error| error.to_string())?;
         assert_eq!(

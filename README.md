@@ -750,7 +750,10 @@ memory body, without relying on a rebuilt reverse index. Only an anchor's own
 recorded Git capture can establish a content change; missing baselines,
 unresolved moves, oversized sources, and failed inspections remain `suspect`.
 Confirmed changes or deletions become `stale`. A page commits atomically or
-rolls back on cancellation or failure. It preserves capture timestamps and
+rolls back on cancellation or failure. Applied changes advance the workspace's
+source generation and queue one index update per changed memory in that same
+transaction. The report exposes `queuedIndexJobCount`; publish pending updates
+with `ee job run index_coalesce --workspace . --json`. It preserves capture timestamps and
 never promotes an anchor back to current. Symbol resolution and human
 revalidation remain separate, and the sweep is explicitly invoked rather than
 automatically scheduled.

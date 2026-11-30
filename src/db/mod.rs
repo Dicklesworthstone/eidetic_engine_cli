@@ -28876,7 +28876,28 @@ impl DbConnection {
                 Value::Text(workspace_id.to_owned()),
             ],
         )?;
-        Ok(affected == 1)
+        if affected != 1 {
+            return Ok(false);
+        }
+        // Freshness is canonical retrieval state. Unlike memory updates,
+        // anchor updates have no workspace-generation trigger, so fence
+        // daemon singleflight and source snapshots in this same transaction.
+        let advanced = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE workspace_generations SET generation = generation + 1, updated_at = ?1 WHERE workspace_id = ?2",
+            &[
+                Value::Text(Utc::now().to_rfc3339()),
+                Value::Text(workspace_id.to_owned()),
+            ],
+        )?;
+        if advanced != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "Freshness transition requires the owning workspace generation."
+                    .to_owned(),
+            });
+        }
+        Ok(true)
     }
 
     /// Apply authenticated backup state to an already imported explicit code
