@@ -26942,6 +26942,13 @@ struct PreparedMemoryAnchorIndex<'a> {
     missing_anchors: Vec<CreateMemoryAnchorInput>,
 }
 
+/// An immutable revision inherits the binding clock and its last canonical
+/// observation independently. Neither is a new observation of the code.
+struct InheritedCodeAnchor {
+    bound_at: String,
+    observation: StoredMemoryAnchor,
+}
+
 /// Attempt-family multiplicity sidecar on a memory row
 /// (bd-multiplicity-aware-trust-p0u7g): the stable family identity a finding
 /// was selected from and the declared number of sibling attempts.
@@ -28054,7 +28061,7 @@ impl DbConnection {
         memory_id: &str,
         surfaces: &[ExtractedAnchorSurface],
     ) -> Result<usize> {
-        self.attach_memory_code_anchor_sources_internal(workspace_id, memory_id, surfaces, false)
+        self.attach_memory_code_anchor_sources_internal(workspace_id, memory_id, surfaces, None)
     }
 
     // Only immutable revision carry may preserve private-path bindings already
@@ -28065,7 +28072,7 @@ impl DbConnection {
         workspace_id: &str,
         memory_id: &str,
         surfaces: &[ExtractedAnchorSurface],
-        allow_legacy_private_locators: bool,
+        inherited: Option<&BTreeMap<(MemoryAnchorKind, String), InheritedCodeAnchor>>,
     ) -> Result<usize> {
         if self
             .get_memory(memory_id)?
@@ -28096,7 +28103,7 @@ impl DbConnection {
                 )
                 || anchor.provenance.trim().is_empty()
                 || anchor.provenance.len() > 512
-                || (!allow_legacy_private_locators
+                || (inherited.is_none()
                     && !crate::models::memory_anchor::code_anchor_locator_is_public(
                         &surface.normalized_value,
                     ))
@@ -28129,17 +28136,29 @@ impl DbConnection {
                 )
             })
             .collect::<BTreeSet<_>>();
+        // A binding already attached to the successor has its own authority.
+        // In particular, replaying carry cannot reset a later observation.
+        if inherited.is_some() {
+            validated_surfaces.retain(|surface| !source_keys.contains(&(
+                surface.anchor.anchor_kind,
+                surface.anchor.anchor_value_hash.clone(),
+            )));
+        }
         let existing_anchors = self.list_memory_anchors(memory_id)?;
         let mut added = 0;
         let now = Utc::now().to_rfc3339();
         for surface in &validated_surfaces {
             let anchor = &surface.anchor;
-            if !source_keys.insert((anchor.anchor_kind, anchor.anchor_value_hash.clone())) {
+            let key = (anchor.anchor_kind, anchor.anchor_value_hash.clone());
+            if !source_keys.insert(key.clone()) {
                 continue;
             }
+            let bound_at = inherited
+                .and_then(|entries| entries.get(&key))
+                .map_or(&now, |entry| &entry.bound_at);
             self.execute_for(DbOperation::Execute,
                 "INSERT INTO memory_code_anchor_sources (memory_id, anchor_kind, anchor_value_hash, normalized_value, source, provenance, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(memory_id, anchor_kind, anchor_value_hash) DO NOTHING",
-                &[Value::Text(memory_id.to_owned()), Value::Text(anchor.anchor_kind.as_str().to_owned()), Value::Text(anchor.anchor_value_hash.clone()), Value::Text(surface.normalized_value.clone()), Value::Text(anchor.source.as_str().to_owned()), Value::Text(anchor.provenance.clone()), Value::Text(now.clone())],
+                &[Value::Text(memory_id.to_owned()), Value::Text(anchor.anchor_kind.as_str().to_owned()), Value::Text(anchor.anchor_value_hash.clone()), Value::Text(surface.normalized_value.clone()), Value::Text(anchor.source.as_str().to_owned()), Value::Text(anchor.provenance.clone()), Value::Text(bound_at.clone())],
             )?;
             added += 1;
         }
@@ -28147,24 +28166,35 @@ impl DbConnection {
             .unwrap_or(i64::MAX);
         let mut projected_keys = BTreeSet::new();
         for surface in &validated_surfaces {
-            if !projected_keys.insert((
-                surface.anchor.anchor_kind,
-                surface.anchor.anchor_value_hash.clone(),
-            )) {
+            let key = (surface.anchor.anchor_kind, surface.anchor.anchor_value_hash.clone());
+            if !projected_keys.insert(key.clone()) {
                 continue;
             }
             let mut projected = surface.clone();
-            if let Some(existing) = existing_anchors.iter().find(|anchor| {
-                anchor.anchor_kind == projected.anchor.anchor_kind
-                    && anchor.anchor_value_hash == projected.anchor.anchor_value_hash
-            }) {
+            let existing = existing_anchors.iter().find(|anchor| {
+                anchor.anchor_kind == key.0 && anchor.anchor_value_hash == key.1
+            });
+            if let Some(existing) = existing {
                 projected.anchor.freshness_state = existing.freshness_state;
                 projected.anchor.generation = existing.generation;
             } else {
                 projected.anchor.generation = generation;
                 self.upsert_memory_anchors(&[projected.anchor.clone()])?;
             }
-            if !self.has_memory_code_anchor_projection(workspace_id, &projected)? {
+            if let Some(carried) = inherited.and_then(|entries| entries.get(&key))
+                && existing.is_none_or(|anchor| {
+                    anchor.freshness_state.rank() <= carried.observation.freshness_state.rank()
+                })
+            {
+                if !self.write_bound_code_anchor_observation(&carried.observation)? {
+                    return Err(DbError::MalformedRow {
+                        operation: DbOperation::Execute,
+                        message: "Could not carry the bound code-anchor observation.".to_owned(),
+                    });
+                }
+                projected.anchor.freshness_state = carried.observation.freshness_state;
+            }
+            if inherited.is_some() || !self.has_memory_code_anchor_projection(workspace_id, &projected)? {
                 // A malformed derived row must not defeat repair by claiming
                 // a future generation. Only this validated identity is replaced.
                 self.execute_for(DbOperation::Execute,
@@ -28196,14 +28226,50 @@ impl DbConnection {
                 });
             }
         }
-        let mut surfaces = self.list_memory_code_anchor_sources(original_id)?;
-        if surfaces.is_empty() {
+        if self.schema_version()?.unwrap_or(0) < V133_MEMORY_CODE_ANCHOR_SOURCES.version() {
             return Ok(());
         }
-        for surface in &mut surfaces {
-            surface.anchor.memory_id = new_id.to_owned();
+        let bindings = self
+            .code_anchor_sources_for_memories(&[original_id])?
+            .remove(original_id)
+            .unwrap_or_default();
+        if bindings.is_empty() {
+            return Ok(());
         }
-        self.attach_memory_code_anchor_sources_internal(workspace_id, new_id, &surfaces, true)?;
+        let mut observed = self
+            .list_memory_anchors(original_id)?
+            .into_iter()
+            .map(|anchor| ((anchor.anchor_kind, anchor.anchor_value_hash.clone()), anchor))
+            .collect::<BTreeMap<_, _>>();
+        let mut inherited = BTreeMap::new();
+        let mut surfaces = Vec::with_capacity(bindings.len());
+        for (mut surface, bound_at, _) in bindings {
+            let anchor = &mut surface.anchor;
+            anchor.memory_id = new_id.to_owned();
+            let key = (anchor.anchor_kind, anchor.anchor_value_hash.clone());
+            // A binding proves the locator existed at capture. Without its
+            // canonical observation it cannot certify that the code is current.
+            let mut observation = observed.remove(&key).unwrap_or_else(|| StoredMemoryAnchor {
+                memory_id: new_id.to_owned(),
+                anchor_kind: anchor.anchor_kind,
+                anchor_value_hash: anchor.anchor_value_hash.clone(),
+                redacted_anchor_value: anchor.redacted_anchor_value.clone(),
+                confidence: anchor.confidence,
+                source: anchor.source,
+                provenance: anchor.provenance.clone(),
+                captured_span_hash: anchor.captured_span_hash.clone(),
+                freshness_state: MemoryAnchorFreshnessState::Suspect,
+                generation: 0,
+                created_at: bound_at.clone(),
+                updated_at: bound_at.clone(),
+            });
+            observation.memory_id = new_id.to_owned();
+            inherited.insert(key, InheritedCodeAnchor { bound_at, observation });
+            surfaces.push(surface);
+        }
+        self.attach_memory_code_anchor_sources_internal(
+            workspace_id, new_id, &surfaces, Some(&inherited),
+        )?;
         Ok(())
     }
 
@@ -28909,6 +28975,12 @@ impl DbConnection {
         &self,
         anchor: &StoredMemoryAnchor,
     ) -> Result<bool> {
+        self.write_bound_code_anchor_observation(anchor)
+    }
+
+    /// Reapply an existing observation to a bound identity without acquiring
+    /// a new observation clock during recovery or immutable revision carry.
+    fn write_bound_code_anchor_observation(&self, anchor: &StoredMemoryAnchor) -> Result<bool> {
         let affected = self.execute_for(
             DbOperation::Execute,
             "UPDATE memory_anchors SET redacted_anchor_value = ?1, confidence = ?2, source = ?3, provenance = ?4, captured_span_hash = ?5, freshness_state = ?6, generation = ?7, created_at = ?8, updated_at = ?9 WHERE memory_id = ?10 AND anchor_kind = ?11 AND anchor_value_hash = ?12 AND EXISTS (SELECT 1 FROM memory_code_anchor_sources WHERE memory_id = ?10 AND anchor_kind = ?11 AND anchor_value_hash = ?12)",
@@ -47135,6 +47207,83 @@ mod code_anchor_recovery_tests {
             assert_eq!(db.list_memory_code_anchor_sources(MEMORY).unwrap(), sources);
             assert_eq!(db.get_workspace_generation(WORKSPACE).unwrap(), generation);
             assert_eq!(db.get_memory(MEMORY).unwrap().unwrap(), memory);
+        }
+    }
+
+    #[test]
+    fn revision_carry_preserves_observations_when_successor_text_already_has_the_anchor() {
+        const NEXT: &str = "mem_00000000000000000000000856";
+        const BOUND: &str = "2020-01-01T00:00:00Z";
+        for (parent_state, child_state) in [
+            ("current", "current"),
+            ("suspect", "current"),
+            ("stale", "current"),
+            ("suspect", "stale"),
+        ] {
+            let (db, _) = fixture();
+            db.insert_memory(NEXT, &CreateMemoryInput {
+                workspace_id: WORKSPACE.to_owned(),
+                level: "semantic".to_owned(),
+                kind: "fact".to_owned(),
+                content: "Revised. ee-anchor:path:src/manual.rs ee-anchor:symbol:Manual::run ee-anchor:path:src/child.rs".to_owned(),
+                workflow_id: None,
+                confidence: 0.8,
+                utility: 0.7,
+                importance: 0.5,
+                provenance_uri: None,
+                trust_class: "human_explicit".to_owned(),
+                trust_subclass: None,
+                tags: Vec::new(),
+                valid_from: None,
+                valid_to: None,
+            }).unwrap();
+
+            let path_hash = crate::models::memory_anchor::memory_anchor_value_hash(
+                MemoryAnchorKind::Path, "src/manual.rs",
+            );
+            db.execute_raw(&format!(
+                "UPDATE memory_anchors SET freshness_state = '{parent_state}', confidence = 0.53, generation = 19, created_at = '{BOUND}', updated_at = '2021-05-01T00:00:00Z' WHERE memory_id = '{MEMORY}' AND anchor_value_hash = '{path_hash}';
+                 UPDATE memory_code_anchor_sources SET created_at = '{BOUND}' WHERE memory_id = '{MEMORY}';
+                 DELETE FROM memory_anchors WHERE memory_id = '{MEMORY}' AND anchor_kind = 'symbol';
+                 UPDATE memory_anchors SET freshness_state = '{child_state}' WHERE memory_id = '{NEXT}' AND anchor_value_hash = '{path_hash}';"
+            )).unwrap();
+            let anchors = |id: &str| db.list_memory_anchors(id).unwrap();
+            let before = anchors(NEXT);
+            let source_before = anchors(MEMORY);
+            let expected = if child_state == "stale" { &before } else { &source_before };
+            let mut expected = expected.iter().find(|a| a.anchor_value_hash == path_hash).unwrap().clone();
+            expected.memory_id = NEXT.to_owned();
+            db.with_transaction(|| db.carry_memory_code_anchor_sources(MEMORY, NEXT, WORKSPACE))
+                .unwrap();
+            let after = anchors(NEXT);
+            assert_eq!(after.iter().find(|a| a.anchor_value_hash == path_hash), Some(&expected));
+            let symbol = after.iter().find(|a| a.anchor_kind == MemoryAnchorKind::Symbol).unwrap();
+            assert_eq!(symbol.freshness_state, MemoryAnchorFreshnessState::Suspect);
+            assert_eq!(symbol.created_at, BOUND);
+            assert_eq!(symbol.updated_at, BOUND);
+            assert_eq!(symbol.source, MemoryAnchorSource::Explicit);
+            let unrelated = before
+                .iter()
+                .find(|a| a.anchor_kind == MemoryAnchorKind::Path && a.anchor_value_hash != path_hash)
+                .unwrap();
+            assert!(after.contains(unrelated));
+            let bindings = db.code_anchor_sources_for_memories(&[NEXT]).unwrap();
+            assert_eq!(bindings[NEXT].len(), 2);
+            assert!(bindings[NEXT].iter().all(|(_, bound_at, canonical)| bound_at == BOUND && *canonical));
+
+            let mismatches = db.query(
+                "SELECT s.memory_id FROM memory_code_anchor_sources s LEFT JOIN memory_anchor_index i ON i.memory_id = s.memory_id AND i.anchor_kind = s.anchor_kind AND i.anchor_value_hash = s.anchor_value_hash LEFT JOIN memory_anchors a ON a.memory_id = s.memory_id AND a.anchor_kind = s.anchor_kind AND a.anchor_value_hash = s.anchor_value_hash WHERE s.memory_id = ?1 AND (i.memory_id IS NULL OR a.memory_id IS NULL OR i.freshness_state != a.freshness_state)",
+                &[Value::Text(NEXT.to_owned())],
+            ).unwrap();
+            assert!(mismatches.is_empty());
+            db.execute_raw(&format!(
+                "UPDATE memory_anchors SET updated_at = '2024-09-20T13:45:00Z' WHERE memory_id = '{NEXT}'"
+            )).unwrap();
+            let independently_reviewed = anchors(NEXT);
+            db.with_transaction(|| db.carry_memory_code_anchor_sources(MEMORY, NEXT, WORKSPACE))
+                .unwrap();
+            assert_eq!(anchors(NEXT), independently_reviewed);
+            assert_eq!(anchors(MEMORY), source_before);
         }
     }
 
