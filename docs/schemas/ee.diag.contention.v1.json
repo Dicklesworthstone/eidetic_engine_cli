@@ -30,10 +30,9 @@
       "report.schemaTag",
       "report.overallPosture",
       "report.topContention",
-      "report.unavailableSources",
-      "degraded"
+      "report.unavailableSources"
     ],
-    "standard": ["command", "report", "degraded"],
+    "standard": ["command", "report"],
     "full": ["*"]
   },
   "examples": [

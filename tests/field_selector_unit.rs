@@ -240,7 +240,16 @@ fn ask_presets_preserve_confidence_calibration_after_projection() -> TestResult 
 fn field_selector_presets_apply_to_every_matrix_row() -> TestResult {
     for surface in matrix_surfaces()? {
         let schema = read_json(schema_path(&surface.schema_file))?;
-        let response = synthetic_response(&schema, &surface.command)?;
+        let response = match surface.command.as_str() {
+            "db status" | "diag contention" | "diag plan-cache" => {
+                schema["examples"][0].to_string()
+            }
+            "workspace hygiene" => {
+                read_json(repo_root().join("tests/golden/workspace_hygiene_public_json.snap"))?
+                    .to_string()
+            }
+            command => synthetic_response(&schema, command)?,
+        };
         for (preset_name, _) in PRESETS {
             let selector = FieldSelector::parse(preset_name);
             let selected = apply_field_selector_to_json(&response, &selector).map_err(|error| {
@@ -289,6 +298,126 @@ fn field_selector_presets_apply_to_every_matrix_row() -> TestResult {
                 ));
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn dotted_presets_select_only_the_documented_branches() -> TestResult {
+    let cases = [
+        (
+            "ee.db.inspect.v1.json",
+            "summary",
+            json!({"command": "db status", "report": {
+                "databasePath": "/workspace/.ee/ee.db", "exists": true, "error": null
+            }}),
+        ),
+        (
+            "ee.diag.contention.v1.json",
+            "minimal",
+            json!({"command": "diag contention", "report": {
+                "schemaTag": "ee.diag.contention.v1", "overallPosture": "ok"
+            }}),
+        ),
+        (
+            "ee.diag.plan_cache.v1.json",
+            "minimal",
+            json!({"command": "diag plan-cache", "report": {
+                "enabled": true, "capacity": 1024, "currentSize": 12
+            }}),
+        ),
+        (
+            "ee.workspace_hygiene.v1.json",
+            "minimal",
+            json!({
+                "schema": "ee.workspace_hygiene.v1", "command": "workspace hygiene",
+                "readOnly": true, "gitSummary": {"dirtyPathCount": 1},
+                "outputTruncation": {"truncated": false},
+                "secretScan": {"skippedContentScanCount": 0}
+            }),
+        ),
+    ];
+    for (schema_file, preset, expected) in cases {
+        let input = if schema_file == "ee.workspace_hygiene.v1.json" {
+            read_json(repo_root().join("tests/golden/workspace_hygiene_public_json.snap"))?
+        } else {
+            read_json(schema_path(schema_file))?["examples"][0].clone()
+        };
+        let selected = apply_field_selector_to_json(&input.to_string(), &FieldSelector::parse(preset))
+            .map_err(|error| error.to_string())?;
+        let selected: Value = serde_json::from_str(&selected).map_err(|error| error.to_string())?;
+        assert_eq!(selected["data"], expected, "{schema_file} {preset}");
+        assert_eq!(selected["degraded"], input["degraded"], "{schema_file}");
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_dotted_fields_follow_arrays_and_bare_names_retain_recursive_selection() -> TestResult {
+    let response = json!({
+        "schema": "ee.response.v2", "success": true, "degraded": [],
+        "data": {
+            "command": "diag plan-cache",
+            "report": {"topKeys": [
+                {"key": "one", "count": 2, "secret": "unselected"},
+                {"key": "two", "count": 1, "secret": "unselected"}
+            ]},
+            "other": {"topKeys": [{"key": "other"}]}
+        }
+    })
+    .to_string();
+
+    for (selector, expected) in [
+        (
+            "report.topKeys.key,report.topKeys.count",
+            json!({"report": {"topKeys": [
+                {"key": "one", "count": 2}, {"key": "two", "count": 1}
+            ]}}),
+        ),
+        (
+            "key",
+            json!({
+                "report": {"topKeys": [{"key": "one"}, {"key": "two"}]},
+                "other": {"topKeys": [{"key": "other"}]}
+            }),
+        ),
+    ] {
+        let selected = apply_field_selector_to_json(&response, &FieldSelector::parse(selector))
+            .map_err(|error| error.to_string())?;
+        let selected: Value = serde_json::from_str(&selected).map_err(|error| error.to_string())?;
+        assert_eq!(selected["data"], expected, "{selector}");
+    }
+    let error = apply_field_selector_to_json(&response, &FieldSelector::parse("report.other.key"))
+        .expect_err("a leaf that exists elsewhere cannot validate a wrong parent path");
+    let error: Value = serde_json::from_str(&error_response_json(&error))
+        .map_err(|error| error.to_string())?;
+    assert_eq!(error["error"]["code"], "usage_unknown_field");
+    Ok(())
+}
+
+#[test]
+fn dotted_additions_preserve_selected_roots_and_empty_arrays() -> TestResult {
+    let report = json!({"x": 1, "inside": 2, "sibling": 3, "topKeys": []});
+    let response = json!({
+        "schema": "ee.response.v2", "success": true, "degraded": [],
+        "data": {"report": report, "other": {"outside": true}}
+    })
+    .to_string();
+    for (fields, expected) in [
+        // The flat selector already retained the entire report.
+        (
+            "report,outside,report.x",
+            json!({"report": report, "other": {"outside": true}}),
+        ),
+        // Here the flat selector narrowed report; the dotted selection
+        // adds x without reviving the excluded sibling.
+        ("report,inside,report.x", json!({"report": {"inside": 2, "x": 1}})),
+        ("report.topKeys.key", json!({"report": {"topKeys": []}})),
+    ] {
+        let selected = apply_field_selector_to_json(&response, &FieldSelector::parse(fields))
+            .map_err(|error| error.to_string())?;
+        let selected: Value = serde_json::from_str(&selected).map_err(|error| error.to_string())?;
+        assert_eq!(selected["data"], expected, "{fields}");
     }
     Ok(())
 }
@@ -633,12 +762,13 @@ fn assert_data_keys(value: &Value, expected: &[&str], label: &str) -> TestResult
 fn selected_names(value: &Value, declared: &[String]) -> BTreeSet<String> {
     let declared = declared.iter().map(String::as_str).collect::<BTreeSet<_>>();
     let mut observed = BTreeSet::new();
-    collect_selected_names(value, &declared, &mut observed);
+    collect_selected_names(value, "", &declared, &mut observed);
     observed
 }
 
 fn collect_selected_names(
     value: &Value,
+    prefix: &str,
     declared: &BTreeSet<&str>,
     observed: &mut BTreeSet<String>,
 ) {
@@ -648,12 +778,20 @@ fn collect_selected_names(
                 if declared.contains(key.as_str()) {
                     observed.insert(key.clone());
                 }
-                collect_selected_names(child, declared, observed);
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                if declared.contains(path.as_str()) {
+                    observed.insert(path.clone());
+                }
+                collect_selected_names(child, &path, declared, observed);
             }
         }
         Value::Array(items) => {
             for item in items {
-                collect_selected_names(item, declared, observed);
+                collect_selected_names(item, prefix, declared, observed);
             }
         }
         _ => {}

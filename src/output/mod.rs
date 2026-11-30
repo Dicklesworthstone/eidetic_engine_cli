@@ -171,7 +171,9 @@ impl FieldProfile {
 /// A selector may be a preset (`minimal`, `summary`, `standard`, `full`), an
 /// explicit field list (`docId,score,source`), or a preset plus additions
 /// (`minimal,why`). Field names are canonical response keys and are applied to
-/// the `data` payload only; envelope fields always remain present.
+/// the `data` payload only; envelope fields always remain present. Dotted
+/// paths select a particular branch (e.g. `report.hits`). Arrays are
+/// projected item by item without requiring an array index.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FieldSelector {
     raw: String,
@@ -1556,28 +1558,29 @@ pub fn apply_field_selector_to_json(
         return Ok(json.to_owned());
     }
 
-    let accepted_fields = collect_field_names(data);
     if !requested_fields.iter().any(|field| field == "*") {
-        if let Some(rejected) = requested_fields
-            .iter()
-            .filter(|field| {
-                selector
-                    .explicit_fields
-                    .iter()
-                    .any(|explicit| explicit == *field)
-            })
-            .find(|field| !accepted_fields.contains(field.as_str()))
-        {
-            return Err(unknown_field_error(rejected, &accepted_fields));
+        let accepted_names = std::cell::OnceCell::new();
+        let mut selected = BTreeSet::new();
+        let mut paths = Vec::new();
+        for field in &requested_fields {
+            let explicit = selector.explicit_fields.contains(field);
+            if field.contains('.')
+                && (!explicit || (!field.split('.').any(str::is_empty) && data_path_exists(data, field)))
+            {
+                paths.push(field.as_str());
+            } else {
+                if explicit && !data.contains_key(field) {
+                    let names = accepted_names.get_or_init(|| collect_field_names(data));
+                    if !names.contains(field) {
+                        return Err(unknown_field_error(field, names));
+                    }
+                }
+                // Preserve literal dotted keys when no rooted path resolves.
+                selected.insert(field.as_str());
+            }
         }
+        *data = filter_selected_data(data, &selected, &paths);
     }
-
-    let selected = requested_fields
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let filtered = filter_selected_data(data, &selected);
-    *data = filtered;
     object.insert(
         "fields".to_string(),
         serde_json::Value::String(selector.raw().to_string()),
@@ -1591,6 +1594,7 @@ pub fn apply_field_selector_to_json(
 fn filter_selected_data(
     data: &serde_json::Map<String, serde_json::Value>,
     selected: &BTreeSet<&str>,
+    paths: &[&str],
 ) -> serde_json::Map<String, serde_json::Value> {
     if selected.contains("*") {
         return data.clone();
@@ -1609,15 +1613,21 @@ fn filter_selected_data(
 
     let mut filtered = serde_json::Map::new();
     for (key, child) in data {
+        let nested_paths = paths_below(key, paths);
         if selected.contains(key.as_str()) {
-            let child = if child_selected.is_empty() {
+            // A selected root stays whole when the legacy flat filters have
+            // no matches beneath it. Adding a dotted path cannot remove fields.
+            let child = if child_selected.is_empty()
+                || (!nested_paths.is_empty() && !has_named_field(child, &child_selected))
+            {
                 child.clone()
             } else {
-                filter_selected_fields(child, &child_selected).unwrap_or_else(|| child.clone())
+                filter_selected_fields(child, &child_selected, &nested_paths)
+                    .unwrap_or_else(|| child.clone())
             };
             filtered.insert(key.clone(), child);
-        } else if !child_selected.is_empty()
-            && let Some(filtered_child) = filter_selected_fields(child, &child_selected)
+        } else if (!child_selected.is_empty() || !nested_paths.is_empty())
+            && let Some(filtered_child) = filter_selected_fields(child, &child_selected, &nested_paths)
         {
             filtered.insert(key.clone(), filtered_child);
         }
@@ -1698,6 +1708,90 @@ fn command_name_from_schema(schema: &str) -> String {
 
 fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&'static str] {
     match command {
+        "db status" | "db inspect" | "db check" | "db check-integrity" | "db reindex"
+        | "db migrations" => match preset {
+            FieldProfile::Minimal => &["command"],
+            FieldProfile::Summary => &[
+                "command",
+                "report.databasePath",
+                "report.exists",
+                "report.error",
+            ],
+            FieldProfile::Standard => &["command", "report"],
+            FieldProfile::Full => &["*"],
+        },
+        "diag contention" => match preset {
+            FieldProfile::Minimal => &["command", "report.schemaTag", "report.overallPosture"],
+            FieldProfile::Summary => &[
+                "command",
+                "report.schemaTag",
+                "report.overallPosture",
+                "report.topContention",
+                "report.unavailableSources",
+            ],
+            FieldProfile::Standard => &["command", "report"],
+            FieldProfile::Full => &["*"],
+        },
+        "diag plan-cache" => match preset {
+            FieldProfile::Minimal => &[
+                "command",
+                "report.enabled",
+                "report.capacity",
+                "report.currentSize",
+            ],
+            FieldProfile::Summary => &[
+                "command",
+                "report.enabled",
+                "report.capacity",
+                "report.currentSize",
+                "report.hits",
+                "report.misses",
+                "report.hitRate",
+                "report.envVarName",
+            ],
+            FieldProfile::Standard => &["command", "report"],
+            FieldProfile::Full => &["*"],
+        },
+        "workspace hygiene" => match preset {
+            FieldProfile::Minimal => &[
+                "schema",
+                "command",
+                "readOnly",
+                "gitSummary.dirtyPathCount",
+                "outputTruncation.truncated",
+                "secretScan.skippedContentScanCount",
+            ],
+            FieldProfile::Summary => &[
+                "schema",
+                "command",
+                "gitSummary",
+                "stagingRecommendations",
+                "doNotCommit",
+                "needsHumanReview",
+                "outputTruncation",
+                "secretScan",
+                "degraded",
+                "nextActions",
+            ],
+            FieldProfile::Standard => &[
+                "schema",
+                "command",
+                "readOnly",
+                "workspace",
+                "gitSummary",
+                "pathClassifications",
+                "stagingRecommendations",
+                "doNotCommit",
+                "needsHumanReview",
+                "outputTruncation",
+                "secretScan",
+                "coordinationState",
+                "beadsState",
+                "degraded",
+                "nextActions",
+            ],
+            FieldProfile::Full => &["*"],
+        },
         "search" => match preset {
             FieldProfile::Minimal => &[
                 "command",
@@ -2345,6 +2439,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
                 "found",
                 "is_tombstoned",
                 "memory",
+                "freshness",
                 "error",
             ],
             FieldProfile::Full => &["*"],
@@ -3048,9 +3143,47 @@ fn collect_field_names_inner(value: &serde_json::Value, fields: &mut BTreeSet<St
     }
 }
 
+fn data_path_exists(data: &serde_json::Map<String, serde_json::Value>, path: &str) -> bool {
+    let (key, tail) = path.split_once('.').unwrap_or((path, ""));
+    data.get(key)
+        .is_some_and(|value| tail.is_empty() || value_has_path(value, tail))
+}
+
+fn value_has_path(value: &serde_json::Value, path: &str) -> bool {
+    match value {
+        serde_json::Value::Object(object) => data_path_exists(object, path),
+        // Projecting a column of an empty collection is still a valid empty result.
+        serde_json::Value::Array(items) => {
+            items.is_empty() || items.iter().any(|item| value_has_path(item, path))
+        }
+        _ => false,
+    }
+}
+
+fn has_named_field(value: &serde_json::Value, names: &BTreeSet<&str>) -> bool {
+    match value {
+        serde_json::Value::Object(object) => object
+            .iter()
+            .any(|(key, child)| names.contains(key.as_str()) || has_named_field(child, names)),
+        serde_json::Value::Array(items) => items.iter().any(|item| has_named_field(item, names)),
+        _ => false,
+    }
+}
+
+fn paths_below<'a>(key: &str, paths: &[&'a str]) -> Vec<&'a str> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let (first, rest) = path.split_once('.')?;
+            (first == key).then_some(rest)
+        })
+        .collect()
+}
+
 fn filter_selected_fields(
     value: &serde_json::Value,
     selected: &BTreeSet<&str>,
+    paths: &[&str],
 ) -> Option<serde_json::Value> {
     if selected.contains("*") {
         return Some(value.clone());
@@ -3059,9 +3192,12 @@ fn filter_selected_fields(
         serde_json::Value::Object(object) => {
             let mut filtered = serde_json::Map::new();
             for (key, child) in object {
-                if selected.contains(key.as_str()) {
+                let nested_paths = paths_below(key, paths);
+                if selected.contains(key.as_str()) || paths.contains(&key.as_str()) {
                     filtered.insert(key.clone(), child.clone());
-                } else if let Some(filtered_child) = filter_selected_fields(child, selected) {
+                } else if (!selected.is_empty() || !nested_paths.is_empty())
+                    && let Some(filtered_child) = filter_selected_fields(child, selected, &nested_paths)
+                {
                     filtered.insert(key.clone(), filtered_child);
                 }
             }
@@ -3070,9 +3206,10 @@ fn filter_selected_fields(
         serde_json::Value::Array(items) => {
             let filtered = items
                 .iter()
-                .filter_map(|item| filter_selected_fields(item, selected))
+                .filter_map(|item| filter_selected_fields(item, selected, paths))
                 .collect::<Vec<_>>();
-            (!filtered.is_empty()).then_some(serde_json::Value::Array(filtered))
+            (!filtered.is_empty() || (items.is_empty() && !paths.is_empty()))
+                .then_some(serde_json::Value::Array(filtered))
         }
         _ => None,
     }

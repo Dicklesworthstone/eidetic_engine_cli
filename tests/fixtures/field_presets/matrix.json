@@ -34,6 +34,10 @@
     { "surface": "recall", "command": "recall", "schema_file": "ee.recall.v1.json" },
     { "surface": "memory_show", "command": "memory show", "schema_file": "ee.memory.show.v1.json" },
     { "surface": "memory_list", "command": "memory list", "schema_file": "ee.memory.list.v1.json" },
+    { "surface": "db_status", "command": "db status", "schema_file": "ee.db.inspect.v1.json" },
+    { "surface": "diag_contention", "command": "diag contention", "schema_file": "ee.diag.contention.v1.json" },
+    { "surface": "diag_plan_cache", "command": "diag plan-cache", "schema_file": "ee.diag.plan_cache.v1.json" },
+    { "surface": "workspace_hygiene", "command": "workspace hygiene", "schema_file": "ee.workspace_hygiene.v1.json" },
     { "surface": "status", "command": "status", "schema_file": "ee.status.v1.json" },
     { "surface": "doctor", "command": "doctor", "schema_file": "ee.doctor.v1.json" },
     {
