@@ -773,6 +773,41 @@ mod tests {
     }
 
     #[test]
+    fn old_complete_manifests_cannot_discard_unknown_versioned_tables() {
+        for (name, supported) in [
+            ("feedback_events_v037", true),
+            ("feedback_events_v999", false),
+            ("v084_pack_items", false), // Temporary table removed in V084.
+        ] {
+            let mut value = manifest();
+            value["verification"] = json!({"status": "verified"});
+            value["recoveryInventory"]["tables"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "table": name, "owner": "maintain", "disposition": "intentionally_ephemeral",
+                    "coverage": "legacy_debris_not_replayed", "rowCount": 1,
+                    "schemaCovered": true, "snapshotCovered": true
+                }));
+            assert_eq!(RestoreInventory::from_manifest(&value).is_ok(), supported);
+            let inspection = super::super::inspect_manifest(
+                Path::new("backup"),
+                Path::new("backup/manifest.json"),
+                "fixture",
+                &value,
+            );
+            assert_eq!(
+                inspection.verification_status.as_deref(),
+                Some(if supported {
+                    "verified"
+                } else {
+                    "incomplete_source_coverage"
+                })
+            );
+        }
+    }
+
+    #[test]
     fn real_migrated_store_contains_every_required_table() {
         let (_root, db, _path, _workspace) = fixture();
         let tables: BTreeSet<_> = db.list_user_tables().unwrap().into_iter().collect();

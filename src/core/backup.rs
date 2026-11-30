@@ -2056,18 +2056,27 @@ fn portable_cass_session_id(session_id: &str) -> String {
 }
 
 fn backup_table_policy(table: &str) -> BackupTablePolicy {
-    if legacy_migration_table(table) {
-        return BackupTablePolicy::new(
-            "maintain",
-            "intentionally_ephemeral",
-            "legacy_debris_not_replayed",
-        );
-    }
     if let Some(policy) = recovery::required_table_policy(table) {
         return policy;
     }
 
     match table {
+        // Historical inventory labels are part of the archive format. Only
+        // these migration-owned tables survive a successful migration with
+        // that disposition. A version in a name says nothing about ownership.
+        "audit_log_v038"
+        | "curation_candidates_v029"
+        | "curation_candidates_v033"
+        | "curation_candidates_v059"
+        | "curation_candidates_v060"
+        | "feedback_events_v037"
+        | "feedback_quarantine_v037"
+        | "graph_snapshots_v044"
+        | "memory_timestamp_spelling_repair_v124" => BackupTablePolicy::new(
+            "maintain",
+            "intentionally_ephemeral",
+            "legacy_debris_not_replayed",
+        ),
         "graph_snapshots" | "graph_algorithm_witnesses" | "graph_algorithm_results" => {
             BackupTablePolicy::new(
                 "retrieve",
@@ -2144,17 +2153,6 @@ fn backup_table_policy(table: &str) -> BackupTablePolicy {
         }
         _ => BackupTablePolicy::new("maintain", "unclassified", "unclassified"),
     }
-}
-
-fn legacy_migration_table(table: &str) -> bool {
-    let suffix_version = table.rsplit_once("_v").is_some_and(|(_, version)| {
-        !version.is_empty() && version.chars().all(|c| c.is_ascii_digit())
-    });
-    let prefix_version = table.strip_prefix('v').is_some_and(|rest| {
-        let digit_count = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-        digit_count > 0 && rest.as_bytes().get(digit_count) == Some(&b'_')
-    });
-    suffix_version || prefix_version
 }
 
 fn build_recovery_inventory(
@@ -2816,13 +2814,17 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
         required: true,
     };
 
+    // Restore requires both a supported schema and complete row coverage.
+    // An unknown empty table has no missing rows but still fails admission.
+    let complete_recovery = recovery_inventory.schema_coverage_complete
+        && recovery_inventory.snapshot_coverage_complete;
     let mut report = BackupCreateReport {
         schema: BACKUP_CREATE_SCHEMA_V1,
         backup_id: backup_id.clone(),
         label: normalized_label(options.label.as_deref()),
         status: if options.dry_run {
             "dry_run".to_owned()
-        } else if recovery_inventory.snapshot_coverage_complete && store_auth.is_some() {
+        } else if complete_recovery && store_auth.is_some() {
             "completed".to_owned()
         } else {
             "partial".to_owned()
@@ -2846,7 +2848,7 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
         link_count: stats.link_count,
         tag_count: stats.tag_count,
         audit_count: stats.audit_count,
-        verification_status: if !recovery_inventory.snapshot_coverage_complete {
+        verification_status: if !complete_recovery {
             "incomplete_source_coverage".to_owned()
         } else if options.dry_run {
             "not_checked".to_owned()
@@ -5550,11 +5552,17 @@ fn inspect_manifest(
     }
     let workspace = manifest.get("workspace").unwrap_or(&JsonValue::Null);
     let verification = manifest.get("verification").unwrap_or(&JsonValue::Null);
-    let verification_status = json_string(verification, "status");
-    if verification_status.as_deref() == Some("incomplete_source_coverage") {
+    let mut verification_status = json_string(verification, "status");
+    if verification_status.as_deref() == Some("incomplete_source_coverage")
+        || (manifest.get("recoveryInventory").is_some()
+            && recovery::RestoreInventory::from_manifest(manifest).is_err())
+    {
+        if verification_status.as_deref() == Some("verified") {
+            verification_status = Some("incomplete_source_coverage".to_owned());
+        }
         issues.push(BackupVerificationIssue::warning(
             "backup_source_coverage_incomplete",
-            "backup integrity is verifiable, but the recovery inventory reports source-of-truth rows that are not represented in restore artifacts",
+            "backup integrity can be checked, but the inventory does not establish complete recovery of the source schema and rows",
         ));
     }
     let artifacts = artifact_reports(manifest, &mut issues);
