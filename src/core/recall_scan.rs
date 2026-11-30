@@ -144,7 +144,7 @@ fn streams(query: &RecallQuery) -> Vec<Stream> {
         }
     }
     for path in &query.diff_paths {
-        path_selectors.insert((normalize_recall_path_selector(path), false));
+        path_selectors.insert((super::diff_path_identity(path).to_owned(), false));
     }
     let mut streams = Vec::new();
     if !path_selectors.is_empty() {
@@ -239,7 +239,7 @@ fn load_bounded(
     let diffs = query
         .diff_paths
         .iter()
-        .map(|p| normalize_recall_path_selector(p))
+        .map(|path| super::diff_path_identity(path))
         .collect::<BTreeSet<_>>();
     let symbols = query
         .symbols

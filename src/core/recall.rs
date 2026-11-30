@@ -342,14 +342,16 @@ pub fn normalize_recall_symbol_selector(selector: &str) -> String {
     .unwrap_or_else(|| selector.to_owned())
 }
 
+// Diff paths name actual files. Whitespace is part of the identity, unlike
+// surrounding whitespace in an explicitly typed --path selector.
+fn diff_path_identity(path: &str) -> &str {
+    path.strip_prefix("./").unwrap_or(path)
+}
+
 fn diff_name_only_changed_paths(name_only_text: &str) -> Vec<String> {
     let mut paths = std::collections::BTreeSet::new();
-    for line in name_only_text.lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        paths.insert(normalize_recall_path_selector(line));
+    for line in name_only_text.lines().filter(|line| !line.is_empty()) {
+        paths.insert(diff_path_identity(line).to_owned());
     }
     paths.into_iter().collect()
 }
@@ -572,10 +574,10 @@ pub fn evaluate_recall(
         .iter()
         .map(|selector| normalize_recall_path_selector(selector))
         .collect();
-    let diff_set: std::collections::BTreeSet<String> = query
+    let diff_set: std::collections::BTreeSet<&str> = query
         .diff_paths
         .iter()
-        .map(|selector| normalize_recall_path_selector(selector))
+        .map(|path| diff_path_identity(path))
         .collect();
     let symbol_set: std::collections::BTreeSet<String> = query
         .symbols
@@ -848,7 +850,9 @@ pub fn collect_diff_paths_via_git(
         .arg("-C")
         .arg(workspace_path)
         .arg("diff")
-        .arg("--name-only");
+        .arg("--relative")
+        .arg("--name-only")
+        .arg("-z");
     if staged {
         command.arg("--cached");
     }
@@ -867,9 +871,17 @@ pub fn collect_diff_paths_via_git(
             stderr.trim()
         ));
     }
-    Ok(diff_name_only_changed_paths(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    // In -z mode Git emits literal bytes including embedded newlines. Anchor
+    // paths are UTF-8, so an unrepresentable name cannot match; never turn it
+    // into a different valid name through lossy decoding.
+    let paths: std::collections::BTreeSet<_> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .map(str::to_owned)
+        .collect();
+    Ok(paths.into_iter().collect())
 }
 
 /// Outcome of resolving an optional `--cursor` flag against the live query
@@ -1658,6 +1670,39 @@ mod cli_surface_tests {
     }
 
     #[test]
+    fn git_diff_yields_unquoted_names_relative_to_the_addressed_workspace() {
+        let repo = tempfile::tempdir().unwrap();
+        let workspace = repo.path().join("nested");
+        std::fs::create_dir(&workspace).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "core.quotePath", "true"]);
+        std::fs::write(workspace.join("café.rs"), "old").unwrap();
+        std::fs::write(repo.path().join("outside.rs"), "outside").unwrap();
+        git(&["add", "--", "."]);
+        assert_eq!(
+            collect_diff_paths_via_git(&workspace, None, true).unwrap(),
+            vec!["café.rs"]
+        );
+        std::fs::write(workspace.join("café.rs"), "new").unwrap();
+        assert_eq!(
+            collect_diff_paths_via_git(&workspace, None, false).unwrap(),
+            vec!["café.rs"]
+        );
+    }
+
+    #[test]
     fn git_ref_validation_rejects_option_shaped_refs() {
         let workspace = std::path::Path::new(".");
         let result = collect_diff_paths_via_git(workspace, Some("--output=/tmp/x"), false);
@@ -1847,6 +1892,18 @@ mod tests {
             diff_changed_paths(name_only),
             diff_name_only_changed_paths(name_only)
         );
+    }
+
+    #[test]
+    fn diff_paths_preserve_whitespace_when_matching_anchors() {
+        let rows = [row("mem_only", Some("src/worker.rs"), None)];
+        let mut query = RecallQuery {
+            diff_paths: vec!["src/worker.rs ".to_owned()],
+            ..RecallQuery::default()
+        };
+        assert!(evaluate_recall(&query, &rows, Some(7), 7).items.is_empty());
+        query.diff_paths = vec!["./src/worker.rs".to_owned()];
+        assert_eq!(evaluate_recall(&query, &rows, Some(7), 7).items.len(), 1);
     }
 
     #[test]
