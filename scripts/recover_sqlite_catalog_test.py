@@ -44,9 +44,12 @@ class CatalogRecoveryTest(unittest.TestCase):
     def test_inspection_and_verified_recovery_from_wal_snapshot(self):
         self.writer.execute("PRAGMA journal_mode=WAL")
         self.writer.execute("PRAGMA wal_autocheckpoint=0")
+        self.writer.execute(
+            "CREATE TRIGGER record_history AFTER INSERT ON curation_candidates_v029 "
+            "BEGIN INSERT INTO history VALUES (NEW.id); END"
+        )
         self.writer.executescript(
             "INSERT INTO curation_candidates_v029 VALUES ('two','approved');"
-            "INSERT INTO history VALUES ('two');"
         )
         self.reorder()
         files = [self.source, Path(str(self.source) + "-wal")]
@@ -54,6 +57,7 @@ class CatalogRecoveryTest(unittest.TestCase):
         diagnosed = self.invoke()
         self.assertEqual(diagnosed.returncode, 1, diagnosed.stderr)
         self.assertIn("idx_status", diagnosed.stdout)
+        self.assertIn("record_history", diagnosed.stdout)
         recovered = self.invoke("--output", self.output)
         self.assertEqual(recovered.returncode, 0, recovered.stderr)
         self.assertEqual(before, [hashlib.sha256(p.read_bytes()).digest() for p in files])
@@ -66,6 +70,41 @@ class CatalogRecoveryTest(unittest.TestCase):
             )
             self.assertEqual(db.execute("SELECT id FROM history ORDER BY id").fetchall(),
                              [("one",), ("two",)])
+            db.execute("INSERT INTO curation_candidates_v029 VALUES ('three','pending')")
+            self.assertEqual(db.execute("SELECT id FROM history WHERE id='three'").fetchall(),
+                             [("three",)])
+
+    def test_trigger_only_view_repair_preserves_sibling_order(self):
+        self.writer.executescript(
+            "CREATE TABLE log (event TEXT);"
+            "CREATE VIEW actions AS SELECT event FROM log;"
+            "CREATE TRIGGER first_trigger INSTEAD OF INSERT ON actions "
+            "BEGIN INSERT INTO log VALUES (NEW.event || '-first'); END;"
+            "CREATE TRIGGER second_trigger INSTEAD OF INSERT ON actions "
+            "BEGIN INSERT INTO log VALUES (NEW.event || '-second'); END;"
+            "INSERT INTO actions VALUES ('before');"
+        )
+        # Put the view between the two triggers. Moving the first trigger
+        # alone would reverse the behavior observed on the same SQLite build.
+        self.writer.executescript(
+            "PRAGMA writable_schema=ON;"
+            "UPDATE sqlite_schema SET rowid=101 WHERE name='second_trigger';"
+            "UPDATE sqlite_schema SET rowid=100 WHERE name='actions';"
+        )
+        with closing(sqlite3.connect(self.source)) as db:
+            with self.assertRaisesRegex(sqlite3.DatabaseError, "malformed database schema"):
+                db.execute("SELECT * FROM actions").fetchall()
+        diagnosed = self.invoke()
+        self.assertEqual(diagnosed.returncode, 1, diagnosed.stderr)
+        self.assertIn("first_trigger", diagnosed.stdout)
+        self.assertNotIn("second_trigger", diagnosed.stdout)
+        recovered = self.invoke("--output", self.output)
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        with closing(sqlite3.connect(self.output)) as db:
+            db.execute("INSERT INTO actions VALUES ('after')")
+            events = [row[0] for row in db.execute("SELECT event FROM log ORDER BY rowid")]
+            self.assertEqual(len(events), 4)
+            self.assertEqual([e.replace("before", "after") for e in events[:2]], events[2:])
 
     def test_unrelated_integrity_failure_refuses_publication(self):
         self.writer.execute("INSERT INTO history VALUES ('missing')")

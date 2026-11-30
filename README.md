@@ -3106,7 +3106,7 @@ enrollment credentials are a separate recovery concern.
 
 Some older stores still open in EE but stock SQLite reports
 `malformed database schema (idx_curation_candidates_workspace) - no such table`.
-An index can precede its owning table in the on-disk catalog. The following
+An index or trigger can precede its owning table or view in the on-disk catalog. The following
 commands use Python 3 and its stock SQLite library (3.38 or newer) to inspect
 the physical row order and recover a separate database file.
 
@@ -3115,9 +3115,10 @@ python3 scripts/recover_sqlite_catalog.py /workspace/.ee/ee.db
 python3 scripts/recover_sqlite_catalog.py /workspace/.ee/ee.db --output /recovery/ee.db
 ```
 
-Inspection exits 0 when the catalog has no misplaced indexes, 1 when it finds
+Inspection exits 0 when the catalog has no misplaced indexes or triggers, 1 when it finds
 them, and 2 on error. Recovery takes a read-only snapshot including committed
-WAL pages. It moves only misplaced index catalog entries in the copy, then
+WAL pages. It moves misplaced index entries and affected trigger groups in
+the copy, preserving trigger load order within each table or view. It then
 reopens that copy with stock SQLite and checks the schema, indexes, data, and
 foreign keys. Success publishes an owner-only file at a new path. Use a
 destination directory on a filesystem that supports hard links. The source

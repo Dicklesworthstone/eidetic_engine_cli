@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diagnose index-before-table catalog rows and recover a separate store copy."""
+"""Recover a separate store copy when indexes or triggers precede their owners."""
 
 import argparse
 import os
@@ -20,14 +20,19 @@ def catalog(db):
     ).fetchall()
 
 
-def misplaced_indexes(rows):
-    # SQLite identifiers are case-insensitive for ASCII only.
-    fold = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
-    tables = {name.translate(fold): rid for rid, kind, name, *_ in rows if kind == "table"}
+# SQLite identifiers are case-insensitive for ASCII only.
+ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def misplaced_objects(rows):
+    owners = {
+        name.translate(ASCII_FOLD): rid
+        for rid, kind, name, *_ in rows if kind in ("table", "view")
+    }
     return [
-        (rid, name, owner)
+        (rid, kind, name, owner)
         for rid, kind, name, owner, _, _ in rows
-        if kind == "index" and owner.translate(fold) in tables and rid < tables[owner.translate(fold)]
+        if kind in ("index", "trigger") and rid < owners.get(owner.translate(ASCII_FOLD), rid)
     ]
 
 
@@ -56,16 +61,27 @@ def recover(source, output):
         # mode=ro (without immutable=1) includes committed data in a live WAL.
         src.execute("BEGIN")
         rows = catalog(src)
-        indexes = misplaced_indexes(rows)
-        if not indexes:
+        misplaced = misplaced_objects(rows)
+        if not misplaced:
             if output is not None:
-                raise ValueError("No index-before-table rows to repair")
-            print("No index-before-table rows found.")
+                raise ValueError("No misplaced indexes or triggers to repair")
+            print("No misplaced indexes or triggers found.")
             return 0
-        for rid, name, owner in indexes:
-            print(f"Index {name!r} (catalog row {rid}) precedes its table {owner!r}.")
+        for rid, kind, name, owner in misplaced:
+            print(f"{kind.capitalize()} {name!r} (catalog row {rid}) precedes its owner {owner!r}.")
         if output is None:
             return 1
+        # Moving just an early trigger past a later sibling changes their
+        # load order. Move each affected owner's complete trigger group in
+        # the original catalog order, including triggers already after it.
+        trigger_owners = {
+            owner.translate(ASCII_FOLD) for _, kind, _, owner in misplaced if kind == "trigger"
+        }
+        moved_ids = {rid for rid, _, _, _ in misplaced}
+        moved_ids.update(
+            rid for rid, kind, _, owner, _, _ in rows
+            if kind == "trigger" and owner.translate(ASCII_FOLD) in trigger_owners
+        )
         with tempfile.TemporaryDirectory(dir=output.parent) as staging:
             copy = Path(staging) / "recovered.db"
             with closing(sqlite3.connect(copy)) as dst:
@@ -80,9 +96,9 @@ def recover(source, output):
                     # Assign new rowids above every existing object; leave DDL,
                     # index B-trees, and all application tables untouched.
                     last = rows[-1][0]
-                    if last > (2**63 - 1) - len(indexes):
+                    if last > (2**63 - 1) - len(moved_ids):
                         raise ValueError("Catalog has insufficient unused rowids")
-                    for i, (rid, _, _) in enumerate(indexes, 1):
+                    for i, rid in enumerate(sorted(moved_ids), 1):
                         cursor = dst.execute(
                             "UPDATE sqlite_schema SET rowid=? WHERE rowid=?", (last + i, rid)
                         )
@@ -96,7 +112,7 @@ def recover(source, output):
                 if checked.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise ValueError("Recovered copy failed SQLite foreign_key_check")
                 after = catalog(checked)
-                if misplaced_indexes(after) or sorted(r[1:] for r in after) != sorted(r[1:] for r in rows):
+                if misplaced_objects(after) or sorted(r[1:] for r in after) != sorted(r[1:] for r in rows):
                     raise ValueError("Recovered catalog failed the schema-preservation check")
             os.chmod(copy, 0o600)
             check_output(output)
