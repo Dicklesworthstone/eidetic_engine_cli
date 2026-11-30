@@ -30814,6 +30814,36 @@ impl DbConnection {
             .map(Option::flatten)
     }
 
+    /// Read sparse typed fields for a workspace's selected revisions. Preserve
+    /// historical rows and keep the bind count bounded for every caller.
+    pub(crate) fn memory_typed_fields_for_export(
+        &self,
+        workspace_id: &str,
+        ids: &[&str],
+    ) -> Result<BTreeMap<String, String>> {
+        let mut fields = BTreeMap::new();
+        for page in ids.chunks(MEMORY_INDEX_METADATA_BATCH_SIZE) {
+            let placeholders = (2..=page.len() + 1)
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, typed_fields_json FROM memories WHERE workspace_id = ?1 \
+                 AND id IN ({placeholders}) AND typed_fields_json IS NOT NULL"
+            );
+            let mut params = Vec::with_capacity(page.len() + 1);
+            params.push(Value::Text(workspace_id.to_owned()));
+            params.extend(page.iter().map(|id| Value::Text((*id).to_owned())));
+            for row in self.query_for(DbOperation::Query, &sql, &params)? {
+                let id = required_text(&row, 0, DbOperation::Query, "id")?;
+                if let Some(raw) = optional_text(&row, 1)? {
+                    fields.insert(id.to_owned(), raw.to_owned());
+                }
+            }
+        }
+        Ok(fields)
+    }
+
     /// Validate and store a memory kind-specific typed-field sidecar.
     ///
     /// Passing `None` clears the sidecar. Passing raw JSON stores the
@@ -65801,6 +65831,21 @@ UPDATE memories
         let stored = connection
             .get_memory_typed_fields_json(memory_id)?
             .ok_or_else(|| TestFailure::new("typed fields sidecar missing"))?;
+        let mut page_ids = vec!["mem_missing"; super::MEMORY_INDEX_METADATA_BATCH_SIZE];
+        page_ids.push(memory_id);
+        let (fields, queries) = super::capture_query_sql_for_test(|| {
+            connection.memory_typed_fields_for_export(&input.workspace_id, &page_ids)
+        });
+        let fields = fields?;
+        ensure_equal(&queries.len(), &2, "one typed-fields query per bind page")?;
+        ensure_equal(&fields.len(), &1, "only populated selected fields")?;
+        ensure_equal(&fields.get(memory_id), &Some(&stored), "scalar/batch fields")?;
+        ensure(
+            connection
+                .memory_typed_fields_for_export("another-workspace", &[memory_id])?
+                .is_empty(),
+            "other workspace sidecars must not enter an export",
+        )?;
         let parsed: serde_json::Value =
             serde_json::from_str(&stored).map_err(|error| error.to_string())?;
         ensure_equal(

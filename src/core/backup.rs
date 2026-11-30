@@ -5848,40 +5848,6 @@ fn load_export_data_in_current_snapshot(
         })?;
     let mut typed_fields_by_memory = BTreeMap::new();
     let mut code_anchors_by_memory = BTreeMap::new();
-    for memory in &memories {
-        let anchors = connection
-            .list_memory_code_anchor_sources(&memory.id)
-            .map_err(work_history_error)?;
-        if !anchors.is_empty() {
-            code_anchors_by_memory.insert(
-                memory.id.clone(),
-                anchors
-                    .into_iter()
-                    .map(|surface| crate::models::jsonl::ExportCodeAnchorRecord {
-                        kind: surface.anchor.anchor_kind.as_str().to_owned(),
-                        value: surface.normalized_value,
-                        source: surface.anchor.source.as_str().to_owned(),
-                        provenance: surface.anchor.provenance,
-                    })
-                    .collect(),
-            );
-        }
-        if let Some(raw) = connection
-            .get_memory_typed_fields_json(&memory.id)
-            .map_err(work_history_error)?
-        {
-            let kind = memory
-                .kind
-                .parse()
-                .map_err(|_| work_history_error("invalid typed memory kind"))?;
-            let canonical =
-                crate::models::memory::canonicalize_typed_memory_fields_json(&kind, &raw)
-                    .map_err(|_| work_history_error("invalid durable typed memory fields"))?;
-            let value = serde_json::from_str(&canonical)
-                .map_err(|_| work_history_error("invalid durable typed memory fields"))?;
-            typed_fields_by_memory.insert(memory.id.clone(), value);
-        }
-    }
     let memory_ids = memories
         .iter()
         .map(|memory| memory.id.clone())
@@ -5897,11 +5863,46 @@ fn load_export_data_in_current_snapshot(
         .iter()
         .map(|memory| (memory.id.clone(), Vec::new()))
         .collect::<BTreeMap<_, _>>();
-    for memory_chunk in memories.chunks(128) {
+    for memory_chunk in memories.chunks(crate::db::MEMORY_INDEX_METADATA_BATCH_SIZE) {
         let ids = memory_chunk
             .iter()
             .map(|memory| memory.id.as_str())
             .collect::<Vec<_>>();
+
+        let anchors_by_id = connection
+            .list_memory_code_anchor_sources_batch(&ids)
+            .map_err(work_history_error)?;
+        for (memory_id, anchors) in anchors_by_id {
+            code_anchors_by_memory.insert(
+                memory_id,
+                anchors
+                    .into_iter()
+                    .map(|surface| crate::models::jsonl::ExportCodeAnchorRecord {
+                        kind: surface.anchor.anchor_kind.as_str().to_owned(),
+                        value: surface.normalized_value,
+                        source: surface.anchor.source.as_str().to_owned(),
+                        provenance: surface.anchor.provenance,
+                    })
+                    .collect(),
+            );
+        }
+        let typed = connection
+            .memory_typed_fields_for_export(&workspace.id, &ids)
+            .map_err(work_history_error)?;
+        for memory in memory_chunk {
+            if let Some(raw) = typed.get(&memory.id) {
+                let kind = memory
+                    .kind
+                    .parse()
+                    .map_err(|_| work_history_error("invalid typed memory kind"))?;
+                let canonical =
+                    crate::models::memory::canonicalize_typed_memory_fields_json(&kind, raw)
+                        .map_err(|_| work_history_error("invalid durable typed memory fields"))?;
+                let value = serde_json::from_str(&canonical)
+                    .map_err(|_| work_history_error("invalid durable typed memory fields"))?;
+                typed_fields_by_memory.insert(memory.id.clone(), value);
+            }
+        }
         let tags =
             connection
                 .get_memory_tags_batch(&ids)
