@@ -28891,6 +28891,33 @@ impl DbConnection {
         rows.iter().map(stored_memory_anchor_from_row).collect()
     }
 
+    /// Select drift-report bodies from the addressed workspace before reading
+    /// any anchor metadata. Named lookups can inspect a superseded revision.
+    pub(crate) fn memory_drift_report_sources(
+        &self,
+        workspace_id: &str,
+        memory_id: Option<&str>,
+        include_tombstoned: bool,
+        limit: u32,
+    ) -> Result<Vec<StoredMemory>> {
+        let mut sql = String::from(
+            "SELECT id, workspace_id, level, kind, content, workflow_id, confidence, utility, importance, provenance_uri, trust_class, trust_subclass, provenance_chain_hash, provenance_chain_hash_version, provenance_verification_status, provenance_verified_at, provenance_verification_note, created_at, updated_at, tombstoned_at, valid_from, valid_to FROM memories WHERE workspace_id = ?1",
+        );
+        let mut args = vec![Value::Text(workspace_id.to_owned())];
+        if let Some(id) = memory_id {
+            sql.push_str(" AND id = ?2");
+            args.push(Value::Text(id.to_owned()));
+        } else if !include_tombstoned {
+            sql.push_str(" AND tombstoned_at IS NULL AND superseded_at IS NULL");
+        }
+        args.push(Value::BigInt(i64::from(limit)));
+        sql.push_str(&format!(" ORDER BY id ASC LIMIT ?{}", args.len()));
+        self.query_for(DbOperation::Query, &sql, &args)?
+            .iter()
+            .map(stored_memory_from_row)
+            .collect()
+    }
+
     /// Page current memories with canonical path anchors, independently of
     /// the rebuildable reverse index. The cursor advances over examined rows,
     /// including rows whose source has not changed.

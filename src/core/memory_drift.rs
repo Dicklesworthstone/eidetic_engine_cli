@@ -1670,7 +1670,11 @@ fn build_memory_drift_report_in_snapshot(
         .unwrap_or_else(|_| options.workspace_path.to_path_buf());
     // GH#23: prefer the DB's own path-keyed workspace row (user-global store
     // support), falling back to the canonical-path hash.
-    let workspace_id = super::memory::workspace_id_for_database(connection, options.workspace_path);
+    let workspace_id = super::workspace::bound_workspace_id_or_hash(
+        connection,
+        &super::workspace::stable_workspace_id(&workspace_path),
+        &[options.workspace_path, workspace_path.as_path()],
+    )?;
     let limit = options.limit.max(1);
 
     let (items, generated_at) = match options.mode {
@@ -1693,6 +1697,7 @@ fn build_memory_drift_report_in_snapshot(
                 vec![memory_drift_report_one_memory(
                     connection,
                     &workspace_path,
+                    &workspace_id,
                     memory_id,
                     options.include_tombstoned,
                 )?],
@@ -1736,31 +1741,49 @@ fn memory_drift_report_all_memories(
     include_tombstoned: bool,
 ) -> Result<Vec<MemoryDriftSelectionHint>, DomainError> {
     let memories = connection
-        .list_memories(workspace_id, None, include_tombstoned)
+        .memory_drift_report_sources(workspace_id, None, include_tombstoned, limit)
         .map_err(|error| DomainError::Storage {
             message: format!("Failed to list memories for drift report: {error}"),
             repair: Some("ee doctor --json".to_owned()),
         })?;
+    let ids: Vec<_> = memories.iter().map(|memory| memory.id.as_str()).collect();
+    let mut anchors = connection
+        .list_memory_anchors_batch(&ids)
+        .map_err(|_| DomainError::Storage {
+            message: "Could not read the canonical anchors for the drift report.".to_owned(),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+    let mut sources = connection
+        .list_memory_code_anchor_sources_batch(&ids)
+        .map_err(|_| DomainError::Storage {
+            message: "Could not read the bound paths for the drift report.".to_owned(),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
     let git = GitDriftProbe::new(workspace_path);
-    memories
-        .iter()
-        .take(limit as usize)
-        .map(|memory| memory_drift_report_hint_from_memory(connection, &git, memory))
-        .collect()
+    Ok(memories.iter().map(|memory| {
+        memory_drift_report_hint_from_memory_and_anchors(
+            &git,
+            memory,
+            anchors.remove(&memory.id).unwrap_or_default(),
+            &sources.remove(&memory.id).unwrap_or_default(),
+        )
+    }).collect())
 }
 
 fn memory_drift_report_one_memory(
     connection: &DbConnection,
     workspace_path: &Path,
+    workspace_id: &str,
     memory_id: &str,
     include_tombstoned: bool,
 ) -> Result<MemoryDriftSelectionHint, DomainError> {
     let memory = connection
-        .get_memory(memory_id)
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to query memory for drift report: {error}"),
+        .memory_drift_report_sources(workspace_id, Some(memory_id), true, 1)
+        .map_err(|_| DomainError::Storage {
+            message: "Failed to query memory for drift report.".to_owned(),
             repair: Some("ee doctor --json".to_owned()),
         })?
+        .pop()
         .ok_or_else(|| DomainError::NotFound {
             resource: "memory".to_owned(),
             id: memory_id.to_owned(),
@@ -6811,6 +6834,64 @@ mod tests {
         let one_expected: MemoryDriftReport =
             serde_json::from_str(one_fixture).expect("one-memory report golden remains valid JSON");
         assert_eq!(one_report, one_expected);
+    }
+
+    #[test]
+    fn shared_store_drift_filters_owner_before_hydration_and_bounds_all_sources() -> Result<(), String> {
+        let root = Path::new("/drift-shared-a");
+        let (db, workspace) = recent_pack_test_connection(root)?;
+        let other = stable_workspace_id(Path::new("/drift-shared-b"));
+        db.insert_workspace(&other, &CreateWorkspaceInput {
+            path: "/drift-shared-b".to_owned(), name: None,
+        }).map_err(|error| error.to_string())?;
+        let local_a = format!("mem_{:026}", 2);
+        let local_b = format!("mem_{:026}", 3);
+        let foreign = format!("mem_{:026}", 1);
+        for (owner, id) in [(&workspace, &local_b), (&other, &foreign), (&workspace, &local_a)] {
+            insert_recent_pack_test_memory(&db, owner, id, false)?;
+        }
+        let options = MemoryDriftReportOptions {
+            database_path: Path::new(":memory:"),
+            workspace_path: root,
+            mode: MemoryDriftReportMode::AllMemories,
+            memory_id: None,
+            limit: 1,
+            include_tombstoned: false,
+            as_of: None,
+        };
+        let (result, queries) = crate::db::capture_query_sql_for_test(|| {
+            build_memory_drift_report_with_connection(&db, &options)
+        });
+        let page = result.map_err(|error| error.to_string())?;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].memory_id, local_a);
+        assert!(queries.iter().any(|sql| sql.contains("FROM memories WHERE workspace_id = ?1")
+            && sql.contains("ORDER BY id ASC LIMIT")));
+        let mut one = MemoryDriftReportOptions {
+            mode: MemoryDriftReportMode::OneMemory,
+            memory_id: Some(&foreign),
+            ..options
+        };
+        for historical in [false, true] {
+            one.include_tombstoned = historical;
+            assert!(matches!(
+                build_memory_drift_report_with_connection(&db, &one),
+                Err(DomainError::NotFound { .. })
+            ));
+        }
+        one.memory_id = Some(&local_a);
+        let local = build_memory_drift_report_with_connection(&db, &one)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(local.items, page.items);
+        db.tombstone_memory(&local_a).map_err(|error| error.to_string())?;
+        one.include_tombstoned = false;
+        assert!(matches!(
+            build_memory_drift_report_with_connection(&db, &one),
+            Err(DomainError::NotFound { .. })
+        ));
+        one.include_tombstoned = true;
+        assert!(build_memory_drift_report_with_connection(&db, &one).is_ok());
+        Ok(())
     }
 
     #[test]
