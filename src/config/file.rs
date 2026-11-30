@@ -1961,6 +1961,16 @@ fn validate_config_keys(document: &DocumentMut) -> Result<(), ConfigParseError> 
     validate_config_table(document.as_table(), "", "")
 }
 
+/// Sections governing disclosure, trust, or participation in shared memory.
+pub(crate) fn policy_section(key: &str) -> Option<&str> {
+    let section = key.split('.').next()?;
+    matches!(
+        section,
+        "policy" | "privacy" | "redaction" | "trust" | "memory"
+    )
+    .then_some(section)
+}
+
 fn validate_config_table(
     table: &dyn TableLike,
     schema_path: &str,
@@ -1985,6 +1995,18 @@ fn validate_config_table(
 
         let child_schema_path = append_config_path(schema_path, key);
         let child_display_path = append_config_path(display_path, key);
+        // A scalar or array in place of a policy table hides every nested
+        // setting from the optional field readers. Reject it before callers
+        // can mistake those settings for absent and apply defaults.
+        if policy_section(&child_schema_path).is_some()
+            && config_key_policy(&child_schema_path).is_some()
+            && item.as_table_like().is_none()
+        {
+            return Err(ConfigParseError::InvalidType {
+                key: child_display_path,
+                expected: "a table",
+            });
+        }
         if let Some(tables) = item.as_array_of_tables() {
             let array_schema_path = format!("{child_schema_path}[]");
             if config_key_policy(&array_schema_path).is_some() {
@@ -3106,10 +3128,11 @@ fn optional_regex_array_path(
         return Ok(None);
     };
     for pattern in &patterns {
-        Regex::new(pattern).map_err(|source| ConfigParseError::InvalidValue {
+        Regex::new(pattern).map_err(|_| ConfigParseError::InvalidValue {
             key: key_path_name(sections, key),
             value: pattern.clone(),
-            message: format!("expected a valid regex: {source}"),
+            // regex::Error includes the entire pattern, which may be private.
+            message: "expected a valid regular expression".to_string(),
         })?;
     }
     Ok(Some(patterns))
@@ -5129,8 +5152,40 @@ requires_consent = true
     }
 
     #[test]
+    fn policy_tables_cannot_silently_fall_back_to_defaults() -> TestResult {
+        for (input, path) in [
+            ("memory = false", "memory"),
+            ("[[privacy]]\nredact_secrets = true", "privacy"),
+            (
+                "[policy]\noutput_redaction = true",
+                "policy.output_redaction",
+            ),
+            ("[redaction]\ndefaults = []", "redaction.defaults"),
+        ] {
+            let error = expect_config_error(input)?;
+            ensure(
+                matches!(error, ConfigParseError::InvalidType { key, expected: "a table" } if key == path),
+                format!("a malformed {path} table must be rejected"),
+            )?;
+        }
+        let config = ConfigFile::parse("policy = { output_redaction = { enabled = false } }")
+            .map_err(|error| error.to_string())?;
+        ensure(
+            config.policy.output_redaction.enabled == Some(false),
+            "valid inline policy tables must preserve the configured value",
+        )
+    }
+
+    #[test]
     fn rejects_invalid_secret_detector_allow_regex() -> TestResult {
-        let error = expect_config_error("[policy.secret_detector]\nallow_regex = [\"[\"]\n")?;
+        let error = expect_config_error("[policy.secret_detector]\nallow_regex = ['private-literal[']")?;
+        let diagnostic = error.to_string();
+        ensure(
+            diagnostic.contains("policy.secret_detector.allow_regex")
+                && diagnostic.contains("regular expression")
+                && !diagnostic.contains("private-literal"),
+            "invalid regex diagnostic must identify the key without disclosing the pattern",
+        )?;
 
         ensure(
             matches!(
