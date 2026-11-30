@@ -13928,6 +13928,24 @@ fn prepare_revision_seal(
     Ok(seal)
 }
 
+/// A hold names a physical memory ID. Publishing a successor under a new ID
+/// would admit it before review and leave rejection targeting only its parent.
+fn require_revision_source_reviewed(
+    connection: &DbConnection,
+    original: &StoredMemory,
+) -> crate::db::Result<()> {
+    if !connection
+        .pending_memory_review_ids(&original.workspace_id, &[original.id.as_str()])?
+        .is_empty()
+    {
+        return Err(crate::db::DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "Cannot revise memory pending review. Inspect ee outcome quarantine list --status pending --json before retrying.".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn require_unchanged_revision_seal(
     connection: &DbConnection,
     original: &StoredMemory,
@@ -14020,6 +14038,13 @@ where
                 return report;
             }
         };
+
+    if let Err(error) = require_revision_source_reviewed(&conn, &original) {
+        let mut report =
+            MemoryReviseReport::error(options.original_memory_id.to_owned(), error.to_string());
+        report.dry_run = options.dry_run;
+        return report;
+    }
 
     // Typed data belongs to the immutable revision. Prepare before preview
     // and recheck the source inside the transaction before publication.
@@ -14296,7 +14321,9 @@ where
                 require_unchanged_revision_seal(&conn, &original, &revealed)?;
             }
             conn.insert_search_index_job(&index_job_id, &index_input)?;
-            Ok(())
+            // Recheck after extension hooks and index enqueue. A hold acquired
+            // since preparation rolls back the complete revision transaction.
+            require_revision_source_reviewed(&conn, &original)
         })
         .map_err(|error| format!("Failed to commit revision: {error}"));
 
@@ -22425,6 +22452,65 @@ mod tests {
             "only verified reveal and later ordinary revision were published",
         )?;
         connection.close().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn revision_waits_for_review_and_rolls_back_if_hold_appears_during_publish() -> TestResult {
+        let (_temp, database, workspace_id) = memory_maintenance_fixture()?;
+        let source = "mem_00000000000000000000000001";
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let input = remember_test_memory_input(&workspace_id, "A time-bound fact.");
+        let mut options = ReviseMemoryOptions {
+            database_path: &database,
+            original_memory_id: source,
+            content: Some("Updated time-bound fact."),
+            level: None,
+            kind: None,
+            confidence: None,
+            tags: None,
+            provenance_uri: None,
+            reason: ReviseReason::Update,
+            actor: Some("revision-review-test"),
+            dry_run: false,
+        };
+        let before = seal_revision_snapshot(&database, source)?;
+        let late_hold = revise_memory_with_transaction_hook(
+            &options,
+            UnchangedRevisionPolicy::Reject,
+            |txn, context| {
+                remember_curation_withdraw_test_source(txn, &input, &context.original_id, "held")
+                    .map_err(|message| crate::db::DbError::MalformedRow {
+                        operation: DbOperation::Execute,
+                        message,
+                    })
+            },
+        );
+        assert!(
+            late_hold
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("pending review")),
+            "{late_hold:?}"
+        );
+        assert_eq!(seal_revision_snapshot(&database, source)?, before);
+
+        remember_curation_withdraw_test_source(&connection, &input, source, "held")?;
+        let held = seal_revision_snapshot(&database, source)?;
+        for dry_run in [true, false] {
+            options.dry_run = dry_run;
+            let refused = revise_memory(&options);
+            assert_eq!(refused.dry_run, dry_run);
+            assert!(!refused.persisted && refused.new_id.is_none());
+            assert!(
+                refused.error.as_deref().is_some_and(|error| error.contains("pending review")),
+                "{refused:?}"
+            );
+            assert_eq!(seal_revision_snapshot(&database, source)?, held);
+        }
+        remember_curation_release_test_source(&connection, source, "held")?;
+        let revised = revise_memory(&options);
+        assert!(revised.persisted && revised.new_id.is_some(), "{revised:?}");
+        Ok(())
     }
 
     #[test]
