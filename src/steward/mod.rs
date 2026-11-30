@@ -533,6 +533,8 @@ pub enum JobType {
     /// Distill journal entries into curation candidates (ADR 0062 §6 /
     /// bd-1pi9m.3).
     JournalDistill,
+    /// Persist audited code-anchor freshness degradations on a bounded page.
+    FreshnessSweep,
     /// Refresh the retrieval-affinity accumulation and snapshot
     /// (ADR 0066 §2 / bd-3a1op.2).
     RetrievalAffinityRefresh,
@@ -566,6 +568,7 @@ impl JobType {
             Self::GarbageCollection => "garbage_collection",
             Self::PrimerRefresh => "primer_refresh",
             Self::JournalDistill => "journal_distill",
+            Self::FreshnessSweep => "freshness_sweep",
             Self::RetrievalAffinityRefresh => "retrieval_affinity_refresh",
             Self::TeamSteward => "team_steward",
             Self::Custom => "custom",
@@ -594,6 +597,7 @@ impl JobType {
             Self::BackupExport,
             Self::GarbageCollection,
             Self::JournalDistill,
+            Self::FreshnessSweep,
             Self::PrimerRefresh,
             Self::RetrievalAffinityRefresh,
             Self::TeamSteward,
@@ -631,6 +635,9 @@ impl JobType {
             Self::PrimerRefresh => "Re-warm the workspace primer cache",
             Self::JournalDistill => {
                 "Distill undistilled journal entries into pending curation candidates"
+            }
+            Self::FreshnessSweep => {
+                "Audit changed code-anchor freshness without rewriting memories"
             }
             Self::RetrievalAffinityRefresh => {
                 "Accumulate retrieval co-occurrence evidence and refresh the affinity snapshot"
@@ -689,6 +696,7 @@ impl FromStr for JobType {
             "garbage_collection" => Ok(Self::GarbageCollection),
             "primer_refresh" => Ok(Self::PrimerRefresh),
             "journal_distill" => Ok(Self::JournalDistill),
+            "freshness_sweep" => Ok(Self::FreshnessSweep),
             "retrieval_affinity_refresh" => Ok(Self::RetrievalAffinityRefresh),
             "team_steward" => Ok(Self::TeamSteward),
             "custom" => Ok(Self::Custom),
@@ -1984,6 +1992,10 @@ pub fn default_budgets_for_job_type(job_type: JobType) -> Vec<ResourceBudget> {
             ResourceBudget::time_limit_ms(60_000), // 1 minute
             ResourceBudget::item_limit(4096),      // distill scan cap
         ],
+        JobType::FreshnessSweep => vec![
+            ResourceBudget::time_limit_ms(30_000),
+            ResourceBudget::item_limit(500),
+        ],
         JobType::Custom => vec![
             ResourceBudget::time_soft_limit_ms(60_000), // 1 minute soft default
         ],
@@ -3130,6 +3142,8 @@ pub struct RunnerOptions {
     pub time_limit_ms: Option<u64>,
     /// Maximum items to process (overrides job default).
     pub item_limit: Option<u64>,
+    /// Resume a freshness sweep after the last examined memory ID.
+    pub after_memory: Option<String>,
     /// Workspace path used to resolve the default database and workspace row.
     pub workspace_path: Option<PathBuf>,
     /// Explicit database path for maintenance handlers.
@@ -3178,6 +3192,12 @@ impl RunnerOptions {
     #[must_use]
     pub fn with_item_limit(mut self, limit: u64) -> Self {
         self.item_limit = Some(limit);
+        self
+    }
+
+    #[must_use]
+    pub fn with_after_memory(mut self, memory_id: impl Into<String>) -> Self {
+        self.after_memory = Some(memory_id.into());
         self
     }
 
@@ -3696,6 +3716,7 @@ impl ManualRunner {
             JobType::GarbageCollection => self.execute_garbage_collection(budget),
             JobType::PrimerRefresh => self.execute_primer_refresh(budget),
             JobType::JournalDistill => self.execute_journal_distill(budget),
+            JobType::FreshnessSweep => self.execute_freshness_sweep(budget),
             JobType::RetrievalAffinityRefresh => self.execute_retrieval_affinity_refresh(budget),
             JobType::TeamSteward => self.execute_team_steward(budget),
             JobType::Custom => self.execute_custom_job(),
@@ -4533,6 +4554,63 @@ impl ManualRunner {
                 Some(scanned),
                 Some(format!("Journal distill apply failed: {error}")),
                 None,
+            ),
+        }
+    }
+
+    fn execute_freshness_sweep(&self, budget: &mut JobBudgetState) -> JobWorkResult {
+        let Some(database_path) = self.resolve_database_path() else {
+            return (
+                RunOutcome::Failed,
+                None,
+                Some("Freshness sweep requires an initialized workspace store.".to_owned()),
+                None,
+            );
+        };
+        let workspace_path = self.normalized_workspace_path();
+        let started = Instant::now();
+        let time_limit = budget.remaining(ResourceType::TimeMs).unwrap_or(30_000);
+        let limit = usize::try_from(budget.remaining(ResourceType::Items).unwrap_or(500))
+            .unwrap_or(usize::MAX);
+        let stop =
+            || self.cancellation_requested() || millis_to_u64(started.elapsed()) >= time_limit;
+        if limit == 0 || stop() {
+            return (
+                RunOutcome::Cancelled,
+                Some(0),
+                Some("Freshness sweep budget exhausted before inspection.".to_owned()),
+                Some(json!({"durableMutation": false})),
+            );
+        }
+        let result = crate::core::memory_drift::sweep_memory_freshness(
+            &crate::core::memory_drift::FreshnessSweepOptions {
+                workspace_path: &workspace_path,
+                database_path: &database_path,
+                after_memory: self.options.after_memory.as_deref(),
+                limit,
+                apply: !self.options.dry_run,
+                actor: self.options.actor.as_deref(),
+            },
+            stop,
+        );
+        budget.record(ResourceType::TimeMs, millis_to_u64(started.elapsed()));
+        match result {
+            Ok(Some(report)) => {
+                let scanned = report["scannedMemoryCount"].as_u64().unwrap_or(0);
+                budget.record(ResourceType::Items, scanned);
+                (RunOutcome::Success, Some(scanned), None, Some(report))
+            }
+            Ok(None) => (
+                RunOutcome::Cancelled,
+                Some(0),
+                Some("Freshness sweep cancelled; no transitions committed.".to_owned()),
+                Some(json!({"durableMutation": false})),
+            ),
+            Err(error) => (
+                RunOutcome::Failed,
+                Some(0),
+                Some(error.to_string()),
+                Some(json!({"durableMutation": false})),
             ),
         }
     }
@@ -11459,7 +11537,12 @@ mod tests {
             true,
             "all() includes CassImport",
         )?;
-        ensure(all.len(), 23, "all() lists every JobType variant")?;
+        ensure(
+            all.contains(&JobType::FreshnessSweep),
+            true,
+            "all() includes FreshnessSweep",
+        )?;
+        ensure(all.len(), 24, "all() lists every JobType variant")?;
         Ok(())
     }
 

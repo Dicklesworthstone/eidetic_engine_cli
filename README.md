@@ -727,6 +727,34 @@ store, so it does not confirm that the target exists. Persisted writes validate
 both identities and workspace ownership. Associations preserve recorder event
 chains and survive authenticated backup, restore, and workspace shard migration.
 
+### Explicit code-anchor freshness maintenance
+
+Preview a bounded page, then apply the same inspection to persist conservative
+anchor downgrades and their audit records:
+
+```bash
+ee job run freshness_sweep --workspace . --item-limit 500 --dry-run --json
+ee job run freshness_sweep --workspace . --item-limit 500 --json
+ee job run freshness_sweep --workspace . --item-limit 500 --after-memory <nextAfter> --json
+```
+
+The `ee.steward.freshness_sweep.v1` job details include transitions, skipped
+memories, `nextAfter`, and `complete`. Continue with `nextAfter` until it is null;
+skipped rows still require inspection even when no further page remains.
+`ee maintenance run --job freshness_sweep` exposes the same operation. The page
+limit is 1–10,000 memories, with a default of 500 and a cooperative 30-second
+budget. Git subprocesses and source reads have independent time and byte caps.
+
+The sweep checks canonical path anchors, including attachments absent from the
+memory body, without relying on a rebuilt reverse index. Only an anchor's own
+recorded Git capture can establish a content change; missing baselines,
+unresolved moves, oversized sources, and failed inspections remain `suspect`.
+Confirmed changes or deletions become `stale`. A page commits atomically or
+rolls back on cancellation or failure. It preserves capture timestamps and
+never promotes an anchor back to current. Symbol resolution and human
+revalidation remain separate, and the sweep is explicitly invoked rather than
+automatically scheduled.
+
 ### Deferred index publication for individual memories
 
 Use `--defer-index` when a capture should commit its source memory and durable

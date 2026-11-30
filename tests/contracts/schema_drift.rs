@@ -527,6 +527,13 @@ pub const JOURNAL_SCHEMAS: &[SchemaEntry] = &[
     ),
 ];
 
+/// Bounded memory-maintenance response schemas.
+pub const MAINTENANCE_SCHEMAS: &[SchemaEntry] = &[SchemaEntry::new(
+    "freshness_sweep",
+    "ee.steward.freshness_sweep.v1",
+    SchemaCategory::Memory,
+)];
+
 /// Audit schemas.
 pub const AUDIT_SCHEMAS: &[SchemaEntry] = &[
     SchemaEntry::new(
@@ -663,6 +670,7 @@ pub fn all_schemas() -> Vec<&'static SchemaEntry> {
     schemas.extend(LEARN_SCHEMAS.iter());
     schemas.extend(RULE_SCHEMAS.iter());
     schemas.extend(JOURNAL_SCHEMAS.iter());
+    schemas.extend(MAINTENANCE_SCHEMAS.iter());
     schemas.extend(AUDIT_SCHEMAS.iter());
     schemas.extend(EVAL_SCHEMAS.iter());
     schemas.extend(VERIFICATION_SCHEMAS.iter());

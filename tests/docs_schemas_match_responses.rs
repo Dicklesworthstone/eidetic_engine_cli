@@ -3597,6 +3597,37 @@ fn memory_show_sample() -> Result<Value, String> {
     serde_json::from_str(&render_memory_show_json(&report)).map_err(|error| error.to_string())
 }
 
+#[test]
+fn memory_show_freshness_summary_and_warning_match_schema() -> TestResult {
+    let mut report = MemoryShowReport::found(MemoryDetails {
+        memory: stored_memory_sample(),
+        tags: Vec::new(),
+        typed_fields: None,
+    });
+    report.freshness = Some(ee::core::memory_drift::MemoryDriftSelectionHint::new(
+        "mem_00000000000000000000010001",
+        ee::core::memory_drift::MemoryDriftStatus::Unverifiable,
+        "freshness_evidence_unavailable",
+        0,
+    ));
+    let value: Value = serde_json::from_str(&render_memory_show_json(&report))
+        .map_err(|error| error.to_string())?;
+    let show_schema = schema_doc("ee.memory.show.v1")?;
+    validate_json_schema(&value, &show_schema, &show_schema, "$")?;
+    ensure_json_str(&value, "/data/freshness/state", "unverifiable")?;
+    ensure_json_str(
+        &value,
+        "/data/freshness/topReason",
+        "freshness_evidence_unavailable",
+    )?;
+    ensure_json_str(
+        &value,
+        "/degraded/0/code",
+        "memory_drift_source_unverifiable",
+    )?;
+    ensure_json_bool(&value, "/success", true)
+}
+
 fn memory_list_sample() -> Result<Value, String> {
     let report = MemoryListReport::success(
         vec![MemorySummary {

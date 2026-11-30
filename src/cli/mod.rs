@@ -3108,6 +3108,10 @@ pub struct JobRunArgs {
     /// Override per-job item budget.
     #[arg(long, value_name = "N")]
     pub item_limit: Option<u64>,
+
+    /// Resume freshness_sweep after this memory ID (from nextAfter).
+    #[arg(long, value_name = "MEMORY_ID")]
+    pub after_memory: Option<String>,
 }
 
 /// Arguments for `ee job list`.
@@ -3183,6 +3187,10 @@ pub struct MaintenanceRunArgs {
     /// Override per-job item budget.
     #[arg(long, value_name = "N")]
     pub item_limit: Option<u64>,
+
+    /// Resume freshness_sweep after this memory ID (from nextAfter).
+    #[arg(long, value_name = "MEMORY_ID")]
+    pub after_memory: Option<String>,
 }
 
 /// Arguments for `ee maintenance graph-snapshot-prune`.
@@ -68914,6 +68922,7 @@ where
             as_of: None,
             time_limit_ms: args.time_limit_ms,
             item_limit: args.item_limit,
+            after_memory: args.after_memory.as_deref(),
         },
         stdout,
     )
@@ -68940,6 +68949,7 @@ where
             as_of: args.as_of.as_deref(),
             time_limit_ms: args.time_limit_ms,
             item_limit: args.item_limit,
+            after_memory: args.after_memory.as_deref(),
         },
         stdout,
     )
@@ -68966,6 +68976,7 @@ where
             as_of: None,
             time_limit_ms: args.time_limit_ms,
             item_limit: args.item_limit,
+            after_memory: None,
         },
         stdout,
     )
@@ -69472,6 +69483,7 @@ struct MaintenanceJobRunRequest<'a> {
     as_of: Option<&'a str>,
     time_limit_ms: Option<u64>,
     item_limit: Option<u64>,
+    after_memory: Option<&'a str>,
 }
 
 fn run_maintenance_job<W>(
@@ -69482,6 +69494,20 @@ fn run_maintenance_job<W>(
 where
     W: Write,
 {
+    if request.after_memory.is_some()
+        && (request.job_type != JobType::FreshnessSweep
+            || request
+                .after_memory
+                .is_some_and(|id| id.parse::<crate::models::MemoryId>().is_err()))
+    {
+        let error = DomainError::Usage {
+            message:
+                "--after-memory requires freshness_sweep and a complete memory ID from nextAfter."
+                    .to_owned(),
+            repair: Some("ee job run freshness_sweep --help".to_owned()),
+        };
+        return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
+    }
     let (workspace_path, workspace_source) = cli.resolve_workspace_with_source();
     let selected_workspace = selected_maintenance_workspace_path(
         workspace_path,
@@ -69627,6 +69653,9 @@ where
     }
     if let Some(item_limit) = request.item_limit {
         runner_options = runner_options.with_item_limit(item_limit);
+    }
+    if let Some(after_memory) = request.after_memory {
+        runner_options = runner_options.with_after_memory(after_memory);
     }
 
     let mut runner = crate::steward::ManualRunner::new(runner_options);
@@ -87030,6 +87059,93 @@ mod tests {
         )
     }
 
+    #[test]
+    fn freshness_sweep_cursor_is_available_through_both_maintenance_commands() -> TestResult {
+        let cursor = crate::testing::mem("freshness_cursor");
+        for arguments in [
+            vec![
+                "ee",
+                "job",
+                "run",
+                "freshness_sweep",
+                "--after-memory",
+                cursor.as_str(),
+                "--dry-run",
+            ],
+            vec![
+                "ee",
+                "maintenance",
+                "run",
+                "--job",
+                "freshness_sweep",
+                "--after-memory",
+                cursor.as_str(),
+                "--dry-run",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(arguments).map_err(|error| error.to_string())?;
+            let (kind, after, dry_run) = match parsed.command {
+                Some(Command::Job(JobCommand::Run(args))) => {
+                    (args.kind, args.after_memory, args.dry_run)
+                }
+                Some(Command::Maintenance(MaintenanceCommand::Run(args))) => {
+                    (args.job, args.after_memory, args.dry_run)
+                }
+                _ => return Err("expected a maintenance command".to_owned()),
+            };
+            ensure_equal(&kind, &JobType::FreshnessSweep, "freshness handler")?;
+            ensure_equal(
+                &after,
+                &Some(cursor.clone()),
+                "resume cursor survives parsing",
+            )?;
+            ensure(dry_run, "preview survives parsing")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_freshness_cursor_is_rejected_before_creating_maintenance_history() -> TestResult {
+        let valid_cursor = crate::testing::mem("freshness_cursor");
+        for (kind, cursor) in [
+            (JobType::FreshnessSweep, "not-a-memory-id"),
+            (JobType::DecaySweep, valid_cursor.as_str()),
+        ] {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = directory.path().to_string_lossy().into_owned();
+            let cli = Cli::try_parse_from(["ee", "--workspace", &workspace, "--json"])
+                .map_err(|error| error.to_string())?;
+            let mut stdout = Vec::new();
+            let exit = super::run_maintenance_job(
+                &cli,
+                super::MaintenanceJobRunRequest {
+                    command: "job run",
+                    job_type: kind,
+                    database: None,
+                    index_dir: None,
+                    dry_run: false,
+                    include_decay: false,
+                    structural_decay: true,
+                    as_of: None,
+                    time_limit_ms: None,
+                    item_limit: None,
+                    after_memory: Some(cursor),
+                },
+                &mut stdout,
+            );
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::Usage,
+                "invalid resume fails admission",
+            )?;
+            ensure(
+                !directory.path().join(".ee").exists(),
+                "invalid cursor must not create locks, a store, or history",
+            )?;
+        }
+        Ok(())
+    }
+
     /// A store's job history takes rows from runs in other workspaces
     /// (`ee job run --database <store>/.ee/ee.db`), and each run holds only
     /// its own workspace's maintenance lock. Concurrent appends must still
@@ -103307,6 +103423,7 @@ demos:
                         as_of: None,
                         time_limit_ms: None,
                         item_limit: None,
+                        after_memory: None,
                     },
                     &mut stdout,
                 );

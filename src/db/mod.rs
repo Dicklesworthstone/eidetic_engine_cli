@@ -28824,6 +28824,61 @@ impl DbConnection {
         rows.iter().map(stored_memory_anchor_from_row).collect()
     }
 
+    /// Page current memories with canonical path anchors, independently of
+    /// the rebuildable reverse index. The cursor advances over examined rows,
+    /// including rows whose source has not changed.
+    pub(crate) fn memory_freshness_page(
+        &self,
+        workspace_id: &str,
+        after_memory: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.query_for(
+            DbOperation::Query,
+            "SELECT m.id FROM memories m WHERE m.workspace_id = ?1 AND m.tombstoned_at IS NULL AND m.superseded_at IS NULL AND m.id > ?2 AND EXISTS (SELECT 1 FROM memory_anchors a WHERE a.memory_id = m.id AND a.anchor_kind = 'path') ORDER BY m.id ASC LIMIT ?3",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(after_memory.unwrap_or("").to_owned()),
+                Value::BigInt(i64::try_from(limit.min(10_001)).unwrap_or(10_001)),
+            ],
+        )?
+        .iter()
+        .map(|row| Ok(required_text(row, 0, DbOperation::Query, "id")?.to_owned()))
+        .collect()
+    }
+
+    /// Degrade exactly the canonical anchor that was observed. The caller
+    /// keeps this update and its freshness-transition audit in one transaction.
+    /// Capture clocks are deliberately unchanged: mtime comparisons use them
+    /// as evidence and a maintenance check must not impersonate revalidation.
+    pub(crate) fn degrade_memory_anchor_freshness(
+        &self,
+        workspace_id: &str,
+        observed: &StoredMemoryAnchor,
+        new_state: MemoryAnchorFreshnessState,
+    ) -> Result<bool> {
+        if new_state.rank() <= observed.freshness_state.rank() {
+            return Ok(false);
+        }
+        let affected = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE memory_anchors SET freshness_state = ?1 WHERE memory_id = ?2 AND anchor_kind = ?3 AND anchor_value_hash = ?4 AND freshness_state = ?5 AND generation = ?6 AND captured_span_hash = ?7 AND provenance = ?8 AND updated_at = ?9 AND EXISTS (SELECT 1 FROM memories m WHERE m.id = ?2 AND m.workspace_id = ?10 AND m.tombstoned_at IS NULL AND m.superseded_at IS NULL)",
+            &[
+                Value::Text(new_state.as_str().to_owned()),
+                Value::Text(observed.memory_id.clone()),
+                Value::Text(observed.anchor_kind.as_str().to_owned()),
+                Value::Text(observed.anchor_value_hash.clone()),
+                Value::Text(observed.freshness_state.as_str().to_owned()),
+                Value::BigInt(observed.generation),
+                Value::Text(observed.captured_span_hash.clone()),
+                Value::Text(observed.provenance.clone()),
+                Value::Text(observed.updated_at.clone()),
+                Value::Text(workspace_id.to_owned()),
+            ],
+        )?;
+        Ok(affected == 1)
+    }
+
     /// Apply authenticated backup state to an already imported explicit code
     /// binding. The recovery caller validates the carrier and exact identities.
     /// Unlike ordinary upsert, this retains historical generations and clocks;

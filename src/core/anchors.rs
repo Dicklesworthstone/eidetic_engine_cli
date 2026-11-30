@@ -268,7 +268,7 @@ fn require_eligible(db: &DbConnection, memory: &StoredMemory) -> Result<(), Doma
     }
 }
 
-fn eligible(db: &DbConnection, memory: &StoredMemory) -> Result<bool, DbError> {
+pub(crate) fn eligible(db: &DbConnection, memory: &StoredMemory) -> Result<bool, DbError> {
     if memory.tombstoned_at.is_some() || db.get_memory_superseded_at(&memory.id)?.is_some() {
         return Ok(false);
     }
@@ -499,7 +499,7 @@ pub fn attach_anchors(
     if options.memory_id.parse::<MemoryId>().is_err() {
         return Err(usage("A complete memory ID is required."));
     }
-    let surfaces = validate_surfaces(options)?;
+    let mut surfaces = validate_surfaces(options)?;
     let listing = surfaces.is_empty();
     // Resolve scope and source eligibility read-only before any migration or
     // writer open. A wrong --database must never mutate somebody else's store.
@@ -574,6 +574,12 @@ pub fn attach_anchors(
     if listing || options.dry_run || !report.changed {
         return Ok(report);
     }
+    // Only a byte-for-byte match with a stable Git HEAD establishes a capture
+    // baseline. Uncommitted sources remain attachable without invented proof.
+    super::memory_drift::capture_verified_path_anchor_provenance(
+        options.workspace_path,
+        &mut surfaces,
+    );
     let db = open(options.database_path, true)?;
     if workspace_binding(&db, options.workspace_path, options.database_path)? != workspace {
         return Err(usage("Workspace binding changed during planning; retry."));

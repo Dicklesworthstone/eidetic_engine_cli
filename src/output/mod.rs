@@ -9972,7 +9972,25 @@ pub fn render_memory_show_json(report: &MemoryShowReport) -> String {
             d.field_str("error", err);
         }
     });
-    b.field_raw("degraded", "[]");
+    if let Some(freshness) = report.freshness.as_ref()
+        && let Some(code) = freshness.degraded_code.as_deref()
+    {
+        b.field_raw(
+            "degraded",
+            &serde_json::json!([{
+                "code": code,
+                "severity": &freshness.severity,
+                "message": format!(
+                    "Memory freshness requires review: {} ({}).",
+                    freshness.freshness, freshness.top_reason
+                ),
+                "repair": &freshness.revalidation_command,
+            }])
+            .to_string(),
+        );
+    } else {
+        b.field_raw("degraded", "[]");
+    }
     b.finish()
 }
 
@@ -10042,6 +10060,9 @@ pub fn render_memory_show_human(report: &MemoryShowReport) -> String {
             hint.drift_status.as_str(),
             hint.top_reason
         );
+        if hint.degraded_code.is_some() {
+            let _ = writeln!(output, "    Inspect: {}", hint.revalidation_command);
+        }
     }
     output.push_str(&format!("  Level: {}\n", mem.level));
     output.push_str(&format!("  Kind: {}\n", mem.kind));
@@ -12351,6 +12372,13 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             definition: maintenance_status_schema_definition,
         },
         SchemaEntry {
+            id: crate::core::memory_drift::MEMORY_FRESHNESS_SWEEP_SCHEMA_V1,
+            version: "1",
+            description: "Bounded, audited code-anchor freshness maintenance page",
+            category: "ops",
+            definition: memory_freshness_sweep_schema_definition,
+        },
+        SchemaEntry {
             id: MAINTENANCE_JOB_LIST_SCHEMA_V1,
             version: "1",
             description: "Maintenance job history list response data",
@@ -14200,6 +14228,36 @@ fn maintenance_run_schema_definition() -> String {
         }
     })
     .to_string()
+}
+
+fn memory_freshness_sweep_schema_definition() -> String {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": crate::core::memory_drift::MEMORY_FRESHNESS_SWEEP_SCHEMA_V1,
+        "type": "object",
+        "required": ["schema", "status", "dryRun", "boundedToGitChanged", "scannedMemoryCount", "checkedAnchorCount", "transitionCount", "appliedTransitionCount", "durableMutation", "nextAfter", "complete", "skippedMemories", "transitions"],
+        "properties": {
+            "schema": { "const": crate::core::memory_drift::MEMORY_FRESHNESS_SWEEP_SCHEMA_V1 },
+            "status": { "enum": ["previewed", "applied"] },
+            "dryRun": { "type": "boolean" },
+            "boundedToGitChanged": { "const": true },
+            "scannedMemoryCount": { "type": "integer", "minimum": 0, "maximum": 10000 },
+            "checkedAnchorCount": { "type": "integer", "minimum": 0 },
+            "transitionCount": { "type": "integer", "minimum": 0 },
+            "appliedTransitionCount": { "type": "integer", "minimum": 0 },
+            "durableMutation": { "type": "boolean" },
+            "nextAfter": { "type": ["string", "null"] },
+            "complete": { "type": "boolean" },
+            "skippedMemories": { "type": "array", "items": { "type": "object" } },
+            "transitions": { "type": "array", "items": {
+                "type": "object", "required": ["transition", "auditId"],
+                "properties": {
+                    "transition": { "type": "object" },
+                    "auditId": { "type": ["string", "null"] }
+                }
+            } }
+        }
+    }).to_string()
 }
 
 fn maintenance_status_schema_definition() -> String {
@@ -22277,6 +22335,104 @@ mod tests {
 
         let toon = render_memory_show_toon(&report);
         ensure_toon_matches_json(&json, &toon, "memory show TOON tags")
+    }
+
+    #[test]
+    fn memory_show_freshness_summary_and_repairs_match_renderers() -> TestResult {
+        use crate::core::memory_drift::{
+            MemoryDriftCodeAnchor, MemoryDriftSelectionHint, MemoryDriftStatus,
+        };
+        let mut report = MemoryShowReport::found(MemoryDetails {
+            memory: output_test_memory(None),
+            tags: Vec::new(),
+            typed_fields: None,
+        });
+        let plain = parse_rendered_json(&render_memory_show_json(&report), "plain memory show")?;
+        ensure(
+            plain.pointer("/data/freshness").is_none(),
+            "workspace-optional inspection omits an empty freshness object",
+        )?;
+        for (status, state) in [
+            (MemoryDriftStatus::Current, "current"),
+            (MemoryDriftStatus::Changed, "stale"),
+        ] {
+            let hint = MemoryDriftSelectionHint::new(
+                "mem_output_redaction",
+                status,
+                "code_anchor_fixture",
+                0,
+            )
+            .with_code_anchor_context(
+                vec![MemoryDriftCodeAnchor {
+                    anchor_kind: "path".to_owned(),
+                    anchor_value_hash: "blake3:anchor".to_owned(),
+                    redacted_anchor_value: "path:blake3:abcdef123456".to_owned(),
+                    captured_span_hash: "blake3:span".to_owned(),
+                    freshness_state: state.to_owned(),
+                    freshness: if state == "current" {
+                        "fresh"
+                    } else {
+                        "drifted"
+                    }
+                    .to_owned(),
+                    generation: 1,
+                    stale_anchor: state != "current",
+                }],
+                None,
+                None,
+                None,
+                Vec::new(),
+                state != "current",
+            );
+            report.freshness = Some(hint.clone());
+            let json = render_memory_show_json(&report);
+            let value = parse_rendered_json(&json, "memory show freshness")?;
+            ensure_equal(
+                &value["data"]["freshness"],
+                &serde_json::json!({
+                    "state": hint.drift_status.as_str(),
+                    "topReason": hint.top_reason,
+                    "evidenceCount": hint.evidence_count,
+                    "anchorCount": hint.anchors.len(),
+                }),
+                "show exposes the published compact drift summary",
+            )?;
+            ensure_equal(
+                &value["degraded"].as_array().map(Vec::len),
+                &Some(usize::from(state != "current")),
+                "only noncurrent findings degrade",
+            )?;
+            let human = render_memory_show_human(&report);
+            ensure_contains(
+                &human,
+                &format!("Freshness: {}", hint.drift_status.as_str()),
+                "human freshness label",
+            )?;
+            if let Some(code) = &hint.degraded_code {
+                ensure_contains(&human, &hint.revalidation_command, "human follow-up")?;
+                ensure_equal(
+                    &value["degraded"][0]["code"],
+                    &serde_json::json!(code),
+                    "same drift finding code",
+                )?;
+                ensure_equal(
+                    &value["degraded"][0]["repair"],
+                    &serde_json::json!(hint.revalidation_command),
+                    "same actionable repair",
+                )?;
+            } else {
+                ensure(
+                    !human.contains("Inspect:"),
+                    "current anchors need no repair",
+                )?;
+            }
+            ensure_toon_matches_json(
+                &json,
+                &render_memory_show_toon(&report),
+                "memory show freshness TOON parity",
+            )?;
+        }
+        Ok(())
     }
 
     /// bd-cli-surface-consistency-cluster-1jnu1 item 3: `ee memory list`

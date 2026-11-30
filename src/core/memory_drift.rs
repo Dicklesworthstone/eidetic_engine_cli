@@ -1,8 +1,9 @@
-//! Read-only provenance snapshots for memory drift checks.
+//! Provenance snapshots and explicit audited maintenance for memory drift.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -21,6 +22,9 @@ use crate::models::{
     MemoryAnchorSource, StoredMemoryAnchor, extract_memory_anchor_surfaces,
 };
 
+#[path = "memory_drift_git.rs"]
+mod maintenance_git;
+
 pub const MEMORY_DRIFT_SNAPSHOT_SCHEMA_V1: &str = "ee.memory_drift.snapshot.v1";
 pub const MEMORY_DRIFT_QUEUE_SCHEMA_V1: &str = "ee.memory_drift.queue.v1";
 pub const MEMORY_DRIFT_REPORT_SCHEMA_V1: &str = "ee.memory_drift.report.v1";
@@ -37,6 +41,9 @@ pub const RECENT_PACK_MEMORY_DRIFT_HORIZON_DAYS: i64 = 7;
 /// Reaching this cap emits an unverifiable finding instead of silently
 /// treating an incomplete scan as authoritative.
 pub const RECENT_PACK_MEMORY_DRIFT_SCAN_CAP: u32 = 10_000;
+pub const MEMORY_FRESHNESS_SWEEP_SCHEMA_V1: &str = "ee.steward.freshness_sweep.v1";
+const FRESHNESS_SWEEP_MAX_ANCHORS_PER_MEMORY: usize = 256;
+const FRESHNESS_SWEEP_MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -556,6 +563,287 @@ pub fn freshness_transition_for_drift(
         automatic: true,
         detected_at: detected_at.into(),
     })
+}
+
+/// One explicit, resumable maintenance page. The page counts examined memory
+/// rows; source bytes are read only for paths changed since their own capture.
+pub(crate) struct FreshnessSweepOptions<'a> {
+    pub workspace_path: &'a Path,
+    pub database_path: &'a Path,
+    pub after_memory: Option<&'a str>,
+    pub limit: usize,
+    pub apply: bool,
+    pub actor: Option<&'a str>,
+}
+
+fn freshness_sweep_db_error(message: &str) -> DbError {
+    DbError::MalformedRow {
+        operation: crate::db::DbOperation::Query,
+        message: message.to_owned(),
+    }
+}
+
+fn freshness_sweep_storage(_: DbError) -> DomainError {
+    DomainError::Storage {
+        message: "Code freshness maintenance could not complete; no freshness transitions were committed."
+            .to_owned(),
+        repair: Some("Run ee doctor --json, then retry the same freshness_sweep page.".to_owned()),
+    }
+}
+
+/// Return `None` on cooperative cancellation. Every transition and its audit
+/// commit together, so cancellation never publishes a partial page.
+pub(crate) fn sweep_memory_freshness(
+    options: &FreshnessSweepOptions<'_>,
+    should_stop: impl Fn() -> bool,
+) -> Result<Option<serde_json::Value>, DomainError> {
+    if options.limit == 0
+        || options.limit > 10_000
+        || options
+            .after_memory
+            .is_some_and(|id| id.parse::<crate::models::MemoryId>().is_err())
+    {
+        return Err(DomainError::Usage {
+            message: "Freshness maintenance requires --item-limit between 1 and 10000 and a complete --after-memory ID."
+                .to_owned(),
+            repair: Some("Use nextAfter from the preceding freshness_sweep result.".to_owned()),
+        });
+    }
+    if should_stop() {
+        return Ok(None);
+    }
+    super::ensure_addressed_database_exists(options.database_path)?;
+    let reader = DbConnection::open_file_read_only(options.database_path)
+        .map_err(freshness_sweep_storage)?;
+    let workspace = super::workspace::addressed_workspace_row(
+        &reader,
+        options.workspace_path,
+        options.database_path,
+    )?
+    .ok_or_else(|| DomainError::Usage {
+        message: "Freshness maintenance requires the workspace registered in the addressed store."
+            .to_owned(),
+        repair: Some("Select an initialized --workspace and its --database.".to_owned()),
+    })?
+    .id;
+    if reader
+        .schema_version()
+        .map_err(freshness_sweep_storage)?
+        .unwrap_or(0)
+        < 123
+    {
+        return Err(DomainError::MigrationRequired {
+            message: "Freshness maintenance requires the current memory lifecycle schema."
+                .to_owned(),
+            repair: Some("ee migrate run --workspace .".to_owned()),
+        });
+    }
+    let git = GitDriftProbe::for_maintenance(options.workspace_path);
+    let head = git.current_commit().ok_or_else(|| DomainError::Usage {
+        message: "Freshness maintenance requires a Git workspace with a readable HEAD.".to_owned(),
+        repair: Some("Select the repository containing the anchored source files.".to_owned()),
+    })?;
+    let db = if options.apply {
+        reader.close().map_err(freshness_sweep_storage)?;
+        DbConnection::open_file(options.database_path).map_err(freshness_sweep_storage)?
+    } else {
+        reader
+    };
+    let cancelled = Cell::new(false);
+    let checkpoint = || -> Result<(), DbError> {
+        if should_stop() {
+            cancelled.set(true);
+            return Err(freshness_sweep_db_error(
+                "Freshness sweep cancelled before commit.",
+            ));
+        }
+        Ok(())
+    };
+    let run = || -> Result<serde_json::Value, DbError> {
+        checkpoint()?;
+        let current_workspace = super::workspace::addressed_workspace_row(
+            &db,
+            options.workspace_path,
+            options.database_path,
+        )
+        .map_err(|_| freshness_sweep_db_error("Workspace binding is unavailable."))?;
+        if current_workspace.as_ref().map(|row| row.id.as_str()) != Some(workspace.as_str()) {
+            return Err(freshness_sweep_db_error(
+                "Workspace binding changed during freshness maintenance.",
+            ));
+        }
+        let mut ids =
+            db.memory_freshness_page(&workspace, options.after_memory, options.limit + 1)?;
+        let more = ids.len() > options.limit;
+        ids.truncate(options.limit);
+        let next_after = if more { ids.last().cloned() } else { None };
+        let detected_at = Utc::now().to_rfc3339();
+        let mut checked = 0_usize;
+        let mut skipped = Vec::new();
+        let mut transitions = Vec::new();
+        for id in &ids {
+            checkpoint()?;
+            let memory = db
+                .get_memory(id)?
+                .ok_or_else(|| freshness_sweep_db_error("Freshness candidate disappeared."))?;
+            if memory.workspace_id != workspace || !super::anchors::eligible(&db, &memory)? {
+                skipped.push(serde_json::json!({"memoryId": id, "reason": "source_not_eligible"}));
+                continue;
+            }
+            let anchors = db.list_memory_anchors(id)?;
+            if anchors.len() > FRESHNESS_SWEEP_MAX_ANCHORS_PER_MEMORY {
+                skipped
+                    .push(serde_json::json!({"memoryId": id, "reason": "anchor_limit_exceeded"}));
+                continue;
+            }
+            let sources = db.list_memory_code_anchor_sources(id)?;
+            let locators = normalized_code_anchor_values(&memory, &sources);
+            for anchor in anchors
+                .iter()
+                .filter(|anchor| anchor.anchor_kind == MemoryAnchorKind::Path)
+            {
+                checkpoint()?;
+                // A binding can be attached long after its memory was created.
+                // Only that anchor's own capture may authorize a durable stale
+                // transition; the memory's older Git URI is not its baseline.
+                let captured_commit = first_hex_commit(&anchor.provenance);
+                let locator = locators.get(&(anchor.anchor_kind, anchor.anchor_value_hash.clone()));
+                let observed = match locator {
+                    None => observed_path_anchor_status(
+                        MemoryDriftStatus::Unverifiable,
+                        "code_anchor_locator_unavailable",
+                    ),
+                    Some(path) => match git
+                        .path_change_since(captured_commit.as_deref().unwrap_or(&head), path)
+                    {
+                        GitPathChange::Unchanged
+                            if captured_commit.as_deref().is_some_and(|commit| {
+                                git.git_output(&["cat-file", "-t", &format!("{commit}:./{path}")])
+                                    .is_some_and(|kind| kind.trim() == "blob")
+                            }) =>
+                        {
+                            continue;
+                        }
+                        GitPathChange::Unchanged => observed_path_anchor_status(
+                            MemoryDriftStatus::Unverifiable,
+                            "code_anchor_capture_unavailable",
+                        ),
+                        GitPathChange::Moved => observed_path_anchor_status(
+                            MemoryDriftStatus::Unverifiable,
+                            "code_anchor_move_unresolved",
+                        ),
+                        GitPathChange::Unverifiable => observed_path_anchor_status(
+                            MemoryDriftStatus::Unverifiable,
+                            "code_anchor_diff_unavailable",
+                        ),
+                        GitPathChange::Removed if git.has_untracked_paths() != Some(false) => {
+                            // Git cannot identify an unstaged move into an untracked file.
+                            observed_path_anchor_status(
+                                MemoryDriftStatus::Unverifiable,
+                                "code_anchor_move_or_delete_unresolved",
+                            )
+                        }
+                        GitPathChange::Modified | GitPathChange::Removed => {
+                            if captured_commit.is_none() {
+                                observed_path_anchor_status(
+                                    MemoryDriftStatus::Unverifiable,
+                                    "code_anchor_capture_unavailable",
+                                )
+                            } else {
+                                observe_path_anchor_freshness_with_limit(
+                                    &git,
+                                    path,
+                                    Some(&anchor.updated_at),
+                                    captured_commit.as_deref(),
+                                    Some(FRESHNESS_SWEEP_MAX_SOURCE_BYTES),
+                                )
+                            }
+                        }
+                    },
+                };
+                checked += 1;
+                if observed.freshness_state.rank() <= anchor.freshness_state.rank() {
+                    continue;
+                }
+                let Some(mut transition) = freshness_transition_for_drift(
+                    anchor,
+                    observed.status,
+                    anchor.freshness_state,
+                    None,
+                    &detected_at,
+                ) else {
+                    continue;
+                };
+                transition.reason = observed.reason.to_owned();
+                let audit_id = if options.apply {
+                    checkpoint()?;
+                    if !db.degrade_memory_anchor_freshness(
+                        &workspace,
+                        anchor,
+                        transition.new_state,
+                    )? {
+                        return Err(freshness_sweep_db_error(
+                            "Freshness authority changed during maintenance.",
+                        ));
+                    }
+                    Some(db.insert_memory_freshness_transition_audit(
+                        &workspace,
+                        options.actor,
+                        &transition,
+                    )?)
+                } else {
+                    None
+                };
+                let details: serde_json::Value =
+                    serde_json::from_str(&transition.audit_details_json()).map_err(|_| {
+                        freshness_sweep_db_error("Freshness transition could not be encoded.")
+                    })?;
+                transitions.push(serde_json::json!({"transition": details, "auditId": audit_id}));
+            }
+        }
+        checkpoint()?;
+        if GitDriftProbe::for_maintenance(options.workspace_path)
+            .current_commit()
+            .as_deref()
+            != Some(head.as_str())
+        {
+            return Err(freshness_sweep_db_error(
+                "Git HEAD changed during freshness maintenance; retry the page.",
+            ));
+        }
+        checkpoint()?;
+        Ok(serde_json::json!({
+            "schema": MEMORY_FRESHNESS_SWEEP_SCHEMA_V1,
+            "status": if options.apply { "applied" } else { "previewed" },
+            "dryRun": !options.apply,
+            "boundedToGitChanged": true,
+            "scannedMemoryCount": ids.len(),
+            "checkedAnchorCount": checked,
+            "transitionCount": transitions.len(),
+            "appliedTransitionCount": if options.apply { transitions.len() } else { 0 },
+            "durableMutation": options.apply && !transitions.is_empty(),
+            "nextAfter": next_after,
+            "complete": !more && skipped.is_empty(),
+            "skippedMemories": skipped,
+            "transitions": transitions,
+        }))
+    };
+    let result = if options.apply {
+        db.with_transaction(run)
+    } else {
+        let snapshot = super::search::RevisionReadSnapshot::begin_or_borrow(&db)
+            .map_err(freshness_sweep_storage)?;
+        let result = run();
+        if result.is_ok() {
+            snapshot.finish().map_err(freshness_sweep_storage)?;
+        }
+        result
+    };
+    if cancelled.get() {
+        Ok(None)
+    } else {
+        result.map(Some).map_err(freshness_sweep_storage)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -2050,7 +2338,7 @@ fn selected_memory_drift_hint(
     }
 }
 
-fn memory_drift_report_hint_from_memory(
+pub(crate) fn memory_drift_report_hint_from_memory(
     connection: &DbConnection,
     git: &GitDriftProbe,
     memory: &StoredMemory,
@@ -2314,6 +2602,74 @@ fn observe_path_anchor_freshness(
     anchor: &StoredMemoryAnchor,
     captured_commit: Option<&str>,
 ) -> ObservedPathAnchorFreshness {
+    observe_path_anchor_freshness_with_limit(
+        git,
+        normalized_path,
+        Some(&anchor.updated_at),
+        captured_commit,
+        None,
+    )
+}
+
+/// Establish an anchor-local Git baseline only when the committed bytes match
+/// the explicit capture. Failed or over-budget observations leave provenance
+/// untouched; they cannot grant authority to later freshness maintenance.
+pub(crate) fn capture_verified_path_anchor_provenance(
+    workspace_path: &Path,
+    surfaces: &mut [ExtractedAnchorSurface],
+) {
+    if surfaces.len() > FRESHNESS_SWEEP_MAX_ANCHORS_PER_MEMORY
+        || !surfaces.iter().any(|surface| {
+            surface.anchor.anchor_kind == MemoryAnchorKind::Path
+                && surface.anchor.source == MemoryAnchorSource::Explicit
+        })
+    {
+        return;
+    }
+    let git = GitDriftProbe::for_maintenance(workspace_path);
+    let Some(head) = git.current_commit() else {
+        return;
+    };
+    let verified = surfaces
+        .iter()
+        .enumerate()
+        .filter_map(|(index, surface)| {
+            if surface.anchor.anchor_kind != MemoryAnchorKind::Path
+                || surface.anchor.source != MemoryAnchorSource::Explicit
+            {
+                return None;
+            }
+            let observed = observe_path_anchor_freshness_with_limit(
+                &git,
+                &surface.normalized_value,
+                None,
+                Some(&head),
+                Some(FRESHNESS_SWEEP_MAX_SOURCE_BYTES),
+            );
+            (observed.status == MemoryDriftStatus::Current).then_some(index)
+        })
+        .collect::<Vec<_>>();
+    // The first probe caches HEAD. A fresh probe must agree after all reads,
+    // otherwise a branch change invalidates the entire candidate batch.
+    if GitDriftProbe::for_maintenance(workspace_path)
+        .current_commit()
+        .as_deref()
+        != Some(head.as_str())
+    {
+        return;
+    }
+    for index in verified {
+        surfaces[index].anchor.provenance = format!("git-sha://{head}");
+    }
+}
+
+fn observe_path_anchor_freshness_with_limit(
+    git: &GitDriftProbe,
+    normalized_path: &str,
+    anchor_updated_at: Option<&str>,
+    captured_commit: Option<&str>,
+    max_bytes: Option<u64>,
+) -> ObservedPathAnchorFreshness {
     let relative_path = Path::new(normalized_path);
     if !is_safe_workspace_relative_path(relative_path)
         || crate::models::memory_anchor::normalize_code_anchor_value(
@@ -2340,6 +2696,18 @@ fn observe_path_anchor_freshness(
             );
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(commit) = captured_commit {
+                let change = git.path_change_since(commit, normalized_path);
+                if change == GitPathChange::Moved
+                    || (change == GitPathChange::Removed
+                        && git.has_untracked_paths() != Some(false))
+                {
+                    return observed_path_anchor_status(
+                        MemoryDriftStatus::Unverifiable,
+                        "code_anchor_move_unresolved",
+                    );
+                }
+            }
             return observed_path_anchor_status(
                 MemoryDriftStatus::MissingSource,
                 "code_anchor_file_missing",
@@ -2353,15 +2721,48 @@ fn observe_path_anchor_freshness(
         }
     };
 
+    if max_bytes.is_some_and(|limit| metadata.len() > limit) {
+        return observed_path_anchor_status(
+            MemoryDriftStatus::Unverifiable,
+            "code_anchor_source_too_large",
+        );
+    }
     let Ok(file) = fs::File::open(&source_path) else {
         return observed_path_anchor_status(
             MemoryDriftStatus::Unverifiable,
             "code_anchor_file_unreadable",
         );
     };
+
     if let Some(commit) = captured_commit {
+        if let Some(limit) = max_bytes {
+            let size = git
+                .git_output(&["cat-file", "-s", &format!("{commit}:./{normalized_path}")])
+                .and_then(|value| value.trim().parse::<u64>().ok());
+            if size.is_none_or(|size| size > limit) {
+                return observed_path_anchor_status(
+                    MemoryDriftStatus::Unverifiable,
+                    "code_anchor_capture_unavailable",
+                );
+            }
+        }
         if let Some(captured_hash) = git.captured_blob_hash(commit, normalized_path) {
-            let Some(current_hash) = source_content_hash(file) else {
+            let current_hash = if let Some(limit) = max_bytes {
+                let mut bytes = Vec::new();
+                match file.take(limit.saturating_add(1)).read_to_end(&mut bytes) {
+                    Ok(_) if bytes.len() as u64 <= limit => Some(memory_drift_content_hash(&bytes)),
+                    Ok(_) => {
+                        return observed_path_anchor_status(
+                            MemoryDriftStatus::Unverifiable,
+                            "code_anchor_source_too_large",
+                        );
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                source_content_hash(file)
+            };
+            let Some(current_hash) = current_hash else {
                 return observed_path_anchor_status(
                     MemoryDriftStatus::Unverifiable,
                     "code_anchor_file_unreadable",
@@ -2384,11 +2785,11 @@ fn observe_path_anchor_freshness(
         );
     }
 
-    // The timestamp-only check needs a readable source, but has no captured
-    // bytes to compare. Do not read and hash an entire file to inspect its mtime.
+    // The timestamp-only check requires a readable file, but has no captured
+    // source bytes to compare. Do not hash the file merely to inspect its mtime.
     let source_modified_at = metadata.modified().ok().map(DateTime::<Utc>::from);
-    let anchor_updated_at = DateTime::parse_from_rfc3339(&anchor.updated_at)
-        .ok()
+    let anchor_updated_at = anchor_updated_at
+        .and_then(|timestamp| DateTime::parse_from_rfc3339(timestamp).ok())
         .map(|timestamp| timestamp.with_timezone(&Utc));
     if let (Some(source_modified_at), Some(anchor_updated_at)) =
         (source_modified_at, anchor_updated_at)
@@ -2540,9 +2941,12 @@ fn captured_commit_for_memory(
 #[derive(Debug)]
 pub struct GitDriftProbe {
     workspace_path: PathBuf,
+    bounded_commands: bool,
     head: OnceCell<Option<String>>,
     commit_distances: RefCell<BTreeMap<(String, String), Option<u32>>>,
     captured_blob_hashes: RefCell<BTreeMap<(String, String), Option<String>>>,
+    changed_paths: RefCell<BTreeMap<String, Option<BTreeMap<String, GitPathChange>>>>,
+    untracked_paths: OnceCell<Option<bool>>,
     git_invocations: Cell<u32>,
 }
 
@@ -2551,11 +2955,20 @@ impl GitDriftProbe {
     pub fn new(workspace_path: &Path) -> Self {
         Self {
             workspace_path: workspace_path.to_path_buf(),
+            bounded_commands: false,
             head: OnceCell::new(),
             commit_distances: RefCell::new(BTreeMap::new()),
             captured_blob_hashes: RefCell::new(BTreeMap::new()),
+            changed_paths: RefCell::new(BTreeMap::new()),
+            untracked_paths: OnceCell::new(),
             git_invocations: Cell::new(0),
         }
+    }
+
+    fn for_maintenance(workspace_path: &Path) -> Self {
+        let mut probe = Self::new(workspace_path);
+        probe.bounded_commands = true;
+        probe
     }
 
     #[must_use]
@@ -2576,6 +2989,52 @@ impl GitDriftProbe {
                     .and_then(|output| first_hex_commit(&output))
             })
             .clone()
+    }
+
+    fn path_change_since(&self, captured: &str, path: &str) -> GitPathChange {
+        if !is_hex_commit(captured) {
+            return GitPathChange::Unverifiable;
+        }
+        if !self.changed_paths.borrow().contains_key(captured) {
+            // A maintenance page may contain many capture revisions. Keep
+            // only one bounded diff map rather than retaining a corpus of them.
+            if self.bounded_commands {
+                self.changed_paths.borrow_mut().clear();
+            }
+            let changes = self
+                .git_output_bytes(&[
+                    "diff",
+                    "--relative",
+                    "--name-status",
+                    "-z",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--find-renames",
+                    captured,
+                    "--",
+                ])
+                .and_then(|bytes| parse_git_path_changes(&bytes));
+            self.changed_paths
+                .borrow_mut()
+                .insert(captured.to_owned(), changes);
+        }
+        self.changed_paths
+            .borrow()
+            .get(captured)
+            .and_then(Option::as_ref)
+            .map_or(GitPathChange::Unverifiable, |changes| {
+                changes
+                    .get(path)
+                    .copied()
+                    .unwrap_or(GitPathChange::Unchanged)
+            })
+    }
+
+    fn has_untracked_paths(&self) -> Option<bool> {
+        *self.untracked_paths.get_or_init(|| {
+            self.git_output_bytes(&["ls-files", "--others", "--exclude-standard", "-z"])
+                .map(|bytes| !bytes.is_empty())
+        })
     }
 
     fn commit_distance(&self, captured: &str, current: &str) -> Option<u32> {
@@ -2606,24 +3065,29 @@ impl GitDriftProbe {
         if let Some(cached) = self.captured_blob_hashes.borrow().get(&key) {
             return cached.clone();
         }
-        let object = format!("{commit}:{normalized_path}");
-        self.git_invocations
-            .set(self.git_invocations.get().saturating_add(1));
-        let hash = (|| {
-            let mut child = Command::new("git")
-                .arg("-C")
-                .arg(&self.workspace_path)
-                .args(["cat-file", "blob", &object])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            // Drain the pipe before waiting; even an unreadable stream must be
-            // closed and the process reaped. Failed git output is not evidence.
-            let hash = child.stdout.take().and_then(source_content_hash);
-            child.wait().ok()?.success().then_some(hash).flatten()
-        })();
+        let object = format!("{commit}:./{normalized_path}");
+        let hash = if self.bounded_commands {
+            self.git_output_bytes(&["cat-file", "blob", &object])
+                .map(|bytes| memory_drift_content_hash(&bytes))
+        } else {
+            self.git_invocations
+                .set(self.git_invocations.get().saturating_add(1));
+            (|| {
+                let mut child = Command::new("git")
+                    .arg("-C")
+                    .arg(&self.workspace_path)
+                    .args(["cat-file", "blob", &object])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()?;
+                // Drain the pipe before waiting, close it and reap the child even
+                // on a failed read. Only a successful Git result is evidence.
+                let hash = child.stdout.take().and_then(source_content_hash);
+                child.wait().ok()?.success().then_some(hash).flatten()
+            })()
+        };
         self.captured_blob_hashes
             .borrow_mut()
             .insert(key, hash.clone());
@@ -2637,8 +3101,54 @@ impl GitDriftProbe {
     fn git_output_bytes(&self, args: &[&str]) -> Option<Vec<u8>> {
         self.git_invocations
             .set(self.git_invocations.get().saturating_add(1));
-        git_output_bytes(&self.workspace_path, args)
+        if self.bounded_commands {
+            maintenance_git::output(&self.workspace_path, args)
+        } else {
+            git_output_bytes(&self.workspace_path, args)
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GitPathChange {
+    Unchanged,
+    Modified,
+    Removed,
+    Moved,
+    Unverifiable,
+}
+
+fn parse_git_path_changes(bytes: &[u8]) -> Option<BTreeMap<String, GitPathChange>> {
+    let mut changes = BTreeMap::new();
+    if bytes.is_empty() {
+        return Some(changes);
+    }
+    if bytes.last() != Some(&0) {
+        return None;
+    }
+    let mut fields = bytes[..bytes.len() - 1].split(|byte| *byte == 0);
+    while let Some(status) = fields.next() {
+        let path = String::from_utf8(fields.next()?.to_vec()).ok()?;
+        if path.is_empty() {
+            return None;
+        }
+        let change = match status.first().copied()? {
+            b'R' | b'C' => {
+                let destination = String::from_utf8(fields.next()?.to_vec()).ok()?;
+                if destination.is_empty() {
+                    return None;
+                }
+                changes.insert(destination, GitPathChange::Moved);
+                GitPathChange::Moved
+            }
+            b'D' => GitPathChange::Removed,
+            b'M' | b'A' | b'T' => GitPathChange::Modified,
+            b'U' => GitPathChange::Unverifiable,
+            _ => return None,
+        };
+        changes.insert(path, change);
+    }
+    Some(changes)
 }
 
 #[cfg(test)]
@@ -4649,7 +5159,7 @@ mod tests {
         connection.execute_raw(&format!(
             "UPDATE memories SET provenance_verification_status = 'verified' WHERE id = '{memory_id}'"
         )).map_err(|error| error.to_string())?;
-        let binding = crate::models::CreateMemoryAnchorInput::from_code_surface(
+        let mut binding = crate::models::CreateMemoryAnchorInput::from_code_surface(
             &memory_id,
             MemoryAnchorKind::Path,
             path,
@@ -4657,6 +5167,9 @@ mod tests {
             "memory.anchors",
         )
         .ok_or("valid explicit drift binding")?;
+        if let Some(commit) = captured_commit {
+            binding.anchor.provenance = format!("git-sha://{commit}");
+        }
         connection
             .with_transaction(|| {
                 connection.attach_memory_code_anchor_sources(workspace_id, &memory_id, &[binding])
@@ -4666,6 +5179,453 @@ mod tests {
             .get_memory(&memory_id)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "bound drift memory missing".to_owned())
+    }
+
+    struct FreshnessSweepFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        database: PathBuf,
+        workspace: String,
+        captured: String,
+    }
+
+    impl FreshnessSweepFixture {
+        fn new() -> Result<Self, String> {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let root = temp.path().join("repository");
+            fs::create_dir_all(root.join("src")).map_err(|error| error.to_string())?;
+            for (path, content) in [
+                ("src/a.rs", "pub fn original() {}\n"),
+                ("src/b.rs", "pub fn second() {}\n"),
+                ("src/c.rs", "pub fn third() {}\n"),
+            ] {
+                fs::write(root.join(path), content).map_err(|error| error.to_string())?;
+            }
+            run_memory_drift_git(&root, &["init", "-q", "-b", "main"])?;
+            run_memory_drift_git(&root, &["config", "user.email", "ee-test@example.test"])?;
+            run_memory_drift_git(&root, &["config", "user.name", "ee test"])?;
+            run_memory_drift_git(&root, &["add", "src"])?;
+            run_memory_drift_git(
+                &root,
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "-m",
+                    "baseline",
+                ],
+            )?;
+            let captured = GitDriftProbe::new(&root)
+                .current_commit()
+                .ok_or("missing HEAD")?;
+            let database = temp.path().join("store.db");
+            let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            db.migrate().map_err(|error| error.to_string())?;
+            let workspace = stable_workspace_id(&root);
+            db.insert_workspace(
+                &workspace,
+                &CreateWorkspaceInput {
+                    path: root.display().to_string(),
+                    name: Some("freshness sweep test".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            db.close().map_err(|error| error.to_string())?;
+            Ok(Self {
+                _temp: temp,
+                root,
+                database,
+                workspace,
+                captured,
+            })
+        }
+
+        fn options(&self, apply: bool, limit: usize) -> FreshnessSweepOptions<'_> {
+            FreshnessSweepOptions {
+                workspace_path: &self.root,
+                database_path: &self.database,
+                after_memory: None,
+                limit,
+                apply,
+                actor: Some("freshness-test"),
+            }
+        }
+
+        fn bind(&self, seed: &str, path: &str) -> Result<StoredMemory, String> {
+            let db = DbConnection::open_file(&self.database).map_err(|error| error.to_string())?;
+            let memory = persist_drift_path_binding(
+                &db,
+                &self.workspace,
+                &self.root,
+                seed,
+                path,
+                Some(&self.captured),
+            )?;
+            db.close().map_err(|error| error.to_string())?;
+            Ok(memory)
+        }
+
+        fn report(&self, apply: bool, limit: usize) -> Result<serde_json::Value, String> {
+            sweep_memory_freshness(&self.options(apply, limit), || false)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "unexpected cancellation".to_owned())
+        }
+
+        fn attach_explicit(&self, seed: &str, paths: &[&str]) -> Result<String, String> {
+            let memory_id = crate::testing::mem(seed);
+            let db = DbConnection::open_file(&self.database).map_err(|error| error.to_string())?;
+            db.insert_memory(
+                &memory_id,
+                &recent_pack_test_memory_input(&self.workspace, "Explicit source observation."),
+            )
+            .map_err(|error| error.to_string())?;
+            db.close().map_err(|error| error.to_string())?;
+            let paths = paths
+                .iter()
+                .map(|path| (*path).to_owned())
+                .collect::<Vec<_>>();
+            let report =
+                crate::core::anchors::attach_anchors(&crate::core::anchors::AttachAnchorsOptions {
+                    workspace_path: &self.root,
+                    database_path: &self.database,
+                    memory_id: &memory_id,
+                    paths: &paths,
+                    symbols: &[],
+                    dry_run: false,
+                    actor: Some("capture-test"),
+                })
+                .map_err(|error| error.to_string())?;
+            assert!(report.persisted);
+            Ok(memory_id)
+        }
+    }
+
+    #[test]
+    fn explicit_path_capture_enables_safe_freshness_maintenance() -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let id = fixture.attach_explicit("capture_clean", &["src/a.rs"])?;
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let sources = db
+            .list_memory_code_anchor_sources(&id)
+            .map_err(|error| error.to_string())?;
+        let anchors = db
+            .list_memory_anchors(&id)
+            .map_err(|error| error.to_string())?;
+        let provenance = format!("git-sha://{}", fixture.captured);
+        assert_eq!(sources[0].anchor.provenance, provenance);
+        assert_eq!(anchors[0].provenance, provenance);
+        db.close().map_err(|error| error.to_string())?;
+        assert_eq!(fixture.report(true, 10)?["appliedTransitionCount"], 0);
+        fs::write(
+            fixture.root.join("src/a.rs"),
+            "pub fn changed_after_capture() {}\n",
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(fixture.report(true, 10)?["appliedTransitionCount"], 1);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let anchors = db
+            .list_memory_anchors(&id)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            anchors[0].freshness_state,
+            MemoryAnchorFreshnessState::Stale
+        );
+        assert_eq!(anchors[0].provenance, provenance);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_path_capture_does_not_invent_baselines_for_uncommitted_or_unreadable_sources()
+    -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        fs::write(fixture.root.join("src/b.rs"), "pub fn dirty_capture() {}\n")
+            .map_err(|error| error.to_string())?;
+        fs::write(
+            fixture.root.join("src/untracked.rs"),
+            "pub fn new_capture() {}\n",
+        )
+        .map_err(|error| error.to_string())?;
+        fs::File::options()
+            .write(true)
+            .open(fixture.root.join("src/c.rs"))
+            .and_then(|file| file.set_len(FRESHNESS_SWEEP_MAX_SOURCE_BYTES + 1))
+            .map_err(|error| error.to_string())?;
+        let id = fixture.attach_explicit(
+            "capture_unverified",
+            &["src/b.rs", "src/c.rs", "src/untracked.rs", "src/missing.rs"],
+        )?;
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let sources = db
+            .list_memory_code_anchor_sources(&id)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(sources.len(), 4);
+        assert!(
+            sources
+                .iter()
+                .all(|source| source.anchor.provenance == "memory.anchors")
+        );
+        assert!(
+            db.list_memory_anchors(&id)
+                .map_err(|error| error.to_string())?
+                .iter()
+                .all(|anchor| anchor.provenance == "memory.anchors")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_rejects_a_commit_without_the_untracked_anchor_blob() -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        fs::write(
+            fixture.root.join("src/untracked.rs"),
+            "pub fn not_committed() {}\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let memory = fixture.bind("sweep_uncaptured_blob", "src/untracked.rs")?;
+        let report = fixture.report(true, 10)?;
+        assert_eq!(report["appliedTransitionCount"], 1);
+        assert_eq!(
+            report["transitions"][0]["transition"]["reason"],
+            "code_anchor_capture_unavailable"
+        );
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let anchors = db
+            .list_memory_anchors(&memory.id)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            anchors[0].freshness_state,
+            MemoryAnchorFreshnessState::Suspect
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_previews_and_audits_only_the_changed_anchor_without_promoting_on_revert()
+    -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let memory = fixture.bind("sweep_multiple_anchors", "src/a.rs")?;
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        let mut second = crate::models::CreateMemoryAnchorInput::from_code_surface(
+            &memory.id,
+            MemoryAnchorKind::Path,
+            "src/b.rs",
+            &fixture.root,
+            "memory.anchors",
+        )
+        .ok_or("second binding")?;
+        second.anchor.provenance = format!("git-sha://{}", fixture.captured);
+        db.with_transaction(|| {
+            db.attach_memory_code_anchor_sources(&fixture.workspace, &memory.id, &[second])
+        })
+        .map_err(|error| error.to_string())?;
+        let before = db
+            .list_memory_anchors(&memory.id)
+            .map_err(|error| error.to_string())?;
+        let digests = db
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+        fs::write(fixture.root.join("src/a.rs"), "pub fn changed() {}\n")
+            .map_err(|error| error.to_string())?;
+
+        let preview = fixture.report(false, 10)?;
+        assert_eq!(preview["transitionCount"], 1);
+        assert_eq!(preview["durableMutation"], false);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            digests,
+            db.logical_table_digests()
+                .map_err(|error| error.to_string())?
+        );
+        db.close().map_err(|error| error.to_string())?;
+
+        let applied = fixture.report(true, 10)?;
+        assert_eq!(applied["appliedTransitionCount"], 1);
+        assert!(applied["transitions"][0]["auditId"].is_string());
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let after = db
+            .list_memory_anchors(&memory.id)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            after
+                .iter()
+                .filter(|anchor| anchor.freshness_state == MemoryAnchorFreshnessState::Stale)
+                .count(),
+            1
+        );
+        assert_eq!(
+            after
+                .iter()
+                .filter(|anchor| anchor.freshness_state == MemoryAnchorFreshnessState::Current)
+                .count(),
+            1
+        );
+        for (old, new) in before.iter().zip(&after) {
+            assert_eq!(
+                old.updated_at, new.updated_at,
+                "maintenance must preserve capture clocks"
+            );
+            assert_eq!(old.generation, new.generation);
+            assert_eq!(old.captured_span_hash, new.captured_span_hash);
+        }
+        let after_digests = db
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+        assert_eq!(fixture.report(true, 10)?["transitionCount"], 0);
+        fs::write(fixture.root.join("src/a.rs"), "pub fn original() {}\n")
+            .map_err(|error| error.to_string())?;
+        assert_eq!(fixture.report(true, 10)?["transitionCount"], 0);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            after_digests,
+            db.logical_table_digests()
+                .map_err(|error| error.to_string())?
+        );
+        assert_eq!(
+            db.list_audit_by_action(crate::db::audit_actions::MEMORY_FRESHNESS_TRANSITION, None)
+                .map_err(|error| error.to_string())?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_cursor_advances_past_unchanged_memories_without_the_reverse_index()
+    -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let mut memories = vec![
+            (fixture.bind("sweep_cursor_one", "src/a.rs")?, "src/a.rs"),
+            (fixture.bind("sweep_cursor_two", "src/b.rs")?, "src/b.rs"),
+        ];
+        memories.sort_by(|left, right| left.0.id.cmp(&right.0.id));
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        db.execute_raw("DELETE FROM memory_anchor_index")
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+        fs::write(fixture.root.join(memories[1].1), "pub fn changed() {}\n")
+            .map_err(|error| error.to_string())?;
+        let first = fixture.report(false, 1)?;
+        assert_eq!(first["scannedMemoryCount"], 1);
+        assert_eq!(first["transitionCount"], 0);
+        assert_eq!(first["complete"], false);
+        assert_eq!(first["nextAfter"].as_str(), Some(memories[0].0.id.as_str()));
+        let mut options = fixture.options(true, 1);
+        options.after_memory = first["nextAfter"].as_str();
+        let second = sweep_memory_freshness(&options, || false)
+            .map_err(|error| error.to_string())?
+            .ok_or("second page cancelled")?;
+        assert_eq!(second["scannedMemoryCount"], 1);
+        assert_eq!(second["transitionCount"], 1);
+        assert_eq!(second["complete"], true);
+        assert!(second["nextAfter"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_keeps_renames_unknown_and_distinguishes_confirmed_deletions()
+    -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let moved = fixture.bind("sweep_moved", "src/a.rs")?;
+        let removed = fixture.bind("sweep_removed", "src/b.rs")?;
+        run_memory_drift_git(&fixture.root, &["mv", "src/a.rs", "src/moved.rs"])?;
+        run_memory_drift_git(&fixture.root, &["rm", "-q", "src/b.rs"])?;
+        assert_eq!(fixture.report(true, 10)?["transitionCount"], 2);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            db.list_memory_anchors(&moved.id)
+                .map_err(|error| error.to_string())?[0]
+                .freshness_state,
+            MemoryAnchorFreshnessState::Suspect
+        );
+        assert_eq!(
+            db.list_memory_anchors(&removed.id)
+                .map_err(|error| error.to_string())?[0]
+                .freshness_state,
+            MemoryAnchorFreshnessState::Stale
+        );
+        db.close().map_err(|error| error.to_string())?;
+
+        let unstaged = fixture.bind("sweep_unstaged_move", "src/c.rs")?;
+        fs::rename(
+            fixture.root.join("src/c.rs"),
+            fixture.root.join("src/untracked.rs"),
+        )
+        .map_err(|error| error.to_string())?;
+        fixture.report(true, 10)?;
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            db.list_memory_anchors(&unstaged.id)
+                .map_err(|error| error.to_string())?[0]
+                .freshness_state,
+            MemoryAnchorFreshnessState::Suspect
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_rolls_back_a_written_transition_when_cancelled() -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        fixture.bind("sweep_cancelled", "src/a.rs")?;
+        fs::write(fixture.root.join("src/a.rs"), "pub fn changed() {}\n")
+            .map_err(|error| error.to_string())?;
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let before = db
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+        let checks = Cell::new(0);
+        let report = sweep_memory_freshness(&fixture.options(true, 10), || {
+            checks.set(checks.get() + 1);
+            // Entry, transaction, memory, anchor and pre-write checkpoints
+            // pass; the final checkpoint rolls back the row and its audit.
+            checks.get() >= 6
+        })
+        .map_err(|error| error.to_string())?;
+        assert!(report.is_none());
+        assert_eq!(checks.get(), 6);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            before,
+            db.logical_table_digests()
+                .map_err(|error| error.to_string())?
+        );
+        db.close().map_err(|error| error.to_string())?;
+        assert_eq!(fixture.report(true, 10)?["appliedTransitionCount"], 1);
+        Ok(())
+    }
+
+    #[test]
+    fn git_change_parser_handles_nul_delimited_paths_and_rejects_incomplete_results() {
+        let parsed = parse_git_path_changes(
+            b"M\0src/a b.rs\0R100\0src/old\nname.rs\0src/new.rs\0D\0src/gone.rs\0",
+        )
+        .expect("valid Git name-status output");
+        assert_eq!(parsed["src/a b.rs"], GitPathChange::Modified);
+        assert_eq!(parsed["src/old\nname.rs"], GitPathChange::Moved);
+        assert_eq!(parsed["src/new.rs"], GitPathChange::Moved);
+        assert_eq!(parsed["src/gone.rs"], GitPathChange::Removed);
+        for incomplete in [
+            b"R100\0old\0".as_slice(),
+            b"M\0path".as_slice(),
+            b"M\0\0".as_slice(),
+            b"Q\0path\0".as_slice(),
+        ] {
+            assert!(parse_git_path_changes(incomplete).is_none());
+        }
     }
 
     #[test]
@@ -5860,5 +6820,157 @@ mod tests {
         let rendered = serde_json::to_string(&finding).expect("serialize public drift finding");
         assert!(!rendered.contains(SECRET));
         assert!(!rendered.contains(&hostile_id));
+    }
+
+    #[test]
+    fn freshness_sweep_resolves_subproject_paths_against_their_own_root() -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let project = fixture.root.join("nested-project");
+        fs::create_dir_all(project.join("src")).map_err(|error| error.to_string())?;
+        let original = "pub fn nested_original() {}\n";
+        fs::write(project.join("src/a.rs"), original).map_err(|error| error.to_string())?;
+        run_memory_drift_git(&fixture.root, &["add", "nested-project"])?;
+        run_memory_drift_git(
+            &fixture.root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "subproject baseline",
+            ],
+        )?;
+        let captured = GitDriftProbe::new(&project)
+            .current_commit()
+            .ok_or("subproject HEAD")?;
+        let workspace = stable_workspace_id(&project);
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        db.insert_workspace(
+            &workspace,
+            &CreateWorkspaceInput {
+                path: project.display().to_string(),
+                name: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let memory = persist_drift_path_binding(
+            &db,
+            &workspace,
+            &project,
+            "sweep_subproject",
+            "src/a.rs",
+            Some(&captured),
+        )?;
+        db.close().map_err(|error| error.to_string())?;
+        fs::write(project.join("src/a.rs"), "pub fn nested_changed() {}\n")
+            .map_err(|error| error.to_string())?;
+        let probe = GitDriftProbe::for_maintenance(&project);
+        assert_eq!(
+            probe.captured_blob_hash(&captured, "src/a.rs"),
+            Some(memory_drift_content_hash(original.as_bytes())),
+            "the repository-root decoy must not supply a subproject's baseline"
+        );
+        assert_eq!(
+            probe.path_change_since(&captured, "src/a.rs"),
+            GitPathChange::Modified
+        );
+        let mut options = fixture.options(true, 10);
+        options.workspace_path = &project;
+        let report = sweep_memory_freshness(&options, || false)
+            .map_err(|error| error.to_string())?
+            .ok_or("unexpected cancellation")?;
+        assert_eq!(report["appliedTransitionCount"], 1);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let anchors = db
+            .list_memory_anchors(&memory.id)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            anchors[0].freshness_state,
+            MemoryAnchorFreshnessState::Stale
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_does_not_borrow_an_older_memory_commit_for_a_later_binding()
+    -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        fs::write(
+            fixture.root.join("src/a.rs"),
+            "pub fn committed_before_attachment() {}\n",
+        )
+        .map_err(|error| error.to_string())?;
+        run_memory_drift_git(&fixture.root, &["add", "src/a.rs"])?;
+        run_memory_drift_git(
+            &fixture.root,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "changed before attachment",
+            ],
+        )?;
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        let memory = persist_drift_path_binding(
+            &db,
+            &fixture.workspace,
+            &fixture.root,
+            "sweep_no_anchor_baseline",
+            "src/a.rs",
+            None,
+        )?;
+        db.execute(
+            "UPDATE memories SET provenance_uri = ?1 WHERE id = ?2",
+            &[
+                sqlmodel_core::Value::Text(format!("git-sha://{}", fixture.captured)),
+                sqlmodel_core::Value::Text(memory.id.clone()),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+        let before = db
+            .list_memory_anchors(&memory.id)
+            .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+        let preview = fixture.report(false, 10)?;
+        assert_eq!(
+            preview["transitionCount"], 1,
+            "an unchanged HEAD diff cannot establish an unknown capture"
+        );
+        assert_eq!(
+            preview["transitions"][0]["transition"]["newState"],
+            "suspect"
+        );
+        assert_eq!(
+            preview["transitions"][0]["transition"]["reason"],
+            "code_anchor_capture_unavailable"
+        );
+        assert_eq!(preview["durableMutation"], false);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            db.list_memory_anchors(&memory.id)
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        db.close().map_err(|error| error.to_string())?;
+        assert_eq!(fixture.report(true, 10)?["appliedTransitionCount"], 1);
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let after = db
+            .list_memory_anchors(&memory.id)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            after[0].freshness_state,
+            MemoryAnchorFreshnessState::Suspect,
+            "old memory provenance must never fabricate a stale anchor"
+        );
+        assert_eq!(after[0].updated_at, before[0].updated_at);
+        db.close().map_err(|error| error.to_string())?;
+        assert_eq!(fixture.report(true, 10)?["transitionCount"], 0);
+        Ok(())
     }
 }

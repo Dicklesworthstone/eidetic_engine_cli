@@ -285,6 +285,7 @@ pub const KNOWN_SCHEMAS: &[&str] = &[
     TIMELINE_SCHEMA_V1,
     ORIENT_SCHEMA_V1,
     MEMORY_SENTINEL_REVIVALS_SCHEMA_V1,
+    "ee.steward.freshness_sweep.v1",
     COVERAGE_GAP_SCHEMA_V1,
     // Active learning agenda and experiment schemas (EE-440)
     LEARNING_QUESTION_SCHEMA_V1,

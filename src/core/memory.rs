@@ -15199,6 +15199,302 @@ mod tests {
         Ok(())
     }
 
+    struct MemoryShowFreshnessFixture {
+        _root: tempfile::TempDir,
+        workspace: PathBuf,
+        database: PathBuf,
+        connection: DbConnection,
+        memory_id: String,
+    }
+
+    impl MemoryShowFreshnessFixture {
+        fn new() -> Result<Self, String> {
+            let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = root
+                .path()
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+            fs::create_dir_all(workspace.join("src")).map_err(|error| error.to_string())?;
+            fs::write(workspace.join("src/fixture.rs"), "pub fn observed() {}\n")
+                .map_err(|error| error.to_string())?;
+            let database = workspace.join(".ee/ee.db");
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            connection.migrate().map_err(|error| error.to_string())?;
+            let workspace_id = crate::core::workspace::stable_workspace_id(&workspace);
+            connection
+                .insert_workspace(
+                    &workspace_id,
+                    &CreateWorkspaceInput {
+                        path: workspace.to_string_lossy().into_owned(),
+                        name: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            let memory_id = MemoryId::from_uuid(uuid::Uuid::from_u128(1077)).to_string();
+            connection
+                .insert_memory(
+                    &memory_id,
+                    &CreateMemoryInput {
+                        workspace_id,
+                        content: "A source independent observation.".to_owned(),
+                        level: "semantic".to_owned(),
+                        kind: "fact".to_owned(),
+                        workflow_id: None,
+                        confidence: 0.8,
+                        utility: 0.5,
+                        importance: 0.5,
+                        trust_class: "human_explicit".to_owned(),
+                        trust_subclass: None,
+                        provenance_uri: None,
+                        tags: Vec::new(),
+                        valid_from: None,
+                        valid_to: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(Self {
+                _root: root,
+                workspace,
+                database,
+                connection,
+                memory_id,
+            })
+        }
+
+        fn attach(&self) -> TestResult {
+            crate::core::anchors::attach_anchors(&crate::core::anchors::AttachAnchorsOptions {
+                workspace_path: &self.workspace,
+                database_path: &self.database,
+                memory_id: &self.memory_id,
+                paths: &["src/fixture.rs".to_owned()],
+                symbols: &[],
+                dry_run: false,
+                actor: None,
+            })
+            .map_err(|error| error.to_string())?;
+            Ok(())
+        }
+
+        fn show(&self, workspace: &Path) -> Result<MemoryShowReport, String> {
+            let report = get_memory_details_with_workspace(
+                &GetMemoryOptions {
+                    database_path: &self.database,
+                    memory_id: &self.memory_id,
+                    include_tombstoned: true,
+                },
+                Some(workspace),
+            );
+            if !report.found || report.error.is_some() {
+                return Err(format!(
+                    "memory show must retain the stored record: {report:?}"
+                ));
+            }
+            Ok(report)
+        }
+    }
+
+    #[test]
+    fn memory_show_freshness_preserves_optional_workspace_and_provenance_findings() -> TestResult {
+        let fixture = MemoryShowFreshnessFixture::new()?;
+        let ordinary = get_memory_details(&GetMemoryOptions {
+            database_path: &fixture.database,
+            memory_id: &fixture.memory_id,
+            include_tombstoned: true,
+        });
+        ensure(
+            ordinary.freshness.is_none(),
+            true,
+            "library wrapper preserves workspace-optional inspection",
+        )?;
+        let selected = fixture.show(&fixture.workspace)?;
+        let freshness = selected
+            .freshness
+            .ok_or("selected workspace summary missing")?;
+        ensure(
+            freshness.top_reason.as_str(),
+            "provenance_not_yet_verified",
+            "ordinary memory explains unverified provenance",
+        )?;
+        ensure(
+            freshness.degraded_code.is_none(),
+            true,
+            "ordinary unverified memory has no freshness warning",
+        )?;
+        for (status, expected) in [
+            (
+                "mismatch",
+                super::super::memory_drift::MemoryDriftStatus::Changed,
+            ),
+            (
+                "missing",
+                super::super::memory_drift::MemoryDriftStatus::MissingSource,
+            ),
+            (
+                "skipped",
+                super::super::memory_drift::MemoryDriftStatus::Unverifiable,
+            ),
+        ] {
+            fixture
+                .connection
+                .update_memory_provenance_verification(
+                    &fixture.memory_id,
+                    status,
+                    "2026-11-01T00:00:00Z",
+                    "fixture",
+                )
+                .map_err(|error| error.to_string())?;
+            let report = fixture.show(&fixture.workspace)?;
+            let freshness = report
+                .freshness
+                .ok_or_else(|| format!("missing {status} finding"))?;
+            ensure(freshness.drift_status, expected, "provenance finding")?;
+            ensure(freshness.anchors.is_empty(), true, "no fabricated anchor")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn memory_show_freshness_preserves_current_anchors_and_confines_workspace() -> TestResult {
+        let fixture = MemoryShowFreshnessFixture::new()?;
+        fixture.attach()?;
+        fixture
+            .connection
+            .update_memory_provenance_verification(
+                &fixture.memory_id,
+                "verified",
+                "2026-11-01T00:00:00Z",
+                "fixture",
+            )
+            .map_err(|error| error.to_string())?;
+        let before = fixture
+            .connection
+            .list_memory_anchors(&fixture.memory_id)
+            .map_err(|error| error.to_string())?;
+        let current = fixture.show(&fixture.workspace)?;
+        let freshness = current.freshness.ok_or("current anchor facet missing")?;
+        ensure(
+            freshness.drift_status,
+            super::super::memory_drift::MemoryDriftStatus::Current,
+            "current anchored memory remains inspectable",
+        )?;
+        ensure(freshness.anchors.len(), 1, "durable attachment is exposed")?;
+        ensure(
+            freshness.anchors[0].freshness_state.as_str(),
+            "current",
+            "live anchor state",
+        )?;
+
+        let foreign = fixture.workspace.join("other-workspace");
+        fs::create_dir_all(foreign.join("src")).map_err(|error| error.to_string())?;
+        fs::write(foreign.join("src/fixture.rs"), "foreign source bytes")
+            .map_err(|error| error.to_string())?;
+        let report = fixture.show(&foreign)?;
+        let freshness = report.freshness.ok_or("workspace mismatch facet missing")?;
+        ensure(
+            freshness.drift_status,
+            super::super::memory_drift::MemoryDriftStatus::Unverifiable,
+            "foreign source never establishes freshness",
+        )?;
+        ensure(
+            freshness.top_reason.as_str(),
+            "code_anchor_workspace_mismatch",
+            "scope reason",
+        )?;
+        ensure(
+            freshness.current_commit,
+            None,
+            "foreign git state is not inspected",
+        )?;
+        ensure(
+            fixture
+                .connection
+                .list_memory_anchors(&fixture.memory_id)
+                .map_err(|error| error.to_string())?,
+            before,
+            "inspection preserves canonical anchors",
+        )?;
+        let audits = fixture
+            .connection
+            .list_audit_by_target("memory", &fixture.memory_id, None)
+            .map_err(|error| error.to_string())?;
+        ensure(
+            audits
+                .iter()
+                .any(|row| row.action == "memory.freshness_transition"),
+            false,
+            "show does not perform freshness maintenance",
+        )?;
+        ensure(
+            audits
+                .iter()
+                .filter(|row| row.action == audit_actions::MEMORY_SHOW)
+                .count(),
+            2,
+            "inspection audits are written after releasing the read snapshot",
+        )
+    }
+
+    #[test]
+    fn memory_show_freshness_failure_keeps_memory_and_redacts_binding_error() -> TestResult {
+        let fixture = MemoryShowFreshnessFixture::new()?;
+        fixture.attach()?;
+        fixture
+            .connection
+            .execute(
+                "UPDATE memory_code_anchor_sources SET normalized_value = ?1 WHERE memory_id = ?2",
+                &[
+                    sqlmodel_core::Value::Text("src/private-fixture-value.rs".to_owned()),
+                    sqlmodel_core::Value::Text(fixture.memory_id.clone()),
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        let report = fixture.show(&fixture.workspace)?;
+        let freshness = report
+            .freshness
+            .as_ref()
+            .ok_or("unavailable facet missing")?;
+        ensure(
+            freshness.drift_status,
+            super::super::memory_drift::MemoryDriftStatus::Unverifiable,
+            "malformed locator cannot look fresh",
+        )?;
+        ensure(
+            freshness.top_reason.as_str(),
+            "freshness_evidence_unavailable",
+            "failure is a bounded diagnostic",
+        )?;
+        ensure(
+            freshness.anchors.is_empty(),
+            true,
+            "no partial anchor claims on failed read",
+        )?;
+        let rendered = crate::output::render_memory_show_json(&report);
+        ensure(
+            rendered.contains("private-fixture-value"),
+            false,
+            "binding error is not disclosed",
+        )?;
+        ensure(
+            rendered.contains("A source independent observation."),
+            true,
+            "freshness failure does not hide stored memory",
+        )?;
+        let audits = fixture
+            .connection
+            .list_audit_by_target("memory", &fixture.memory_id, None)
+            .map_err(|error| error.to_string())?;
+        ensure(
+            audits
+                .iter()
+                .filter(|row| row.action == audit_actions::MEMORY_SHOW)
+                .count(),
+            1,
+            "failed nested diagnostic still releases the inspection snapshot",
+        )
+    }
+
     #[test]
     fn global_scope_alias_folding_does_not_rewrite_ordinary_tags() -> TestResult {
         ensure(
