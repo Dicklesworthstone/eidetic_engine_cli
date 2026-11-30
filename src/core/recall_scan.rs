@@ -377,9 +377,7 @@ fn load_bounded(
                     provenance: Vec::new(),
                 };
                 surface_matches.insert(key.0.clone());
-                if !query.kinds.is_empty() && !query.kinds.contains(&candidate.kind)
-                    || !query.levels.is_empty() && !query.levels.contains(&candidate.level)
-                {
+                if !super::matches_recall_filters(query, &candidate) {
                     continue;
                 }
                 best.entry(key.0)
@@ -402,9 +400,6 @@ fn load_bounded(
     }
     let mut ranked = best
         .into_values()
-        .filter(|row| {
-            !query.stale_only || row.freshness_state != MemoryAnchorFreshnessState::Current
-        })
         .map(|row| (score_row(&row, query.stale_anchor_penalty).score, row))
         .collect::<Vec<_>>();
     ranked.sort_by(|(a_score, a), (b_score, b)| {
@@ -535,6 +530,53 @@ mod tests {
         .unwrap();
         snapshot.finish_db().unwrap();
         scan
+    }
+
+    #[test]
+    fn stale_recall_finds_a_drifted_symbol_even_with_a_current_path_on_the_same_memory() {
+        let db = fixture();
+        let id = seed(
+            &db,
+            1,
+            "Review the entry point. anchor:path:src/worker.rs anchor:symbol:Worker::start",
+            0.9,
+        );
+        db.execute_raw(
+            "UPDATE memory_anchors SET freshness_state = 'stale' WHERE anchor_kind = 'symbol'",
+        )
+        .unwrap();
+        let mut query = RecallQuery {
+            paths: vec!["src/worker.rs".to_owned()],
+            symbols: vec!["Worker::start".to_owned()],
+            ..RecallQuery::default()
+        };
+        let ordinary = super::super::run_recall(&db, WORKSPACE, &query).unwrap();
+        assert_eq!(ordinary.items.len(), 1);
+        assert_eq!(
+            ordinary.items[0].anchor.path.as_deref(),
+            Some("src/worker.rs")
+        );
+
+        query.stale_only = true;
+        let drift = super::super::run_recall(&db, WORKSPACE, &query).unwrap();
+        assert_eq!(drift.total_matched, 1);
+        assert_eq!(drift.items[0].memory_id, id);
+        assert_eq!(
+            drift.items[0].anchor.symbol.as_deref(),
+            Some("Worker::start")
+        );
+        assert_eq!(drift.items[0].freshness_state, "stale");
+        assert!(drift.items[0].repair.is_some());
+
+        query.symbols.clear();
+        let current_only = super::super::run_recall(&db, WORKSPACE, &query).unwrap();
+        assert!(current_only.items.is_empty());
+        assert!(
+            current_only
+                .degraded
+                .iter()
+                .any(|entry| entry.code == super::super::RECALL_FILTERED_EMPTY_CODE)
+        );
     }
 
     #[test]

@@ -583,8 +583,9 @@ pub fn evaluate_recall(
         .map(|selector| normalize_recall_symbol_selector(selector))
         .collect();
 
-    // Surface matching (OR across selector families), tombstone exclusion,
-    // bounded scan, dedup by memory id keeping the freshest anchor.
+    // Select eligible anchors before choosing one representative per memory.
+    // A current sibling must not hide a matching drifted locator in --stale.
+    let mut filtered_memory_ids = std::collections::BTreeSet::new();
     let mut best_per_memory: std::collections::BTreeMap<&str, &RecallCandidateRow> =
         std::collections::BTreeMap::new();
     for row in rows.iter().take(RECALL_CANDIDATE_SCAN_CAP) {
@@ -604,6 +605,10 @@ pub fn evaluate_recall(
         if !path_matched && !symbol_matched {
             continue;
         }
+        if !matches_recall_filters(query, row) {
+            filtered_memory_ids.insert(row.memory_id.as_str());
+            continue;
+        }
         best_per_memory
             .entry(row.memory_id.as_str())
             .and_modify(|kept| {
@@ -613,25 +618,8 @@ pub fn evaluate_recall(
             })
             .or_insert(row);
     }
-    let surface_match_count = best_per_memory.len();
-
-    // Conjunctive pre-ranking filters (ADR §2).
-    let filtered: Vec<&RecallCandidateRow> = best_per_memory
-        .into_values()
-        .filter(|row| query.kinds.is_empty() || query.kinds.iter().any(|kind| kind == &row.kind))
-        .filter(|row| {
-            query.levels.is_empty() || query.levels.iter().any(|level| level == &row.level)
-        })
-        .filter(|row| {
-            !query.stale_only
-                || matches!(
-                    row.freshness_state,
-                    MemoryAnchorFreshnessState::Suspect | MemoryAnchorFreshnessState::Stale
-                )
-        })
-        .collect();
-
-    if surface_match_count > 0 && filtered.is_empty() {
+    if best_per_memory.is_empty() && !filtered_memory_ids.is_empty() {
+        let surface_match_count = filtered_memory_ids.len();
         degraded.push(RecallDegradation {
             code: RECALL_FILTERED_EMPTY_CODE,
             severity: "info",
@@ -643,8 +631,8 @@ pub fn evaluate_recall(
     }
 
     // Rank (ADR §3): score descending, stable tie-break by memory id.
-    let mut scored: Vec<RecallItem> = filtered
-        .into_iter()
+    let mut scored: Vec<RecallItem> = best_per_memory
+        .into_values()
         .map(|row| score_row(row, query.stale_anchor_penalty))
         .collect();
     scored.sort_by(|left, right| {
@@ -704,6 +692,12 @@ pub fn evaluate_recall(
         dropped_count,
         continuation_cursor,
     }
+}
+
+fn matches_recall_filters(query: &RecallQuery, row: &RecallCandidateRow) -> bool {
+    (query.kinds.is_empty() || query.kinds.contains(&row.kind))
+        && (query.levels.is_empty() || query.levels.contains(&row.level))
+        && (!query.stale_only || row.freshness_state != MemoryAnchorFreshnessState::Current)
 }
 
 /// Dedup preference when one memory matches through several anchors: freshest
@@ -2294,10 +2288,16 @@ mod tests {
         suspect.freshness_state = MemoryAnchorFreshnessState::Suspect;
         let mut query = path_query(&["src/*.rs"]);
         query.stale_only = true;
-        let report = evaluate_recall(&query, &[current, suspect], Some(7), 7);
+        let sibling = row("mem_suspect", Some("src/unchanged.rs"), None);
+        let rows = [current, sibling, suspect];
+        let report = evaluate_recall(&query, &rows, Some(7), 7);
         assert_eq!(report.items.len(), 1);
         assert_eq!(report.items[0].memory_id, "mem_suspect");
+        assert_eq!(report.items[0].anchor.path.as_deref(), Some("src/a.rs"));
         assert!(report.items[0].repair.is_some());
+        let mut reversed = rows;
+        reversed.reverse();
+        assert_eq!(report, evaluate_recall(&query, &reversed, Some(7), 7));
     }
 
     #[test]
