@@ -531,7 +531,7 @@ fn completed_source_publication_does_not_hide_recovered_recall_evidence() {
 }
 
 #[test]
-fn failed_marker_or_job_commit_recovers_cards_without_counting_them_twice() {
+fn failed_marker_or_job_rolls_back_derived_evidence_and_is_retryable() {
     for failure in ["marker", "job"] {
         let fixture = Fixture::new();
         fixture.import_source_without_derivation();
@@ -545,6 +545,7 @@ fn failed_marker_or_job_commit_recovers_cards_without_counting_them_twice() {
             )
         };
         fixture.db.execute_raw(&trigger).unwrap();
+        let generation_before = fixture.generation();
         let interrupted = fixture.import(true);
         assert_eq!(interrupted.sessions_skipped, 1);
         assert_eq!(interrupted.index_jobs_queued, 0);
@@ -563,8 +564,10 @@ fn failed_marker_or_job_commit_recovers_cards_without_counting_them_twice() {
                 .is_none()
         );
         assert_eq!(fixture.db.count_table_rows("search_index_jobs").unwrap(), 1);
-        let cards = fixture.cards();
-        assert_eq!(cards.len(), 1, "the recorder's own transaction committed");
+        assert!(fixture.cards().is_empty());
+        assert_eq!(fixture.generation(), generation_before);
+        assert_eq!(fixture.db.count_table_rows("error_fingerprints").unwrap(), 0);
+        assert_eq!(fixture.db.count_table_rows("error_repair_links").unwrap(), 0);
         fixture
             .db
             .execute_raw("DROP TRIGGER reject_recall_completion")
@@ -575,10 +578,11 @@ fn failed_marker_or_job_commit_recovers_cards_without_counting_them_twice() {
             recovered.sessions[0].index_job_id,
             Some(fixture.derived_job())
         );
-        assert_eq!(fixture.cards(), cards);
+        let cards = fixture.cards();
+        assert_eq!(cards.len(), 1);
         let marker = fixture.db.get_audit(&fixture.marker_id()).unwrap().unwrap();
         let details: JsonValue = serde_json::from_str(marker.details.as_deref().unwrap()).unwrap();
-        assert_eq!(details["incidentCardsRecorded"], 0);
+        assert_eq!(details["incidentCardsRecorded"], 1);
         assert!(details["fingerprintsRecorded"].as_u64().unwrap() > 0);
         fixture.publish();
         fixture.assert_card_published(&cards[0].id);

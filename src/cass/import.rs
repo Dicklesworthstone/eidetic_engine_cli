@@ -3152,44 +3152,37 @@ fn derive_session_error_recall(
     workspace_id: &str,
     session_id: &str,
 ) -> Option<String> {
-    // Hold the reentrant writer fence, without opening a transaction, across
-    // both transactions below. Otherwise two importers can pass the missing
-    // marker check, and the second recorder can advance the source generation
-    // after the first importer's derived publication has already completed.
-    let result = connection.with_write_owner_fence(
-        |error| error,
-        || {
-            // Capture the committed identity before the recorder reads any source.
-            // Reading a newer token afterwards could certify older evidence as the
-            // latest snapshot. The token requires only bounded session metadata.
-            let publication_id =
-                refresh::committed_session_publication_id(connection, workspace_id, session_id)?;
-            let marker_id = stable_cass_error_recall_snapshot_audit_id(session_id, &publication_id);
-            if let Some(marker) = connection.get_audit(&marker_id)? {
-                return reconcile_error_recall_publication(
-                    connection,
-                    workspace_id,
-                    session_id,
-                    &publication_id,
-                    &marker,
-                );
-            }
-            #[cfg(all(test, unix))]
-            recall_publication_tests::before_recorder();
-            let report = crate::core::cass_error_recall::record_session_error_recall(
-                connection,
-                workspace_id,
-                session_id,
-            )?;
-            record_session_error_recall_completion(
+    // Commit derived evidence, its completion marker and its publication job
+    // together. A failed publisher handoff must never leave searchable source
+    // at a new generation with no durable obligation to publish it.
+    let result = with_import_session_transaction(connection, || {
+        let publication_id =
+            refresh::committed_session_publication_id(connection, workspace_id, session_id)?;
+        let marker_id = stable_cass_error_recall_snapshot_audit_id(session_id, &publication_id);
+        if let Some(marker) = connection.get_audit(&marker_id)? {
+            return reconcile_error_recall_publication(
                 connection,
                 workspace_id,
                 session_id,
                 &publication_id,
-                &report,
-            )
-        },
-    );
+                &marker,
+            );
+        }
+        #[cfg(all(test, unix))]
+        recall_publication_tests::before_recorder();
+        let report = crate::core::cass_error_recall::record_session_error_recall_in_current_snapshot(
+            connection,
+            workspace_id,
+            session_id,
+        )?;
+        record_session_error_recall_completion(
+            connection,
+            workspace_id,
+            session_id,
+            &publication_id,
+            &report,
+        )
+    });
     match result {
         Ok(index_job_id) => index_job_id,
         Err(error) => {
@@ -3259,67 +3252,57 @@ fn record_session_error_recall_completion(
     publication_id: &str,
     report: &crate::core::cass_error_recall::CassErrorRecallReport,
 ) -> Result<Option<String>, DbError> {
-    // The recorder owns its transaction. This second transaction contains the
-    // final identity check and atomic publication obligation/success marker.
-    // A newer source snapshot stays unmarked for retry, never certified by
-    // older derived work.
+    // The caller owns the derivation transaction. A stale report must roll
+    // back its effects, even if another caller supplies a mismatched token.
+    if refresh::committed_session_publication_id(connection, workspace_id, session_id)?
+        != publication_id
+    {
+        return Err(DbError::MalformedRow {
+            operation: DbOperation::Execute,
+            message: "CASS recall completion does not match the current source snapshot".to_owned(),
+        });
+    }
     let marker_id = stable_cass_error_recall_snapshot_audit_id(session_id, publication_id);
-    with_import_session_transaction(connection, || {
-        if refresh::committed_session_publication_id(connection, workspace_id, session_id)?
-            != publication_id
-        {
-            return Ok(None);
-        }
-        if let Some(marker) = connection.get_audit(&marker_id)? {
-            return reconcile_error_recall_publication(
-                connection,
-                workspace_id,
-                session_id,
-                publication_id,
-                &marker,
-            );
-        }
-        let index_job_id = if report.fingerprints_recorded > 0
-            || report.repair_links_recorded > 0
-            || report.incident_cards_recorded > 0
-        {
-            refresh::pending_job(
-                connection,
-                workspace_id,
-                session_id,
-                &stable_cass_error_recall_index_job_id(&marker_id),
-                true,
-            )?
-        } else {
-            None
-        };
-        connection.insert_audit(
-            &marker_id,
-            &CreateAuditInput {
-                workspace_id: Some(workspace_id.to_owned()),
-                actor: Some(crate::core::cass_error_recall::CASS_ERROR_RECALL_ACTOR.to_owned()),
-                action: crate::db::audit_actions::CASS_ERROR_RECALL_DERIVE.to_owned(),
-                target_type: Some("session".to_owned()),
-                target_id: Some(session_id.to_owned()),
-                details: Some(
-                    json!({
-                        "committedPublicationId": publication_id,
-                        "failuresSeen": report.failures_seen,
-                        "resolvedFailures": report.resolved_failures,
-                        "fingerprintsRecorded": report.fingerprints_recorded,
-                        "repairLinksRecorded": report.repair_links_recorded,
-                        "incidentCardsRecorded": report.incident_cards_recorded,
-                        "incidentCardDerivation":
-                            crate::core::incident_card::INCIDENT_CARD_DERIVATION,
-                        "errorRecallDerivation":
-                            crate::core::cass_error_recall::CASS_ERROR_RECALL_DERIVATION,
-                    })
-                    .to_string(),
-                ),
-            },
-        )?;
-        Ok(index_job_id)
-    })
+    let index_job_id = if report.fingerprints_recorded > 0
+        || report.repair_links_recorded > 0
+        || report.incident_cards_recorded > 0
+    {
+        refresh::pending_job(
+            connection,
+            workspace_id,
+            session_id,
+            &stable_cass_error_recall_index_job_id(&marker_id),
+            true,
+        )?
+    } else {
+        None
+    };
+    connection.insert_audit(
+        &marker_id,
+        &CreateAuditInput {
+            workspace_id: Some(workspace_id.to_owned()),
+            actor: Some(crate::core::cass_error_recall::CASS_ERROR_RECALL_ACTOR.to_owned()),
+            action: crate::db::audit_actions::CASS_ERROR_RECALL_DERIVE.to_owned(),
+            target_type: Some("session".to_owned()),
+            target_id: Some(session_id.to_owned()),
+            details: Some(
+                json!({
+                    "committedPublicationId": publication_id,
+                    "failuresSeen": report.failures_seen,
+                    "resolvedFailures": report.resolved_failures,
+                    "fingerprintsRecorded": report.fingerprints_recorded,
+                    "repairLinksRecorded": report.repair_links_recorded,
+                    "incidentCardsRecorded": report.incident_cards_recorded,
+                    "incidentCardDerivation":
+                        crate::core::incident_card::INCIDENT_CARD_DERIVATION,
+                    "errorRecallDerivation":
+                        crate::core::cass_error_recall::CASS_ERROR_RECALL_DERIVATION,
+                })
+                .to_string(),
+            ),
+        },
+    )?;
+    Ok(index_job_id)
 }
 
 /// Recall extraction and card rendering evolve independently. A session
@@ -3903,15 +3886,13 @@ mod tests {
                         .unwrap();
                 }
                 assert!(fixture.db.get_audit(&marker_id).unwrap().is_none());
-                if interruption != "before_marker" {
-                    assert!(
-                        fixture
-                            .db
-                            .get_error_fingerprint(&fixture.workspace, "ee:migration_required")
-                            .unwrap()
-                            .is_none()
-                    );
-                }
+                assert!(
+                    fixture
+                        .db
+                        .get_error_fingerprint(&fixture.workspace, "ee:migration_required")
+                        .unwrap()
+                        .is_none()
+                );
                 fixture
                     .db
                     .execute_raw("UPDATE search_index_jobs SET status = 'completed'")
@@ -4011,14 +3992,16 @@ mod tests {
             .unwrap();
             assert_eq!(report.failures_seen, 0);
             fixture.refresh();
-            let _ = record_session_error_recall_completion(
-                &fixture.db,
-                &fixture.workspace,
-                &fixture.session_id,
-                &original_publication,
-                &report,
-            )
-            .unwrap();
+            let stale = fixture.db.with_transaction(|| {
+                record_session_error_recall_completion(
+                    &fixture.db,
+                    &fixture.workspace,
+                    &fixture.session_id,
+                    &original_publication,
+                    &report,
+                )
+            });
+            assert!(stale.is_err());
             assert!(
                 fixture
                     .db

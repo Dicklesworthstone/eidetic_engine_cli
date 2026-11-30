@@ -148,7 +148,7 @@ pub fn record_session_error_recall(
     })
 }
 
-fn record_session_error_recall_in_current_snapshot(
+pub(crate) fn record_session_error_recall_in_current_snapshot(
     connection: &DbConnection,
     workspace_id: &str,
     session_id: &str,
