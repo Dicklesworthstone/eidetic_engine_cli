@@ -699,6 +699,7 @@ pub(crate) fn sweep_memory_freshness(
             }
             let sources = db.list_memory_code_anchor_sources(id)?;
             let locators = normalized_code_anchor_values(&memory, &sources);
+            let bindings = bound_anchor_provenance(&memory, &sources);
             let mut memory_changed = false;
             for anchor in anchors
                 .iter()
@@ -708,7 +709,7 @@ pub(crate) fn sweep_memory_freshness(
                 // A binding can be attached long after its memory was created.
                 // Only that anchor's own capture may authorize a durable stale
                 // transition; the memory's older Git URI is not its baseline.
-                let captured_commit = first_hex_commit(&anchor.provenance);
+                let captured_commit = anchor_capture_commit(anchor, &bindings, None);
                 let locator = locators.get(&(anchor.anchor_kind, anchor.anchor_value_hash.clone()));
                 let observed = match locator {
                     None => observed_path_anchor_status(
@@ -2414,7 +2415,11 @@ pub(super) fn memory_drift_report_hint_from_memory_in_snapshot(
             )
             .with_code_anchor_context(
                 memory_drift_code_anchors(&anchors, MemoryDriftStatus::Unverifiable),
-                captured_commit_for_memory(memory, &anchors),
+                captured_commit_for_memory(
+                    memory,
+                    &anchors,
+                    &bound_anchor_provenance(memory, &code_sources),
+                ),
                 None,
                 None,
                 Vec::new(),
@@ -2436,14 +2441,10 @@ fn memory_drift_report_hint_from_memory_and_anchors(
     anchors: Vec<StoredMemoryAnchor>,
     code_sources: &[ExtractedAnchorSurface],
 ) -> MemoryDriftSelectionHint {
-    let captured_commit = captured_commit_for_memory(memory, &anchors);
-    let live_resolution = resolve_live_code_anchor_freshness(
-        git,
-        memory,
-        anchors,
-        code_sources,
-        captured_commit.as_deref(),
-    );
+    let bindings = bound_anchor_provenance(memory, code_sources);
+    let captured_commit = captured_commit_for_memory(memory, &anchors, &bindings);
+    let live_resolution =
+        resolve_live_code_anchor_freshness(git, memory, anchors, code_sources, &bindings);
     let anchors = live_resolution.anchors;
     let mut hint = memory_drift_report_hint_from_provenance_status(
         &memory.id,
@@ -2478,15 +2479,14 @@ fn memory_drift_report_hint_from_memory_and_anchors(
         .as_deref()
         .zip(current_commit.as_deref())
         .and_then(|(captured, current)| git.commit_distance(captured, current));
-    let code_anchors = memory_drift_code_anchors(&anchors, hint.drift_status);
-    let mut changed_regions = if stale_anchor {
-        code_anchors
-            .iter()
-            .map(|anchor| anchor.redacted_anchor_value.clone())
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
+    // The memory's overall verdict can come from provenance or another file.
+    // Attribute changed regions only to anchors with their own finding.
+    let code_anchors = memory_drift_code_anchors(&anchors, MemoryDriftStatus::Current);
+    let mut changed_regions = code_anchors
+        .iter()
+        .filter(|anchor| anchor.stale_anchor)
+        .map(|anchor| anchor.redacted_anchor_value.clone())
+        .collect::<Vec<_>>();
     changed_regions.sort();
     changed_regions.dedup();
 
@@ -2510,19 +2510,20 @@ fn resolve_live_code_anchor_freshness(
     memory: &StoredMemory,
     mut anchors: Vec<StoredMemoryAnchor>,
     code_sources: &[ExtractedAnchorSurface],
-    captured_commit: Option<&str>,
+    bindings: &BoundAnchorProvenance<'_>,
 ) -> LiveCodeAnchorResolution {
     let normalized_values = normalized_code_anchor_values(memory, code_sources);
+    let memory_commit = memory_provenance_commit(memory);
     // Durable bindings outlive the rebuildable anchor projection. A missing
     // canonical row cannot prove freshness or provide capture clocks; report
     // the gap rather than dropping the binding or fabricating Current state.
-    let missing_anchor_state = code_sources.iter().any(|source| {
-        code_anchor_source_belongs_to_memory(source, memory)
-            && !anchors.iter().any(|anchor| {
-                anchor.anchor_kind == source.anchor.anchor_kind
-                    && anchor.anchor_value_hash == source.anchor.anchor_value_hash
-            })
-    });
+    let missing_anchor_state = {
+        let canonical_keys = anchors
+            .iter()
+            .map(|anchor| (anchor.anchor_kind, anchor.anchor_value_hash.as_str()))
+            .collect::<BTreeSet<_>>();
+        bindings.keys().any(|key| !canonical_keys.contains(key))
+    };
     let mut status = missing_anchor_state.then_some((
         MemoryDriftStatus::Unverifiable,
         "code_anchor_state_unavailable",
@@ -2535,7 +2536,8 @@ fn resolve_live_code_anchor_freshness(
         let observed =
             match normalized_values.get(&(anchor.anchor_kind, anchor.anchor_value_hash.clone())) {
                 Some(normalized_path) => {
-                    observe_path_anchor_freshness(git, normalized_path, anchor, captured_commit)
+                    let commit = anchor_capture_commit(anchor, bindings, memory_commit.as_deref());
+                    observe_path_anchor_freshness(git, normalized_path, anchor, commit.as_deref())
                 }
                 // A canonical state alone cannot locate the file. This also
                 // covers legacy redacted anchors and lost durable bindings.
@@ -2926,20 +2928,63 @@ fn memory_drift_anchor_freshness_label(
     }
 }
 
-fn captured_commit_for_memory(
+type BoundAnchorProvenance<'a> = BTreeMap<(MemoryAnchorKind, &'a str), &'a str>;
+
+fn bound_anchor_provenance<'a>(
     memory: &StoredMemory,
-    anchors: &[StoredMemoryAnchor],
+    sources: &'a [ExtractedAnchorSurface],
+) -> BoundAnchorProvenance<'a> {
+    sources
+        .iter()
+        .filter(|surface| code_anchor_source_belongs_to_memory(surface, memory))
+        .map(|surface| {
+            let anchor = &surface.anchor;
+            (
+                (anchor.anchor_kind, anchor.anchor_value_hash.as_str()),
+                anchor.provenance.as_str(),
+            )
+        })
+        .collect()
+}
+
+fn anchor_capture_commit(
+    anchor: &StoredMemoryAnchor,
+    bindings: &BoundAnchorProvenance<'_>,
+    memory_commit: Option<&str>,
 ) -> Option<String> {
+    // Bindings can be attached after the memory was created. Their original
+    // provenance survives rebuilds of the canonical freshness row.
+    let key = (anchor.anchor_kind, anchor.anchor_value_hash.as_str());
+    match bindings.get(&key) {
+        Some(provenance) => first_hex_commit(provenance),
+        None => first_hex_commit(&anchor.provenance).or_else(|| memory_commit.map(str::to_owned)),
+    }
+}
+
+fn memory_provenance_commit(memory: &StoredMemory) -> Option<String> {
     memory
         .provenance_uri
         .as_deref()
         .and_then(first_hex_commit)
         .or_else(|| first_hex_commit(&memory.content))
-        .or_else(|| {
-            anchors
-                .iter()
-                .find_map(|anchor| first_hex_commit(&anchor.provenance))
-        })
+}
+
+fn captured_commit_for_memory(
+    memory: &StoredMemory,
+    anchors: &[StoredMemoryAnchor],
+    bindings: &BoundAnchorProvenance<'_>,
+) -> Option<String> {
+    memory_provenance_commit(memory).or_else(|| {
+        // The public report has a single capture field. An anchor-derived
+        // summary is meaningful only if every anchor attests the same commit.
+        let mut commits = anchors
+            .iter()
+            .map(|anchor| anchor_capture_commit(anchor, bindings, None));
+        let first = commits.next()??;
+        commits
+            .all(|commit| commit.as_ref() == Some(&first))
+            .then_some(first)
+    })
 }
 
 /// Per-evaluation memo of the git facts that drift checks read (GH #49).
@@ -5319,6 +5364,85 @@ mod tests {
             assert!(report.persisted);
             Ok(memory_id)
         }
+    }
+
+    #[test]
+    fn live_drift_uses_each_attachment_capture_and_identifies_only_affected_files()
+    -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let memory = fixture.bind("mixed_capture_drift", "src/a.rs")?;
+        let path = fixture.root.join("src/b.rs");
+        let old_bytes = fs::read(&path).map_err(|error| error.to_string())?;
+        fs::write(&path, "pub fn at_attachment() {}\n").map_err(|error| error.to_string())?;
+        run_memory_drift_git(&fixture.root, &["add", "src/b.rs"])?;
+        run_memory_drift_git(
+            &fixture.root,
+            &["-c", "commit.gpgsign=false", "commit", "-q", "-m", "later capture"],
+        )?;
+        crate::core::anchors::attach_anchors(&crate::core::anchors::AttachAnchorsOptions {
+            workspace_path: &fixture.root,
+            database_path: &fixture.database,
+            memory_id: &memory.id,
+            paths: &["src/b.rs".to_owned()],
+            symbols: &[],
+            dry_run: false,
+            actor: Some("capture-test"),
+        })
+        .map_err(|error| error.to_string())?;
+        let hash = crate::models::memory_anchor_value_hash(MemoryAnchorKind::Path, "src/b.rs");
+        let writer = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        writer.execute(
+            "UPDATE memory_anchors SET provenance = 'index_rebuild' WHERE memory_id = ?1 AND anchor_value_hash = ?2",
+            &[
+                sqlmodel_core::Value::Text(memory.id.clone()),
+                sqlmodel_core::Value::Text(hash.clone()),
+            ],
+        ).map_err(|error| error.to_string())?;
+        writer.close().map_err(|error| error.to_string())?;
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let inspect = || {
+            memory_drift_report_hint_from_memory(&db, &GitDriftProbe::new(&fixture.root), &memory)
+                .map_err(|error| error.to_string())
+        };
+        let clean = inspect()?;
+        assert_eq!(fixture.report(false, 10)?["transitionCount"], 0);
+        assert_eq!(clean.drift_status, MemoryDriftStatus::Current);
+        assert_eq!(clean.anchors.len(), 2);
+        assert!(clean.changed_regions.is_empty());
+        let mut without_memory_commit = memory.clone();
+        without_memory_commit.provenance_uri = None;
+        let mixed = memory_drift_report_hint_from_memory(
+            &db,
+            &GitDriftProbe::new(&fixture.root),
+            &without_memory_commit,
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(mixed.captured_at_commit, None);
+        assert_eq!(mixed.commit_distance, None);
+
+        // Reverting the second file to the memory's older commit is a real
+        // change relative to its attachment. The first file is still current.
+        fs::write(&path, old_bytes).map_err(|error| error.to_string())?;
+        let changed = inspect()?;
+        let preview = fixture.report(false, 10)?;
+        assert_eq!(preview["transitionCount"], 1);
+        assert_eq!(preview["transitions"][0]["transition"]["newState"], "stale");
+        assert_eq!(changed.drift_status, MemoryDriftStatus::Changed);
+        let affected = changed
+            .anchors
+            .iter()
+            .find(|anchor| anchor.anchor_value_hash == hash)
+            .ok_or("missing second anchor")?;
+        assert_eq!(
+            changed.changed_regions,
+            vec![affected.redacted_anchor_value.clone()]
+        );
+        assert!(affected.stale_anchor);
+        assert!(changed.anchors.iter().any(|anchor| {
+            anchor.anchor_value_hash != hash && anchor.freshness == "fresh" && !anchor.stale_anchor
+        }));
+        Ok(())
     }
 
     #[test]
