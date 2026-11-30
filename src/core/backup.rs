@@ -2261,148 +2261,110 @@ fn recovery_inventory_degradations(inventory: &BackupRecoveryInventory) -> Vec<B
     degraded
 }
 
-fn reconcile_derived_recovery_inventory(
-    inventory: &mut BackupRecoveryInventory,
-    derived: &[BackupDerivedPayload],
-) {
-    let captured_task_episode_count = derived
-        .iter()
-        .filter(|asset| {
-            asset.report.kind == "lab_episode"
-                && asset.report.path.starts_with("derived/lab/episodes/")
-        })
-        .count() as u64;
-    let captured_session_count =
-        captured_derived_record_count(derived, "cass_sessions", "sessions");
-    let captured_evidence_count =
-        captured_derived_record_count(derived, "cass_evidence_spans", "evidenceSpans");
+// JSON pointers are relative to a single serialized asset. Several durable
+// tables share a carrier, so read all of its counts from the same parse.
+fn derived_array_fields(kind: &str) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        "cass_sessions" => &[("sessions", "/sessions")],
+        "cass_evidence_spans" => &[("evidence_spans", "/evidenceSpans")],
+        "audit_history" => &[("audit_log", "/rows")],
+        "maintenance_history" => &[
+            ("debt_snapshots", "/rows/debtSnapshots"),
+            ("memory_sentinel_specs", "/rows/sentinelSpecs"),
+            ("reflection_request_ledger", "/rows/reflectionRequests"),
+            ("situation_records", "/rows/situations"),
+            ("tripwires", "/rows/tripwires"),
+            ("tripwire_check_events", "/rows/tripwireChecks"),
+            ("plan_recipes", "/rows/recipes"),
+        ],
+        "trust_history" => &[
+            ("memory_seals", "/seals"),
+            ("trust_quarantine", "/quarantines"),
+            ("certificates", "/certificates"),
+            ("agents", "/agents"),
+        ],
+        "reasoning_history" => &[
+            ("rationale_traces", "/traces"),
+            ("rationale_trace_links", "/links"),
+            ("causal_evidence", "/causalEvidence"),
+        ],
+        "artifact_registry" => &[
+            ("artifacts", "/artifacts"),
+            ("artifact_links", "/links"),
+        ],
+        "error_recall" => &[
+            ("error_fingerprints", "/fingerprints"),
+            ("error_repair_links", "/links"),
+        ],
+        "recorded_history" => &[
+            ("recorder_runs", "/runs"),
+            ("recorder_events", "/events"),
+            ("recorder_links", "/links"),
+            ("rch_verify_runs", "/verification"),
+        ],
+        "learning_signals" => &[
+            ("learning_observations", "/observations"),
+            ("feedback_quarantine", "/quarantine"),
+            ("outcome_evidence_rows", "/outcomes"),
+        ],
+        "procedure_history" => &[
+            ("procedures", "/procedures"),
+            ("procedure_events", "/events"),
+        ],
+        "import_history" => &[("import_ledger", "/imports")],
+        "curation_history" => &[
+            ("curation_candidates", "/candidates"),
+            ("curation_ttl_policies", "/policies"),
+        ],
+        "work_history" => &[
+            ("journal_entries", "/journalEntries"),
+            ("search_index_jobs", "/searchIndexJobs"),
+        ],
+        "learning_history" => &[
+            ("procedural_rules", "/rules"),
+            ("rule_source_memories", "/sources"),
+            ("rule_tags", "/tags"),
+            ("feedback_events", "/feedback"),
+            ("agent_context_profiles", "/agentProfiles"),
+        ],
+        _ => &[],
+    }
+}
+
+fn captured_derived_counts(derived: &[BackupDerivedPayload]) -> BTreeMap<&'static str, u64> {
+    let mut counts = BTreeMap::<&str, u64>::new();
     let mut pack_counts = BackupPackHistoryCounts::default();
-    for asset in derived
-        .iter()
-        .filter(|asset| asset.report.kind == "pack_history")
-    {
-        if let Ok(chunk) = serde_json::from_slice::<BackupPackHistory>(&asset.bytes) {
-            pack_counts.include(&chunk.history);
+    let mut episodes = 0_u64;
+    for asset in derived {
+        match asset.report.kind.as_str() {
+            "lab_episode" => {
+                if asset.report.path.starts_with("derived/lab/episodes/") {
+                    episodes += 1;
+                }
+            }
+            "pack_history" => {
+                if let Ok(chunk) = serde_json::from_slice::<BackupPackHistory>(&asset.bytes) {
+                    pack_counts.include(&chunk.history);
+                }
+            }
+            kind => {
+                let fields = derived_array_fields(kind);
+                if fields.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<JsonValue>(&asset.bytes) else {
+                    continue;
+                };
+                for &(table, pointer) in fields {
+                    if let Some(records) = value.pointer(pointer).and_then(JsonValue::as_array) {
+                        let count = counts.entry(table).or_default();
+                        *count = count.saturating_add(records.len() as u64);
+                    }
+                }
+            }
         }
     }
-
-    for (table, captured_count) in [
-        (
-            "audit_log",
-            captured_derived_record_count(derived, "audit_history", "rows"),
-        ),
-        (
-            "debt_snapshots",
-            captured_derived_record_count(derived, "maintenance_history", "rows.debtSnapshots"),
-        ),
-        (
-            "memory_sentinel_specs",
-            captured_derived_record_count(derived, "maintenance_history", "rows.sentinelSpecs"),
-        ),
-        (
-            "reflection_request_ledger",
-            captured_derived_record_count(
-                derived,
-                "maintenance_history",
-                "rows.reflectionRequests",
-            ),
-        ),
-        (
-            "situation_records",
-            captured_derived_record_count(derived, "maintenance_history", "rows.situations"),
-        ),
-        (
-            "tripwires",
-            captured_derived_record_count(derived, "maintenance_history", "rows.tripwires"),
-        ),
-        (
-            "tripwire_check_events",
-            captured_derived_record_count(derived, "maintenance_history", "rows.tripwireChecks"),
-        ),
-        (
-            "plan_recipes",
-            captured_derived_record_count(derived, "maintenance_history", "rows.recipes"),
-        ),
-        (
-            "memory_seals",
-            captured_derived_record_count(derived, "trust_history", "seals"),
-        ),
-        (
-            "trust_quarantine",
-            captured_derived_record_count(derived, "trust_history", "quarantines"),
-        ),
-        (
-            "certificates",
-            captured_derived_record_count(derived, "trust_history", "certificates"),
-        ),
-        (
-            "agents",
-            captured_derived_record_count(derived, "trust_history", "agents"),
-        ),
-        (
-            "rationale_traces",
-            captured_derived_record_count(derived, "reasoning_history", "traces"),
-        ),
-        (
-            "rationale_trace_links",
-            captured_derived_record_count(derived, "reasoning_history", "links"),
-        ),
-        (
-            "causal_evidence",
-            captured_derived_record_count(derived, "reasoning_history", "causalEvidence"),
-        ),
-        (
-            "artifacts",
-            captured_derived_record_count(derived, "artifact_registry", "artifacts"),
-        ),
-        (
-            "artifact_links",
-            captured_derived_record_count(derived, "artifact_registry", "links"),
-        ),
-        (
-            "error_fingerprints",
-            captured_derived_record_count(derived, "error_recall", "fingerprints"),
-        ),
-        (
-            "error_repair_links",
-            captured_derived_record_count(derived, "error_recall", "links"),
-        ),
-        (
-            "recorder_runs",
-            captured_derived_record_count(derived, "recorded_history", "runs"),
-        ),
-        (
-            "recorder_events",
-            captured_derived_record_count(derived, "recorded_history", "events"),
-        ),
-        (
-            "recorder_links",
-            captured_derived_record_count(derived, "recorded_history", "links"),
-        ),
-        (
-            "rch_verify_runs",
-            captured_derived_record_count(derived, "recorded_history", "verification"),
-        ),
-        (
-            "learning_observations",
-            captured_derived_record_count(derived, "learning_signals", "observations"),
-        ),
-        (
-            "feedback_quarantine",
-            captured_derived_record_count(derived, "learning_signals", "quarantine"),
-        ),
-        (
-            "outcome_evidence_rows",
-            captured_derived_record_count(derived, "learning_signals", "outcomes"),
-        ),
-        (
-            "procedures",
-            captured_derived_record_count(derived, "procedure_history", "procedures"),
-        ),
-        (
-            "procedure_events",
-            captured_derived_record_count(derived, "procedure_history", "events"),
-        ),
+    counts.extend([
         ("pack_records", pack_counts.records),
         ("pack_items", pack_counts.items),
         ("pack_evidence_items", pack_counts.evidence_items),
@@ -2410,56 +2372,20 @@ fn reconcile_derived_recovery_inventory(
         ("pack_omissions", pack_counts.omissions),
         ("pack_candidate_impressions", pack_counts.impressions),
         ("pack_baselines", pack_counts.baselines),
-        ("task_episodes", captured_task_episode_count),
-        ("sessions", captured_session_count),
-        ("evidence_spans", captured_evidence_count),
-        (
-            "import_ledger",
-            captured_derived_record_count(derived, "import_history", "imports"),
-        ),
-        (
-            "curation_candidates",
-            captured_derived_record_count(derived, "curation_history", "candidates"),
-        ),
-        (
-            "curation_ttl_policies",
-            captured_derived_record_count(derived, "curation_history", "policies"),
-        ),
-        (
-            "journal_entries",
-            captured_derived_record_count(derived, "work_history", "journalEntries"),
-        ),
-        (
-            "search_index_jobs",
-            captured_derived_record_count(derived, "work_history", "searchIndexJobs"),
-        ),
-        (
-            "procedural_rules",
-            captured_derived_record_count(derived, "learning_history", "rules"),
-        ),
-        (
-            "rule_source_memories",
-            captured_derived_record_count(derived, "learning_history", "sources"),
-        ),
-        (
-            "rule_tags",
-            captured_derived_record_count(derived, "learning_history", "tags"),
-        ),
-        (
-            "feedback_events",
-            captured_derived_record_count(derived, "learning_history", "feedback"),
-        ),
-        (
-            "agent_context_profiles",
-            captured_derived_record_count(derived, "learning_history", "agentProfiles"),
-        ),
-    ] {
-        if let Some(entry) = inventory
-            .entries
-            .iter_mut()
-            .find(|entry| entry.table == table)
-        {
-            entry.snapshot_covered = captured_count == entry.row_count;
+        ("task_episodes", episodes),
+    ]);
+    counts
+}
+
+fn reconcile_derived_recovery_inventory(
+    inventory: &mut BackupRecoveryInventory,
+    derived: &[BackupDerivedPayload],
+) {
+    let counts = captured_derived_counts(derived);
+    for entry in &mut inventory.entries {
+        if entry.coverage == "derived_artifact_restore" {
+            let captured = counts.get(entry.table.as_str()).copied().unwrap_or_default();
+            entry.snapshot_covered = captured == entry.row_count;
         }
     }
 
@@ -2481,25 +2407,6 @@ fn reconcile_derived_recovery_inventory(
         inventory.uncovered_required_table_count == 0 && inventory.unclassified_table_count == 0;
     inventory.snapshot_coverage_complete =
         inventory.entries.iter().all(|entry| entry.snapshot_covered);
-}
-
-fn captured_derived_record_count(
-    derived: &[BackupDerivedPayload],
-    kind: &str,
-    records_field: &str,
-) -> u64 {
-    derived
-        .iter()
-        .filter(|asset| asset.report.kind == kind)
-        .filter_map(|asset| serde_json::from_slice::<JsonValue>(&asset.bytes).ok())
-        .filter_map(|value| {
-            records_field
-                .split('.')
-                .try_fold(&value, |node, key| node.get(key))
-                .and_then(JsonValue::as_array)
-                .map(|records| u64::try_from(records.len()).unwrap_or(u64::MAX))
-        })
-        .fold(0u64, u64::saturating_add)
 }
 
 /// Create a verified backup directory with redacted JSONL records and a manifest.
@@ -15071,6 +14978,40 @@ mod tests {
             "completed",
             "derived task episode backup status",
         )
+    }
+
+    #[test]
+    fn derived_coverage_counts_all_tables_in_each_chunk_and_ignores_unrelated_fields() {
+        let asset = |kind: &str, bytes: &[u8]| {
+            derived_payload(
+                "derived/history.json",
+                kind,
+                "2026-11-30T00:00:00Z",
+                None,
+                bytes.to_vec(),
+            )
+        };
+        let payloads = [
+            asset(
+                "maintenance_history",
+                br#"{"rows":{"debtSnapshots":[{},{}],"tripwires":[{}]},"recipes":[{}]}"#,
+            ),
+            asset(
+                "maintenance_history",
+                br#"{"rows":{"debtSnapshots":[{}],"tripwires":[{},{}],"recipes":"unavailable"}}"#,
+            ),
+            asset("artifact_registry", br#"{"artifacts":[{}],"links":[{}]}"#),
+            asset("error_recall", br#"{"links":[{},{}]}"#),
+            asset("maintenance_history", b"invalid json"),
+            asset("other", br#"{"rows":{"debtSnapshots":[{}]},"links":[{}]}"#),
+        ];
+        let counts = captured_derived_counts(&payloads);
+        assert_eq!(counts.get("debt_snapshots"), Some(&3));
+        assert_eq!(counts.get("tripwires"), Some(&3));
+        assert_eq!(counts.get("plan_recipes").copied().unwrap_or_default(), 0);
+        assert_eq!(counts.get("artifacts"), Some(&1));
+        assert_eq!(counts.get("artifact_links"), Some(&1));
+        assert_eq!(counts.get("error_repair_links"), Some(&2));
     }
 
     #[test]
