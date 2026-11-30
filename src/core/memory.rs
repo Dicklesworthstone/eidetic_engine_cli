@@ -5672,9 +5672,15 @@ fn remember_write_immune_hold(
     current.observed_at_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
     let window_end_ms = current.observed_at_ms;
     let window_start_ms = window_end_ms.saturating_sub(DEFAULT_WRITE_STREAM_WINDOW_MS);
-    // Count this source's writes, independent of other agents sharing the
-    // workspace. Page past substring matches from similarly named agents
-    // until the canonical producer and time checks yield a full sample.
+    // The writer stamps the complete agent name on every named manual
+    // capture. A cited agent-mail thread, sandbox import or similarly named
+    // agent cannot establish that this caller made a manual write.
+    let Some(manual_producer) = super::memory_scope::remember_trust_subclass_for_agent(
+        "ee remember",
+        Some(&current.source_id),
+    ) else {
+        return Ok(None);
+    };
     const PAGE_ROWS: u32 = 64;
     let limit = thresholds
         .max_writes_per_window
@@ -5695,7 +5701,7 @@ fn remember_write_immune_hold(
             &min_id,
             &max_id,
             before_id.as_deref(),
-            &current.source_id,
+            &manual_producer,
             page_size,
         )?;
         let end_of_window = rows.len() < page_size as usize;
@@ -5704,10 +5710,7 @@ fn remember_write_immune_hold(
         prior.extend(
             rows.into_iter()
                 .filter_map(|row| {
-                    if row.id == memory_id
-                        || super::memory_scope::memory_producer_agent(&row).as_deref()
-                            != Some(current.source_id.as_str())
-                    {
+                    if row.id == memory_id {
                         return None;
                     }
                     let created_ms = chrono::DateTime::parse_from_rfc3339(&row.created_at)
@@ -26584,6 +26587,93 @@ mod tests {
     }
 
     #[test]
+    fn write_window_excludes_citations_and_bulk_imports() -> TestResult {
+        let workspace = upgrade_test_workspace()?;
+        let content = "Retry the flaky upload step.";
+        let agent = "release-agent";
+        let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
+        let cited = upgrade_remember_options(
+            workspace.path(),
+            content,
+            0.8,
+            Some("agent-mail://release-agent/42"),
+            false,
+        );
+        let controls = RememberWriteControls {
+            defer_index_processing: true,
+            ..RememberWriteControls::default()
+        };
+        for _ in 1..minimum {
+            let outcome = remember_memory_with_controls_for_agent(&cited, &controls, None)
+                .map_err(|error| error.message())?;
+            let report = upgrade_created_report(outcome, "anonymous cited write")?;
+            assert!(report.write_immune_hold.is_none());
+        }
+        let first = remember_as(workspace.path(), content, Some(agent))?;
+        assert!(
+            first.write_immune_hold.is_none(),
+            "a cited thread is not a writer"
+        );
+
+        let imported = upgrade_remember_options(
+            workspace.path(),
+            content,
+            0.5,
+            Some("ee://sandbox-import/session/item"),
+            false,
+        );
+        let outcome = remember_memory_outcome_inner_with_store_and_batch_session(
+            &imported,
+            &mut RememberIdSource::Ambient,
+            None,
+            true,
+            None,
+            &[],
+            None,
+            None,
+            RememberCreationCompanions::default(),
+            RememberWriteOrigin::SandboxImport,
+            None,
+            RememberAgentIdentity::Explicit(Some(agent)),
+        )
+        .map_err(|error| error.message())?;
+        let bulk = upgrade_created_report(outcome, "bulk import")?;
+        assert!(bulk.write_immune_hold.is_none());
+        for _ in 2..minimum {
+            let report = remember_as(workspace.path(), content, Some(agent))?;
+            assert!(
+                report.write_immune_hold.is_none(),
+                "bulk capture cannot fill a manual slot"
+            );
+        }
+        let held = remember_as(workspace.path(), content, Some(agent))?;
+        ensure(
+            held.write_immune_hold.map(|hold| hold.source_id),
+            Some(agent.to_owned()),
+            "only the twentieth actual manual capture is held",
+        )
+    }
+
+    #[test]
+    fn write_window_preserves_the_complete_agent_name() -> TestResult {
+        let workspace = upgrade_test_workspace()?;
+        let content = "Retry the flaky upload step.";
+        let agent = "release;pair";
+        for _ in 1..crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES {
+            let report = remember_as(workspace.path(), content, Some(agent))?;
+            assert!(report.write_immune_hold.is_none());
+        }
+        let independent = remember_as(workspace.path(), content, Some("release"))?;
+        assert!(independent.write_immune_hold.is_none());
+        let held = remember_as(workspace.path(), content, Some(agent))?;
+        ensure(
+            held.write_immune_hold.map(|hold| hold.source_id),
+            Some(agent.to_owned()),
+            "the exact named writer's twentieth repeated capture is held",
+        )
+    }
+
+    #[test]
     fn other_agents_cannot_displace_a_sources_write_window() -> TestResult {
         let workspace = upgrade_test_workspace()?;
         let ceiling = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
@@ -26595,8 +26685,7 @@ mod tests {
         for _ in 0..ceiling - 1 {
             remember_as(workspace.path(), content, Some("agent-a"))?;
         }
-        // These rows match the SQL prefilter, but belong to another source.
-        // They force a second page to recover all nineteen matching writes.
+        // A similarly named source cannot displace the nineteen matching writes.
         for _ in 0..3 {
             let foreign = remember_as(workspace.path(), content, Some("agent-a2"))?;
             ensure(foreign.write_immune_hold.is_none(), true, "separate source")?;
