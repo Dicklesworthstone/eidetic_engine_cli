@@ -24,9 +24,9 @@ use super::file::{
     JournalConfig, LearnConfig, LearnDecayConfig, MemoryConfig, MeshCommandMode, MeshConfig,
     OutputRedactionConfig, PackConfig, PackL2CacheConfig, PolicyConfig, PrimerConfig,
     PrimerKeywordGate, PrivacyConfig, ReadPoolConfig, RedactionConfig, RedactionDefaultsConfig,
-    RuntimeConfig, ScoringConfig, SearchConfig, SearchLexicalRamTierConfig, SearchRerankMode,
-    SearchSpeed, SecretDetectorConfig, StorageConfig, SwarmAdaptiveConfig, SwarmConfig,
-    TaskLensConfig, TrustConfig, WriteConfig,
+    RetrievalConfig, RuntimeConfig, ScoringConfig, SearchConfig, SearchLexicalRamTierConfig,
+    SearchRerankMode, SearchSpeed, SecretDetectorConfig, StorageConfig, SwarmAdaptiveConfig,
+    SwarmConfig, TaskLensConfig, TrustConfig, WriteConfig,
 };
 use super::parse_env_bool_flag;
 use super::path::{PathExpander, PathExpansionError};
@@ -59,6 +59,7 @@ pub const SEARCH_DEFAULT_SPEED_KEY: &str = "search.default_speed";
 pub const SEARCH_LEXICAL_WEIGHT_KEY: &str = "search.lexical_weight";
 pub const SEARCH_SEMANTIC_WEIGHT_KEY: &str = "search.semantic_weight";
 pub const SEARCH_GRAPH_WEIGHT_KEY: &str = "search.graph_weight";
+pub const RETRIEVAL_STALE_ANCHOR_PENALTY_KEY: &str = "retrieval.stale_anchor_penalty";
 pub const SCORING_RECENCY_TAU_DAYS_KEY: &str = "scoring.recency_tau_days";
 pub const SCORING_CONFIDENCE_FLOOR_KEY: &str = "scoring.confidence_floor";
 pub const SCORING_UTILITY_FLOOR_KEY: &str = "scoring.utility_floor";
@@ -468,6 +469,10 @@ impl MergedConfig {
         }
 
         for (key, value) in [
+            (
+                RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+                self.values.retrieval.stale_anchor_penalty,
+            ),
             (
                 SCORING_RECENCY_TAU_DAYS_KEY,
                 self.values.scoring.recency_tau_days,
@@ -1248,6 +1253,11 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
                 populate_on_open: Some(true),
             },
         },
+        retrieval: RetrievalConfig {
+            stale_anchor_penalty: Some(f64::from(
+                crate::search::scoring::DEFAULT_STALE_ANCHOR_PENALTY,
+            )),
+        },
         scoring: ScoringConfig {
             recency_tau_days: Some(30.0),
             confidence_floor: Some(0.1),
@@ -1579,6 +1589,7 @@ pub fn config_from_env(
             baseline_ledger_max_rows: None,
         },
         task_lens: TaskLensConfig::default(),
+        retrieval: RetrievalConfig::default(),
         scoring: ScoringConfig::default(),
         curation: CurationConfig::default(),
         journal: JournalConfig {
@@ -1967,6 +1978,17 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
                     &layers.defaults.search.lexical_ram_tier.populate_on_open,
                 ),
             },
+        },
+        retrieval: RetrievalConfig {
+            stale_anchor_penalty: pick_field(
+                &mut sources,
+                RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+                &layers.cli.retrieval.stale_anchor_penalty,
+                &layers.environment.retrieval.stale_anchor_penalty,
+                &layers.project.retrieval.stale_anchor_penalty,
+                &layers.user.retrieval.stale_anchor_penalty,
+                &layers.defaults.retrieval.stale_anchor_penalty,
+            ),
         },
         scoring: ScoringConfig {
             recency_tau_days: pick_field(
@@ -4776,6 +4798,37 @@ mod tests {
             }
         }
         ensure_equal(&report.entry_count, &report.entries.len(), "entry count")
+    }
+
+    #[test]
+    fn retrieval_penalty_is_flag_only_by_default_and_attributed_to_its_layer() -> TestResult {
+        let mut layers = ConfigLayers::with_defaults(built_in_config(&expander()));
+        layers.user.retrieval.stale_anchor_penalty = Some(0.6);
+        layers.project.retrieval.stale_anchor_penalty = Some(0.0);
+        let key = super::RETRIEVAL_STALE_ANCHOR_PENALTY_KEY;
+        for (expected, source) in [
+            (0.0, ConfigValueSource::Project),
+            (0.6, ConfigValueSource::User),
+            (0.0, ConfigValueSource::Default),
+        ] {
+            let merged = merge_config(&layers);
+            ensure_equal(&merged.values.retrieval.stale_anchor_penalty, &Some(expected), key)?;
+            ensure_equal(&merged.source(key), &Some(source), key)?;
+            let shown = merged.to_show_report();
+            let entry = shown
+                .entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .ok_or_else(|| format!("missing {key}"))?;
+            ensure_equal(&entry.value, &expected.to_string(), key)?;
+            ensure_equal(&entry.source, &source.as_str(), key)?;
+            match source {
+                ConfigValueSource::Project => layers.project.retrieval.stale_anchor_penalty = None,
+                ConfigValueSource::User => layers.user.retrieval.stale_anchor_penalty = None,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     #[test]

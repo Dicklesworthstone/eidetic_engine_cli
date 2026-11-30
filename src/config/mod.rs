@@ -23,9 +23,9 @@ pub use file::{
     MeshLane, MeshLaneDecision, MeshLaneGrants, MeshPeerGroupBinding, MeshPeerPolicyConfig,
     MeshRedactionDecision, MeshRedactionPolicyConfig, MeshTrustLane, OutputRedactionConfig,
     PackConfig, PackL2CacheConfig, PolicyConfig, PrimerConfig, PrivacyConfig, ReadPoolConfig,
-    RedactionConfig, RedactionDefaultsConfig, RuntimeConfig, ScoringConfig, SearchConfig,
-    SearchLexicalRamTierConfig, SearchRerankMode, SearchSpeed, SecretDetectorConfig, StorageConfig,
-    SwarmAdaptiveConfig, SwarmConfig, TrustConfig, WriteConfig,
+    RedactionConfig, RedactionDefaultsConfig, RetrievalConfig, RuntimeConfig, ScoringConfig,
+    SearchConfig, SearchLexicalRamTierConfig, SearchRerankMode, SearchSpeed, SecretDetectorConfig,
+    StorageConfig, SwarmAdaptiveConfig, SwarmConfig, TrustConfig, WriteConfig,
 };
 pub use merge::{
     CACHE_PACK_L2_DIRECTORY_KEY, CACHE_PACK_L2_ENABLED_KEY, CACHE_PACK_L2_MAX_AGE_DAYS_KEY,
@@ -59,6 +59,7 @@ pub use merge::{
     PACK_DEFAULT_PROFILE_KEY, PACK_MMR_LAMBDA_KEY, POLICY_OUTPUT_REDACTION_ENABLED_KEY,
     POLICY_SECRET_DETECTOR_ALLOW_PHRASES_KEY, POLICY_SECRET_DETECTOR_ALLOW_REGEX_KEY,
     PRIVACY_PRIMER_KEYWORD_GATE_KEY, PRIVACY_REDACT_SECRETS_KEY, PRIVACY_REDACTION_CLASSES_KEY,
+    RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
     RUNTIME_DAEMON_KEY, RUNTIME_EXPLANATION_BUDGET_MS_KEY, RUNTIME_IMPORT_BATCH_SIZE_KEY,
     RUNTIME_JOB_BUDGET_MS_KEY, SCORING_ANCHOR_MATCH_BIAS_CAP_KEY, SCORING_CANDIDATE_MULTIPLIER_KEY,
     SCORING_CONFIDENCE_FLOOR_KEY, SCORING_ESTABLISHED_MULTIPLIER_KEY,

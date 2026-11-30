@@ -29,9 +29,10 @@ use crate::config::{
     GRAPH_MEMORY_SNAPSHOT_CAP_MB_KEY, GRAPH_PACK_DNA_MAX_EDGES_KEY, GRAPH_PACK_DNA_MAX_ITEMS_KEY,
     GRAPH_PPR_ALPHA_KEY, GRAPH_WITNESSES_ALGORITHM_TTL_DAYS_KEY,
     GRAPH_WITNESSES_RETENTION_DAYS_KEY, MEMORY_INCLUDE_GLOBAL_KEY, MEMORY_PARTICIPATE_KEY,
-    PACK_CANDIDATE_POOL_KEY, PACK_MMR_LAMBDA_KEY, PathExpander, SCORING_CANDIDATE_MULTIPLIER_KEY,
-    SCORING_CONFIDENCE_FLOOR_KEY, SCORING_ESTABLISHED_MULTIPLIER_KEY,
-    SCORING_HARMFUL_PENALTY_FLOOR_KEY, SCORING_HARMFUL_PENALTY_PER_HIT_KEY,
+    PACK_CANDIDATE_POOL_KEY, PACK_MMR_LAMBDA_KEY, PathExpander, RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+    SCORING_CANDIDATE_MULTIPLIER_KEY, SCORING_CONFIDENCE_FLOOR_KEY,
+    SCORING_ESTABLISHED_MULTIPLIER_KEY, SCORING_HARMFUL_PENALTY_FLOOR_KEY,
+    SCORING_HARMFUL_PENALTY_PER_HIT_KEY,
     SCORING_RECENCY_TAU_DAYS_KEY, SCORING_SCOPE_MATCH_BONUS_KEY, SCORING_UTILITY_FLOOR_KEY,
     SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY,
     SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY, SEARCH_SEMANTIC_WEIGHT_KEY, built_in_config,
@@ -418,6 +419,19 @@ pub fn merged_workspace_config(
         workspace_root: workspace_root.to_path_buf(),
         config_path: None,
     })
+}
+
+/// Resolve the opt-in drift penalty for consumers that do not already own a
+/// merged config. A malformed configuration follows the usual config error path.
+pub fn workspace_stale_anchor_penalty(workspace_root: &Path) -> Result<f32, ConfigSurfaceError> {
+    let merged = merged_workspace_config(workspace_root)?;
+    Ok(merged
+        .values
+        .retrieval
+        .stale_anchor_penalty
+        .map_or(crate::search::scoring::DEFAULT_STALE_ANCHOR_PENALTY, |value| {
+            value as f32
+        }))
 }
 
 /// The effective config for a reader that falls back to its own default rather
@@ -1086,6 +1100,11 @@ fn config_key_spec(key: &str) -> Option<GraphKeySpec> {
             path: &["runtime", "explanation_budget_ms"],
             kind: GraphValueKind::UnsignedInteger,
         }),
+        RETRIEVAL_STALE_ANCHOR_PENALTY_KEY => Some(GraphKeySpec {
+            key: RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+            path: &["retrieval", "stale_anchor_penalty"],
+            kind: GraphValueKind::UnitFloat,
+        }),
         SCORING_RECENCY_TAU_DAYS_KEY => Some(GraphKeySpec {
             key: SCORING_RECENCY_TAU_DAYS_KEY,
             path: &["scoring", "recency_tau_days"],
@@ -1580,6 +1599,30 @@ mod tests {
         let after = fs::read_to_string(temp.path().join(".ee/config.toml"))
             .map_err(|error| error.to_string())?;
         assert_eq!(before, after);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_anchor_penalty_set_show_and_runtime_resolution_agree() -> TestResult {
+        let temp = workspace()?;
+        let options = options(temp.path());
+        let key = crate::config::RETRIEVAL_STALE_ANCHOR_PENALTY_KEY;
+        for (raw, expected) in [("0.6", 0.6_f32), ("1", 1.0), ("0", 0.0)] {
+            set_config(&options, key, raw, false).map_err(|error| error.to_string())?;
+            let shown = get_config(&options, key).map_err(|error| error.to_string())?;
+            assert_eq!(shown.source, "project");
+            assert_eq!(shown.value, raw);
+            assert_eq!(
+                super::workspace_stale_anchor_penalty(temp.path()).map_err(|error| error.to_string())?,
+                expected
+            );
+        }
+        let path = temp.path().join(".ee/config.toml");
+        let before = fs::read(&path).map_err(|error| error.to_string())?;
+        for bad in ["-0.1", "1.01", "NaN", "inf"] {
+            assert!(set_config(&options, key, bad, false).is_err());
+        }
+        assert_eq!(fs::read(path).map_err(|error| error.to_string())?, before);
         Ok(())
     }
 

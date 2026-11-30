@@ -33,9 +33,9 @@ use crate::config::env_registry::{EmbeddingTrapEnvVar, EnvVar, read_os};
 
 use crate::config::merge::{
     ConfigValueSource, MESH_ENABLED_KEY, PACK_DEFAULT_MAX_TOKENS_KEY, PACK_MMR_LAMBDA_KEY,
-    SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY,
-    SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY, SEARCH_SEMANTIC_WEIGHT_KEY,
-    STORAGE_DATABASE_PATH_KEY,
+    RETRIEVAL_STALE_ANCHOR_PENALTY_KEY, SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY,
+    SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
+    SEARCH_SEMANTIC_WEIGHT_KEY, STORAGE_DATABASE_PATH_KEY,
 };
 
 /// Schema identifier for the config-explain block.
@@ -122,6 +122,14 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
             caveat: Some(
                 "Applies to MMR pack profiles and their selection explanations. The submodular profile uses its independent facility-location objective; coverage-fill and anti-pattern reservation remain separate policies.",
             ),
+        },
+        ConfigKnob {
+            key: RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+            category: "retrieval",
+            effect: "Adjusts search and recall scores for memories whose code anchors have drifted. The default of 0.0 preserves their scores and shows the freshness flag. Higher values lower the scores of stale anchors more than suspect anchors.",
+            valid_range: "0.0 ..= 1.0",
+            status: ConfigRuntimeStatus::Active,
+            caveat: None,
         },
         ConfigKnob {
             key: SEARCH_DEFAULT_SPEED_KEY,
@@ -537,6 +545,24 @@ mod tests {
         let mut sorted = keys.clone();
         sorted.sort_unstable();
         assert_eq!(keys, sorted, "config knob registry must stay sorted by key");
+    }
+
+    #[test]
+    fn stale_anchor_penalty_explains_its_default_and_effective_override() {
+        let explanation = explain(
+            RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+            Some("0.6".to_owned()),
+            Some(ConfigValueSource::Project),
+        )
+        .expect("the anchor penalty has an explanation");
+        let data = explanation.data_json();
+        assert_eq!(data["key"], "retrieval.stale_anchor_penalty");
+        assert_eq!(data["category"], "retrieval");
+        assert_eq!(data["validRange"], "0.0 ..= 1.0");
+        assert_eq!(data["status"], "active");
+        assert_eq!(data["effectiveValue"], "0.6");
+        assert_eq!(data["sourceLayer"], "project");
+        assert!(explanation.knob.effect.contains("default of 0.0"));
     }
 
     #[test]

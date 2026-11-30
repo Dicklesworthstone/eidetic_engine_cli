@@ -134,7 +134,7 @@ pub struct RecallQuery {
     /// `0.0` means FLAG, DON'T PENALIZE: a drifted memory keeps its rank and is
     /// surfaced only via its `freshness_state`. The CLI resolves this from
     /// `[retrieval] stale_anchor_penalty`; `RecallQuery::default()` leaves it at
-    /// `0.0`, the neutral value. It never participates in the cursor query hash.
+    /// `0.0`, the neutral value. The cursor binds the effective rank multiplier.
     pub stale_anchor_penalty: f32,
 }
 
@@ -461,9 +461,8 @@ pub fn recall_item_token_estimate(item: &RecallItem) -> usize {
     text_len_words.saturating_mul(4) / 3
 }
 
-/// Stable hash binding a continuation cursor to the logical query (selector
-/// and filter fields only — budget and offset intentionally excluded so a
-/// continuation page reuses the same hash).
+/// Bind a continuation cursor to the selectors, filters and effective ranking
+/// policy. The page budget and offset may change across continuation requests.
 #[must_use]
 pub fn recall_query_hash(query: &RecallQuery) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -488,6 +487,13 @@ pub fn recall_query_hash(query: &RecallQuery) -> String {
     } else {
         b"\0stale:0"
     });
+    // Keep existing neutral-policy cursors valid. Only an actual change in
+    // ranking can invalidate a continuation (several penalties share a floor).
+    let floor = stale_anchor_floor(query.stale_anchor_penalty);
+    if floor < 1.0 {
+        hasher.update(b"\0stale-anchor-floor:");
+        hasher.update(&floor.to_bits().to_le_bytes());
+    }
     hasher.finalize().to_hex().chars().take(12).collect()
 }
 
@@ -1179,6 +1185,13 @@ fn recall_for_workspace_with_boundary(
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(database_path));
     }
+    let stale_anchor_penalty = crate::core::config_surface::workspace_stale_anchor_penalty(
+        workspace_path,
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: error.to_string(),
+        repair: Some("ee config show --workspace . --json".to_owned()),
+    })?;
     let storage_error = |message| DomainError::Storage {
         message,
         repair: Some("ee doctor --json".to_owned()),
@@ -1237,7 +1250,7 @@ fn recall_for_workspace_with_boundary(
         stale_only: request.stale_only,
         max_tokens: request.budget_tokens,
         offset: 0,
-        stale_anchor_penalty: crate::search::scoring::DEFAULT_STALE_ANCHOR_PENALTY,
+        stale_anchor_penalty,
     };
     let db_generation = connection
         .get_workspace_generation(&workspace_id)
@@ -2850,6 +2863,78 @@ mod tests {
                 .starts_with("Replacement guidance.")
         );
         assert!(!recall_data_json(&next, &query).to_string().contains(&old));
+    }
+
+    #[test]
+    fn workspace_recall_applies_configured_drift_penalty_and_binds_page_order() {
+        let (temp, writer, workspace_id) = wrapper_test_file_db();
+        let config = temp.path().join(".ee/config.toml");
+        let set_penalty = |value: &str| {
+            std::fs::write(&config, format!("[retrieval]\nstale_anchor_penalty = {value}\n"))
+                .expect("write workspace config");
+        };
+        set_penalty("0.0");
+        let stale_id = format!("mem_{:026}", 1);
+        let current_id = format!("mem_{:026}", 2);
+        for id in [&stale_id, &current_id] {
+            wrapper_insert_memory(
+                &writer,
+                &workspace_id,
+                id,
+                "Stable guidance. anchor:path:src/db/mod.rs",
+            );
+        }
+        let observed = writer.list_memory_anchors(&stale_id).unwrap().remove(0);
+        let transitioned = writer
+            .with_transaction(|| {
+                writer.degrade_memory_anchor_freshness(
+                    &workspace_id,
+                    &observed,
+                    MemoryAnchorFreshnessState::Stale,
+                )
+            })
+            .unwrap();
+        assert!(transitioned);
+        writer
+            .refresh_memory_anchor_index_for_memory(
+                &workspace_id,
+                &stale_id,
+                "Stable guidance. anchor:path:src/db/mod.rs",
+            )
+            .unwrap();
+        let mut query = RecallQueryEcho {
+            paths: vec!["src/db/mod.rs".to_owned()],
+            ..RecallQueryEcho::default()
+        };
+        let read = |query: &RecallQueryEcho, cursor: Option<&str>| {
+            recall_for_workspace(temp.path(), None, query, cursor).unwrap()
+        };
+        let (neutral, _) = read(&query, None);
+        assert_eq!(neutral.items.len(), 2);
+        assert_eq!(neutral.items[0].memory_id, stale_id);
+        assert_eq!(neutral.items[0].freshness_state, "stale");
+        assert_eq!(neutral.items[0].score_components.freshness, 1.0);
+        query.budget_tokens =
+            Some(u32::try_from(recall_item_token_estimate(&neutral.items[0])).unwrap());
+        let first = read(&query, None).0;
+        let cursor = first.continuation_cursor.as_deref().unwrap();
+        set_penalty("0.6");
+        let (rejected, degraded) = read(&query, Some(cursor));
+        assert!(rejected.items.is_empty());
+        assert!(degraded.iter().any(|entry| entry.code == "cursor_invalid"));
+        let ranked = read(&query, None).0;
+        assert_eq!(ranked.items[0].memory_id, current_id);
+        let cursor = ranked.continuation_cursor.as_deref().unwrap();
+        set_penalty("1.0");
+        let (last, _) = read(&query, Some(cursor));
+        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.items[0].memory_id, stale_id);
+        assert_eq!(last.items[0].score_components.freshness, 0.4);
+        set_penalty("1.1");
+        assert!(matches!(
+            recall_for_workspace(temp.path(), None, &query, None),
+            Err(crate::models::DomainError::Configuration { .. })
+        ));
     }
 
     #[test]

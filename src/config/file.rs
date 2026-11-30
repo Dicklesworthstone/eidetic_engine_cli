@@ -56,6 +56,7 @@ pub struct ConfigFile {
     pub write: WriteConfig,
     pub cass: CassConfig,
     pub search: SearchConfig,
+    pub retrieval: RetrievalConfig,
     pub scoring: ScoringConfig,
     pub pack: PackConfig,
     pub task_lens: TaskLensConfig,
@@ -118,6 +119,7 @@ impl ConfigFile {
             write: WriteConfig::parse(&document)?,
             cass: CassConfig::parse(&document)?,
             search: SearchConfig::parse(&document)?,
+            retrieval: RetrievalConfig::parse(&document)?,
             scoring: ScoringConfig::parse(&document)?,
             pack: PackConfig::parse(&document)?,
             task_lens: TaskLensConfig::parse(&document)?,
@@ -282,6 +284,33 @@ impl SearchConfig {
                 "query_miss_retention_days",
             )?,
             lexical_ram_tier: SearchLexicalRamTierConfig::parse(document)?,
+        })
+    }
+}
+
+/// Retrieval policy shared by recall and search (ADR 0082).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RetrievalConfig {
+    pub stale_anchor_penalty: Option<f64>,
+}
+
+impl RetrievalConfig {
+    fn parse(document: &DocumentMut) -> Result<Self, ConfigParseError> {
+        if document
+            .get("retrieval")
+            .is_some_and(|item| item.as_table_like().is_none())
+        {
+            return Err(ConfigParseError::InvalidType {
+                key: "retrieval".to_owned(),
+                expected: "a table",
+            });
+        }
+        Ok(Self {
+            stale_anchor_penalty: optional_unit_float(
+                document,
+                "retrieval",
+                "stale_anchor_penalty",
+            )?,
         })
     }
 }
@@ -1669,6 +1698,7 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
             "write",
             "cass",
             "search",
+            "retrieval",
             "scoring",
             "pack",
             "task_lens",
@@ -1728,6 +1758,7 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
         "search.lexical_ram_tier" => {
             ConfigKeyPolicy::Closed(&["enabled", "request_hugepages", "populate_on_open"])
         }
+        "retrieval" => ConfigKeyPolicy::Closed(&["stale_anchor_penalty"]),
         "scoring" => ConfigKeyPolicy::Closed(&[
             "recency_tau_days",
             "confidence_floor",
@@ -4465,6 +4496,30 @@ source_mode = "random"
             ),
             format!("unexpected error: {error:?}"),
         )
+    }
+
+    #[test]
+    fn retrieval_penalty_requires_a_finite_unit_interval() -> TestResult {
+        for raw in ["-0.01", "1.01", "nan", "inf", "'high'"] {
+            let error = expect_config_error(&format!("[retrieval]\nstale_anchor_penalty = {raw}"))?;
+            ensure(
+                error.to_string().contains("retrieval.stale_anchor_penalty"),
+                "an invalid retrieval penalty must name the rejected key",
+            )?;
+        }
+        ensure(
+            expect_config_error("retrieval = false")?.to_string().contains("a table"),
+            "invalid retrieval section",
+        )?;
+        for (raw, expected) in [("0", 0.0), ("0.6", 0.6), ("1", 1.0)] {
+            let config = ConfigFile::parse(&format!("[retrieval]\nstale_anchor_penalty = {raw}"))
+                .map_err(|error| error.to_string())?;
+            ensure(
+                config.retrieval.stale_anchor_penalty == Some(expected),
+                "parsed retrieval penalty",
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
