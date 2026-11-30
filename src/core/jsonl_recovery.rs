@@ -195,11 +195,16 @@ impl ExpectedRecords {
             if tags != expected_tags {
                 return Err(mismatch("memory tag ownership differs"));
             }
-            if let Some(posterior) = expected.bayes_posterior
-                && connection
-                    .get_memory_bayes_posterior(&expected.id)
-                    .map_err(unreadable)?
-                    != Some(posterior)
+            // A new restore inserts the schema's Jeffreys prior when an older
+            // archive omits the counts. Verify that no evidence was invented.
+            let posterior = expected.bayes_posterior.unwrap_or((
+                crate::core::bayes::DEFAULT_PRIOR_ALPHA,
+                crate::core::bayes::DEFAULT_PRIOR_BETA,
+            ));
+            if connection
+                .get_memory_bayes_posterior(&expected.id)
+                .map_err(unreadable)?
+                != Some(posterior)
             {
                 return Err(mismatch("Bayesian evidence differs"));
             }

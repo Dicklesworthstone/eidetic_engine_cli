@@ -1532,6 +1532,17 @@ fn existing_memory_conflict(
     if let Some(issue) = reimport_conflict_issue(existing, incoming) {
         return Ok(Some(issue));
     }
+    // Evidence counts can differ even when the scalar confidence agrees.
+    // A legacy record that omits both counts makes no claim about them.
+    if let Some(posterior) = incoming.bayes_posterior
+        && connection.get_memory_bayes_posterior(&incoming.id)? != Some(posterior)
+    {
+        return Ok(Some(JsonlImportIssue::warning(
+            None,
+            "reimport_divergent_existing_row",
+            "existing memory differs on bayes_alpha or bayes_beta; the existing row is preserved",
+        )));
+    }
     // Both sides use canonical tag spelling and ascending order.
     if connection.get_memory_tags(&incoming.id)? != incoming.input.tags {
         return Ok(Some(JsonlImportIssue::warning(
@@ -2729,12 +2740,12 @@ fn exported_bayes_posterior(
 ) -> Result<Option<(f64, f64)>, JsonlImportIssue> {
     match (memory.bayes_alpha, memory.bayes_beta) {
         (Some(alpha), Some(beta)) => {
-            if !positive_finite(alpha) || !positive_finite(beta) {
+            if !storable_bayes_parameter(alpha) || !storable_bayes_parameter(beta) {
                 return Err(JsonlImportIssue::error(
                     None,
                     "invalid_memory_bayes_posterior",
                     format!(
-                        "memory `{}` bayes_alpha and bayes_beta must be positive finite values",
+                        "memory `{}` bayes_alpha and bayes_beta must both be greater than zero and less than 1e9",
                         memory.memory_id
                     ),
                 ));
@@ -2753,8 +2764,9 @@ fn exported_bayes_posterior(
     }
 }
 
-fn positive_finite(value: f64) -> bool {
-    value.is_finite() && value > 0.0
+// V041's storage CHECK is strict at both endpoints.
+fn storable_bayes_parameter(value: f64) -> bool {
+    value > 0.0 && value < 1e9
 }
 
 fn source_graph_fields_json(memory: &ExportMemoryRecord) -> JsonValue {
@@ -6758,8 +6770,14 @@ mod tests {
         let seed = import_jsonl_records(&options).map_err(|error| error.to_string())?;
         assert_eq!(seed.memories_imported, 1);
 
-        let base = linked_jsonl_values()?;
+        let mut base = linked_jsonl_values()?;
+        // The legacy seed has the stored Jeffreys prior. Explicitly naming
+        // the same parameters may reuse its endpoint, changing either may not.
+        base[1]["bayes_alpha"] = json!(0.5);
+        base[1]["bayes_beta"] = json!(0.5);
         for (key, changed) in [
+            ("bayes_alpha", json!(2.5)),
+            ("bayes_beta", json!(3.5)),
             ("provenance_uri", json!("ee-export://different-source")),
             ("trust_subclass", json!("different-review")),
             ("confidence", json!(0.25)),
@@ -7009,6 +7027,8 @@ mod tests {
             ("importance", json!(1.1), "invalid_memory_importance"),
             ("bayes_alpha", json!(2.5), "invalid_memory_bayes_posterior"),
             ("bayes_alpha", json!(0.0), "invalid_memory_bayes_posterior"),
+            ("bayes_alpha", json!(1e9), "invalid_memory_bayes_posterior"),
+            ("bayes_beta", json!(1e10), "invalid_memory_bayes_posterior"),
             ("created_at", json!("yesterday"), "invalid_memory_timestamp"),
             ("updated_at", json!(""), "invalid_memory_timestamp"),
             (
@@ -7034,8 +7054,10 @@ mod tests {
             if field == "memory_id" {
                 records[2]["memory_id"] = value;
             }
-            if field == "bayes_alpha" && records[1][field] == json!(0.0) {
+            if field == "bayes_alpha" && records[1][field] != json!(2.5) {
                 records[1]["bayes_beta"] = json!(1.5);
+            } else if field == "bayes_beta" {
+                records[1]["bayes_alpha"] = json!(2.5);
             }
             let source_path = tempdir.path().join(format!("invalid-{index}.jsonl"));
             fs::write(

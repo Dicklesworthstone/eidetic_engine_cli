@@ -210,6 +210,20 @@ fn frozen_primary_projection_binds_the_exact_source_bytes_to_the_manifest() -> T
 }
 
 #[test]
+fn recovery_rejects_invented_evidence_for_a_legacy_memory() -> TestResult {
+    let fixture = Fixture::new(&rows())?;
+    fixture.verify().map_err(|error| error.to_string())?;
+    // Equal posterior means can still have different evidential weight.
+    fixture
+        .db
+        .execute_raw("UPDATE memories SET bayes_alpha = 50.0, bayes_beta = 50.0")
+        .map_err(|error| error.to_string())?;
+    let error = fixture.verify().err().ok_or("invented posterior passed")?;
+    assert!(error.message().contains("Bayesian evidence differs"));
+    Ok(())
+}
+
+#[test]
 fn verified_restore_preserves_missing_provenance_even_with_a_source_agent() -> TestResult {
     let mut records = rows();
     records[1]["provenance_uri"] = JsonValue::Null;
