@@ -5009,7 +5009,7 @@ fn run_daemon_search(
             options,
             kind,
             field_filters,
-            loaded.as_ref().map(|loaded| &loaded.attestation),
+            loaded.as_ref(),
         )
     } else {
         None
@@ -5064,7 +5064,7 @@ fn run_daemon_pack_search(
         daemon_pack_search_singleflight_key(
             options,
             require_cached_local,
-            loaded.as_ref().map(|loaded| &loaded.attestation),
+            loaded.as_ref(),
         )
     } else {
         None
@@ -5114,14 +5114,14 @@ fn daemon_search_singleflight_key(
     options: &SearchOptions,
     kind: Option<&str>,
     field_filters: &[TypedMemoryFieldFilter],
-    model: Option<&crate::core::index::CachedLocalEmbedderAttestation>,
+    loaded: Option<&crate::core::index::CachedLocalEmbedder>,
 ) -> Option<SingleFlightKey> {
-    let model = daemon_read_model_witness(options, model)?;
     daemon_read_singleflight_key(
         SingleFlightSurface::Search,
         DAEMON_SEARCH_RESPONSE_SCHEMA_V4,
         options,
-        &format!("{options:?} kind={kind:?} filters={field_filters:?} model={model:?}"),
+        &format!("{options:?} kind={kind:?} filters={field_filters:?}"),
+        loaded,
     )
 }
 
@@ -5134,14 +5134,14 @@ fn daemon_search_singleflight_key(
 fn daemon_pack_search_singleflight_key(
     options: &SearchOptions,
     require_cached_local: bool,
-    model: Option<&crate::core::index::CachedLocalEmbedderAttestation>,
+    loaded: Option<&crate::core::index::CachedLocalEmbedder>,
 ) -> Option<SingleFlightKey> {
-    let model = daemon_read_model_witness(options, model)?;
     daemon_read_singleflight_key(
         SingleFlightSurface::Context,
         DAEMON_PACK_SEARCH_RESPONSE_SCHEMA_V4,
         options,
-        &format!("{options:?} require_cached_local={require_cached_local} model={model:?}"),
+        &format!("{options:?} require_cached_local={require_cached_local}"),
+        loaded,
     )
 }
 
@@ -5151,8 +5151,8 @@ fn daemon_pack_search_singleflight_key(
 /// whose result cannot depend on an unused model or its warm-up state.
 fn daemon_read_model_witness<'a>(
     options: &SearchOptions,
-    model: Option<&'a crate::core::index::CachedLocalEmbedderAttestation>,
-) -> Option<Option<&'a crate::core::index::CachedLocalEmbedderAttestation>> {
+    model: Option<&'a crate::core::index::CachedLocalEmbedder>,
+) -> Option<Option<&'a crate::core::index::CachedLocalEmbedder>> {
     if options.execution_source_mode().uses_embeddings() {
         Some(Some(model?))
     } else {
@@ -5173,6 +5173,8 @@ fn daemon_read_model_witness<'a>(
 ///   when the read may use it, and the published index generation. A write
 ///   or rebuild that lands before a request arrives therefore keys it apart
 ///   from a read that started earlier;
+/// - the exact workspace vector publication and loaded model for embedding reads,
+///   including rebuilds at an unchanged source generation;
 /// - complete feedback and calibration identities from each store's pinned
 ///   source snapshot, including in-place edits that advance no generation;
 /// - the merged config, which no generation covers.
@@ -5181,7 +5183,9 @@ fn daemon_read_singleflight_key(
     response_schema: &str,
     options: &SearchOptions,
     request: &str,
+    loaded: Option<&crate::core::index::CachedLocalEmbedder>,
 ) -> Option<SingleFlightKey> {
+    let model = daemon_read_model_witness(options, loaded)?;
     let reference_time = options.as_of.unwrap_or_else(chrono::Utc::now);
     let workspace = daemon_search_store_witness(
         &options.workspace_path,
@@ -5189,8 +5193,21 @@ fn daemon_read_singleflight_key(
         reference_time,
     )?;
     let global = daemon_search_global_witness(options, reference_time)?;
-    let index_generation =
-        crate::core::index::published_index_generation(&options.resolve_index_dir());
+    let index_dir = options.resolve_index_dir();
+    let (index_generation, publication) = if let Some(model) = model {
+        let publication = crate::core::search::coalescible_index_generation(
+            &index_dir,
+            workspace.generation,
+            Some(model.embedder.as_ref()),
+        )?;
+        (Some(workspace.generation), publication)
+    } else {
+        (
+            crate::core::index::published_index_generation(&index_dir),
+            String::new(),
+        )
+    };
+    let attestation = format!("{:?}", model.map(|loaded| &loaded.attestation));
     let config = crate::core::config_surface::merged_workspace_config(&options.workspace_path)
         .ok()?
         .values;
@@ -5198,6 +5215,8 @@ fn daemon_read_singleflight_key(
     let config = format!("{config:?}");
     let option_pairs = [
         ("request", request),
+        ("workspace_publication", publication.as_str()),
+        ("model", attestation.as_str()),
         (
             "workspace_calibration",
             workspace.calibration_input_identity.as_str(),
@@ -5260,7 +5279,7 @@ fn daemon_search_global_witness(
         return None;
     }
     let publication =
-        crate::core::search::coalescible_global_generation(&paths.index_dir, store.generation)?;
+        crate::core::search::coalescible_index_generation(&paths.index_dir, store.generation, None)?;
     Some(format!("hybrid {store:?} {publication}"))
 }
 
@@ -10947,12 +10966,37 @@ mod tests {
         );
     }
 
-    /// Model admission is tested by index_ask. These identity-only fixtures
-    /// exercise both coalescing boundaries without loading weights or downloading.
+    fn publish_singleflight_workspace_index(workspace: &Path, workspace_id: &str) {
+        let _selected = crate::core::index::install_test_hash_workspace_embedder(workspace_id);
+        let report = crate::core::index::rebuild_index(&crate::core::index::IndexRebuildOptions {
+            workspace_path: workspace.to_path_buf(),
+            database_path: None,
+            index_dir: None,
+            dry_run: false,
+        })
+        .expect("publish workspace vectors");
+        assert_eq!(
+            report.status,
+            crate::core::index::IndexRebuildStatus::Success
+        );
+    }
+
+    /// Use the same deterministic producer for publication and query admission.
+    /// The transport attestation can then vary independently in key tests.
+    fn singleflight_test_model(
+        attestation: serde_json::Value,
+    ) -> crate::core::index::CachedLocalEmbedder {
+        crate::core::index::CachedLocalEmbedder {
+            embedder: Arc::new(crate::search::HashEmbedder::default_256()),
+            attestation: serde_json::from_value(attestation).expect("test model attestation"),
+        }
+    }
+
     #[test]
     fn daemon_search_singleflight_requires_exact_loaded_model_for_embeddings() {
-        let (_workspace, workspace_path, _connection, _) =
+        let (_workspace, workspace_path, _connection, workspace_id) =
             singleflight_search_fixture("Loaded model identity belongs to each search.");
+        publish_singleflight_workspace_index(&workspace_path, &workspace_id);
         let (mut options, kind, filters) =
             singleflight_search_parts(&workspace_path, "loaded model identity", 5);
         options.no_global = true;
@@ -10963,13 +11007,12 @@ mod tests {
             "modelHash": "blake3:private-model-identity-fixture",
             "dimension": 256,
         });
-        let model: crate::core::index::CachedLocalEmbedderAttestation =
-            serde_json::from_value(identity.clone()).expect("model identity fixture");
+        let model = singleflight_test_model(identity.clone());
         // None is ordinary search; the other cases are pack retrieval with
         // and without its stronger cached-local admission requirement.
         for require_cached_local in [None, Some(false), Some(true)] {
             let key = |options: &SearchOptions,
-                       model: Option<&crate::core::index::CachedLocalEmbedderAttestation>| {
+                       model: Option<&crate::core::index::CachedLocalEmbedder>| {
                 match require_cached_local {
                     Some(required) => {
                         daemon_pack_search_singleflight_key(options, required, model)
@@ -11000,8 +11043,7 @@ mod tests {
                 ] {
                     let mut changed = identity.clone();
                     changed[field] = value;
-                    let changed: crate::core::index::CachedLocalEmbedderAttestation =
-                        serde_json::from_value(changed).expect("changed identity fixture");
+                    let changed = singleflight_test_model(changed);
                     assert_ne!(
                         key(&options, Some(&changed)).unwrap().key_hash,
                         original.key_hash,
@@ -11031,11 +11073,78 @@ mod tests {
     }
 
     #[test]
+    fn strict_daemon_search_keys_follow_workspace_vector_republication() {
+        let (_workspace, root, connection, workspace_id) =
+            singleflight_search_fixture("Release validation needs a signed receipt.");
+        let (mut options, _, _) = singleflight_search_parts(&root, "release validation", 5);
+        options.no_global = true;
+        options.as_of = Some(chrono::Utc::now());
+        options.speed = SpeedMode::Default;
+        options.source_mode = SearchSourceMode::SemanticOnly;
+        options.strict_source_mode = true;
+        let model = singleflight_test_model(serde_json::json!({
+            "backend": "neural_local",
+            "modelId": "potion-base-8m",
+            "modelHash": "blake3:fixture-model",
+            "dimension": 256,
+        }));
+        let keys = |model: &crate::core::index::CachedLocalEmbedder| {
+            (
+                daemon_search_singleflight_key(&options, None, &[], Some(model))
+                    .map(|key| key.key_hash),
+                daemon_pack_search_singleflight_key(&options, true, Some(model))
+                    .map(|key| key.key_hash),
+            )
+        };
+        assert_eq!(keys(&model), (None, None), "no workspace publication");
+        publish_singleflight_workspace_index(&root, &workspace_id);
+        let original = keys(&model);
+        assert!(original.0.is_some() && original.1.is_some());
+        assert_eq!(original, keys(&model));
+        let generation = connection.get_workspace_generation(&workspace_id).unwrap();
+        let index = options.resolve_index_dir();
+        fs::rename(&index, root.join("displaced-index")).unwrap();
+        publish_singleflight_workspace_index(&root, &workspace_id);
+        assert_eq!(
+            connection.get_workspace_generation(&workspace_id).unwrap(),
+            generation
+        );
+        let replacement = keys(&model);
+        assert!(replacement.0.is_some() && replacement.1.is_some());
+        assert_ne!(original.0, replacement.0);
+        assert_ne!(original.1, replacement.1);
+        let incompatible = crate::core::index::CachedLocalEmbedder {
+            embedder: Arc::new(crate::search::HashEmbedder::new(
+                128,
+                frankensearch::HashAlgorithm::JLProjection { seed: 71 },
+            )),
+            attestation: model.attestation.clone(),
+        };
+        assert_eq!(
+            keys(&incompatible),
+            (None, None),
+            "a retained producer may be selected"
+        );
+        insert_singleflight_memory(
+            &connection,
+            &workspace_id,
+            "mem_01J00000000000000000000092",
+            "A deferred release note needs publication.",
+        );
+        assert_eq!(
+            keys(&model),
+            (None, None),
+            "read repair may change the result"
+        );
+    }
+
+    #[test]
     fn overlapping_daemon_searches_with_different_models_do_not_share_results() {
         use crate::core::singleflight::{SingleFlightGroup, SingleFlightRole};
 
-        let (_workspace, workspace_path, _connection, _) =
+        let (_workspace, workspace_path, _connection, workspace_id) =
             singleflight_search_fixture("Independent model executions must remain independent.");
+        publish_singleflight_workspace_index(&workspace_path, &workspace_id);
         let (mut options, kind, filters) =
             singleflight_search_parts(&workspace_path, "independent models", 5);
         options.no_global = true;
@@ -11044,14 +11153,12 @@ mod tests {
         options.source_mode = SearchSourceMode::Hybrid;
         for pack_search in [false, true] {
             let key = |model_hash: &str| {
-                let model: crate::core::index::CachedLocalEmbedderAttestation =
-                    serde_json::from_value(serde_json::json!({
-                        "backend": "neural_local",
-                        "modelId": "potion-base-8m",
-                        "modelHash": model_hash,
-                        "dimension": 256,
-                    }))
-                    .expect("model identity fixture");
+                let model = singleflight_test_model(serde_json::json!({
+                    "backend": "neural_local",
+                    "modelId": "potion-base-8m",
+                    "modelHash": model_hash,
+                    "dimension": 256,
+                }));
                 let selected = if pack_search {
                     daemon_pack_search_singleflight_key(&options, false, Some(&model))
                 } else {
@@ -11386,14 +11493,16 @@ mod tests {
         let mut request = options.clone();
         request.speed = SpeedMode::Default;
         request.source_mode = SearchSourceMode::Hybrid;
-        let model: crate::core::index::CachedLocalEmbedderAttestation =
-            serde_json::from_value(serde_json::json!({
-                "backend": "neural_local",
-                "modelId": "potion-base-8m",
-                "modelHash": "blake3:fixture-model",
-                "dimension": 256,
-            }))
-            .expect("model-key fixture");
+        publish_singleflight_workspace_index(
+            &request.workspace_path,
+            &crate::core::workspace::stable_workspace_id(&request.workspace_path),
+        );
+        let model = singleflight_test_model(serde_json::json!({
+            "backend": "neural_local",
+            "modelId": "potion-base-8m",
+            "modelHash": "blake3:fixture-model",
+            "dimension": 256,
+        }));
         let keys = |options: &SearchOptions| {
             (
                 daemon_search_singleflight_key(options, None, &[], Some(&model))

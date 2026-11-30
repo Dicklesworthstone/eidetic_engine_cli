@@ -323,12 +323,13 @@ fn cache_key(index_dir: &Path, config: &TwoTierConfig) -> Result<CacheKey, &'sta
     })
 }
 
-/// An in-flight global hybrid result can be shared for this exact live
-/// publication. A lagging, mutable, damaged, missing or busy generation
-/// simply runs outside the request coalescer.
-pub(crate) fn coalescible_global_generation(
+/// Witness a current immutable publication. A producer-constrained reader can
+/// select a retained generation independently of the active directory. Share
+/// its work only when that reader admits this exact active publication.
+pub(crate) fn coalescible_index_generation(
     index_dir: &Path,
     source_generation: u64,
+    required_producer: Option<&dyn crate::search::Embedder>,
 ) -> Option<String> {
     let lease =
         crate::core::index::IndexGenerationLease::try_read_for_inspection(index_dir).ok()??;
@@ -340,6 +341,11 @@ pub(crate) fn coalescible_global_generation(
     // of retained candidates. An unreadable active tier cannot witness a
     // result that might instead come from a different retained directory.
     if !lease.admits_current_publication(index_dir, source_generation) {
+        return None;
+    }
+    if let Some(model) = required_producer
+        && !crate::core::index::admitted_index_matches_fast_embedder(index_dir, model).ok()?
+    {
         return None;
     }
     Some(

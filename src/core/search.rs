@@ -85,7 +85,7 @@ mod global_handoff;
 #[path = "search_index_cache.rs"]
 mod index_cache;
 #[cfg(unix)]
-pub(crate) use index_cache::coalescible_global_generation;
+pub(crate) use index_cache::coalescible_index_generation;
 #[cfg(unix)]
 #[path = "search_prefetch.rs"]
 mod prefetch;
