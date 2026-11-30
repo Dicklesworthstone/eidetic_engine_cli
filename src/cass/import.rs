@@ -113,6 +113,8 @@ pub struct ImportedCassSession {
     pub session_id: Option<String>,
     pub index_job_id: Option<String>,
     pub status: ImportSessionStatus,
+    /// Committed source whose optional error recall still needs a retry.
+    pub recall_deferred: bool,
     pub spans_imported: u32,
     pub message_count: Option<u32>,
     pub missing_metadata: Vec<String>,
@@ -273,6 +275,24 @@ impl CassImportReport {
         })
     }
 
+    /// Report optional error recall that a retry of the same selection can resume.
+    #[must_use]
+    pub fn recall_degradation(&self) -> Option<CassImportDegradation> {
+        let deferred = self
+            .sessions
+            .iter()
+            .filter(|row| row.recall_deferred)
+            .count();
+        (deferred > 0).then(|| CassImportDegradation {
+            code: "cass_import_recall_deferred",
+            severity: "medium",
+            message: format!(
+                "Error recall is incomplete for {deferred} CASS sessions. Their source evidence is committed, but fingerprints and repair cards may be missing."
+            ),
+            repair: "Repeat the same ee import cass selection and inspect sessions[].recallStatus. If the failure persists, inspect the store with ee doctor --json.".to_owned(),
+        })
+    }
+
     /// Mark every queued import job as published and remove the obsolete
     /// manual-rebuild action.
     pub fn record_index_publish_success(&mut self) {
@@ -339,6 +359,9 @@ impl CassImportReport {
                     "messageCount": session.message_count,
                     "missingMetadata": session.missing_metadata,
                 });
+                if session.recall_deferred {
+                    value["recallStatus"] = "deferred".into();
+                }
                 if let ImportSessionStatus::Refused(reason) = session.status {
                     value["refusalCode"] = reason.code().into();
                     value["repair"] = reason.repair().into();
@@ -396,6 +419,12 @@ impl CassImportReport {
                     ));
                 }
             }
+        }
+        if let Some(degradation) = self.recall_degradation() {
+            summary.push_str(&format!(
+                "  {}: {} {}\n",
+                degradation.code, degradation.message, degradation.repair
+            ));
         }
         summary
     }
@@ -1019,6 +1048,7 @@ pub fn import_cass_sessions(
     let mut index_jobs_queued = 0_u32;
     let mut evidence_admission = EvidenceAdmissionTally::default();
     let mut first_history_refusal = None;
+    let mut first_recall_failure = None;
 
     let import_result: Result<(), CassImportError> = (|| {
         for session in sessions {
@@ -1038,6 +1068,7 @@ pub fn import_cass_sessions(
                             session_id: None,
                             index_job_id: None,
                             status: ImportSessionStatus::Refused(reason),
+                            recall_deferred: false,
                             spans_imported: 0,
                             message_count: session.message_count,
                             missing_metadata: session.missing_metadata,
@@ -1097,6 +1128,7 @@ pub fn import_cass_sessions(
                                     session_id: Some(session_id),
                                     index_job_id: None,
                                     status: ImportSessionStatus::Refused(reason),
+                                    recall_deferred: false,
                                     spans_imported: 0,
                                     message_count: session.message_count,
                                     missing_metadata: session.missing_metadata,
@@ -1140,9 +1172,13 @@ pub fn import_cass_sessions(
                     // the source snapshot's job has already completed. Prefer
                     // its publication obligation; the coalesced publisher also
                     // drains any pending source jobs for this session.
-                    let index_job_id =
-                        derive_session_error_recall(&connection, &workspace_id, &session_id)
-                            .or(index_job_id);
+                    let (index_job_id, recall_deferred) = import_recall_publication(
+                        &connection,
+                        &workspace_id,
+                        &session_id,
+                        index_job_id,
+                        &mut first_recall_failure,
+                    );
                     cass_request_checkpoint()?;
                     if index_job_id.is_some() {
                         index_jobs_queued = index_jobs_queued.saturating_add(1);
@@ -1156,6 +1192,7 @@ pub fn import_cass_sessions(
                         } else {
                             ImportSessionStatus::Skipped
                         },
+                        recall_deferred,
                         spans_imported: session_spans,
                         message_count: session.message_count,
                         missing_metadata: session.missing_metadata,
@@ -1177,17 +1214,22 @@ pub fn import_cass_sessions(
                     cursor.record_imported(&session.source_path);
                     imported = imported.saturating_add(1);
                     cass_request_checkpoint()?;
-                    let index_job_id =
-                        derive_session_error_recall(&connection, &workspace_id, &session_id)
-                            .unwrap_or(index_job_id);
+                    let (index_job_id, recall_deferred) = import_recall_publication(
+                        &connection,
+                        &workspace_id,
+                        &session_id,
+                        Some(index_job_id),
+                        &mut first_recall_failure,
+                    );
                     cass_request_checkpoint()?;
 
                     index_jobs_queued = index_jobs_queued.saturating_add(1);
                     session_reports.push(ImportedCassSession {
                         source_path: session.source_path,
                         session_id: Some(session_id),
-                        index_job_id: Some(index_job_id),
+                        index_job_id,
                         status: ImportSessionStatus::Imported,
+                        recall_deferred,
                         spans_imported: session_spans,
                         message_count: session.message_count,
                         missing_metadata: session.missing_metadata,
@@ -1229,7 +1271,9 @@ pub fn import_cass_sessions(
         &cursor,
         imported,
         spans_imported,
-        first_history_refusal.as_ref(),
+        first_history_refusal
+            .as_ref()
+            .or(first_recall_failure.as_ref()),
     )?;
 
     Ok(CassImportReport {
@@ -1248,6 +1292,8 @@ pub fn import_cass_sessions(
         index_required_action: Some(index_required_action(&workspace_path, Some(&database_path))),
         status: if first_history_refusal.is_some() {
             "completed_with_refusals"
+        } else if first_recall_failure.is_some() {
+            "completed_with_deferred_recall"
         } else {
             "completed"
         }
@@ -2443,6 +2489,7 @@ fn dry_run_report(
                 session_id: None,
                 index_job_id: None,
                 status: ImportSessionStatus::WouldImport,
+                recall_deferred: false,
                 spans_imported: 0,
                 message_count: session.message_count,
                 missing_metadata: session.missing_metadata,
@@ -3140,6 +3187,28 @@ fn stable_evidence_id(session_id: &str, span_id: &str) -> String {
     EvidenceId::from_uuid(stable_uuid(&format!("evidence:{session_id}:{span_id}"))).to_string()
 }
 
+fn import_recall_publication(
+    connection: &DbConnection,
+    workspace_id: &str,
+    session_id: &str,
+    source_job: Option<String>,
+    first_failure: &mut Option<CassImportError>,
+) -> (Option<String>, bool) {
+    match derive_session_error_recall(connection, workspace_id, session_id) {
+        Ok(job) => (job.or(source_job), false),
+        Err(error) => {
+            tracing::warn!(
+                target: "ee::cass::import",
+                session_id,
+                error = %error,
+                "error recall is deferred for the imported session"
+            );
+            first_failure.get_or_insert(CassImportError::Storage(error));
+            (source_job, true)
+        }
+    }
+}
+
 /// Record one session's failure->fix arcs in the error-fingerprint store
 /// (bd-reality-core-convergence-1azkt.60), once per derivation revision.
 ///
@@ -3151,11 +3220,11 @@ fn derive_session_error_recall(
     connection: &DbConnection,
     workspace_id: &str,
     session_id: &str,
-) -> Option<String> {
+) -> Result<Option<String>, DbError> {
     // Commit derived evidence, its completion marker and its publication job
     // together. A failed publisher handoff must never leave searchable source
     // at a new generation with no durable obligation to publish it.
-    let result = with_import_session_transaction(connection, || {
+    with_import_session_transaction(connection, || {
         let publication_id =
             refresh::committed_session_publication_id(connection, workspace_id, session_id)?;
         let marker_id = stable_cass_error_recall_snapshot_audit_id(session_id, &publication_id);
@@ -3170,11 +3239,12 @@ fn derive_session_error_recall(
         }
         #[cfg(all(test, unix))]
         recall_publication_tests::before_recorder();
-        let report = crate::core::cass_error_recall::record_session_error_recall_in_current_snapshot(
-            connection,
-            workspace_id,
-            session_id,
-        )?;
+        let report =
+            crate::core::cass_error_recall::record_session_error_recall_in_current_snapshot(
+                connection,
+                workspace_id,
+                session_id,
+            )?;
         record_session_error_recall_completion(
             connection,
             workspace_id,
@@ -3182,19 +3252,7 @@ fn derive_session_error_recall(
             &publication_id,
             &report,
         )
-    });
-    match result {
-        Ok(index_job_id) => index_job_id,
-        Err(error) => {
-            tracing::warn!(
-                target: "ee::cass::import",
-                session_id,
-                error = %error,
-                "deriving error recall from the imported session failed; the session itself is imported"
-            );
-            None
-        }
-    }
+    })
 }
 
 /// Recover the publication obligation from the durable completion marker.
@@ -5931,6 +5989,7 @@ mod tests {
                 session_id: Some("sess_abc".to_string()),
                 index_job_id: Some("sidx_abc".to_string()),
                 status: ImportSessionStatus::Imported,
+                recall_deferred: false,
                 spans_imported: 2,
                 message_count: Some(3),
                 missing_metadata: Vec::new(),
@@ -6035,6 +6094,7 @@ mod tests {
                 session_id: Some("sess_abc".to_string()),
                 index_job_id: None,
                 status: ImportSessionStatus::Imported,
+                recall_deferred: false,
                 spans_imported: 2,
                 message_count: Some(3),
                 missing_metadata: Vec::new(),

@@ -43,6 +43,7 @@ fn session(number: u128, status: ImportSessionStatus) -> ImportedCassSession {
         session_id: Some(SessionId::from_uuid(uuid::Uuid::from_u128(number)).to_string()),
         index_job_id: None,
         status,
+        recall_deferred: false,
         spans_imported: 0,
         message_count: Some(1),
         missing_metadata: Vec::new(),
@@ -130,6 +131,7 @@ fn cass_import_keeps_history_index_and_review_failures_in_one_success_receipt() 
     report
         .sessions
         .push(session(1, ImportSessionStatus::Imported));
+    report.sessions[0].recall_deferred = true;
     report.sessions.push(session(
         2,
         ImportSessionStatus::Refused(CassHistoryRefusal::Changed),
@@ -147,6 +149,7 @@ fn cass_import_keeps_history_index_and_review_failures_in_one_success_receipt() 
         .ok_or_else(|| "missing degradation array".to_owned())?;
     for expected in [
         "cass_import_history_refused",
+        "cass_import_recall_deferred",
         "cass_import_index_publish_failed",
         "cass_import_review_partial",
     ] {

@@ -25525,11 +25525,13 @@ fn cass_import_response_v2(
     review: Option<&CassImportReviewReport>,
 ) -> serde_json::Value {
     let history = report.history_degradation();
+    let recall = report.recall_degradation();
     let review_degradations = review
         .map(CassImportReviewReport::degradations)
         .unwrap_or_default();
     let degraded = history
         .iter()
+        .chain(&recall)
         .chain(degradation)
         .chain(&review_degradations)
         .map(CassImportDegradation::data_json)

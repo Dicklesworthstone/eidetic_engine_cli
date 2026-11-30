@@ -1565,7 +1565,8 @@ pub fn apply_field_selector_to_json(
         for field in &requested_fields {
             let explicit = selector.explicit_fields.contains(field);
             if field.contains('.')
-                && (!explicit || (!field.split('.').any(str::is_empty) && data_path_exists(data, field)))
+                && (!explicit
+                    || (!field.split('.').any(str::is_empty) && data_path_exists(data, field)))
             {
                 paths.push(field.as_str());
             } else {
@@ -1627,7 +1628,8 @@ fn filter_selected_data(
             };
             filtered.insert(key.clone(), child);
         } else if (!child_selected.is_empty() || !nested_paths.is_empty())
-            && let Some(filtered_child) = filter_selected_fields(child, &child_selected, &nested_paths)
+            && let Some(filtered_child) =
+                filter_selected_fields(child, &child_selected, &nested_paths)
         {
             filtered.insert(key.clone(), filtered_child);
         }
@@ -3196,7 +3198,8 @@ fn filter_selected_fields(
                 if selected.contains(key.as_str()) || paths.contains(&key.as_str()) {
                     filtered.insert(key.clone(), child.clone());
                 } else if (!selected.is_empty() || !nested_paths.is_empty())
-                    && let Some(filtered_child) = filter_selected_fields(child, selected, &nested_paths)
+                    && let Some(filtered_child) =
+                        filter_selected_fields(child, selected, &nested_paths)
                 {
                     filtered.insert(key.clone(), filtered_child);
                 }

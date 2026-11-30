@@ -432,6 +432,7 @@ mod tests {
             session_id: Some(session_id(number)),
             index_job_id: None,
             status,
+            recall_deferred: false,
             spans_imported: 0,
             message_count: Some(1),
             missing_metadata: Vec::new(),

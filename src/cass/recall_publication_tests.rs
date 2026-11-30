@@ -134,6 +134,16 @@ impl Fixture {
         self.db.execute_raw("DROP TRIGGER reject_recall").unwrap();
         assert_eq!(report.sessions_imported, 1);
         assert_eq!(report.spans_imported, 6);
+        assert_eq!(report.status, "completed_with_deferred_recall");
+        assert!(report.sessions[0].recall_deferred);
+        let ledger = self
+            .db
+            .get_import_ledger(report.ledger_id.as_deref().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(ledger.status, "failed");
+        assert_eq!(ledger.imported_session_count, 1);
+        assert_eq!(ledger.imported_span_count, 6);
         assert_eq!(report.index_jobs_queued, 1);
         assert_eq!(report.sessions[0].index_job_id, Some(self.source_job()));
         assert!(self.db.get_audit(&self.marker_id()).unwrap().is_none());
@@ -548,6 +558,15 @@ fn failed_marker_or_job_rolls_back_derived_evidence_and_is_retryable() {
         let generation_before = fixture.generation();
         let interrupted = fixture.import(true);
         assert_eq!(interrupted.sessions_skipped, 1);
+        assert_eq!(interrupted.status, "completed_with_deferred_recall");
+        assert_eq!(
+            interrupted.data_json()["sessions"][0]["recallStatus"],
+            "deferred"
+        );
+        assert_eq!(
+            interrupted.recall_degradation().unwrap().code,
+            "cass_import_recall_deferred"
+        );
         assert_eq!(interrupted.index_jobs_queued, 0);
         assert!(
             fixture
@@ -566,13 +585,21 @@ fn failed_marker_or_job_rolls_back_derived_evidence_and_is_retryable() {
         assert_eq!(fixture.db.count_table_rows("search_index_jobs").unwrap(), 1);
         assert!(fixture.cards().is_empty());
         assert_eq!(fixture.generation(), generation_before);
-        assert_eq!(fixture.db.count_table_rows("error_fingerprints").unwrap(), 0);
-        assert_eq!(fixture.db.count_table_rows("error_repair_links").unwrap(), 0);
+        assert_eq!(
+            fixture.db.count_table_rows("error_fingerprints").unwrap(),
+            0
+        );
+        assert_eq!(
+            fixture.db.count_table_rows("error_repair_links").unwrap(),
+            0
+        );
         fixture
             .db
             .execute_raw("DROP TRIGGER reject_recall_completion")
             .unwrap();
         let recovered = fixture.import(false);
+        assert!(recovered.recall_degradation().is_none());
+        assert_eq!(recovered.status, "completed");
         assert_eq!(recovered.index_jobs_queued, 1);
         assert_eq!(
             recovered.sessions[0].index_job_id,
@@ -773,7 +800,7 @@ fn overlapping_derivers_check_the_marker_inside_the_same_writer_fence() {
             BEFORE_RECORDER.with(|slot| *slot.borrow_mut() = Some(hook));
             opened.send(()).unwrap();
             start.recv_timeout(Duration::from_secs(10)).unwrap();
-            let job = derive_session_error_recall(&db, &workspace, &session);
+            let job = derive_session_error_recall(&db, &workspace, &session).unwrap();
             (job, db.get_workspace_generation(&workspace).unwrap())
         })
     };
@@ -822,6 +849,7 @@ fn overlapping_derivers_check_the_marker_inside_the_same_writer_fence() {
     let generation = fixture.generation();
     assert!(
         derive_session_error_recall(&fixture.db, &fixture.workspace_id, &fixture.session_id)
+            .unwrap()
             .is_none()
     );
     assert_eq!(fixture.generation(), generation);

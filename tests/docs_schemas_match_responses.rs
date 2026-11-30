@@ -3675,6 +3675,7 @@ fn import_cass_sample() -> Value {
             session_id: Some("session_fixture".to_string()),
             index_job_id: None,
             status: ImportSessionStatus::WouldImport,
+            recall_deferred: false,
             spans_imported: 0,
             message_count: Some(3),
             missing_metadata: Vec::new(),

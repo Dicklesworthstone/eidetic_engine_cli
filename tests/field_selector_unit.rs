@@ -343,8 +343,9 @@ fn dotted_presets_select_only_the_documented_branches() -> TestResult {
         } else {
             read_json(schema_path(schema_file))?["examples"][0].clone()
         };
-        let selected = apply_field_selector_to_json(&input.to_string(), &FieldSelector::parse(preset))
-            .map_err(|error| error.to_string())?;
+        let selected =
+            apply_field_selector_to_json(&input.to_string(), &FieldSelector::parse(preset))
+                .map_err(|error| error.to_string())?;
         let selected: Value = serde_json::from_str(&selected).map_err(|error| error.to_string())?;
         assert_eq!(selected["data"], expected, "{schema_file} {preset}");
         assert_eq!(selected["degraded"], input["degraded"], "{schema_file}");
@@ -389,8 +390,8 @@ fn explicit_dotted_fields_follow_arrays_and_bare_names_retain_recursive_selectio
     }
     let error = apply_field_selector_to_json(&response, &FieldSelector::parse("report.other.key"))
         .expect_err("a leaf that exists elsewhere cannot validate a wrong parent path");
-    let error: Value = serde_json::from_str(&error_response_json(&error))
-        .map_err(|error| error.to_string())?;
+    let error: Value =
+        serde_json::from_str(&error_response_json(&error)).map_err(|error| error.to_string())?;
     assert_eq!(error["error"]["code"], "usage_unknown_field");
     Ok(())
 }
@@ -411,7 +412,10 @@ fn dotted_additions_preserve_selected_roots_and_empty_arrays() -> TestResult {
         ),
         // Here the flat selector narrowed report; the dotted selection
         // adds x without reviving the excluded sibling.
-        ("report,inside,report.x", json!({"report": {"inside": 2, "x": 1}})),
+        (
+            "report,inside,report.x",
+            json!({"report": {"inside": 2, "x": 1}}),
+        ),
         ("report.topKeys.key", json!({"report": {"topKeys": []}})),
     ] {
         let selected = apply_field_selector_to_json(&response, &FieldSelector::parse(fields))

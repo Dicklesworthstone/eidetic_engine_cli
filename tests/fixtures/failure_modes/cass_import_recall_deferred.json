@@ -1,0 +1,22 @@
+{
+  "schema": "ee.failure_mode_fixture.v1",
+  "code": "cass_import_recall_deferred",
+  "introduced_by": { "bead": "bd-reality-core-convergence-1azkt.88", "epic_letter": "I" },
+  "surfaces": ["import cass", "job run cass_import"],
+  "severity": "medium",
+  "repair_present": true,
+  "trigger": {
+    "description": "A CASS session commits its source evidence but cannot finish deriving error recall or recording the matching publication job. The source and its index job stay available and later sessions continue.",
+    "setup_commands": [
+      "# The late marker and index-job failure controls in cass::import::recall_publication_tests inject this condition after the source transaction commits."
+    ],
+    "invocation": "ee import cass --workspace . --json"
+  },
+  "expected_emission": {
+    "code": "cass_import_recall_deferred",
+    "severity": "medium",
+    "message_contains": ["Error recall is incomplete", "source evidence is committed"],
+    "repair_contains": "Repeat the same ee import cass selection",
+    "repair_string": "Repeat the same ee import cass selection and inspect sessions[].recallStatus. If the failure persists, inspect the store with ee doctor --json."
+  }
+}

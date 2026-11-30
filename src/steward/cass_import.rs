@@ -602,13 +602,23 @@ fn finish_import(
             )
         }
         Ok(report) => {
-            if let Some(degradation) = report.history_degradation() {
+            let degradations = report
+                .history_degradation()
+                .into_iter()
+                .chain(report.recall_degradation())
+                .collect::<Vec<_>>();
+            if let Some(degradation) = degradations.first() {
                 details["code"] = json!(degradation.code);
-                details["degraded"] = json!([degradation.data_json()]);
+                details["degraded"] = json!(
+                    degradations
+                        .iter()
+                        .map(|item| item.data_json())
+                        .collect::<Vec<_>>()
+                );
                 return (
                     RunOutcome::Failed,
                     items,
-                    Some(degradation.message),
+                    Some(degradation.message.clone()),
                     Some(details),
                 );
             }
