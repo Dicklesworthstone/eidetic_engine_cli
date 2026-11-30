@@ -30551,8 +30551,9 @@ impl DbConnection {
     }
 
     /// Page historical write candidates newest first in a UUIDv7 time window.
-    /// Retain tombstones and superseded writes. Match the exact manual writer
-    /// stamp before paging so citations and bulk imports never occupy a slot.
+    /// Retain tombstones and superseded originals. Revisions and imported
+    /// rows may carry the same producer stamp as a manual capture. Count each
+    /// ID only when its creation audit in this store also attests that writer.
     pub(crate) fn list_write_source_candidates(
         &self,
         workspace_id: &str,
@@ -30564,7 +30565,19 @@ impl DbConnection {
     ) -> Result<Vec<StoredMemory>> {
         self.query_for(
             DbOperation::Query,
-            "SELECT id, workspace_id, level, kind, content, workflow_id, confidence, utility, importance, provenance_uri, trust_class, trust_subclass, provenance_chain_hash, provenance_chain_hash_version, provenance_verification_status, provenance_verified_at, provenance_verification_note, created_at, updated_at, tombstoned_at, valid_from, valid_to FROM memories WHERE workspace_id = ?1 AND id >= ?2 AND id <= ?3 AND id <> ?4 AND trust_subclass = ?5 ORDER BY id DESC LIMIT ?6",
+            "SELECT id, workspace_id, level, kind, content, workflow_id, confidence, utility, importance, provenance_uri, trust_class, trust_subclass, provenance_chain_hash, provenance_chain_hash_version, provenance_verification_status, provenance_verified_at, provenance_verification_note, created_at, updated_at, tombstoned_at, valid_from, valid_to FROM memories WHERE workspace_id = ?1 AND id >= ?2 AND id <= ?3 AND id <> ?4 AND trust_subclass = ?5 \
+             AND EXISTS (\
+                 SELECT 1 FROM audit_log AS creation \
+                 WHERE creation.target_type = 'memory' AND creation.target_id = memories.id \
+                   AND creation.workspace_id = ?1 AND creation.action = 'memory.create' \
+                   AND creation.actor = 'ee remember' \
+                   AND CASE WHEN json_valid(creation.details) THEN \
+                       json_extract(creation.details, '$.schema') = 'ee.audit.memory_create.v1' \
+                       AND json_extract(creation.details, '$.command') = 'ee remember' \
+                       AND json_extract(creation.details, '$.memoryId') = memories.id \
+                       AND json_extract(creation.details, '$.trustSubclass') = ?5 \
+                   ELSE 0 END\
+             ) ORDER BY id DESC LIMIT ?6",
             &[
                 Value::Text(workspace_id.to_owned()),
                 Value::Text(min_id.to_owned()),

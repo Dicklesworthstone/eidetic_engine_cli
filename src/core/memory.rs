@@ -26655,6 +26655,106 @@ mod tests {
     }
 
     #[test]
+    fn manual_write_window_requires_a_creation_receipt_for_each_memory() -> TestResult {
+        let workspace = upgrade_test_workspace()?;
+        let agent = "release-agent";
+        let content = "Retry the flaky upload step.";
+        let first = remember_as(workspace.path(), content, Some(agent))?;
+        let original_id = first.memory_id.to_string();
+        let revision = revise_memory(&ReviseMemoryOptions {
+            database_path: &first.database_path,
+            original_memory_id: &original_id,
+            content: None,
+            level: None,
+            kind: None,
+            confidence: Some(0.6),
+            tags: None,
+            provenance_uri: None,
+            reason: ReviseReason::Correction,
+            actor: Some("separate-reviewer"),
+            dry_run: false,
+        });
+        assert!(revision.persisted, "{:?}", revision.error);
+
+        let db = open_upgrade_test_db(workspace.path())?;
+        let stamp = "ee remember; agent:release-agent";
+        let mut input = remember_test_memory_input(&first.workspace_id, content);
+        input.trust_subclass = Some(stamp.to_owned());
+        let insert = || -> Result<String, String> {
+            let id = MemoryId::now().to_string();
+            db.insert_memory(&id, &input)
+                .map_err(|error| error.to_string())?;
+            Ok(id)
+        };
+        let historical = insert()?;
+        let imported = insert()?;
+        let incomplete = insert()?;
+        let mismatched = insert()?;
+        let receipt = |id: &str, producer: &str| {
+            serde_json::json!({
+                "schema": "ee.audit.memory_create.v1",
+                "command": "ee remember",
+                "memoryId": id,
+                "trustSubclass": producer,
+            })
+            .to_string()
+        };
+        // Older native receipts predate captureValidityInput. A copied
+        // subclass, an import receipt or unrelated attribution alone cannot
+        // establish a new local write by this agent.
+        for (id, actor, action, details) in [
+            (
+                &historical,
+                "ee remember",
+                "memory.create",
+                receipt(&historical, stamp),
+            ),
+            (
+                &imported,
+                "ee import jsonl",
+                "memory.import.jsonl",
+                receipt(&imported, stamp),
+            ),
+            (
+                &mismatched,
+                "ee remember",
+                "memory.create",
+                receipt(&mismatched, "ee remember; agent:other"),
+            ),
+        ] {
+            db.insert_audit(
+                &crate::db::generate_audit_id(),
+                &CreateAuditInput {
+                    workspace_id: Some(first.workspace_id.clone()),
+                    actor: Some(actor.to_owned()),
+                    action: action.to_owned(),
+                    target_type: Some("memory".to_owned()),
+                    target_id: Some(id.clone()),
+                    details: Some(details),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let rows = db
+            .list_write_source_candidates(
+                &first.workspace_id,
+                &memory_id_bound_at_ms(0, false),
+                &memory_id_bound_at_ms(u64::MAX, true),
+                None,
+                stamp,
+                64,
+            )
+            .map_err(|error| error.to_string())?;
+        let ids = rows
+            .into_iter()
+            .map(|row| row.id)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(!ids.contains(&incomplete));
+        assert_eq!(ids, [original_id, historical].into_iter().collect());
+        Ok(())
+    }
+
+    #[test]
     fn write_window_preserves_the_complete_agent_name() -> TestResult {
         let workspace = upgrade_test_workspace()?;
         let content = "Retry the flaky upload step.";
