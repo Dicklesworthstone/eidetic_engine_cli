@@ -139,7 +139,15 @@ impl ExpectedRecords {
                 return Err(mismatch("memory or link population differs"));
             }
         }
+        let simhashes: BTreeMap<_, _> = connection
+            .workspace_memory_simhashes(workspace_id, true)
+            .map_err(unreadable)?
+            .into_iter()
+            .collect();
         for expected in &self.memories {
+            if simhashes.get(&expected.id) != expected.content_simhash.as_ref() {
+                return Err(mismatch("memory dedup fingerprint differs"));
+            }
             let actual = connection
                 .get_memory(&expected.id)
                 .map_err(unreadable)?

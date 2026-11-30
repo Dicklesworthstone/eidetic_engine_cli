@@ -612,6 +612,7 @@ impl ParsedJsonlImport {
 }
 
 struct PreparedMemory {
+    content_simhash: Option<crate::db::MemoryContentSimHash>,
     id: String,
     logical_id: String,
     input: CreateMemoryInput,
@@ -1036,9 +1037,10 @@ fn import_jsonl_records_with_policy(
             }
         }
         for memory in &to_insert {
-            connection.insert_memory_with_timestamps(
+            connection.insert_memory_inner(
                 &memory.id,
                 &memory.input,
+                memory.content_simhash,
                 &memory.created_at,
                 &memory.updated_at,
                 &memory.logical_id,
@@ -2633,7 +2635,15 @@ fn prepare_memory(
         .unwrap_or_default();
     let tag_count = saturating_len(tags.len());
 
+    // Only verified recovery reconstructs source dedup participation.
+    // The archive never supplies a candidate fingerprint or changes live
+    // retrieval policy. Older backups and ordinary imports keep NULL.
+    let content_simhash = (native_trust_policy == NativeTrustPolicy::VerifiedBackupRestore
+        && memory.dedup_indexed == Some(true)
+        && validated.content.as_str() != crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT)
+        .then(|| crate::search::simhash::simhash_128(validated.content.as_str()).to_be_bytes());
     Ok(PreparedMemory {
+        content_simhash,
         id: validated.id,
         logical_id: validated.logical_id,
         created_at: normalize_imported_timestamp(&memory.created_at, TimestampClass::Row),

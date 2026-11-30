@@ -1254,6 +1254,7 @@ struct BackupExportData {
     workspace: ExportWorkspaceRecord,
     workspace_row: crate::db::StoredWorkspace,
     memories: Vec<StoredMemory>,
+    dedup_indexed: BTreeSet<String>,
     typed_fields_by_memory: BTreeMap<String, JsonValue>,
     code_anchors_by_memory: BTreeMap<String, Vec<crate::models::jsonl::ExportCodeAnchorRecord>>,
     logical_ids_by_memory: BTreeMap<String, String>,
@@ -5846,6 +5847,13 @@ fn load_export_data_in_current_snapshot(
             message: error.to_string(),
             repair: Some("ee db check --workspace .".to_owned()),
         })?;
+    // Preserve source participation without exporting any content fingerprint.
+    let dedup_indexed = connection
+        .workspace_memory_simhashes(&workspace.id, true)
+        .map_err(work_history_error)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     let mut typed_fields_by_memory = BTreeMap::new();
     let mut code_anchors_by_memory = BTreeMap::new();
     let memory_ids = memories
@@ -5983,6 +5991,7 @@ fn load_export_data_in_current_snapshot(
             .build()
             .map_err(export_build_error("build backup workspace record"))?,
         memories,
+        dedup_indexed,
         typed_fields_by_memory,
         code_anchors_by_memory,
         logical_ids_by_memory,
@@ -6036,6 +6045,7 @@ fn render_records(
                 data.attempt_families_by_memory.get(&memory.id),
             )
             .map_err(export_build_error("build backup memory record"))?;
+            record.dedup_indexed = data.dedup_indexed.contains(&memory.id).then_some(true);
             record.typed_fields = data.typed_fields_by_memory.get(&memory.id).cloned();
             record.code_anchors = data
                 .code_anchors_by_memory

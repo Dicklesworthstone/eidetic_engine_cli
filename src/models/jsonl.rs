@@ -1030,6 +1030,10 @@ pub struct ExportMemoryRecord {
     /// Unredacted full exports preserve the supplied commitment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
+    /// A verified backup can reconstruct this memory's insert-time dedup
+    /// fingerprint from its disclosed body. Old exports omit this marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_indexed: Option<bool>,
     /// Validated, kind-specific sidecar. Absent in pre-V070 exports. The
     /// optional carrier is authenticated as part of the emitted memory line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1392,6 +1396,7 @@ impl ExportMemoryRecordBuilder {
                 .filter(|content| !content.trim().is_empty())
                 .ok_or_else(|| missing_required(ExportRecordType::Memory, "content"))?,
             content_hash: self.content_hash,
+            dedup_indexed: None,
             typed_fields: self.typed_fields,
             code_anchors: Vec::new(),
             importance: self.importance,

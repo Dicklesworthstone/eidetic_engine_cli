@@ -27734,7 +27734,8 @@ impl DbConnection {
         self.insert_memory_inner(id, input, Some(content_simhash), &now, &now, id)
     }
 
-    fn insert_memory_inner(
+    /// Insert one revision with explicit history and an optional locally computed fingerprint.
+    pub(crate) fn insert_memory_inner(
         &self,
         id: &str,
         input: &CreateMemoryInput,
@@ -30714,10 +30715,27 @@ impl DbConnection {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<(String, MemoryContentSimHash)>> {
+        self.workspace_memory_simhashes(workspace_id, false)
+    }
+
+    /// Recovery includes retired revisions; normal dedup candidate lookup
+    /// always excludes them. Both paths validate the same binary encoding.
+    pub(crate) fn workspace_memory_simhashes(
+        &self,
+        workspace_id: &str,
+        include_history: bool,
+    ) -> Result<Vec<(String, MemoryContentSimHash)>> {
+        let mut sql = String::from(
+            "SELECT id, content_simhash FROM memories WHERE workspace_id = ?1 AND content_simhash IS NOT NULL",
+        );
+        if !include_history {
+            sql.push_str(" AND tombstoned_at IS NULL AND superseded_at IS NULL");
+        }
+        sql.push_str(" ORDER BY id ASC");
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT id, content_simhash FROM memories WHERE workspace_id = ?1 AND content_simhash IS NOT NULL AND tombstoned_at IS NULL AND superseded_at IS NULL ORDER BY id ASC",
-            &[Value::Text(workspace_id.to_string())],
+            &sql,
+            &[Value::Text(workspace_id.to_owned())],
         )?;
         rows.iter()
             .map(|row| {
