@@ -3164,17 +3164,28 @@ impl EffectManifest {
                 vec!["memory_links", "audit_log"],
                 "List or create explicit memory links with deterministic idempotent audits",
             ),
-            CommandEffect::durable_write(
-                "memory anchors",
-                vec![
-                    "memory_code_anchor_sources",
-                    "memory_anchors",
-                    "memory_anchor_index",
-                    "search_index_jobs",
-                    "audit_log",
-                ],
-                "List code anchors read-only, or attach validated workspace-local path/symbol metadata with an audit and derived-index job without revising memory content or provenance",
-            ),
+            {
+                let mut anchors = CommandEffect::durable_write(
+                    "memory anchors",
+                    vec![
+                        "memory_code_anchor_sources",
+                        "memory_anchors",
+                        "memory_anchor_index",
+                        "search_index_jobs",
+                        "audit_log",
+                    ],
+                    "List and attach code anchors, or revalidate existing explicit path anchors against a reviewed workspace HEAD commit",
+                );
+                anchors.mutation_contract.idempotency_key = Some(
+                    "memory and normalized anchor identities; path revalidation also binds the reviewed commit",
+                );
+                anchors.mutation_contract.dry_run_behavior = Some(
+                    "list reads current anchors; --dry-run validates selected anchors and previews attachment or revalidation",
+                );
+                anchors.mutation_contract.index_generation_effect =
+                    "a changed anchor schedules its memory for derived-index reconciliation";
+                anchors
+            },
             CommandEffect::durable_write(
                 "index backfill-anchors",
                 vec![

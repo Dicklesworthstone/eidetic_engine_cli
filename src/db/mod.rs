@@ -29006,6 +29006,119 @@ impl DbConnection {
         Ok(true)
     }
 
+    /// Revalidate one durable path at an operator-reviewed commit. The caller
+    /// owns the writer transaction, memory admission, audit and publication.
+    pub(crate) fn revalidate_bound_code_path(
+        &self,
+        workspace_id: &str,
+        observed: &StoredMemoryAnchor,
+        binding: &ExtractedAnchorSurface,
+        reviewed_commit: &str,
+        observed_at: &str,
+    ) -> Result<()> {
+        let conflict = || DbError::MalformedRow {
+            operation: DbOperation::Execute,
+            message: "The reviewed code path or its workspace changed before revalidation."
+                .to_owned(),
+        };
+        let anchor = &binding.anchor;
+        if reviewed_commit.len() != 40
+            || !reviewed_commit
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || DateTime::parse_from_rfc3339(observed_at).is_err()
+            || observed.anchor_kind != MemoryAnchorKind::Path
+            || anchor.anchor_kind != observed.anchor_kind
+            || anchor.memory_id != observed.memory_id
+            || anchor.anchor_value_hash != observed.anchor_value_hash
+            || anchor.source != MemoryAnchorSource::Explicit
+            || !crate::models::memory_anchor::code_anchor_locator_is_public(&binding.normalized_value)
+        {
+            return Err(conflict());
+        }
+
+        // This reader verifies the locator's normalization and hash and keeps
+        // the durable provenance independent of the canonical capture source.
+        let memory_id = observed.memory_id.as_str();
+        let (_, bound_at, _) = self
+            .code_anchor_sources_for_memories(&[memory_id])?
+            .remove(memory_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(surface, _, canonical)| *canonical && surface == binding)
+            .ok_or_else(conflict)?;
+        let generation = self
+            .get_workspace_generation(workspace_id)?
+            .and_then(|value| i64::try_from(value).ok())
+            .ok_or_else(conflict)?;
+        let next = generation
+            .max(observed.generation)
+            .checked_add(1)
+            .ok_or_else(conflict)?;
+        let provenance = format!("git-sha://{reviewed_commit}");
+        let id = Value::Text(observed.memory_id.clone());
+        let hash = Value::Text(observed.anchor_value_hash.clone());
+        let workspace = Value::Text(workspace_id.to_owned());
+        let path = Value::Text(binding.normalized_value.clone());
+        let time = Value::Text(observed_at.to_owned());
+        let commit = Value::Text(provenance.clone());
+
+        let updated = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE memory_anchors SET freshness_state = 'current', provenance = ?1, generation = ?2, updated_at = ?3 WHERE memory_id = ?4 AND anchor_kind = 'path' AND anchor_value_hash = ?5 AND redacted_anchor_value = ?6 AND confidence = ?7 AND source = ?8 AND provenance = ?9 AND captured_span_hash = ?10 AND freshness_state = ?11 AND generation = ?12 AND created_at = ?13 AND updated_at = ?14 AND EXISTS (SELECT 1 FROM memories m WHERE m.id = ?4 AND m.workspace_id = ?15 AND m.tombstoned_at IS NULL AND m.superseded_at IS NULL)",
+            &[commit.clone(), Value::BigInt(next), time.clone(), id.clone(), hash.clone(),
+              Value::Text(observed.redacted_anchor_value.clone()), Value::Float(observed.confidence),
+              Value::Text(observed.source.as_str().to_owned()), Value::Text(observed.provenance.clone()),
+              Value::Text(observed.captured_span_hash.clone()), Value::Text(observed.freshness_state.as_str().to_owned()),
+              Value::BigInt(observed.generation), Value::Text(observed.created_at.clone()),
+              Value::Text(observed.updated_at.clone()), workspace.clone()],
+        )?;
+        if updated != 1 {
+            return Err(conflict());
+        }
+        let rebound = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE memory_code_anchor_sources SET provenance = ?1 WHERE memory_id = ?2 AND anchor_kind = 'path' AND anchor_value_hash = ?3 AND normalized_value = ?4 AND source = 'explicit' AND provenance = ?5 AND created_at = ?6",
+            &[commit.clone(), id.clone(), hash.clone(), path.clone(), Value::Text(anchor.provenance.clone()), Value::Text(bound_at.clone())],
+        )?;
+        if rebound != 1 {
+            return Err(conflict());
+        }
+        let advanced = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE workspace_generations SET generation = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND generation = ?4",
+            &[Value::BigInt(next), time.clone(), workspace.clone(), Value::BigInt(generation)],
+        )?;
+        if advanced != 1 {
+            return Err(conflict());
+        }
+        self.execute_for(
+            DbOperation::Execute,
+            "INSERT INTO memory_anchor_index (workspace_id, memory_id, anchor_kind, anchor_value_hash, normalized_path, symbol, freshness_state, generation, created_at, updated_at) VALUES (?1, ?2, 'path', ?3, ?4, NULL, 'current', ?5, ?6, ?6) ON CONFLICT(memory_id, anchor_kind, anchor_value_hash) DO UPDATE SET workspace_id = excluded.workspace_id, normalized_path = excluded.normalized_path, symbol = NULL, freshness_state = excluded.freshness_state, generation = excluded.generation, updated_at = excluded.updated_at",
+            &[workspace.clone(), id.clone(), hash.clone(), path.clone(), Value::BigInt(next), time.clone()],
+        )?;
+
+        // Verify all authoritative bytes and their exact projection after the
+        // last write. A trigger or partial repair cannot release a stale path.
+        let expected = StoredMemoryAnchor {
+            provenance,
+            freshness_state: MemoryAnchorFreshnessState::Current,
+            generation: next,
+            updated_at: observed_at.to_owned(),
+            ..observed.clone()
+        };
+        if !self.list_memory_anchors(memory_id)?.contains(&expected)
+            || self.query_for(
+                DbOperation::Query,
+                "SELECT 1 FROM memory_code_anchor_sources s JOIN memory_anchor_index i ON i.memory_id = s.memory_id AND i.anchor_kind = s.anchor_kind AND i.anchor_value_hash = s.anchor_value_hash JOIN workspace_generations g ON g.workspace_id = i.workspace_id JOIN memories m ON m.id = s.memory_id AND m.workspace_id = i.workspace_id WHERE s.memory_id = ?1 AND s.anchor_kind = 'path' AND s.anchor_value_hash = ?2 AND s.normalized_value = ?3 AND s.source = 'explicit' AND s.provenance = ?4 AND s.created_at = ?5 AND i.workspace_id = ?6 AND i.normalized_path = ?3 AND i.symbol IS NULL AND i.freshness_state = 'current' AND i.generation = ?7 AND i.updated_at = ?8 AND g.generation = ?7 AND g.updated_at = ?8 AND m.tombstoned_at IS NULL AND m.superseded_at IS NULL",
+                &[id, hash, path, commit, Value::Text(bound_at), workspace, Value::BigInt(next), time],
+            )?.is_empty()
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
     /// Apply authenticated backup state to an already imported explicit code
     /// binding. The recovery caller validates the carrier and exact identities.
     /// Unlike ordinary upsert, this retains historical generations and clocks;
@@ -46785,6 +46898,66 @@ mod code_anchor_recovery_tests {
             .unwrap();
         let memory = db.get_memory(MEMORY).unwrap().unwrap();
         (db, memory)
+    }
+
+    #[test]
+    fn revalidating_a_bound_path_moves_only_its_baseline_and_projection() {
+        let (db, _) = fixture();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let reviewed_at = "2026-11-30T12:34:56Z";
+        let path = || {
+            db.list_memory_code_anchor_sources(MEMORY)
+                .unwrap()
+                .into_iter()
+                .find(|source| source.normalized_value == "src/manual.rs")
+                .unwrap()
+        };
+        let binding = path();
+        let old = db.list_memory_anchors(MEMORY).unwrap();
+        let captured = old.iter().find(|a| a.anchor_value_hash == binding.anchor.anchor_value_hash).unwrap();
+        db.with_transaction(|| db.degrade_memory_anchor_freshness(WORKSPACE, captured, MemoryAnchorFreshnessState::Stale)).unwrap();
+        let observed = db.list_memory_anchors(MEMORY).unwrap().into_iter()
+            .find(|a| a.anchor_value_hash == captured.anchor_value_hash).unwrap();
+        let binding = path();
+        let before = db.logical_table_digests().unwrap();
+        let revalidate = |workspace: &str, observation: &StoredMemoryAnchor, binding: &ExtractedAnchorSurface, commit: &str| {
+            db.with_transaction(|| {
+                db.revalidate_bound_code_path(workspace, observation, binding, commit, reviewed_at)
+            })
+        };
+        for invalid in ["abcdef0", "git-sha://0123456789abcdef0123456789abcdef01234567", "ABCDEF6789abcdef0123456789abcdef01234567"] {
+            assert!(revalidate(WORKSPACE, &observed, &binding, invalid).is_err());
+        }
+        let mut stale_binding = binding.clone();
+        stale_binding.anchor.provenance = "another-capture".to_owned();
+        assert!(revalidate(WORKSPACE, &observed, &stale_binding, commit).is_err());
+        assert!(revalidate("another-workspace", &observed, &binding, commit).is_err());
+        assert!(revalidate(WORKSPACE, captured, &binding, commit).is_err());
+        assert_eq!(db.logical_table_digests().unwrap(), before);
+
+        db.execute_raw("CREATE TRIGGER change_reviewed_path AFTER UPDATE ON workspace_generations BEGIN UPDATE memory_code_anchor_sources SET provenance = 'changed-after-review' WHERE normalized_value = 'src/manual.rs'; END").unwrap();
+        assert!(revalidate(WORKSPACE, &observed, &binding, commit).is_err());
+        assert_eq!(db.logical_table_digests().unwrap(), before);
+        db.execute_raw("DROP TRIGGER change_reviewed_path").unwrap();
+
+        let before_generation = db.get_workspace_generation(WORKSPACE).unwrap().unwrap();
+        revalidate(WORKSPACE, &observed, &binding, commit).unwrap();
+        let generation = db.get_workspace_generation(WORKSPACE).unwrap().unwrap();
+        assert_eq!(generation, before_generation + 1);
+        let current = db.list_memory_anchors(MEMORY).unwrap();
+        let mut expected = observed.clone();
+        expected.generation = i64::try_from(generation).unwrap();
+        expected.provenance = format!("git-sha://{commit}");
+        expected.freshness_state = MemoryAnchorFreshnessState::Current;
+        expected.updated_at = reviewed_at.to_owned();
+        assert!(current.contains(&expected));
+        assert_eq!(current.len(), old.len());
+        assert!(old.iter().filter(|a| a.anchor_value_hash != captured.anchor_value_hash).all(|a| current.contains(a)));
+        assert_eq!(path().anchor.provenance, expected.provenance);
+        assert_eq!(db.memory_anchor_index_generation(WORKSPACE).unwrap(), Some(expected.generation));
+        let complete = db.logical_table_digests().unwrap();
+        assert!(revalidate(WORKSPACE, &observed, &binding, commit).is_err());
+        assert_eq!(db.logical_table_digests().unwrap(), complete);
     }
 
     #[test]

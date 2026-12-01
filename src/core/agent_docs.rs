@@ -542,7 +542,7 @@ pub const CONTRACTS: &[ContractEntry] = &[
     ContractEntry {
         name: "memory_anchors",
         schema: MEMORY_ANCHORS_SCHEMA_V1,
-        description: "Redaction-safe code-anchor listing, preview, and additive attachment preserving the existing memory's content and source provenance",
+        description: "Redaction-safe code-anchor listing, attachment, and commit-bound revalidation of explicitly attached paths",
         stability: "stable",
     },
     ContractEntry {
@@ -1251,7 +1251,7 @@ pub const AGENT_DOC_RECIPES: &[AgentDocsRecipeEntry] = &[
     AgentDocsRecipeEntry {
         id: "attach-code-anchors",
         title: "Attach code anchors without revising a memory",
-        description: "Preview validated additive anchors, then remove --dry-run to apply. Omit --path and --symbol to list existing code anchors. Content and source provenance remain unchanged.",
+        description: "Preview validated additive anchors, then remove --dry-run to apply. Omit --path and --symbol to list existing code anchors. To revalidate reviewed path anchors, use --path and --revalidate-at with the full current workspace HEAD commit ID.",
         category: "memory",
         command: "ee memory anchors <memory-id> --path src/db/mod.rs --symbol DbConnection::open_memory --dry-run --workspace . --json",
         jq: r#".data | {memoryId, status, dryRun, persisted, changed, addedAnchorCount, anchors, auditId, indexJobId}"#,

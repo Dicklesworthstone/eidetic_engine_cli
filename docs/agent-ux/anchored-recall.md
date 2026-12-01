@@ -108,9 +108,10 @@ are exact, case-sensitive names; a trailing `()` is normalized away. File
 existence is not proof of an anchor's meaning: the caller supplies the
 relationship, and attachment does not read or index source-file contents.
 
-Reports use `ee.memory.anchors.v1` under `data`. `status` is `listed`,
-`would_attach`, `attached`, or `unchanged`; `dryRun`, `persisted`, `changed`,
-and `addedAnchorCount` describe the result. `anchors[]` always contains typed
+Reports use `ee.memory.anchors.v1` under `data`. Listing returns `listed`.
+Attachment returns `would_attach`, `attached`, or `unchanged`. Revalidation
+returns `would_revalidate`, `revalidated`, or `unchanged`. The report includes
+`dryRun`, `persisted`, `changed`, and `addedAnchorCount`. `anchors[]` always contains typed
 hashes and redacted display values. Its optional `locator` field shows the
 exact normalized path or symbol when the same public redaction screen used
 by recall admits it, so a preview identifies the relationship being added.
@@ -118,6 +119,35 @@ The human renderer shows this locator too. Unsafe or unavailable locators
 are omitted rather than replaced with a misleading path; their hashes remain
 available. Raw memory bodies and source provenance are not included.
 `auditId` and `indexJobId` identify the durable operation when one was needed.
+
+## Revalidate a Reviewed Path
+
+When a path anchor drifts, read the existing memory and review the current
+committed file to confirm that the memory still applies. From the workspace
+Git root, capture the full commit ID and inspect the exact version being
+attested. Here `$memory_id` identifies the memory reviewed above.
+
+```bash
+commit=$(git rev-parse --verify 'HEAD^{commit}') &&
+  git show "${commit}:src/db/mod.rs" &&
+  ee memory anchors "$memory_id" --path src/db/mod.rs --revalidate-at "$commit" \
+    --actor reviewer --dry-run --workspace . --json
+```
+
+After reviewing the preview, apply the same commit and paths.
+
+```bash
+ee memory anchors "$memory_id" --path src/db/mod.rs --revalidate-at "$commit" \
+  --actor reviewer --workspace . --json
+```
+
+Supply the full lowercase 40-character SHA-1 of the current workspace HEAD.
+Each selected path must be public, explicitly attached to this live eligible
+memory, and match its committed bytes on disk. Repeat `--path` for files
+reviewed at the same commit. Symbol selectors are ineligible. Revalidation
+updates freshness and its Git baseline while preserving the immutable memory
+body. A persisted change returns its `auditId` and `indexJobId`.
+`addedAnchorCount` is zero because each selected anchor already exists.
 
 ## Preview and Backfill Existing Memories
 

@@ -2663,24 +2663,85 @@ pub(crate) fn capture_verified_path_anchor_provenance(
     workspace_path: &Path,
     surfaces: &mut [ExtractedAnchorSurface],
 ) {
+    let _ = verified_path_captures(workspace_path, surfaces);
+}
+
+/// The committed blobs are immutable. Keep their hashes so a writer can
+/// check the worktree again without rereading every object from Git.
+pub(crate) struct VerifiedPathCaptures {
+    head: String,
+    hashes: BTreeMap<String, String>,
+}
+
+impl VerifiedPathCaptures {
+    pub(crate) fn covers(&self, commit: &str, paths: &[ExtractedAnchorSurface]) -> bool {
+        self.head == commit && !paths.is_empty() && paths.iter().all(|path| {
+            path.anchor.anchor_kind == MemoryAnchorKind::Path
+                && self.hashes.contains_key(&path.normalized_value)
+        })
+    }
+
+    pub(crate) fn still_current(&self, root: &Path) -> bool {
+        let paths_match = self.hashes.iter().all(|(path, hash)| {
+            let source = root.join(path);
+            crate::models::memory_anchor::normalize_code_anchor_value(
+                MemoryAnchorKind::Path, path, Some(root),
+            ).as_deref() == Some(path.as_str())
+                && fs::symlink_metadata(&source).is_ok_and(|m| {
+                    m.is_file() && m.len() <= FRESHNESS_SWEEP_MAX_SOURCE_BYTES
+                })
+                && fs::File::open(&source).ok().and_then(|file| {
+                    source_content_hash(file.take(FRESHNESS_SWEEP_MAX_SOURCE_BYTES + 1))
+                }).as_ref() == Some(hash)
+        });
+        paths_match
+            && capture_head(&GitDriftProbe::for_maintenance(root)).as_deref()
+                == Some(self.head.as_str())
+    }
+}
+
+fn capture_head(probe: &GitDriftProbe) -> Option<String> {
+    let output = probe.git_output(&["rev-parse", "--verify", "HEAD"])?;
+    let id = output.trim_end();
+    (id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_owned())
+}
+
+pub(crate) fn verified_path_captures(
+    workspace_path: &Path,
+    surfaces: &mut [ExtractedAnchorSurface],
+) -> Option<VerifiedPathCaptures> {
     if surfaces.len() > FRESHNESS_SWEEP_MAX_ANCHORS_PER_MEMORY
         || !surfaces.iter().any(|surface| {
             surface.anchor.anchor_kind == MemoryAnchorKind::Path
                 && surface.anchor.source == MemoryAnchorSource::Explicit
         })
     {
-        return;
+        return None;
     }
     let git = GitDriftProbe::for_maintenance(workspace_path);
-    let Some(head) = git.current_commit() else {
-        return;
-    };
+    // A capture must bind the full object name. Do not truncate an unsupported
+    // repository hash format into a plausible SHA-1 prefix.
+    let head = capture_head(&git)?;
     let verified = surfaces
         .iter()
         .enumerate()
         .filter_map(|(index, surface)| {
             if surface.anchor.anchor_kind != MemoryAnchorKind::Path
                 || surface.anchor.source != MemoryAnchorSource::Explicit
+            {
+                return None;
+            }
+            let path = surface.normalized_value.as_str();
+            // A symlink's Git blob contains its target name, not the bytes an
+            // operator reviewed. Require a regular file in both projections.
+            if !fs::symlink_metadata(workspace_path.join(path)).is_ok_and(|m| m.is_file()) {
+                return None;
+            }
+            let entry = git.git_output_bytes(&[
+                "--literal-pathspecs", "ls-tree", "-z", &head, "--", path,
+            ])?;
+            if !(entry.starts_with(b"100644 blob ") || entry.starts_with(b"100755 blob "))
+                || entry.iter().filter(|&&b| b == 0).count() != 1
             {
                 return None;
             }
@@ -2694,18 +2755,20 @@ pub(crate) fn capture_verified_path_anchor_provenance(
             (observed.status == MemoryDriftStatus::Current).then_some(index)
         })
         .collect::<Vec<_>>();
-    // The first probe caches HEAD. A fresh probe must agree after all reads,
-    // otherwise a branch change invalidates the entire candidate batch.
-    if GitDriftProbe::for_maintenance(workspace_path)
-        .current_commit()
-        .as_deref()
+    // Read HEAD again after the files. A branch change invalidates the batch.
+    if capture_head(&GitDriftProbe::for_maintenance(workspace_path)).as_deref()
         != Some(head.as_str())
     {
-        return;
+        return None;
     }
+    let mut hashes = BTreeMap::new();
     for index in verified {
-        surfaces[index].anchor.provenance = format!("git-sha://{head}");
+        let surface = &mut surfaces[index];
+        let hash = git.captured_blob_hash(&head, &surface.normalized_value)?;
+        surface.anchor.provenance = format!("git-sha://{head}");
+        hashes.insert(surface.normalized_value.clone(), hash);
     }
+    Some(VerifiedPathCaptures { head, hashes })
 }
 
 fn observe_path_anchor_freshness_with_limit(
@@ -5465,6 +5528,93 @@ mod tests {
         assert!(changed.anchors.iter().any(|anchor| {
             anchor.anchor_value_hash != hash && anchor.freshness == "fresh" && !anchor.stale_anchor
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn path_review_proof_rechecks_all_bytes_and_the_commit() -> Result<(), String> {
+        let f = FreshnessSweepFixture::new()?;
+        let memory = crate::testing::mem("review-proof");
+        let mut paths = ["src/a.rs", "src/b.rs"].into_iter()
+            .map(|path| crate::models::CreateMemoryAnchorInput::from_code_surface(
+                &memory, MemoryAnchorKind::Path, path, &f.root, "memory.anchors",
+            ).ok_or("invalid test path"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let proof = verified_path_captures(&f.root, &mut paths).ok_or("missing path proof")?;
+        assert!(proof.covers(&f.captured, &paths) && proof.still_current(&f.root));
+        fs::write(f.root.join("src/b.rs"), "changed after observation").map_err(|e| e.to_string())?;
+        assert!(!proof.still_current(&f.root));
+        run_memory_drift_git(&f.root, &["restore", "--worktree", "--", "src/b.rs"])?;
+        assert!(proof.still_current(&f.root));
+        run_memory_drift_git(&f.root, &[
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "advance HEAD",
+        ])?;
+        assert!(!proof.still_current(&f.root));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_review_rebinds_only_selected_committed_paths() -> Result<(), String> {
+        use crate::core::anchors::{AttachAnchorsOptions, revalidate_anchor_paths};
+
+        let f = FreshnessSweepFixture::new()?;
+        let memory = f.attach_explicit("review-current-path", &["src/a.rs", "src/b.rs"])?;
+        let a = String::from("src/a.rs");
+        let b = String::from("src/b.rs");
+        fs::write(f.root.join(&a), "changed A\n").map_err(|e| e.to_string())?;
+        fs::write(f.root.join(&b), "changed B\n").map_err(|e| e.to_string())?;
+        run_memory_drift_git(&f.root, &["add", "src"])?;
+        run_memory_drift_git(&f.root, &["-c", "commit.gpgsign=false", "commit", "-qm", "review"])?;
+        let head = GitDriftProbe::new(&f.root).current_commit().ok_or("missing reviewed HEAD")?;
+        assert_eq!(f.report(true, 10)?["appliedTransitionCount"], 2);
+        let review = |commit: &str, paths: &[String], dry_run| {
+            revalidate_anchor_paths(&AttachAnchorsOptions {
+                workspace_path: &f.root, database_path: &f.database, memory_id: &memory,
+                paths, symbols: &[], dry_run, actor: Some("reviewer"),
+            }, commit)
+        };
+        let snapshot = || {
+            DbConnection::open_file_read_only(&f.database)
+                .and_then(|db| db.logical_table_digests())
+                .map_err(|e| e.to_string())
+        };
+        let before = snapshot()?;
+        let one = std::slice::from_ref(&a);
+        assert!(review(&f.captured, one, false).is_err());
+        assert!(review(&head[..7], one, false).is_err());
+        assert!(review(&head, &[a.clone(), "src/c.rs".to_owned()], false).is_err());
+        fs::write(f.root.join(&b), "unstaged B\n").map_err(|e| e.to_string())?;
+        assert!(review(&head, &[a.clone(), b.clone()], false).is_err());
+        assert_eq!(review(&head, one, true).map_err(|e| e.to_string())?.status, "would_revalidate");
+        assert_eq!(snapshot()?, before);
+
+        // A late write from an audit trigger cannot publish a success receipt
+        // for a baseline that no longer matches the reviewed files.
+        let writer = DbConnection::open_file(&f.database).map_err(|e| e.to_string())?;
+        writer.execute_raw(
+            "CREATE TRIGGER fixture_change_review AFTER INSERT ON audit_log WHEN NEW.action = 'memory.anchors.revalidate' BEGIN UPDATE memory_code_anchor_sources SET provenance = 'memory.anchors' WHERE memory_id = NEW.target_id; END"
+        ).map_err(|e| e.to_string())?;
+        let before_failed_review = snapshot()?;
+        assert!(review(&head, one, false).is_err());
+        assert_eq!(snapshot()?, before_failed_review);
+        writer.execute_raw("DROP TRIGGER fixture_change_review").map_err(|e| e.to_string())?;
+        writer.close().map_err(|e| e.to_string())?;
+
+        let applied = review(&head, one, false).map_err(|e| e.to_string())?;
+        assert_eq!(applied.status, "revalidated");
+        assert_eq!(applied.added_anchor_count, 0);
+        assert!(applied.persisted && applied.audit_id.is_some() && applied.index_job_id.is_some());
+        let after = snapshot()?;
+        assert_eq!(review(&head, one, false).map_err(|e| e.to_string())?.status, "unchanged");
+        assert_eq!(snapshot()?, after);
+        let db = DbConnection::open_file_read_only(&f.database).map_err(|e| e.to_string())?;
+        let sources = db.list_memory_code_anchor_sources(&memory).map_err(|e| e.to_string())?;
+        let reviewed = sources.iter().find(|s| s.normalized_value == a).ok_or("reviewed path")?;
+        let untouched = sources.iter().find(|s| s.normalized_value == b).ok_or("sibling path")?;
+        assert_eq!(reviewed.anchor.provenance, format!("git-sha://{head}"));
+        assert_eq!(reviewed.anchor.freshness_state, MemoryAnchorFreshnessState::Current);
+        assert_eq!(untouched.anchor.provenance, format!("git-sha://{}", f.captured));
+        assert_eq!(untouched.anchor.freshness_state, MemoryAnchorFreshnessState::Stale);
         Ok(())
     }
 

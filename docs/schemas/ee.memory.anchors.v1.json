@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://eidetic-engine/schemas/ee.memory.anchors.v1.json",
   "title": "ee.memory.anchors.v1",
-  "description": "Redaction-safe listing, preview, or additive attachment of validated path and symbol anchors to an existing memory. Carried under ee.response.v2 data; memory content and source provenance remain unchanged.",
+  "description": "Lists and attaches code anchors and revalidates explicitly attached paths at a reviewed workspace commit. Returned under ee.response.v2 data.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -16,7 +16,7 @@
     "workspaceId": { "type": "string" },
     "status": {
       "type": "string",
-      "enum": ["listed", "would_attach", "attached", "unchanged"]
+      "enum": ["listed", "would_attach", "attached", "would_revalidate", "revalidated", "unchanged"]
     },
     "dryRun": { "type": "boolean" },
     "persisted": { "type": "boolean" },

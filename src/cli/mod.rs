@@ -12828,7 +12828,7 @@ pub struct ReviewWorkspaceArgs {
 
 #[derive(Clone, Debug, PartialEq, Subcommand)]
 pub enum MemoryCommand {
-    /// List or attach path/symbol anchors without revising the memory.
+    /// List or attach code anchors, or revalidate existing path anchors at a reviewed commit.
     Anchors(MemoryAnchorsArgs),
     /// Expire a memory by writing an audited tombstone.
     Expire(MemoryExpireArgs),
@@ -12866,7 +12866,7 @@ pub struct MemoryAnchorsArgs {
     #[arg(value_name = "MEMORY_ID")]
     pub memory_id: String,
 
-    /// Attach a workspace-relative code path. Repeat to attach multiple paths.
+    /// Workspace-relative path to attach or revalidate. Repeat for multiple paths.
     #[arg(long, value_name = "PATH", action = ArgAction::Append)]
     pub path: Vec<String>,
 
@@ -12874,7 +12874,16 @@ pub struct MemoryAnchorsArgs {
     #[arg(long, value_name = "SYMBOL", action = ArgAction::Append)]
     pub symbol: Vec<String>,
 
-    /// Validate and preview the attachment without changing durable state.
+    /// Revalidate the selected existing path anchors against this full workspace HEAD commit ID.
+    #[arg(
+        long,
+        value_name = "FULL_GIT_SHA",
+        requires = "path",
+        conflicts_with = "symbol"
+    )]
+    pub revalidate_at: Option<String>,
+
+    /// Preview the attachment or revalidation without writing.
     #[arg(long, action = ArgAction::SetTrue)]
     pub dry_run: bool,
 
@@ -41725,7 +41734,7 @@ where
     W: Write,
     E: Write,
 {
-    use crate::core::anchors::{AttachAnchorsOptions, attach_anchors};
+    use crate::core::anchors::{AttachAnchorsOptions, attach_anchors, revalidate_anchor_paths};
 
     let MemoryStoreTarget {
         workspace,
@@ -41734,7 +41743,7 @@ where
         Ok(target) => target,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
-    let report = match attach_anchors(&AttachAnchorsOptions {
+    let options = AttachAnchorsOptions {
         workspace_path: &workspace,
         database_path: &database_path,
         memory_id: &args.memory_id,
@@ -41742,7 +41751,12 @@ where
         symbols: &args.symbol,
         dry_run: args.dry_run,
         actor: args.actor.as_deref(),
-    }) {
+    };
+    let result = match args.revalidate_at.as_deref() {
+        Some(commit) => revalidate_anchor_paths(&options, commit),
+        None => attach_anchors(&options),
+    };
+    let report = match result {
         Ok(report) => report,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
@@ -41750,9 +41764,14 @@ where
     match cli.renderer() {
         output::Renderer::Human | output::Renderer::Markdown => {
             let mut text = format!(
-                "memory anchors: {}\nmemory: {}\nnew anchors: {}\n",
-                report.status, report.memory_id, report.added_anchor_count,
+                "memory anchors: {}\nmemory: {}\n",
+                report.status, report.memory_id
             );
+            if let Some(commit) = &args.revalidate_at {
+                text.push_str(&format!("reviewed commit: {commit}\n"));
+            } else {
+                text.push_str(&format!("new anchors: {}\n", report.added_anchor_count));
+            }
             for anchor in &report.anchors {
                 text.push_str(&format!(
                     "  {} {} ({})\n",
@@ -78223,6 +78242,52 @@ mod tests {
             "stderr output exceeded",
             "oversized stderr error",
         )
+    }
+
+    #[test]
+    fn memory_anchor_revalidation_requires_paths_and_excludes_symbols() -> TestResult {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let base = ["ee", "memory", "anchors", "mem_00000000000000000000000041"];
+        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra).copied());
+        let cli = parse(&[
+            "--path",
+            "src/db.rs",
+            "--path",
+            "src/lib.rs",
+            "--revalidate-at",
+            commit,
+            "--dry-run",
+            "--actor",
+            "reviewer",
+        ])
+        .map_err(|error| error.to_string())?;
+        let Some(super::Command::Memory(super::MemoryCommand::Anchors(args))) = cli.command else {
+            return Err("expected memory anchors".to_owned());
+        };
+        assert_eq!(args.path, ["src/db.rs", "src/lib.rs"]);
+        assert_eq!(args.revalidate_at.as_deref(), Some(commit));
+        assert!(args.dry_run);
+        assert_eq!(args.actor.as_deref(), Some("reviewer"));
+        assert_eq!(
+            parse(&["--revalidate-at", commit])
+                .expect_err("path required")
+                .kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+        );
+        assert_eq!(
+            parse(&[
+                "--path",
+                "src/db.rs",
+                "--symbol",
+                "open",
+                "--revalidate-at",
+                commit,
+            ])
+            .expect_err("symbols cannot be revalidated")
+            .kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+        );
+        Ok(())
     }
 
     #[test]
