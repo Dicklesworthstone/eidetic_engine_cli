@@ -125,6 +125,24 @@ pub struct AnchorAttachReport {
     pub added_anchor_count: usize,
     pub audit_id: Option<String>,
     pub index_job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revalidation: Option<AnchorRevalidationReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorRevalidationReport {
+    pub reviewed_commit: String,
+    pub paths: Vec<RevalidatedPath>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevalidatedPath {
+    pub anchor_value_hash: String,
+    pub previous_state: &'static str,
+    pub previous_commit: Option<String>,
+    pub changed: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -407,6 +425,7 @@ fn plan(
         added_anchor_count: added,
         audit_id: None,
         index_job_id: None,
+        revalidation: None,
     })
 }
 
@@ -525,6 +544,12 @@ fn reviewed_path_states(
     }).collect())
 }
 
+fn recorded_git_commit(provenance: &str) -> Option<&str> {
+    provenance
+        .strip_prefix("git-sha://")
+        .filter(|id| id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 /// Record an operator's review of existing, explicitly bound files at one
 /// exact commit. Freshness sweeps and ordinary reattachment never call this.
 pub fn revalidate_anchor_paths(
@@ -559,18 +584,31 @@ pub fn revalidate_anchor_paths(
     })?;
     db.close().map_err(storage)?;
 
-    // The immutable commit is the authority. Verify before the writer lock so
-    // reading file bytes and Git objects cannot block unrelated DB writers.
+    // Read the committed blobs before taking the writer lock. The final
+    // check compares the worktree with these saved hashes and verifies HEAD.
     let capture = super::memory_drift::verified_path_captures(options.workspace_path, &mut paths)
         .filter(|capture| capture.covers(reviewed_commit, &paths))
         .ok_or_else(|| usage("Every reviewed path must match its tracked bytes at the supplied, current Git HEAD."))?;
     let at = chrono::Utc::now().to_rfc3339();
     let provenance = format!("git-sha://{reviewed_commit}");
-    let changed: Vec<_> = observed.iter().filter(|(row, binding)| {
-        row.freshness_state != MemoryAnchorFreshnessState::Current
-            || binding.anchor.provenance != provenance
-            || row.provenance != provenance
-    }).collect();
+    let reviewed_paths: Vec<_> = observed
+        .iter()
+        .map(|(row, binding)| RevalidatedPath {
+            anchor_value_hash: row.anchor_value_hash.clone(),
+            previous_state: row.freshness_state.as_str(),
+            previous_commit: recorded_git_commit(&binding.anchor.provenance).map(str::to_owned),
+            changed: row.freshness_state != MemoryAnchorFreshnessState::Current
+                || binding.anchor.provenance != provenance
+                || row.provenance != provenance,
+        })
+        .collect();
+    // The preview and the transaction select the same rows. Keep the original
+    // state and capture in the receipt even after a successful commit.
+    let changed: Vec<_> = observed
+        .iter()
+        .zip(&reviewed_paths)
+        .filter_map(|(observation, path)| path.changed.then_some(observation))
+        .collect();
     let mut report = AnchorAttachReport {
         schema: MEMORY_ANCHORS_SCHEMA_V1,
         version: env!("CARGO_PKG_VERSION"),
@@ -584,6 +622,10 @@ pub fn revalidate_anchor_paths(
         added_anchor_count: 0,
         audit_id: None,
         index_job_id: None,
+        revalidation: Some(AnchorRevalidationReport {
+            reviewed_commit: reviewed_commit.to_owned(),
+            paths: reviewed_paths,
+        }),
     };
     if options.dry_run || changed.is_empty() {
         return Ok(report);
@@ -622,8 +664,7 @@ pub fn revalidate_anchor_paths(
                 detected_at: at.clone(),
             };
             let transition_id = db.insert_memory_freshness_transition_audit(&workspace, actor, &transition)?;
-            let old_commit = binding.anchor.provenance.strip_prefix("git-sha://")
-                .filter(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+            let old_commit = recorded_git_commit(&binding.anchor.provenance);
             previous.push(serde_json::json!({
                 "anchorValueHash": row.anchor_value_hash,
                 "previousCommit": old_commit,
@@ -738,6 +779,7 @@ pub fn attach_anchors(
                 added_anchor_count: 0,
                 audit_id: None,
                 index_job_id: None,
+                revalidation: None,
             };
             return Ok((workspace, memory, report));
         }

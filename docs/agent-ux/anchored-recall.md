@@ -123,13 +123,14 @@ available. Raw memory bodies and source provenance are not included.
 ## Revalidate a Reviewed Path
 
 When a path anchor drifts, read the existing memory and review the current
-committed file to confirm that the memory still applies. From the workspace
-Git root, capture the full commit ID and inspect the exact version being
-attested. Here `$memory_id` identifies the memory reviewed above.
+committed file to confirm that the memory still applies. Run the commands
+from the EE workspace directory. The `:./` prefix resolves the committed path
+from that directory even when the workspace is nested inside a larger Git
+repository. Here `$memory_id` identifies the memory reviewed above.
 
 ```bash
 commit=$(git rev-parse --verify 'HEAD^{commit}') &&
-  git show "${commit}:src/db/mod.rs" &&
+  git show "${commit}:./src/db/mod.rs" &&
   ee memory anchors "$memory_id" --path src/db/mod.rs --revalidate-at "$commit" \
     --actor reviewer --dry-run --workspace . --json
 ```
@@ -148,6 +149,16 @@ reviewed at the same commit. Symbol selectors are ineligible. Revalidation
 updates freshness and its Git baseline while preserving the immutable memory
 body. A persisted change returns its `auditId` and `indexJobId`.
 `addedAnchorCount` is zero because each selected anchor already exists.
+
+The preview, apply, and unchanged responses all echo the verified commit in
+`data.revalidation.reviewedCommit`. For each selected path,
+`data.revalidation.paths[]` records the prior canonical freshness state,
+the prior explicit binding's commit (`null` if unavailable), and whether the
+path needs an update. On apply, these fields describe the state before the
+transaction. For example, a stale path in a mixed batch can report
+`changed: true` alongside an already-current path with `changed: false`.
+Match each `anchorValueHash` to `data.anchors[].anchorValueHash` for its public
+locator. The human output shows the same decision and prior capture per path.
 
 ## Preview and Backfill Existing Memories
 

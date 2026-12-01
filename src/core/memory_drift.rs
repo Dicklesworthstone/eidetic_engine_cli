@@ -5615,6 +5615,33 @@ mod tests {
         assert_eq!(reviewed.anchor.freshness_state, MemoryAnchorFreshnessState::Current);
         assert_eq!(untouched.anchor.provenance, format!("git-sha://{}", f.captured));
         assert_eq!(untouched.anchor.freshness_state, MemoryAnchorFreshnessState::Stale);
+        let a_hash = reviewed.anchor.anchor_value_hash.clone();
+        let b_hash = untouched.anchor.anchor_value_hash.clone();
+        db.close().map_err(|e| e.to_string())?;
+
+        // Only B needs a new baseline. The two-path preview and applied
+        // receipt must describe the same change, in either selector order.
+        run_memory_drift_git(&f.root, &["restore", "--worktree", "--", "src/b.rs"])?;
+        let both = [b.clone(), a.clone()];
+        let preview = review(&head, &both, true).map_err(|e| e.to_string())?;
+        let projected = serde_json::to_value(&preview).map_err(|e| e.to_string())?;
+        let evidence = &projected["revalidation"];
+        assert_eq!(evidence["reviewedCommit"].as_str(), Some(head.as_str()));
+        let rows = evidence["paths"].as_array().ok_or("missing review paths")?;
+        assert_eq!(rows.len(), 2);
+        for (hash, state, previous, changed) in [
+            (&a_hash, "current", head.as_str(), false),
+            (&b_hash, "stale", f.captured.as_str(), true),
+        ] {
+            let row = rows.iter().find(|r| r["anchorValueHash"].as_str() == Some(hash.as_str()))
+                .ok_or("missing reviewed path")?;
+            assert_eq!(row["previousState"].as_str(), Some(state));
+            assert_eq!(row["previousCommit"].as_str(), Some(previous));
+            assert_eq!(row["changed"].as_bool(), Some(changed));
+        }
+        let applied = review(&head, &[a, b], false).map_err(|e| e.to_string())?;
+        let receipt = serde_json::to_value(applied).map_err(|e| e.to_string())?;
+        assert_eq!(&receipt["revalidation"], evidence);
         Ok(())
     }
 

@@ -41767,31 +41767,53 @@ where
                 "memory anchors: {}\nmemory: {}\n",
                 report.status, report.memory_id
             );
-            if let Some(commit) = &args.revalidate_at {
-                text.push_str(&format!("reviewed commit: {commit}\n"));
+            if let Some(review) = &report.revalidation {
+                text.push_str(&format!("reviewed commit: {}\n", review.reviewed_commit));
+                for (anchor, path) in report.anchors.iter().zip(&review.paths) {
+                    let action = match (path.changed, report.persisted) {
+                        (false, _) => "already current",
+                        (true, true) => "revalidated",
+                        (true, false) => "would revalidate",
+                    };
+                    text.push_str(&format!(
+                        "  {}: {action} (previous state: {}, previous commit: {})\n",
+                        anchor.locator.as_deref().unwrap_or(&anchor.redacted_anchor_value),
+                        path.previous_state,
+                        path.previous_commit.as_deref().unwrap_or("unavailable"),
+                    ));
+                }
             } else {
                 text.push_str(&format!("new anchors: {}\n", report.added_anchor_count));
-            }
-            for anchor in &report.anchors {
-                text.push_str(&format!(
-                    "  {} {} ({})\n",
-                    anchor.anchor_kind,
-                    anchor
-                        .locator
-                        .as_deref()
-                        .unwrap_or(&anchor.redacted_anchor_value),
-                    anchor.source,
-                ));
+                for anchor in &report.anchors {
+                    text.push_str(&format!(
+                        "  {} {} ({})\n",
+                        anchor.anchor_kind,
+                        anchor.locator.as_deref().unwrap_or(&anchor.redacted_anchor_value),
+                        anchor.source,
+                    ));
+                }
             }
             write_stdout(stdout, &text)
         }
-        output::Renderer::Toon => write_stdout(
-            stdout,
-            &format!(
+        output::Renderer::Toon => {
+            let mut text = format!(
                 "MEMORY_ANCHORS|{}|{}|{}|{}\n",
                 report.memory_id, report.status, report.dry_run, report.added_anchor_count,
-            ),
-        ),
+            );
+            if let Some(review) = &report.revalidation {
+                text.push_str(&format!("REVALIDATION|{}\n", review.reviewed_commit));
+                for path in &review.paths {
+                    text.push_str(&format!(
+                        "REVALIDATION_PATH|{}|{}|{}|{}\n",
+                        path.anchor_value_hash,
+                        path.previous_state,
+                        path.previous_commit.as_deref().unwrap_or_default(),
+                        path.changed,
+                    ));
+                }
+            }
+            write_stdout(stdout, &text)
+        }
         output::Renderer::Json
         | output::Renderer::Jsonl
         | output::Renderer::Compact
