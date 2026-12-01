@@ -25705,7 +25705,11 @@ async fn publish_cass_import_index(
         .map(PathBuf::from)
         .ok_or_else(|| "committed CASS import report omitted its database path".to_owned())?;
     let workspace_path = PathBuf::from(&report.workspace_path);
-    let index_dir = workspace_path.join(".ee").join(DEFAULT_INDEX_SUBDIR);
+    let index_dir = crate::config::workspace::resolve_store_index_dir(
+        &workspace_path,
+        Some(&database_path),
+        None,
+    );
     let connection = DbConnection::open_file(&database_path)
         .map_err(|error| format!("failed to reopen the committed import database: {error}"))?;
     let workspace_id = resolve_database_workspace_id(&connection, &workspace_path)
@@ -46897,10 +46901,24 @@ where
         .database
         .clone()
         .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
-    let index_dir = args
-        .index_dir
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("index"));
+    let index_dir = crate::config::workspace::resolve_store_index_dir(
+        &workspace_path,
+        Some(&database_path),
+        args.index_dir.as_deref(),
+    );
+    let rebuild_command = if args.database.is_some() || args.index_dir.is_some() {
+        format!(
+            "ee index rebuild --workspace {} --database {} --index-dir {} --json",
+            shell_quote_cli_arg(&workspace_path.display().to_string()),
+            shell_quote_cli_arg(&database_path.display().to_string()),
+            shell_quote_cli_arg(&index_dir.display().to_string()),
+        )
+    } else {
+        format!(
+            "ee index rebuild --workspace {} --json",
+            shell_quote_cli_arg(&workspace_path.display().to_string()),
+        )
+    };
 
     let mut report = DbReindexReport {
         database_path: database_path.display().to_string(),
@@ -46939,7 +46957,7 @@ where
             if report.needs_rebuild {
                 report
                     .pending_actions
-                    .push(db_reindex_pending_action(status.health));
+                    .push(db_reindex_pending_action(status.health, &rebuild_command));
             }
         }
         Err(error) => {
@@ -46957,6 +46975,7 @@ where
         report.needs_rebuild = true;
         report.pending_actions.push(db_reindex_pending_action(
             crate::core::index::IndexHealth::Ready,
+            &rebuild_command,
         ));
     }
     report.pending_action_count = report.pending_actions.len();
@@ -46964,7 +46983,10 @@ where
     write_db_reindex_output(cli, &report, stdout)
 }
 
-fn db_reindex_pending_action(health: crate::core::index::IndexHealth) -> DbReindexPendingAction {
+fn db_reindex_pending_action(
+    health: crate::core::index::IndexHealth,
+    rebuild_command: &str,
+) -> DbReindexPendingAction {
     DbReindexPendingAction {
         kind: "full_rebuild".to_string(),
         reason: match health {
@@ -46981,7 +47003,7 @@ fn db_reindex_pending_action(health: crate::core::index::IndexHealth) -> DbReind
                 "derived search index metadata is corrupt".to_string()
             }
         },
-        command: "ee index rebuild --workspace . --json".to_string(),
+        command: rebuild_command.to_owned(),
         mutation_allowed: false,
         writes_derived_assets: true,
         index_families: vec![
