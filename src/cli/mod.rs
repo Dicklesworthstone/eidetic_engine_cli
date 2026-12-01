@@ -58006,8 +58006,9 @@ where
                 write_stdout(stdout, &output)
             }
             output::Renderer::Toon => {
-                let output = output::render_toon_from_json(&format_why_json_with_sentinel(
+                let output = output::render_toon_from_json(&output::render_why_json_with_options(
                     &report,
+                    cli.cards_level().to_cards_profile(),
                     sentinel_data.as_ref(),
                 ));
                 write_stdout(stdout, &(output + "\n"))
@@ -58016,7 +58017,11 @@ where
             | output::Renderer::Jsonl
             | output::Renderer::Compact
             | output::Renderer::Hook => {
-                let json = format_why_json_with_sentinel(&report, sentinel_data.as_ref());
+                let json = output::render_why_json_with_options(
+                    &report,
+                    cli.cards_level().to_cards_profile(),
+                    sentinel_data.as_ref(),
+                );
                 write_stdout(stdout, &(json + "\n"))
             }
         }
@@ -59239,24 +59244,7 @@ fn render_why_sentinel_human(sentinel: &serde_json::Value) -> String {
     output
 }
 
-fn format_why_json_with_sentinel(
-    report: &crate::core::why::WhyReport,
-    sentinel: Option<&serde_json::Value>,
-) -> String {
-    let Some(sentinel) = sentinel else {
-        return format_why_json(report);
-    };
-    let mut value = serde_json::from_str::<serde_json::Value>(&format_why_json(report))
-        .unwrap_or_else(|_| serde_json::json!({}));
-    if let Some(data) = value
-        .get_mut("data")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        data.insert("sentinel".to_string(), sentinel.clone());
-    }
-    value.to_string()
-}
-
+#[cfg(test)]
 fn format_why_json(report: &crate::core::why::WhyReport) -> String {
     // One renderer, not two. This was a 484-line duplicate of
     // crate::output::render_why_json (the serve adapter's renderer), measured
@@ -59275,7 +59263,7 @@ fn format_why_json(report: &crate::core::why::WhyReport) -> String {
     // intended CLI contract addition, stated rather than absorbed into a
     // refactor; both are conditional on the report carrying the data and no
     // fixture under tests/ populates either, so no golden output moves. The
-    // sentinel stays CLI-only in format_why_json_with_sentinel. bd-wn3oy.
+    // sentinel is supplied only by the CLI. bd-wn3oy.
     crate::output::render_why_json(report)
 }
 

@@ -7403,6 +7403,14 @@ fn render_doctor_mermaid_checks<'a>(
 /// Render a why report as the canonical machine-readable response envelope.
 #[must_use]
 pub fn render_why_json(report: &WhyReport) -> String {
+    render_why_json_with_options(report, CardsProfile::default(), None)
+}
+
+pub(crate) fn render_why_json_with_options(
+    report: &WhyReport,
+    profile: CardsProfile,
+    sentinel: Option<&serde_json::Value>,
+) -> String {
     let storage = report.storage.as_ref().map(|storage| {
         serde_json::json!({
             "origin": &storage.origin,
@@ -7920,7 +7928,64 @@ pub fn render_why_json(report: &WhyReport) -> String {
         );
     }
 
+    if profile.include_cards() {
+        let cards = why_explanation_cards(report);
+        if !cards.is_empty()
+            && let Ok(value) = serde_json::from_str(&render_cards_json(&cards, profile))
+        {
+            json["data"]["cards"] = value;
+        }
+    }
+    if let Some(sentinel) = sentinel {
+        json["data"]["sentinel"] = sentinel.clone();
+    }
     json.to_string()
+}
+
+fn why_explanation_cards(report: &WhyReport) -> Vec<Card> {
+    let mut cards = Vec::new();
+    if let (Some(selection), Some(retrieval)) = (&report.selection, &report.retrieval) {
+        // Native rules and evidence spans report recorded pack relevance. Unsupported
+        // search documents expose a placeholder zero, with no memory score behind it.
+        if report.entity.is_none() && retrieval.level != "search_document" {
+            cards.push(
+                Card::new("card_selection_score", CardKind::Certificate, "Memory selection score")
+                    .with_summary(format!("Intrinsic selection score {:.3}", selection.selection_score))
+                    .with_math(
+                        CardMath::new()
+                            .with_value(f64::from(selection.selection_score))
+                            .with_substituted_values(&selection.score_breakdown),
+                    )
+                    .with_provenance("data.selection.scoreBreakdown"),
+            );
+        }
+        if let Some(pack) = &selection.latest_pack_selection {
+            cards.push(
+                Card::new("card_pack_selection", CardKind::Audit, "Latest recorded pack selection")
+                    .with_summary(format!("Rank {} in the latest recorded pack", pack.rank))
+                    .with_math(
+                        CardMath::new()
+                            .with_value(f64::from(pack.relevance))
+                            .with_unit("recorded relevance"),
+                    )
+                    .with_provenance("data.selection.latestPackSelection"),
+            );
+        }
+    }
+    if let Some(posterior) = &report.bayes_posterior {
+        cards.push(
+            Card::new("card_posterior_mean", CardKind::Certificate, "Estimated helpfulness")
+                .with_summary(format!("Estimated helpful rate {:.1}%", posterior.mean * 100.0))
+                .with_math(
+                    CardMath::new()
+                        .with_formula("mean = alpha / (alpha + beta)")
+                        .with_value(posterior.mean)
+                        .with_substituted_values(format!("alpha = {}, beta = {}", posterior.alpha, posterior.beta)),
+                )
+                .with_provenance("data.bayesPosterior"),
+        );
+    }
+    cards
 }
 
 fn why_degraded_json(
