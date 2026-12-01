@@ -194,7 +194,7 @@ impl CassHistoryRefusal {
                 "Retry after the live session stops changing. No evidence from this incomplete snapshot was written."
             }
             Self::Oversized => {
-                "Inspect the oversized CASS transcript before retrying this session. A stdout line exceeded the fixed 8 MiB capture limit; no evidence from this incomplete snapshot was written. Other sessions were still processed."
+                "Inspect the oversized CASS transcript before retrying. A view line exceeded 8 MiB, or the session exceeded its 100 MiB output or retained-evidence budget. No partial evidence was written."
             }
         }
     }
@@ -552,6 +552,10 @@ pub enum CassImportError {
         value: String,
         message: String,
     },
+    ViewOutputTooLarge,
+    ViewEvidenceTooLarge {
+        limit_bytes: usize,
+    },
     Io {
         path: PathBuf,
         message: String,
@@ -569,6 +573,9 @@ impl CassImportError {
             Self::CassCommand { .. } => Some("run cass health --json"),
             Self::InvalidJson { .. } => Some("run cass api-version --json and cass doctor --json"),
             Self::InvalidSince { .. } => Some("use --since with a duration like 90d, 24h, or 7d3h"),
+            Self::ViewOutputTooLarge | Self::ViewEvidenceTooLarge { .. } => {
+                Some(CassHistoryRefusal::Oversized.repair())
+            }
             Self::Io { .. } => Some("check workspace and database path permissions"),
             Self::Storage(_) => Some("ee init --workspace . --repair-plan"),
         }
@@ -669,6 +676,14 @@ impl fmt::Display for CassImportError {
                 let message = bounded_public_cass_text(message, 2_048);
                 write!(formatter, "invalid --since value `{value}`: {message}")
             }
+            Self::ViewOutputTooLarge => write!(
+                formatter,
+                "CASS view output exceeds total session byte limit ({CASS_VIEW_STDOUT_TOTAL_MAX_BYTES} bytes)"
+            ),
+            Self::ViewEvidenceTooLarge { limit_bytes } => write!(
+                formatter,
+                "CASS view evidence exceeds retained session byte limit ({limit_bytes} bytes)"
+            ),
             Self::Io { path, message } => {
                 let path = bounded_public_cass_text(path.to_string_lossy().as_ref(), 1_024);
                 let message = bounded_public_cass_text(message, 2_048);
@@ -1590,12 +1605,7 @@ fn collect_cass_view_snapshot(
     let mut memory_sample = CassViewStreamMemorySample::default();
     loop {
         let buffer = read_page(target_line, context)?;
-        total_bytes = total_bytes.saturating_add(buffer.as_bytes().len());
-        if total_bytes > CASS_VIEW_STDOUT_TOTAL_MAX_BYTES {
-            return Err(invalid_view_page(
-                "view JSON output exceeds total session byte limit",
-            ));
-        }
+        total_bytes = charge_cass_view_output(total_bytes, buffer.as_bytes().len())?;
         let total_lines = cass_view_total_lines(buffer.as_bytes())?;
         if expected_total.is_some() && total_lines.is_none() {
             return Err(invalid_view_page(
@@ -1643,10 +1653,13 @@ const UNSTABLE_VIEW_MESSAGE: &str = "view total_lines changed during import";
 // Refuse an incomplete snapshot before any session transaction. A physical
 // stdout line can be only part of a pretty-printed JSON record, so dropping or
 // truncating it cannot safely quarantine a span or prove its complete source.
-// Only the typed view-line limit and a changing endpoint are session-local;
+// Only typed view capture limits and a changing endpoint are session-local;
 // malformed JSON/UTF-8, subprocess failures and storage errors still fail.
 fn view_session_refusal(error: &CassImportError) -> Option<CassHistoryRefusal> {
     match error {
+        CassImportError::ViewOutputTooLarge | CassImportError::ViewEvidenceTooLarge { .. } => {
+            Some(CassHistoryRefusal::Oversized)
+        }
         CassImportError::Cass(CassError::StdoutLineTooLong { limit_bytes })
             if *limit_bytes == CASS_VIEW_STDOUT_LINE_MAX_BYTES =>
         {
@@ -1758,25 +1771,11 @@ struct CassViewStdoutBuffer {
 
 impl CassViewStdoutBuffer {
     fn accept_line(&mut self, line: &str) -> Result<(), CassImportError> {
-        // `+ 1` accounts for the newline we re-insert between lines so the
-        // reconstructed buffer matches the original multi-line stdout.
-        let projected = self
-            .bytes
-            .len()
-            .saturating_add(line.len())
-            .saturating_add(1);
-        if projected > CASS_VIEW_STDOUT_TOTAL_MAX_BYTES {
-            return Err(CassImportError::InvalidJson {
-                source: "view",
-                message: format!(
-                    "view JSON output exceeds {CASS_VIEW_STDOUT_TOTAL_MAX_BYTES} byte limit"
-                ),
-            });
-        }
-        if !self.bytes.is_empty() {
-            self.bytes.push(b'\n');
-        }
+        // Charge the normalized delimiter for every physical line, including
+        // blank lines. Page and session accounting use these same bytes.
+        charge_cass_view_output(self.bytes.len(), line.len().saturating_add(1))?;
         self.bytes.extend_from_slice(line.as_bytes());
+        self.bytes.push(b'\n');
         record_cass_view_stream_peak_sample(self.bytes.len());
         Ok(())
     }
@@ -1784,6 +1783,13 @@ impl CassViewStdoutBuffer {
     fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
+
+fn charge_cass_view_output(previous: usize, additional: usize) -> Result<usize, CassImportError> {
+    previous
+        .checked_add(additional)
+        .filter(|total| *total <= CASS_VIEW_STDOUT_TOTAL_MAX_BYTES)
+        .ok_or(CassImportError::ViewOutputTooLarge)
 }
 
 fn ensure_successful_outcome(
@@ -2170,6 +2176,7 @@ fn parse_view_json(
 
     match parse_view_json_lines(text, source_path) {
         Ok(spans) => Ok(spans),
+        Err(error @ CassImportError::ViewEvidenceTooLarge { .. }) => Err(error),
         Err(error) if cass_view_line_error_is_size_limit(&error) => Err(error),
         Err(line_error) => {
             if let Some(spans) = parse_view_json_envelope(input, source_path)? {
@@ -2410,7 +2417,7 @@ fn charge_cass_view_retention(
     retained
         .checked_add(additional)
         .filter(|projected| *projected <= limit)
-        .ok_or_else(|| invalid_view_page("view evidence exceeds retained session byte limit"))
+        .ok_or(CassImportError::ViewEvidenceTooLarge { limit_bytes: limit })
 }
 
 fn estimated_span_retained_bytes(span: &CassViewSpanForImport) -> usize {
@@ -2638,6 +2645,9 @@ fn error_code(error: &CassImportError) -> &'static str {
         CassImportError::CassCommand { .. } => "cass_command",
         CassImportError::InvalidJson { .. } => "invalid_json",
         CassImportError::InvalidSince { .. } => "invalid_since",
+        CassImportError::ViewOutputTooLarge | CassImportError::ViewEvidenceTooLarge { .. } => {
+            CassHistoryRefusal::Oversized.code()
+        }
         CassImportError::Io { .. } => "io",
         CassImportError::Storage(_) => "storage",
     }
@@ -4455,10 +4465,17 @@ mod tests {
             ensure_equal(&result.is_ok(), &accepted, "aggregate retention verdict")?;
             match result {
                 Ok(rows) => ensure_equal(&rows.len(), &2, "complete accepted snapshot")?,
-                Err(error) => ensure(
-                    error.to_string().contains("retained session byte limit"),
-                    "later-page refusal must identify the retained byte limit",
-                )?,
+                Err(error) => {
+                    ensure_equal(
+                        &view_session_refusal(&error),
+                        &Some(CassHistoryRefusal::Oversized),
+                        "later-page refusal leaves subsequent sessions eligible",
+                    )?;
+                    ensure(
+                        error.to_string().contains("retained session byte limit"),
+                        "later-page refusal must identify the retained byte limit",
+                    )?;
+                }
             }
         }
         Ok(())
@@ -4493,7 +4510,41 @@ mod tests {
     }
 
     #[test]
-    fn only_typed_view_line_cap_is_a_recoverable_size_refusal() {
+    fn view_output_budget_counts_blank_lines_and_is_session_local() -> TestResult {
+        let mut page = CassViewStdoutBuffer::default();
+        page.accept_line("").map_err(|error| error.to_string())?;
+        page.accept_line("a").map_err(|error| error.to_string())?;
+        assert_eq!(page.as_bytes(), b"\na\n");
+
+        let previous = CASS_VIEW_STDOUT_TOTAL_MAX_BYTES - page.as_bytes().len();
+        assert_eq!(
+            charge_cass_view_output(previous, page.as_bytes().len()).map_err(|e| e.to_string())?,
+            CASS_VIEW_STDOUT_TOTAL_MAX_BYTES,
+        );
+        for additional in [page.as_bytes().len() + 1, usize::MAX] {
+            let error = charge_cass_view_output(previous, additional)
+                .err()
+                .ok_or("accepted over-budget CASS view output")?;
+            assert_eq!(
+                view_session_refusal(&error),
+                Some(CassHistoryRefusal::Oversized)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_typed_view_capture_limits_are_recoverable_size_refusals() {
+        for error in [
+            CassImportError::ViewOutputTooLarge,
+            CassImportError::ViewEvidenceTooLarge { limit_bytes: 17 },
+        ] {
+            assert_eq!(
+                view_session_refusal(&error),
+                Some(CassHistoryRefusal::Oversized)
+            );
+            assert_eq!(error_code(&error), "cass_view_oversized");
+        }
         assert_eq!(
             view_session_refusal(&CassImportError::Cass(CassError::StdoutLineTooLong {
                 limit_bytes: CASS_VIEW_STDOUT_LINE_MAX_BYTES,

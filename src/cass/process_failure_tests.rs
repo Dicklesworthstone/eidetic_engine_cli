@@ -2,8 +2,7 @@
 //!
 //! Drive the real drain function with deterministic queued events. A view's
 //! aggregate-budget callback can fail before the reader observes an oversized
-//! physical line. Only the latter is a recoverable session refusal, so cleanup
-//! must not replace the callback's earlier fatal diagnosis.
+//! physical line. Preserve the first exhausted budget in the import ledger.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -75,24 +74,20 @@ fn view_line_limit() -> CassError {
 fn aggregate_limit() -> CassImportError {
     // The production view callback returns this typed error. Injecting it at
     // the handoff avoids a 100 MiB allocation and scheduling-dependent race.
-    CassImportError::InvalidJson {
-        source: "view",
-        message: "view JSON output exceeds 104857600 byte limit".to_owned(),
-    }
+    CassImportError::ViewOutputTooLarge
 }
 
 fn assert_aggregate_limit(state: &DrainState) {
     assert!(
         matches!(
             state.handler_error.as_ref(),
-            Some(CassImportError::InvalidJson { source: "view", message })
-                if message == "view JSON output exceeds 104857600 byte limit"
+            Some(CassImportError::ViewOutputTooLarge)
         ),
-        "the import callback's fatal aggregate limit must remain the primary error"
+        "the import callback's aggregate limit must remain the primary error"
     );
     assert!(
         state.stream_error.is_none(),
-        "a later recoverable reader error must not outrank the fatal callback error"
+        "a later reader error must not outrank the first callback error"
     );
 }
 

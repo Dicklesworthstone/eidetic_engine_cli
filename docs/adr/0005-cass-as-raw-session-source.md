@@ -196,19 +196,22 @@ force. These are separate bounded allocations, not a 100 MiB process-RSS quota.
 
 A line beyond 8 MiB cannot be safely shortened or dropped: it may be only part
 of a JSON envelope, and an incomplete record cannot provide a source
-commitment. A typed view-line-cap failure instead refuses the **whole affected
-session** before its transaction, with `refusalCode: cass_view_oversized`.
+commitment. The importer refuses the **whole affected session** before its
+transaction, with `refusalCode: cass_view_oversized`. The same refusal applies
+when individually valid lines exhaust the session output or retained-evidence
+budget. Both budgets are scoped to the transcript being captured.
 Existing history stays untouched and later sessions continue. The report uses
 `completed_with_refusals`, counts the refusal in `sessionsSkipped`, and emits
 the existing `cass_import_history_refused` degradation. The ledger keeps the
-first refusal, structured cap diagnostics and the committed partial counts.
+first refusal, the committed partial counts, and structured subprocess
+diagnostics when the line reader reports the cap.
 Malformed JSON, invalid UTF-8, mismatched source paths, other resource-cap
 errors, timeouts and storage failures retain their error behavior.
 
 The first stdout failure remains authoritative during reader cleanup. An
 aggregate-limit or handler failure must not be replaced by a later oversized
-line from the same subprocess: that would incorrectly turn a fatal response
-into a recoverable session refusal. The supervisor starts cleanup immediately
+line from the same subprocess. The first failure identifies which limit or
+parser check stopped admission. The supervisor starts cleanup immediately
 after the first failure, then drains the bounded queue without admitting more
 records or changing the original error.
 
