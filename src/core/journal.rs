@@ -1839,6 +1839,7 @@ fn distill_journal_entries_with_limit(
             &connection,
             &workspace_id,
             &proposals,
+            &stored,
             duplicate_threshold,
         )?)
     } else {
@@ -1868,25 +1869,18 @@ fn distill_storage_error(context: &str, error: impl std::fmt::Display) -> Domain
     }
 }
 
-/// Ensure the synthetic distill session exists; tolerate losing an
-/// insert race exactly like the workspace bootstrap above.
+/// The caller owns the write transaction, including the synthetic session.
 fn ensure_distill_session(
     connection: &DbConnection,
     workspace_id: &str,
-) -> Result<String, DomainError> {
-    if let Some(session) = connection
-        .get_session_by_cass_id(workspace_id, JOURNAL_DISTILL_SESSION_KEY)
-        .map_err(|error| distill_storage_error("Failed to look up distill session", error))?
+) -> crate::db::Result<String> {
+    if let Some(session) =
+        connection.get_session_by_cass_id(workspace_id, JOURNAL_DISTILL_SESSION_KEY)?
     {
         return Ok(session.id);
     }
-    // sessions.id CHECK requires `sess_` + a 26-char ULID payload (= 31);
-    // reuse the memory-id payload exactly like remember-reinforce does.
-    let session_id = {
-        let memory_id = crate::models::MemoryId::now().to_string();
-        let payload = memory_id.trim_start_matches("mem_").to_owned();
-        format!("sess_{payload}")
-    };
+    let memory_id = crate::models::MemoryId::now().to_string();
+    let session_id = format!("sess_{}", memory_id.trim_start_matches("mem_"));
     let input = CreateSessionInput {
         workspace_id: workspace_id.to_owned(),
         cass_session_id: JOURNAL_DISTILL_SESSION_KEY.to_owned(),
@@ -1903,257 +1897,295 @@ fn ensure_distill_session(
         ),
         metadata_json: None,
     };
-    match connection.insert_session(&session_id, &input) {
-        Ok(()) => Ok(session_id),
-        Err(error) => connection
-            .get_session_by_cass_id(workspace_id, JOURNAL_DISTILL_SESSION_KEY)
-            .map_err(|query_error| {
-                distill_storage_error("Failed to re-query raced distill session", query_error)
-            })?
-            .map(|session| session.id)
-            .ok_or_else(|| distill_storage_error("Failed to create distill session", error)),
+    connection.insert_session(&session_id, &input)?;
+    Ok(session_id)
+}
+
+fn distill_apply_conflict(message: impl Into<String>) -> crate::db::DbError {
+    crate::db::DbError::MalformedRow {
+        operation: crate::db::DbOperation::Execute,
+        message: format!(
+            "Journal distillation source conflict: {}. Re-run journal distillation against current sources.",
+            message.into(),
+        ),
     }
 }
 
-/// Durable phase of `ee journal distill --apply`: per proposal, one
-/// transaction writes the pending curation candidate (plus evidence spans
-/// for create proposals), marks the consumed entries `distilled_at`, and
-/// appends one `journal.distill` audit row.
-fn apply_distill_proposals(
-    connection: &DbConnection,
+fn distill_candidate_id(workspace_id: &str, proposal: &JournalDistillProposal) -> String {
+    let mut id_parts: Vec<&str> = vec![
+        workspace_id,
+        "journal_distill_candidate",
+        proposal.action,
+        proposal.kind,
+    ];
+    id_parts.extend(proposal.member_entry_ids.iter().map(String::as_str));
+    deterministic_distill_id("curate_", &id_parts)
+}
+
+fn distill_candidate_input(
     workspace_id: &str,
-    proposals: &[JournalDistillProposal],
+    proposal: &JournalDistillProposal,
+    entries: &[&StoredJournalEntry],
     duplicate_threshold: f32,
-) -> Result<JournalDistillApplied, DomainError> {
-    let mut applied = JournalDistillApplied::default();
-    if proposals.is_empty() {
-        return Ok(applied);
-    }
-    let needs_session = proposals
-        .iter()
-        .any(|proposal| proposal.action == "create_candidate");
-    let session_id = if needs_session {
-        Some(ensure_distill_session(connection, workspace_id)?)
-    } else {
-        None
-    };
-    let distilled_at = Utc::now().to_rfc3339();
-
-    for proposal in proposals {
-        let mut id_parts: Vec<&str> = vec![
-            workspace_id,
-            "journal_distill_candidate",
-            proposal.action,
-            proposal.kind,
-        ];
-        for entry_id in &proposal.member_entry_ids {
-            id_parts.push(entry_id.as_str());
-        }
-        let candidate_id = deterministic_distill_id("curate_", &id_parts);
-        let already_present = connection
-            .get_curation_candidate(workspace_id, &candidate_id)
-            .map_err(|error| {
-                distill_storage_error("Failed to check existing distill candidate", error)
-            })?
-            .is_some();
-        if already_present {
-            // Replay safety: the candidate landed in an earlier partial
-            // run. Consume the entries so the pipeline stays idempotent,
-            // but do not double-insert or double-audit.
-            connection
-                .mark_journal_entries_distilled(&proposal.member_entry_ids, &distilled_at)
-                .map_err(|error| {
-                    distill_storage_error("Failed to mark journal entries distilled", error)
+    distilled_at: &str,
+) -> crate::db::Result<CreateCurationCandidateInput> {
+    let confidence = distill_proposal_confidence(proposal.cluster_size);
+    let candidate_input = match proposal.action {
+        "reinforce_existing" => CreateCurationCandidateInput {
+            workspace_id: workspace_id.to_owned(),
+            candidate_type: CandidateType::Promote.as_str().to_owned(),
+            target_memory_id: proposal.target_memory_id.clone(),
+            proposed_content: None,
+            proposed_confidence: proposal.dedup_similarity,
+            proposed_trust_class: None,
+            source_type: CandidateSource::AgentInference.as_str().to_owned(),
+            source_id: Some("journal_distill".to_owned()),
+            reason: format!(
+                "Journal distillation: near-duplicate of {} at similarity {:.4} \
+                 (threshold {:.4}); reinforce the existing memory instead of creating \
+                 a new one. Evidence: {}",
+                proposal.target_memory_id.as_deref().unwrap_or("unknown"),
+                proposal.dedup_similarity.unwrap_or_default(),
+                duplicate_threshold,
+                proposal.evidence.join(", "),
+            ),
+            confidence,
+            status: Some(CandidateStatus::Pending.as_str().to_owned()),
+            created_at: Some(distilled_at.to_owned()),
+            ttl_expires_at: None,
+            derivation_source_refs_json: None,
+            derivation_metadata_json: None,
+        },
+        _ => {
+            let mut sorted_refs: Vec<(String, String)> = entries
+                .iter()
+                .map(|entry| {
+                    (
+                        deterministic_distill_id(
+                            "ev_",
+                            &[workspace_id, "journal_distill", entry.entry_id.as_str()],
+                        ),
+                        format!("blake3:{}", blake3::hash(entry.body.as_bytes()).to_hex()),
+                    )
+                })
+                .collect();
+            sorted_refs.sort();
+            let source_refs_json = serde_json::Value::Array(
+                sorted_refs
+                    .iter()
+                    .map(|(span_id, content_hash)| {
+                        serde_json::json!({
+                            "kind": "evidence_span",
+                            "id": span_id,
+                            "contentHash": content_hash,
+                        })
+                    })
+                    .collect(),
+            )
+            .to_string();
+            let provenance_uri =
+                proposal.evidence.iter().min().cloned().ok_or_else(|| {
+                    distill_apply_conflict("create proposal has no journal evidence")
                 })?;
-            continue;
-        }
-
-        let confidence = distill_proposal_confidence(proposal.cluster_size);
-        let candidate_input = match proposal.action {
-            "reinforce_existing" => CreateCurationCandidateInput {
+            let metadata_json = serde_json::json!({
+                "memorySpec": {
+                    "level": "episodic",
+                    "kind": proposal.kind,
+                    "tags": ["journal-distill"],
+                    "confidence": confidence,
+                    "utility": serde_json::Value::Null,
+                    "importance": serde_json::Value::Null,
+                    "validFrom": serde_json::Value::Null,
+                    "validTo": serde_json::Value::Null,
+                    "provenanceUri": provenance_uri,
+                },
+                "producer": {
+                    "producer": "journal_distill",
+                    "producerPayload": {
+                        "proposalId": &proposal.proposal_id,
+                        "evidence": &proposal.evidence,
+                        "clusterSize": proposal.cluster_size,
+                        "typedFields": &proposal.typed_fields,
+                    },
+                },
+            })
+            .to_string();
+            CreateCurationCandidateInput {
                 workspace_id: workspace_id.to_owned(),
-                candidate_type: CandidateType::Promote.as_str().to_owned(),
-                target_memory_id: proposal.target_memory_id.clone(),
-                proposed_content: None,
-                proposed_confidence: proposal.dedup_similarity,
-                proposed_trust_class: None,
+                candidate_type: CandidateType::CreateDerivedMemory.as_str().to_owned(),
+                target_memory_id: None,
+                proposed_content: Some(proposal.content_draft.clone()),
+                proposed_confidence: Some(confidence),
+                proposed_trust_class: Some("agent_assertion".to_owned()),
                 source_type: CandidateSource::AgentInference.as_str().to_owned(),
                 source_id: Some("journal_distill".to_owned()),
                 reason: format!(
-                    "Journal distillation: near-duplicate of {} at similarity {:.4} \
-                     (threshold {:.4}); reinforce the existing memory instead of creating \
-                     a new one. Evidence: {}",
-                    proposal.target_memory_id.as_deref().unwrap_or("unknown"),
-                    proposal.dedup_similarity.unwrap_or_default(),
-                    duplicate_threshold,
+                    "Journal distillation: {} journal entr{} distilled into one episodic \
+                     {} candidate. Evidence: {}",
+                    proposal.cluster_size,
+                    if proposal.cluster_size == 1 {
+                        "y"
+                    } else {
+                        "ies"
+                    },
+                    proposal.kind,
                     proposal.evidence.join(", "),
                 ),
                 confidence,
                 status: Some(CandidateStatus::Pending.as_str().to_owned()),
-                created_at: Some(distilled_at.clone()),
+                created_at: Some(distilled_at.to_owned()),
                 ttl_expires_at: None,
-                derivation_source_refs_json: None,
-                derivation_metadata_json: None,
-            },
-            _ => {
-                let mut refs: Vec<(String, String, String)> = proposal
+                derivation_source_refs_json: Some(source_refs_json),
+                derivation_metadata_json: Some(metadata_json),
+            }
+        }
+    };
+
+    Ok(candidate_input)
+}
+
+/// Review state and timestamps may advance after insertion. The original
+/// proposal payload must still match before an existing ID counts as a replay.
+fn distill_candidate_matches(
+    stored: &crate::db::StoredCurationCandidate,
+    expected: &CreateCurationCandidateInput,
+) -> bool {
+    stored.workspace_id == expected.workspace_id
+        && stored.candidate_type == expected.candidate_type
+        && stored.target_memory_id == expected.target_memory_id
+        && stored.proposed_content == expected.proposed_content
+        && stored.proposed_confidence.map(f32::to_bits)
+            == expected.proposed_confidence.map(f32::to_bits)
+        && stored.proposed_trust_class == expected.proposed_trust_class
+        && stored.source_type == expected.source_type
+        && stored.source_id == expected.source_id
+        && stored.reason == expected.reason
+        && stored.confidence.to_bits() == expected.confidence.to_bits()
+        && stored.derivation_source_refs_json == expected.derivation_source_refs_json
+        && stored.derivation_metadata_json == expected.derivation_metadata_json
+}
+
+/// Commit the bounded plan in one writer-fenced transaction. Source claims,
+/// evidence, candidates, the synthetic session and audits either all survive
+/// or all roll back; a concurrent plan cannot consume the same entry twice.
+fn apply_distill_proposals(
+    connection: &DbConnection,
+    workspace_id: &str,
+    proposals: &[JournalDistillProposal],
+    source_snapshot: &[StoredJournalEntry],
+    duplicate_threshold: f32,
+) -> Result<JournalDistillApplied, DomainError> {
+    if proposals.is_empty() {
+        return Ok(JournalDistillApplied::default());
+    }
+    let source_rows: BTreeMap<&str, &StoredJournalEntry> = source_snapshot
+        .iter()
+        .map(|entry| (entry.entry_id.as_str(), entry))
+        .collect();
+    connection
+        .with_transaction(|| {
+            let mut applied = JournalDistillApplied::default();
+            let mut session_id = None;
+            let distilled_at = Utc::now().to_rfc3339();
+
+            for proposal in proposals {
+                let entries = proposal
                     .member_entry_ids
                     .iter()
                     .map(|entry_id| {
-                        let span_id = deterministic_distill_id(
-                            "ev_",
-                            &[workspace_id, "journal_distill", entry_id.as_str()],
-                        );
-                        (entry_id.clone(), span_id, String::new())
-                    })
-                    .collect();
-                for (entry_id, _span_id, content_hash) in &mut refs {
-                    let entry = connection
-                        .get_journal_entry(workspace_id, entry_id)
-                        .map_err(|error| {
-                            distill_storage_error("Failed to re-read journal entry", error)
-                        })?
-                        .ok_or_else(|| DomainError::NotFound {
-                            resource: "journal entry".to_owned(),
-                            id: entry_id.clone(),
-                            repair: Some("ee journal list --workspace . --json".to_owned()),
-                        })?;
-                    *content_hash =
-                        format!("blake3:{}", blake3::hash(entry.body.as_bytes()).to_hex());
-                }
-                let mut sorted_refs: Vec<(String, String)> = refs
-                    .iter()
-                    .map(|(_, span_id, content_hash)| (span_id.clone(), content_hash.clone()))
-                    .collect();
-                sorted_refs.sort();
-                let source_refs_json = serde_json::Value::Array(
-                    sorted_refs
-                        .iter()
-                        .map(|(span_id, content_hash)| {
-                            serde_json::json!({
-                                "kind": "evidence_span",
-                                "id": span_id,
-                                "contentHash": content_hash,
-                            })
+                        source_rows.get(entry_id.as_str()).copied().ok_or_else(|| {
+                            distill_apply_conflict(format!(
+                                "journal entry {entry_id} is absent from the selected source snapshot"
+                            ))
                         })
-                        .collect(),
-                )
-                .to_string();
-                let provenance_uri = proposal.evidence.iter().min().cloned().ok_or_else(|| {
-                    distill_storage_error(
-                        "Failed to build journal distill provenance",
-                        "create proposal has no journal evidence",
-                    )
-                })?;
-                let metadata_json = serde_json::json!({
-                    "memorySpec": {
-                        "level": "episodic",
-                        "kind": proposal.kind,
-                        "tags": ["journal-distill"],
-                        "confidence": confidence,
-                        "utility": serde_json::Value::Null,
-                        "importance": serde_json::Value::Null,
-                        "validFrom": serde_json::Value::Null,
-                        "validTo": serde_json::Value::Null,
-                        "provenanceUri": provenance_uri,
-                    },
-                    "producer": {
-                        "producer": "journal_distill",
-                        "producerPayload": {
-                            "proposalId": &proposal.proposal_id,
-                            "evidence": &proposal.evidence,
-                            "clusterSize": proposal.cluster_size,
-                            "typedFields": &proposal.typed_fields,
-                        },
-                    },
-                })
-                .to_string();
-                CreateCurationCandidateInput {
-                    workspace_id: workspace_id.to_owned(),
-                    candidate_type: CandidateType::CreateDerivedMemory.as_str().to_owned(),
-                    target_memory_id: None,
-                    proposed_content: Some(proposal.content_draft.clone()),
-                    proposed_confidence: Some(confidence),
-                    proposed_trust_class: Some("agent_assertion".to_owned()),
-                    source_type: CandidateSource::AgentInference.as_str().to_owned(),
-                    source_id: Some("journal_distill".to_owned()),
-                    reason: format!(
-                        "Journal distillation: {} journal entr{} distilled into one episodic \
-                         {} candidate. Evidence: {}",
-                        proposal.cluster_size,
-                        if proposal.cluster_size == 1 {
-                            "y"
-                        } else {
-                            "ies"
-                        },
-                        proposal.kind,
-                        proposal.evidence.join(", "),
-                    ),
-                    confidence,
-                    status: Some(CandidateStatus::Pending.as_str().to_owned()),
-                    created_at: Some(distilled_at.clone()),
-                    ttl_expires_at: None,
-                    derivation_source_refs_json: Some(source_refs_json),
-                    derivation_metadata_json: Some(metadata_json),
+                    })
+                    .collect::<crate::db::Result<Vec<_>>>()?;
+                if entries.is_empty() {
+                    return Err(distill_apply_conflict("proposal has no journal sources"));
                 }
-            }
-        };
+                let candidate_id = distill_candidate_id(workspace_id, proposal);
+                let candidate_input = distill_candidate_input(
+                    workspace_id,
+                    proposal,
+                    &entries,
+                    duplicate_threshold,
+                    &distilled_at,
+                )?;
+                let existing = connection.get_curation_candidate(workspace_id, &candidate_id)?;
+                if let Some(existing) = existing {
+                    if !distill_candidate_matches(&existing, &candidate_input) {
+                        return Err(distill_apply_conflict(format!(
+                            "candidate {candidate_id} already exists with a different proposal payload"
+                        )));
+                    }
+                    // The original transaction already consumed these sources.
+                    // Receipt replay never repairs, claims or rewrites entries.
+                    for entry in &entries {
+                        if !connection
+                            .get_journal_entry(workspace_id, &entry.entry_id)?
+                            .is_some_and(|current| current.distilled_at.is_some())
+                        {
+                            return Err(distill_apply_conflict(format!(
+                                "candidate {candidate_id} has an unconsumed journal source"
+                            )));
+                        }
+                    }
+                    continue;
+                }
 
-        let audit_id = generate_audit_id();
-        let audit_details = serde_json::json!({
-            "schema": JOURNAL_DISTILL_AUDIT_SCHEMA_V1,
-            "command": "ee journal distill --apply",
-            "proposalId": &proposal.proposal_id,
-            "action": proposal.action,
-            "candidateId": &candidate_id,
-            "level": proposal.level,
-            "kind": proposal.kind,
-            "evidence": &proposal.evidence,
-            "clusterSize": proposal.cluster_size,
-            "dedup": {
-                "nearestMemoryId": &proposal.dedup_nearest_memory_id,
-                "similarity": &proposal.dedup_similarity,
-                "threshold": duplicate_threshold,
-            },
-            "distilledAt": &distilled_at,
-        })
-        .to_string();
-        let audit_input = CreateAuditInput {
-            workspace_id: Some(workspace_id.to_owned()),
-            actor: Some("ee journal distill".to_owned()),
-            action: audit_actions::JOURNAL_DISTILL.to_owned(),
-            target_type: Some("curation_candidate".to_owned()),
-            target_id: Some(candidate_id.clone()),
-            details: Some(audit_details),
-        };
+                for &entry in &entries {
+                    let current = connection
+                        .get_journal_entry(workspace_id, &entry.entry_id)?
+                        .ok_or_else(|| {
+                            distill_apply_conflict(format!(
+                                "journal entry {} is missing",
+                                entry.entry_id
+                            ))
+                        })?;
+                    if &current != entry
+                        || current.distilled_at.is_some()
+                        || current.tombstoned_at.is_some()
+                        || instruction_risk_excluded(&current.instruction_risk)
+                        || !matches!(
+                            JournalKind::parse(&current.kind),
+                            Some(JournalKind::CommandFailure | JournalKind::Surprise)
+                        )
+                    {
+                        return Err(distill_apply_conflict(format!(
+                            "journal entry {} changed or is no longer eligible",
+                            entry.entry_id
+                        )));
+                    }
+                }
+                let claimed = connection
+                    .mark_journal_entries_distilled(&proposal.member_entry_ids, &distilled_at)?;
+                if usize::try_from(claimed).ok() != Some(entries.len()) {
+                    return Err(distill_apply_conflict(
+                        "the selected journal entries could not all be claimed exactly once",
+                    ));
+                }
 
-        connection
-            .with_transaction(|| {
                 if proposal.action == "create_candidate" {
-                    // `needs_session` above guarantees this for create
-                    // proposals; treat a miss as a storage invariant break.
+                    if session_id.is_none() {
+                        session_id = Some(ensure_distill_session(connection, workspace_id)?);
+                    }
                     let Some(session_id) = session_id.as_deref() else {
-                        return Err(crate::db::DbError::MalformedRow {
-                            operation: crate::db::DbOperation::Execute,
-                            message: "distill session missing for create proposal".to_owned(),
-                        });
+                        return Err(distill_apply_conflict("distill session is missing"));
                     };
-                    for entry_id in &proposal.member_entry_ids {
+                    for entry in &entries {
+                        let entry_id = &entry.entry_id;
                         let span_id = deterministic_distill_id(
                             "ev_",
                             &[workspace_id, "journal_distill", entry_id.as_str()],
                         );
+                        // A successful earlier application also created its
+                        // candidate and consumed marker. Without that receipt,
+                        // an existing span is not authority for this proposal.
                         if connection.get_evidence_span(&span_id)?.is_some() {
-                            continue;
+                            return Err(distill_apply_conflict(format!(
+                                "journal entry {entry_id} already has evidence without a matching application"
+                            )));
                         }
-                        let entry = connection
-                            .get_journal_entry(workspace_id, entry_id)?
-                            .ok_or_else(|| crate::db::DbError::MalformedRow {
-                                operation: crate::db::DbOperation::Execute,
-                                message: format!(
-                                    "journal entry {entry_id} vanished mid-distillation"
-                                ),
-                            })?;
                         let metadata_json = serde_json::json!({
                             "schema": JOURNAL_DISTILL_EVIDENCE_SCHEMA_V1,
                             "command": "ee journal distill --apply",
@@ -2222,19 +2254,45 @@ fn apply_distill_proposals(
                         )?;
                     }
                 }
+                let audit_id = generate_audit_id();
+                let audit_details = serde_json::json!({
+                    "schema": JOURNAL_DISTILL_AUDIT_SCHEMA_V1,
+                    "command": "ee journal distill --apply",
+                    "proposalId": &proposal.proposal_id,
+                    "action": proposal.action,
+                    "candidateId": &candidate_id,
+                    "level": proposal.level,
+                    "kind": proposal.kind,
+                    "evidence": &proposal.evidence,
+                    "clusterSize": proposal.cluster_size,
+                    "dedup": {
+                        "nearestMemoryId": &proposal.dedup_nearest_memory_id,
+                        "similarity": &proposal.dedup_similarity,
+                        "threshold": duplicate_threshold,
+                    },
+                    "distilledAt": &distilled_at,
+                })
+                .to_string();
                 connection.insert_curation_candidate(&candidate_id, &candidate_input)?;
-                connection
-                    .mark_journal_entries_distilled(&proposal.member_entry_ids, &distilled_at)?;
-                connection.insert_audit(&audit_id, &audit_input)
-            })
-            .map_err(|error| {
-                distill_storage_error("Failed to apply journal distillation proposal", error)
-            })?;
-        applied.candidate_ids.push(candidate_id);
-        applied.audit_ids.push(audit_id);
-    }
-
-    Ok(applied)
+                connection.insert_audit(
+                    &audit_id,
+                    &CreateAuditInput {
+                        workspace_id: Some(workspace_id.to_owned()),
+                        actor: Some("ee journal distill".to_owned()),
+                        action: audit_actions::JOURNAL_DISTILL.to_owned(),
+                        target_type: Some("curation_candidate".to_owned()),
+                        target_id: Some(candidate_id.clone()),
+                        details: Some(audit_details),
+                    },
+                )?;
+                applied.candidate_ids.push(candidate_id);
+                applied.audit_ids.push(audit_id);
+            }
+            Ok(applied)
+        })
+        .map_err(|error| {
+            distill_storage_error("Failed to apply journal distillation batch", error)
+        })
 }
 
 /// A validated, screened, persistence-ready entry.
@@ -4473,6 +4531,479 @@ mod tests {
             &candidates_after.len(),
             &applied.candidate_ids.len(),
             "the second run inserts no new candidates",
+        )
+    }
+
+    fn distill_source_snapshot(
+        connection: &DbConnection,
+        workspace_id: &str,
+    ) -> Result<Vec<StoredJournalEntry>, String> {
+        connection
+            .list_journal_entries(
+                workspace_id,
+                &JournalEntryListFilter {
+                    limit: super::JOURNAL_DISTILL_SCAN_LIMIT,
+                    ..JournalEntryListFilter::default()
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn seed_surprise_distill_plan(
+        prefix: &str,
+        bodies: &[&str],
+    ) -> Result<
+        (
+            tempfile::TempDir,
+            PathBuf,
+            PathBuf,
+            Vec<super::JournalDistillProposal>,
+        ),
+        String,
+    > {
+        let (dir, workspace_path, database_path) = seed_journal_workspace(prefix)?;
+        let options = append_options(&workspace_path, None, JournalSource::Manual);
+        for body in bodies {
+            append_journal_entry(
+                &options,
+                &JournalEntryDraft {
+                    body: (*body).to_owned(),
+                    kind: Some(JournalKind::Surprise.as_str().to_owned()),
+                    ..JournalEntryDraft::default()
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        let report = distill_journal_entries(&distill_options(&workspace_path, false))
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &report.proposals.len(),
+            &bodies.len(),
+            "every independent surprise produces a proposal",
+        )?;
+        Ok((dir, workspace_path, database_path, report.proposals))
+    }
+
+    fn assert_no_distill_writes(connection: &DbConnection, workspace_id: &str) -> TestResult {
+        ensure(
+            connection
+                .list_curation_candidates(workspace_id, None, None, None)
+                .map_err(|error| error.to_string())?
+                .is_empty(),
+            "failed distillation leaves no candidate prefix",
+        )?;
+        ensure_equal(
+            &count_distill_audit_rows(connection, workspace_id)?,
+            &0,
+            "failed distillation leaves no audit prefix",
+        )?;
+        ensure_equal(
+            &connection
+                .count_evidence_spans_for_workspace(workspace_id)
+                .map_err(|error| error.to_string())?,
+            &0,
+            "failed distillation leaves no evidence prefix",
+        )?;
+        ensure(
+            connection
+                .get_session_by_cass_id(workspace_id, super::JOURNAL_DISTILL_SESSION_KEY)
+                .map_err(|error| error.to_string())?
+                .is_none(),
+            "failed distillation leaves no synthetic session",
+        )
+    }
+
+    #[test]
+    fn distill_apply_rejects_changed_sources_without_side_effects() -> TestResult {
+        let changes = [
+            ("body", "replacement observation after planning"),
+            ("structured", "{\"cmd\":\"cargo check\",\"exitCode\":7}"),
+            ("instruction_risk", "high"),
+            ("kind", "note"),
+            ("tombstoned_at", "2050-01-01T00:00:00Z"),
+            ("distilled_at", "2050-01-01T00:00:00Z"),
+        ];
+        for (field, value) in changes {
+            let (_dir, workspace_path, database_path, proposals) = seed_surprise_distill_plan(
+                "jrn-dst-stale",
+                &["the cache invalidation sweeps run backwards on the replica"],
+            )?;
+            let workspace_id = crate::core::curate::stable_workspace_id(&workspace_path);
+            let connection =
+                DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+            let snapshot = distill_source_snapshot(&connection, &workspace_id)?;
+            let entry_id = &snapshot[0].entry_id;
+            connection
+                .execute_for(
+                    crate::db::DbOperation::Execute,
+                    &format!("UPDATE journal_entries SET {field} = ?1 WHERE entry_id = ?2"),
+                    &[
+                        sqlmodel_core::Value::Text(value.to_owned()),
+                        sqlmodel_core::Value::Text(entry_id.clone()),
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+            let changed = distill_source_snapshot(&connection, &workspace_id)?;
+            let result = super::apply_distill_proposals(
+                &connection,
+                &workspace_id,
+                &proposals,
+                &snapshot,
+                super::distill_duplicate_similarity_threshold(&workspace_path),
+            );
+            ensure(
+                result.is_err(),
+                &format!("changed {field} must refuse the stale plan"),
+            )?;
+            ensure_equal(
+                &distill_source_snapshot(&connection, &workspace_id)?,
+                &changed,
+                "refusal must not alter the changed sources",
+            )?;
+            assert_no_distill_writes(&connection, &workspace_id)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distill_apply_late_candidate_collision_rolls_back_the_entire_batch() -> TestResult {
+        let (_dir, workspace_path, database_path, proposals) = seed_surprise_distill_plan(
+            "jrn-dst-atomic",
+            &[
+                "the replica cache invalidates before its commit is durable",
+                "the scheduler drops its wakeup after a timer rollover",
+            ],
+        )?;
+        let workspace_id = crate::core::curate::stable_workspace_id(&workspace_path);
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        let snapshot = distill_source_snapshot(&connection, &workspace_id)?;
+        let threshold = super::distill_duplicate_similarity_threshold(&workspace_path);
+        let later = &proposals[1];
+        let later_sources: Vec<_> = snapshot
+            .iter()
+            .filter(|entry| later.member_entry_ids.contains(&entry.entry_id))
+            .collect();
+        let mut foreign = super::distill_candidate_input(
+            &workspace_id,
+            later,
+            &later_sources,
+            threshold,
+            "2050-01-01T00:00:00Z",
+        )
+        .map_err(|error| error.to_string())?;
+        let foreign_path = workspace_path.join("foreign");
+        let foreign_workspace = crate::core::curate::stable_workspace_id(&foreign_path);
+        connection
+            .insert_workspace(
+                &foreign_workspace,
+                &crate::db::CreateWorkspaceInput {
+                    path: foreign_path.to_string_lossy().into_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        foreign.workspace_id = foreign_workspace.clone();
+        let collision_id = super::distill_candidate_id(&workspace_id, later);
+        connection
+            .insert_curation_candidate(&collision_id, &foreign)
+            .map_err(|error| error.to_string())?;
+
+        let result = super::apply_distill_proposals(
+            &connection,
+            &workspace_id,
+            &proposals,
+            &snapshot,
+            threshold,
+        );
+        ensure(
+            result.is_err(),
+            "later primary-key collision must fail apply",
+        )?;
+        assert_no_distill_writes(&connection, &workspace_id)?;
+        ensure_equal(
+            &distill_source_snapshot(&connection, &workspace_id)?,
+            &snapshot,
+            "rollback preserves every source's unconsumed state",
+        )?;
+        ensure(
+            connection
+                .get_curation_candidate(&foreign_workspace, &collision_id)
+                .map_err(|error| error.to_string())?
+                .is_some(),
+            "the unrelated colliding candidate remains intact",
+        )
+    }
+
+    #[test]
+    fn distill_apply_replays_without_writes_and_rejects_overlapping_plans() -> TestResult {
+        let (_dir, workspace_path, database_path) = seed_journal_workspace("jrn-dst-overlap")?;
+        write_workspace_config(
+            &workspace_path,
+            "[learn]\ncluster_coherence_threshold = 0.2\n",
+        )?;
+        let options = append_options(&workspace_path, None, JournalSource::Hook);
+        let failure = failure_draft(
+            "cargo test --lib",
+            101,
+            "assertion failed: stale cache generation",
+            "cargo test failed because the cache generation was stale",
+        );
+        for _ in 0..2 {
+            append_journal_entry(&options, &failure).map_err(|error| error.to_string())?;
+        }
+        let first = distill_journal_entries(&distill_options(&workspace_path, false))
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &first.proposals.len(),
+            &1,
+            "identical failures share one proposal",
+        )?;
+        let workspace_id = crate::core::curate::stable_workspace_id(&workspace_path);
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        let first_snapshot = distill_source_snapshot(&connection, &workspace_id)?;
+        connection.close().map_err(|error| error.to_string())?;
+
+        append_journal_entry(&options, &failure).map_err(|error| error.to_string())?;
+        let competing = distill_journal_entries(&distill_options(&workspace_path, false))
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &competing.proposals.len(),
+            &1,
+            "the grown cluster is one proposal",
+        )?;
+        ensure_equal(
+            &competing.proposals[0].cluster_size,
+            &3,
+            "the competing plan overlaps both old sources and the new entry",
+        )?;
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        let competing_snapshot = distill_source_snapshot(&connection, &workspace_id)?;
+        let threshold = super::distill_duplicate_similarity_threshold(&workspace_path);
+        let applied = super::apply_distill_proposals(
+            &connection,
+            &workspace_id,
+            &first.proposals,
+            &first_snapshot,
+            threshold,
+        )
+        .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &applied.candidate_ids.len(),
+            &1,
+            "the first plan commits once",
+        )?;
+        let after_first = distill_source_snapshot(&connection, &workspace_id)?;
+        let replayed = super::apply_distill_proposals(
+            &connection,
+            &workspace_id,
+            &first.proposals,
+            &first_snapshot,
+            threshold,
+        )
+        .map_err(|error| error.to_string())?;
+        ensure(
+            replayed.candidate_ids.is_empty(),
+            "receipt replay inserts no candidate",
+        )?;
+        ensure(
+            replayed.audit_ids.is_empty(),
+            "receipt replay appends no audit",
+        )?;
+        ensure(
+            super::apply_distill_proposals(
+                &connection,
+                &workspace_id,
+                &competing.proposals,
+                &competing_snapshot,
+                threshold,
+            )
+            .is_err(),
+            "an overlapping plan cannot consume an entry twice",
+        )?;
+        ensure_equal(
+            &distill_source_snapshot(&connection, &workspace_id)?,
+            &after_first,
+            "replay and losing plan preserve the winner and new pending source",
+        )?;
+        ensure_equal(
+            &count_distill_audit_rows(&connection, &workspace_id)?,
+            &1,
+            "only the winning plan has an audit",
+        )?;
+        ensure_equal(
+            &connection
+                .list_curation_candidates(&workspace_id, None, None, None)
+                .map_err(|error| error.to_string())?
+                .len(),
+            &1,
+            "only the winning plan has a candidate",
+        )?;
+        ensure_equal(
+            &connection
+                .count_evidence_spans_for_workspace(&workspace_id)
+                .map_err(|error| error.to_string())?,
+            &2,
+            "only the winning plan has evidence",
+        )
+    }
+
+    #[test]
+    fn distill_apply_does_not_consume_sources_for_unrelated_candidate_ids() -> TestResult {
+        for changed_payload in [false, true] {
+            let (_dir, workspace_path, database_path, proposals) = seed_surprise_distill_plan(
+                "jrn-dst-receipt",
+                &["the transaction replay skips the replica acknowledgement"],
+            )?;
+            let workspace_id = crate::core::curate::stable_workspace_id(&workspace_path);
+            let connection =
+                DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+            let snapshot = distill_source_snapshot(&connection, &workspace_id)?;
+            let threshold = super::distill_duplicate_similarity_threshold(&workspace_path);
+            let entries: Vec<_> = snapshot.iter().collect();
+            let mut input = super::distill_candidate_input(
+                &workspace_id,
+                &proposals[0],
+                &entries,
+                threshold,
+                "2050-01-01T00:00:00Z",
+            )
+            .map_err(|error| error.to_string())?;
+            if changed_payload {
+                input.proposed_content = Some("an unrelated replacement candidate".to_owned());
+            }
+            let candidate_id = super::distill_candidate_id(&workspace_id, &proposals[0]);
+            connection
+                .insert_curation_candidate(&candidate_id, &input)
+                .map_err(|error| error.to_string())?;
+            let before = connection
+                .get_curation_candidate(&workspace_id, &candidate_id)
+                .map_err(|error| error.to_string())?;
+            ensure(
+                super::apply_distill_proposals(
+                    &connection,
+                    &workspace_id,
+                    &proposals,
+                    &snapshot,
+                    threshold,
+                )
+                .is_err(),
+                "an existing ID without a complete matching application is not a replay",
+            )?;
+            ensure_equal(
+                &distill_source_snapshot(&connection, &workspace_id)?,
+                &snapshot,
+                "candidate collision does not consume journal entries",
+            )?;
+            ensure_equal(
+                &connection
+                    .get_curation_candidate(&workspace_id, &candidate_id)
+                    .map_err(|error| error.to_string())?,
+                &before,
+                "candidate collision preserves the existing candidate",
+            )?;
+            ensure_equal(
+                &count_distill_audit_rows(&connection, &workspace_id)?,
+                &0,
+                "candidate collision appends no distillation audit",
+            )?;
+            ensure(
+                connection
+                    .get_session_by_cass_id(&workspace_id, super::JOURNAL_DISTILL_SESSION_KEY)
+                    .map_err(|error| error.to_string())?
+                    .is_none(),
+                "candidate collision creates no session",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distill_apply_refuses_orphaned_evidence_without_consuming_sources() -> TestResult {
+        let (_dir, workspace_path, database_path, proposals) = seed_surprise_distill_plan(
+            "jrn-dst-evidence",
+            &["the local journal repeats a replica cache regression"],
+        )?;
+        let workspace_id = crate::core::curate::stable_workspace_id(&workspace_path);
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        let snapshot = distill_source_snapshot(&connection, &workspace_id)?;
+        let session_id = connection
+            .with_transaction(|| super::ensure_distill_session(&connection, &workspace_id))
+            .map_err(|error| error.to_string())?;
+        let span_id = super::deterministic_distill_id(
+            "ev_",
+            &[&workspace_id, "journal_distill", &snapshot[0].entry_id],
+        );
+        let other_content = "unrelated evidence that must never support this journal proposal";
+        connection
+            .insert_evidence_span(
+                &span_id,
+                &crate::db::CreateEvidenceSpanInput {
+                    workspace_id: workspace_id.clone(),
+                    session_id: session_id.clone(),
+                    memory_id: None,
+                    producer_kind: crate::db::EvidenceProducerKind::JournalDistill,
+                    cass_span_id: "journal:unrelated".to_owned(),
+                    span_kind: "summary".to_owned(),
+                    start_line: 1,
+                    end_line: 1,
+                    start_byte: None,
+                    end_byte: None,
+                    role: Some("journal_distill".to_owned()),
+                    excerpt: other_content.to_owned(),
+                    content_hash: format!(
+                        "blake3:{}",
+                        blake3::hash(other_content.as_bytes()).to_hex()
+                    ),
+                    metadata_json: None,
+                    inherited_redaction_classes: Vec::new(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        ensure(
+            super::apply_distill_proposals(
+                &connection,
+                &workspace_id,
+                &proposals,
+                &snapshot,
+                super::distill_duplicate_similarity_threshold(&workspace_path),
+            )
+            .is_err(),
+            "a deterministic evidence ID cannot alias an unrelated span",
+        )?;
+        ensure_equal(
+            &distill_source_snapshot(&connection, &workspace_id)?,
+            &snapshot,
+            "evidence collision rolls back the source claim",
+        )?;
+        ensure(
+            connection
+                .list_curation_candidates(&workspace_id, None, None, None)
+                .map_err(|error| error.to_string())?
+                .is_empty(),
+            "evidence collision creates no candidate",
+        )?;
+        ensure_equal(
+            &count_distill_audit_rows(&connection, &workspace_id)?,
+            &0,
+            "evidence collision creates no audit",
+        )?;
+        let existing = connection
+            .get_evidence_span(&span_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("the original evidence must remain")?;
+        ensure_equal(
+            &existing.excerpt.as_str(),
+            &other_content,
+            "original evidence is preserved",
+        )?;
+        ensure_equal(
+            &existing.session_id,
+            &session_id,
+            "original evidence provenance is preserved",
         )
     }
 
