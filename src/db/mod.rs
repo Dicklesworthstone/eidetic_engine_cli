@@ -37518,15 +37518,36 @@ impl DbConnection {
     ///
     /// Returns links in deterministic order for reproducible graph builds.
     pub fn list_all_memory_links(&self, limit: Option<u32>) -> Result<Vec<StoredMemoryLink>> {
-        let mut sql = String::from(
-            "SELECT id, src_memory_id, dst_memory_id, relation, weight, confidence, directed, evidence_count, last_reinforced_at, source, created_at, created_by, metadata_json FROM memory_links ORDER BY relation ASC, src_memory_id ASC, dst_memory_id ASC, id ASC",
-        );
+        self.list_projection_memory_links(None, limit)
+    }
 
+    pub(crate) fn list_projection_memory_links(
+        &self,
+        workspace_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<StoredMemoryLink>> {
+        let mut sql = String::from(
+            "SELECT l.id, l.src_memory_id, l.dst_memory_id, l.relation, l.weight, l.confidence,
+                    l.directed, l.evidence_count, l.last_reinforced_at, l.source, l.created_at,
+                    l.created_by, l.metadata_json FROM memory_links l",
+        );
+        let mut params = Vec::new();
+        if let Some(workspace_id) = workspace_id {
+            sql.push_str(
+                " JOIN memories src ON src.id = l.src_memory_id
+                  JOIN memories dst ON dst.id = l.dst_memory_id
+                  WHERE src.workspace_id = ?1 AND dst.workspace_id = ?1",
+            );
+            params.push(Value::Text(workspace_id.to_owned()));
+        }
+        sql.push_str(
+            " ORDER BY l.relation ASC, l.src_memory_id ASC, l.dst_memory_id ASC, l.id ASC",
+        );
         if let Some(lim) = limit {
             sql.push_str(&format!(" LIMIT {}", lim));
         }
 
-        let rows = self.query_for(DbOperation::Query, &sql, &[])?;
+        let rows = self.query_for(DbOperation::Query, &sql, &params)?;
         rows.iter().map(stored_memory_link_from_row).collect()
     }
 }

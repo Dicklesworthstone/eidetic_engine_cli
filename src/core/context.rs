@@ -12557,7 +12557,8 @@ fn apply_personalized_pagerank_rerank(
         crate::graph::ppr::personalized_pagerank_cache_params(policy, &seed_weights);
     // Typed edges are derived from live memory fields. An edit can change
     // the graph while leaving both explicit links and review holds unchanged.
-    let typed_edges = match crate::graph::typed_memory_graph_edges(connection, None) {
+    let scope = BTreeSet::from([snapshot.workspace_id.clone()]);
+    let typed_edges = match crate::graph::typed_memory_graph_edges(connection, Some(&scope)) {
         Ok(edges) => edges,
         Err(error) => {
             push_degradation(

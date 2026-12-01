@@ -2704,9 +2704,17 @@ pub(crate) fn graph_projection_links(
     conn: &DbConnection,
     options: &ProjectionOptions,
 ) -> GraphResult<Vec<StoredMemoryLink>> {
+    graph_projection_links_in_scope(conn, None, options)
+}
+
+fn graph_projection_links_in_scope(
+    conn: &DbConnection,
+    workspace_id: Option<&str>,
+    options: &ProjectionOptions,
+) -> GraphResult<Vec<StoredMemoryLink>> {
     let snapshot = GraphReadSnapshot::begin_or_borrow(conn)?;
     let links = conn
-        .list_all_memory_links(options.link_limit)
+        .list_projection_memory_links(workspace_id, options.link_limit)
         .map_err(|error| GraphError::storage("query memory links", error))?;
     let links = links
         .into_iter()
@@ -3599,7 +3607,8 @@ pub fn refresh_graph_snapshot(
     options: &CentralityRefreshOptions,
 ) -> GraphResult<GraphRefreshJobReport> {
     if options.dry_run {
-        let (centrality, _) = refresh_centrality_with_source_links(conn, options)?;
+        let (centrality, _) =
+            refresh_centrality_with_source_links(conn, Some(workspace_id), options)?;
         Ok(GraphRefreshJobReport {
             centrality,
             workspace_id: workspace_id.to_owned(),
@@ -3754,7 +3763,8 @@ fn refresh_graph_snapshot_in_transaction(
     options: &CentralityRefreshOptions,
     write_owner: &GraphSnapshotWriteOwner<'_>,
 ) -> GraphResult<GraphRefreshJobReport> {
-    let (centrality, links) = refresh_centrality_with_source_links(conn, options)?;
+    let (centrality, links) =
+        refresh_centrality_with_source_links(conn, Some(workspace_id), options)?;
     let mut report = GraphRefreshJobReport {
         centrality,
         workspace_id: workspace_id.to_owned(),
@@ -4218,12 +4228,13 @@ pub fn refresh_centrality(
     conn: &DbConnection,
     options: &CentralityRefreshOptions,
 ) -> GraphResult<CentralityRefreshReport> {
-    let (centrality, _) = refresh_centrality_with_source_links(conn, options)?;
+    let (centrality, _) = refresh_centrality_with_source_links(conn, None, options)?;
     Ok(centrality)
 }
 
 fn refresh_centrality_with_source_links(
     conn: &DbConnection,
+    workspace_id: Option<&str>,
     options: &CentralityRefreshOptions,
 ) -> GraphResult<(CentralityRefreshReport, Vec<StoredMemoryLink>)> {
     let projection_opts = ProjectionOptions {
@@ -4231,7 +4242,7 @@ fn refresh_centrality_with_source_links(
         min_weight: options.min_weight,
         min_confidence: options.min_confidence,
     };
-    let links = graph_projection_links(conn, &projection_opts)?;
+    let links = graph_projection_links_in_scope(conn, workspace_id, &projection_opts)?;
     let centrality = refresh_centrality_from_links(
         &links,
         options.dry_run,
@@ -6193,7 +6204,7 @@ pub(crate) fn inspect_memory_link_sources(
             "graph source projection thresholds must be finite",
         ));
     }
-    let links = graph_projection_links(conn, &projection)?;
+    let links = graph_projection_links_in_scope(conn, Some(workspace_id), &projection)?;
     options.current_generation =
         u32::try_from(links.len()).map_err(|_| GraphError::NumericOverflow {
             field: "source link count",
@@ -6466,6 +6477,7 @@ pub fn export_graph_snapshot(
     let snapshot = if let Some(snapshot_id) = &options.snapshot_id {
         conn.get_graph_snapshot(snapshot_id)
             .map_err(|error| GraphError::storage("query graph snapshot", error))?
+            .filter(|snapshot| snapshot.workspace_id == options.workspace_id)
     } else {
         conn.get_latest_graph_snapshot(&options.workspace_id, options.graph_type)
             .map_err(|error| GraphError::storage("inspect latest graph snapshot", error))?
@@ -11778,6 +11790,18 @@ mod tests {
         assert_eq!(json["artifact"]["mediaType"], "text/vnd.mermaid");
         assert_eq!(json["graph"]["edgeCount"], 2);
 
+        let other = graph_result(super::export_graph_snapshot(
+            &connection,
+            &super::GraphExportOptions {
+                workspace_id: OTHER_WORKSPACE_ID.to_owned(),
+                snapshot_id: Some("gsnap_0000000000000000000000001".to_owned()),
+                ..Default::default()
+            },
+        ))?;
+        assert_eq!(other.status, super::GraphExportStatus::NoSnapshot);
+        assert!(other.snapshot.is_none());
+        assert!(!other.diagram.contains("Source Memory"));
+
         connection.close().map_err(|error| error.to_string())
     }
 
@@ -13464,6 +13488,83 @@ mod tests {
         );
         assert_eq!(moved.validation.generation_delta, Some(0));
         connection.close().map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn memory_link_snapshots_apply_workspace_ownership_before_link_limit() -> TestResult {
+        let connection = open_projection_db()?;
+        connection
+            .insert_workspace(
+                OTHER_WORKSPACE_ID,
+                &CreateWorkspaceInput {
+                    path: "/tmp/ee-other-graph".to_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        for id in [MEMORY_D, MEMORY_E] {
+            insert_memory_in_workspace_with_kind(
+                &connection,
+                OTHER_WORKSPACE_ID,
+                id,
+                "fact",
+                "Other graph",
+            )?;
+        }
+        // A-B sorts first in the store. It must neither consume the other
+        // workspace's one-link budget nor appear in its persisted topology.
+        insert_link(
+            &connection,
+            "link_00000000000000000000000158",
+            MEMORY_A,
+            MEMORY_B,
+            true,
+            1.0,
+            1.0,
+        )?;
+        insert_link(
+            &connection,
+            "link_00000000000000000000000159",
+            MEMORY_D,
+            MEMORY_E,
+            true,
+            1.0,
+            1.0,
+        )?;
+        let options = super::CentralityRefreshOptions {
+            link_limit: Some(1),
+            ..Default::default()
+        };
+        let refreshed = graph_result(super::refresh_graph_snapshot(
+            &connection,
+            OTHER_WORKSPACE_ID,
+            &options,
+        ))?;
+        let scored: BTreeSet<_> = refreshed
+            .centrality
+            .scores
+            .iter()
+            .map(|score| score.memory_id.as_str())
+            .collect();
+        assert_eq!(scored, BTreeSet::from([MEMORY_D, MEMORY_E]));
+        let stored = connection
+            .get_latest_graph_snapshot(OTHER_WORKSPACE_ID, GraphSnapshotType::MemoryLinks)
+            .map_err(|error| error.to_string())?
+            .ok_or("missing workspace snapshot")?;
+        assert!(!stored.metrics_json.contains(MEMORY_A));
+        connection
+            .execute_raw(&format!(
+                "UPDATE memory_links SET weight = 0 WHERE src_memory_id = '{MEMORY_A}'"
+            ))
+            .map_err(|error| error.to_string())?;
+        let inspected = graph_result(super::inspect_memory_link_snapshot(
+            &connection,
+            OTHER_WORKSPACE_ID,
+        ))?;
+        assert!(inspected.validation.is_usable());
+        assert_eq!(inspected.validation.current_generation, 1);
+        Ok(())
     }
 
     #[cfg(feature = "graph")]
