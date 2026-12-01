@@ -2664,7 +2664,11 @@ fn drain_team_inbound_search_index(
     workspace_id: &str,
     workspace_path: &std::path::Path,
 ) -> Result<usize, OriginStreamError> {
-    let index_dir = workspace_path.join(".ee").join("index");
+    let index_dir = crate::config::workspace::resolve_store_index_dir(
+        workspace_path,
+        Some(std::path::Path::new(connection.path())),
+        None,
+    );
     crate::core::index::process_pending_index_jobs_coalesced(
         connection,
         workspace_id,
@@ -10991,9 +10995,27 @@ mod tests {
 
     #[test]
     fn hydrated_team_memory_is_searchable_under_team_scope() {
+        assert_hydrated_team_memory_is_searchable_under_team_scope(".ee");
+    }
+
+    #[test]
+    fn hydrated_team_memory_publishes_only_the_selected_store_index() {
+        for store_dir in [".ee-campaign", "alternate/.ee"] {
+            assert_hydrated_team_memory_is_searchable_under_team_scope(store_dir);
+        }
+    }
+
+    fn assert_hydrated_team_memory_is_searchable_under_team_scope(store_dir: &str) {
         let workspace = tempfile::tempdir().expect("workspace");
-        let ee_dir = workspace.path().join(".ee");
+        let ee_dir = workspace.path().join(store_dir);
         std::fs::create_dir_all(&ee_dir).expect("ee dir");
+        let default_index = workspace.path().join(".ee/index");
+        let default_sentinel = default_index.join("unrelated-store.sentinel");
+        if store_dir != ".ee" {
+            std::fs::create_dir_all(&default_index).expect("unrelated index directory");
+            std::fs::write(&default_sentinel, b"unrelated index must remain untouched")
+                .expect("unrelated index sentinel");
+        }
         let database = ee_dir.join("ee.db");
         let connection = crate::db::DbConnection::open_file(&database).expect("open");
         connection.migrate().expect("migrate");
@@ -11089,10 +11111,37 @@ mod tests {
             drained > 0,
             "hydrate must leave a drainable Incremental job ({pending_before:?})"
         );
+        assert!(
+            ee_dir.join("index/meta.json").is_file(),
+            "team hydration must publish beside the addressed database before any reader runs"
+        );
+        assert!(
+            connection
+                .list_search_index_jobs(
+                    "wsp_persistfixture000000000001",
+                    Some(crate::db::SearchIndexJobStatus::Pending),
+                )
+                .expect("remaining index jobs")
+                .is_empty(),
+            "hydrated memory publication must discharge the addressed store's queue"
+        );
+        if store_dir != ".ee" {
+            assert_eq!(
+                std::fs::read(&default_sentinel).expect("unrelated index sentinel remains"),
+                b"unrelated index must remain untouched"
+            );
+            assert_eq!(
+                std::fs::read_dir(&default_index)
+                    .expect("unrelated index directory remains")
+                    .count(),
+                1,
+                "alternate-store hydration must not publish files in the default index"
+            );
+        }
         let search = crate::core::search::run_search(&crate::core::search::SearchOptions {
             workspace_path: workspace.path().to_path_buf(),
             database_path: Some(database),
-            index_dir: Some(ee_dir.join("index")),
+            index_dir: None,
             query: "Acme Corp".to_owned(),
             limit: 10,
             speed: crate::search::SpeedMode::Instant,
@@ -11136,7 +11185,7 @@ mod tests {
                 workspace_path: workspace.path().to_path_buf(),
                 bead_id: None,
                 database_path: Some(ee_dir.join("ee.db")),
-                index_dir: Some(ee_dir.join("index")),
+                index_dir: None,
                 query: "Acme Corp".to_owned(),
                 speed: crate::search::SpeedMode::Instant,
                 source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
