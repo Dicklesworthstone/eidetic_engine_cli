@@ -2442,6 +2442,7 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
     let created_at = Utc::now().to_rfc3339();
     let mut degraded = backup_degradations(
         &workspace_path,
+        &database_path,
         options.include_derived,
         options.include_graph_cache,
     );
@@ -6651,7 +6652,13 @@ fn collect_derived_payloads(
     degraded: &mut Vec<BackupDegradation>,
 ) -> Vec<BackupDerivedPayload> {
     let mut payloads = Vec::new();
-    collect_index_manifest_payloads(workspace_path, captured_at, degraded, &mut payloads);
+    collect_index_manifest_payloads(
+        workspace_path,
+        Path::new(connection.path()),
+        captured_at,
+        degraded,
+        &mut payloads,
+    );
     collect_shard_fanout_payloads(
         workspace_path,
         workspace_id,
@@ -6690,21 +6697,22 @@ fn collect_graph_cache_payloads(
 
 fn collect_index_manifest_payloads(
     workspace_path: &Path,
+    database_path: &Path,
     captured_at: &str,
     degraded: &mut Vec<BackupDegradation>,
     payloads: &mut Vec<BackupDerivedPayload>,
 ) {
+    let index_dir = crate::config::workspace::resolve_store_index_dir(
+        workspace_path,
+        Some(database_path),
+        None,
+    );
+    let store_dir = crate::config::workspace::standard_store_dir(database_path)
+        .map_or_else(|| workspace_path.join(WORKSPACE_MARKER), Path::to_path_buf);
     let candidates = [
-        workspace_path
-            .join(WORKSPACE_MARKER)
-            .join("index")
-            .join("ee.index_manifest.json"),
-        workspace_path
-            .join(WORKSPACE_MARKER)
-            .join("index")
-            .join("meta.json"),
-        workspace_path
-            .join(WORKSPACE_MARKER)
+        index_dir.join("ee.index_manifest.json"),
+        index_dir.join("meta.json"),
+        store_dir
             .join("indexes")
             .join("combined")
             .join("manifest.json"),
@@ -13419,14 +13427,17 @@ fn safe_file_stem(value: &str) -> String {
 
 fn backup_degradations(
     workspace_path: &Path,
+    database_path: &Path,
     include_derived: bool,
     include_graph_cache: bool,
 ) -> Vec<BackupDegradation> {
     let mut degraded = Vec::new();
-    let index_manifest = workspace_path
-        .join(WORKSPACE_MARKER)
-        .join(crate::core::index::DEFAULT_INDEX_SUBDIR)
-        .join("meta.json");
+    let index_manifest = crate::config::workspace::resolve_store_index_dir(
+        workspace_path,
+        Some(database_path),
+        None,
+    )
+    .join("meta.json");
     if !include_derived && !index_manifest.is_file() {
         degraded.push(BackupDegradation::warning(
             "index_manifest_missing",
@@ -14296,6 +14307,13 @@ mod tests {
     fn fixture_with_memory_content(
         content: &str,
     ) -> Result<(TempDir, PathBuf, PathBuf), DomainError> {
+        fixture_with_memory_content_in_store(content, WORKSPACE_MARKER)
+    }
+
+    fn fixture_with_memory_content_in_store(
+        content: &str,
+        store_dir: &str,
+    ) -> Result<(TempDir, PathBuf, PathBuf), DomainError> {
         let tempdir = tempfile::tempdir().map_err(|error| DomainError::Storage {
             message: error.to_string(),
             repair: None,
@@ -14307,7 +14325,12 @@ mod tests {
                 repair: None,
             }
         })?;
-        let database = workspace.join(WORKSPACE_MARKER).join(DEFAULT_DB_FILE);
+        let store = workspace.join(store_dir);
+        fs::create_dir_all(&store).map_err(|error| DomainError::Storage {
+            message: error.to_string(),
+            repair: None,
+        })?;
+        let database = store.join(DEFAULT_DB_FILE);
         let connection =
             DbConnection::open_file(&database).map_err(|error| DomainError::Storage {
                 message: error.to_string(),
@@ -18837,6 +18860,111 @@ mod tests {
                 .any(|derived| derived.kind == "wal_holds"),
             "verify checks WAL hold derived asset",
         )
+    }
+
+    #[test]
+    fn include_derived_backs_up_only_the_addressed_store_index_manifests() -> TestResult {
+        for store_dir in [WORKSPACE_MARKER, ".ee-campaign", "alternate/.ee"] {
+            let (tempdir, workspace, database) =
+                fixture_with_memory_content_in_store("Selected store backup memory", store_dir)
+                    .map_err(|error| error.message())?;
+            let store = workspace.join(store_dir);
+            let manifests = [
+                "index/meta.json",
+                "index/ee.index_manifest.json",
+                "indexes/combined/manifest.json",
+            ];
+            for relative in manifests {
+                let selected = store.join(relative);
+                fs::create_dir_all(selected.parent().ok_or("manifest parent")?)
+                    .map_err(|error| error.to_string())?;
+                fs::write(&selected, br#"{"store":"selected"}"#)
+                    .map_err(|error| error.to_string())?;
+                if store_dir != WORKSPACE_MARKER {
+                    let unrelated = workspace.join(WORKSPACE_MARKER).join(relative);
+                    fs::create_dir_all(unrelated.parent().ok_or("unrelated manifest parent")?)
+                        .map_err(|error| error.to_string())?;
+                    fs::write(unrelated, br#"{"store":"unrelated"}"#)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+
+            let created = create_backup(&BackupCreateOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(database),
+                output_dir: Some(tempdir.path().join("backups")),
+                label: Some("selected-index".to_owned()),
+                redaction_level: RedactionLevel::Standard,
+                include_derived: true,
+                include_graph_cache: false,
+                dry_run: false,
+            })
+            .map_err(|error| error.message())?;
+            let index_manifests: Vec<_> = created
+                .derived
+                .iter()
+                .filter(|asset| asset.kind == "index_manifest")
+                .collect();
+            assert_eq!(index_manifests.len(), manifests.len(), "{store_dir}");
+            for asset in index_manifests {
+                let bytes = fs::read(Path::new(&created.backup_path).join(&asset.path))
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(bytes, br#"{"store":"selected"}"#, "{}", asset.path);
+            }
+            let verified = verify_backup(&BackupVerifyOptions {
+                workspace_path: workspace.clone(),
+                backup_path: PathBuf::from(&created.backup_path),
+            })
+            .map_err(|error| error.message())?;
+            assert_eq!(verified.status.as_str(), "verified");
+            if store_dir != WORKSPACE_MARKER {
+                for relative in manifests {
+                    let bytes = fs::read(workspace.join(WORKSPACE_MARKER).join(relative))
+                        .map_err(|error| error.to_string())?;
+                    assert_eq!(bytes, br#"{"store":"unrelated"}"#);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_reports_missing_selected_index_without_borrowing_default_manifests() -> TestResult {
+        let (tempdir, workspace, database) =
+            fixture_with_memory_content_in_store("Campaign backup memory", ".ee-campaign")
+                .map_err(|error| error.message())?;
+        let default_index = workspace.join(".ee/index");
+        fs::create_dir_all(&default_index).map_err(|error| error.to_string())?;
+        fs::write(default_index.join("meta.json"), br#"{"store":"unrelated"}"#)
+            .map_err(|error| error.to_string())?;
+        for include_derived in [false, true] {
+            let created = create_backup(&BackupCreateOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(database.clone()),
+                output_dir: Some(tempdir.path().join("backups")),
+                label: Some("missing-selected-index".to_owned()),
+                redaction_level: RedactionLevel::Standard,
+                include_derived,
+                include_graph_cache: false,
+                dry_run: false,
+            })
+            .map_err(|error| error.message())?;
+            assert!(
+                created
+                    .derived
+                    .iter()
+                    .all(|asset| asset.kind != "index_manifest")
+            );
+            assert!(
+                created
+                    .degraded
+                    .iter()
+                    .any(|entry| entry.code == "index_manifest_missing"),
+                "the addressed index is missing even when another store has a manifest"
+            );
+        }
+        assert!(!workspace.join(".ee-campaign/index").exists());
+        Ok(())
     }
 
     #[cfg(unix)]
