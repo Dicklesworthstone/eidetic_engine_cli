@@ -2,11 +2,19 @@
 //!
 //! The scanner inventories pre-v1 Eidetic artifacts without mutating storage.
 //! It classifies likely memory/session/config/index files, computes provenance
-//! hashes, and flags content that must be quarantined or manually reviewed
-//! before any future import writes are implemented.
+//! hashes, and flags content that must be quarantined or manually reviewed.
+//! The separate memory-export adapter imports only the original agent's
+//! supported JSON export, through the native audited writer.
 //!
 //! The mapping report (EE-271) explains how each legacy artifact type maps to
 //! the new ee format, including field transformations and trust adjustments.
+
+#[path = "legacy_memory_export.rs"]
+mod memory_export;
+pub use memory_export::{
+    LEGACY_EXPORT_MAX_INPUT_BYTES, LEGACY_EXPORT_MAX_RECORDS, LegacyExportImportError,
+    LegacyExportImportOptions, LegacyExportImportReport, import_eidetic_legacy_export,
+};
 
 use std::fmt;
 use std::fs::{self, File};
@@ -396,7 +404,7 @@ impl fmt::Display for LegacyImportScanError {
         match self {
             Self::DryRunRequired => write!(
                 formatter,
-                "legacy Eidetic import is read-only in this release; pass --dry-run"
+                "legacy artifact scanning is read-only; pass --dry-run"
             ),
             Self::Io { path, message } => {
                 write!(formatter, "I/O error at {}: {message}", path.display())

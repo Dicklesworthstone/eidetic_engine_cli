@@ -888,13 +888,49 @@ fn import_jsonl_records_with_policy(
     native_trust_policy: NativeTrustPolicy,
     source_auth: Option<&StoreAuthRoot>,
 ) -> Result<JsonlImportReport, JsonlImportError> {
-    let workspace_path = normalize_path(&options.workspace_path);
     ensure_import_source_path_is_regular_file(&options.source_path)?;
     let source_path = normalize_path(&options.source_path);
-    let source_id = source_id(&source_path);
     let input = read_jsonl_source_bounded(&source_path)?;
+    import_jsonl_text_with_policy(options, &input, native_trust_policy, source_auth, None)
+}
 
-    let parsed = parse_jsonl_source(&input);
+/// Import an internally adapted record stream through the same validation,
+/// transaction, replay checks, and index publication as a file import.
+/// Callers screen and bound their original source before adapting it. The
+/// provenance map contains generated, screened audit metadata keyed by memory
+/// ID; it cannot grant native trust or change the record's storage fields.
+pub(crate) fn import_jsonl_records_from_text(
+    options: &JsonlImportOptions,
+    input: &str,
+    provenance: &BTreeMap<String, JsonValue>,
+) -> Result<JsonlImportReport, JsonlImportError> {
+    import_jsonl_text_with_policy(
+        options,
+        input,
+        NativeTrustPolicy::StoreAuthenticatedOnly,
+        None,
+        Some(provenance),
+    )
+}
+
+fn import_jsonl_text_with_policy(
+    options: &JsonlImportOptions,
+    input: &str,
+    native_trust_policy: NativeTrustPolicy,
+    source_auth: Option<&StoreAuthRoot>,
+    provenance: Option<&BTreeMap<String, JsonValue>>,
+) -> Result<JsonlImportReport, JsonlImportError> {
+    if input.len() as u64 > JSONL_IMPORT_MAX_INPUT_BYTES {
+        return Err(JsonlImportError::Io {
+            path: options.source_path.clone(),
+            message: "adapted JSONL source exceeds the import byte limit".to_owned(),
+        });
+    }
+    let workspace_path = normalize_path(&options.workspace_path);
+    let source_path = normalize_path(&options.source_path);
+    let source_id = source_id(&source_path);
+
+    let parsed = parse_jsonl_source(input);
     let mut report = report_from_parsed(
         &workspace_path,
         &source_path,
@@ -1122,6 +1158,18 @@ fn import_jsonl_records_with_policy(
                 )?;
             }
             connection.restore_imported_memory_updated_at(&memory.id, &memory.updated_at)?;
+            let audit_details = match provenance.and_then(|items| items.get(&memory.id)) {
+                Some(source_provenance) => {
+                    let mut details: JsonValue = serde_json::from_str(&memory.details)
+                        .map_err(|_| DbError::MalformedRow {
+                            operation: DbOperation::Execute,
+                            message: "prepared import audit details are not valid JSON".to_owned(),
+                        })?;
+                    details["sourceProvenance"] = source_provenance.clone();
+                    details.to_string()
+                }
+                None => memory.details.clone(),
+            };
             connection.insert_audit(
                 &crate::db::generate_audit_id(),
                 &CreateAuditInput {
@@ -1130,7 +1178,7 @@ fn import_jsonl_records_with_policy(
                     action: IMPORT_ACTION.to_owned(),
                     target_type: Some("memory".to_owned()),
                     target_id: Some(memory.id.clone()),
-                    details: Some(memory.details.clone()),
+                    details: Some(audit_details),
                 },
             )?;
         }
