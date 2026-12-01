@@ -478,7 +478,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "TOKENS")]
     pub max_output_tokens: Option<u64>,
 
-    /// Card verbosity (none/summary/math/full). Accepted, but no command emits cards yet, so it has no effect (bd-edh3n).
+    /// Explanation card detail for structured why output and batch JSON or TOON from pack and context (none/summary/math/full).
     #[arg(long, global = true, value_enum, default_value_t = CardsLevel::Math)]
     pub cards: CardsLevel,
 
@@ -43456,7 +43456,8 @@ fn parse_rfc3339_arg(value: &str) -> Result<chrono::DateTime<chrono::Utc>, Strin
         .map_err(|error| format!("Expected RFC3339 timestamp, got {value:?}: {error}"))
 }
 
-struct ContextSearchAdvisoryDelivery<'a> {
+struct ContextPackDelivery<'a> {
+    cards: output::CardsProfile,
     snapshot: &'a ContextSearchAdvisorySnapshot,
     session: &'a mut SearchAdvisorySession,
     workspace_id: &'a str,
@@ -43465,15 +43466,20 @@ struct ContextSearchAdvisoryDelivery<'a> {
 fn render_context_json_for_delivery(
     response: &ContextResponse,
     render_options: output::ContextJsonRenderOptions,
-    advisory_delivery: Option<ContextSearchAdvisoryDelivery<'_>>,
+    delivery: ContextPackDelivery<'_>,
 ) -> Result<String, String> {
     let rendered = output::render_context_response_json_with_options(response, render_options);
-    let Some(delivery) = advisory_delivery else {
-        return Ok(rendered);
-    };
     let mut payload: serde_json::Value = serde_json::from_str(&rendered).map_err(|error| {
         format!("Failed to decode the canonical context JSON renderer: {error}")
     })?;
+    if delivery.cards.include_cards()
+        && let Some(pack) = payload.pointer("/data/pack")
+        && let Some(card) = output::context_budget_card(pack)
+    {
+        let cards = output::render_cards_json(&[card], delivery.cards);
+        payload["data"]["cards"] = serde_json::from_str(&cards)
+            .map_err(|error| format!("Failed to decode the pack budget card: {error}"))?;
+    }
     let mut reservation = delivery.session.reserve_delivery(delivery.workspace_id);
     attach_context_cached_search_advisories_for_delivery(
         &mut payload,
@@ -43512,7 +43518,7 @@ fn write_context_response<W, E>(
     render_options: output::ContextJsonRenderOptions,
     result_path_hint: Option<&'static str>,
     output_path: Option<&Path>,
-    advisory_delivery: Option<ContextSearchAdvisoryDelivery<'_>>,
+    delivery: ContextPackDelivery<'_>,
     stdout: &mut W,
     stderr: &mut E,
 ) -> ProcessExitCode
@@ -43538,7 +43544,7 @@ where
         output::Renderer::Human => output::render_context_response_human(response),
         output::Renderer::Toon => {
             let json =
-                match render_context_json_for_delivery(response, render_options, advisory_delivery)
+                match render_context_json_for_delivery(response, render_options, delivery)
                 {
                     Ok(json) => json,
                     Err(message) => {
@@ -43564,7 +43570,7 @@ where
         }
         output::Renderer::Json => {
             let json =
-                match render_context_json_for_delivery(response, render_options, advisory_delivery)
+                match render_context_json_for_delivery(response, render_options, delivery)
                 {
                     Ok(json) => json,
                     Err(message) => {
@@ -45471,11 +45477,12 @@ where
                 render_options,
                 args.explain.then_some("data.pack.items"),
                 args.output.as_deref(),
-                Some(ContextSearchAdvisoryDelivery {
+                ContextPackDelivery {
+                    cards: cli.cards_level().to_cards_profile(),
                     snapshot: &search_advisory_snapshot,
                     session: &mut process.search_advisory_session,
                     workspace_id: &advisory_workspace_id,
-                }),
+                },
                 stdout,
                 stderr,
             )
@@ -49066,11 +49073,12 @@ where
                 output::ContextJsonRenderOptions::from(output_options),
                 args.explain.then_some("data.pack.items"),
                 args.output.as_deref(),
-                Some(ContextSearchAdvisoryDelivery {
+                ContextPackDelivery {
+                    cards: cli.cards_level().to_cards_profile(),
                     snapshot: &search_advisory_snapshot,
                     session: &mut process.search_advisory_session,
                     workspace_id: &advisory_workspace_id,
-                }),
+                },
                 stdout,
                 stderr,
             )

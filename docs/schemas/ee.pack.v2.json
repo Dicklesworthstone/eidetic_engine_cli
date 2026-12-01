@@ -16,6 +16,23 @@
       "additionalProperties": false,
       "properties": {
         "command": { "type": "string", "const": "pack" },
+        "cards": {
+          "type": "array",
+          "description": "Presentation of measurements from the delivered pack. Card detail does not affect pack identity.",
+          "items": {
+            "type": "object",
+            "required": ["id", "kind", "title", "summary"],
+            "additionalProperties": false,
+            "properties": {
+              "id": { "type": "string" },
+              "kind": { "type": "string" },
+              "title": { "type": "string" },
+              "summary": { "type": "string" },
+              "math": { "type": "object" },
+              "provenance": { "type": "string" }
+            }
+          }
+        },
         "servingPath": {
           "type": "string",
           "enum": ["in_process", "daemon", "hybrid", "in_process_fallback"],

@@ -684,7 +684,7 @@ pub fn pack_budget_card(
     } else {
         "unavailable".to_string()
     };
-    let formula = "utilization = used_tokens / max_tokens";
+    let formula = "utilization (%) = 100 × used_tokens / max_tokens";
     let summary = format!(
         "{used_tokens}/{max_tokens} tokens ({utilization_label}), \
          {item_count} items packed, {omitted_count} omitted"
@@ -700,6 +700,19 @@ pub fn pack_budget_card(
     Card::new("card_pack_budget", CardKind::Audit, "Pack Token Budget")
         .with_summary(summary)
         .with_math(math)
+}
+
+/// Read the delivered pack so live and cached responses explain the same budget.
+pub(crate) fn context_budget_card(pack: &serde_json::Value) -> Option<Card> {
+    let budget = pack.get("budget")?;
+    let used_tokens = u32::try_from(budget.get("usedTokens")?.as_u64()?).ok()?;
+    let max_tokens = u32::try_from(budget.get("maxTokens")?.as_u64()?).ok()?;
+    let selected = u32::try_from(pack.get("items")?.as_array()?.len()).ok()?;
+    let omitted = u32::try_from(pack.get("skippedTotal")?.as_u64()?).ok()?;
+    Some(
+        pack_budget_card(used_tokens, max_tokens, selected, omitted)
+            .with_provenance("data.pack.budget, data.pack.items, data.pack.skippedTotal"),
+    )
 }
 
 /// Create a diversity penalty math card showing MMR-style diversity score.

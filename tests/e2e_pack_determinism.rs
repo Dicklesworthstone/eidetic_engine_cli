@@ -425,6 +425,77 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
 }
 
 #[test]
+fn pack_card_profiles_explain_the_same_pack_budget() -> TestResult {
+    let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = tempdir.path().to_string_lossy();
+    let init = run_ee(&["--workspace", &workspace, "init", "--json"])?;
+    ensure_command_success(&init, "init")?;
+    let memory = run_ee(&[
+        "--workspace",
+        &workspace,
+        "remember",
+        "Cobalt deployments require rollback notes.",
+        "--json",
+    ])?;
+    ensure_command_success(&memory, "remember")?;
+
+    let as_of = chrono::Utc::now().to_rfc3339();
+    let mut hashes = Vec::new();
+    for level in ["none", "summary", "math", "full"] {
+        let output = run_ee(&[
+            "--workspace",
+            &workspace,
+            "pack",
+            "Cobalt deployments",
+            "--source-mode",
+            "lexical_only",
+            "--as-of",
+            &as_of,
+            "--json",
+            "--cards",
+            level,
+        ])?;
+        ensure_command_success(&output, level)?;
+        let json = stdout_json(&output)?;
+        hashes.push(extract_pack_hash(&json).ok_or("missing pack hash")?);
+        let data = &json["data"];
+        if level == "none" {
+            ensure(data.get("cards").is_none(), "none must omit cards")?;
+            continue;
+        }
+        let card = &data["cards"][0];
+        ensure(card["id"] == "card_pack_budget", "missing pack budget card")?;
+        let budget = &data["pack"]["budget"];
+        let used = budget["usedTokens"].as_u64().ok_or("missing usedTokens")?;
+        let max = budget["maxTokens"].as_u64().ok_or("missing maxTokens")?;
+        ensure(used > 0 && max > 0, "expected a non-empty pack")?;
+        ensure(
+            card["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains(&format!("{used}/{max}"))),
+            "summary must report the delivered budget",
+        )?;
+        if level == "summary" {
+            ensure(card.get("math").is_none(), "summary must omit math")?;
+        } else {
+            let percent = card["math"]["value"].as_f64().ok_or("missing percentage")?;
+            ensure(
+                (percent - 100.0 * used as f64 / max as f64).abs() < 1e-6,
+                "budget percentage must agree with the delivered pack",
+            )?;
+        }
+        ensure(
+            card.get("provenance").is_some() == (level == "full"),
+            "only full cards include provenance",
+        )?;
+    }
+    ensure(
+        hashes.windows(2).all(|pair| pair[0] == pair[1]),
+        "card detail changed pack hash",
+    )
+}
+
+#[test]
 fn pack_item_ordering_is_deterministic() -> TestResult {
     let tempdir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let workspace = tempdir.path().to_string_lossy().to_string();

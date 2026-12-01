@@ -316,6 +316,25 @@
         ]
       }
     ],
+    "cards": [
+      {
+        "id": "card_pack_budget",
+        "kind": "audit",
+        "title": "Pack Token Budget",
+        "summary": "8/4000 tokens (0.2%), 1 items packed, 0 omitted",
+        "math": {
+          "formula": "utilization (%) = 100 × used_tokens / max_tokens",
+          "value": 0.200000,
+          "unit": "%",
+          "substitutedValues": "8/4000 tokens (0.2%), 1 items packed, 0 omitted",
+          "intuition": "Higher utilization means less room remains for additional memories.",
+          "assumptions": [
+            "Token estimates use the active deterministic estimator."
+          ],
+          "decisionChange": "A larger max token budget could admit omitted items."
+        }
+      }
+    ],
     "rerank": {
       "schema": "ee.rerank_posture.v1",
       "mode": "fusion_only",

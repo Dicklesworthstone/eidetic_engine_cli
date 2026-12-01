@@ -22,7 +22,7 @@
     "title": "Pack Token Budget",
     "summary": "20/100 tokens (20.0%), 2 items packed, 1 omitted",
     "math": {
-      "formula": "utilization = used_tokens / max_tokens",
+      "formula": "utilization (%) = 100 × used_tokens / max_tokens",
       "value": 20.0,
       "unit": "%",
       "substitutedValues": "20/100 tokens (20.0%), 2 items packed, 1 omitted",
