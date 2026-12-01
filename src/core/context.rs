@@ -12489,14 +12489,17 @@ fn apply_personalized_pagerank_rerank(
     // Validate the exact admitted source projection before consulting PPR's
     // result cache. Equal link counts and a stored `valid` flag cannot detect
     // a review hold, an endpoint edit, or an old snapshot with unknown filters.
-    match crate::graph::inspect_stored_memory_link_snapshot(
+    let links = match crate::graph::inspect_memory_link_sources(
         connection,
         &snapshot.workspace_id,
         Some(&snapshot),
     ) {
-        Ok(inspection)
-            if inspection.source_selection_known && inspection.validation.is_usable() => {}
-        Ok(inspection) => {
+        Ok((inspection, links))
+            if inspection.source_selection_known && inspection.validation.is_usable() =>
+        {
+            links
+        }
+        Ok((inspection, _)) => {
             let posture = if inspection.source_selection_known {
                 inspection.validation.result.as_str()
             } else {
@@ -12526,7 +12529,7 @@ fn apply_personalized_pagerank_rerank(
             );
             return PersonalizedPageRankRerankMetrics::default();
         }
-    }
+    };
 
     let seed_map = personalized_pagerank_seed_map(search_report, candidates);
     if seed_map.is_empty() {
@@ -12552,48 +12555,35 @@ fn apply_personalized_pagerank_rerank(
     let policy = crate::graph::ppr::PersonalizedPageRankPolicy::default();
     let mut ppr_params =
         crate::graph::ppr::personalized_pagerank_cache_params(policy, &seed_weights);
-    // The live PPR graph also includes typed-field edges, which are not in
-    // memory_links snapshot metrics. Review changes must invalidate cached
-    // scores even when the explicit source projection stays byte-identical.
-    let review_identity = match connection.pending_feedback_quarantine_fingerprint(None) {
-        Ok(identity) => identity,
-        Err(_) => {
+    // Typed edges are derived from live memory fields. An edit can change
+    // the graph while leaving both explicit links and review holds unchanged.
+    let typed_edges = match crate::graph::typed_memory_graph_edges(connection, None) {
+        Ok(edges) => edges,
+        Err(error) => {
             push_degradation(
                 degraded,
                 "context_graph_snapshot_unavailable",
                 ContextResponseSeverity::Low,
-                "PPR rerank skipped because pending memory review authority could not be verified.",
-                Some("ee outcome quarantine list --json".to_owned()),
+                format!("PPR rerank skipped because typed graph edges could not be read: {error}"),
+                Some("ee doctor --json".to_owned()),
             );
             return PersonalizedPageRankRerankMetrics::default();
         }
     };
-    ppr_params["pendingReviewIdentity"] = serde_json::json!(review_identity);
-    // A pooled pinned reader keeps the lazy cache fast path. When this call
-    // owns the view, stage graph inputs with the identity and release it before
-    // the cache runner can persist an advisory result on a read-write handle.
-    let prepared_graph = if source_snapshot.owns_snapshot() {
-        match crate::graph::build_memory_graph(
-            connection,
-            &crate::graph::ProjectionOptions::default(),
-        ) {
-            Ok(projection) => Some(projection.graph),
-            Err(error) => {
-                push_degradation(
-                    degraded,
-                    "context_graph_snapshot_unavailable",
-                    ContextResponseSeverity::Low,
-                    format!(
-                        "PPR rerank skipped because its source graph could not be read: {error}"
-                    ),
-                    Some("ee graph centrality-refresh".to_owned()),
-                );
-                return PersonalizedPageRankRerankMetrics::default();
-            }
-        }
-    } else {
-        None
-    };
+    let mut digest = blake3::Hasher::new();
+    if let Err(error) = serde_json::to_writer(&mut digest, &typed_edges) {
+        push_degradation(
+            degraded,
+            "context_graph_snapshot_unavailable",
+            ContextResponseSeverity::Low,
+            format!(
+                "PPR rerank skipped because typed edge identity could not be computed: {error}"
+            ),
+            Some("ee doctor --json".to_owned()),
+        );
+        return PersonalizedPageRankRerankMetrics::default();
+    }
+    ppr_params["typedEdgesHash"] = serde_json::json!(digest.finalize().to_hex().as_str());
     if !finish_context_graph_read_snapshot(source_snapshot, degraded, "PPR rerank") {
         return PersonalizedPageRankRerankMetrics::default();
     }
@@ -12612,14 +12602,8 @@ fn apply_personalized_pagerank_rerank(
         &seed_weights,
         policy,
         || {
-            if let Some(graph) = prepared_graph {
-                return Ok(graph);
-            }
-            crate::graph::build_memory_graph(
-                connection,
-                &crate::graph::ProjectionOptions::default(),
-            )
-            .map(|projection| projection.graph)
+            crate::graph::build_memory_graph_from_links_and_typed_edges(&links, &typed_edges, 0)
+                .map(|projection| projection.graph)
         },
     ) {
         Ok(result) => result,

@@ -7062,7 +7062,67 @@ pub fn unrelated_context() -> u64 {{
     }
 
     #[test]
-    fn context_ppr_review_identity_invalidates_cached_typed_edge_influence() -> TestResult {
+    fn context_ppr_ranks_only_explicit_links_in_the_validated_projection() -> TestResult {
+        let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        let workspace = WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string();
+        fixture
+            .connection
+            .insert_memory_link(
+                "link_00000000000000000000000914",
+                &crate::db::CreateMemoryLinkInput {
+                    src_memory_id: fixture.seed.to_string(),
+                    dst_memory_id: fixture.orphan.to_string(),
+                    relation: crate::db::MemoryLinkRelation::Supports,
+                    weight: 0.25,
+                    confidence: 1.0,
+                    directed: true,
+                    evidence_count: 1,
+                    last_reinforced_at: None,
+                    source: crate::db::MemoryLinkSource::Agent,
+                    created_by: None,
+                    metadata_json: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let search = ppr_search_report(vec![ppr_hit(fixture.seed, 0.9, None)]);
+        for min_weight in [None, Some(0.5)] {
+            crate::graph::refresh_graph_snapshot(
+                &fixture.connection,
+                &workspace,
+                &crate::graph::CentralityRefreshOptions {
+                    min_weight,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            let mut candidates = vec![
+                ppr_candidate(fixture.seed, 0.8)?,
+                ppr_candidate(fixture.neighbor, 0.2)?,
+                ppr_candidate(fixture.orphan, 0.2)?,
+            ];
+            let mut degraded = Vec::new();
+            let metrics = super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut candidates,
+                1.0,
+                &Ok(true),
+                &mut degraded,
+            );
+            assert!(degraded.is_empty(), "{degraded:?}");
+            assert_eq!(metrics.reranked_candidates, candidates.len());
+            assert!(candidates[1].relevance.into_inner() > 0.0);
+            assert_eq!(
+                candidates[2].relevance.into_inner() > 0.0,
+                min_weight.is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_ppr_cache_tracks_typed_edge_edits_and_review_holds() -> TestResult {
         let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
         let seed = MemoryId::from_uuid(uuid::Uuid::from_u128(904));
         let typed_neighbor = MemoryId::from_uuid(uuid::Uuid::from_u128(905));
@@ -7160,6 +7220,14 @@ pub fn unrelated_context() -> u64 {{
         );
         release_context_graph_memory(&fixture)?;
         assert!((score_neighbor()? - before).abs() < 1.0e-6);
+        fixture
+            .connection
+            .set_memory_typed_fields_json(&typed_neighbor.to_string(), None)
+            .map_err(|error| error.to_string())?;
+        assert!(
+            (score_neighbor()? - held).abs() < 1.0e-6,
+            "editing away the typed edge must release its rank even without a hold"
+        );
         Ok(())
     }
 

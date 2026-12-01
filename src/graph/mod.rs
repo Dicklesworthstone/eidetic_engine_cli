@@ -1273,7 +1273,7 @@ struct TypedMemoryGraphRow {
 /// `pub(crate)` so the CLI's algorithm surfaces can project these alongside
 /// explicit links (bd-3tofq); before that they were visible only to
 /// `build_memory_graph`, which those surfaces do not call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct TypedMemoryGraphEdge {
     edge_id: String,
     pub(crate) src_memory_id: String,
@@ -1336,6 +1336,7 @@ impl<'a> GraphReadSnapshot<'a> {
         Ok(snapshot)
     }
 
+    #[cfg(test)]
     pub(crate) const fn owns_snapshot(&self) -> bool {
         self.active
     }
@@ -2153,7 +2154,7 @@ fn build_memory_graph_from_links(
     build_memory_graph_from_links_and_typed_edges(links, &[], snapshot_version)
 }
 
-fn build_memory_graph_from_links_and_typed_edges(
+pub(crate) fn build_memory_graph_from_links_and_typed_edges(
     links: &[StoredMemoryLink],
     typed_edges: &[TypedMemoryGraphEdge],
     snapshot_version: u64,
@@ -6118,6 +6119,16 @@ pub(crate) fn inspect_stored_memory_link_snapshot(
     workspace_id: &str,
     snapshot: Option<&StoredGraphSnapshot>,
 ) -> GraphResult<MemoryLinkSnapshotInspection> {
+    inspect_memory_link_sources(conn, workspace_id, snapshot).map(|(inspection, _)| inspection)
+}
+
+/// Return the same admitted links that were compared with the stored edges.
+/// A consumer building a graph from them must first check the inspection.
+pub(crate) fn inspect_memory_link_sources(
+    conn: &DbConnection,
+    workspace_id: &str,
+    snapshot: Option<&StoredGraphSnapshot>,
+) -> GraphResult<(MemoryLinkSnapshotInspection, Vec<StoredMemoryLink>)> {
     let source_snapshot = GraphReadSnapshot::begin_or_borrow(conn)?;
     if snapshot.is_some_and(|snapshot| {
         snapshot.workspace_id != workspace_id
@@ -6165,10 +6176,13 @@ pub(crate) fn inspect_stored_memory_link_snapshot(
         let mut validation = validate_stored_snapshot(Some(snapshot), &options);
         validation.generation_delta = None;
         source_snapshot.finish()?;
-        return Ok(MemoryLinkSnapshotInspection {
-            validation,
-            source_selection_known: false,
-        });
+        return Ok((
+            MemoryLinkSnapshotInspection {
+                validation,
+                source_selection_known: false,
+            },
+            Vec::new(),
+        ));
     }
 
     let projection = projection.unwrap_or_default();
@@ -6212,10 +6226,13 @@ pub(crate) fn inspect_stored_memory_link_snapshot(
         }
     }
     source_snapshot.finish()?;
-    Ok(MemoryLinkSnapshotInspection {
-        validation,
-        source_selection_known: true,
-    })
+    Ok((
+        MemoryLinkSnapshotInspection {
+            validation,
+            source_selection_known: true,
+        },
+        links,
+    ))
 }
 
 fn canonical_graph_edges(edges: &[serde_json::Value]) -> Vec<&serde_json::Value> {
