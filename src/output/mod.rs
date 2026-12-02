@@ -34,7 +34,10 @@ use crate::core::memory::{
 };
 use crate::core::outcome::{OutcomeQuarantineListReport, OutcomeQuarantineReviewReport};
 use crate::core::quarantine::{QuarantineDegradation, QuarantineEntry, QuarantineReport};
-use crate::core::recorder::RECORDER_EVENTS_LIST_SCHEMA_V1;
+use crate::core::recorder::{
+    RECORDER_EVENTS_LIST_SCHEMA_V1, RECORDER_IMPORT_PLAN_SCHEMA_V1,
+    RECORDER_IMPORT_RESULT_SCHEMA_V1, RECORDER_LINKS_SCHEMA_V2,
+};
 use crate::core::rule::{
     PlaybookExtractReport, RULE_ADD_SCHEMA_V1, RULE_LIST_SCHEMA_V1, RULE_MARK_SCHEMA_V1,
     RULE_SHOW_SCHEMA_V1, RULE_UPDATE_SCHEMA_V1, RuleAddReport, RuleListReport, RuleMarkReport,
@@ -168,7 +171,9 @@ impl FieldProfile {
 /// A selector may be a preset (`minimal`, `summary`, `standard`, `full`), an
 /// explicit field list (`docId,score,source`), or a preset plus additions
 /// (`minimal,why`). Field names are canonical response keys and are applied to
-/// the `data` payload only; envelope fields always remain present.
+/// the `data` payload only; envelope fields always remain present. Dotted
+/// paths select a particular branch (e.g. `report.hits`). Arrays are
+/// projected item by item without requiring an array index.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FieldSelector {
     raw: String,
@@ -679,7 +684,7 @@ pub fn pack_budget_card(
     } else {
         "unavailable".to_string()
     };
-    let formula = "utilization = used_tokens / max_tokens";
+    let formula = "utilization (%) = 100 × used_tokens / max_tokens";
     let summary = format!(
         "{used_tokens}/{max_tokens} tokens ({utilization_label}), \
          {item_count} items packed, {omitted_count} omitted"
@@ -695,6 +700,19 @@ pub fn pack_budget_card(
     Card::new("card_pack_budget", CardKind::Audit, "Pack Token Budget")
         .with_summary(summary)
         .with_math(math)
+}
+
+/// Read the delivered pack so live and cached responses explain the same budget.
+pub(crate) fn context_budget_card(pack: &serde_json::Value) -> Option<Card> {
+    let budget = pack.get("budget")?;
+    let used_tokens = u32::try_from(budget.get("usedTokens")?.as_u64()?).ok()?;
+    let max_tokens = u32::try_from(budget.get("maxTokens")?.as_u64()?).ok()?;
+    let selected = u32::try_from(pack.get("items")?.as_array()?.len()).ok()?;
+    let omitted = u32::try_from(pack.get("skippedTotal")?.as_u64()?).ok()?;
+    Some(
+        pack_budget_card(used_tokens, max_tokens, selected, omitted)
+            .with_provenance("data.pack.budget, data.pack.items, data.pack.skippedTotal"),
+    )
 }
 
 /// Create a diversity penalty math card showing MMR-style diversity score.
@@ -1553,28 +1571,30 @@ pub fn apply_field_selector_to_json(
         return Ok(json.to_owned());
     }
 
-    let accepted_fields = collect_field_names(data);
     if !requested_fields.iter().any(|field| field == "*") {
-        if let Some(rejected) = requested_fields
-            .iter()
-            .filter(|field| {
-                selector
-                    .explicit_fields
-                    .iter()
-                    .any(|explicit| explicit == *field)
-            })
-            .find(|field| !accepted_fields.contains(field.as_str()))
-        {
-            return Err(unknown_field_error(rejected, &accepted_fields));
+        let accepted_names = std::cell::OnceCell::new();
+        let mut selected = BTreeSet::new();
+        let mut paths = Vec::new();
+        for field in &requested_fields {
+            let explicit = selector.explicit_fields.contains(field);
+            if field.contains('.')
+                && (!explicit
+                    || (!field.split('.').any(str::is_empty) && data_path_exists(data, field)))
+            {
+                paths.push(field.as_str());
+            } else {
+                if explicit && !data.contains_key(field) {
+                    let names = accepted_names.get_or_init(|| collect_field_names(data));
+                    if !names.contains(field) {
+                        return Err(unknown_field_error(field, names));
+                    }
+                }
+                // Preserve literal dotted keys when no rooted path resolves.
+                selected.insert(field.as_str());
+            }
         }
+        *data = filter_selected_data(data, &selected, &paths);
     }
-
-    let selected = requested_fields
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    let filtered = filter_selected_data(data, &selected);
-    *data = filtered;
     object.insert(
         "fields".to_string(),
         serde_json::Value::String(selector.raw().to_string()),
@@ -1588,6 +1608,7 @@ pub fn apply_field_selector_to_json(
 fn filter_selected_data(
     data: &serde_json::Map<String, serde_json::Value>,
     selected: &BTreeSet<&str>,
+    paths: &[&str],
 ) -> serde_json::Map<String, serde_json::Value> {
     if selected.contains("*") {
         return data.clone();
@@ -1606,15 +1627,22 @@ fn filter_selected_data(
 
     let mut filtered = serde_json::Map::new();
     for (key, child) in data {
+        let nested_paths = paths_below(key, paths);
         if selected.contains(key.as_str()) {
-            let child = if child_selected.is_empty() {
+            // A selected root stays whole when the legacy flat filters have
+            // no matches beneath it. Adding a dotted path cannot remove fields.
+            let child = if child_selected.is_empty()
+                || (!nested_paths.is_empty() && !has_named_field(child, &child_selected))
+            {
                 child.clone()
             } else {
-                filter_selected_fields(child, &child_selected).unwrap_or_else(|| child.clone())
+                filter_selected_fields(child, &child_selected, &nested_paths)
+                    .unwrap_or_else(|| child.clone())
             };
             filtered.insert(key.clone(), child);
-        } else if !child_selected.is_empty()
-            && let Some(filtered_child) = filter_selected_fields(child, &child_selected)
+        } else if (!child_selected.is_empty() || !nested_paths.is_empty())
+            && let Some(filtered_child) =
+                filter_selected_fields(child, &child_selected, &nested_paths)
         {
             filtered.insert(key.clone(), filtered_child);
         }
@@ -1695,6 +1723,90 @@ fn command_name_from_schema(schema: &str) -> String {
 
 fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&'static str] {
     match command {
+        "db status" | "db inspect" | "db check" | "db check-integrity" | "db reindex"
+        | "db migrations" => match preset {
+            FieldProfile::Minimal => &["command"],
+            FieldProfile::Summary => &[
+                "command",
+                "report.databasePath",
+                "report.exists",
+                "report.error",
+            ],
+            FieldProfile::Standard => &["command", "report"],
+            FieldProfile::Full => &["*"],
+        },
+        "diag contention" => match preset {
+            FieldProfile::Minimal => &["command", "report.schemaTag", "report.overallPosture"],
+            FieldProfile::Summary => &[
+                "command",
+                "report.schemaTag",
+                "report.overallPosture",
+                "report.topContention",
+                "report.unavailableSources",
+            ],
+            FieldProfile::Standard => &["command", "report"],
+            FieldProfile::Full => &["*"],
+        },
+        "diag plan-cache" => match preset {
+            FieldProfile::Minimal => &[
+                "command",
+                "report.enabled",
+                "report.capacity",
+                "report.currentSize",
+            ],
+            FieldProfile::Summary => &[
+                "command",
+                "report.enabled",
+                "report.capacity",
+                "report.currentSize",
+                "report.hits",
+                "report.misses",
+                "report.hitRate",
+                "report.envVarName",
+            ],
+            FieldProfile::Standard => &["command", "report"],
+            FieldProfile::Full => &["*"],
+        },
+        "workspace hygiene" => match preset {
+            FieldProfile::Minimal => &[
+                "schema",
+                "command",
+                "readOnly",
+                "gitSummary.dirtyPathCount",
+                "outputTruncation.truncated",
+                "secretScan.skippedContentScanCount",
+            ],
+            FieldProfile::Summary => &[
+                "schema",
+                "command",
+                "gitSummary",
+                "stagingRecommendations",
+                "doNotCommit",
+                "needsHumanReview",
+                "outputTruncation",
+                "secretScan",
+                "degraded",
+                "nextActions",
+            ],
+            FieldProfile::Standard => &[
+                "schema",
+                "command",
+                "readOnly",
+                "workspace",
+                "gitSummary",
+                "pathClassifications",
+                "stagingRecommendations",
+                "doNotCommit",
+                "needsHumanReview",
+                "outputTruncation",
+                "secretScan",
+                "coordinationState",
+                "beadsState",
+                "degraded",
+                "nextActions",
+            ],
+            FieldProfile::Full => &["*"],
+        },
         "search" => match preset {
             FieldProfile::Minimal => &[
                 "command",
@@ -2014,6 +2126,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
                 "memoryIndexJobId",
                 "linkAuditId",
                 "expireAuditId",
+                "warnings",
                 "subscribe",
             ],
             FieldProfile::Full => &["*"],
@@ -2230,30 +2343,48 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
             ],
             FieldProfile::Full => &["*"],
         },
+        // Mirrors field_presets in docs/schemas/ee.orient.v1.json, which
+        // dd21a2a62 published after this arm was written; matrix.json keeps
+        // the two equal. nextCommands is in every preset because orientation
+        // exists to say what to run next. embed_backend is in every non-full
+        // preset too: retrieval_presets_never_strip_embedding_backend_attribution
+        // holds search, pack, context and orient to that.
         "orient" => match preset {
-            FieldProfile::Minimal => &["command", "embed_backend", "task", "workspace"],
-            FieldProfile::Summary => &[
+            FieldProfile::Minimal => &[
+                "schema",
                 "command",
+                "mode",
                 "embed_backend",
-                "task",
                 "workspace",
-                "doctor",
-                "workspaceHygiene",
-                "pack",
-                "degraded",
+                "task",
+                "nextCommands",
+            ],
+            FieldProfile::Summary => &[
+                "schema",
+                "command",
+                "mode",
+                "embed_backend",
+                "workspace",
+                "task",
+                "fastContent",
+                "storeDiscovery",
+                "nextCommands",
             ],
             FieldProfile::Standard => &[
+                "schema",
                 "command",
+                "mode",
                 "embed_backend",
-                "task",
                 "workspace",
-                "swarmBrief",
+                "task",
                 "doctor",
-                "install",
-                "workspaceHygiene",
                 "pack",
+                "fastContent",
+                "decisions",
+                "learnGaps",
+                "revivals",
+                "storeDiscovery",
                 "nextCommands",
-                "degraded",
             ],
             FieldProfile::Full => &["*"],
         },
@@ -2323,6 +2454,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
                 "found",
                 "is_tombstoned",
                 "memory",
+                "freshness",
                 "error",
             ],
             FieldProfile::Full => &["*"],
@@ -2536,6 +2668,13 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
                 "agentInventory",
                 "toolchainProvenance",
                 "recommendations",
+                "adaptive",
+                "delta",
+                "duplicateWork",
+                "ownershipSnapshot",
+                "dirtyFileOwnership",
+                "compileBlockerAttribution",
+                "knowledgeGaps",
                 "degraded",
             ],
             FieldProfile::Standard | FieldProfile::Full => &["*"],
@@ -2614,6 +2753,370 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
             ],
             FieldProfile::Standard | FieldProfile::Full => &["*"],
         },
+        // These 13 mirror the field_presets their docs/schemas files have
+        // published all along. Until they had arms, --fields fell through to
+        // the generic arm below, which keeps only command/version/schema.
+        // matrix.json holds each pair equal.
+        "curate auto-promote" => match preset {
+            FieldProfile::Minimal => &[
+                "schema",
+                "command",
+                "scannedMemoryCount",
+                "eligibleCount",
+                "appliedCount",
+            ],
+            FieldProfile::Summary => &[
+                "schema",
+                "command",
+                "dryRun",
+                "apply",
+                "durableMutation",
+                "scannedMemoryCount",
+                "eligibleCount",
+                "disqualifiedCount",
+                "appliedCount",
+                "applyFailedCount",
+                "nextAction",
+            ],
+            FieldProfile::Standard => &[
+                "schema",
+                "command",
+                "version",
+                "workspaceId",
+                "workspacePath",
+                "databasePath",
+                "actor",
+                "dryRun",
+                "apply",
+                "durableMutation",
+                "thresholds",
+                "scannedMemoryCount",
+                "eligibleCount",
+                "disqualifiedCount",
+                "appliedCount",
+                "applyFailedCount",
+                "nextAction",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "curate disposition" => match preset {
+            FieldProfile::Minimal => &["schema", "command", "summary"],
+            FieldProfile::Summary => &[
+                "schema",
+                "command",
+                "dryRun",
+                "apply",
+                "summary",
+                "structuralAdjustments",
+                "nextAction",
+            ],
+            FieldProfile::Standard => &[
+                "schema",
+                "command",
+                "version",
+                "workspaceId",
+                "dryRun",
+                "apply",
+                "durableMutation",
+                "summary",
+                "policies",
+                "decisions",
+                "structuralAdjustments",
+                "degraded",
+                "nextAction",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "curate show" => match preset {
+            FieldProfile::Minimal => &["command", "version", "candidateId"],
+            FieldProfile::Summary => &[
+                "command",
+                "version",
+                "candidateId",
+                "candidate",
+                "durableMutation",
+                "nextAction",
+            ],
+            FieldProfile::Standard => &[
+                "command",
+                "version",
+                "workspaceId",
+                "candidateId",
+                "candidate",
+                "plannedApplication",
+                "durableMutation",
+                "nextAction",
+                "nextCommands",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "diag incident" => match preset {
+            FieldProfile::Minimal => &["command", "version", "posture", "dominantStatus"],
+            FieldProfile::Summary => &[
+                "command",
+                "version",
+                "fixture",
+                "posture",
+                "dominantStatus",
+                "statusCounts",
+                "substrates",
+                "sideEffectFree",
+            ],
+            FieldProfile::Standard => &[
+                "command",
+                "version",
+                "fixture",
+                "sideEffectFree",
+                "mutationPolicy",
+                "posture",
+                "dominantStatus",
+                "substratePosture",
+                "statusCounts",
+                "substrates",
+                "degraded",
+                "recoveryActions",
+                "assertions",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "maintenance graph-snapshot-prune" => match preset {
+            FieldProfile::Minimal => &[
+                "schema",
+                "workspaceId",
+                "graphType",
+                "dryRun",
+                "candidateCount",
+                "prunedCount",
+            ],
+            FieldProfile::Summary => &[
+                "schema",
+                "workspaceId",
+                "graphType",
+                "dryRun",
+                "retentionDays",
+                "candidateCount",
+                "prunedCount",
+                "candidateBytes",
+                "prunedBytes",
+                "degraded",
+            ],
+            FieldProfile::Standard | FieldProfile::Full => &["*"],
+        },
+        "maintenance graph-witnesses-prune" => match preset {
+            FieldProfile::Minimal => {
+                &["schema", "workspaceId", "dryRun", "deletedCount", "summary"]
+            }
+            FieldProfile::Summary => &[
+                "schema",
+                "command",
+                "workspaceId",
+                "dryRun",
+                "durableMutation",
+                "deletedCount",
+                "summary",
+                "degraded",
+            ],
+            FieldProfile::Standard | FieldProfile::Full => &["*"],
+        },
+        "health scorecard" => match preset {
+            FieldProfile::Minimal => &["schema", "score", "status"],
+            FieldProfile::Summary => &["schema", "score", "status", "trend", "topActions"],
+            FieldProfile::Standard => &[
+                "schema",
+                "score",
+                "status",
+                "subScores",
+                "trend",
+                "topActions",
+                "snapshot",
+                "evidence",
+                "degraded",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "insights" => match preset {
+            FieldProfile::Minimal => &["schema", "snapshotVersion"],
+            FieldProfile::Summary => &[
+                "schema",
+                "mode",
+                "snapshotVersion",
+                "runDurationMs",
+                "degradedSignals",
+            ],
+            FieldProfile::Standard => &[
+                "schema",
+                "command",
+                "mode",
+                "snapshotVersion",
+                "generatedAt",
+                "runDurationMs",
+                "selectedSection",
+                "explainMemoryId",
+                "explainCommand",
+                "pagination",
+                "availableSections",
+                "sections",
+                "degradedSignals",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "mcp manifest" => match preset {
+            FieldProfile::Minimal => &["command", "schema", "version"],
+            FieldProfile::Summary => &[
+                "command",
+                "schema",
+                "version",
+                "protocolVersion",
+                "adapter",
+                "capabilities",
+                "capabilityGap",
+            ],
+            FieldProfile::Standard => &[
+                "command",
+                "schema",
+                "version",
+                "protocolVersion",
+                "adapter",
+                "capabilities",
+                "capabilityGap",
+                "registry",
+                "tools",
+                "schemas",
+                "degraded",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "reflect ingest" => match preset {
+            FieldProfile::Minimal => &["candidateId", "outcome", "resultHash"],
+            FieldProfile::Summary => &[
+                "command",
+                "workspaceId",
+                "reflectionKind",
+                "requestId",
+                "resultHash",
+                "candidateId",
+                "outcome",
+                "validation",
+                "nextCommands",
+            ],
+            FieldProfile::Standard => &[
+                "command",
+                "version",
+                "workspaceId",
+                "reflectionKind",
+                "requestId",
+                "requestHash",
+                "resultHash",
+                "sourceRefs",
+                "candidateId",
+                "consumedAt",
+                "dryRun",
+                "durableMutation",
+                "outcome",
+                "durableIngestOutcome",
+                "validation",
+                "nextCommands",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "reflect propose" => match preset {
+            FieldProfile::Minimal => &["requestId", "requestHash", "expiresAt"],
+            FieldProfile::Summary => &[
+                "command",
+                "workspaceId",
+                "reflectionKind",
+                "gapsOnly",
+                "requestId",
+                "requestHash",
+                "sourceRefs",
+                "persisted",
+                "nextCommands",
+            ],
+            FieldProfile::Standard => &[
+                "command",
+                "version",
+                "workspaceId",
+                "reflectionKind",
+                "gapsOnly",
+                "requestId",
+                "requestHash",
+                "sourcePackageHash",
+                "createdAt",
+                "expiresAt",
+                "hmacKeyId",
+                "sourceRefs",
+                "dryRun",
+                "durableMutation",
+                "persisted",
+                "ledgerOutcome",
+                "nextCommands",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "reflect request-ledger diagnostics" => match preset {
+            FieldProfile::Minimal => &[
+                "schema",
+                "returnedCount",
+                "expiredPendingCount",
+                "retention",
+                "exportHygiene",
+                "hmacKey",
+                "nextAction",
+            ],
+            FieldProfile::Summary => &[
+                "schema",
+                "command",
+                "returnedCount",
+                "expiredPendingCount",
+                "retention",
+                "exportHygiene",
+                "hmacKey",
+                "nextAction",
+            ],
+            FieldProfile::Standard => &[
+                "schema",
+                "command",
+                "workspacePath",
+                "statusFilter",
+                "now",
+                "retention",
+                "exportHygiene",
+                "hmacKey",
+                "requests",
+                "expiredPending",
+                "nextAction",
+            ],
+            FieldProfile::Full => &["*"],
+        },
+        "timeline" => match preset {
+            FieldProfile::Minimal => &[
+                "schema",
+                "topic",
+                "asOf",
+                "memoriesThen",
+                "changesSince",
+                "decisionsInEffect",
+            ],
+            FieldProfile::Summary => &[
+                "schema",
+                "topic",
+                "asOf",
+                "totalMemoriesThen",
+                "totalChangesSince",
+                "totalDecisionsInEffect",
+                "truncated",
+            ],
+            FieldProfile::Standard => &[
+                "schema",
+                "topic",
+                "asOf",
+                "memoriesThen",
+                "changesSince",
+                "decisionsInEffect",
+                "truncated",
+            ],
+            FieldProfile::Full => &["*"],
+        },
         _ => match preset {
             FieldProfile::Minimal => &["command", "version", "status", "id", "schema"],
             FieldProfile::Summary => {
@@ -2655,9 +3158,47 @@ fn collect_field_names_inner(value: &serde_json::Value, fields: &mut BTreeSet<St
     }
 }
 
+fn data_path_exists(data: &serde_json::Map<String, serde_json::Value>, path: &str) -> bool {
+    let (key, tail) = path.split_once('.').unwrap_or((path, ""));
+    data.get(key)
+        .is_some_and(|value| tail.is_empty() || value_has_path(value, tail))
+}
+
+fn value_has_path(value: &serde_json::Value, path: &str) -> bool {
+    match value {
+        serde_json::Value::Object(object) => data_path_exists(object, path),
+        // Projecting a column of an empty collection is still a valid empty result.
+        serde_json::Value::Array(items) => {
+            items.is_empty() || items.iter().any(|item| value_has_path(item, path))
+        }
+        _ => false,
+    }
+}
+
+fn has_named_field(value: &serde_json::Value, names: &BTreeSet<&str>) -> bool {
+    match value {
+        serde_json::Value::Object(object) => object
+            .iter()
+            .any(|(key, child)| names.contains(key.as_str()) || has_named_field(child, names)),
+        serde_json::Value::Array(items) => items.iter().any(|item| has_named_field(item, names)),
+        _ => false,
+    }
+}
+
+fn paths_below<'a>(key: &str, paths: &[&'a str]) -> Vec<&'a str> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let (first, rest) = path.split_once('.')?;
+            (first == key).then_some(rest)
+        })
+        .collect()
+}
+
 fn filter_selected_fields(
     value: &serde_json::Value,
     selected: &BTreeSet<&str>,
+    paths: &[&str],
 ) -> Option<serde_json::Value> {
     if selected.contains("*") {
         return Some(value.clone());
@@ -2666,9 +3207,13 @@ fn filter_selected_fields(
         serde_json::Value::Object(object) => {
             let mut filtered = serde_json::Map::new();
             for (key, child) in object {
-                if selected.contains(key.as_str()) {
+                let nested_paths = paths_below(key, paths);
+                if selected.contains(key.as_str()) || paths.contains(&key.as_str()) {
                     filtered.insert(key.clone(), child.clone());
-                } else if let Some(filtered_child) = filter_selected_fields(child, selected) {
+                } else if (!selected.is_empty() || !nested_paths.is_empty())
+                    && let Some(filtered_child) =
+                        filter_selected_fields(child, selected, &nested_paths)
+                {
                     filtered.insert(key.clone(), filtered_child);
                 }
             }
@@ -2677,9 +3222,10 @@ fn filter_selected_fields(
         serde_json::Value::Array(items) => {
             let filtered = items
                 .iter()
-                .filter_map(|item| filter_selected_fields(item, selected))
+                .filter_map(|item| filter_selected_fields(item, selected, paths))
                 .collect::<Vec<_>>();
-            (!filtered.is_empty()).then_some(serde_json::Value::Array(filtered))
+            (!filtered.is_empty() || (items.is_empty() && !paths.is_empty()))
+                .then_some(serde_json::Value::Array(filtered))
         }
         _ => None,
     }
@@ -6870,6 +7416,14 @@ fn render_doctor_mermaid_checks<'a>(
 /// Render a why report as the canonical machine-readable response envelope.
 #[must_use]
 pub fn render_why_json(report: &WhyReport) -> String {
+    render_why_json_with_options(report, CardsProfile::default(), None)
+}
+
+pub(crate) fn render_why_json_with_options(
+    report: &WhyReport,
+    profile: CardsProfile,
+    sentinel: Option<&serde_json::Value>,
+) -> String {
     let storage = report.storage.as_ref().map(|storage| {
         serde_json::json!({
             "origin": &storage.origin,
@@ -7387,7 +7941,85 @@ pub fn render_why_json(report: &WhyReport) -> String {
         );
     }
 
+    if profile.include_cards() {
+        let cards = why_explanation_cards(report);
+        if !cards.is_empty()
+            && let Ok(value) = serde_json::from_str(&render_cards_json(&cards, profile))
+        {
+            json["data"]["cards"] = value;
+        }
+    }
+    if let Some(sentinel) = sentinel {
+        json["data"]["sentinel"] = sentinel.clone();
+    }
     json.to_string()
+}
+
+fn why_explanation_cards(report: &WhyReport) -> Vec<Card> {
+    let mut cards = Vec::new();
+    if let (Some(selection), Some(retrieval)) = (&report.selection, &report.retrieval) {
+        // Native rules and evidence spans report recorded pack relevance. Unsupported
+        // search documents expose a placeholder zero, with no memory score behind it.
+        if report.entity.is_none() && retrieval.level != "search_document" {
+            cards.push(
+                Card::new(
+                    "card_selection_score",
+                    CardKind::Certificate,
+                    "Memory selection score",
+                )
+                .with_summary(format!(
+                    "Intrinsic selection score {:.3}",
+                    selection.selection_score
+                ))
+                .with_math(
+                    CardMath::new()
+                        .with_value(f64::from(selection.selection_score))
+                        .with_substituted_values(&selection.score_breakdown),
+                )
+                .with_provenance("data.selection.scoreBreakdown"),
+            );
+        }
+        if let Some(pack) = &selection.latest_pack_selection {
+            cards.push(
+                Card::new(
+                    "card_pack_selection",
+                    CardKind::Audit,
+                    "Latest recorded pack selection",
+                )
+                .with_summary(format!("Rank {} in the latest recorded pack", pack.rank))
+                .with_math(
+                    CardMath::new()
+                        .with_value(f64::from(pack.relevance))
+                        .with_unit("recorded relevance"),
+                )
+                .with_provenance("data.selection.latestPackSelection"),
+            );
+        }
+    }
+    if let Some(posterior) = &report.bayes_posterior {
+        cards.push(
+            Card::new(
+                "card_posterior_mean",
+                CardKind::Certificate,
+                "Estimated helpfulness",
+            )
+            .with_summary(format!(
+                "Estimated helpful rate {:.1}%",
+                posterior.mean * 100.0
+            ))
+            .with_math(
+                CardMath::new()
+                    .with_formula("mean = alpha / (alpha + beta)")
+                    .with_value(posterior.mean)
+                    .with_substituted_values(format!(
+                        "alpha = {}, beta = {}",
+                        posterior.alpha, posterior.beta
+                    )),
+            )
+            .with_provenance("data.bayesPosterior"),
+        );
+    }
+    cards
 }
 
 fn why_degraded_json(
@@ -9427,11 +10059,37 @@ pub fn render_memory_show_json(report: &MemoryShowReport) -> String {
             });
         }
 
+        if let Some(hint) = &report.freshness {
+            d.field_object("freshness", |f| {
+                f.field_str("state", hint.drift_status.as_str());
+                f.field_str("topReason", &hint.top_reason);
+                f.field_u32("evidenceCount", hint.evidence_count);
+                f.field_raw("anchorCount", &hint.anchors.len().to_string());
+            });
+        }
         if let Some(ref err) = report.error {
             d.field_str("error", err);
         }
     });
-    b.field_raw("degraded", "[]");
+    if let Some(freshness) = report.freshness.as_ref()
+        && let Some(code) = freshness.degraded_code.as_deref()
+    {
+        b.field_raw(
+            "degraded",
+            &serde_json::json!([{
+                "code": code,
+                "severity": &freshness.severity,
+                "message": format!(
+                    "Memory freshness requires review: {} ({}).",
+                    freshness.freshness, freshness.top_reason
+                ),
+                "repair": &freshness.revalidation_command,
+            }])
+            .to_string(),
+        );
+    } else {
+        b.field_raw("degraded", "[]");
+    }
     b.finish()
 }
 
@@ -9494,6 +10152,17 @@ pub fn render_memory_show_human(report: &MemoryShowReport) -> String {
 
     let mem = &details.memory;
     let mut output = format!("Memory: {}\n\n", mem.id);
+    if let Some(hint) = &report.freshness {
+        let _ = writeln!(
+            output,
+            "  Freshness: {} ({})",
+            hint.drift_status.as_str(),
+            hint.top_reason
+        );
+        if hint.degraded_code.is_some() {
+            let _ = writeln!(output, "    Inspect: {}", hint.revalidation_command);
+        }
+    }
     output.push_str(&format!("  Level: {}\n", mem.level));
     output.push_str(&format!("  Kind: {}\n", mem.kind));
     output.push_str(&format!("  Content:\n    {}\n", mem.content));
@@ -11319,6 +11988,27 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             definition: outcome_harvest_schema_definition,
         },
         SchemaEntry {
+            id: crate::core::outcome::OUTCOME_TRACE_SCHEMA_V1,
+            version: "1",
+            description: "Accepted memory feedback, learning updates, and quarantine review receipts",
+            category: "memory",
+            definition: outcome_trace_schema_definition,
+        },
+        SchemaEntry {
+            id: crate::models::OUTCOME_CALIBRATION_SCHEMA_V1,
+            version: "1",
+            description: "Read-only reliability buckets and Brier scores from historical pre-outcome predictions in an explicit window",
+            category: "memory",
+            definition: outcome_calibration_schema_definition,
+        },
+        SchemaEntry {
+            id: crate::models::CALIBRATION_HONESTY_SCHEMA_V1,
+            version: "1",
+            description: "Empirical outcome rates and Wilson intervals with explicit abstention for sparse situation classes",
+            category: "memory",
+            definition: calibration_honesty_schema_definition,
+        },
+        SchemaEntry {
             id: crate::core::memory_debt::MEMORY_DEBT_DOCTOR_SCHEMA_V1,
             version: "1",
             description: "Read-only memory-debt doctor report with ranked curation repairs",
@@ -11781,6 +12471,13 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             definition: maintenance_status_schema_definition,
         },
         SchemaEntry {
+            id: crate::core::memory_drift::MEMORY_FRESHNESS_SWEEP_SCHEMA_V1,
+            version: "1",
+            description: "Bounded, audited code-anchor freshness maintenance page",
+            category: "ops",
+            definition: memory_freshness_sweep_schema_definition,
+        },
+        SchemaEntry {
             id: MAINTENANCE_JOB_LIST_SCHEMA_V1,
             version: "1",
             description: "Maintenance job history list response data",
@@ -11807,6 +12504,27 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             description: "Recorder events list response data",
             category: "recorder",
             definition: recorder_events_list_schema_definition,
+        },
+        SchemaEntry {
+            id: RECORDER_IMPORT_PLAN_SCHEMA_V1,
+            version: "1",
+            description: "Read-only recorder source mapping plan",
+            category: "recorder",
+            definition: recorder_import_plan_schema_definition,
+        },
+        SchemaEntry {
+            id: RECORDER_IMPORT_RESULT_SCHEMA_V1,
+            version: "1",
+            description: "Atomic recorder import or identical mapped-chain replay receipt",
+            category: "recorder",
+            definition: recorder_import_result_schema_definition,
+        },
+        SchemaEntry {
+            id: RECORDER_LINKS_SCHEMA_V2,
+            version: "2",
+            description: "Persisted recorder associations and immutable replay receipts",
+            category: "recorder",
+            definition: recorder_links_schema_definition,
         },
         // ─── R-009 (Pass 2): public registry entries for schemas that existed
         //     in docs/schemas/ but were missing from `ee schema list --json`.
@@ -12067,9 +12785,9 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             definition: hooks_git_readiness_schema_definition,
         },
         SchemaEntry {
-            id: "ee.hook.harness_install.v1",
-            version: "1",
-            description: "Agent-harness hook generation/install plan for memory recall, orientation, journaling, and capture.",
+            id: crate::hooks::HARNESS_HOOK_INSTALL_SCHEMA_V2,
+            version: "2",
+            description: "Agent-harness hook generation/install plan with structured managed, legacy, and duplicate command counts.",
             category: "ops",
             definition: hook_harness_install_schema_definition,
         },
@@ -12181,7 +12899,7 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
         SchemaEntry {
             id: "ee.mesh.disable_result.v1",
             version: "1",
-            description: "Result envelope for `ee mesh disable [--reason \"...\"] [--dry-run] [--json]`.",
+            description: "Reserved; no command emits it. `ee mesh disable` emits ee.mesh.emergency_disable.v1.",
             category: "ops",
             definition: mesh_disable_result_schema_definition,
         },
@@ -12265,7 +12983,7 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
         SchemaEntry {
             id: "ee.mesh.revoke_result.v1",
             version: "1",
-            description: "Result envelope for `ee mesh revoke <node-key>`.",
+            description: "Reserved; no command emits it. There is no `ee mesh revoke`; per-peer revocation is `ee mesh peer revoke <peer-id>`.",
             category: "ops",
             definition: mesh_revoke_result_schema_definition,
         },
@@ -12474,7 +13192,7 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
         SchemaEntry {
             id: "ee.status.graph.numa_pin.v1",
             version: "1",
-            description: "NUMA-aware graph snapshot pinning posture surfaced under `ee status --json` at `data.graph.numaPin`.",
+            description: "Reserved; no command emits it. Planned NUMA pinning posture for `data.graph.numaPin` in `ee status --json`.",
             category: "ops",
             definition: status_graph_numa_pin_schema_definition,
         },
@@ -13162,6 +13880,18 @@ fn outcome_harvest_schema_definition() -> String {
     include_str!("../../docs/schemas/ee.outcome.harvest.v1.json").to_string()
 }
 
+fn outcome_trace_schema_definition() -> String {
+    include_str!("../../docs/schemas/ee.outcome.trace.v1.json").to_string()
+}
+
+fn outcome_calibration_schema_definition() -> String {
+    include_str!("../../docs/schemas/ee.outcome.calibration.v1.json").to_string()
+}
+
+fn calibration_honesty_schema_definition() -> String {
+    include_str!("../../docs/schemas/ee.calibration_honesty.v1.json").to_string()
+}
+
 fn memory_debt_doctor_schema_definition() -> String {
     include_str!("../../docs/schemas/ee.curate.doctor.v1.json").to_string()
 }
@@ -13599,6 +14329,36 @@ fn maintenance_run_schema_definition() -> String {
     .to_string()
 }
 
+fn memory_freshness_sweep_schema_definition() -> String {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": crate::core::memory_drift::MEMORY_FRESHNESS_SWEEP_SCHEMA_V1,
+        "type": "object",
+        "required": ["schema", "status", "dryRun", "boundedToGitChanged", "scannedMemoryCount", "checkedAnchorCount", "transitionCount", "appliedTransitionCount", "durableMutation", "nextAfter", "complete", "skippedMemories", "transitions"],
+        "properties": {
+            "schema": { "const": crate::core::memory_drift::MEMORY_FRESHNESS_SWEEP_SCHEMA_V1 },
+            "status": { "enum": ["previewed", "applied"] },
+            "dryRun": { "type": "boolean" },
+            "boundedToGitChanged": { "const": true },
+            "scannedMemoryCount": { "type": "integer", "minimum": 0, "maximum": 10000 },
+            "checkedAnchorCount": { "type": "integer", "minimum": 0 },
+            "transitionCount": { "type": "integer", "minimum": 0 },
+            "appliedTransitionCount": { "type": "integer", "minimum": 0 },
+            "durableMutation": { "type": "boolean" },
+            "nextAfter": { "type": ["string", "null"] },
+            "complete": { "type": "boolean" },
+            "skippedMemories": { "type": "array", "items": { "type": "object" } },
+            "transitions": { "type": "array", "items": {
+                "type": "object", "required": ["transition", "auditId"],
+                "properties": {
+                    "transition": { "type": "object" },
+                    "auditId": { "type": ["string", "null"] }
+                }
+            } }
+        }
+    }).to_string()
+}
+
 fn maintenance_status_schema_definition() -> String {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -13892,7 +14652,7 @@ fn hooks_git_readiness_schema_definition() -> String {
 }
 
 fn hook_harness_install_schema_definition() -> String {
-    include_str!("../../docs/schemas/ee.hook.harness_install.v1.json").to_string()
+    include_str!("../../docs/schemas/ee.hook.harness_install.v2.json").to_string()
 }
 
 fn ambient_context_schema_definition() -> String {
@@ -14179,6 +14939,69 @@ fn recorder_events_list_schema_definition() -> String {
             "totalCount": { "type": "integer", "minimum": 0 },
             "events": { "type": "array", "items": { "type": "object" } },
             "filters": { "type": "object" }
+        }
+    })
+    .to_string()
+}
+
+fn recorder_import_plan_schema_definition() -> String {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": RECORDER_IMPORT_PLAN_SCHEMA_V1,
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema", "command", "dryRun", "source", "run", "summary",
+            "mutations", "events", "warnings"
+        ],
+        "properties": {
+            "schema": { "const": RECORDER_IMPORT_PLAN_SCHEMA_V1 },
+            "command": { "const": "recorder import" },
+            "dryRun": { "const": true },
+            "source": { "type": "object" },
+            "run": { "type": "object" },
+            "summary": { "type": "object" },
+            "mutations": { "type": "array", "items": { "type": "object" } },
+            "events": { "type": "array", "items": { "type": "object" } },
+            "warnings": { "type": "array", "items": { "type": "string" } }
+        }
+    })
+    .to_string()
+}
+
+fn recorder_links_schema_definition() -> String {
+    include_str!("../../docs/schemas/ee.recorder.links.v2.json").to_owned()
+}
+
+fn recorder_import_result_schema_definition() -> String {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": RECORDER_IMPORT_RESULT_SCHEMA_V1,
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "schema", "command", "sourceType", "sourceId", "runId", "agentId",
+            "workspaceId", "dryRun", "replayed", "eventsImported", "eventsRejected",
+            "payloadBytes", "redactedCount", "chainComplete", "startedAt", "endedAt", "warnings"
+        ],
+        "properties": {
+            "schema": { "const": RECORDER_IMPORT_RESULT_SCHEMA_V1 },
+            "command": { "const": "recorder import" },
+            "sourceType": { "enum": ["cass", "eidetic_legacy", "recorder", "manual"] },
+            "sourceId": { "type": "string" },
+            "runId": { "type": "string" },
+            "agentId": { "type": "string" },
+            "workspaceId": { "type": ["string", "null"] },
+            "dryRun": { "type": "boolean" },
+            "replayed": { "type": "boolean" },
+            "eventsImported": { "type": "integer", "minimum": 0 },
+            "eventsRejected": { "type": "integer", "minimum": 0 },
+            "payloadBytes": { "type": "integer", "minimum": 0 },
+            "redactedCount": { "type": "integer", "minimum": 0 },
+            "chainComplete": { "type": "boolean" },
+            "startedAt": { "type": "string", "format": "date-time" },
+            "endedAt": { "type": "string", "format": "date-time" },
+            "warnings": { "type": "array", "items": { "type": "string" } }
         }
     })
     .to_string()
@@ -14783,7 +15606,7 @@ const COMMAND_MANIFEST: &[CommandEntry] = &[
             },
             CommandArg {
                 name: "--sentinel",
-                description: "Attach a deterministic sentinel predicate (`KIND:TARGET`). Supported kinds: path_exists, file_hash_or_marker, json_schema_contains_field, config_key_exists, env_var_registered, degraded_code_fixture_exists, dependency_capability_present, command_help_contains_flag. Unknown kinds are rejected; run `ee sentinel explain` for target syntax.",
+                description: "Attach a deterministic sentinel predicate (`KIND:TARGET`). Supported kinds: path_exists, file_hash_or_marker, json_schema_contains_field, config_key_exists, env_var_registered, degraded_code_fixture_exists, dependency_capability_present, command_help_contains_flag, json_value_compare. Unknown kinds are rejected; run `ee sentinel explain` for target syntax.",
                 required: false,
                 default: None,
             },
@@ -15961,7 +16784,10 @@ pub fn render_agent_docs_json(report: &AgentDocsReport) -> String {
                     "ask",
                     "data.answerText/data.citations or data.sides/data.nearestEvidence",
                 );
-                m.field_str("pack", "data.pack.items (omitted: data.pack.omitted)");
+                m.field_str(
+                    "pack",
+                    "data.pack.items (omitted: data.pack.skipped, count: data.pack.skippedTotal)",
+                );
                 m.field_str(
                     "orient",
                     "data.pack.pack.items plus data.doctor/data.workspaceHygiene",
@@ -21610,6 +22436,104 @@ mod tests {
         ensure_toon_matches_json(&json, &toon, "memory show TOON tags")
     }
 
+    #[test]
+    fn memory_show_freshness_summary_and_repairs_match_renderers() -> TestResult {
+        use crate::core::memory_drift::{
+            MemoryDriftCodeAnchor, MemoryDriftSelectionHint, MemoryDriftStatus,
+        };
+        let mut report = MemoryShowReport::found(MemoryDetails {
+            memory: output_test_memory(None),
+            tags: Vec::new(),
+            typed_fields: None,
+        });
+        let plain = parse_rendered_json(&render_memory_show_json(&report), "plain memory show")?;
+        ensure(
+            plain.pointer("/data/freshness").is_none(),
+            "workspace-optional inspection omits an empty freshness object",
+        )?;
+        for (status, state) in [
+            (MemoryDriftStatus::Current, "current"),
+            (MemoryDriftStatus::Changed, "stale"),
+        ] {
+            let hint = MemoryDriftSelectionHint::new(
+                "mem_output_redaction",
+                status,
+                "code_anchor_fixture",
+                0,
+            )
+            .with_code_anchor_context(
+                vec![MemoryDriftCodeAnchor {
+                    anchor_kind: "path".to_owned(),
+                    anchor_value_hash: "blake3:anchor".to_owned(),
+                    redacted_anchor_value: "path:blake3:abcdef123456".to_owned(),
+                    captured_span_hash: "blake3:span".to_owned(),
+                    freshness_state: state.to_owned(),
+                    freshness: if state == "current" {
+                        "fresh"
+                    } else {
+                        "drifted"
+                    }
+                    .to_owned(),
+                    generation: 1,
+                    stale_anchor: state != "current",
+                }],
+                None,
+                None,
+                None,
+                Vec::new(),
+                state != "current",
+            );
+            report.freshness = Some(hint.clone());
+            let json = render_memory_show_json(&report);
+            let value = parse_rendered_json(&json, "memory show freshness")?;
+            ensure_equal(
+                &value["data"]["freshness"],
+                &serde_json::json!({
+                    "state": hint.drift_status.as_str(),
+                    "topReason": hint.top_reason,
+                    "evidenceCount": hint.evidence_count,
+                    "anchorCount": hint.anchors.len(),
+                }),
+                "show exposes the published compact drift summary",
+            )?;
+            ensure_equal(
+                &value["degraded"].as_array().map(Vec::len),
+                &Some(usize::from(state != "current")),
+                "only noncurrent findings degrade",
+            )?;
+            let human = render_memory_show_human(&report);
+            ensure_contains(
+                &human,
+                &format!("Freshness: {}", hint.drift_status.as_str()),
+                "human freshness label",
+            )?;
+            if let Some(code) = &hint.degraded_code {
+                ensure_contains(&human, &hint.revalidation_command, "human follow-up")?;
+                ensure_equal(
+                    &value["degraded"][0]["code"],
+                    &serde_json::json!(code),
+                    "same drift finding code",
+                )?;
+                ensure_equal(
+                    &value["degraded"][0]["repair"],
+                    &serde_json::json!(hint.revalidation_command),
+                    "same actionable repair",
+                )?;
+            } else {
+                ensure(
+                    !human.contains("Inspect:"),
+                    "current anchors need no repair",
+                )?;
+            }
+            ensure_toon_matches_json(
+                &json,
+                &render_memory_show_toon(&report),
+                "memory show freshness TOON parity",
+            )?;
+        }
+        Ok(())
+    }
+
     /// bd-cli-surface-consistency-cluster-1jnu1 item 3: `ee memory list`
     /// omitted tags entirely, forcing an N+1 `ee memory show` sweep to build a
     /// tag inventory. Tags must be a string array (matching `ee remember` and
@@ -27035,6 +27959,42 @@ mod tests {
         ensure_equal(&actual, &expected, "decoded TOON matches agent-docs JSON")
     }
 
+    // GitHub #90: the field map told agents to read `data.pack.omitted`, a key
+    // `ee pack --json` has never emitted (the omissions are `skipped`), so a
+    // script following agent-docs read null. Every `data.pack.*` path the map
+    // names must resolve in the default pack JSON.
+    #[test]
+    fn agent_docs_pack_field_map_names_keys_the_pack_json_emits() -> TestResult {
+        let report = AgentDocsReport::gather(None);
+        let docs: serde_json::Value = serde_json::from_str(&render_agent_docs_json(&report))
+            .map_err(|error| format!("agent-docs JSON should parse: {error}"))?;
+        let pack_map = docs
+            .pointer("/data/responseFieldMap/pack")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("agent-docs responseFieldMap must describe pack")?;
+        let response = context_response_fixture()?;
+        let pack: serde_json::Value =
+            serde_json::from_str(&render_context_response_json(&response))
+                .map_err(|error| format!("pack JSON should parse: {error}"))?;
+
+        let named: Vec<&str> = pack_map
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+            .filter(|token| token.starts_with("data.pack."))
+            .collect();
+        ensure(
+            named.len() >= 3,
+            format!("pack field map must name items, the omitted list and its count: {pack_map}"),
+        )?;
+        for path in named {
+            let pointer = format!("/{}", path.replace('.', "/"));
+            ensure(
+                pack.pointer(&pointer).is_some(),
+                format!("agent-docs names {path}, which default `ee pack --json` does not emit"),
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn json_toon_parity_context_decodes_to_same_json() -> TestResult {
         let response = context_response_fixture()?;
@@ -27424,6 +28384,8 @@ mod tests {
             crate::steward::MAINTENANCE_JOB_SHOW_SCHEMA_V1,
             crate::steward::MAINTENANCE_JOB_ROW_SCHEMA_V1,
             crate::core::recorder::RECORDER_EVENTS_LIST_SCHEMA_V1,
+            crate::core::recorder::RECORDER_IMPORT_PLAN_SCHEMA_V1,
+            crate::core::recorder::RECORDER_IMPORT_RESULT_SCHEMA_V1,
             crate::db::EVIDENCE_SECURITY_RESCREEN_REPORT_SCHEMA_V1,
         ];
 

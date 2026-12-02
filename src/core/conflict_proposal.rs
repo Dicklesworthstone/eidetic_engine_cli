@@ -131,10 +131,12 @@ fn source_hash(
     let seals =
         crate::core::memory_lifecycle::load_memory_seals_for_admission(connection, workspace_id)
             .map_err(storage_error)?;
-    let source_seals: Vec<_> = seals.iter().filter(|seal| seal.memory_id == id).collect();
     let held =
         crate::core::memory_lifecycle::pending_memory_review_ids(connection, workspace_id, &[id])
             .map_err(storage_error)?;
+    // The source's effective seal, shaped as the one-element (or empty) list the
+    // plan hash has always recorded, so plans over unsealed sources keep their hashes.
+    let source_seals: Vec<_> = seals.get(id).into_iter().collect();
     if source_seals.iter().any(|seal| seal.is_sealed()) || !held.is_empty() {
         return Err(refusal(
             STALE_CODE,

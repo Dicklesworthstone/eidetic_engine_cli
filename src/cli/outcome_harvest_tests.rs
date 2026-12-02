@@ -1,4 +1,4 @@
-//! Public CLI boundaries for bounded, preview-first outcome harvesting.
+//! Public CLI boundaries for historical outcome reports and preview-first harvesting.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -100,7 +100,7 @@ impl HarvestFixture {
                 pack_id: pack_id.clone(),
                 memory_id: memory_id.clone(),
                 rank: 1,
-                section: "facts".to_owned(),
+                section: "evidence".to_owned(),
                 estimated_tokens: 30,
                 relevance: 0.9,
                 utility: 0.8,
@@ -582,5 +582,313 @@ fn harvest_cli_previews_then_saves_and_replays_only_pending_review_candidates() 
         !fixture.workspace.join(".ee/ee.db").exists(),
         "--database must select the requested store"
     );
+    Ok(())
+}
+
+#[test]
+fn calibration_cli_reads_the_addressed_store_with_repeatable_output_in_both_modes() -> TestResult {
+    let fixture = HarvestFixture::new()?;
+    let before = fixture.state()?;
+    let manifest = crate::core::effect::EffectManifest::build();
+    let mut hashes = Vec::new();
+    for honesty in [false, true] {
+        let mut argv = vec![
+            "ee",
+            "--json",
+            "--workspace",
+            fixture.workspace.to_str().ok_or("non-UTF-8 workspace")?,
+            "outcome",
+            "--database",
+            fixture.database.to_str().ok_or("non-UTF-8 database")?,
+            "calibration",
+            "--since",
+            SINCE,
+            "--until",
+            UNTIL,
+            "--buckets",
+            "3",
+        ];
+        if honesty {
+            argv.push("--honesty");
+        }
+        let cli = Cli::try_parse_from(&argv)?;
+        let os_args = argv.iter().map(OsString::from).collect::<Vec<_>>();
+        let invocation = NormalizedInvocation::from_cli(&cli, &os_args);
+        assert_eq!(invocation.command_path, "outcome calibration");
+        let effect = manifest
+            .get(&invocation.command_path)
+            .ok_or("missing calibration effect")?;
+        assert!(effect.requires_read_snapshot);
+        assert!(!effect.default_effect.is_mutating());
+
+        let (exit, stdout, stderr) = invoke(&argv);
+        assert_eq!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
+        assert_eq!(invoke(&argv), (exit, stdout.clone(), stderr));
+        let envelope: serde_json::Value = serde_json::from_str(&stdout)?;
+        let data = &envelope["data"];
+        assert_eq!(envelope["success"], true);
+        assert_eq!(data["workspaceId"], fixture.workspace_id);
+        assert_eq!(data["sampleCount"], 0);
+        assert_eq!(data["readOnly"], true);
+        let schema_id = if honesty {
+            assert_eq!(data["minSamples"], 30);
+            assert_eq!(data["classes"], serde_json::json!([]));
+            "ee.calibration_honesty.v1"
+        } else {
+            assert_eq!(data["bucketCount"], 3);
+            assert_eq!(data["assessment"], "insufficient_data");
+            assert!(data["brierScore"].is_null());
+            "ee.outcome.calibration.v1"
+        };
+        assert_eq!(data["schema"], schema_id);
+        let schema =
+            serde_json::from_str(&crate::output::render_schema_export_json(Some(schema_id)))?;
+        assert_exported_fields(&schema, data)?;
+        hashes.push(
+            data["tableHash"]
+                .as_str()
+                .ok_or("missing table hash")?
+                .to_owned(),
+        );
+    }
+    assert_eq!(hashes[0], hashes[1]);
+    assert_eq!(fixture.state()?, before);
+    Ok(())
+}
+
+#[test]
+fn calibration_cli_rejects_missing_bounds_and_recording_flags() -> TestResult {
+    let temporary = tempfile::tempdir()?;
+    for (options, expected) in [
+        (vec!["calibration", "--since", SINCE], "--until"),
+        (
+            vec![
+                "--signal",
+                "helpful",
+                "calibration",
+                "--since",
+                SINCE,
+                "--until",
+                UNTIL,
+            ],
+            "calibration cannot be combined",
+        ),
+        (
+            vec!["calibration", "--since", UNTIL, "--until", SINCE],
+            "since must be strictly earlier",
+        ),
+    ] {
+        let mut argv = vec![
+            "ee",
+            "--json",
+            "--workspace",
+            temporary.path().to_str().ok_or("non-UTF-8 workspace")?,
+            "outcome",
+        ];
+        argv.extend(options);
+        let (exit, stdout, stderr) = invoke(&argv);
+        assert_eq!(exit, ProcessExitCode::Usage, "{stdout}\n{stderr}");
+        assert!(format!("{stdout}\n{stderr}").contains(expected));
+        assert!(!temporary.path().join(".ee/ee.db").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn trace_cli_isolates_shared_store_history_and_shows_unapplied_holds() -> TestResult {
+    const HOLD: &str = "fq_00000000000000000000000021";
+    let fixture = HarvestFixture::new()?;
+    let other = tempfile::tempdir()?;
+    let other_workspace = other.path().canonicalize()?;
+    let other_id = crate::models::WorkspaceId::from_uuid(uuid::Uuid::now_v7()).to_string();
+    let database = fixture.database.to_str().ok_or("non-UTF-8 database")?;
+    let connection = crate::db::DbConnection::open_file(&fixture.database)?;
+    connection.insert_workspace(
+        &other_id,
+        &crate::db::CreateWorkspaceInput {
+            path: other_workspace.to_string_lossy().into_owned(),
+            name: None,
+        },
+    )?;
+    // Historical/imported target references need not match the memory's
+    // current owner. Their ledger workspace must still bound each join.
+    connection.insert_feedback_event(
+        "fb_00000000000000000000000022",
+        &crate::db::CreateFeedbackEventInput {
+            workspace_id: other_id,
+            target_type: "memory".to_owned(),
+            target_id: fixture.memory_id.clone(),
+            signal: "harmful".to_owned(),
+            weight: 1.0,
+            source_type: "outcome_observed".to_owned(),
+            source_id: None,
+            reason: None,
+            evidence_json: None,
+            session_id: None,
+        },
+    )?;
+    connection.insert_feedback_quarantine(
+        HOLD,
+        &crate::db::CreateFeedbackQuarantineInput {
+            workspace_id: fixture.workspace_id.clone(),
+            source_id: "private-trace-source".to_owned(),
+            target_type: "memory".to_owned(),
+            target_id: fixture.memory_id.clone(),
+            signal: "harmful".to_owned(),
+            weight: 1.0,
+            source_type: "outcome_observed".to_owned(),
+            proposed_event_id: Some("fb_00000000000000000000000021".to_owned()),
+            recorded_at: SINCE.to_owned(),
+            reason: "private-trace-reason".to_owned(),
+            event_reason: None,
+            evidence_json: None,
+            session_id: None,
+            raw_event_hash: "blake3:trace-hold".to_owned(),
+        },
+    )?;
+    connection.close()?;
+    let trace = |workspace: &std::path::Path| -> Result<_, Box<dyn std::error::Error>> {
+        let args = [
+            "ee",
+            "--json",
+            "--workspace",
+            workspace.to_str().ok_or("non-UTF-8 workspace")?,
+            "outcome",
+            "--database",
+            database,
+            "trace",
+            &fixture.memory_id,
+        ];
+        let cli = Cli::try_parse_from(args)?;
+        let os_args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let invocation = NormalizedInvocation::from_cli(&cli, &os_args);
+        let manifest = crate::core::effect::EffectManifest::build();
+        let effect = manifest
+            .get(&invocation.command_path)
+            .ok_or("missing trace effect")?;
+        assert_eq!(invocation.command_path, "outcome trace");
+        assert!(effect.requires_read_snapshot);
+        assert!(!effect.default_effect.is_mutating());
+        Ok(invoke(&args))
+    };
+
+    let (exit, stdout, stderr) = trace(&fixture.workspace)?;
+    assert_eq!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
+    assert!(!stdout.contains("private-trace"));
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_eq!(envelope["data"]["events"], serde_json::json!([]));
+    assert_eq!(envelope["data"]["eventCount"], 0);
+    assert_eq!(envelope["data"]["quarantinedCount"], 0);
+    assert_eq!(envelope["data"]["quarantine"][0]["quarantineId"], HOLD);
+    assert_eq!(envelope["data"]["quarantine"][0]["status"], "pending");
+
+    let connection = crate::db::DbConnection::open_file(&fixture.database)?;
+    assert!(connection.update_feedback_quarantine_status(HOLD, "rejected", None, None)?);
+    connection.close()?;
+    let (exit, stdout, stderr) = trace(&fixture.workspace)?;
+    assert_eq!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_eq!(envelope["data"]["quarantine"][0]["status"], "rejected");
+    assert_eq!(envelope["data"]["bayesUpdatesApplied"], 0);
+
+    let (exit, stdout, stderr) = invoke(&[
+        "ee",
+        "--workspace",
+        fixture.workspace.to_str().ok_or("non-UTF-8 workspace")?,
+        "--json",
+        "outcome",
+        &fixture.memory_id,
+        "--signal",
+        "helpful",
+        "--database",
+        database,
+    ]);
+    assert_eq!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
+    let (exit, stdout, stderr) = trace(&fixture.workspace)?;
+    assert_eq!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
+    let envelope: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_eq!(envelope["data"]["eventCount"], 1);
+    assert_eq!(envelope["data"]["events"][0]["signal"], "helpful");
+    assert_eq!(envelope["data"]["bayesUpdatesApplied"], 1);
+    assert_eq!(envelope["data"]["quarantinedCount"], 0);
+
+    let (exit, stdout, stderr) = trace(&other_workspace)?;
+    assert_ne!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
+    let refusal = format!("{stdout}\n{stderr}");
+    assert!(refusal.contains("not_found"), "{refusal}");
+    assert!(!refusal.contains(HOLD));
+    assert!(!other_workspace.join(".ee/ee.db").exists());
+    Ok(())
+}
+
+#[test]
+fn trace_never_creates_a_missing_custom_database() -> TestResult {
+    let workspace = tempfile::tempdir()?;
+    let database = workspace.path().join("absent.sqlite");
+    let (exit, stdout, stderr) = invoke(&[
+        "ee",
+        "--workspace",
+        workspace.path().to_str().ok_or("non-UTF-8 workspace")?,
+        "--json",
+        "outcome",
+        "trace",
+        "mem_00000000000000000000000017",
+        "--database",
+        database.to_str().ok_or("non-UTF-8 database")?,
+    ]);
+    assert_eq!(
+        exit,
+        ProcessExitCode::WorkspaceStoreMissing,
+        "{stdout}\n{stderr}"
+    );
+    assert!(!database.exists());
+    Ok(())
+}
+
+#[test]
+fn trace_schema_export_covers_the_golden_and_an_empty_live_trace() -> TestResult {
+    let schema_id = crate::core::outcome::OUTCOME_TRACE_SCHEMA_V1;
+    assert!(crate::models::schema::is_known_schema(schema_id));
+    let (exit, stdout, stderr) = invoke(&["ee", "schema", "export", schema_id, "--json"]);
+    assert_eq!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
+    let schema: serde_json::Value = serde_json::from_str(&stdout)?;
+    let documented: serde_json::Value =
+        serde_json::from_str(include_str!("../../docs/schemas/ee.outcome.trace.v1.json"))?;
+    assert_eq!(schema, documented);
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/golden/journal_capture/outcome_trace.json.golden"
+    ))?;
+    let data = &golden["data"];
+    assert_eq!(data["schema"], schema["properties"]["schema"]["const"]);
+    assert_exported_fields(&schema, data)?;
+    for event in data["events"].as_array().ok_or("missing golden events")? {
+        assert_exported_fields(&schema["$defs"]["event"], event)?;
+    }
+    for receipt in data["quarantine"]
+        .as_array()
+        .ok_or("missing golden receipts")?
+    {
+        assert_exported_fields(&schema["$defs"]["quarantineReceipt"], receipt)?;
+    }
+
+    let fixture = HarvestFixture::new()?;
+    let (exit, stdout, stderr) = invoke(&[
+        "ee",
+        "--workspace",
+        fixture.workspace.to_str().ok_or("non-UTF-8 workspace")?,
+        "--json",
+        "outcome",
+        "trace",
+        &fixture.memory_id,
+        "--database",
+        fixture.database.to_str().ok_or("non-UTF-8 database")?,
+    ]);
+    assert_eq!(exit, ProcessExitCode::Success, "{stdout}\n{stderr}");
+    let empty: serde_json::Value = serde_json::from_str(&stdout)?;
+    assert_exported_fields(&schema, &empty["data"])?;
+    assert_eq!(empty["data"]["events"], serde_json::json!([]));
+    assert_eq!(empty["data"]["quarantine"], serde_json::json!([]));
+    assert_eq!(empty["data"]["eventCount"], 0);
+    assert_eq!(empty["data"]["quarantinedCount"], 0);
     Ok(())
 }

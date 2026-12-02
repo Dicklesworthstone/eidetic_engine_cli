@@ -29,13 +29,13 @@ use crate::config::{
     GRAPH_MEMORY_SNAPSHOT_CAP_MB_KEY, GRAPH_PACK_DNA_MAX_EDGES_KEY, GRAPH_PACK_DNA_MAX_ITEMS_KEY,
     GRAPH_PPR_ALPHA_KEY, GRAPH_WITNESSES_ALGORITHM_TTL_DAYS_KEY,
     GRAPH_WITNESSES_RETENTION_DAYS_KEY, MEMORY_INCLUDE_GLOBAL_KEY, MEMORY_PARTICIPATE_KEY,
-    PACK_CANDIDATE_POOL_KEY, PathExpander, SCORING_CANDIDATE_MULTIPLIER_KEY,
-    SCORING_CONFIDENCE_FLOOR_KEY, SCORING_ESTABLISHED_MULTIPLIER_KEY,
-    SCORING_HARMFUL_PENALTY_FLOOR_KEY, SCORING_HARMFUL_PENALTY_PER_HIT_KEY,
-    SCORING_RECENCY_TAU_DAYS_KEY, SCORING_SCOPE_MATCH_BONUS_KEY, SCORING_UTILITY_FLOOR_KEY,
-    SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY,
-    SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY, SEARCH_SEMANTIC_WEIGHT_KEY, built_in_config,
-    config_from_env, merge_config,
+    PACK_CANDIDATE_POOL_KEY, PACK_MMR_LAMBDA_KEY, PathExpander, RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+    SCORING_CANDIDATE_MULTIPLIER_KEY, SCORING_CONFIDENCE_FLOOR_KEY,
+    SCORING_ESTABLISHED_MULTIPLIER_KEY, SCORING_HARMFUL_PENALTY_FLOOR_KEY,
+    SCORING_HARMFUL_PENALTY_PER_HIT_KEY, SCORING_RECENCY_TAU_DAYS_KEY,
+    SCORING_SCOPE_MATCH_BONUS_KEY, SCORING_UTILITY_FLOOR_KEY, SEARCH_DEFAULT_SPEED_KEY,
+    SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
+    SEARCH_SEMANTIC_WEIGHT_KEY, built_in_config, config_from_env, merge_config,
 };
 
 pub const CONFIG_GET_SCHEMA_V1: &str = "ee.config.get.v1";
@@ -420,6 +420,39 @@ pub fn merged_workspace_config(
     })
 }
 
+/// Resolve the opt-in drift penalty for consumers that do not already own a
+/// merged config. A malformed configuration follows the usual config error path.
+pub fn workspace_stale_anchor_penalty(workspace_root: &Path) -> Result<f32, ConfigSurfaceError> {
+    let merged = merged_workspace_config(workspace_root)?;
+    Ok(merged.values.retrieval.stale_anchor_penalty.map_or(
+        crate::search::scoring::DEFAULT_STALE_ANCHOR_PENALTY,
+        |value| value as f32,
+    ))
+}
+
+/// The effective config for a reader that falls back to its own default rather
+/// than failing: every layer when they merge, otherwise the project file alone.
+///
+/// These readers used `crate::config::workspace_config`, which parses only
+/// `.ee/config.toml`, so documented variables such as `EE_JOURNAL_ENABLED` and
+/// the user config file never reached them. The project-file fallback keeps a
+/// bad layer from doing more than it did before: an invalid variable used to be
+/// ignored, and must not now discard a project opt-out such as
+/// `[memory] participate = false`.
+pub(crate) fn effective_workspace_config(workspace_root: &Path) -> Option<ConfigFile> {
+    effective_config_or_project(merged_workspace_config(workspace_root), workspace_root)
+}
+
+fn effective_config_or_project(
+    merged: Result<crate::config::MergedConfig, ConfigSurfaceError>,
+    workspace_root: &Path,
+) -> Option<ConfigFile> {
+    merged
+        .map(|merged| merged.values)
+        .ok()
+        .or_else(|| crate::config::workspace_config(workspace_root))
+}
+
 /// The operator's `[cass] binary` override for this workspace, if any
 /// (bd-reality-core-convergence-1azkt.44).
 ///
@@ -506,6 +539,157 @@ pub(crate) fn resolve_pack_candidate_pool(
             )
         })
         .transpose()
+}
+
+/// Resolve the relevance/diversity tradeoff once for each pack, including
+/// daemon and library requests. The shared default preserves the selector's
+/// historical weight when neither the user nor workspace config sets it.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn resolve_pack_mmr_relevance_weight(
+    workspace_root: &Path,
+) -> Result<f32, ConfigSurfaceError> {
+    let weight = merged_workspace_config(workspace_root)?
+        .values
+        .pack
+        .mmr_lambda
+        .unwrap_or_else(|| f64::from(crate::config::DEFAULT_PACK_MMR_LAMBDA));
+    if !weight.is_finite() || !(0.0..=1.0).contains(&weight) {
+        return Err(ConfigSurfaceError::InvalidValue {
+            key: PACK_MMR_LAMBDA_KEY,
+            value: weight.to_string(),
+            expected: "a finite number in the range 0.0..=1.0",
+        });
+    }
+    Ok(weight as f32)
+}
+
+/// The pack token budget for one request: an explicit value wins, otherwise
+/// the merged `pack.default_max_tokens` (environment, project, user, then the
+/// built-in 4000, which equals `DEFAULT_CONTEXT_MAX_TOKENS`). Until this was
+/// wired only the opt-in adaptive-budget path read the key, and only from the
+/// project file, so `ee config explain` reported it active while ordinary packs
+/// used 4000 whatever it said (bd-advertised-defaults-not-read-nh9xk).
+pub(crate) fn resolve_pack_max_tokens(
+    workspace_root: &Path,
+    explicit: Option<u32>,
+) -> Result<Option<u32>, ConfigSurfaceError> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    pack_max_tokens_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn pack_max_tokens_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<Option<u32>, ConfigSurfaceError> {
+    merged
+        .values
+        .pack
+        .default_max_tokens
+        .map(|tokens| positive_u32(tokens, crate::config::PACK_DEFAULT_MAX_TOKENS_KEY))
+        .transpose()
+}
+
+/// The pack profile for one request: an explicit value wins, otherwise the
+/// merged `pack.default_profile` (environment, project, user, then the
+/// built-in `balanced`). The config layer stores the name as a free string, so
+/// an unknown name is refused here, under the key that holds it.
+pub(crate) fn resolve_pack_profile(
+    workspace_root: &Path,
+    explicit: Option<crate::pack::ContextPackProfile>,
+) -> Result<Option<crate::pack::ContextPackProfile>, ConfigSurfaceError> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    pack_profile_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn pack_profile_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<Option<crate::pack::ContextPackProfile>, ConfigSurfaceError> {
+    merged
+        .values
+        .pack
+        .default_profile
+        .as_deref()
+        .map(|name| {
+            crate::pack::ContextPackProfile::parse(name).ok_or_else(|| {
+                ConfigSurfaceError::InvalidValue {
+                    key: crate::config::PACK_DEFAULT_PROFILE_KEY,
+                    value: name.to_owned(),
+                    expected: "one of compact, balanced, grounding, orientation, thorough, or submodular",
+                }
+            })
+        })
+        .transpose()
+}
+
+/// Harmful-feedback rate limits for one `ee outcome` call: each explicit flag
+/// wins, otherwise the merged `[feedback]` value (environment, project, user,
+/// then the built-in 5 events per source in a 3600-second window). The flags
+/// used to default to those constants in clap, so no config layer was read.
+pub(crate) fn resolve_harmful_feedback_limits(
+    workspace_root: &Path,
+    per_source_per_hour: Option<u32>,
+    burst_window_seconds: Option<u32>,
+) -> Result<(u32, u32), ConfigSurfaceError> {
+    if let (Some(limit), Some(window)) = (per_source_per_hour, burst_window_seconds) {
+        return Ok((limit, window));
+    }
+    harmful_feedback_limits_from(
+        &merged_workspace_config(workspace_root)?,
+        per_source_per_hour,
+        burst_window_seconds,
+    )
+}
+
+fn harmful_feedback_limits_from(
+    merged: &crate::config::MergedConfig,
+    per_source_per_hour: Option<u32>,
+    burst_window_seconds: Option<u32>,
+) -> Result<(u32, u32), ConfigSurfaceError> {
+    let feedback = &merged.values.feedback;
+    let limit = match per_source_per_hour {
+        Some(limit) => limit,
+        None => feedback
+            .harmful_per_source_per_hour
+            .map(|limit| {
+                positive_u32(
+                    limit,
+                    crate::config::FEEDBACK_HARMFUL_PER_SOURCE_PER_HOUR_KEY,
+                )
+            })
+            .transpose()?
+            .unwrap_or(crate::core::outcome::DEFAULT_HARMFUL_PER_SOURCE_PER_HOUR),
+    };
+    let window = match burst_window_seconds {
+        Some(window) => window,
+        None => feedback
+            .harmful_burst_window_seconds
+            .map(|window| {
+                positive_u32(
+                    window,
+                    crate::config::FEEDBACK_HARMFUL_BURST_WINDOW_SECONDS_KEY,
+                )
+            })
+            .transpose()?
+            .unwrap_or(crate::core::outcome::DEFAULT_HARMFUL_BURST_WINDOW_SECONDS),
+    };
+    Ok((limit, window))
+}
+
+/// A positive `u32` from a `u64` config value. The config layer accepts any
+/// `u64`, and a zero or an overflow caught further down would be reported
+/// under a CLI flag's name rather than the key that actually holds it.
+fn positive_u32(value: u64, key: &'static str) -> Result<u32, ConfigSurfaceError> {
+    u32::try_from(value)
+        .ok()
+        .filter(|converted| *converted > 0)
+        .ok_or(ConfigSurfaceError::InvalidValue {
+            key,
+            value: value.to_string(),
+            expected: "an integer in the range 1..=4294967295",
+        })
 }
 
 fn read_project_config(
@@ -912,6 +1096,11 @@ fn config_key_spec(key: &str) -> Option<GraphKeySpec> {
             path: &["runtime", "explanation_budget_ms"],
             kind: GraphValueKind::UnsignedInteger,
         }),
+        RETRIEVAL_STALE_ANCHOR_PENALTY_KEY => Some(GraphKeySpec {
+            key: RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+            path: &["retrieval", "stale_anchor_penalty"],
+            kind: GraphValueKind::UnitFloat,
+        }),
         SCORING_RECENCY_TAU_DAYS_KEY => Some(GraphKeySpec {
             key: SCORING_RECENCY_TAU_DAYS_KEY,
             path: &["scoring", "recency_tau_days"],
@@ -956,6 +1145,11 @@ fn config_key_spec(key: &str) -> Option<GraphKeySpec> {
             key: PACK_CANDIDATE_POOL_KEY,
             path: &["pack", "candidate_pool"],
             kind: GraphValueKind::PositiveU32,
+        }),
+        PACK_MMR_LAMBDA_KEY => Some(GraphKeySpec {
+            key: PACK_MMR_LAMBDA_KEY,
+            path: &["pack", "mmr_lambda"],
+            kind: GraphValueKind::UnitFloat,
         }),
         SEARCH_DEFAULT_SPEED_KEY => Some(GraphKeySpec {
             key: SEARCH_DEFAULT_SPEED_KEY,
@@ -1348,6 +1542,10 @@ fn set_toml_value(document: &mut DocumentMut, path: &[&str], value: TomlScalar) 
 mod config_candidate_pool_tests;
 
 #[cfg(test)]
+#[path = "config_advertised_defaults_tests.rs"]
+mod config_advertised_defaults_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         ConfigSurfaceOptions, cass_import_binary_override_with_environment,
@@ -1397,6 +1595,116 @@ mod tests {
         let after = fs::read_to_string(temp.path().join(".ee/config.toml"))
             .map_err(|error| error.to_string())?;
         assert_eq!(before, after);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_anchor_penalty_set_show_and_runtime_resolution_agree() -> TestResult {
+        let temp = workspace()?;
+        let options = options(temp.path());
+        let key = crate::config::RETRIEVAL_STALE_ANCHOR_PENALTY_KEY;
+        for (raw, expected) in [("0.6", 0.6_f32), ("1", 1.0), ("0", 0.0)] {
+            set_config(&options, key, raw, false).map_err(|error| error.to_string())?;
+            let shown = get_config(&options, key).map_err(|error| error.to_string())?;
+            assert_eq!(shown.source, "project");
+            assert_eq!(shown.value, raw);
+            assert_eq!(
+                super::workspace_stale_anchor_penalty(temp.path())
+                    .map_err(|error| error.to_string())?,
+                expected
+            );
+        }
+        let path = temp.path().join(".ee/config.toml");
+        let before = fs::read(&path).map_err(|error| error.to_string())?;
+        for bad in ["-0.1", "1.01", "NaN", "inf"] {
+            assert!(set_config(&options, key, bad, false).is_err());
+        }
+        assert_eq!(fs::read(path).map_err(|error| error.to_string())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn mmr_lambda_set_round_trips_and_rejects_invalid_writes() -> TestResult {
+        let temp = workspace()?;
+        let options = options(temp.path());
+        let path = temp.path().join(".ee/config.toml");
+        let preview = set_config(&options, "pack.mmr_lambda", "0.5", true)
+            .map_err(|error| error.to_string())?;
+        assert!(preview.would_write && !preview.applied);
+        assert!(!path.exists());
+        for value in ["0.0", "0.5", "0.75", "1.0"] {
+            set_config(&options, "pack.mmr_lambda", value, false)
+                .map_err(|error| error.to_string())?;
+            let shown =
+                get_config(&options, "pack.mmr_lambda").map_err(|error| error.to_string())?;
+            assert_eq!(shown.source, "project");
+            let expected = value.parse::<f32>().map_err(|error| error.to_string())?;
+            assert_eq!(
+                super::resolve_pack_mmr_relevance_weight(temp.path())
+                    .map_err(|error| error.to_string())?,
+                expected
+            );
+            assert_eq!(
+                shown
+                    .value
+                    .parse::<f32>()
+                    .map_err(|error| error.to_string())?,
+                expected
+            );
+        }
+        let before = fs::read(&path).map_err(|error| error.to_string())?;
+        for invalid in ["-0.1", "1.1", "NaN", "inf", "-inf", "abc", ""] {
+            for dry_run in [true, false] {
+                assert!(set_config(&options, "pack.mmr_lambda", invalid, dry_run).is_err());
+                assert_eq!(fs::read(&path).map_err(|error| error.to_string())?, before);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mmr_lambda_uses_the_historical_selector_default_and_config_precedence() -> TestResult {
+        let temp = workspace()?;
+        let root = temp.path().join("workspace");
+        let user_home = temp.path().join("home");
+        fs::create_dir_all(root.join(".ee")).map_err(|error| error.to_string())?;
+        fs::create_dir_all(user_home.join(".config/ee")).map_err(|error| error.to_string())?;
+        let environment = BTreeMap::from([(
+            if cfg!(windows) { "USERPROFILE" } else { "HOME" }.to_owned(),
+            OsString::from(user_home.as_os_str()),
+        )]);
+        let options = options(&root);
+        let default = merged_config_with_environment(&options, &environment)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            default.values.pack.mmr_lambda,
+            Some(f64::from(crate::pack::DEFAULT_MMR_RELEVANCE_WEIGHT))
+        );
+        assert_eq!(
+            default.source(crate::config::PACK_MMR_LAMBDA_KEY),
+            Some(ConfigValueSource::Default)
+        );
+        fs::write(
+            user_home.join(".config/ee/config.toml"),
+            "[pack]\nmmr_lambda = 0.25\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let user = merged_config_with_environment(&options, &environment)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(user.values.pack.mmr_lambda, Some(0.25));
+        assert_eq!(
+            user.source(crate::config::PACK_MMR_LAMBDA_KEY),
+            Some(ConfigValueSource::User)
+        );
+        fs::write(root.join(".ee/config.toml"), "[pack]\nmmr_lambda = 0.5\n")
+            .map_err(|error| error.to_string())?;
+        let project = merged_config_with_environment(&options, &environment)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(project.values.pack.mmr_lambda, Some(0.5));
+        assert_eq!(
+            project.source(crate::config::PACK_MMR_LAMBDA_KEY),
+            Some(ConfigValueSource::Project)
+        );
         Ok(())
     }
 

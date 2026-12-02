@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use super::*;
+use crate::core::search::simulate_ddl;
 use crate::db::{CreateMemoryInput, CreateWorkspaceInput};
 use std::path::PathBuf;
 
@@ -58,10 +59,10 @@ fn concurrent_outcome_results(
                             // the writer. Their authoritative reads run later.
                             assert!(get_existing_event(connection, &event_id).unwrap().is_none());
                             assert_eq!(harmful_quarantine_preview(
-                                connection, WORKSPACE, "harmful", Some(&source), limit, window,
+                                connection, WORKSPACE, "harmful", 1.0, Some(&source), limit, window,
                             ).unwrap().is_some(), already_at_cap);
                             let sprt = sprt_quarantine_decision_preview(
-                                connection, WORKSPACE, "harmful", Some(&source),
+                                connection, WORKSPACE, "harmful", 1.0, Some(&source),
                             ).unwrap().unwrap();
                             assert!(sprt_quarantine_summary(&sprt, limit, window).is_none());
                             ready_tx.send(()).unwrap();
@@ -136,6 +137,15 @@ impl Fixture {
     }
 
     fn with_workspace(workspace_id: &'static str) -> Self {
+        Self::with_workspace_and_memory(
+            workspace_id,
+            "Release validation requires the integration test suite.",
+        )
+    }
+
+    /// Curation's specificity gate rejects an anti-pattern whose memory names
+    /// no command, path or tool. A test that must reach approval says one.
+    fn with_workspace_and_memory(workspace_id: &'static str, content: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().canonicalize().unwrap();
         std::fs::create_dir_all(workspace.join(".ee")).unwrap();
@@ -156,7 +166,7 @@ impl Fixture {
                 workspace_id: workspace_id.to_owned(),
                 level: "semantic".to_owned(),
                 kind: "note".to_owned(),
-                content: "Release validation requires the integration test suite.".to_owned(),
+                content: content.to_owned(),
                 workflow_id: None,
                 confidence: 0.5,
                 utility: 0.5,
@@ -315,6 +325,31 @@ impl Fixture {
         queued.quarantine.and_then(|summary| summary.id).unwrap()
     }
 
+    /// Before 6342d4d94 admission held a zero-weight harmful observation over
+    /// the burst cap. It is audit-only and recorded now, but such a hold can
+    /// still be pending in an existing store. Admission writes the weighted
+    /// hold in a donor store; the planted row is that row with `weight` and
+    /// the hash of that payload, inserted the way recovery restores a row.
+    fn plant_legacy_zero_weight_hold(&self, weight: f32) -> (String, String) {
+        assert_eq!(weight, 0.0, "only a zero weight was ever held this way");
+        let donor = Self::with_workspace(self.workspace_id);
+        let source_type = donor.harmful_options().source_type;
+        let quarantine_id = donor.queue_harmful_feedback(&source_type);
+        let mut row = donor
+            .db
+            .get_feedback_quarantine(&quarantine_id)
+            .unwrap()
+            .unwrap();
+        let (event_id, mut input) = quarantined_feedback_event(&row, None).unwrap();
+        input.weight = weight;
+        row.weight = weight;
+        row.raw_event_hash = raw_feedback_event_hash(&event_id, &input).unwrap();
+        self.db
+            .insert_feedback_quarantine_for_recovery(&row)
+            .unwrap();
+        (quarantine_id, row.raw_event_hash)
+    }
+
     fn release_options<'a>(&'a self, quarantine_id: &'a str) -> OutcomeQuarantineReviewOptions<'a> {
         OutcomeQuarantineReviewOptions {
             workspace_path: self._root.path(),
@@ -438,6 +473,362 @@ impl Fixture {
         );
         assert_eq!(self.audit_count(), audits);
         self.assert_pending_memory_jobs(0);
+    }
+}
+
+#[test]
+fn superseded_memory_preserves_feedback_receipts_but_only_its_new_revision_can_learn() {
+    let fixture = Fixture::new();
+    let _embedder = crate::core::index::install_test_hash_workspace_embedder(WORKSPACE);
+    fixture.seed_agent_validated();
+    let mut options = fixture.options();
+    options.agent_name = Some(REPLAY_AGENT.to_owned());
+    assert_eq!(
+        record_outcome(&options).unwrap().status,
+        OutcomeRecordStatus::Recorded
+    );
+    let revision = crate::core::memory::revise_memory(&crate::core::memory::ReviseMemoryOptions {
+        database_path: &fixture.database,
+        original_memory_id: MEMORY,
+        content: Some("Release validation requires integration and migration checks."),
+        level: None,
+        kind: None,
+        confidence: None,
+        tags: None,
+        provenance_uri: None,
+        reason: crate::core::memory::ReviseReason::Update,
+        actor: Some("atomic-learning-reviewer"),
+        dry_run: false,
+    });
+    assert!(revision.success && revision.persisted, "{revision:?}");
+    let new_id = revision.new_id.as_deref().unwrap();
+    assert!(
+        fixture
+            .db
+            .get_memory_superseded_at(MEMORY)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        fixture
+            .db
+            .get_memory_superseded_at(new_id)
+            .unwrap()
+            .is_none()
+    );
+    let before = fixture.persisted_feedback_state();
+    let new_memory = fixture.db.get_memory(new_id).unwrap();
+    let new_posterior = fixture
+        .db
+        .get_memory_bayes_posterior(new_id)
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        record_outcome(&options).unwrap().status,
+        OutcomeRecordStatus::AlreadyRecorded
+    );
+    let mut conflicting = options.clone();
+    conflicting.reason = Some("A different observation cannot reuse the old event ID.".to_owned());
+    assert!(matches!(
+        record_outcome(&conflicting),
+        Err(DomainError::Usage { .. })
+    ));
+    for signal in ["helpful", "harmful", "neutral"] {
+        for dry_run in [false, true] {
+            let mut stale = options.clone();
+            stale.event_id = Some(HELD_EVENT.to_owned());
+            stale.source_type = "human_explicit".to_owned();
+            stale.signal = signal.to_owned();
+            stale.dry_run = dry_run;
+            let error = record_outcome(&stale).unwrap_err();
+            assert!(matches!(&error, DomainError::PolicyDenied { .. }));
+            assert!(error.message().contains("superseded"), "{error:?}");
+            assert_eq!(fixture.persisted_feedback_state(), before);
+            assert_eq!(fixture.db.get_memory(new_id).unwrap(), new_memory);
+            assert_eq!(
+                fixture.db.get_memory_bayes_posterior(new_id).unwrap(),
+                Some(new_posterior)
+            );
+        }
+    }
+
+    // The caller must explicitly choose the new revision. Its observation
+    // must never change the old revision's posterior, trust or provenance.
+    options.target_id = new_id.to_owned();
+    options.event_id = Some(HELD_EVENT.to_owned());
+    assert_eq!(
+        record_outcome(&options).unwrap().status,
+        OutcomeRecordStatus::Recorded
+    );
+    assert_eq!(
+        fixture.db.get_memory_bayes_posterior(new_id).unwrap(),
+        Some((new_posterior.0 + 1.0, new_posterior.1))
+    );
+    assert_eq!(fixture.db.get_memory(MEMORY).unwrap(), before.memory);
+    assert_eq!(fixture.posterior(), before.posterior);
+}
+
+#[test]
+fn superseded_memory_is_rechecked_before_feedback_or_quarantine_commit() {
+    for quarantined in [false, true] {
+        let fixture = Fixture::new();
+        let mut options = if quarantined {
+            fixture.harmful_options()
+        } else {
+            fixture.options()
+        };
+        options.agent_name = Some(REPLAY_AGENT.to_owned());
+        if quarantined {
+            options.harmful_per_source_per_hour = 1;
+            assert_eq!(
+                record_outcome(&options).unwrap().status,
+                OutcomeRecordStatus::Recorded
+            );
+            options.event_id = Some(HELD_EVENT.to_owned());
+        }
+        let superseded_state = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let observed_state = superseded_state.clone();
+        let result = with_admission_observer(
+            move |stage, connection| {
+                if stage == OutcomeAdmissionTestStage::AfterAdmissionRead {
+                    assert!(
+                        connection
+                            .mark_memory_superseded(MEMORY, &Utc::now().to_rfc3339())
+                            .unwrap()
+                    );
+                    *observed_state.borrow_mut() =
+                        Some(Fixture::feedback_state_for(connection, WORKSPACE));
+                }
+            },
+            || record_outcome(&options),
+        );
+        let error = result.unwrap_err();
+        assert!(matches!(&error, DomainError::Storage { .. }));
+        assert!(error.message().contains("superseded"), "{error:?}");
+        assert_eq!(
+            fixture.persisted_feedback_state(),
+            superseded_state.borrow_mut().take().unwrap(),
+            "stale admission must not commit evidence, learning, audits, profiles or index work"
+        );
+        assert!(
+            fixture
+                .db
+                .get_feedback_event(options.event_id.as_deref().unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            fixture.db.count_table_rows("feedback_quarantine").unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn superseded_quarantine_release_rolls_back_but_receipt_replay_and_rejection_work() {
+    let fixture = Fixture::new();
+    let quarantine_id = fixture.queue_harmful_feedback("outcome_observed");
+    assert!(
+        fixture
+            .db
+            .mark_memory_superseded(MEMORY, &Utc::now().to_rfc3339())
+            .unwrap()
+    );
+    let before = fixture.persisted_feedback_state();
+    let mut retry = fixture.harmful_options();
+    retry.harmful_per_source_per_hour = 1;
+    retry.event_id = Some(HELD_EVENT.to_owned());
+    let replay = record_outcome(&retry).unwrap();
+    assert_eq!(replay.status, OutcomeRecordStatus::Quarantined);
+    assert!(replay.quarantine.as_ref().unwrap().replayed);
+    assert_eq!(fixture.persisted_feedback_state(), before);
+
+    let mut review = fixture.release_options(&quarantine_id);
+    review.dry_run = true;
+    let preview_error = review_feedback_quarantine(&review).unwrap_err();
+    assert!(matches!(&preview_error, DomainError::PolicyDenied { .. }));
+    assert!(preview_error.message().contains("superseded"));
+    assert_eq!(fixture.persisted_feedback_state(), before);
+    review.dry_run = false;
+    assert_eq!(
+        review_feedback_quarantine(&review).unwrap_err(),
+        preview_error
+    );
+    assert_eq!(
+        fixture.persisted_feedback_state(),
+        before,
+        "the pending-row claim and inserted feedback must roll back with stale learning"
+    );
+    assert_eq!(
+        fixture
+            .db
+            .get_feedback_quarantine(&quarantine_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "pending"
+    );
+    assert!(fixture.db.get_feedback_event(HELD_EVENT).unwrap().is_none());
+
+    review.reject = true;
+    review.dry_run = true;
+    assert_eq!(
+        review_feedback_quarantine(&review).unwrap().status,
+        "dry_run"
+    );
+    assert_eq!(fixture.persisted_feedback_state(), before);
+    review.dry_run = false;
+    assert_eq!(
+        review_feedback_quarantine(&review).unwrap().status,
+        "rejected"
+    );
+    let rejected = fixture.persisted_feedback_state();
+    assert_eq!(rejected.events, before.events);
+    assert_eq!(rejected.memory, before.memory);
+    assert_eq!(rejected.posterior, before.posterior);
+    assert_eq!(rejected.profile, before.profile);
+    assert_eq!(rejected.index_jobs, before.index_jobs);
+    review.reject = false;
+    assert_eq!(
+        review_feedback_quarantine(&review).unwrap().status,
+        "already_reviewed"
+    );
+    assert_eq!(fixture.persisted_feedback_state(), rejected);
+}
+
+#[test]
+fn superseded_memory_cannot_propose_an_anti_pattern_after_feedback_commit() {
+    let fixture = Fixture::new();
+    for ordinal in 1..3 {
+        assert_eq!(
+            record_outcome(&fixture.anti_pattern_options(ordinal))
+                .unwrap()
+                .status,
+            OutcomeRecordStatus::Recorded
+        );
+    }
+    let options = fixture.anti_pattern_options(3);
+    let superseded_state = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let observed_state = superseded_state.clone();
+    let report = with_admission_observer(
+        move |stage, connection| {
+            if stage == OutcomeAdmissionTestStage::BeforeAntiPatternProposal {
+                assert!(
+                    connection
+                        .mark_memory_superseded(MEMORY, &Utc::now().to_rfc3339())
+                        .unwrap()
+                );
+                *observed_state.borrow_mut() =
+                    Some(Fixture::feedback_state_for(connection, WORKSPACE));
+            }
+        },
+        || record_outcome(&options),
+    )
+    .unwrap();
+    assert_eq!(report.status, OutcomeRecordStatus::Recorded);
+    assert!(report.degraded.is_empty(), "{report:?}");
+    let before = superseded_state.borrow_mut().take().unwrap();
+    assert_eq!(fixture.persisted_feedback_state(), before);
+    assert!(
+        fixture
+            .db
+            .get_curation_candidate(WORKSPACE, &anti_pattern_candidate_id(WORKSPACE, MEMORY))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        record_outcome(&options).unwrap().status,
+        OutcomeRecordStatus::AlreadyRecorded
+    );
+    assert_eq!(fixture.persisted_feedback_state(), before);
+}
+
+#[test]
+fn superseded_memory_blocks_an_already_approved_anti_pattern() {
+    // The default fixture memory names nothing specific, so its anti-pattern
+    // would be rejected as too generic before the supersession check runs.
+    let fixture =
+        Fixture::with_workspace_and_memory(WORKSPACE, "Run cargo fmt --check before release.");
+    for ordinal in 1..=3 {
+        assert_eq!(
+            record_outcome(&fixture.anti_pattern_options(ordinal))
+                .unwrap()
+                .status,
+            OutcomeRecordStatus::Recorded
+        );
+    }
+    let candidate_id = anti_pattern_candidate_id(WORKSPACE, MEMORY);
+    let validation = crate::core::curate::validate_curation_candidate(
+        &crate::core::curate::CurateValidateOptions {
+            workspace_path: fixture._root.path(),
+            database_path: Some(&fixture.database),
+            candidate_id: &candidate_id,
+            actor: Some("atomic-learning-reviewer"),
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        validation.validation.decision, "approved",
+        "the anti-pattern candidate was not approved: {:?}",
+        validation.validation
+    );
+    let mut options = crate::core::curate::CurateApplyOptions {
+        workspace_path: fixture._root.path(),
+        database_path: Some(&fixture.database),
+        candidate_id: &candidate_id,
+        actor: Some("atomic-learning-reviewer"),
+        dry_run: true,
+        allow_tombstone_load_bearing: false,
+    };
+    assert_eq!(
+        crate::core::curate::apply_curation_candidate(&options)
+            .unwrap()
+            .application
+            .status,
+        "would_apply"
+    );
+    assert!(
+        fixture
+            .db
+            .mark_memory_superseded(MEMORY, &Utc::now().to_rfc3339())
+            .unwrap()
+    );
+    let before = fixture.persisted_feedback_state();
+    let candidate = fixture
+        .db
+        .get_curation_candidate(WORKSPACE, &candidate_id)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        validate_anti_pattern_candidate_feedback(&fixture.db, &candidate),
+        Err(DomainError::Usage { .. })
+    ));
+    for dry_run in [false, true] {
+        options.dry_run = dry_run;
+        assert_eq!(
+            crate::core::curate::apply_curation_candidate(&options)
+                .unwrap()
+                .application
+                .status,
+            "blocked"
+        );
+        assert_eq!(fixture.persisted_feedback_state(), before);
+        assert_eq!(
+            fixture
+                .db
+                .get_curation_candidate(WORKSPACE, &candidate_id)
+                .unwrap(),
+            Some(candidate.clone())
+        );
+        assert!(
+            fixture
+                .db
+                .list_procedural_rules(WORKSPACE, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -792,6 +1183,258 @@ fn anti_pattern_index_job_survives_feedback_coalescer_interleaving() {
 }
 
 #[test]
+fn legacy_quarantine_requires_an_authenticated_event_identity() {
+    let fixture = Fixture::new();
+    let id = fixture.queue_harmful_feedback("outcome_observed");
+    let mut legacy = fixture.db.get_feedback_quarantine(&id).unwrap().unwrap();
+    // Retain the hash made on admission while modeling a row that predates
+    // the stored proposed ID. Guessing a new ID cannot verify that hash.
+    legacy.proposed_event_id = None;
+    assert!(quarantined_feedback_event(&legacy, None).is_err());
+    assert!(quarantined_feedback_event(&legacy, Some(EVENT)).is_err());
+    let (event, input) = quarantined_feedback_event(&legacy, Some(HELD_EVENT)).unwrap();
+    assert_eq!(event, HELD_EVENT);
+    assert!(quarantined_feedback_matches(&legacy, &input));
+    legacy.released_feedback_event_id = Some(HELD_EVENT.to_owned());
+    assert_eq!(
+        quarantined_feedback_event(&legacy, None).unwrap().0,
+        HELD_EVENT
+    );
+}
+
+#[test]
+fn releasing_harmful_quorum_proposes_once_and_replay_repairs_optional_failure() {
+    for inject_failure in [false, true] {
+        let fixture = Fixture::new();
+        let held = fixture.queue_harmful_feedback("outcome_observed");
+        record_outcome(&fixture.anti_pattern_options(3)).unwrap();
+        let candidate = anti_pattern_candidate_id(WORKSPACE, MEMORY);
+        let job = anti_pattern_candidate_index_job_id(HELD_EVENT);
+        let mut review = fixture.release_options(&held);
+        review.dry_run = true;
+        let before = fixture.persisted_feedback_state();
+        assert!(
+            review_feedback_quarantine(&review)
+                .unwrap()
+                .degraded
+                .is_empty()
+        );
+        assert_eq!(fixture.persisted_feedback_state(), before);
+        assert!(
+            fixture
+                .db
+                .get_curation_candidate(WORKSPACE, &candidate)
+                .unwrap()
+                .is_none()
+        );
+
+        if inject_failure {
+            simulate_ddl(
+                &fixture.db,
+                &format!(
+                    "CREATE TRIGGER refuse_review_proposal BEFORE INSERT ON search_index_jobs \
+                     WHEN NEW.id = '{job}' BEGIN SELECT RAISE(ABORT, 'optional publication refused'); END;"
+                ),
+                "create the review proposal trigger",
+            )
+            .unwrap();
+        }
+        review.dry_run = false;
+        let released = review_feedback_quarantine(&review).unwrap();
+        assert_eq!(released.status, "released");
+        assert!(released.changed);
+        assert!(released.audit_id.is_some());
+        assert_eq!(released.feedback_event_id.as_deref(), Some(HELD_EVENT));
+        let learned = fixture.posterior();
+        assert!(
+            fixture
+                .db
+                .get_feedback_event(HELD_EVENT)
+                .unwrap()
+                .unwrap()
+                .applied_at
+                .is_some()
+        );
+        let proposed = if inject_failure {
+            assert!(
+                released
+                    .degraded
+                    .iter()
+                    .any(|entry| entry.code == "anti_pattern_proposal_failed")
+            );
+            assert!(
+                fixture
+                    .db
+                    .get_curation_candidate(WORKSPACE, &candidate)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(fixture.db.get_search_index_job(&job).unwrap().is_none());
+            simulate_ddl(
+                &fixture.db,
+                "DROP TRIGGER refuse_review_proposal",
+                "drop the review proposal trigger",
+            )
+            .unwrap();
+            let repaired = review_feedback_quarantine(&review).unwrap();
+            assert_eq!(repaired.status, "already_reviewed");
+            assert!(!repaired.changed);
+            assert!(repaired.audit_id.is_none());
+            repaired
+        } else {
+            released
+        };
+        assert!(
+            proposed
+                .degraded
+                .iter()
+                .any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE)
+        );
+        assert_eq!(fixture.posterior(), learned);
+        let stored = fixture
+            .db
+            .get_curation_candidate(WORKSPACE, &candidate)
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored
+                .source_id
+                .unwrap()
+                .split(',')
+                .any(|id| id == HELD_EVENT)
+        );
+        assert_eq!(
+            fixture
+                .db
+                .get_search_index_job(&job)
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+        let complete = fixture.persisted_feedback_state();
+        let replay = review_feedback_quarantine(&review).unwrap();
+        assert_eq!(replay.status, "already_reviewed");
+        assert!(replay.degraded.is_empty());
+        assert_eq!(fixture.persisted_feedback_state(), complete);
+    }
+}
+
+#[test]
+fn rejecting_the_last_of_two_holds_completes_the_deferred_quorum() {
+    let fixture = Fixture::new();
+    let first = fixture.queue_harmful_feedback("outcome_observed");
+    record_outcome(&fixture.anti_pattern_options(3)).unwrap();
+    let mut options = fixture.harmful_options();
+    options.event_id = Some("fb_00000000000000000000000073".to_owned());
+    options.harmful_per_source_per_hour = 1;
+    let other = record_outcome(&options)
+        .unwrap()
+        .quarantine
+        .unwrap()
+        .id
+        .unwrap();
+    let candidate = anti_pattern_candidate_id(WORKSPACE, MEMORY);
+    let release = fixture.release_options(&first);
+    assert!(
+        review_feedback_quarantine(&release)
+            .unwrap()
+            .degraded
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .db
+            .get_curation_candidate(WORKSPACE, &candidate)
+            .unwrap()
+            .is_none()
+    );
+    let mut reject = fixture.release_options(&other);
+    reject.reject = true;
+    let rejected = review_feedback_quarantine(&reject).unwrap();
+    assert_eq!(rejected.status, "rejected");
+    assert!(
+        rejected
+            .degraded
+            .iter()
+            .any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE)
+    );
+    assert!(
+        fixture
+            .db
+            .get_curation_candidate(WORKSPACE, &candidate)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        fixture
+            .db
+            .get_feedback_event(options.event_id.as_deref().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let replay = review_feedback_quarantine(&release).unwrap();
+    assert_eq!(replay.status, "already_reviewed");
+    assert!(replay.degraded.is_empty());
+}
+
+#[test]
+fn quarantine_review_rolls_back_when_its_audit_changes_the_evidence() {
+    for reject in [false, true] {
+        let fixture = Fixture::new();
+        let quarantine_id = fixture.queue_harmful_feedback("outcome_observed");
+        let held = fixture
+            .db
+            .get_feedback_quarantine(&quarantine_id)
+            .unwrap()
+            .unwrap();
+        let mut review = fixture.release_options(&quarantine_id);
+        review.reject = reject;
+        let action = if reject {
+            "feedback.quarantine.reject"
+        } else {
+            "feedback.quarantine.release"
+        };
+        simulate_ddl(
+            &fixture.db,
+            &format!(
+                "CREATE TRIGGER change_reviewed_evidence AFTER INSERT ON audit_log \
+                 WHEN NEW.action = '{action}' BEGIN \
+                 UPDATE feedback_quarantine SET source_id = 'other-source' WHERE id = '{quarantine_id}'; END"
+            ),
+            "install review evidence mutation",
+        )
+        .unwrap();
+        let before = fixture.persisted_feedback_state();
+        let error = review_feedback_quarantine(&review).unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("no longer matches the observed evidence")
+        );
+        assert_eq!(fixture.persisted_feedback_state(), before);
+        assert_eq!(
+            fixture.db.get_feedback_quarantine(&quarantine_id).unwrap(),
+            Some(held)
+        );
+
+        simulate_ddl(
+            &fixture.db,
+            "DROP TRIGGER change_reviewed_evidence",
+            "restore quarantine receipts",
+        )
+        .unwrap();
+        let completed = review_feedback_quarantine(&review).unwrap();
+        assert!(completed.changed);
+        assert_eq!(
+            completed.status,
+            if reject { "rejected" } else { "released" }
+        );
+        assert_eq!(completed.feedback_event_id.is_some(), !reject);
+    }
+}
+
+#[test]
 fn anti_pattern_index_insert_failure_preserves_committed_feedback() {
     let fixture = Fixture::new();
     for ordinal in 1..3 {
@@ -806,14 +1449,16 @@ fn anti_pattern_index_insert_failure_preserves_committed_feedback() {
     let options = fixture.anti_pattern_options(3);
     let candidate_id = anti_pattern_candidate_id(WORKSPACE, MEMORY);
     let index_job_id = anti_pattern_candidate_index_job_id(options.event_id.as_deref().unwrap());
-    fixture
-        .db
-        .execute_raw(&format!(
+    simulate_ddl(
+        &fixture.db,
+        &format!(
             "CREATE TRIGGER reject_anti_pattern_index BEFORE INSERT ON search_index_jobs \
          WHEN NEW.id = '{index_job_id}' \
          BEGIN SELECT RAISE(ABORT, 'anti-pattern index failure'); END;"
-        ))
-        .unwrap();
+        ),
+        "create the anti-pattern index trigger",
+    )
+    .unwrap();
     let committed_feedback = std::rc::Rc::new(std::cell::RefCell::new(None));
     let observed_feedback = committed_feedback.clone();
     let report = with_admission_observer(
@@ -878,14 +1523,13 @@ fn anti_pattern_index_insert_failure_preserves_committed_feedback() {
         .execute_raw("DROP TRIGGER reject_anti_pattern_index")
         .unwrap();
     cleanup.close().unwrap();
-    assert_eq!(
-        record_outcome(&options).unwrap().status,
-        OutcomeRecordStatus::AlreadyRecorded
-    );
-    assert_eq!(fixture.feedback_state(), committed);
 
     // A later observation may retry the optional proposal under its own job
-    // identity, while replaying the committed event never learns it twice.
+    // identity, while replaying a committed event never learns it twice. The
+    // observation goes first: since bc47f86a8 an exact replay of event 3
+    // repairs the failed proposal under event 3's job identity, which
+    // anti_pattern_failed_postcommit_proposal_is_repaired_by_exact_outcome_replay
+    // covers.
     let next_options = fixture.anti_pattern_options(4);
     let next = record_outcome(&next_options).unwrap();
     assert_eq!(next.status, OutcomeRecordStatus::Recorded);
@@ -916,12 +1560,15 @@ fn anti_pattern_index_insert_failure_preserves_committed_feedback() {
     assert_eq!(job.status, "pending");
     assert_eq!(job.document_id.as_deref(), Some(MEMORY));
     fixture.assert_pending_memory_jobs(5);
+    // With the candidate in place, neither replay proposes or learns again.
     let retried = fixture.feedback_state();
-    assert_eq!(
-        record_outcome(&next_options).unwrap().status,
-        OutcomeRecordStatus::AlreadyRecorded
-    );
-    assert_eq!(fixture.feedback_state(), retried);
+    for replay in [&options, &next_options] {
+        assert_eq!(
+            record_outcome(replay).unwrap().status,
+            OutcomeRecordStatus::AlreadyRecorded
+        );
+        assert_eq!(fixture.feedback_state(), retried);
+    }
 }
 
 #[test]
@@ -932,10 +1579,13 @@ fn memory_index_insert_failure_rolls_back_event_trust_generation_and_retry() {
     let mut options = fixture.options();
     options.source_type = "human_explicit".to_owned();
     let before = fixture.feedback_state();
-    fixture.db.execute_raw(
+    simulate_ddl(
+        &fixture.db,
         "CREATE TRIGGER reject_memory_index BEFORE INSERT ON search_index_jobs \
-         WHEN NEW.document_source = 'memory' BEGIN SELECT RAISE(ABORT, 'memory index failure'); END;"
-    ).unwrap();
+         WHEN NEW.document_source = 'memory' BEGIN SELECT RAISE(ABORT, 'memory index failure'); END;",
+        "create the memory index trigger",
+    )
+    .unwrap();
     let result = record_outcome(&options);
     assert!(matches!(result, Err(DomainError::Storage { .. })));
     assert_eq!(
@@ -1133,14 +1783,16 @@ fn agent_profile_audit_failure_rolls_back_all_learning_and_same_id_retry_applies
     let memory_before = fixture.db.get_memory(MEMORY).unwrap();
     let generation_before = fixture.db.get_workspace_generation(WORKSPACE).unwrap();
     let audits = fixture.audit_count();
-    fixture
-        .db
-        .execute_raw(&format!(
+    simulate_ddl(
+        &fixture.db,
+        &format!(
             "CREATE TRIGGER reject_agent_profile_audit BEFORE INSERT ON audit_log \
              WHEN NEW.action = '{}' BEGIN SELECT RAISE(ABORT, 'profile audit failure'); END;",
             audit_actions::AGENT_PROFILE_UPDATE
-        ))
-        .unwrap();
+        ),
+        "create the agent profile audit trigger",
+    )
+    .unwrap();
     let mut options = fixture.options();
     options.source_type = "human_explicit".to_owned();
     options.agent_name = Some(format!("  {agent}  "));
@@ -1397,6 +2049,7 @@ fn published_memory_feedback_confidence_reaches_retrieval_scoring() {
         source_mode: SearchSourceMode::LexicalOnly,
         strict_source_mode: true,
         memory_scope: crate::models::MemoryScope::Workspace,
+        no_global: false,
         strict_scope: false,
     };
     let assert_retrieval_confidence = |expected: f32| {
@@ -1868,14 +2521,16 @@ fn failed_memory_release_rolls_back_learning_and_retry_cannot_grant_human_promot
     let jobs = fixture.assert_pending_memory_jobs(1);
     let generation = fixture.db.get_workspace_generation(WORKSPACE).unwrap();
     let before = fixture.persisted_feedback_state();
-    fixture
-        .db
-        .execute_raw(&format!(
+    simulate_ddl(
+        &fixture.db,
+        &format!(
             "CREATE TRIGGER reject_memory_release_audit BEFORE INSERT ON audit_log \
              WHEN NEW.action = '{}' BEGIN SELECT RAISE(ABORT, 'release audit failure'); END;",
             audit_actions::FEEDBACK_QUARANTINE_RELEASE
-        ))
-        .unwrap();
+        ),
+        "create the release audit trigger",
+    )
+    .unwrap();
     let release = fixture.release_options(&quarantine_id);
     let error = review_feedback_quarantine(&release)
         .expect_err("the injected release audit failure must abort review");
@@ -1960,10 +2615,13 @@ fn memory_index_insert_failure_leaves_quarantine_pending_until_retry() {
     let quarantine_id = fixture.queue_harmful_feedback("outcome_observed");
     fixture.seed_verified_provenance();
     let before = fixture.feedback_state();
-    fixture.db.execute_raw(
+    simulate_ddl(
+        &fixture.db,
         "CREATE TRIGGER reject_released_memory_index BEFORE INSERT ON search_index_jobs \
-         WHEN NEW.document_source = 'memory' BEGIN SELECT RAISE(ABORT, 'released memory index failure'); END;"
-    ).unwrap();
+         WHEN NEW.document_source = 'memory' BEGIN SELECT RAISE(ABORT, 'released memory index failure'); END;",
+        "create the released memory index trigger",
+    )
+    .unwrap();
     let release = fixture.release_options(&quarantine_id);
     let error = review_feedback_quarantine(&release)
         .expect_err("the injected index failure must abort review");
@@ -2052,10 +2710,24 @@ fn quarantine_release_rechecks_memory_workspace_and_liveness_before_learning() {
         let memory = fixture.db.get_memory(MEMORY).unwrap();
         let prior = fixture.posterior();
         let audits = fixture.audit_count();
-        assert!(matches!(
-            review_feedback_quarantine(&fixture.release_options(&quarantine_id)),
-            Err(DomainError::Storage { .. })
-        ));
+        // Since 0526a47e8 a release returns the admission recheck's own error.
+        // A memory moved to another workspace fails that recheck as a policy
+        // denial. A tombstoned memory passes it and is refused by the learning
+        // step's liveness check, which is still a storage error.
+        let refused = review_feedback_quarantine(&fixture.release_options(&quarantine_id));
+        if tombstone {
+            assert!(
+                matches!(refused, Err(DomainError::Storage { .. })),
+                "{:?}",
+                refused.as_ref().err()
+            );
+        } else {
+            assert!(
+                matches!(refused, Err(DomainError::PolicyDenied { .. })),
+                "{:?}",
+                refused.as_ref().err()
+            );
+        }
         assert_eq!(fixture.posterior(), prior);
         assert_eq!(fixture.db.get_memory(MEMORY).unwrap(), memory);
         assert_eq!(
@@ -2316,10 +2988,12 @@ fn pending_feedback_retry_preserves_identity_after_policy_or_window_changes() {
             )).unwrap();
         }
         assert!(
+            // Any positive weight: the preview skips only zero-weight events.
             harmful_quarantine_preview(
                 &fixture.db,
                 WORKSPACE,
                 "harmful",
+                1.0,
                 options.source_id.as_deref(),
                 options.harmful_per_source_per_hour,
                 options.harmful_burst_window_seconds,
@@ -2382,11 +3056,10 @@ fn signed_zero_quarantine_replays_preserve_identity_and_hash_integrity() {
         );
         options.event_id = Some(HELD_EVENT.to_owned());
         options.weight = Some(original_weight);
-        let queued = record_outcome(&options).unwrap();
-        assert_eq!(queued.status, OutcomeRecordStatus::Quarantined);
-        let quarantine = queued.quarantine.unwrap();
-        let quarantine_id = quarantine.id.unwrap();
-        let raw_hash = quarantine.raw_event_hash.unwrap();
+        // Admission now records this observation even over the cap
+        // (harmful_burst_ignores_zero_weight_observations_before_and_after_limit),
+        // so replay and review are checked against a hold from before that.
+        let (quarantine_id, raw_hash) = fixture.plant_legacy_zero_weight_hold(original_weight);
         let pending = fixture.persisted_feedback_state();
 
         for released in [false, true] {

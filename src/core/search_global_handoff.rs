@@ -59,6 +59,9 @@ fn hash_path(hasher: &mut blake3::Hasher, path: &Path) {
 pub(super) fn request_identity(options: &SearchOptions) -> Option<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"ee.pack.retrieval_request_witness.v1");
+    if options.no_global {
+        hasher.update(b"no_global\0");
+    }
     hash_path(&mut hasher, &options.workspace_path);
     hash_path(&mut hasher, &options.resolve_database_path());
     hash_path(&mut hasher, &options.resolve_index_dir());
@@ -110,10 +113,17 @@ pub(super) fn capture(
         hash_path(&mut hasher, &paths.root);
         hash_path(&mut hasher, &paths.database_path);
         if let Some((_, snapshot)) = admitted {
-            if !participating || !enabled {
+            if options.no_global || !participating || !enabled {
                 return None;
             }
             hasher.update(b"admitted");
+            // Source rows and their watermark survive a same-generation index
+            // rebuild with a different producer. Even a lexical fallback can
+            // become hybrid before the client reuses it. Capture and validation
+            // share this refusal; the client then runs canonical retrieval.
+            if !snapshot.memories.is_empty() && options.execution_source_mode().uses_embeddings() {
+                return None;
+            }
             let connection = snapshot.source.connection();
             let workspace = crate::core::workspace::addressed_workspace_row(
                 connection,
@@ -196,7 +206,7 @@ pub(super) fn capture(
                     store_present: paths.database_path.try_exists().ok()?,
                     participating,
                     config_enabled: enabled,
-                    no_global_flag: false,
+                    no_global_flag: options.no_global,
                 });
             // Failure to inspect an enabled store is not proof of an empty
             // lane. Keep the handoff unusable and let canonical retrieval retry.
@@ -321,9 +331,18 @@ impl ValidatedGlobalPackSnapshot {
             .collect::<BTreeMap<_, _>>();
         let mut admitted =
             admit_global_store_search_hits(options, selected, global_hits, Some(memories));
+        // Canonical retrieval passes global hits through the source
+        // visibility boundary, which writes validity_window_kind, drops an
+        // unset valid_to and attaches the row's provenance chain. The caller
+        // takes these hits out before that boundary, so apply the same two
+        // annotators here from the pinned rows, or a rehydrated hit loses its
+        // provenance attribution.
+        let reference_time = options.as_of.unwrap_or_else(Utc::now);
         for hit in &mut admitted {
             if let Some(memory) = global_rows.get(hit.doc_id.as_str()) {
                 mark_hit_scope(hit, options.memory_scope, memory);
+                mark_hit_validity(hit, &memory.valid_from, &memory.valid_to, reference_time);
+                let _ = annotate_hit_memory_drift(hit, memory);
             }
             if let Some(metadata) = hit
                 .metadata

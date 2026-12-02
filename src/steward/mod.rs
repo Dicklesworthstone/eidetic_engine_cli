@@ -42,7 +42,9 @@ use crate::db::{
     StoredMemory, StoredMemoryLink, WalCheckpointMode, audit_actions, feedback_scoring,
     generate_audit_id,
 };
-use crate::graph::decay::{StructuralDecayMultiplier, compute_structural_decay_adjustment};
+use crate::graph::decay::{
+    StructuralDecayIndex, StructuralDecayMultiplier, try_compute_structural_decay_index_with_policy,
+};
 use crate::models::RedactionLevel;
 use crate::policy::{
     MEMORY_DECAY_SOURCE, MemoryDecayAction, MemoryDecayEvaluation, MemoryDecayHalfLives,
@@ -50,6 +52,8 @@ use crate::policy::{
     memory_decay_freshness_score,
 };
 
+mod cass_import;
+pub use cass_import::validate_cass_import_store;
 mod consolidate;
 use consolidate::{
     CONSOLIDATION_SIEVE_ALGORITHM, ConsolidationCandidatePlan, ConsolidationCandidateSelection,
@@ -492,6 +496,8 @@ pub enum JobType {
     IndexRebuild,
     /// Process queued incremental search index jobs.
     IndexCoalesce,
+    /// Refresh a bounded selection of CASS sessions and queue their indexes.
+    CassImport,
     /// Apply time-based decay to memory confidence.
     DecaySweep,
     /// Persist one memory-debt trend snapshot for curate doctor.
@@ -527,6 +533,8 @@ pub enum JobType {
     /// Distill journal entries into curation candidates (ADR 0062 §6 /
     /// bd-1pi9m.3).
     JournalDistill,
+    /// Persist audited code-anchor freshness degradations on a bounded page.
+    FreshnessSweep,
     /// Refresh the retrieval-affinity accumulation and snapshot
     /// (ADR 0066 §2 / bd-3a1op.2).
     RetrievalAffinityRefresh,
@@ -542,6 +550,7 @@ impl JobType {
         match self {
             Self::IndexRebuild => "index_rebuild",
             Self::IndexCoalesce => "index_coalesce",
+            Self::CassImport => "cass_import",
             Self::DecaySweep => "decay_sweep",
             Self::MemoryDebtSnapshot => "memory_debt_snapshot",
             Self::ConsolidationPass => "consolidation_pass",
@@ -559,6 +568,7 @@ impl JobType {
             Self::GarbageCollection => "garbage_collection",
             Self::PrimerRefresh => "primer_refresh",
             Self::JournalDistill => "journal_distill",
+            Self::FreshnessSweep => "freshness_sweep",
             Self::RetrievalAffinityRefresh => "retrieval_affinity_refresh",
             Self::TeamSteward => "team_steward",
             Self::Custom => "custom",
@@ -570,6 +580,7 @@ impl JobType {
         &[
             Self::IndexRebuild,
             Self::IndexCoalesce,
+            Self::CassImport,
             Self::DecaySweep,
             Self::MemoryDebtSnapshot,
             Self::ConsolidationPass,
@@ -586,6 +597,7 @@ impl JobType {
             Self::BackupExport,
             Self::GarbageCollection,
             Self::JournalDistill,
+            Self::FreshnessSweep,
             Self::PrimerRefresh,
             Self::RetrievalAffinityRefresh,
             Self::TeamSteward,
@@ -598,6 +610,7 @@ impl JobType {
         match self {
             Self::IndexRebuild => "Rebuild search indexes from source of truth",
             Self::IndexCoalesce => "Process queued incremental search index jobs",
+            Self::CassImport => "Import CASS session history and queue index publication",
             Self::DecaySweep => "Apply time-based decay to memory confidence",
             Self::MemoryDebtSnapshot => "Persist one memory-debt trend snapshot",
             Self::ConsolidationPass => {
@@ -622,6 +635,9 @@ impl JobType {
             Self::PrimerRefresh => "Re-warm the workspace primer cache",
             Self::JournalDistill => {
                 "Distill undistilled journal entries into pending curation candidates"
+            }
+            Self::FreshnessSweep => {
+                "Audit changed code-anchor freshness without rewriting memories"
             }
             Self::RetrievalAffinityRefresh => {
                 "Accumulate retrieval co-occurrence evidence and refresh the affinity snapshot"
@@ -662,6 +678,7 @@ impl FromStr for JobType {
         match normalized.as_str() {
             "index_rebuild" => Ok(Self::IndexRebuild),
             "index_coalesce" => Ok(Self::IndexCoalesce),
+            "cass_import" => Ok(Self::CassImport),
             "decay_sweep" => Ok(Self::DecaySweep),
             "memory_debt_snapshot" => Ok(Self::MemoryDebtSnapshot),
             "consolidation_pass" => Ok(Self::ConsolidationPass),
@@ -679,6 +696,7 @@ impl FromStr for JobType {
             "garbage_collection" => Ok(Self::GarbageCollection),
             "primer_refresh" => Ok(Self::PrimerRefresh),
             "journal_distill" => Ok(Self::JournalDistill),
+            "freshness_sweep" => Ok(Self::FreshnessSweep),
             "retrieval_affinity_refresh" => Ok(Self::RetrievalAffinityRefresh),
             "team_steward" => Ok(Self::TeamSteward),
             "custom" => Ok(Self::Custom),
@@ -1898,6 +1916,10 @@ pub fn default_budgets_for_job_type(job_type: JobType) -> Vec<ResourceBudget> {
             ResourceBudget::time_limit_ms(120_000), // 2 minutes
             ResourceBudget::item_limit(10_000),
         ],
+        JobType::CassImport => vec![
+            ResourceBudget::time_limit_ms(120_000),
+            ResourceBudget::item_limit(10),
+        ],
         JobType::DecaySweep => vec![
             ResourceBudget::time_limit_ms(60_000), // 1 minute
             ResourceBudget::item_limit(10_000),
@@ -1970,6 +1992,10 @@ pub fn default_budgets_for_job_type(job_type: JobType) -> Vec<ResourceBudget> {
             ResourceBudget::time_limit_ms(60_000), // 1 minute
             ResourceBudget::item_limit(4096),      // distill scan cap
         ],
+        JobType::FreshnessSweep => vec![
+            ResourceBudget::time_limit_ms(30_000),
+            ResourceBudget::item_limit(500),
+        ],
         JobType::Custom => vec![
             ResourceBudget::time_soft_limit_ms(60_000), // 1 minute soft default
         ],
@@ -2038,6 +2064,8 @@ pub struct ScoreDecayJobOptions {
     pub structural_decay: bool,
     pub decay_thresholds: MemoryDecayThresholds,
     pub decay_half_lives: MemoryDecayHalfLives,
+    /// `[graph.curate]` tuning for the structural protection index.
+    pub structural_decay_policy: crate::graph::decay::StructuralDecayPolicy,
     pub dry_run: bool,
     pub actor: Option<String>,
     pub cancellation_flag: Option<Arc<AtomicBool>>,
@@ -2058,6 +2086,7 @@ impl ScoreDecayJobOptions {
             structural_decay: true,
             decay_thresholds: MemoryDecayThresholds::default(),
             decay_half_lives: MemoryDecayHalfLives::default(),
+            structural_decay_policy: crate::graph::decay::StructuralDecayPolicy::default(),
             dry_run: false,
             actor: None,
             cancellation_flag: None,
@@ -2298,6 +2327,16 @@ pub fn run_score_decay_job(
     conn: &DbConnection,
     options: &ScoreDecayJobOptions,
 ) -> Result<ScoreDecayJobReport, String> {
+    run_score_decay_job_with_structural_index(conn, options, |graph| {
+        try_compute_structural_decay_index_with_policy(graph, options.structural_decay_policy)
+    })
+}
+
+fn run_score_decay_job_with_structural_index(
+    conn: &DbConnection,
+    options: &ScoreDecayJobOptions,
+    build_structural_index: impl FnOnce(&Graph) -> crate::graph::GraphResult<StructuralDecayIndex>,
+) -> Result<ScoreDecayJobReport, String> {
     validate_score_decay_options(options)?;
     score_decay_check_cancelled(options)?;
     let as_of = options
@@ -2315,6 +2354,14 @@ pub fn run_score_decay_job(
         .list_memories(&options.workspace_id, None, false)
         .map_err(|error| format!("Failed to list memories for score decay: {error}"))?;
     score_decay_check_cancelled(options)?;
+    // The item budget limits mutations, not the graph that protects them.
+    // Omitting a bridge's unselected neighbors can turn a safe limited sweep
+    // into a demotion or tombstone that a full sweep would refuse.
+    let structural_memory_ids = if options.include_decay_actions && options.structural_decay {
+        memories.iter().map(|memory| memory.id.clone()).collect()
+    } else {
+        BTreeSet::new()
+    };
     if let Some(limit) = options.item_limit {
         memories.truncate(
             usize::try_from(limit)
@@ -2326,11 +2373,20 @@ pub fn run_score_decay_job(
     } else {
         BTreeMap::new()
     };
-    let structural_adjustments = if options.include_decay_actions && options.structural_decay {
-        structural_decay_adjustments(conn, &memories, &access_times, &as_of_timestamp, options)?
-    } else {
-        BTreeMap::new()
-    };
+    let structural_adjustments =
+        if options.include_decay_actions && options.structural_decay && !memories.is_empty() {
+            structural_decay_adjustments(
+                conn,
+                &structural_memory_ids,
+                &memories,
+                &access_times,
+                &as_of_timestamp,
+                options,
+                build_structural_index,
+            )?
+        } else {
+            BTreeMap::new()
+        };
 
     let all_feedback_events = conn
         .list_feedback_events(&options.workspace_id)
@@ -2611,20 +2667,25 @@ fn validate_score_decay_options(options: &ScoreDecayJobOptions) -> Result<(), St
 
 fn structural_decay_adjustments(
     conn: &DbConnection,
+    memory_ids: &BTreeSet<String>,
     memories: &[StoredMemory],
     access_times: &BTreeMap<String, DateTime<Utc>>,
     as_of: &DateTime<Utc>,
     options: &ScoreDecayJobOptions,
+    build_structural_index: impl FnOnce(&Graph) -> crate::graph::GraphResult<StructuralDecayIndex>,
 ) -> Result<BTreeMap<String, ScoreDecayStructuralAdjustment>, String> {
-    let memory_ids = memories
-        .iter()
-        .map(|memory| memory.id.clone())
-        .collect::<BTreeSet<_>>();
     let links = conn
         .list_all_memory_links(None)
         .map_err(|error| format!("Failed to list memory links for structural decay: {error}"))?;
     score_decay_check_cancelled(options)?;
-    let graph = structural_decay_graph(&memory_ids, &links);
+    let graph = structural_decay_graph(memory_ids, &links);
+    // FNX onion layers and articulation points describe the whole graph.
+    // Reuse one successful analysis instead of cloning and analyzing it for
+    // every memory, and authorize no lifecycle changes on timeout or failure.
+    let structural_index = build_structural_index(&graph);
+    score_decay_check_cancelled(options)?;
+    let structural_index = structural_index
+        .map_err(|error| format!("Failed to compute structural decay protection: {error}"))?;
     let mut adjustments = BTreeMap::new();
     for memory in memories {
         score_decay_check_cancelled(options)?;
@@ -2638,7 +2699,7 @@ fn structural_decay_adjustments(
         let age_days =
             as_of.signed_duration_since(reference).num_seconds().max(0) as f64 / 86_400.0;
         let base_decay = 1.0 - memory_decay_freshness_score(age_days, half_life_days);
-        let structural = compute_structural_decay_adjustment(&graph, &memory.id);
+        let structural = structural_index.adjustment(&memory.id);
         adjustments.insert(
             memory.id.clone(),
             score_decay_structural_adjustment(&memory.id, base_decay, structural),
@@ -3081,6 +3142,8 @@ pub struct RunnerOptions {
     pub time_limit_ms: Option<u64>,
     /// Maximum items to process (overrides job default).
     pub item_limit: Option<u64>,
+    /// Resume a freshness sweep after the last examined memory ID.
+    pub after_memory: Option<String>,
     /// Workspace path used to resolve the default database and workspace row.
     pub workspace_path: Option<PathBuf>,
     /// Explicit database path for maintenance handlers.
@@ -3129,6 +3192,12 @@ impl RunnerOptions {
     #[must_use]
     pub fn with_item_limit(mut self, limit: u64) -> Self {
         self.item_limit = Some(limit);
+        self
+    }
+
+    #[must_use]
+    pub fn with_after_memory(mut self, memory_id: impl Into<String>) -> Self {
+        self.after_memory = Some(memory_id.into());
         self
     }
 
@@ -3506,14 +3575,18 @@ impl ManualRunner {
                 dry_run: self.options.dry_run,
             });
         }
-        // A real index parent reason reaches execute_job_work's typed gate
+        // A real index/import parent reason reaches the executor's typed gate
         // before store validation. A flag alone has no runtime attribution at
         // admission, so preserve its existing generic shutdown report.
         if cancellation_requested
-            && !(matches!(job_type, JobType::IndexRebuild | JobType::IndexCoalesce)
-                && self.options.cancellation_cx.as_ref().is_some_and(|parent| {
-                    parent.checkpoint().is_err() || parent.is_cancel_requested()
-                }))
+            && !(matches!(
+                job_type,
+                JobType::IndexRebuild | JobType::IndexCoalesce | JobType::CassImport
+            ) && self
+                .options
+                .cancellation_cx
+                .as_ref()
+                .is_some_and(|parent| parent.checkpoint().is_err() || parent.is_cancel_requested()))
         {
             job.start(now);
             let completion_time = chrono::Utc::now().to_rfc3339();
@@ -3609,7 +3682,7 @@ impl ManualRunner {
                 );
             }
         }
-        if self.cancellation_requested() {
+        if job_type != JobType::CassImport && self.cancellation_requested() {
             return (
                 RunOutcome::Cancelled,
                 Some(0),
@@ -3625,6 +3698,7 @@ impl ManualRunner {
         match job_type {
             JobType::IndexRebuild => self.execute_index_rebuild(budget),
             JobType::IndexCoalesce => self.execute_index_coalesce(budget),
+            JobType::CassImport => self.execute_cass_import(budget),
             JobType::DecaySweep => self.execute_decay_sweep(budget),
             JobType::MemoryDebtSnapshot => self.execute_memory_debt_snapshot(budget),
             JobType::ConsolidationPass => self.execute_consolidation_pass(budget),
@@ -3642,6 +3716,7 @@ impl ManualRunner {
             JobType::GarbageCollection => self.execute_garbage_collection(budget),
             JobType::PrimerRefresh => self.execute_primer_refresh(budget),
             JobType::JournalDistill => self.execute_journal_distill(budget),
+            JobType::FreshnessSweep => self.execute_freshness_sweep(budget),
             JobType::RetrievalAffinityRefresh => self.execute_retrieval_affinity_refresh(budget),
             JobType::TeamSteward => self.execute_team_steward(budget),
             JobType::Custom => self.execute_custom_job(),
@@ -4483,6 +4558,63 @@ impl ManualRunner {
         }
     }
 
+    fn execute_freshness_sweep(&self, budget: &mut JobBudgetState) -> JobWorkResult {
+        let Some(database_path) = self.resolve_database_path() else {
+            return (
+                RunOutcome::Failed,
+                None,
+                Some("Freshness sweep requires an initialized workspace store.".to_owned()),
+                None,
+            );
+        };
+        let workspace_path = self.normalized_workspace_path();
+        let started = Instant::now();
+        let time_limit = budget.remaining(ResourceType::TimeMs).unwrap_or(30_000);
+        let limit = usize::try_from(budget.remaining(ResourceType::Items).unwrap_or(500))
+            .unwrap_or(usize::MAX);
+        let stop =
+            || self.cancellation_requested() || millis_to_u64(started.elapsed()) >= time_limit;
+        if limit == 0 || stop() {
+            return (
+                RunOutcome::Cancelled,
+                Some(0),
+                Some("Freshness sweep budget exhausted before inspection.".to_owned()),
+                Some(json!({"durableMutation": false})),
+            );
+        }
+        let result = crate::core::memory_drift::sweep_memory_freshness(
+            &crate::core::memory_drift::FreshnessSweepOptions {
+                workspace_path: &workspace_path,
+                database_path: &database_path,
+                after_memory: self.options.after_memory.as_deref(),
+                limit,
+                apply: !self.options.dry_run,
+                actor: self.options.actor.as_deref(),
+            },
+            stop,
+        );
+        budget.record(ResourceType::TimeMs, millis_to_u64(started.elapsed()));
+        match result {
+            Ok(Some(report)) => {
+                let scanned = report["scannedMemoryCount"].as_u64().unwrap_or(0);
+                budget.record(ResourceType::Items, scanned);
+                (RunOutcome::Success, Some(scanned), None, Some(report))
+            }
+            Ok(None) => (
+                RunOutcome::Cancelled,
+                Some(0),
+                Some("Freshness sweep cancelled; no transitions committed.".to_owned()),
+                Some(json!({"durableMutation": false})),
+            ),
+            Err(error) => (
+                RunOutcome::Failed,
+                Some(0),
+                Some(error.to_string()),
+                Some(json!({"durableMutation": false})),
+            ),
+        }
+    }
+
     fn execute_decay_sweep(
         &self,
         budget: &mut JobBudgetState,
@@ -4620,6 +4752,10 @@ impl ManualRunner {
         options.structural_decay = self.options.structural_decay;
         options.decay_thresholds = self.options.decay_settings.thresholds;
         options.decay_half_lives = self.options.decay_settings.half_lives;
+        if let Some(workspace_path) = self.options.workspace_path.as_deref() {
+            options.structural_decay_policy =
+                crate::core::curate::workspace_structural_decay_policy(workspace_path);
+        }
         options.actor = self
             .options
             .actor
@@ -4860,6 +4996,20 @@ impl ManualRunner {
         )
     }
 
+    /// The `[graph.memory]` caps and `EE_GRAPH_MEMORY_*` overrides, as
+    /// `ee graph centrality-refresh` applies them. Without a workspace path
+    /// only the environment overrides apply.
+    fn graph_memory_budget_policy(&self) -> crate::core::graph_memory_budget::MemoryBudgetPolicy {
+        use crate::core::graph_memory_budget::{
+            MemoryBudgetEnv, MemoryBudgetPolicy, workspace_memory_budget_policy,
+        };
+
+        self.options.workspace_path.as_deref().map_or_else(
+            || MemoryBudgetPolicy::from_config(&Default::default(), MemoryBudgetEnv::current()),
+            workspace_memory_budget_policy,
+        )
+    }
+
     fn execute_graph_centrality_refresh(
         &self,
         budget: &mut JobBudgetState,
@@ -4948,7 +5098,7 @@ impl ManualRunner {
             min_weight: None,
             min_confidence: None,
             link_limit,
-            memory_budget_policy: crate::core::graph_memory_budget::MemoryBudgetPolicy::defaults(),
+            memory_budget_policy: self.graph_memory_budget_policy(),
             cooperative: false,
         };
         let preflight = match crate::graph::refresh_graph_snapshot(
@@ -5291,7 +5441,7 @@ impl ManualRunner {
                     message,
                     self.options.dry_run,
                     self.options.database_path.as_deref(),
-                    "ee curate disposition --dry-run --json",
+                    "ee curate disposition --json",
                 );
             }
         };
@@ -5356,7 +5506,7 @@ impl ManualRunner {
                     message,
                     self.options.dry_run,
                     self.options.database_path.as_deref(),
-                    "ee curate disposition --dry-run --json",
+                    "ee curate disposition --json",
                 );
             }
         };
@@ -8680,6 +8830,7 @@ mod tests {
         CreateMemoryInput, CreateMemoryLinkInput, CreateWorkspaceInput, DbConnection,
         GraphSnapshotStatus, MemoryLinkRelation, MemoryLinkSource, audit_actions,
     };
+    use crate::graph::decay::compute_structural_decay_adjustment;
     use asupersync::runtime::JoinError;
     use asupersync::{Budget, CancelReason, Cx, LabConfig, LabRuntime, Outcome};
     use std::collections::{BTreeMap, BTreeSet};
@@ -11381,7 +11532,17 @@ mod tests {
             true,
             "all() includes TeamSteward",
         )?;
-        ensure(all.len(), 22, "all() lists every JobType variant")?;
+        ensure(
+            all.contains(&JobType::CassImport),
+            true,
+            "all() includes CassImport",
+        )?;
+        ensure(
+            all.contains(&JobType::FreshnessSweep),
+            true,
+            "all() includes FreshnessSweep",
+        )?;
+        ensure(all.len(), 24, "all() lists every JobType variant")?;
         Ok(())
     }
 
@@ -13027,6 +13188,204 @@ mod tests {
     }
 
     #[test]
+    fn score_decay_item_limit_keeps_full_topology_and_reuses_one_analysis() -> TestResult {
+        const MEMORY_C: &str = "mem_00000000000000000000009903";
+        const MEMORY_D: &str = "mem_00000000000000000000009904";
+        let connection = open_score_decay_db()?;
+        for id in [SCORE_MEMORY_A, SCORE_MEMORY_B, MEMORY_C, MEMORY_D] {
+            insert_score_memory(&connection, id, 0.8)?;
+            set_score_memory_timestamp(&connection, id, "2026-01-01T00:00:00Z")?;
+        }
+        for (index, (source, target)) in [
+            (SCORE_MEMORY_A, SCORE_MEMORY_B),
+            (SCORE_MEMORY_B, MEMORY_C),
+            (MEMORY_C, SCORE_MEMORY_A),
+            (SCORE_MEMORY_A, MEMORY_D),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            insert_score_memory_link(
+                &connection,
+                &format!("link_{:026}", index + 1),
+                source,
+                target,
+            )?;
+        }
+        let mut options = ScoreDecayJobOptions::new(SCORE_WORKSPACE_ID);
+        options.as_of = Some("2029-01-01T00:00:00Z".to_owned());
+        options.include_decay_actions = true;
+        options.dry_run = true;
+        let builds = std::cell::Cell::new(0);
+        let complete = run_score_decay_job_with_structural_index(&connection, &options, |graph| {
+            builds.set(builds.get() + 1);
+            crate::graph::decay::try_compute_structural_decay_index(graph)
+        })?;
+        assert_eq!(builds.get(), 1, "one graph analysis for all four memories");
+        assert_eq!(complete.scanned_count, 4);
+        let bridge = complete
+            .changes
+            .iter()
+            .find(|change| change.memory_id == SCORE_MEMORY_A)
+            .ok_or_else(|| "complete sweep omitted the bridge proposal".to_owned())?;
+        assert_eq!(bridge.decay_action, MemoryDecayAction::Preserve);
+        assert!(
+            bridge
+                .structural_adjustment
+                .as_ref()
+                .is_some_and(|adjustment| adjustment.is_articulation_point)
+        );
+
+        // Topology needs every live ID, but timestamps outside the selected
+        // item budget must not be interpreted as lifecycle work.
+        set_score_memory_timestamp(&connection, MEMORY_D, "malformed-unselected-timestamp")?;
+        let before = score_decay_durable_state(&connection)?;
+        for limit in [1, 2] {
+            options.item_limit = Some(limit);
+            let bounded = run_score_decay_job(&connection, &options)?;
+            assert_eq!(
+                bounded.scanned_count,
+                usize::try_from(limit).expect("small fixture limit")
+            );
+            assert_eq!(
+                bounded
+                    .changes
+                    .iter()
+                    .find(|change| change.memory_id == SCORE_MEMORY_A),
+                Some(bridge),
+                "an item limit must not change the bridge's protection or decay decision"
+            );
+        }
+        assert_eq!(score_decay_durable_state(&connection)?, before);
+
+        let unselected = connection
+            .list_memories(SCORE_WORKSPACE_ID, None, false)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .skip(1)
+            .collect::<Vec<_>>();
+        options.item_limit = Some(1);
+        options.dry_run = false;
+        let applied = run_score_decay_job(&connection, &options)?;
+        assert_eq!(applied.scanned_count, 1);
+        assert_eq!(applied.applied_count, 1, "score decay remains actionable");
+        assert_eq!(applied.demoted_count, 0);
+        assert_eq!(applied.tombstoned_count, 0);
+        let retained = connection
+            .get_memory(SCORE_MEMORY_A)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "bounded sweep lost the bridge".to_owned())?;
+        assert_eq!(retained.level, "procedural");
+        assert!(retained.tombstoned_at.is_none());
+        assert_eq!(
+            connection
+                .list_memories(SCORE_WORKSPACE_ID, None, false)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>(),
+            unselected,
+            "the complete topology does not enlarge the mutation budget"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn score_decay_graph_failure_preserves_memory_feedback_audits_and_index_jobs() -> TestResult {
+        let connection = open_score_decay_db()?;
+        insert_score_memory(&connection, SCORE_MEMORY_A, 0.8)?;
+        insert_score_feedback(
+            &connection,
+            "fb_00000000000000000000009951",
+            SCORE_MEMORY_A,
+            "harmful",
+            1.0,
+        )?;
+        let mut options = ScoreDecayJobOptions::new(SCORE_WORKSPACE_ID);
+        options.as_of = Some("2099-01-01T00:00:00Z".to_owned());
+        options.include_decay_actions = true;
+        let before = score_decay_durable_state(&connection)?;
+        for failure in [
+            crate::graph::GraphError::AlgorithmTimeout {
+                algorithm: "onion_layers".to_owned(),
+                timeout_ms: 2_000,
+            },
+            crate::graph::GraphError::GraphEngine {
+                operation: "articulation_points",
+                source: "injected graph worker failure".to_owned(),
+            },
+        ] {
+            let error =
+                run_score_decay_job_with_structural_index(&connection, &options, |_| Err(failure))
+                    .expect_err("unavailable graph protection must refuse lifecycle mutation");
+            assert!(
+                error.contains("Failed to compute structural decay protection"),
+                "{error}"
+            );
+            assert_eq!(score_decay_durable_state(&connection)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn score_decay_cancellation_during_graph_analysis_precedes_its_result() -> TestResult {
+        let connection = open_score_decay_db()?;
+        insert_score_memory(&connection, SCORE_MEMORY_A, 0.8)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut options = ScoreDecayJobOptions::new(SCORE_WORKSPACE_ID)
+            .with_cancellation_flag(Arc::clone(&cancelled));
+        options.as_of = Some("2099-01-01T00:00:00Z".to_owned());
+        options.include_decay_actions = true;
+        let before = score_decay_durable_state(&connection)?;
+        for fail_analysis in [false, true] {
+            cancelled.store(false, Ordering::SeqCst);
+            let error = run_score_decay_job_with_structural_index(&connection, &options, |graph| {
+                let result = if fail_analysis {
+                    Err(crate::graph::GraphError::AlgorithmTimeout {
+                        algorithm: "articulation_points".to_owned(),
+                        timeout_ms: 2_000,
+                    })
+                } else {
+                    crate::graph::decay::try_compute_structural_decay_index(graph)
+                };
+                cancelled.store(true, Ordering::SeqCst);
+                result
+            })
+            .expect_err("cancellation during analysis must stop before durable writes");
+            assert!(score_decay_was_cancelled(&error), "{error}");
+            assert_eq!(score_decay_durable_state(&connection)?, before);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn score_decay_skips_graph_work_for_empty_or_disabled_selection() -> TestResult {
+        let connection = open_score_decay_db()?;
+        let mut options = ScoreDecayJobOptions::new(SCORE_WORKSPACE_ID);
+        options.as_of = Some("2099-01-01T00:00:00Z".to_owned());
+        options.include_decay_actions = true;
+        options.dry_run = true;
+        let unused = |_: &Graph| -> crate::graph::GraphResult<StructuralDecayIndex> {
+            panic!("this sweep has no structural lifecycle work")
+        };
+        let empty = run_score_decay_job_with_structural_index(&connection, &options, unused)?;
+        assert_eq!(empty.scanned_count, 0);
+        insert_score_memory(&connection, SCORE_MEMORY_A, 0.8)?;
+        options.item_limit = Some(0);
+        let zero = run_score_decay_job_with_structural_index(&connection, &options, unused)?;
+        assert_eq!(zero.scanned_count, 0);
+        options.item_limit = None;
+        options.structural_decay = false;
+        let disabled = run_score_decay_job_with_structural_index(&connection, &options, unused)?;
+        assert_eq!(disabled.scanned_count, 1);
+        options.structural_decay = true;
+        options.include_decay_actions = false;
+        let scores = run_score_decay_job_with_structural_index(&connection, &options, unused)?;
+        assert_eq!(scores.scanned_count, 1);
+        Ok(())
+    }
+
+    #[test]
     fn score_decay_structural_graph_ignores_denied_mesh_links() -> TestResult {
         let memory_ids = [
             SCORE_MEMORY_A.to_owned(),
@@ -14482,6 +14841,27 @@ mod tests {
             ManualRunner::new(RunnerOptions::new()).database_path(),
             None,
             "no workspace and no database",
+        )
+    }
+
+    #[test]
+    fn manual_runner_graph_refresh_applies_the_workspace_graph_memory_caps() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(temp.path().join(".ee")).map_err(|error| error.to_string())?;
+        std::fs::write(
+            temp.path().join(".ee").join("config.toml"),
+            "[graph.memory]\nsnapshot_cap_mb = 1\nper_algorithm_cap_mb = 2\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let runner = ManualRunner::new(RunnerOptions::new().with_workspace_path(temp.path()));
+        let policy = runner.graph_memory_budget_policy();
+        // The steward used MemoryBudgetPolicy::defaults() here, 250 MB and
+        // 100 MB, so `ee job run centrality_refresh` ignored these caps.
+        ensure(policy.snapshot_cap_bytes, 1024 * 1024, "snapshot cap")?;
+        ensure(
+            policy.per_algorithm_cap_bytes,
+            2 * 1024 * 1024,
+            "per-algorithm cap",
         )
     }
 

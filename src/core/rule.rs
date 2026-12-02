@@ -14,6 +14,7 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::core::curate::source_admission;
 use crate::core::degraded_aggregation::{
     AggregatedDegradation, DegradationAggregationInput, aggregate_degraded_entries,
 };
@@ -1131,14 +1132,16 @@ impl PlaybookImportReport {
     #[must_use]
     pub fn human_summary(&self) -> String {
         let prefix = if self.dry_run { "DRY RUN: " } else { "" };
-        format!(
+        let mut output = format!(
             "{prefix}playbook import {}: imported={}, duplicates={}, skipped={}\n  source: {}\n",
             self.status,
             self.imported_count,
             self.duplicate_count,
             self.skipped_count,
             self.source_path
-        )
+        );
+        append_rule_degradations_human(&mut output, &self.degraded);
+        output
     }
 }
 
@@ -1306,6 +1309,29 @@ struct PreparedRuleUpdate {
     next_detail: RuleDetails,
 }
 
+enum RuleWriteError {
+    Domain(DomainError),
+    Storage(crate::db::DbError),
+}
+
+impl From<crate::db::DbError> for RuleWriteError {
+    fn from(error: crate::db::DbError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl RuleWriteError {
+    fn into_domain_error(self) -> DomainError {
+        match self {
+            Self::Domain(error) => error,
+            Self::Storage(error) => DomainError::Storage {
+                message: format!("Failed to complete procedural rule transaction: {error}"),
+                repair: Some("ee doctor".to_owned()),
+            },
+        }
+    }
+}
+
 /// Post-commit derived-index convergence shared by every durable rule
 /// mutation (bd-index-auto-freshness-m5kwf). `index_status` becomes
 /// `indexed` only when the coalesced drain reports every job literally
@@ -1321,9 +1347,8 @@ fn apply_rule_index_convergence(
     index_status: &mut String,
     degraded: &mut Vec<RuleAddDegradation>,
 ) {
-    let index_dir = workspace_path
-        .join(".ee")
-        .join(crate::core::index::DEFAULT_INDEX_SUBDIR);
+    let index_dir =
+        crate::config::workspace::resolve_store_index_dir(workspace_path, database_path, None);
     let failure = match crate::core::index::process_pending_index_jobs_coalesced(
         connection,
         workspace_id,
@@ -1435,18 +1460,44 @@ pub fn add_rule(options: &RuleAddOptions<'_>) -> Result<RuleAddReport, DomainErr
         message: format!("Failed to migrate database: {error}"),
         repair: Some("ee doctor".to_string()),
     })?;
-    let workspace_id = crate::core::workspace::ensure_bound_workspace(
+    let mut report = connection
+        .with_transaction_error(|| {
+            prepared.workspace_id = crate::core::workspace::ensure_bound_workspace(
+                &connection,
+                &prepared.workspace_id,
+                &[&prepared.workspace_path, options.workspace_path],
+            )
+            .map_err(RuleWriteError::Domain)?;
+            // Source bytes and their disclosure authority share the writer
+            // fence with the new derived rule, audit, and publication job.
+            verify_source_memories(
+                &connection,
+                &prepared.workspace_id,
+                &prepared.source_memory_ids,
+            )
+            .map_err(RuleWriteError::Domain)?;
+            insert_prepared_rule(&connection, &prepared).map_err(RuleWriteError::Storage)
+        })
+        .map_err(RuleWriteError::into_domain_error)?;
+    apply_rule_index_convergence(
         &connection,
         &prepared.workspace_id,
-        &[&prepared.workspace_path, options.workspace_path],
-    )?;
-    prepared.workspace_id = workspace_id;
-    verify_source_memories(
-        &connection,
-        &prepared.workspace_id,
-        &prepared.source_memory_ids,
-    )?;
+        &prepared.workspace_path,
+        options.database_path,
+        &report.rule_id,
+        &mut report.index_status,
+        &mut report.degraded,
+    );
+    Ok(report)
+}
 
+/// Insert the rule, audit and durable publication job under the caller's
+/// transaction. A playbook batch uses the same write contract as `rule add`,
+/// then converges the derived index once after the whole batch commits.
+fn insert_prepared_rule(
+    connection: &DbConnection,
+    prepared: &PreparedRuleAdd,
+) -> crate::db::Result<RuleAddReport> {
     let rule_id = prepared.rule_id.to_string();
     let audit_id = generate_audit_id();
     let index_job_id = generate_search_index_job_id();
@@ -1464,57 +1515,39 @@ pub fn add_rule(options: &RuleAddOptions<'_>) -> Result<RuleAddReport, DomainErr
         source_memory_ids: prepared.source_memory_ids.clone(),
         tags: prepared.tags.clone(),
     };
-    let audit_details = rule_add_audit_details(&rule_id, &input);
-    let index_input = CreateSearchIndexJobInput {
-        workspace_id: prepared.workspace_id.clone(),
-        job_type: SearchIndexJobType::SingleDocument,
-        document_source: Some("rule".to_owned()),
-        document_id: Some(rule_id.clone()),
-        documents_total: 1,
-    };
-
-    connection
-        .with_transaction(|| {
-            connection.insert_procedural_rule(&rule_id, &input)?;
-            connection.insert_audit(
-                &audit_id,
-                &CreateAuditInput {
-                    workspace_id: Some(input.workspace_id.clone()),
-                    actor: prepared
-                        .actor
-                        .clone()
-                        .or_else(|| Some("ee rule add".to_owned())),
-                    action: audit_actions::RULE_CREATE.to_owned(),
-                    target_type: Some("rule".to_owned()),
-                    target_id: Some(rule_id.clone()),
-                    details: Some(audit_details.clone()),
-                },
-            )?;
-            connection.insert_search_index_job(&index_job_id, &index_input)
-        })
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to store procedural rule: {error}"),
-            repair: Some("ee doctor".to_string()),
-        })?;
-
-    let mut report = rule_add_report(
-        &prepared,
+    connection.insert_procedural_rule(&rule_id, &input)?;
+    connection.insert_audit(
+        &audit_id,
+        &CreateAuditInput {
+            workspace_id: Some(input.workspace_id.clone()),
+            actor: prepared
+                .actor
+                .clone()
+                .or_else(|| Some("ee rule add".to_owned())),
+            action: audit_actions::RULE_CREATE.to_owned(),
+            target_type: Some("rule".to_owned()),
+            target_id: Some(rule_id.clone()),
+            details: Some(rule_add_audit_details(&rule_id, &input)),
+        },
+    )?;
+    connection.insert_search_index_job(
+        &index_job_id,
+        &CreateSearchIndexJobInput {
+            workspace_id: prepared.workspace_id.clone(),
+            job_type: SearchIndexJobType::SingleDocument,
+            document_source: Some("rule".to_owned()),
+            document_id: Some(rule_id),
+            documents_total: 1,
+        },
+    )?;
+    Ok(rule_add_report(
+        prepared,
         "stored",
         true,
         Some(audit_id),
         Some(index_job_id),
         true,
-    );
-    apply_rule_index_convergence(
-        &connection,
-        &prepared.workspace_id,
-        &prepared.workspace_path,
-        options.database_path,
-        &rule_id,
-        &mut report.index_status,
-        &mut report.degraded,
-    );
-    Ok(report)
+    ))
 }
 
 /// List procedural rules for the selected workspace.
@@ -1780,15 +1813,61 @@ pub fn mark_rule(options: &RuleMarkOptions<'_>) -> Result<RuleMarkReport, Domain
         .map_err(|error| rule_read_usage_error(error.to_string(), "ee rule mark --help"))?;
     let connection = open_existing_database(&prepared.database_path)?;
     bind_prepared_rule_read(&connection, &mut prepared, options.workspace_path)?;
-    let stored = load_active_rule(&connection, &prepared.workspace_id, &rule_id)?;
-    let previous_detail = load_rule_details(&connection, stored.clone())?;
+    let mark = || mark_rule_in_snapshot(&connection, &prepared, &rule_id, trigger, options);
+    let mut report = if options.dry_run {
+        source_admission::with_snapshot(&connection, mark)?
+    } else {
+        connection
+            .with_transaction_error(|| mark().map_err(RuleWriteError::Domain))
+            .map_err(RuleWriteError::into_domain_error)?
+    };
+    if report.index_job_id.is_some() {
+        apply_rule_index_convergence(
+            &connection,
+            &prepared.workspace_id,
+            &prepared.workspace_path,
+            options.database_path,
+            &rule_id,
+            &mut report.index_status,
+            &mut report.degraded,
+        );
+    }
+    Ok(report)
+}
+
+/// Lifecycle admission and the resulting audit/job share one source view.
+/// Mutation holds the writer fence before reading the rule, its protection,
+/// its evidence, and its replacement, so a concurrent mark cannot be lost or
+/// authorize a transition from stale state.
+fn mark_rule_in_snapshot(
+    connection: &DbConnection,
+    prepared: &PreparedRuleRead,
+    rule_id: &str,
+    trigger: RuleLifecycleTrigger,
+    options: &RuleMarkOptions<'_>,
+) -> Result<RuleMarkReport, DomainError> {
+    if trigger != RuleLifecycleTrigger::Supersede && options.evidence.superseding_rule_id.is_some()
+    {
+        return Err(rule_read_usage_error(
+            "a superseding replacement is only valid for the supersede trigger".to_owned(),
+            "ee rule mark --help",
+        ));
+    }
+    let stored = load_active_rule(connection, &prepared.workspace_id, rule_id)?;
+    if stored.superseded_by.is_some() && trigger != RuleLifecycleTrigger::Supersede {
+        return Err(DomainError::PolicyDenied {
+            message: "Superseded rules require an explicit supersession transition.".to_owned(),
+            repair: Some(format!("ee rule show {rule_id} --json")),
+        });
+    }
+    let previous_detail = load_rule_details(connection, stored.clone())?;
     let maturity =
         RuleMaturity::from_str(&stored.maturity).map_err(|error| DomainError::Storage {
             message: format!("Stored procedural rule has invalid maturity: {error}"),
             repair: Some(format!("ee rule show {rule_id} --json")),
         })?;
     let evidence =
-        build_rule_lifecycle_evidence(&connection, &prepared.workspace_id, &stored, options)?;
+        build_rule_lifecycle_evidence(connection, &prepared.workspace_id, &stored, options)?;
     let transition = maturity.evaluate_lifecycle_transition(trigger, &evidence);
     if !transition.allowed {
         return Err(DomainError::PolicyDenied {
@@ -1797,6 +1876,19 @@ pub fn mark_rule(options: &RuleMarkOptions<'_>) -> Result<RuleMarkReport, Domain
                 "Use `ee rule show {rule_id} --json` and supply the required lifecycle evidence."
             )),
         });
+    }
+    if transition.next_maturity == RuleMaturity::Validated && maturity != RuleMaturity::Validated {
+        if previous_detail.source_memory_ids.is_empty() {
+            return Err(rule_read_usage_error(
+                "validated rules require at least one source-memory evidence ID".to_owned(),
+                "ee rule update --help",
+            ));
+        }
+        verify_source_memories(
+            connection,
+            &prepared.workspace_id,
+            &previous_detail.source_memory_ids,
+        )?;
     }
 
     let marked_at = Utc::now().to_rfc3339();
@@ -1854,8 +1946,8 @@ pub fn mark_rule(options: &RuleMarkOptions<'_>) -> Result<RuleMarkReport, Domain
     }
     if options.dry_run {
         return Ok(rule_mark_report(RuleMarkReportInput {
-            prepared: &prepared,
-            rule_id: &rule_id,
+            prepared,
+            rule_id,
             dry_run: true,
             persisted: false,
             changed,
@@ -1888,7 +1980,7 @@ pub fn mark_rule(options: &RuleMarkOptions<'_>) -> Result<RuleMarkReport, Domain
         updated_at: marked_at,
     };
     let audit_details = rule_mark_audit_details(
-        &rule_id,
+        rule_id,
         &transition,
         &evidence,
         changed,
@@ -1896,49 +1988,45 @@ pub fn mark_rule(options: &RuleMarkOptions<'_>) -> Result<RuleMarkReport, Domain
         &dry_rule,
     );
 
-    connection
-        .with_transaction(|| {
-            if changed {
-                connection.update_procedural_rule_lifecycle(&rule_id, &lifecycle_input)?;
-            }
-            connection.insert_audit(
-                &audit_id,
-                &CreateAuditInput {
-                    workspace_id: Some(prepared.workspace_id.clone()),
-                    actor: options
-                        .actor
-                        .map(str::to_owned)
-                        .or_else(|| Some("ee rule mark".to_owned())),
-                    action: audit_actions::RULE_MARK.to_owned(),
-                    target_type: Some("rule".to_owned()),
-                    target_id: Some(rule_id.clone()),
-                    details: Some(audit_details.clone()),
+    (|| -> Result<(), RuleWriteError> {
+        if changed && !connection.update_procedural_rule_lifecycle(rule_id, &lifecycle_input)? {
+            return Err(RuleWriteError::Domain(rule_not_found(rule_id)));
+        }
+        connection.insert_audit(
+            &audit_id,
+            &CreateAuditInput {
+                workspace_id: Some(prepared.workspace_id.clone()),
+                actor: options
+                    .actor
+                    .map(str::to_owned)
+                    .or_else(|| Some("ee rule mark".to_owned())),
+                action: audit_actions::RULE_MARK.to_owned(),
+                target_type: Some("rule".to_owned()),
+                target_id: Some(rule_id.to_owned()),
+                details: Some(audit_details.clone()),
+            },
+        )?;
+        if let Some(index_job_id) = &index_job_id {
+            connection.insert_search_index_job(
+                index_job_id,
+                &CreateSearchIndexJobInput {
+                    workspace_id: prepared.workspace_id.clone(),
+                    job_type: SearchIndexJobType::SingleDocument,
+                    document_source: Some("rule".to_owned()),
+                    document_id: Some(rule_id.to_owned()),
+                    documents_total: 1,
                 },
             )?;
-            if let Some(index_job_id) = &index_job_id {
-                connection.insert_search_index_job(
-                    index_job_id,
-                    &CreateSearchIndexJobInput {
-                        workspace_id: prepared.workspace_id.clone(),
-                        job_type: SearchIndexJobType::SingleDocument,
-                        document_source: Some("rule".to_owned()),
-                        document_id: Some(rule_id.clone()),
-                        documents_total: 1,
-                    },
-                )?;
-            }
-            Ok(())
-        })
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to mark procedural rule: {error}"),
-            repair: Some("ee doctor".to_owned()),
-        })?;
+        }
+        Ok(())
+    })()
+    .map_err(RuleWriteError::into_domain_error)?;
 
-    let updated = load_active_rule(&connection, &prepared.workspace_id, &rule_id)?;
-    let updated_detail = load_rule_details(&connection, updated)?;
-    let mut report = rule_mark_report(RuleMarkReportInput {
-        prepared: &prepared,
-        rule_id: &rule_id,
+    let updated = load_active_rule(connection, &prepared.workspace_id, rule_id)?;
+    let updated_detail = load_rule_details(connection, updated)?;
+    Ok(rule_mark_report(RuleMarkReportInput {
+        prepared,
+        rule_id,
         dry_run: false,
         persisted: true,
         changed,
@@ -1948,7 +2036,28 @@ pub fn mark_rule(options: &RuleMarkOptions<'_>) -> Result<RuleMarkReport, Domain
         evidence: &evidence,
         previous_rule: previous_detail,
         rule: updated_detail,
-    });
+    }))
+}
+
+/// Update mutable metadata for one procedural rule.
+pub fn update_rule(options: &RuleUpdateOptions<'_>) -> Result<RuleUpdateReport, DomainError> {
+    let mut prepared = prepare_rule_read(
+        options.workspace_path,
+        options.database_path,
+        Some("ee rule update --help"),
+    )?;
+    validate_rule_update_request(options)?;
+    let rule_id = parse_rule_id_for_command(options.rule_id, "ee rule update --help")?;
+    let connection = open_existing_database(&prepared.database_path)?;
+    bind_prepared_rule_read(&connection, &mut prepared, options.workspace_path)?;
+    let update = || update_rule_in_snapshot(&connection, &prepared, &rule_id, options);
+    let mut report = if options.dry_run {
+        source_admission::with_snapshot(&connection, update)?
+    } else {
+        connection
+            .with_transaction_error(|| update().map_err(RuleWriteError::Domain))
+            .map_err(RuleWriteError::into_domain_error)?
+    };
     if report.index_job_id.is_some() {
         apply_rule_index_convergence(
             &connection,
@@ -1963,26 +2072,23 @@ pub fn mark_rule(options: &RuleMarkOptions<'_>) -> Result<RuleMarkReport, Domain
     Ok(report)
 }
 
-/// Update mutable metadata for one procedural rule.
-pub fn update_rule(options: &RuleUpdateOptions<'_>) -> Result<RuleUpdateReport, DomainError> {
-    let mut prepared = prepare_rule_read(
-        options.workspace_path,
-        options.database_path,
-        Some("ee rule update --help"),
-    )?;
-    validate_rule_update_request(options)?;
-    let rule_id = parse_rule_id_for_command(options.rule_id, "ee rule update --help")?;
-    let connection = open_existing_database(&prepared.database_path)?;
-    bind_prepared_rule_read(&connection, &mut prepared, options.workspace_path)?;
-    let stored = load_active_rule(&connection, &prepared.workspace_id, &rule_id)?;
-    let previous_detail = load_rule_details(&connection, stored)?;
-    let prepared_update = prepare_rule_update(&connection, &prepared, &previous_detail, options)?;
+/// The caller owns the source snapshot through preview or the writer fence
+/// through mutation. A source withdrawal cannot race the evidence check.
+fn update_rule_in_snapshot(
+    connection: &DbConnection,
+    prepared: &PreparedRuleRead,
+    rule_id: &str,
+    options: &RuleUpdateOptions<'_>,
+) -> Result<RuleUpdateReport, DomainError> {
+    let stored = load_active_rule(connection, &prepared.workspace_id, rule_id)?;
+    let previous_detail = load_rule_details(connection, stored)?;
+    let prepared_update = prepare_rule_update(connection, prepared, &previous_detail, options)?;
     let changed = !prepared_update.changed_fields.is_empty();
 
     if options.dry_run {
         return Ok(rule_update_report(RuleUpdateReportInput {
-            prepared: &prepared,
-            rule_id: &rule_id,
+            prepared,
+            rule_id,
             dry_run: true,
             persisted: false,
             changed,
@@ -1996,8 +2102,8 @@ pub fn update_rule(options: &RuleUpdateOptions<'_>) -> Result<RuleUpdateReport, 
 
     if !changed {
         return Ok(rule_update_report(RuleUpdateReportInput {
-            prepared: &prepared,
-            rule_id: &rule_id,
+            prepared,
+            rule_id,
             dry_run: false,
             persisted: false,
             changed: false,
@@ -2012,49 +2118,48 @@ pub fn update_rule(options: &RuleUpdateOptions<'_>) -> Result<RuleUpdateReport, 
     let audit_id = generate_audit_id();
     let index_job_id = generate_search_index_job_id();
     let audit_details = rule_update_audit_details(
-        &rule_id,
+        rule_id,
         &prepared_update.changed_fields,
         &previous_detail,
         &prepared_update.next_detail,
     );
-    connection
-        .with_transaction(|| {
-            connection.update_procedural_rule_metadata(&rule_id, &prepared_update.input)?;
-            connection.insert_audit(
-                &audit_id,
-                &CreateAuditInput {
-                    workspace_id: Some(prepared.workspace_id.clone()),
-                    actor: options
-                        .actor
-                        .map(str::to_owned)
-                        .or_else(|| Some("ee rule update".to_owned())),
-                    action: audit_actions::RULE_UPDATE.to_owned(),
-                    target_type: Some("rule".to_owned()),
-                    target_id: Some(rule_id.clone()),
-                    details: Some(audit_details.clone()),
-                },
-            )?;
-            connection.insert_search_index_job(
-                &index_job_id,
-                &CreateSearchIndexJobInput {
-                    workspace_id: prepared.workspace_id.clone(),
-                    job_type: SearchIndexJobType::SingleDocument,
-                    document_source: Some("rule".to_owned()),
-                    document_id: Some(rule_id.clone()),
-                    documents_total: 1,
-                },
-            )
-        })
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to update procedural rule: {error}"),
-            repair: Some("ee doctor".to_owned()),
-        })?;
+    (|| -> Result<(), RuleWriteError> {
+        if !connection.update_procedural_rule_metadata(rule_id, &prepared_update.input)? {
+            return Err(RuleWriteError::Domain(rule_not_found(rule_id)));
+        }
+        connection.insert_audit(
+            &audit_id,
+            &CreateAuditInput {
+                workspace_id: Some(prepared.workspace_id.clone()),
+                actor: options
+                    .actor
+                    .map(str::to_owned)
+                    .or_else(|| Some("ee rule update".to_owned())),
+                action: audit_actions::RULE_UPDATE.to_owned(),
+                target_type: Some("rule".to_owned()),
+                target_id: Some(rule_id.to_owned()),
+                details: Some(audit_details.clone()),
+            },
+        )?;
+        connection.insert_search_index_job(
+            &index_job_id,
+            &CreateSearchIndexJobInput {
+                workspace_id: prepared.workspace_id.clone(),
+                job_type: SearchIndexJobType::SingleDocument,
+                document_source: Some("rule".to_owned()),
+                document_id: Some(rule_id.to_owned()),
+                documents_total: 1,
+            },
+        )?;
+        Ok(())
+    })()
+    .map_err(RuleWriteError::into_domain_error)?;
 
-    let updated = load_active_rule(&connection, &prepared.workspace_id, &rule_id)?;
-    let updated_detail = load_rule_details(&connection, updated)?;
-    let mut report = rule_update_report(RuleUpdateReportInput {
-        prepared: &prepared,
-        rule_id: &rule_id,
+    let updated = load_active_rule(connection, &prepared.workspace_id, rule_id)?;
+    let updated_detail = load_rule_details(connection, updated)?;
+    Ok(rule_update_report(RuleUpdateReportInput {
+        prepared,
+        rule_id,
         dry_run: false,
         persisted: true,
         changed: true,
@@ -2063,19 +2168,7 @@ pub fn update_rule(options: &RuleUpdateOptions<'_>) -> Result<RuleUpdateReport, 
         index_job_id: Some(index_job_id),
         previous_rule: previous_detail,
         rule: updated_detail,
-    });
-    if report.index_job_id.is_some() {
-        apply_rule_index_convergence(
-            &connection,
-            &prepared.workspace_id,
-            &prepared.workspace_path,
-            options.database_path,
-            &rule_id,
-            &mut report.index_status,
-            &mut report.degraded,
-        );
-    }
-    Ok(report)
+    }))
 }
 
 /// Extract procedural-rule curation candidates from repeated semantic memories.
@@ -2091,17 +2184,36 @@ pub fn extract_playbook_candidates(
     )?;
 
     let connection = open_existing_database(&prepared.database_path)?;
+    if options.dry_run {
+        return source_admission::with_snapshot(&connection, || {
+            bind_prepared_rule_read(&connection, &mut prepared, options.workspace_path)?;
+            extract_playbook_candidates_in_snapshot(&connection, &prepared, options, since)
+        });
+    }
     connection.migrate().map_err(|error| DomainError::Storage {
         message: format!("Failed to migrate database: {error}"),
         repair: Some("ee doctor".to_owned()),
     })?;
-    let workspace_id = crate::core::workspace::ensure_bound_workspace(
-        &connection,
-        &prepared.workspace_id,
-        &[&prepared.workspace_path, options.workspace_path],
-    )?;
-    prepared.workspace_id = workspace_id;
+    connection
+        .with_transaction_error(|| {
+            prepared.workspace_id = crate::core::workspace::ensure_bound_workspace(
+                &connection,
+                &prepared.workspace_id,
+                &[&prepared.workspace_path, options.workspace_path],
+            )
+            .map_err(RuleWriteError::Domain)?;
+            extract_playbook_candidates_in_snapshot(&connection, &prepared, options, since)
+                .map_err(RuleWriteError::Domain)
+        })
+        .map_err(RuleWriteError::into_domain_error)
+}
 
+fn extract_playbook_candidates_in_snapshot(
+    connection: &DbConnection,
+    prepared: &PreparedRuleRead,
+    options: &PlaybookExtractOptions<'_>,
+    since: Option<DateTime<Utc>>,
+) -> Result<PlaybookExtractReport, DomainError> {
     let mut memories = connection
         .list_memories(&prepared.workspace_id, Some("semantic"), false)
         .map_err(|error| DomainError::Storage {
@@ -2124,8 +2236,22 @@ pub fn extract_playbook_candidates(
     memories.truncate(limit);
 
     let scanned_memory_count = memories.len();
-    let groups = group_playbook_memories(memories);
-    let existing_contents = existing_rule_candidate_contents(&connection, &prepared.workspace_id)?;
+    let memory_ids: Vec<_> = memories.iter().map(|memory| memory.id.as_str()).collect();
+    let withheld =
+        source_admission::withheld_memory_ids(connection, &prepared.workspace_id, &memory_ids)
+            .map_err(|issue| DomainError::Storage {
+                message: format!("{}: {}", issue.code, issue.message),
+                repair: Some(issue.repair),
+            })?;
+    // Withheld text must neither enter a proposal nor cast a vote toward a
+    // public lesson's corroboration threshold. Authority IO is batch-bounded.
+    let groups = group_playbook_memories(
+        memories
+            .into_iter()
+            .filter(|memory| !withheld.contains(&memory.id))
+            .collect(),
+    );
+    let existing_contents = existing_rule_candidate_contents(connection, &prepared.workspace_id)?;
 
     let mut candidates = Vec::new();
     let mut persisted_count = 0_usize;
@@ -2191,25 +2317,24 @@ pub fn extract_playbook_candidates(
                 &proposed_content,
                 confidence,
             );
-            connection
-                .with_transaction(|| {
-                    connection.insert_curation_candidate(&new_candidate_id, &input)?;
-                    connection.insert_audit(
-                        &new_audit_id,
-                        &CreateAuditInput {
-                            workspace_id: Some(prepared.workspace_id.clone()),
-                            actor: Some(actor.to_owned()),
-                            action: audit_actions::CURATION_CANDIDATE_CREATE.to_owned(),
-                            target_type: Some("curation_candidate".to_owned()),
-                            target_id: Some(new_candidate_id.clone()),
-                            details: Some(details.clone()),
-                        },
-                    )
-                })
-                .map_err(|error| DomainError::Storage {
-                    message: format!("Failed to persist playbook candidate: {error}"),
-                    repair: Some("ee curate candidates --type rule --json".to_owned()),
-                })?;
+            (|| {
+                connection.insert_curation_candidate(&new_candidate_id, &input)?;
+                connection.insert_audit(
+                    &new_audit_id,
+                    &CreateAuditInput {
+                        workspace_id: Some(prepared.workspace_id.clone()),
+                        actor: Some(actor.to_owned()),
+                        action: audit_actions::CURATION_CANDIDATE_CREATE.to_owned(),
+                        target_type: Some("curation_candidate".to_owned()),
+                        target_id: Some(new_candidate_id.clone()),
+                        details: Some(details.clone()),
+                    },
+                )
+            })()
+            .map_err(|error| DomainError::Storage {
+                message: format!("Failed to persist playbook candidate: {error}"),
+                repair: Some("ee curate candidates --type rule --json".to_owned()),
+            })?;
             candidate_id = Some(new_candidate_id);
             audit_id = Some(new_audit_id);
             persisted = true;
@@ -2257,7 +2382,7 @@ pub fn extract_playbook_candidates(
         schema: PLAYBOOK_EXTRACT_SCHEMA_V1,
         command: "playbook extract",
         version: env!("CARGO_PKG_VERSION"),
-        workspace_id: prepared.workspace_id,
+        workspace_id: prepared.workspace_id.clone(),
         workspace_path: prepared.workspace_path.display().to_string(),
         database_path: prepared.database_path.display().to_string(),
         since: since.map(|timestamp| timestamp.to_rfc3339()),
@@ -2495,130 +2620,81 @@ pub fn import_playbook(
             ),
         })?;
     validate_playbook_document(&document)?;
-    let existing = load_playbook_snapshot(
-        &mut prepared,
-        options.workspace_path,
-        true,
-        MAX_RULE_LIST_LIMIT,
-        0,
-    )?;
+    let connection = open_existing_database(&prepared.database_path)?;
+    bind_prepared_rule_read(&connection, &mut prepared, options.workspace_path)?;
     let auth_state =
         playbook_auth_state(&document, &prepared.workspace_path, &prepared.workspace_id)?;
-    let mut existing_contents = existing
-        .rules
-        .iter()
-        .map(|rule| normalize_rule_text(&rule.content))
-        .collect::<BTreeSet<_>>();
     let actor = options
         .actor
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("ee playbook import");
-    if !options.dry_run {
-        preflight_playbook_import_candidates(
-            &document,
-            &auth_state,
-            &prepared,
-            &existing_contents,
-            actor,
-        )?;
-    }
 
-    let mut imported_count = 0_usize;
-    let mut duplicate_count = 0_usize;
-    let mut skipped_count = 0_usize;
-    let mut downgraded_count = 0_usize;
-    let mut decisions = Vec::new();
-
-    for rule in &document.rules {
-        let content_hash = hash_str(&rule.content);
-        let mut issue_codes = Vec::new();
-        let normalized = normalize_rule_text(&rule.content);
-        if existing_contents.contains(&normalized) {
-            duplicate_count += 1;
-            decisions.push(PlaybookImportDecision {
-                source_rule_id: rule.source_rule_id.clone(),
-                content_hash,
-                status: "duplicate".to_owned(),
-                imported_rule_id: None,
-                audit_id: None,
-                index_job_id: None,
-                issue_codes,
-            });
-            continue;
+    let plan = if options.dry_run {
+        prepare_playbook_import_candidates(&connection, &document, &auth_state, &prepared, actor)?
+    } else {
+        // Deduplication and writes share one writer-fenced snapshot. A second
+        // importer cannot admit the same rules between the check and commit.
+        connection
+            .with_transaction_error(|| {
+                let plan = prepare_playbook_import_candidates(
+                    &connection,
+                    &document,
+                    &auth_state,
+                    &prepared,
+                    actor,
+                )
+                .map_err(PlaybookImportError::Invalid)?;
+                persist_playbook_import_plan(
+                    &connection,
+                    &mut prepared,
+                    options.workspace_path,
+                    plan,
+                )
+            })
+            .map_err(PlaybookImportError::into_domain_error)?
+    };
+    let PlaybookImportPlan {
+        mut decisions,
+        downgraded_count,
+        ..
+    } = plan;
+    let imported_count = decisions
+        .iter()
+        .filter(|decision| decision.status == "imported")
+        .count();
+    let duplicate_count = decisions
+        .iter()
+        .filter(|decision| decision.status == "duplicate")
+        .count();
+    let skipped_count = decisions
+        .iter()
+        .filter(|decision| decision.status == "skipped")
+        .count();
+    let mut degraded = Vec::new();
+    if let Some(rule_id) = decisions
+        .iter()
+        .find_map(|decision| decision.imported_rule_id.as_deref())
+    {
+        let mut index_status = "queued".to_owned();
+        apply_rule_index_convergence(
+            &connection,
+            &prepared.workspace_id,
+            &prepared.workspace_path,
+            Some(&prepared.database_path),
+            rule_id,
+            &mut index_status,
+            &mut degraded,
+        );
+        if index_status != "indexed" {
+            for decision in &mut decisions {
+                if decision.status == "imported" {
+                    decision
+                        .issue_codes
+                        .push("rule_index_publish_failed".to_owned());
+                }
+            }
         }
-
-        let import_maturity = portable_import_maturity(rule, &mut issue_codes);
-        if import_maturity.is_none() {
-            skipped_count += 1;
-            decisions.push(PlaybookImportDecision {
-                source_rule_id: rule.source_rule_id.clone(),
-                content_hash,
-                status: "skipped".to_owned(),
-                imported_rule_id: None,
-                audit_id: None,
-                index_job_id: None,
-                issue_codes,
-            });
-            continue;
-        }
-        if issue_codes
-            .iter()
-            .any(|code| code == "validated_rule_imported_as_candidate")
-        {
-            downgraded_count += 1;
-        }
-        let maturity = import_maturity.unwrap_or(RuleMaturity::Candidate.as_str());
-
-        let effective_trust_class =
-            portable_import_trust_class(rule, &auth_state, &mut issue_codes);
-        if effective_trust_class != rule.trust_class {
-            downgraded_count += 1;
-        }
-
-        if options.dry_run {
-            existing_contents.insert(normalized);
-            decisions.push(PlaybookImportDecision {
-                source_rule_id: rule.source_rule_id.clone(),
-                content_hash,
-                status: "would_import".to_owned(),
-                imported_rule_id: None,
-                audit_id: None,
-                index_job_id: None,
-                issue_codes,
-            });
-            continue;
-        }
-
-        let add_options = RuleAddOptions {
-            workspace_path: &prepared.workspace_path,
-            database_path: Some(&prepared.database_path),
-            content: &rule.content,
-            scope: &rule.scope,
-            scope_pattern: rule.scope_pattern.as_deref(),
-            maturity,
-            confidence: Some(rule.confidence),
-            utility: rule.utility,
-            importance: rule.importance,
-            trust_class: effective_trust_class,
-            protected: rule.protected,
-            tags: &rule.tags,
-            source_memory_ids: &[],
-            dry_run: false,
-            actor: Some(actor),
-        };
-        let add_report = add_rule(&add_options)?;
-        existing_contents.insert(normalized);
-        imported_count += 1;
-        decisions.push(PlaybookImportDecision {
-            source_rule_id: rule.source_rule_id.clone(),
-            content_hash,
-            status: "imported".to_owned(),
-            imported_rule_id: Some(add_report.rule_id),
-            audit_id: add_report.audit_id,
-            index_job_id: add_report.index_job_id,
-            issue_codes,
-        });
     }
 
     let would_import_count = decisions
@@ -2638,7 +2714,6 @@ pub fn import_playbook(
     // Surface WHY human_explicit rules were capped (TC-D14): a store fault is
     // a high degradation of this response; a merely-unauthenticated artifact
     // degrades only when it actually cost a rule its trust class.
-    let mut degraded = Vec::new();
     let trust_was_capped = decisions.iter().any(|decision| {
         decision.issue_codes.iter().any(|code| {
             code == "playbook_trust_capped_unauthenticated"
@@ -2792,17 +2867,17 @@ fn portable_import_maturity(
     Some(parsed.as_str())
 }
 
-fn portable_import_trust_class<'a>(
-    rule: &'a PlaybookPortableRule,
+fn portable_import_trust_class(
+    declared: TrustClass,
     auth_state: &PlaybookAuthState,
     issue_codes: &mut Vec<String>,
-) -> &'a str {
-    if rule.trust_class == TrustClass::PeerHumanAttested.as_str() {
+) -> TrustClass {
+    if declared == TrustClass::PeerHumanAttested {
         issue_codes.push("playbook_peer_human_attested_capped".to_owned());
-        return TrustClass::AgentValidated.as_str();
+        return TrustClass::AgentValidated;
     }
 
-    if rule.trust_class == TrustClass::HumanExplicit.as_str()
+    if declared == TrustClass::HumanExplicit
         && !matches!(auth_state, PlaybookAuthState::Authenticated)
     {
         issue_codes.push(match auth_state {
@@ -2813,10 +2888,10 @@ fn portable_import_trust_class<'a>(
                 "playbook_trust_capped_unauthenticated".to_owned()
             }
         });
-        return TrustClass::AgentValidated.as_str();
+        return TrustClass::AgentValidated;
     }
 
-    &rule.trust_class
+    declared
 }
 
 fn validate_playbook_document(document: &PlaybookPortableDocument) -> Result<(), DomainError> {
@@ -2842,26 +2917,107 @@ fn validate_playbook_document(document: &PlaybookPortableDocument) -> Result<(),
     Ok(())
 }
 
-fn preflight_playbook_import_candidates(
+struct PlaybookImportPlan {
+    decisions: Vec<PlaybookImportDecision>,
+    rules: Vec<(usize, PreparedRuleAdd)>,
+    downgraded_count: usize,
+}
+
+enum PlaybookImportError {
+    Invalid(DomainError),
+    Storage(crate::db::DbError),
+}
+
+impl From<crate::db::DbError> for PlaybookImportError {
+    fn from(error: crate::db::DbError) -> Self {
+        Self::Storage(error)
+    }
+}
+
+impl PlaybookImportError {
+    fn into_domain_error(self) -> DomainError {
+        match self {
+            Self::Invalid(error) => error,
+            Self::Storage(error) => DomainError::Storage {
+                message: format!("Failed to store playbook rules: {error}"),
+                repair: Some("ee doctor".to_owned()),
+            },
+        }
+    }
+}
+
+fn prepare_playbook_import_candidates(
+    connection: &DbConnection,
     document: &PlaybookPortableDocument,
     auth_state: &PlaybookAuthState,
     prepared: &PreparedRuleRead,
-    existing_contents: &BTreeSet<String>,
     actor: &str,
-) -> Result<(), DomainError> {
-    let mut seen_contents = existing_contents.clone();
+) -> Result<PlaybookImportPlan, DomainError> {
+    // The import's identity set is the complete destination population, not
+    // the first display page from `playbook list`.
+    let mut seen_contents = connection
+        .list_procedural_rules(&prepared.workspace_id, None, None, true)
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to inspect existing playbook rules: {error}"),
+            repair: Some("ee rule list --json".to_owned()),
+        })?
+        .into_iter()
+        .map(|rule| normalize_rule_text(&rule.content))
+        .collect::<BTreeSet<_>>();
+    let mut plan = PlaybookImportPlan {
+        decisions: Vec::with_capacity(document.rules.len()),
+        rules: Vec::new(),
+        downgraded_count: 0,
+    };
     for rule in &document.rules {
+        // Apply trust policy to the same normalized class that will be stored.
+        // Validate even duplicate rows so aliases cannot bypass the trust cap
+        // and malformed classes cannot hide behind an existing instruction.
+        let declared_trust_class =
+            TrustClass::from_str(&rule.trust_class).map_err(|error| DomainError::Import {
+                message: format!(
+                    "playbook rule {} has invalid trust class: {error}",
+                    rule.source_rule_id.as_deref().unwrap_or("<portable>"),
+                ),
+                repair: Some("correct the rule trust class or re-export the playbook".to_owned()),
+            })?;
         let normalized = normalize_rule_text(&rule.content);
+        let mut decision = PlaybookImportDecision {
+            source_rule_id: rule.source_rule_id.clone(),
+            content_hash: hash_str(&rule.content),
+            status: "would_import".to_owned(),
+            imported_rule_id: None,
+            audit_id: None,
+            index_job_id: None,
+            issue_codes: Vec::new(),
+        };
         if seen_contents.contains(&normalized) {
+            decision.status = "duplicate".to_owned();
+            plan.decisions.push(decision);
             continue;
         }
 
-        let mut issue_codes = Vec::new();
-        let Some(maturity) = portable_import_maturity(rule, &mut issue_codes) else {
+        let Some(maturity) = portable_import_maturity(rule, &mut decision.issue_codes) else {
+            decision.status = "skipped".to_owned();
+            plan.decisions.push(decision);
             continue;
         };
-        let effective_trust_class = portable_import_trust_class(rule, auth_state, &mut issue_codes);
-        prepare_rule_add(&RuleAddOptions {
+        if decision
+            .issue_codes
+            .iter()
+            .any(|code| code == "validated_rule_imported_as_candidate")
+        {
+            plan.downgraded_count += 1;
+        }
+        let effective_trust_class = portable_import_trust_class(
+            declared_trust_class,
+            auth_state,
+            &mut decision.issue_codes,
+        );
+        if effective_trust_class != declared_trust_class {
+            plan.downgraded_count += 1;
+        }
+        let mut candidate = prepare_rule_add(&RuleAddOptions {
             workspace_path: &prepared.workspace_path,
             database_path: Some(&prepared.database_path),
             content: &rule.content,
@@ -2871,7 +3027,7 @@ fn preflight_playbook_import_candidates(
             confidence: Some(rule.confidence),
             utility: rule.utility,
             importance: rule.importance,
-            trust_class: effective_trust_class,
+            trust_class: effective_trust_class.as_str(),
             protected: rule.protected,
             tags: &rule.tags,
             source_memory_ids: &[],
@@ -2889,9 +3045,45 @@ fn preflight_playbook_import_candidates(
                     .to_owned(),
             ),
         })?;
+        candidate.workspace_id.clone_from(&prepared.workspace_id);
+        plan.rules.push((plan.decisions.len(), candidate));
+        plan.decisions.push(decision);
         seen_contents.insert(normalized);
     }
-    Ok(())
+    Ok(plan)
+}
+
+/// The caller owns the transaction across the complete plan. In particular,
+/// a later rule, audit or queue failure must not leave a committed prefix.
+fn persist_playbook_import_plan(
+    connection: &DbConnection,
+    prepared: &mut PreparedRuleRead,
+    caller_path: &Path,
+    mut plan: PlaybookImportPlan,
+) -> Result<PlaybookImportPlan, PlaybookImportError> {
+    // Validation is complete before a missing workspace can be registered.
+    // Keep this row in the same transaction as every rule, audit and job so
+    // a later storage failure rolls back the entire imported destination.
+    if !plan.rules.is_empty() {
+        prepared.workspace_id = crate::core::workspace::ensure_bound_workspace(
+            connection,
+            &prepared.workspace_id,
+            &[prepared.workspace_path.as_path(), caller_path],
+        )
+        .map_err(PlaybookImportError::Invalid)?;
+        for (_, rule) in &mut plan.rules {
+            rule.workspace_id.clone_from(&prepared.workspace_id);
+        }
+    }
+    for (decision_index, rule) in &plan.rules {
+        let report = insert_prepared_rule(connection, rule)?;
+        let decision = &mut plan.decisions[*decision_index];
+        decision.status = "imported".to_owned();
+        decision.imported_rule_id = Some(report.rule_id);
+        decision.audit_id = report.audit_id;
+        decision.index_job_id = report.index_job_id;
+    }
+    Ok(plan)
 }
 
 fn write_side_path_no_overwrite(path: &Path, bytes: &[u8]) -> Result<(), DomainError> {
@@ -3766,9 +3958,16 @@ fn build_rule_lifecycle_evidence(
             ));
         }
         let superseding = load_active_rule(connection, workspace_id, &superseding_rule_id)?;
-        if superseding.maturity == RuleMaturity::Deprecated.as_str() {
+        let replacement_maturity =
+            RuleMaturity::from_str(&superseding.maturity).map_err(|error| {
+                DomainError::Storage {
+                    message: format!("Superseding procedural rule has invalid maturity: {error}"),
+                    repair: Some(format!("ee rule show {superseding_rule_id} --json")),
+                }
+            })?;
+        if replacement_maturity.is_terminal() || superseding.superseded_by.is_some() {
             return Err(rule_read_usage_error(
-                "a deprecated rule cannot be used as the superseding replacement".to_owned(),
+                "the superseding replacement must be a current, non-terminal rule".to_owned(),
                 "ee rule mark --help",
             ));
         }
@@ -4056,14 +4255,29 @@ fn prepare_rule_update(
         ));
     }
     if previous.trust_class == TrustClass::PeerHumanAttested.as_str()
-        && content != previous.content
         && requested_trust_class.is_none()
     {
-        return Err(rule_read_usage_error(
-            "updating peer_human_attested rule content requires an explicit lower --trust-class because locally revised bytes are not covered by the signed member attestation"
-                .to_owned(),
-            "ee rule update --help",
-        ));
+        // Recovery can preserve a noncanonical spelling of the same scope.
+        // Invalid prior applicability cannot authorize a local semantic edit.
+        let same_applicability =
+            RuleScope::from_str(&previous.scope)
+                .ok()
+                .is_some_and(|previous_scope| {
+                    previous_scope == scope
+                        && normalize_rule_scope_pattern(
+                            &prepared.workspace_path,
+                            previous_scope,
+                            previous.scope_pattern.as_deref(),
+                        )
+                        .is_ok_and(|previous_pattern| previous_pattern == scope_pattern)
+                });
+        if content != previous.content || !same_applicability {
+            return Err(rule_read_usage_error(
+                "updating peer_human_attested rule content or applicability requires an explicit lower --trust-class because local semantic changes cannot retain the signed member attestation"
+                    .to_owned(),
+                "ee rule update --help",
+            ));
+        }
     }
     let trust_class = requested_trust_class.map_or_else(
         || previous.trust_class.clone(),
@@ -4097,8 +4311,18 @@ fn prepare_rule_update(
             "ee rule update --help",
         ));
     }
-    if let Some(ids) = &source_memory_ids {
-        verify_source_memories(connection, &prepared.workspace_id, ids)?;
+    if source_memory_ids.is_some()
+        || content != previous.content
+        || previous.scope != scope.as_str()
+        || scope_pattern != previous.scope_pattern
+    {
+        // Existing derived rules remain independent of a later source hold,
+        // but changed instructions, applicability, or evidence are a new use.
+        verify_source_memories(
+            connection,
+            &prepared.workspace_id,
+            effective_source_memory_ids,
+        )?;
     }
 
     let mut changed_fields = Vec::new();
@@ -4431,6 +4655,7 @@ fn verify_source_memories(
                 "source memory {source_id} is tombstoned and cannot support a new rule"
             )));
         }
+        source_admission::require_memory_authority(connection, &memory)?;
     }
     Ok(())
 }
@@ -4751,6 +4976,31 @@ mod tests {
         } else {
             Err(message.into())
         }
+    }
+
+    fn index_files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, String> {
+        let mut files = BTreeMap::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let path = entry.path();
+                if entry
+                    .file_type()
+                    .map_err(|error| error.to_string())?
+                    .is_dir()
+                {
+                    directories.push(path);
+                } else {
+                    let relative = path
+                        .strip_prefix(root)
+                        .map_err(|error| error.to_string())?
+                        .to_path_buf();
+                    files.insert(relative, fs::read(path).map_err(|error| error.to_string())?);
+                }
+            }
+        }
+        Ok(files)
     }
 
     #[test]
@@ -5321,6 +5571,794 @@ mod tests {
         assert!(lessons.contains_key(
             "Prefer explicit SQLite transactions in `src/db/mod.rs` for migration batches of >=2 statements."
         ));
+    }
+
+    fn rule_source_fixture() -> Result<(tempfile::TempDir, PathBuf, String), String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = directory.path().join("ee.db");
+        let workspace_id = stable_workspace_id(directory.path());
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &CreateWorkspaceInput {
+                    path: directory.path().display().to_string(),
+                    name: Some("rule-source-authority".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        Ok((directory, database, workspace_id))
+    }
+
+    fn seed_rule_source_group(
+        connection: &DbConnection,
+        workspace_id: &str,
+        seed: u128,
+        content: &str,
+    ) -> Result<Vec<String>, String> {
+        (seed..seed + 3)
+            .map(|seed| {
+                let id = MemoryId::from_uuid(uuid::Uuid::from_u128(seed)).to_string();
+                connection
+                    .insert_memory(
+                        &id,
+                        &crate::db::CreateMemoryInput {
+                            workspace_id: workspace_id.to_owned(),
+                            level: "semantic".to_owned(),
+                            kind: "lesson".to_owned(),
+                            content: content.to_owned(),
+                            workflow_id: None,
+                            confidence: 0.7,
+                            utility: 0.6,
+                            importance: 0.6,
+                            provenance_uri: None,
+                            trust_class: "agent_assertion".to_owned(),
+                            trust_subclass: None,
+                            tags: Vec::new(),
+                            valid_from: None,
+                            valid_to: None,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                Ok(id)
+            })
+            .collect()
+    }
+
+    fn seed_rule_source_revision(
+        connection: &DbConnection,
+        root_id: &str,
+        seed: u128,
+    ) -> Result<String, String> {
+        let root = connection
+            .get_memory(root_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "missing revision root".to_owned())?;
+        let id = MemoryId::from_uuid(uuid::Uuid::from_u128(seed)).to_string();
+        let now = Utc::now();
+        connection
+            .insert_memory_revision_at(
+                &id,
+                root_id,
+                &crate::db::CreateMemoryInput {
+                    workspace_id: root.workspace_id,
+                    level: root.level,
+                    kind: root.kind,
+                    content: root.content,
+                    workflow_id: root.workflow_id,
+                    confidence: root.confidence,
+                    utility: root.utility,
+                    importance: root.importance,
+                    provenance_uri: root.provenance_uri,
+                    trust_class: root.trust_class,
+                    trust_subclass: root.trust_subclass,
+                    tags: Vec::new(),
+                    valid_from: None,
+                    valid_to: None,
+                },
+                now,
+            )
+            .map_err(|error| error.to_string())?;
+        if !connection
+            .mark_memory_superseded(root_id, &now.to_rfc3339())
+            .map_err(|error| error.to_string())?
+        {
+            return Err("could not supersede revision root".to_owned());
+        }
+        Ok(id)
+    }
+
+    fn hold_rule_source(
+        connection: &DbConnection,
+        workspace_id: &str,
+        memory_id: &str,
+        target_type: &str,
+        seed: u64,
+    ) -> TestResult {
+        connection
+            .insert_feedback_quarantine(
+                &format!("fq_{seed:026}"),
+                &crate::db::CreateFeedbackQuarantineInput {
+                    workspace_id: workspace_id.to_owned(),
+                    source_id: "rule-source-authority".to_owned(),
+                    target_type: target_type.to_owned(),
+                    target_id: memory_id.to_owned(),
+                    signal: "harmful".to_owned(),
+                    weight: 1.0,
+                    source_type: "automated_check".to_owned(),
+                    proposed_event_id: None,
+                    recorded_at: "2026-05-24T00:05:00Z".to_owned(),
+                    reason: "PRIVATE_REVIEW_REASON".to_owned(),
+                    event_reason: None,
+                    evidence_json: None,
+                    session_id: None,
+                    raw_event_hash: format!("blake3:{}", "a".repeat(64)),
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn seed_lifecycle_rule(
+        connection: &DbConnection,
+        workspace_id: &str,
+        source_memory_ids: Vec<String>,
+    ) -> Result<String, String> {
+        let rule_id = RuleId::now().to_string();
+        connection
+            .insert_procedural_rule(
+                &rule_id,
+                &CreateProceduralRuleInput {
+                    workspace_id: workspace_id.to_owned(),
+                    content: "Review the migration evidence before publishing.".to_owned(),
+                    confidence: 0.5,
+                    utility: 0.5,
+                    importance: 0.5,
+                    trust_class: "agent_assertion".to_owned(),
+                    scope: "workspace".to_owned(),
+                    scope_pattern: None,
+                    maturity: "candidate".to_owned(),
+                    protected: false,
+                    source_memory_ids,
+                    tags: Vec::new(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(rule_id)
+    }
+
+    fn lifecycle_mark_options<'a>(
+        workspace: &'a Path,
+        database: &'a Path,
+        rule_id: &'a str,
+        trigger: &'a str,
+    ) -> RuleMarkOptions<'a> {
+        RuleMarkOptions {
+            workspace_path: workspace,
+            database_path: Some(database),
+            rule_id,
+            trigger,
+            evidence: RuleMarkEvidenceOptions::default(),
+            dry_run: false,
+            actor: Some("rule-lifecycle-test"),
+        }
+    }
+
+    #[test]
+    fn rule_mark_promotion_refuses_missing_or_withdrawn_sources_without_mutation() -> TestResult {
+        const SOURCE: &str = "A PRIVATE_PROMOTION_SOURCE established the migration procedure.";
+        for state in [
+            "missing",
+            "sealed",
+            "inherited_seal",
+            "review_pending",
+            "tombstoned",
+            "unavailable",
+        ] {
+            let (directory, database, workspace_id) = rule_source_fixture()?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let mut sources = if state == "missing" {
+                Vec::new()
+            } else {
+                seed_rule_source_group(&connection, &workspace_id, 100, SOURCE)?
+            };
+            let seal_root = sources.first().cloned();
+            if state == "inherited_seal" {
+                sources[0] = seed_rule_source_revision(
+                    &connection,
+                    seal_root.as_deref().ok_or("missing seal root")?,
+                    200,
+                )?;
+                sources.sort();
+            }
+            let rule_id = seed_lifecycle_rule(&connection, &workspace_id, sources.clone())?;
+            let expected = match state {
+                "sealed" | "inherited_seal" => {
+                    connection
+                        .insert_memory_seal(
+                            seal_root.as_deref().ok_or("missing seal root")?,
+                            &crate::models::memory_seal_commitment(SOURCE.as_bytes()),
+                            "2026-05-24T00:05:00Z",
+                        )
+                        .map_err(|error| error.to_string())?;
+                    "derived_source_memory_sealed"
+                }
+                "review_pending" => {
+                    hold_rule_source(&connection, &workspace_id, &sources[0], "memory", 1)?;
+                    "derived_source_memory_review_pending"
+                }
+                "tombstoned" => {
+                    connection
+                        .execute_raw("UPDATE memories SET tombstoned_at = '2026-05-24T00:05:00Z'")
+                        .map_err(|error| error.to_string())?;
+                    "tombstoned"
+                }
+                "unavailable" => {
+                    connection
+                        .execute_raw("ALTER TABLE memory_seals RENAME TO unavailable_memory_seals")
+                        .map_err(|error| error.to_string())?;
+                    "derived_source_memory_authority_unavailable"
+                }
+                _ => "validated rules require at least one source-memory evidence ID",
+            };
+            let before = connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?;
+            connection.close().map_err(|error| error.to_string())?;
+            for trigger in ["validation_passed", "review_approved"] {
+                for dry_run in [true, false] {
+                    let mut options =
+                        lifecycle_mark_options(directory.path(), &database, &rule_id, trigger);
+                    options.evidence.helpful_outcomes = 1;
+                    options.evidence.validation_passes = 1;
+                    options.evidence.review_approved = true;
+                    options.dry_run = dry_run;
+                    let error = mark_rule(&options)
+                        .expect_err("validation promotion must recheck its source evidence");
+                    assert!(
+                        error.message().contains(expected),
+                        "{state}/{trigger}: {error:?}"
+                    );
+                    assert!(!error.message().contains("PRIVATE_PROMOTION_SOURCE"));
+                }
+            }
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            assert_eq!(
+                connection
+                    .logical_table_digests()
+                    .map_err(|error| error.to_string())?,
+                before,
+                "{state}: refusal must preserve rule, counters, audit, jobs and generations"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rule_mark_promotion_rechecks_authority_after_preview() -> TestResult {
+        const SOURCE: &str = "A reviewed migration run supports the release procedure.";
+        let (directory, database, workspace_id) = rule_source_fixture()?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let sources = seed_rule_source_group(&connection, &workspace_id, 100, SOURCE)?;
+        let rule_id = seed_lifecycle_rule(&connection, &workspace_id, sources.clone())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let mut options =
+            lifecycle_mark_options(directory.path(), &database, &rule_id, "validation_passed");
+        options.evidence.helpful_outcomes = 1;
+        options.evidence.validation_passes = 1;
+        options.evidence.review_approved = true;
+        options.dry_run = true;
+        let preview = mark_rule(&options).map_err(|error| error.message())?;
+        assert_eq!(preview.rule.maturity, "validated");
+        assert!(!preview.persisted);
+
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection
+            .insert_memory_seal(
+                &sources[0],
+                &crate::models::memory_seal_commitment(SOURCE.as_bytes()),
+                "2026-05-24T00:05:00Z",
+            )
+            .map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        options.dry_run = false;
+        assert!(
+            mark_rule(&options)
+                .expect_err("preview is not lasting authority")
+                .message()
+                .contains("derived_source_memory_sealed")
+        );
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        connection
+            .mark_memory_seal_revealed(&sources[0], "2026-05-24T00:06:00Z")
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let applied = mark_rule(&options).map_err(|error| error.message())?;
+        assert!(applied.persisted);
+        assert_eq!(applied.rule.maturity, "validated");
+        assert_eq!(applied.rule.validation_passes, 1);
+        assert_eq!(applied.rule.positive_feedback_count, 0);
+        assert_eq!(applied.rule.source_memory_ids, sources);
+        Ok(())
+    }
+
+    #[test]
+    fn rule_mark_supersession_requires_current_replacement_and_rejects_cycles() -> TestResult {
+        let (directory, database, workspace_id) = rule_source_fixture()?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let first = seed_lifecycle_rule(&connection, &workspace_id, Vec::new())?;
+        let second = seed_lifecycle_rule(&connection, &workspace_id, Vec::new())?;
+        let third = seed_lifecycle_rule(&connection, &workspace_id, Vec::new())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let mut options =
+            lifecycle_mark_options(directory.path(), &database, &first, "outcome_helpful");
+        options.evidence.superseding_rule_id = Some(&second);
+        for dry_run in [true, false] {
+            options.dry_run = dry_run;
+            assert!(
+                mark_rule(&options)
+                    .expect_err("feedback must not secretly supersede a rule")
+                    .message()
+                    .contains("only valid for the supersede trigger")
+            );
+        }
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        connection.close().map_err(|error| error.to_string())?;
+        options.trigger = "supersede";
+        options.dry_run = false;
+        let forward = mark_rule(&options).map_err(|error| error.message())?;
+        assert_eq!(forward.rule.superseded_by.as_deref(), Some(second.as_str()));
+        assert_eq!(forward.rule.maturity, "superseded");
+
+        options.rule_id = &second;
+        options.evidence.superseding_rule_id = Some(&first);
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        for dry_run in [true, false] {
+            options.dry_run = dry_run;
+            assert!(
+                mark_rule(&options)
+                    .expect_err("A -> B -> A must not be admitted")
+                    .message()
+                    .contains("current, non-terminal rule")
+            );
+        }
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        connection.close().map_err(|error| error.to_string())?;
+
+        options.dry_run = false;
+        options.evidence.superseding_rule_id = Some(&third);
+        mark_rule(&options).map_err(|error| error.message())?;
+        options.rule_id = &first;
+        options.evidence.superseding_rule_id = Some(&second);
+        assert!(
+            mark_rule(&options).is_err(),
+            "an obsolete replacement is not current authority"
+        );
+        options.evidence.superseding_rule_id = Some(&third);
+        let retargeted = mark_rule(&options).map_err(|error| error.message())?;
+        assert_eq!(
+            retargeted.rule.superseded_by.as_deref(),
+            Some(third.as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rule_mark_ignored_update_and_late_audit_failure_leave_no_receipt_or_job() -> TestResult {
+        for ignored in [true, false] {
+            let (directory, database, workspace_id) = rule_source_fixture()?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let rule_id = seed_lifecycle_rule(&connection, &workspace_id, Vec::new())?;
+            let trigger = if ignored {
+                "CREATE TRIGGER ignore_rule_mark BEFORE UPDATE ON procedural_rules BEGIN SELECT RAISE(IGNORE); END"
+            } else {
+                "CREATE TRIGGER fail_rule_mark_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'mark audit refused'); END"
+            };
+            connection
+                .execute_raw(trigger)
+                .map_err(|error| error.to_string())?;
+            let before = connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?;
+            connection.close().map_err(|error| error.to_string())?;
+            let options =
+                lifecycle_mark_options(directory.path(), &database, &rule_id, "outcome_helpful");
+            let error =
+                mark_rule(&options).expect_err("failed lifecycle writes must not report success");
+            if ignored {
+                assert!(matches!(error, DomainError::NotFound { .. }));
+            } else {
+                assert!(matches!(error, DomainError::Storage { .. }));
+            }
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            assert_eq!(
+                connection
+                    .logical_table_digests()
+                    .map_err(|error| error.to_string())?,
+                before,
+                "failed update/audit must roll back counters, generation, receipt and index job"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn playbook_extract_withholds_sealed_and_review_held_sources() -> TestResult {
+        const PUBLIC: &str = "Always validate public release metadata before publishing.";
+        const SEALED: &str = "Always review WITHHELD_SEAL_DIRECTIVE before deployment.";
+        const HELD: &str = "Always review WITHHELD_REVIEW_DIRECTIVE before migration.";
+        let (directory, database, workspace_id) = rule_source_fixture()?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let public = seed_rule_source_group(&connection, &workspace_id, 100, PUBLIC)?;
+        let sealed = seed_rule_source_group(&connection, &workspace_id, 200, SEALED)?;
+        let held = seed_rule_source_group(&connection, &workspace_id, 300, HELD)?;
+        for (index, id) in sealed.iter().enumerate() {
+            connection
+                .insert_memory_seal(
+                    id,
+                    &crate::models::memory_seal_commitment(SEALED.as_bytes()),
+                    "2026-05-24T00:05:00Z",
+                )
+                .map_err(|error| error.to_string())?;
+            // Legacy successors have ordinary body text and no direct seal.
+            // Their closed original seal still controls source admission.
+            let successor = seed_rule_source_revision(&connection, id, 400 + index as u128)?;
+            assert!(
+                connection
+                    .get_memory_seal(&successor)
+                    .map_err(|error| error.to_string())?
+                    .is_none()
+            );
+        }
+        // Two public repetitions cannot borrow a third vote from a held row.
+        hold_rule_source(&connection, &workspace_id, &held[2], "memory", 1)?;
+        // A rule-target hold with a matching string is not memory authority.
+        hold_rule_source(&connection, &workspace_id, &public[0], "rule", 2)?;
+        let generation = connection
+            .get_workspace_generation(&workspace_id)
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+
+        let mut options = PlaybookExtractOptions {
+            workspace_path: directory.path(),
+            database_path: Some(&database),
+            since: None,
+            limit: 100,
+            dry_run: true,
+            actor: Some("test"),
+        };
+        let (preview, queries) =
+            crate::db::capture_query_sql_for_test(|| extract_playbook_candidates(&options));
+        let preview = preview.map_err(|error| error.message())?;
+        assert_eq!(
+            queries
+                .iter()
+                .filter(|sql| {
+                    sql.contains("LEFT JOIN memory_seals AS root_seal")
+                        && sql.contains("WHERE candidate.id IN (")
+                })
+                .count(),
+            1,
+            "a bounded source window must not issue one seal read per memory"
+        );
+        assert_eq!(
+            queries
+                .iter()
+                .filter(|sql| sql.contains("SELECT DISTINCT target_id FROM feedback_quarantine"))
+                .count(),
+            1,
+            "review admission must query the complete source window once"
+        );
+        assert_eq!(preview.scanned_memory_count, 9);
+        assert_eq!(preview.candidate_count, 1);
+        assert_eq!(preview.candidates[0].proposed_content, PUBLIC);
+        let mut preview_sources = preview.candidates[0].source_memory_ids.clone();
+        preview_sources.sort();
+        let mut public_sources = public;
+        public_sources.sort();
+        assert_eq!(preview_sources, public_sources);
+        assert!(!preview.data_json().contains("WITHHELD_"));
+        assert!(!preview.data_json().contains("PRIVATE_REVIEW_REASON"));
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        assert_eq!(
+            connection
+                .get_workspace_generation(&workspace_id)
+                .map_err(|error| error.to_string())?,
+            generation
+        );
+        assert!(
+            connection
+                .list_audit_entries(Some(&workspace_id), None)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        assert!(
+            connection
+                .list_curation_candidates(&workspace_id, None, None, None)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        connection.close().map_err(|error| error.to_string())?;
+
+        options.dry_run = false;
+        let applied = extract_playbook_candidates(&options).map_err(|error| error.message())?;
+        assert_eq!(applied.persisted_count, 1);
+        assert!(!applied.data_json().contains("WITHHELD_"));
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let audits = connection
+            .list_audit_entries(Some(&workspace_id), None)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(audits.len(), 1);
+        assert!(!format!("{audits:?}").contains("WITHHELD_"));
+        for id in &sealed {
+            assert_eq!(
+                connection
+                    .get_memory(id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("missing source")?
+                    .content,
+                SEALED
+            );
+            assert!(
+                connection
+                    .mark_memory_seal_revealed(id, "2026-05-24T00:06:00Z")
+                    .map_err(|error| error.to_string())?
+            );
+        }
+        connection
+            .execute_raw(
+                "UPDATE feedback_quarantine SET status = 'rejected' WHERE target_type = 'memory'",
+            )
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let released = extract_playbook_candidates(&options).map_err(|error| error.message())?;
+        assert_eq!(released.candidate_count, 3);
+        assert_eq!(released.duplicate_count, 1);
+        assert_eq!(released.persisted_count, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn playbook_extract_authority_failure_and_late_write_failure_leave_no_prefix() -> TestResult {
+        for unavailable in [true, false] {
+            let (directory, database, workspace_id) = rule_source_fixture()?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            seed_rule_source_group(
+                &connection,
+                &workspace_id,
+                100,
+                "Always audit deployment metadata.",
+            )?;
+            seed_rule_source_group(
+                &connection,
+                &workspace_id,
+                200,
+                "Never bypass migration verification.",
+            )?;
+            if unavailable {
+                connection
+                    .execute_raw("ALTER TABLE memory_seals RENAME TO unavailable_memory_seals")
+                    .map_err(|error| error.to_string())?;
+            } else {
+                connection.execute_raw("CREATE TRIGGER fail_later_playbook_candidate BEFORE INSERT ON curation_candidates WHEN NEW.proposed_content = 'Never bypass migration verification.' BEGIN SELECT RAISE(ABORT, 'later playbook candidate refused'); END").map_err(|error| error.to_string())?;
+            }
+            connection.close().map_err(|error| error.to_string())?;
+            let error = extract_playbook_candidates(&PlaybookExtractOptions {
+                workspace_path: directory.path(),
+                database_path: Some(&database),
+                since: None,
+                limit: 100,
+                dry_run: false,
+                actor: Some("test"),
+            })
+            .expect_err("authority or later storage failure must refuse the proposal batch");
+            assert!(matches!(error, DomainError::Storage { .. }));
+            if unavailable {
+                assert!(
+                    error
+                        .message()
+                        .contains("derived_source_memory_authority_unavailable")
+                );
+            }
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            assert!(
+                connection
+                    .list_curation_candidates(&workspace_id, None, None, None)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            );
+            assert!(
+                connection
+                    .list_audit_entries(Some(&workspace_id), None)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            );
+            connection.close().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rule_add_and_update_refuse_withdrawn_evidence_without_mutation() -> TestResult {
+        const SOURCE: &str = "Always review WITHHELD_EVIDENCE before deployment.";
+        for sealed in [true, false] {
+            let (directory, database, workspace_id) = rule_source_fixture()?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let mut sources = seed_rule_source_group(&connection, &workspace_id, 100, SOURCE)?;
+            let seal_root = sources[0].clone();
+            if sealed {
+                sources[0] = seed_rule_source_revision(&connection, &seal_root, 200)?;
+                sources.sort();
+            }
+            let rule_id = RuleId::now().to_string();
+            connection
+                .insert_procedural_rule(
+                    &rule_id,
+                    &CreateProceduralRuleInput {
+                        workspace_id: workspace_id.clone(),
+                        content: "Run the verified release procedure.".to_owned(),
+                        confidence: 0.75,
+                        utility: 0.7,
+                        importance: 0.8,
+                        trust_class: "agent_assertion".to_owned(),
+                        scope: "workspace".to_owned(),
+                        scope_pattern: None,
+                        maturity: "candidate".to_owned(),
+                        protected: false,
+                        source_memory_ids: sources.clone(),
+                        tags: Vec::new(),
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            if sealed {
+                connection
+                    .insert_memory_seal(
+                        &seal_root,
+                        &crate::models::memory_seal_commitment(SOURCE.as_bytes()),
+                        "2026-05-24T00:05:00Z",
+                    )
+                    .map_err(|error| error.to_string())?;
+            } else {
+                hold_rule_source(&connection, &workspace_id, &sources[0], "memory", 1)?;
+            }
+            let before = connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?;
+            connection.close().map_err(|error| error.to_string())?;
+            let expected_code = if sealed {
+                "derived_source_memory_sealed"
+            } else {
+                "derived_source_memory_review_pending"
+            };
+            let error = add_rule(&RuleAddOptions {
+                workspace_path: directory.path(),
+                database_path: Some(&database),
+                content: "Run a new release procedure.",
+                scope: "workspace",
+                scope_pattern: None,
+                maturity: "candidate",
+                confidence: None,
+                utility: 0.5,
+                importance: 0.5,
+                trust_class: "agent_assertion",
+                protected: false,
+                tags: &[],
+                source_memory_ids: &sources,
+                dry_run: false,
+                actor: Some("test"),
+            })
+            .expect_err("withdrawn evidence cannot support a new rule");
+            assert!(error.message().contains(expected_code));
+            assert!(!error.message().contains("WITHHELD_EVIDENCE"));
+
+            for dry_run in [true, false] {
+                for operation in ["reattach", "rewrite", "rescope"] {
+                    let error = update_rule(&RuleUpdateOptions {
+                        workspace_path: directory.path(),
+                        database_path: Some(&database),
+                        rule_id: &rule_id,
+                        content: (operation == "rewrite")
+                            .then_some("Run a revised release procedure."),
+                        scope: (operation == "rescope").then_some("global"),
+                        scope_pattern: None,
+                        clear_scope_pattern: false,
+                        trust_class: None,
+                        confidence: None,
+                        utility: None,
+                        importance: None,
+                        protected: None,
+                        tags: None,
+                        clear_tags: false,
+                        source_memory_ids: (operation == "reattach").then_some(sources.as_slice()),
+                        clear_source_memory_ids: false,
+                        dry_run,
+                        actor: Some("test"),
+                    })
+                    .expect_err(
+                        "new derivation must recheck retained as well as supplied evidence",
+                    );
+                    assert!(
+                        error.message().contains(expected_code),
+                        "{operation}: {error:?}"
+                    );
+                    assert!(!error.message().contains("WITHHELD_EVIDENCE"));
+                }
+            }
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            assert_eq!(
+                connection
+                    .logical_table_digests()
+                    .map_err(|error| error.to_string())?,
+                before,
+                "refusal must preserve rules, evidence, audits, jobs and generations"
+            );
+            connection.close().map_err(|error| error.to_string())?;
+
+            // An already-applied rule remains independent of later source
+            // withdrawal when an edit does not create a new derivation.
+            let metadata = update_rule(&RuleUpdateOptions {
+                workspace_path: directory.path(),
+                database_path: Some(&database),
+                rule_id: &rule_id,
+                content: None,
+                scope: None,
+                scope_pattern: None,
+                clear_scope_pattern: false,
+                trust_class: None,
+                confidence: None,
+                utility: Some(0.6),
+                importance: None,
+                protected: None,
+                tags: None,
+                clear_tags: false,
+                source_memory_ids: None,
+                clear_source_memory_ids: false,
+                dry_run: false,
+                actor: Some("test"),
+            })
+            .map_err(|error| error.message())?;
+            assert!(metadata.persisted);
+            assert_eq!(metadata.rule.content, "Run the verified release procedure.");
+            assert_eq!(metadata.rule.source_memory_ids, sources);
+        }
+        Ok(())
     }
 
     #[test]
@@ -5941,6 +6979,603 @@ mod tests {
             .ok_or_else(|| "expected one imported rule".to_owned())
     }
 
+    fn portable_document_for_contents(
+        workspace_id: &str,
+        contents: &[&str],
+    ) -> PlaybookPortableDocument {
+        let mut document = human_explicit_portable_document(workspace_id);
+        let template = document.rules[0].clone();
+        document.rules = contents
+            .iter()
+            .map(|content| PlaybookPortableRule {
+                source_rule_id: Some(RuleId::now().to_string()),
+                content: (*content).to_owned(),
+                trust_class: TrustClass::AgentValidated.as_str().to_owned(),
+                ..template.clone()
+            })
+            .collect();
+        document.rule_count = document.rules.len();
+        document
+    }
+
+    #[test]
+    fn playbook_import_preview_and_apply_reject_invalid_later_rule_without_writes() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let (workspace_path, database_path, workspace_id) = playbook_auth_workspace(&temp)?;
+        let document = portable_document_for_contents(
+            &workspace_id,
+            &["Run cargo fmt before publishing.", "   "],
+        );
+        let source_path = workspace_path.join("invalid-playbook.json");
+        fs::write(
+            &source_path,
+            serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let connection = open_existing_database(&database_path).map_err(|error| error.message())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        for dry_run in [true, false] {
+            let result = import_playbook(&PlaybookImportOptions {
+                workspace_path: &workspace_path,
+                database_path: Some(&database_path),
+                source_path: &source_path,
+                dry_run,
+                actor: Some("test"),
+            });
+            ensure(
+                matches!(result, Err(DomainError::Import { .. })),
+                "preview and apply must both reject an invalid later rule",
+            )?;
+            ensure(
+                connection
+                    .logical_table_digests()
+                    .map_err(|error| error.to_string())?
+                    == before,
+                "validation failure must preserve all rules, audit rows and queued work",
+            )?;
+        }
+        ensure(
+            !workspace_path
+                .join(".ee")
+                .join(crate::core::index::DEFAULT_INDEX_SUBDIR)
+                .exists(),
+            "validation must not start an index publication",
+        )
+    }
+
+    #[test]
+    fn playbook_import_registers_missing_workspace_only_for_valid_applied_batch() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace_path = temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let database_path = workspace_path.join("ee.db");
+        let workspace_id = stable_workspace_id(&workspace_path);
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let document = portable_document_for_contents(
+            &workspace_id,
+            &[
+                "Run cargo fmt before publishing.",
+                "Run cargo test before publishing.",
+            ],
+        );
+        let source_path = workspace_path.join("playbook-preview.json");
+        fs::write(
+            &source_path,
+            serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        let preview = import_playbook(&PlaybookImportOptions {
+            workspace_path: &workspace_path,
+            database_path: Some(&database_path),
+            source_path: &source_path,
+            dry_run: true,
+            actor: Some("test"),
+        })
+        .map_err(|error| error.message())?;
+        ensure(
+            preview.imported_count == 2 && !preview.durable_mutation,
+            "preview must admit valid rules without registering a workspace",
+        )?;
+        ensure(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?
+                == before,
+            "preview must leave the unbound destination unchanged",
+        )?;
+
+        let empty_document = portable_document_for_contents(&workspace_id, &[]);
+        let empty = run_playbook_import(&workspace_path, &database_path, &empty_document)?;
+        ensure(
+            empty.imported_count == 0 && !empty.durable_mutation,
+            "an empty write plan must not register a workspace",
+        )?;
+        ensure(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?
+                == before,
+            "an empty import must leave the unbound destination unchanged",
+        )?;
+
+        let mut invalid_document = document.clone();
+        invalid_document.rules[1].scope = RuleScope::Directory.as_str().to_owned();
+        invalid_document.rules[1].scope_pattern = None;
+        ensure(
+            run_playbook_import(&workspace_path, &database_path, &invalid_document).is_err(),
+            "an invalid later rule must reject before workspace registration",
+        )?;
+        ensure(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?
+                == before,
+            "invalid input must not leave a workspace or committed prefix",
+        )?;
+
+        let report = run_playbook_import(&workspace_path, &database_path, &document)?;
+        ensure(
+            report.imported_count == 2
+                && report.durable_mutation
+                && report.workspace_id == workspace_id,
+            "a valid applied batch must register and import into its destination",
+        )?;
+        let workspaces = connection
+            .list_workspaces()
+            .map_err(|error| error.to_string())?;
+        let rules = connection
+            .list_procedural_rules(&workspace_id, None, None, true)
+            .map_err(|error| error.to_string())?;
+        ensure(
+            workspaces.len() == 1 && workspaces[0].id == workspace_id && rules.len() == 2,
+            "the registered workspace and complete batch must commit together",
+        )
+    }
+
+    #[test]
+    fn playbook_import_rolls_back_completed_prefix_on_later_storage_failure() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace_path = temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let database_path = workspace_path.join("ee.db");
+        let workspace_id = stable_workspace_id(&workspace_path);
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let document = portable_document_for_contents(
+            &workspace_id,
+            &[
+                "Run cargo fmt before publishing.",
+                "Run cargo test before publishing.",
+            ],
+        );
+        let mut prepared = PreparedRuleRead {
+            workspace_id,
+            workspace_path: workspace_path.clone(),
+            database_path: database_path.clone(),
+        };
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let result = connection.with_transaction_error(|| {
+            let mut plan = prepare_playbook_import_candidates(
+                &connection,
+                &document,
+                &PlaybookAuthState::Authenticated,
+                &prepared,
+                "test",
+            )
+            .map_err(PlaybookImportError::Invalid)?;
+            // A real primary-key violation after the first rule, its tags,
+            // audit and durable index job have all been inserted.
+            plan.rules[1].1.rule_id = plan.rules[0].1.rule_id;
+            persist_playbook_import_plan(&connection, &mut prepared, &workspace_path, plan)
+        });
+        ensure(result.is_err(), "the second insert must fail")?;
+        connection.close().map_err(|error| error.to_string())?;
+        let reopened = open_existing_database(&database_path).map_err(|error| error.message())?;
+        ensure(
+            reopened
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?
+                == before,
+            "reopening must see no workspace, rules, junctions, audits or jobs from the failed batch",
+        )?;
+        ensure(
+            !workspace_path
+                .join(".ee")
+                .join(crate::core::index::DEFAULT_INDEX_SUBDIR)
+                .exists(),
+            "a rolled-back import must never publish derived state",
+        )
+    }
+
+    #[test]
+    fn playbook_import_deduplicates_beyond_the_display_page() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let (workspace_path, database_path, workspace_id) = playbook_auth_workspace(&temp)?;
+        let connection = open_existing_database(&database_path).map_err(|error| error.message())?;
+        let retained = "zzzz retained release rule beyond the first display page";
+        connection
+            .with_transaction(|| {
+                for index in 0..=MAX_RULE_LIST_LIMIT {
+                    connection.insert_procedural_rule(
+                        &RuleId::now().to_string(),
+                        &CreateProceduralRuleInput {
+                            workspace_id: workspace_id.clone(),
+                            content: if index == MAX_RULE_LIST_LIMIT {
+                                retained.to_owned()
+                            } else {
+                                format!("Existing release rule {index:04}")
+                            },
+                            confidence: 0.8,
+                            utility: 0.5,
+                            importance: 0.6,
+                            trust_class: TrustClass::AgentValidated.as_str().to_owned(),
+                            scope: RuleScope::Workspace.as_str().to_owned(),
+                            scope_pattern: None,
+                            maturity: RuleMaturity::Candidate.as_str().to_owned(),
+                            protected: false,
+                            source_memory_ids: Vec::new(),
+                            tags: Vec::new(),
+                        },
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let document = portable_document_for_contents(&workspace_id, &[retained]);
+        let report = run_playbook_import(&workspace_path, &database_path, &document)?;
+        ensure(
+            report.duplicate_count == 1 && report.imported_count == 0 && !report.durable_mutation,
+            "a rule beyond the first 1,000 rows must remain a duplicate",
+        )?;
+        ensure(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?
+                == before,
+            "duplicate-only imports must leave the complete destination unchanged",
+        )
+    }
+
+    #[test]
+    fn playbook_import_batch_is_searchable_and_duplicate_retry_is_read_only() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let (workspace_path, database_path, workspace_id) = playbook_auth_workspace(&temp)?;
+        let document = portable_document_for_contents(
+            &workspace_id,
+            &[
+                "Batchpublication run cargo fmt before release.",
+                "Batchpublication run cargo test before release.",
+                "Batchpublication inspect the version before release.",
+                "Batchpublication run cargo fmt before release.",
+            ],
+        );
+        let report = run_playbook_import(&workspace_path, &database_path, &document)?;
+        ensure(
+            report.imported_count == 3 && report.duplicate_count == 1,
+            "batch decisions",
+        )?;
+        ensure(
+            report.degraded.is_empty(),
+            "a healthy batch must publish without a degradation",
+        )?;
+        let connection = open_existing_database(&database_path).map_err(|error| error.message())?;
+        let jobs = connection
+            .list_search_index_jobs(&workspace_id, None)
+            .map_err(|error| error.to_string())?;
+        ensure(
+            jobs.len() == 3 && jobs.iter().all(|job| job.status == "completed"),
+            "every imported rule must have completed durable publication work",
+        )?;
+        let status =
+            crate::core::index::get_index_status(&crate::core::index::IndexStatusOptions {
+                workspace_path: workspace_path.clone(),
+                database_path: Some(database_path.clone()),
+                index_dir: None,
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        ensure(
+            status.health == crate::core::index::IndexHealth::Ready
+                && status.db_generation.is_some()
+                && status.db_generation == status.index_generation,
+            "one final publication must cover the complete committed batch",
+        )?;
+        let search = crate::core::search::run_search_with_filters(
+            &crate::core::search::SearchOptions {
+                workspace_path: workspace_path.clone(),
+                database_path: Some(database_path.clone()),
+                index_dir: None,
+                query: "Batchpublication".to_owned(),
+                limit: 10,
+                speed: crate::search::SpeedMode::Instant,
+                explain: false,
+                as_of: None,
+                include_tombstoned: false,
+                include_expired: false,
+                include_future: false,
+                include_stale: false,
+                relevance_floor: Some(0.0),
+                dedup_mode: crate::core::search::SearchDedupMode::DocId,
+                source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
+                strict_source_mode: true,
+                memory_scope: crate::models::MemoryScope::Workspace,
+                no_global: false,
+                strict_scope: false,
+            },
+            None,
+            &[],
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        for decision in &report.decisions {
+            if let Some(id) = &decision.imported_rule_id {
+                ensure(
+                    search.results.iter().any(|hit| &hit.doc_id == id),
+                    "immediate search must include every imported native rule",
+                )?;
+                ensure(
+                    decision.audit_id.is_some() && decision.index_job_id.is_some(),
+                    "every imported rule must retain its audit and queue receipt",
+                )?;
+            }
+        }
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let retried = run_playbook_import(&workspace_path, &database_path, &document)?;
+        ensure(
+            retried.imported_count == 0 && retried.duplicate_count == document.rules.len(),
+            "retrying the batch must not create duplicate rules",
+        )?;
+        ensure(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?
+                == before,
+            "a duplicate-only retry must not publish or append audit/queue rows",
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn playbook_import_preserves_publication_failure_and_retryable_batch() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let (workspace_path, database_path, workspace_id) = playbook_auth_workspace(&temp)?;
+        fs::create_dir_all(workspace_path.join(".ee")).map_err(|error| error.to_string())?;
+        let index_dir = workspace_path
+            .join(".ee")
+            .join(crate::core::index::DEFAULT_INDEX_SUBDIR);
+        let blocked_target = workspace_path.join(".ee").join("blocked-index");
+        fs::create_dir(&blocked_target).map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(&blocked_target, &index_dir)
+            .map_err(|error| error.to_string())?;
+        let document = portable_document_for_contents(
+            &workspace_id,
+            &[
+                "Keep first publication rule durable.",
+                "Keep second publication rule durable.",
+            ],
+        );
+        let report = run_playbook_import(&workspace_path, &database_path, &document)?;
+        ensure(
+            report.imported_count == 2 && report.durable_mutation,
+            "publication failure must not revoke committed rules",
+        )?;
+        let expected_repair = rule_index_repair_command(&workspace_path, Some(&database_path));
+        ensure(
+            report.degraded.iter().any(|entry| {
+                entry.code == "rule_index_publish_failed" && entry.repair == expected_repair
+            }),
+            "the import must expose the shared publisher's failure and exact-source repair",
+        )?;
+        ensure(
+            report.decisions.iter().all(|decision| {
+                decision
+                    .issue_codes
+                    .iter()
+                    .any(|code| code == "rule_index_publish_failed")
+            }),
+            "every imported rule must report incomplete publication",
+        )?;
+        let json: serde_json::Value =
+            serde_json::from_str(&report.data_json()).map_err(|error| error.to_string())?;
+        ensure(
+            json["degraded"].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|entry| entry["code"] == "rule_index_publish_failed")
+            }),
+            "JSON must not discard publication warnings",
+        )?;
+        let human = report.human_summary();
+        ensure(
+            human.contains("rule_index_publish_failed") && human.contains(&expected_repair),
+            "human output must carry the same warning and repair",
+        )?;
+        let connection = open_existing_database(&database_path).map_err(|error| error.message())?;
+        let rules = connection
+            .list_procedural_rules(&workspace_id, None, None, true)
+            .map_err(|error| error.to_string())?;
+        let jobs = connection
+            .list_search_index_jobs(&workspace_id, None)
+            .map_err(|error| error.to_string())?;
+        ensure(
+            rules.len() == 2 && jobs.len() == 2,
+            "rules and jobs remain durable",
+        )?;
+        ensure(
+            jobs.iter()
+                .all(|job| matches!(job.status.as_str(), "pending" | "failed")),
+            "the complete batch must remain retryable",
+        )
+    }
+
+    #[test]
+    fn playbook_import_normalizes_trust_before_authentication_caps() -> TestResult {
+        let aliases = [
+            ("human_explicit", TrustClass::HumanExplicit),
+            ("HUMAN_EXPLICIT", TrustClass::HumanExplicit),
+            ("human-explicit", TrustClass::HumanExplicit),
+            ("humanExplicit", TrustClass::HumanExplicit),
+            (" HumanExplicit ", TrustClass::HumanExplicit),
+            ("peer_human_attested", TrustClass::PeerHumanAttested),
+            ("PEER_HUMAN_ATTESTED", TrustClass::PeerHumanAttested),
+            ("peer-human-attested", TrustClass::PeerHumanAttested),
+            ("peerHumanAttested", TrustClass::PeerHumanAttested),
+            (" PeerHumanAttested ", TrustClass::PeerHumanAttested),
+            (" agentValidated ", TrustClass::AgentValidated),
+            ("AgentAssertion", TrustClass::AgentAssertion),
+            ("CASS_EVIDENCE", TrustClass::CassEvidence),
+            ("legacy-import", TrustClass::LegacyImport),
+        ];
+        for authenticated in [false, true] {
+            let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let (workspace_path, database_path, workspace_id) = playbook_auth_workspace(&tempdir)?;
+            let mut document = human_explicit_portable_document(&workspace_id);
+            let template = document.rules[0].clone();
+            document.rules = aliases
+                .iter()
+                .enumerate()
+                .map(|(index, (alias, _))| PlaybookPortableRule {
+                    source_rule_id: Some(RuleId::now().to_string()),
+                    content: format!("Trust alias {index}: run cargo fmt before release."),
+                    trust_class: (*alias).to_owned(),
+                    ..template.clone()
+                })
+                .collect();
+            document.rule_count = document.rules.len();
+            if authenticated {
+                authenticate_playbook_document(&mut document, &workspace_path, &workspace_id)?;
+            }
+
+            let report = run_playbook_import(&workspace_path, &database_path, &document)?;
+            ensure(
+                report.imported_count == aliases.len(),
+                "every recognized trust alias must import at its permitted trust class",
+            )?;
+            let connection =
+                open_existing_database(&database_path).map_err(|error| error.message())?;
+            let mut expected_downgrades = 0;
+            for (index, (alias, declared)) in aliases.iter().enumerate() {
+                let peer_cap = *declared == TrustClass::PeerHumanAttested;
+                let human_cap = *declared == TrustClass::HumanExplicit && !authenticated;
+                let expected = if peer_cap || human_cap {
+                    expected_downgrades += 1;
+                    TrustClass::AgentValidated
+                } else {
+                    *declared
+                };
+                let decision = &report.decisions[index];
+                let rule_id = decision
+                    .imported_rule_id
+                    .as_deref()
+                    .ok_or("expected an imported rule id for each alias")?;
+                let stored = connection
+                    .get_procedural_rule(rule_id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("expected the imported rule to be persisted")?;
+                ensure(
+                    stored.trust_class == expected.as_str(),
+                    format!(
+                        "wrong stored trust for alias {alias:?}, authenticated={authenticated}"
+                    ),
+                )?;
+                ensure(
+                    decision
+                        .issue_codes
+                        .iter()
+                        .any(|code| code == "playbook_peer_human_attested_capped")
+                        == peer_cap,
+                    "peer attestation aliases must consistently report their trust cap",
+                )?;
+                ensure(
+                    decision
+                        .issue_codes
+                        .iter()
+                        .any(|code| code == "playbook_trust_capped_unauthenticated")
+                        == human_cap,
+                    "human trust aliases must follow the verified authentication result",
+                )?;
+            }
+            ensure(
+                report.downgraded_count == expected_downgrades,
+                "canonicalizing a trust alias must not count as a trust downgrade",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn playbook_import_rejects_invalid_trust_before_duplicate_short_circuit() -> TestResult {
+        let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let (workspace_path, database_path, workspace_id) = playbook_auth_workspace(&tempdir)?;
+        let connection = open_existing_database(&database_path).map_err(|error| error.message())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let source_path = workspace_path.join("invalid-trust-playbook.json");
+        for invalid_class in ["", "human explicit", "human_explicit_admin"] {
+            let mut document = portable_document_for_contents(
+                &workspace_id,
+                &[
+                    "Run cargo fmt before publishing.",
+                    "Run cargo fmt before publishing.",
+                ],
+            );
+            document.rules[1].trust_class = invalid_class.to_owned();
+            fs::write(
+                &source_path,
+                serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            for dry_run in [true, false] {
+                let error = import_playbook(&PlaybookImportOptions {
+                    workspace_path: &workspace_path,
+                    database_path: Some(&database_path),
+                    source_path: &source_path,
+                    dry_run,
+                    actor: Some("test"),
+                })
+                .err()
+                .ok_or("malformed trust on a duplicate must fail the whole import")?;
+                ensure(
+                    matches!(&error, DomainError::Import { .. })
+                        && error.message().contains("invalid trust class"),
+                    "preview and apply must report malformed trust as an import error",
+                )?;
+                ensure(
+                    connection
+                        .logical_table_digests()
+                        .map_err(|error| error.to_string())?
+                        == before,
+                    "malformed duplicate trust must not persist rules, audit rows or queued work",
+                )?;
+            }
+        }
+        ensure(
+            !workspace_path
+                .join(".ee")
+                .join(crate::core::index::DEFAULT_INDEX_SUBDIR)
+                .exists(),
+            "invalid trust must not start an index publication",
+        )
+    }
+
     #[test]
     fn playbook_import_caps_unauthenticated_human_explicit() -> TestResult {
         let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -6309,6 +7944,7 @@ mod tests {
                 source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
                 strict_source_mode: true,
                 memory_scope: crate::models::MemoryScope::Workspace,
+                no_global: false,
                 strict_scope: false,
             },
             None,
@@ -6340,6 +7976,223 @@ mod tests {
                 .any(|entry| entry.code == "search_index_stale"),
             "no stale advisory after rule add",
         )
+    }
+
+    #[test]
+    fn rule_and_playbook_publish_to_selected_store_without_changing_workspace_index() -> TestResult
+    {
+        for store_marker in [".ee", ".ee-campaign"] {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = temp.path().join("workspace");
+            fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+            let create_rule = |database_path: Option<&Path>, content: &str| {
+                add_rule(&RuleAddOptions {
+                    workspace_path: &workspace,
+                    database_path,
+                    content,
+                    scope: "workspace",
+                    scope_pattern: None,
+                    maturity: "candidate",
+                    confidence: None,
+                    utility: 0.5,
+                    importance: 0.5,
+                    trust_class: "human_explicit",
+                    protected: false,
+                    tags: &[],
+                    source_memory_ids: &[],
+                    dry_run: false,
+                    actor: None,
+                })
+                .map_err(|error| error.message())
+            };
+            let original = create_rule(None, "Defaultstoreguard preserve the workspace rule.")?;
+            ensure(
+                original.index_status == "indexed",
+                "default rule is indexed",
+            )?;
+            let workspace_index = workspace.join(".ee/index");
+            let before = index_files(&workspace_index)?;
+            ensure(!before.is_empty(), "default index was published")?;
+            let store_dir = temp.path().join("alternate").join(store_marker);
+            let database = store_dir.join("ee.db");
+            let added = create_rule(
+                Some(&database),
+                "Storeisolation keep direct rules searchable.",
+            )?;
+            ensure(
+                added.persisted && added.index_status == "indexed" && added.degraded.is_empty(),
+                "selected store rule must be durably indexed",
+            )?;
+
+            let assert_searchable = |expected_ids: &[String]| -> TestResult {
+                let status =
+                    crate::core::index::get_index_status(&crate::core::index::IndexStatusOptions {
+                        workspace_path: workspace.clone(),
+                        database_path: Some(database.clone()),
+                        index_dir: None,
+                    })
+                    .map_err(|error| error.to_string())?;
+                ensure(
+                    status.health == crate::core::index::IndexHealth::Ready
+                        && status.db_generation.is_some()
+                        && status.db_generation == status.index_generation,
+                    "selected store index covers the committed generation",
+                )?;
+                let search = crate::core::search::run_search_with_filters(
+                    &crate::core::search::SearchOptions {
+                        workspace_path: workspace.clone(),
+                        database_path: Some(database.clone()),
+                        index_dir: None,
+                        query: "Storeisolation".to_owned(),
+                        limit: 10,
+                        speed: crate::search::SpeedMode::Instant,
+                        explain: false,
+                        as_of: None,
+                        include_tombstoned: false,
+                        include_expired: false,
+                        include_future: false,
+                        include_stale: false,
+                        relevance_floor: Some(0.0),
+                        dedup_mode: crate::core::search::SearchDedupMode::DocId,
+                        source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
+                        strict_source_mode: true,
+                        memory_scope: crate::models::MemoryScope::Workspace,
+                        no_global: false,
+                        strict_scope: false,
+                    },
+                    None,
+                    &[],
+                )
+                .map_err(|error| format!("selected store search: {error:?}"))?;
+                ensure(
+                    search
+                        .results
+                        .iter()
+                        .map(|hit| &hit.doc_id)
+                        .collect::<BTreeSet<_>>()
+                        == expected_ids.iter().collect::<BTreeSet<_>>(),
+                    "immediate search returns exactly the selected store rules",
+                )?;
+                ensure(
+                    index_files(&workspace_index)? == before,
+                    "selected store mutation must leave every default index file unchanged",
+                )
+            };
+            assert_searchable(std::slice::from_ref(&added.rule_id))?;
+            let document = portable_document_for_contents(
+                &added.workspace_id,
+                &[
+                    "Storeisolation run cargo fmt before release.",
+                    "Storeisolation run cargo test before release.",
+                ],
+            );
+            let imported = run_playbook_import(&workspace, &database, &document)?;
+            ensure(
+                imported.imported_count == 2 && imported.degraded.is_empty(),
+                "selected store playbook batch publishes successfully",
+            )?;
+            let mut expected_ids = vec![added.rule_id];
+            expected_ids.extend(
+                imported
+                    .decisions
+                    .iter()
+                    .filter_map(|decision| decision.imported_rule_id.clone()),
+            );
+            assert_searchable(&expected_ids)?;
+            ensure(
+                store_dir.join("index").is_dir(),
+                "index is beside the selected database",
+            )?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let jobs = connection
+                .list_search_index_jobs(&added.workspace_id, None)
+                .map_err(|error| error.to_string())?;
+            ensure(
+                jobs.len() == 3 && jobs.iter().all(|job| job.status == "completed"),
+                "direct and imported rules have completed durable publication jobs",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rule_and_playbook_selected_store_failure_keeps_publication_retryable() -> TestResult {
+        for store_marker in [".ee", ".ee-campaign"] {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = temp.path().join("workspace with spaces");
+            fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+            let workspace = workspace
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            let store_dir = temp.path().join("alternate store").join(store_marker);
+            fs::create_dir_all(&store_dir).map_err(|error| error.to_string())?;
+            let database = store_dir.join("ee.db");
+            let blocker = temp.path().join("index-blocker");
+            fs::create_dir(&blocker).map_err(|error| error.to_string())?;
+            std::os::unix::fs::symlink(&blocker, store_dir.join("index"))
+                .map_err(|error| error.to_string())?;
+
+            let added = add_rule(&RuleAddOptions {
+                workspace_path: &workspace,
+                database_path: Some(&database),
+                content: "Selected store rule must survive publication failure.",
+                scope: "workspace",
+                scope_pattern: None,
+                maturity: "candidate",
+                confidence: None,
+                utility: 0.5,
+                importance: 0.5,
+                trust_class: "human_explicit",
+                protected: false,
+                tags: &[],
+                source_memory_ids: &[],
+                dry_run: false,
+                actor: None,
+            })
+            .map_err(|error| error.message())?;
+            let repair = rule_index_repair_command(&workspace, Some(&database));
+            ensure(
+                added.persisted && added.index_status == "queued",
+                "selected store rule remains durable and truthfully queued",
+            )?;
+            ensure(
+                added.degraded.iter().any(|entry| {
+                    entry.code == "rule_index_publish_failed" && entry.repair == repair
+                }),
+                "selected store rule failure includes the exact database repair",
+            )?;
+            let document = portable_document_for_contents(
+                &added.workspace_id,
+                &["Selected store playbook rule must survive publication failure."],
+            );
+            let imported = run_playbook_import(&workspace, &database, &document)?;
+            ensure(
+                imported.imported_count == 1
+                    && imported.degraded.iter().any(|entry| {
+                        entry.code == "rule_index_publish_failed" && entry.repair == repair
+                    }),
+                "selected store playbook failure preserves the durable rule and repair",
+            )?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let jobs = connection
+                .list_search_index_jobs(&added.workspace_id, None)
+                .map_err(|error| error.to_string())?;
+            ensure(
+                jobs.len() == 2
+                    && jobs
+                        .iter()
+                        .all(|job| matches!(job.status.as_str(), "pending" | "failed")),
+                "all selected store publication jobs remain retryable",
+            )?;
+            ensure(
+                !workspace.join(".ee/index").exists(),
+                "failed selected store publication never creates an unrelated workspace index",
+            )?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -6481,6 +8334,7 @@ mod tests {
                     source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
                     strict_source_mode: true,
                     memory_scope: crate::models::MemoryScope::Workspace,
+                    no_global: false,
                     strict_scope: false,
                 },
                 None,
@@ -6644,25 +8498,11 @@ mod tests {
     }
 
     #[test]
-    fn rule_update_cannot_preserve_peer_attestation_on_locally_changed_content() -> TestResult {
-        let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let workspace_path =
-            resolve_workspace_path(tempdir.path(), false).map_err(|error| error.message())?;
-        let database_path = workspace_path.join("ee.db");
-        let workspace_id = stable_workspace_id(&workspace_path);
+    fn rule_update_cannot_preserve_peer_attestation_on_locally_changed_semantics() -> TestResult {
+        let (tempdir, database_path, workspace_id) = rule_source_fixture()?;
         let rule_id = "rule_01234567890123456789054321";
         let connection =
             DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
-        connection.migrate().map_err(|error| error.to_string())?;
-        connection
-            .insert_workspace(
-                &workspace_id,
-                &CreateWorkspaceInput {
-                    path: workspace_path.display().to_string(),
-                    name: Some("peer-attested-rule-update".to_owned()),
-                },
-            )
-            .map_err(|error| error.to_string())?;
         connection
             .insert_procedural_rule(
                 rule_id,
@@ -6673,8 +8513,8 @@ mod tests {
                     utility: 0.7,
                     importance: 0.8,
                     trust_class: TrustClass::PeerHumanAttested.as_str().to_owned(),
-                    scope: "workspace".to_owned(),
-                    scope_pattern: None,
+                    scope: "directory".to_owned(),
+                    scope_pattern: Some("src".to_owned()),
                     maturity: "candidate".to_owned(),
                     protected: false,
                     source_memory_ids: Vec::new(),
@@ -6682,13 +8522,16 @@ mod tests {
                 },
             )
             .map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
         connection.close().map_err(|error| error.to_string())?;
 
-        let error = update_rule(&RuleUpdateOptions {
-            workspace_path: &workspace_path,
+        let base = RuleUpdateOptions {
+            workspace_path: tempdir.path(),
             database_path: Some(&database_path),
             rule_id,
-            content: Some("Run a locally rewritten release procedure."),
+            content: None,
             scope: None,
             scope_pattern: None,
             clear_scope_pattern: false,
@@ -6701,28 +8544,136 @@ mod tests {
             clear_tags: false,
             source_memory_ids: None,
             clear_source_memory_ids: false,
-            dry_run: false,
+            dry_run: true,
             actor: Some("test"),
-        })
-        .expect_err("local content rewrite must not retain peer attestation");
-        let error_message = error.message();
-        ensure(
-            error_message.contains("explicit lower --trust-class"),
-            format!("error must require an explicit trust downgrade, got `{error_message}`"),
-        )?;
+        };
+        for dry_run in [true, false] {
+            for (content, scope, scope_pattern, clear_scope_pattern) in [
+                (
+                    Some("Run a locally rewritten release procedure."),
+                    None,
+                    None,
+                    false,
+                ),
+                // This changes only the scope kind, retaining the exact pattern.
+                (None, Some("file_pattern"), None, false),
+                (None, None, Some("tests"), false),
+                (None, Some("workspace"), None, true),
+                (None, Some("global"), None, false),
+            ] {
+                let error = update_rule(&RuleUpdateOptions {
+                    content,
+                    scope,
+                    scope_pattern,
+                    clear_scope_pattern,
+                    dry_run,
+                    ..base.clone()
+                })
+                .expect_err(
+                    "local instruction or applicability edits must not retain peer attestation",
+                );
+                ensure(
+                    error.message().contains("explicit lower --trust-class"),
+                    format!("edit must require an explicit trust downgrade, got {error:?}"),
+                )?;
+            }
+            let unchanged = update_rule(&RuleUpdateOptions {
+                content: Some("Run the signed team release procedure."),
+                scope: Some("directory"),
+                scope_pattern: Some("src//./"),
+                dry_run,
+                ..base.clone()
+            })
+            .map_err(|error| error.message())?;
+            ensure(
+                !unchanged.changed
+                    && !unchanged.persisted
+                    && unchanged.rule.trust_class == TrustClass::PeerHumanAttested.as_str(),
+                "normalized semantic no-op must retain attestation without writing",
+            )?;
+        }
 
         let connection =
             DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
-        let stored = connection
+        ensure(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?
+                == before,
+            "refused and no-op updates must preserve every row, audit, job and generation",
+        )?;
+        connection.close().map_err(|error| error.to_string())?;
+
+        let tags = vec!["release".to_owned()];
+        for dry_run in [true, false] {
+            let metadata = update_rule(&RuleUpdateOptions {
+                utility: Some(0.6),
+                tags: Some(&tags),
+                dry_run,
+                ..base.clone()
+            })
+            .map_err(|error| error.message())?;
+            ensure(
+                metadata.changed
+                    && metadata.persisted != dry_run
+                    && metadata.rule.trust_class == TrustClass::PeerHumanAttested.as_str()
+                    && metadata.rule.scope == "directory"
+                    && metadata.rule.scope_pattern.as_deref() == Some("src"),
+                "local ranking and tags must preserve unchanged instruction attestation",
+            )?;
+        }
+        // Recovery retains raw historical scope spelling. Canonicalizing it
+        // during a metadata edit must not revoke unchanged applicability.
+        let legacy_rule_id = "rule_01234567890123456789054322";
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        let mut legacy = connection
             .get_procedural_rule(rule_id)
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| "peer-attested rule disappeared after rejected update".to_owned())?;
-        ensure(
-            stored.content == "Run the signed team release procedure."
-                && stored.trust_class == TrustClass::PeerHumanAttested.as_str(),
-            "rejected update must preserve the original attested rule",
-        )?;
-        connection.close().map_err(|error| error.to_string())
+            .ok_or_else(|| "peer-attested rule disappeared".to_owned())?;
+        legacy.id = legacy_rule_id.to_owned();
+        legacy.scope_pattern = Some("src//./".to_owned());
+        connection
+            .insert_procedural_rule_for_recovery(&legacy)
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        for dry_run in [true, false] {
+            let metadata = update_rule(&RuleUpdateOptions {
+                rule_id: legacy_rule_id,
+                utility: Some(0.55),
+                dry_run,
+                ..base.clone()
+            })
+            .map_err(|error| error.message())?;
+            ensure(
+                metadata.changed
+                    && metadata.persisted != dry_run
+                    && metadata.rule.trust_class == TrustClass::PeerHumanAttested.as_str()
+                    && metadata.rule.scope == "directory"
+                    && metadata.rule.scope_pattern.as_deref() == Some("src"),
+                "legacy scope spelling must normalize without losing peer attestation",
+            )?;
+        }
+        for dry_run in [true, false] {
+            let revised = update_rule(&RuleUpdateOptions {
+                content: Some("Run a locally revised release procedure."),
+                scope: Some("file_pattern"),
+                scope_pattern: Some("tests/**/*.rs"),
+                trust_class: Some("agent_assertion"),
+                dry_run,
+                ..base.clone()
+            })
+            .map_err(|error| error.message())?;
+            ensure(
+                revised.changed
+                    && revised.persisted != dry_run
+                    && revised.rule.trust_class == TrustClass::AgentAssertion.as_str()
+                    && revised.rule.scope == "file_pattern"
+                    && revised.rule.scope_pattern.as_deref() == Some("tests/**/*.rs"),
+                "explicit trust downgrade must permit local instruction and applicability edits",
+            )?;
+        }
+        Ok(())
     }
 
     #[test]

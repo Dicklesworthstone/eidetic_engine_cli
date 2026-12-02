@@ -33,6 +33,8 @@ const REQUIRED_TABLES: &[(&str, &str, &str)] = &[
     ("workspaces", "maintain", "authenticated_manifest"),
     ("memories", "retrieve", "records_jsonl"),
     ("memory_tags", "retrieve", "records_jsonl"),
+    // Primary records cover locators; trust-history v3 covers their canonical
+    // decisions. Legacy carriers retain locators with Suspect freshness.
     ("memory_code_anchor_sources", "retrieve", "records_jsonl"),
     ("memory_links", "retrieve", "records_jsonl"),
     ("attempt_families", "learn", "records_jsonl"),
@@ -43,6 +45,7 @@ const REQUIRED_TABLES: &[(&str, &str, &str)] = &[
     ("search_index_jobs", "maintain", "derived_artifact_restore"),
     ("recorder_runs", "maintain", "derived_artifact_restore"),
     ("recorder_events", "maintain", "derived_artifact_restore"),
+    ("recorder_links", "maintain", "derived_artifact_restore"),
     ("rch_verify_runs", "maintain", "derived_artifact_restore"),
     ("error_fingerprints", "maintain", "derived_artifact_restore"),
     ("error_repair_links", "maintain", "derived_artifact_restore"),
@@ -225,9 +228,17 @@ impl RestoreInventory {
                 return Err(recovery_error("Backup recovery inventory repeats a table"));
             }
             let policy = super::backup_table_policy(name);
+            // Shipped v1/v2 carriers classified all canonical anchors as
+            // rebuildable. Accept that exact historical pair only here; the
+            // authenticated trust reader still admits complete v3 bindings,
+            // and legacy restore marks unavailable code freshness Suspect.
+            let legacy_anchor_policy = name == "memory_anchors"
+                && row.get("disposition").and_then(Value::as_str) == Some("derived_rebuildable")
+                && row.get("coverage").and_then(Value::as_str) == Some("rebuild_on_restore");
             if !policy.schema_covered()
-                || row.get("disposition").and_then(Value::as_str) != Some(policy.disposition)
-                || row.get("coverage").and_then(Value::as_str) != Some(policy.coverage)
+                || (!legacy_anchor_policy
+                    && (row.get("disposition").and_then(Value::as_str) != Some(policy.disposition)
+                        || row.get("coverage").and_then(Value::as_str) != Some(policy.coverage)))
             {
                 // Do not echo an untrusted table name or let archive labels
                 // turn a required table into a cache or rekeyed credential.
@@ -763,6 +774,41 @@ mod tests {
     }
 
     #[test]
+    fn old_complete_manifests_cannot_discard_unknown_versioned_tables() {
+        for (name, supported) in [
+            ("feedback_events_v037", true),
+            ("feedback_events_v999", false),
+            ("v084_pack_items", false), // Temporary table removed in V084.
+        ] {
+            let mut value = manifest();
+            value["verification"] = json!({"status": "verified"});
+            value["recoveryInventory"]["tables"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "table": name, "owner": "maintain", "disposition": "intentionally_ephemeral",
+                    "coverage": "legacy_debris_not_replayed", "rowCount": 1,
+                    "schemaCovered": true, "snapshotCovered": true
+                }));
+            assert_eq!(RestoreInventory::from_manifest(&value).is_ok(), supported);
+            let inspection = super::super::inspect_manifest(
+                Path::new("backup"),
+                Path::new("backup/manifest.json"),
+                "fixture",
+                &value,
+            );
+            assert_eq!(
+                inspection.verification_status.as_deref(),
+                Some(if supported {
+                    "verified"
+                } else {
+                    "incomplete_source_coverage"
+                })
+            );
+        }
+    }
+
+    #[test]
     fn real_migrated_store_contains_every_required_table() {
         let (_root, db, _path, _workspace) = fixture();
         let tables: BTreeSet<_> = db.list_user_tables().unwrap().into_iter().collect();
@@ -867,8 +913,38 @@ mod tests {
             restore_path: captured.to_string_lossy().into_owned(),
             lab_episode_path: None,
         };
+        // Capture the original provenance columns as well. Without a v2
+        // carrier, real recovery must clear insertion-generated commitments
+        // instead of presenting them as the unavailable source history.
+        let trust = crate::core::backup::BackupTrustHistory {
+            schema: crate::core::backup::TRUST_HISTORY_SCHEMA.to_owned(),
+            backup_id: "backup-empty".to_owned(),
+            workspace_id: workspace.clone(),
+            chunk_index: 0,
+            chunk_count: 1,
+            seals: Vec::new(),
+            quarantines: Vec::new(),
+            certificates: Vec::new(),
+            agents: Vec::new(),
+            memory_provenance: Some(
+                before
+                    .iter()
+                    .map(crate::core::backup::BackupMemoryProvenance::from)
+                    .collect(),
+            ),
+            code_anchor_states: Some(Vec::new()),
+            authentication: None,
+        };
+        let captured_trust = root.path().join("trust-history.json");
+        std::fs::write(&captured_trust, serde_json::to_vec(&trust).unwrap()).unwrap();
+        let trust_asset = crate::core::backup::BackupRestoredDerivedAssetReport {
+            path: "trust-history.json".to_owned(),
+            kind: "trust_history".to_owned(),
+            restore_path: captured_trust.to_string_lossy().into_owned(),
+            lab_episode_path: None,
+        };
         let history = HistoryExpectation::from_assets(
-            &[asset],
+            &[asset, trust_asset],
             "backup-empty",
             &db.get_workspace(&workspace).unwrap().unwrap(),
         )

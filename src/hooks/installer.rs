@@ -36,7 +36,7 @@ pub const GIT_HOOK_READINESS_SCHEMA_V1: &str = "ee.hooks.git_readiness.v1";
 pub const GIT_HOOK_AHEAD_RISK_SCHEMA_V1: &str = "ee.hooks.git_readiness.ahead_risk.v1";
 
 /// Schema for agent-harness hook generation/install reports.
-pub const HARNESS_HOOK_INSTALL_SCHEMA_V1: &str = "ee.hook.harness_install.v1";
+pub const HARNESS_HOOK_INSTALL_SCHEMA_V2: &str = "ee.hook.harness_install.v2";
 
 /// Schema for proactive ambient context hook injection (bd-2vq2z.10).
 pub const AMBIENT_CONTEXT_SCHEMA_V1: &str = crate::models::AMBIENT_CONTEXT_SCHEMA_V1;
@@ -1362,8 +1362,21 @@ pub struct HarnessHookInstallAuditFinding {
     pub event: Option<String>,
     pub matcher: Option<String>,
     pub target_path: Option<String>,
+    pub hook_counts: Option<HarnessHookCounts>,
     pub message: String,
     pub repair: String,
+}
+
+/// Counts of EE-owned commands for one expected harness event. Managed and
+/// legacy commands are disjoint; custom hooks never contribute to these counts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessHookCounts {
+    pub managed_count: u64,
+    pub legacy_unmanaged_count: u64,
+    pub ee_hook_count: u64,
+    /// Commands beyond the single canonical EE hook for this event.
+    pub duplicate_count: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1387,6 +1400,9 @@ pub struct HarnessHookInstallAuditReport {
     pub hook_fresh_count: u64,
     pub hook_stale_count: u64,
     pub hook_missing_count: u64,
+    /// None means the settings could not be inspected, not zero duplicates.
+    pub duplicate_event_count: Option<u64>,
+    pub duplicate_hook_count: Option<u64>,
     pub findings: Vec<HarnessHookInstallAuditFinding>,
     pub repair_plan: Vec<HarnessHookInstallAuditRepair>,
     pub docs: Vec<HarnessHookInstallAuditDocLink>,
@@ -1749,7 +1765,7 @@ pub fn generate_harness_hook_install(
     let last_invocations = read_harness_hook_invocations(&options.workspace, &mut install_audit);
 
     Ok(HarnessHookInstallReport {
-        schema: HARNESS_HOOK_INSTALL_SCHEMA_V1.to_owned(),
+        schema: HARNESS_HOOK_INSTALL_SCHEMA_V2.to_owned(),
         harness: options.target.as_str().to_owned(),
         harness_display_name: options.target.display_name().to_owned(),
         mode: mode.to_owned(),
@@ -1792,21 +1808,22 @@ fn read_harness_hook_invocations(
     } else {
         workspace.join(root)
     };
+    read_harness_hook_invocations_at(&root, audit)
+}
+
+fn read_harness_hook_invocations_at(
+    root: &Path,
+    audit: &mut HarnessHookInstallAuditReport,
+) -> Vec<HarnessHookInvocation> {
     let mut invocations = Vec::new();
     for surface in ["session_start_orient", "pre_edit_recall"] {
         let path = root.join(format!("{surface}.last.json"));
-        let read = || -> Option<HarnessHookInvocation> {
-            let metadata = fs::symlink_metadata(&path).ok()?;
-            if !metadata.is_file() || metadata.len() > 16_384 {
-                return None;
-            }
-            let mut bytes = Vec::new();
-            fs::File::open(&path)
-                .ok()?
-                .take(16_385)
-                .read_to_end(&mut bytes)
-                .ok()?;
-            let item: HarnessHookInvocation = serde_json::from_slice(&bytes).ok()?;
+        let read = || -> Result<Option<HarnessHookInvocation>, ()> {
+            let Some(snapshot) = read_harness_file_snapshot(&path, 16_384).map_err(|_| ())? else {
+                return Ok(None);
+            };
+            let item: HarnessHookInvocation =
+                serde_json::from_slice(&snapshot.bytes).map_err(|_| ())?;
             if item.surface != surface
                 || !matches!(
                     item.outcome.as_str(),
@@ -1828,36 +1845,42 @@ fn read_harness_hook_invocations(
                     .iter()
                     .any(|message| message.len() > 2048 || message.chars().any(char::is_control))
             {
-                return None;
+                return Err(());
             }
-            Some(item)
+            Ok(Some(item))
         };
-        if let Some(item) = read() {
-            if matches!(
-                item.outcome.as_str(),
-                "timeout" | "command_error" | "invalid_response"
-            ) {
+        match read() {
+            Ok(Some(item)) => {
+                if matches!(
+                    item.outcome.as_str(),
+                    "timeout" | "command_error" | "invalid_response"
+                ) {
+                    audit.findings.push(HarnessHookInstallAuditFinding {
+                        code: "hook_invocation_failed".to_owned(),
+                        status: "invocation_failed".to_owned(),
+                        event: Some(surface.to_owned()),
+                        matcher: None,
+                        target_path: Some(path.display().to_string()),
+                        hook_counts: None,
+                        message: format!("Last {surface} invocation at {}: {} after {} ms; emitted {} bytes.", item.updated_at, item.outcome, item.duration_ms, item.emitted_bytes),
+                        repair: "Run the underlying recall/orient command in this workspace; inspect its JSON response and refresh stale hooks.".to_owned(),
+                    });
+                }
+                invocations.push(item);
+            }
+            Ok(None) => {}
+            Err(()) => {
                 audit.findings.push(HarnessHookInstallAuditFinding {
-                    code: "hook_invocation_failed".to_owned(),
-                    status: "invocation_failed".to_owned(),
+                    code: "hook_invocation_unreadable".to_owned(),
+                    status: "unknown".to_owned(),
                     event: Some(surface.to_owned()),
                     matcher: None,
                     target_path: Some(path.display().to_string()),
-                    message: format!("Last {surface} invocation at {}: {} after {} ms; emitted {} bytes.", item.updated_at, item.outcome, item.duration_ms, item.emitted_bytes),
-                    repair: "Run the underlying recall/orient command in this workspace; inspect its JSON response and refresh stale hooks.".to_owned(),
+                    hook_counts: None,
+                    message: format!("Last {surface} invocation state is unreadable; installation freshness does not establish runtime health."),
+                    repair: "Retry hook status after the current invocation finishes; inspect hook-state permissions if this persists.".to_owned(),
                 });
             }
-            invocations.push(item);
-        } else if path.exists() {
-            audit.findings.push(HarnessHookInstallAuditFinding {
-                code: "hook_invocation_unreadable".to_owned(),
-                status: "unknown".to_owned(),
-                event: Some(surface.to_owned()),
-                matcher: None,
-                target_path: Some(path.display().to_string()),
-                message: format!("Last {surface} invocation state is unreadable; installation freshness does not establish runtime health."),
-                repair: "Retry hook status after the current invocation finishes; inspect hook-state permissions if this persists.".to_owned(),
-            });
         }
     }
     invocations
@@ -1891,8 +1914,13 @@ fn audit_harness_hook_install(
     let mut findings = Vec::new();
     let config_present = settings_path.is_some_and(Path::exists);
     let config_writable = settings_path.is_some_and(harness_settings_path_can_be_written);
-    let document =
-        settings_path.and_then(|path| read_harness_settings_for_audit(path, &mut findings));
+    let (document, counts_available) = match settings_path {
+        Some(path) => match read_harness_settings_for_audit(path, snippets, &mut findings) {
+            Ok(document) => (document, target.supported()),
+            Err(()) => (None, false),
+        },
+        None => (None, false),
+    };
 
     if !target.supported() {
         findings.push(HarnessHookInstallAuditFinding {
@@ -1901,6 +1929,7 @@ fn audit_harness_hook_install(
             event: None,
             matcher: None,
             target_path: settings_path.map(|path| path.display().to_string()),
+            hook_counts: None,
             message: format!(
                 "{} hook installation is not supported by this ee build.",
                 target.display_name()
@@ -1915,6 +1944,7 @@ fn audit_harness_hook_install(
             event: None,
             matcher: None,
             target_path: None,
+            hook_counts: None,
             message: "Could not resolve a harness settings path.".to_owned(),
             repair: "Set HOME or pass --settings-path explicitly.".to_owned(),
         });
@@ -1925,6 +1955,7 @@ fn audit_harness_hook_install(
             event: None,
             matcher: None,
             target_path: settings_path.map(|path| path.display().to_string()),
+            hook_counts: None,
             message: "Harness settings path is not writable by the current process.".to_owned(),
             repair: "Fix permissions on the settings file or its parent directory, then re-run the install command.".to_owned(),
         });
@@ -1934,11 +1965,24 @@ fn audit_harness_hook_install(
     let mut hook_fresh_count = 0u64;
     let mut hook_stale_count = 0u64;
     let mut hook_missing_count = 0u64;
+    let mut duplicate_event_count = 0u64;
+    let mut duplicate_hook_count = 0u64;
 
     if target.supported() {
         for snippet in snippets.iter().filter(|snippet| snippet.installable) {
-            let finding =
-                audit_harness_hook_snippet(target, settings_path, document.as_ref(), snippet);
+            let finding = audit_harness_hook_snippet(
+                target,
+                settings_path,
+                document.as_ref(),
+                snippet,
+                counts_available,
+            );
+            if let Some(counts) = finding.hook_counts
+                && counts.duplicate_count > 0
+            {
+                duplicate_event_count = duplicate_event_count.saturating_add(1);
+                duplicate_hook_count = duplicate_hook_count.saturating_add(counts.duplicate_count);
+            }
             match finding.status.as_str() {
                 "fresh" => {
                     hook_present_count = hook_present_count.saturating_add(1);
@@ -1985,6 +2029,8 @@ fn audit_harness_hook_install(
         hook_fresh_count,
         hook_stale_count,
         hook_missing_count,
+        duplicate_event_count: counts_available.then_some(duplicate_event_count),
+        duplicate_hook_count: counts_available.then_some(duplicate_hook_count),
         findings,
         repair_plan: harness_install_audit_repair_plan(target, settings_path, status),
         docs: harness_install_audit_docs(),
@@ -1993,11 +2039,21 @@ fn audit_harness_hook_install(
 
 fn read_harness_settings_for_audit(
     settings_path: &Path,
+    snippets: &[HarnessHookSnippet],
     findings: &mut Vec<HarnessHookInstallAuditFinding>,
-) -> Option<serde_json::Value> {
-    let text = match fs::read_to_string(settings_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+) -> Result<Option<serde_json::Value>, ()> {
+    // Status and print inspect the same user-controlled path as install. They
+    // must not follow symlinks, allocate an unbounded file, or block on a FIFO.
+    let text = match read_harness_settings_snapshot(settings_path).and_then(|snapshot| {
+        snapshot
+            .map(|snapshot| {
+                String::from_utf8(snapshot.bytes)
+                    .map_err(|error| harness_settings_io_error(settings_path, error))
+            })
+            .transpose()
+    }) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(None),
         Err(error) => {
             findings.push(HarnessHookInstallAuditFinding {
                 code: "harness_config_unreadable".to_owned(),
@@ -2005,16 +2061,32 @@ fn read_harness_settings_for_audit(
                 event: None,
                 matcher: None,
                 target_path: Some(settings_path.display().to_string()),
+                hook_counts: None,
                 message: format!("Failed to read harness settings: {error}"),
-                repair: "Fix settings file permissions before auditing or installing hooks."
+                repair: "Use a readable regular UTF-8 settings file no larger than 4 MiB with no symlink components, then retry `ee hook status --json`."
                     .to_owned(),
             });
-            return None;
+            return Err(());
         }
     };
 
     match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(value) if value.is_object() => Some(value),
+        Ok(value)
+            if value.is_object()
+                && value.get("hooks").is_none_or(|hooks| {
+                    hooks.is_object()
+                        && snippets
+                            .iter()
+                            .filter(|snippet| snippet.installable)
+                            .all(|snippet| {
+                                hooks
+                                    .get(&snippet.event)
+                                    .is_none_or(harness_hook_event_has_auditable_shape)
+                            })
+                }) =>
+        {
+            Ok(Some(value))
+        }
         Ok(_) => {
             findings.push(HarnessHookInstallAuditFinding {
                 code: "harness_config_invalid".to_owned(),
@@ -2022,11 +2094,12 @@ fn read_harness_settings_for_audit(
                 event: None,
                 matcher: None,
                 target_path: Some(settings_path.display().to_string()),
-                message: "Harness settings root is not a JSON object.".to_owned(),
-                repair: "Replace the settings file with a JSON object before installing hooks."
+                hook_counts: None,
+                message: "Harness settings must have an object root and hooks map, event arrays of groups with hook arrays, and typed hook objects with string commands for command hooks.".to_owned(),
+                repair: "Fix the harness hooks JSON shape before auditing or installing hooks."
                     .to_owned(),
             });
-            None
+            Err(())
         }
         Err(error) => {
             findings.push(HarnessHookInstallAuditFinding {
@@ -2035,12 +2108,38 @@ fn read_harness_settings_for_audit(
                 event: None,
                 matcher: None,
                 target_path: Some(settings_path.display().to_string()),
+                hook_counts: None,
                 message: format!("Harness settings are not valid JSON: {error}"),
                 repair: "Fix JSON syntax before installing ee-managed hooks.".to_owned(),
             });
-            None
+            Err(())
         }
     }
+}
+
+// Count only a structurally inspectable event. Unknown custom hook types may
+// remain present, but malformed groups or commands must not look like zero EE
+// hooks. Auditing never rewrites these user-owned settings.
+fn harness_hook_event_has_auditable_shape(entries: &serde_json::Value) -> bool {
+    let Some(entries) = entries.as_array() else {
+        return false;
+    };
+    entries.iter().all(|entry| {
+        entry
+            .get("hooks")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|hooks| {
+                hooks.iter().all(|hook| {
+                    let Some(kind) = hook.get("type").and_then(serde_json::Value::as_str) else {
+                        return false;
+                    };
+                    kind != "command"
+                        || hook
+                            .get("command")
+                            .is_some_and(serde_json::Value::is_string)
+                })
+            })
+    })
 }
 
 fn harness_settings_path_can_be_written(settings_path: &Path) -> bool {
@@ -2232,8 +2331,10 @@ fn audit_harness_hook_snippet(
     settings_path: Option<&Path>,
     document: Option<&serde_json::Value>,
     snippet: &HarnessHookSnippet,
+    counts_available: bool,
 ) -> HarnessHookInstallAuditFinding {
     let target_path = settings_path.map(|path| path.display().to_string());
+    let empty_counts = counts_available.then(HarnessHookCounts::default);
     let Some(document) = document else {
         return HarnessHookInstallAuditFinding {
             code: "missing_hook".to_owned(),
@@ -2241,6 +2342,7 @@ fn audit_harness_hook_snippet(
             event: Some(snippet.event.clone()),
             matcher: snippet.matcher.clone(),
             target_path,
+            hook_counts: empty_counts,
             message: format!(
                 "{} {} hook is not installed.",
                 target.display_name(),
@@ -2260,6 +2362,7 @@ fn audit_harness_hook_snippet(
             event: Some(snippet.event.clone()),
             matcher: snippet.matcher.clone(),
             target_path,
+            hook_counts: empty_counts,
             message: format!("No {} hook entries are configured.", snippet.event),
             repair: format!(
                 "Run `ee hook {} --install` to add ee-managed hooks.",
@@ -2268,8 +2371,7 @@ fn audit_harness_hook_snippet(
         };
     };
 
-    let mut managed_hook_count = 0usize;
-    let mut legacy_unmanaged_count = 0usize;
+    let mut counts = HarnessHookCounts::default();
     for entry in entries {
         let Some(hooks) = entry.get("hooks").and_then(serde_json::Value::as_array) else {
             continue;
@@ -2285,23 +2387,27 @@ fn audit_harness_hook_snippet(
                 snippet,
             ) {
                 HarnessHookOwnership::Managed => {
-                    managed_hook_count += 1;
+                    counts.managed_count = counts.managed_count.saturating_add(1);
                 }
                 HarnessHookOwnership::LegacyUnmanagedEe => {
-                    managed_hook_count += 1;
-                    legacy_unmanaged_count += 1;
+                    counts.legacy_unmanaged_count = counts.legacy_unmanaged_count.saturating_add(1);
                 }
                 HarnessHookOwnership::UserCustom => {}
             }
         }
     }
-    if managed_hook_count == 0 {
+    counts.ee_hook_count = counts
+        .managed_count
+        .saturating_add(counts.legacy_unmanaged_count);
+    counts.duplicate_count = counts.ee_hook_count.saturating_sub(1);
+    if counts.ee_hook_count == 0 {
         return HarnessHookInstallAuditFinding {
             code: "missing_hook".to_owned(),
             status: "missing_hook".to_owned(),
             event: Some(snippet.event.clone()),
             matcher: snippet.matcher.clone(),
             target_path,
+            hook_counts: Some(counts),
             message: format!("No ee-managed {} hook entry is present.", snippet.event),
             repair: format!(
                 "Run `ee hook {} --install` to add ee-managed hooks.",
@@ -2310,9 +2416,9 @@ fn audit_harness_hook_snippet(
         };
     }
 
-    if managed_hook_count > 1 {
-        let legacy_note = if legacy_unmanaged_count > 0 {
-            format!(" ({legacy_unmanaged_count} legacy unmanaged)")
+    if counts.duplicate_count > 0 {
+        let legacy_note = if counts.legacy_unmanaged_count > 0 {
+            format!(" ({} legacy unmanaged)", counts.legacy_unmanaged_count)
         } else {
             String::new()
         };
@@ -2322,9 +2428,10 @@ fn audit_harness_hook_snippet(
             event: Some(snippet.event.clone()),
             matcher: snippet.matcher.clone(),
             target_path,
+            hook_counts: Some(counts),
             message: format!(
-                "{managed_hook_count} ee-managed {} hooks are configured{legacy_note}; duplicate hooks can run more than once per event.",
-                snippet.event
+                "{} ee-managed {} hooks are configured{legacy_note}; duplicate hooks can run more than once per event.",
+                counts.ee_hook_count, snippet.event
             ),
             repair: format!(
                 "Run `ee hook {} --install --workspace . --json` to replace duplicates with one current hook.",
@@ -2334,18 +2441,19 @@ fn audit_harness_hook_snippet(
     }
 
     let expected = harness_hook_entry(target, snippet);
-    if legacy_unmanaged_count == 0 && entries.iter().any(|entry| entry == &expected) {
+    if counts.legacy_unmanaged_count == 0 && entries.iter().any(|entry| entry == &expected) {
         HarnessHookInstallAuditFinding {
             code: "hook_present_fresh".to_owned(),
             status: "fresh".to_owned(),
             event: Some(snippet.event.clone()),
             matcher: snippet.matcher.clone(),
             target_path,
+            hook_counts: Some(counts),
             message: format!("ee-managed {} hook is present and fresh.", snippet.event),
             repair: "No repair needed.".to_owned(),
         }
     } else {
-        let message = if legacy_unmanaged_count > 0 {
+        let message = if counts.legacy_unmanaged_count > 0 {
             format!(
                 "Legacy unmanaged ee {} hook is present without eeManaged metadata.",
                 snippet.event
@@ -2359,6 +2467,7 @@ fn audit_harness_hook_snippet(
             event: Some(snippet.event.clone()),
             matcher: snippet.matcher.clone(),
             target_path,
+            hook_counts: Some(counts),
             message,
             repair: format!(
                 "Run `ee hook {} --install --workspace . --json` to refresh it.",
@@ -2652,13 +2761,13 @@ def _ee_write_json_atomic(path, value, lock=None):
                 os.unlink(pending)
             except OSError:
                 pass
-def already_seen(text, lock_timeout_seconds=0.2):
+def _ee_context_transaction(update, lock_timeout_seconds=0.2, unavailable=False):
     # All ambient surfaces share this transaction; failures may repeat context
     # but must never wait indefinitely or prevent the harness's tool from running.
     # A missing session identity must not suppress context in unrelated runs.
     session = data.get("session_id") or data.get("sessionId")
     if not isinstance(session, str) or not session:
-        return False
+        return unavailable
     try:
         root = _ee_state_root()
         os.makedirs(root, mode=0o700, exist_ok=True)
@@ -2667,15 +2776,15 @@ def already_seen(text, lock_timeout_seconds=0.2):
         safe_flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT | safe_flags, 0o600), "r+b") as lock:
             if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode) or not stat.S_ISREG(os.lstat(lock_path).st_mode):
-                return False
+                return unavailable
             if not _ee_lock_context_state(lock, lock_timeout_seconds):
-                return False
+                return unavailable
             if not os.path.samestat(os.fstat(lock.fileno()), os.lstat(lock_path)):
-                return False
+                return unavailable
             try:
                 with os.fdopen(os.open(path, os.O_RDONLY | safe_flags), "rb") as f:
                     if not stat.S_ISREG(os.fstat(f.fileno()).st_mode) or not stat.S_ISREG(os.lstat(path).st_mode):
-                        return False
+                        return unavailable
                     raw = f.read(262145)
                 seen = json.loads(raw) if len(raw) <= 262144 else {}
             except (FileNotFoundError, ValueError):
@@ -2685,17 +2794,60 @@ def already_seen(text, lock_timeout_seconds=0.2):
             seen = {key: stamp for key, stamp in seen.items() if isinstance(key, str) and len(key) <= 128 and isinstance(stamp, (int, float)) and not isinstance(stamp, bool) and now - 604800 <= stamp <= now + 60} if isinstance(seen, dict) else {}
             workspace = os.path.realpath(data.get("cwd") or os.getcwd())
             scope = hashlib.blake2s(json.dumps([workspace, session], separators=(",", ":")).encode("utf-8"), digest_size=16).hexdigest()
-            key = SURFACE + ":" + scope + ":" + hashlib.blake2s(text.encode("utf-8"), digest_size=16).hexdigest()
-            duplicate = key in seen
-            seen.pop(key, None)
-            if len(seen) >= 1024:
-                seen = dict(sorted(seen.items(), key=lambda item: (item[1], item[0]))[-1023:])
-            seen[key] = now
+            result = update(seen, scope, now)
             _ee_write_json_atomic(path, seen, lock)
-            return duplicate
+            return result
     except Exception:
         # Optional dedup storage must never delay or prevent memory recall.
+        return unavailable
+def _ee_remember_context_key(seen, key, now):
+    seen.pop(key, None)
+    if len(seen) >= 1024:
+        retained = sorted(seen.items(), key=lambda item: (item[1], item[0]))[-1023:]
+        seen.clear()
+        seen.update(retained)
+    seen[key] = now
+def already_seen(text, lock_timeout_seconds=0.2):
+    def claim(seen, scope, now):
+        key = SURFACE + ":" + scope + ":" + hashlib.blake2s(text.encode("utf-8"), digest_size=16).hexdigest()
+        duplicate = key in seen
+        _ee_remember_context_key(seen, key, now)
+        return duplicate
+    return _ee_context_transaction(claim, lock_timeout_seconds)
+def _ee_refresh_ambient_context():
+    event = data.get("hook_event_name") or data.get("hookEventName")
+    resume = data.get("resume")
+    compacted = isinstance(resume, dict) and resume.get("compacted") is True
+    kind = "compact" if event == "CompactionResume" or compacted else data.get("source")
+    if kind not in ("compact", "clear", "resume"):
         return False
+    boundary = None
+    try:
+        transcript = data.get("transcript_path") or data.get("transcriptPath")
+        if isinstance(transcript, str) and transcript and len(transcript.encode("utf-8")) <= 4096:
+            path = os.path.realpath(os.path.join(data.get("cwd") or os.getcwd(), transcript))
+            snapshot = os.stat(path)
+            if stat.S_ISREG(snapshot.st_mode):
+                # Metadata only: never inspect or persist transcript content.
+                identity = [kind, path, snapshot.st_dev, snapshot.st_ino, snapshot.st_size, snapshot.st_mtime_ns]
+                boundary = hashlib.blake2s(json.dumps(identity, separators=(",", ":")).encode("utf-8"), digest_size=16).hexdigest()
+    except Exception:
+        pass
+    def refresh(seen, scope, now):
+        marker = "context_boundary:" + scope + ":" + boundary if boundary else None
+        if marker is not None and marker in seen:
+            _ee_remember_context_key(seen, marker, now)
+            return False
+        prefixes = tuple(surface + ":" + scope + ":" for surface in ("pre_edit_recall", "session_start_orient", "session_end_capture_suggest", "context_boundary"))
+        for key in list(seen):
+            if key.startswith(prefixes):
+                del seen[key]
+        if marker is not None:
+            _ee_remember_context_key(seen, marker, now)
+        # Without a stable boundary identity, replay is safer than mistaking a
+        # new context window for a duplicate event. Ordinary claims still dedup.
+        return boundary is None
+    return _ee_context_transaction(refresh, unavailable=True)
 def _ee_record_invocation(outcome, emitted_bytes=0, degraded_codes=None):
     try:
         root = _ee_state_root()
@@ -2753,7 +2905,52 @@ def emit(text, codes):
     payload = {"hookSpecificOutput": {"hookEventName": data.get("hook_event_name") or "PreToolUse", "additionalContext": header + "\n" + text}}
     print(json.dumps(payload, separators=(",", ":")))
     _ee_record_invocation("emitted", len(payload["hookSpecificOutput"]["additionalContext"].encode("utf-8")), codes)
+def patch_file_paths(patch):
+    # Codex supplies apply_patch as a raw string. Read only its structural
+    # headers: hunk lines carry a leading space, + or -, so quoted headers in
+    # source content must never become recall paths. Malformed patches are a
+    # no-op here; the harness remains responsible for applying the patch.
+    if len(patch) > 1048576:
+        return []
+    # Only newline/CRLF delimit patch records; Unicode line separators can be
+    # literal source content and must not manufacture file headers.
+    lines = patch.strip().replace("\r\n", "\n").split("\n")
+    if len(lines) < 3 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
+        return []
+    paths = []
+    kind = None
+    may_move = False
+    for line in lines[1:-1]:
+        if line.startswith(("*** Add File: ", "*** Update File: ", "*** Delete File: ")):
+            kind, path = line[4:].split(" File: ", 1)
+            if not path or "\x00" in path:
+                return []
+            paths.append(path)
+            may_move = kind == "Update"
+            continue
+        if line.startswith("*** Move to: "):
+            if not may_move:
+                return []
+            path = line[len("*** Move to: "):]
+            if not path or "\x00" in path:
+                return []
+            paths.append(path)
+            may_move = False
+            continue
+        may_move = False
+        if kind == "Add" and line.startswith("+"):
+            continue
+        if kind == "Update":
+            if line == "" or line.startswith((" ", "+", "-")) or line == "@@" or line.startswith("@@ "):
+                continue
+            if line == "*** End of File":
+                kind = None
+                continue
+        return []
+    return paths
 tool_input = data.get("tool_input") or {}
+if isinstance(tool_input, str) and data.get("tool_name") == "apply_patch":
+    tool_input = {"edits": [{"path": path} for path in patch_file_paths(tool_input)]}
 if not isinstance(tool_input, dict):
     sys.exit(0)
 paths = []
@@ -2781,11 +2978,14 @@ for path in paths:
         continue
     if path not in seen:
         seen.append(path)
+        if len(seen) == MAX_PATHS:
+            break
 if not seen:
     sys.exit(0)
 cmd = [ee, "recall", "--use-daemon"]
 for path in seen[:MAX_PATHS]:
-    cmd.extend(["--path", path])
+    # Keep even option-shaped file names as values, never CLI switches.
+    cmd.append("--path=" + path)
 cmd.extend(["--budget-tokens", str(BUDGET), "--format", "hook", "--fields", "command,ambientContext"])
 try:
     result = subprocess.run(cmd, cwd=data.get("cwd") or None, text=True, capture_output=True, timeout=9)
@@ -2824,7 +3024,7 @@ VERBOSE_BUDGET = 1600
 try:
     data = json.load(sys.stdin)
 except Exception:
-    data = {}
+    sys.exit(0)
 if not isinstance(data, dict):
     sys.exit(0)
 def ambient_enabled():
@@ -2838,13 +3038,16 @@ def ambient_verbosity():
 if not ambient_enabled():
     sys.exit(0)
 VERBOSITY = ambient_verbosity()
+FORCE_REPLAY = _ee_refresh_ambient_context()
 if VERBOSITY == "quiet":
     sys.exit(0)
 BUDGET = VERBOSE_BUDGET if VERBOSITY == "verbose" else DEFAULT_BUDGET
 task = str(data.get("task") or data.get("prompt") or "session start")[:240]
 # Budget the actual prompt, reserving room for the provenance header below.
 # The diagnostic envelope is parsed, never injected into the agent's context.
-cmd = [ee, "orient", task, "--workspace", ".", "--use-daemon", "--include-primer", "--fast", "--candidate-pool", "20", "--format", "hook", "--fields", "command,ambientContext", "--max-tokens", str(BUDGET - 128)]
+# A task is literal text, even when it starts with a CLI option or a dash.
+# Put every option before the separator so task text cannot redirect the read.
+cmd = [ee, "orient", "--workspace", ".", "--use-daemon", "--include-primer", "--fast", "--candidate-pool", "20", "--format", "hook", "--fields", "command,ambientContext", "--max-tokens", str(BUDGET - 128), "--", task]
 try:
     result = subprocess.run(cmd, cwd=data.get("cwd") or None, text=True, capture_output=True, timeout=9)
 except subprocess.TimeoutExpired:
@@ -2870,7 +3073,8 @@ except Exception:
 if not text:
     _ee_record_invocation("empty", degraded_codes=codes)
     sys.exit(0)
-if already_seen(text):
+duplicate = already_seen(text)
+if duplicate and not FORCE_REPLAY:
     _ee_record_invocation("duplicate", degraded_codes=codes)
     sys.exit(0)
 header = f"<!-- ee ambient_context schema={SCHEMA} surface={SURFACE} budgetTokens={BUDGET} omittedBlocks={omitted} verbosity={VERBOSITY} provenance=ee:{SCHEMA} -->"
@@ -2889,7 +3093,7 @@ MAX_SUGGESTIONS = 2
 try:
     data = json.load(sys.stdin)
 except Exception:
-    data = {}
+    sys.exit(0)
 if not isinstance(data, dict):
     sys.exit(0)
 def ambient_enabled():
@@ -2946,13 +3150,18 @@ print(json.dumps(payload, separators=(",", ":")))
 }
 
 fn post_bash_failure_python() -> &'static str {
-    r#"import json, subprocess, sys
+    r#"import hashlib, json, subprocess, sys
 ee = sys.argv[1]
+MAX_EVENT_BYTES = 1048576
+SESSION_KEY_MAX_BYTES = 128
 try:
-    data = json.load(sys.stdin)
+    raw = sys.stdin.buffer.read(MAX_EVENT_BYTES + 1)
+    if len(raw) > MAX_EVENT_BYTES:
+        sys.exit(0)
+    data = json.loads(raw)
 except Exception:
     sys.exit(0)
-if (data.get("tool_name") or "") != "Bash":
+if not isinstance(data, dict) or (data.get("tool_name") or "") != "Bash":
     sys.exit(0)
 tool_input = data.get("tool_input") or {}
 if not isinstance(tool_input, dict):
@@ -2961,25 +3170,43 @@ response = data.get("tool_response") or {}
 if not isinstance(response, dict):
     sys.exit(0)
 exit_code = response.get("exit_code", response.get("exitCode", response.get("status")))
+if isinstance(exit_code, bool) or not isinstance(exit_code, (int, str)):
+    sys.exit(0)
 try:
     exit_code = int(exit_code)
 except Exception:
     sys.exit(0)
-if exit_code == 0:
+if exit_code == 0 or not -(1 << 63) <= exit_code < (1 << 63):
     sys.exit(0)
-command = str(tool_input.get("command") or "")[:4000]
-stderr_tail = str(response.get("stderr") or response.get("stderr_tail") or response.get("output") or "")[-4000:]
-cwd = str(data.get("cwd") or "")
-body = "Harness observed a non-zero Bash exit code."
-cmd = [ee, "journal", "append", body, "--source", "hook", "--kind", "command_failure", "--exit-code", str(exit_code), "--json"]
-if command:
-    cmd.extend(["--cmd", command])
-if cwd:
-    cmd.extend(["--cwd", cwd])
-if stderr_tail:
-    cmd.extend(["--stderr-tail", stderr_tail])
+command = str(tool_input.get("command") or "")
+stderr_tail = str(response.get("stderr") or response.get("stderr_tail") or response.get("output") or "")
+cwd = data.get("cwd") or ""
+if not isinstance(cwd, str):
+    sys.exit(0)
+session = data.get("session_id") or data.get("sessionId")
+session = session.strip() if isinstance(session, str) else ""
 try:
-    subprocess.run(cmd, cwd=cwd or None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+    if len(session.encode("utf-8")) > SESSION_KEY_MAX_BYTES:
+        # Keep oversized IDs distinct; truncating a common prefix merges runs.
+        session = "hook-session:" + hashlib.sha256(session.encode("utf-8")).hexdigest()
+except UnicodeEncodeError:
+    session = ""
+entry = {
+    "body": "Harness observed a non-zero Bash exit code.",
+    "kind": "command_failure",
+    "sessionKey": session or None,
+    "cmd": command or None,
+    "exitCode": exit_code,
+    "cwd": cwd or None,
+    "stderrTail": stderr_tail or None,
+}
+# Send complete machine fields through the canonical ingestion screen before
+# it applies UTF-8 storage caps. Raw slicing here can split credentials and
+# used to exceed the journal's byte caps anyway, losing the entire observation.
+# JSONL also keeps leading hyphens, newlines, NULs, and long output out of argv.
+cmd = [ee, "journal", "append", "--stdin", "--source", "hook", "--json"]
+try:
+    subprocess.run(cmd, input=json.dumps(entry, separators=(",", ":")) + "\n", text=True, encoding="utf-8", cwd=cwd or None, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=9)
 except Exception:
     pass
 "#
@@ -3053,16 +3280,23 @@ fn harness_same_file_metadata(left: &fs::Metadata, right: &fs::Metadata) -> bool
 fn read_harness_settings_snapshot(
     path: &Path,
 ) -> Result<Option<HarnessSettingsSnapshot>, DomainError> {
+    read_harness_file_snapshot(path, HARNESS_SETTINGS_MAX_BYTES)
+}
+
+fn read_harness_file_snapshot(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<HarnessSettingsSnapshot>, DomainError> {
     ensure_harness_path_is_not_symlink(path, "settings data path")?;
     let before = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(harness_settings_io_error(path, error)),
     };
-    if !before.is_file() || before.len() > HARNESS_SETTINGS_MAX_BYTES as u64 {
+    if !before.is_file() || before.len() > max_bytes as u64 {
         return Err(harness_settings_io_error(
             path,
-            "expected a regular file no larger than 4 MiB",
+            format!("expected a regular file no larger than {max_bytes} bytes"),
         ));
     }
     // NONBLOCK prevents a raced-in FIFO from hanging before metadata validation.
@@ -3075,7 +3309,7 @@ fn read_harness_settings_snapshot(
     }
     let mut bytes = Vec::new();
     (&file)
-        .take(HARNESS_SETTINGS_MAX_BYTES as u64 + 1)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| harness_settings_io_error(path, error))?;
     let after = file
@@ -3084,7 +3318,7 @@ fn read_harness_settings_snapshot(
     ensure_harness_path_is_not_symlink(path, "settings data path")?;
     let current =
         fs::symlink_metadata(path).map_err(|error| harness_settings_io_error(path, error))?;
-    if bytes.len() > HARNESS_SETTINGS_MAX_BYTES
+    if bytes.len() > max_bytes
         || bytes.len() as u64 != after.len()
         || !harness_same_file_metadata(&opened, &after)
         || !harness_same_file_metadata(&after, &current)
@@ -3116,6 +3350,9 @@ fn require_harness_settings_snapshot(
         Err(harness_settings_changed(path))
     }
 }
+
+/// How long [`HarnessSettingsLock::acquire`] waits for a held settings lock.
+const HARNESS_SETTINGS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 struct HarnessSettingsLock {
     _file: fs::File,
@@ -3151,12 +3388,31 @@ impl HarnessSettingsLock {
         if !metadata.is_file() {
             return Err(harness_settings_changed(&path));
         }
-        file.try_lock().map_err(|error| DomainError::Storage {
-            message: format!("Cannot lock harness settings '{}': {error}", path.display()),
-            repair: Some(
-                "Wait for the other harness installation or undo to finish, then retry.".to_owned(),
-            ),
-        })?;
+        // A child forked by another thread of this process shares the lock's open
+        // file description until it execs, so a lock released a moment ago can
+        // still read as held (bd-pj9oc). Wait such holders out briefly; another
+        // installer or undo that keeps the lock still fails at the deadline.
+        let deadline = Instant::now() + HARNESS_SETTINGS_LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => {
+                    return Err(DomainError::Storage {
+                        message: format!(
+                            "Cannot lock harness settings '{}': {error}",
+                            path.display()
+                        ),
+                        repair: Some(
+                            "Wait for the other harness installation or undo to finish, then retry."
+                                .to_owned(),
+                        ),
+                    });
+                }
+            }
+        }
         let lock = Self {
             _file: file,
             path,
@@ -3616,7 +3872,6 @@ fn classify_harness_hook(
         return HarnessHookOwnership::UserCustom;
     }
     if has_harness_hook_marker(hook)
-        || hook.get("command").and_then(serde_json::Value::as_str) == Some(snippet.command.as_str())
         // Older installs mark the group, not its single command. A mixed
         // group is not blanket ownership of unrelated user commands.
         || (group_managed && group_hook_count == 1)
@@ -3626,9 +3881,16 @@ fn classify_harness_hook(
     if hook
         .get("command")
         .and_then(serde_json::Value::as_str)
-        .is_some_and(|command| is_legacy_unmanaged_ee_hook_command(command, snippet))
+        .is_some_and(|command| {
+            command == snippet.command.as_str()
+                || is_legacy_unmanaged_ee_hook_command(command, snippet)
+        })
     {
-        return HarnessHookOwnership::LegacyUnmanagedEe;
+        return if group_managed {
+            HarnessHookOwnership::Managed
+        } else {
+            HarnessHookOwnership::LegacyUnmanagedEe
+        };
     }
     HarnessHookOwnership::UserCustom
 }
@@ -3709,6 +3971,8 @@ fn is_legacy_unmanaged_ee_hook_command(command: &str, snippet: &HarnessHookSnipp
     // to remove a user's installed command on upgrade.
     let known: &[&str] = match snippet.id.as_str() {
         "ee-ambient-pre-edit-recall" => &[
+            // Complete wrapper from main before context-window refresh.
+            "338bd928576a96b58901426c1855da253667f8daad94a7871a101ae8e01915c6",
             // v0.10.0–v0.12.0, v0.13.0–v0.14.5, retired v0.13.0 preflight,
             // and v0.15.0–v0.18.0, respectively.
             "490859f62c4b20737581fad39e76ce8b93f98e51453669a910331e4e2e0afe22",
@@ -3717,15 +3981,27 @@ fn is_legacy_unmanaged_ee_hook_command(command: &str, snippet: &HarnessHookSnipp
             "4219e17718541be71bec15cb0c4cb74c0216661853e7d1e507b8075fea3f0014",
         ],
         "ee-journal-bash-failure" => &[
+            // Complete wrapper from main before context-window refresh.
+            "01485b17ef1bbcefa428bc048dcd3713e05423ff4b03e3b78c1cda1239187790",
             "7c0e4b9c603619c8e92bf113db805b914ce0b16d15458db822443ec2acab3fd1",
             "406b9063abb9c6da10afe09224423196ce5be73f42fb8e9d019e164ce84e583c",
             "7d8eb84181d312dd03ecc7cafd893558d7deb6595389ecbc51dfa2e3a1adc0fe",
+            // Complete wrapper from main before JSONL journal transport.
+            "68a1bf46ddd39b12deeda0841fa83644abd7fa1c7f7ecf429cfe41be9ce1a9c9",
         ],
         "ee-ambient-session-orient" => &[
+            // Complete wrapper from main before literal task argv and invalid-event no-op.
+            "6fb02cb7e8781d135465d631635cf815ad8615dca0ed4d8b488a24b43ec71067",
+            // Complete wrapper from main before context-window refresh.
+            "9dde95a128416af791d1db1c5e2b3782ff6f963adf8a810d89e5ce4a06c24caa",
             "95fc71cc3d89ce5b87015fc83ab36d9a80a2c391f177f20a3fcb2e2d349c337c",
             "4eaf6174f5ac01be0236932cedb45d4d8c47f2889c7678160584c4fa25444e80",
         ],
         "ee-ambient-session-capture-suggest" => &[
+            // Complete wrapper from main before invalid-event no-op.
+            "7f25a5769cb8759d7082d28910517c24556f355fed902de07443cb251892b4e2",
+            // Complete wrapper from main before context-window refresh.
+            "7c1ca88b8ae48bdb5f87e274c1db83221aa337e9b90a8b6abbbb5027d0797b62",
             "5ca5423d0b8aefa6ded06fdb263f55ba69287b8eaa41a3f03eb72e02382dccd6",
             "68013e18e5ddd40694c1a3700a5c280449944b4b00157ec1336c9e7e09db20bb",
         ],
@@ -5035,6 +5311,251 @@ mod tests {
         }
     }
 
+    fn assert_harness_audit_unavailable(report: &HarnessHookInstallReport) {
+        assert!(report.read_only);
+        assert!(report.written_paths.is_empty());
+        assert_eq!(report.install_audit.status, "config_not_writable");
+        assert_eq!(report.install_audit.hook_fresh_count, 0);
+        assert_eq!(report.install_audit.duplicate_event_count, None);
+        assert_eq!(report.install_audit.duplicate_hook_count, None);
+        assert!(
+            report
+                .install_audit
+                .findings
+                .iter()
+                .all(|finding| finding.hook_counts.is_none())
+        );
+        assert!(report.install_audit.findings.iter().any(|finding| {
+            finding.code == "harness_config_unreadable" && !finding.repair.is_empty()
+        }));
+    }
+
+    #[test]
+    fn harness_status_bounded_reads_preserve_missing_and_regular_settings() -> TestResult {
+        for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+            let temp = TempDir::new().map_err(|error| error.to_string())?;
+            let settings = temp.path().join("settings.json");
+            let options = harness_options(target, settings.clone(), false, false);
+            let missing =
+                generate_harness_hook_install(&options).map_err(|error| error.message())?;
+            assert!(!missing.install_audit.config_present);
+            assert_eq!(missing.install_audit.duplicate_hook_count, Some(0));
+            assert!(
+                !settings.exists(),
+                "status must not create missing settings"
+            );
+
+            let mut document = serde_json::json!({"userPreference": "preserved"});
+            merge_harness_hooks(target, &mut document, &missing.snippets)
+                .map_err(|error| error.message())?;
+            let mut bytes = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
+            bytes.resize(HARNESS_SETTINGS_MAX_BYTES, b' ');
+            fs::write(&settings, &bytes).map_err(|error| error.to_string())?;
+            let fresh = generate_harness_hook_install(&options).map_err(|error| error.message())?;
+            assert_eq!(fresh.install_audit.status, "fresh");
+            assert_eq!(fresh.install_audit.duplicate_hook_count, Some(0));
+            assert_eq!(fresh.install_audit.hook_fresh_count, 4);
+            assert!(fresh.read_only);
+            assert!(fresh.written_paths.is_empty());
+            assert_eq!(
+                fs::read(&settings).map_err(|error| error.to_string())?,
+                bytes
+            );
+            assert!(!harness_backup_path(&settings).exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn harness_status_refuses_oversized_invalid_utf8_and_nonfile_settings() -> TestResult {
+        for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+            for kind in ["oversized", "invalid_utf8", "directory"] {
+                let temp = TempDir::new().map_err(|error| error.to_string())?;
+                let settings = temp.path().join("settings.json");
+                let bytes = match kind {
+                    "oversized" => {
+                        let mut bytes = b"{}".to_vec();
+                        bytes.resize(HARNESS_SETTINGS_MAX_BYTES + 1, b' ');
+                        Some(bytes)
+                    }
+                    "invalid_utf8" => Some(vec![0xff]),
+                    _ => None,
+                };
+                if let Some(bytes) = &bytes {
+                    fs::write(&settings, bytes).map_err(|error| error.to_string())?;
+                } else {
+                    fs::create_dir(&settings).map_err(|error| error.to_string())?;
+                }
+                let report = generate_harness_hook_install(&harness_options(
+                    target,
+                    settings.clone(),
+                    false,
+                    false,
+                ))
+                .map_err(|error| error.message())?;
+                assert_harness_audit_unavailable(&report);
+                if let Some(bytes) = bytes {
+                    assert_eq!(
+                        fs::read(&settings).map_err(|error| error.to_string())?,
+                        bytes
+                    );
+                } else {
+                    assert!(settings.is_dir());
+                }
+                assert!(!harness_backup_path(&settings).exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_status_refuses_linked_settings_instead_of_counting_the_target() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+            for kind in ["leaf", "parent", "dangling"] {
+                let temp = TempDir::new().map_err(|error| error.to_string())?;
+                let actual = temp.path().join("actual");
+                fs::create_dir(&actual).map_err(|error| error.to_string())?;
+                let actual_settings = actual.join("settings.json");
+                let snippets = harness_hook_snippets(target, &fixed_ee_binary());
+                let mut document = serde_json::json!({});
+                merge_harness_hooks(target, &mut document, &snippets)
+                    .map_err(|error| error.message())?;
+                let bytes = serde_json::to_vec(&document).map_err(|error| error.to_string())?;
+                fs::write(&actual_settings, &bytes).map_err(|error| error.to_string())?;
+                let link = temp.path().join("linked");
+                let settings = match kind {
+                    "parent" => {
+                        symlink(&actual, &link).map_err(|error| error.to_string())?;
+                        link.join("settings.json")
+                    }
+                    "dangling" => {
+                        symlink(actual.join("absent.json"), &link)
+                            .map_err(|error| error.to_string())?;
+                        link.clone()
+                    }
+                    _ => {
+                        symlink(&actual_settings, &link).map_err(|error| error.to_string())?;
+                        link.clone()
+                    }
+                };
+                let report =
+                    generate_harness_hook_install(&harness_options(target, settings, false, false))
+                        .map_err(|error| error.message())?;
+                assert_harness_audit_unavailable(&report);
+                assert!(
+                    fs::symlink_metadata(&link)
+                        .map_err(|error| error.to_string())?
+                        .file_type()
+                        .is_symlink()
+                );
+                assert_eq!(
+                    fs::read(&actual_settings).map_err(|error| error.to_string())?,
+                    bytes
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_status_refuses_fifo_without_waiting_for_contents() -> TestResult {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let settings = temp.path().join("settings.json");
+        let output = Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&settings)
+            .output()
+            .map_err(|error| error.to_string())?;
+        assert!(output.status.success(), "mkfifo failed: {output:?}");
+        // Keep a writer open so a regressed read_to_string cannot get EOF.
+        // Closing it after the timed observation releases an open reader. Do
+        // not wait for a regressed reader that has not reached its open yet.
+        let pipe_guard = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(&settings)
+            .map_err(|error| error.to_string())?;
+        let options = harness_options(HarnessHookTarget::ClaudeCode, settings, false, false);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let report = generate_harness_hook_install(&options).map_err(|error| error.message());
+            let _ = sender.send(report);
+        });
+        let observed = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        drop(pipe_guard);
+        if observed.is_ok() || reader.is_finished() {
+            reader
+                .join()
+                .map_err(|_| "hook status panicked".to_owned())?;
+        }
+        let report =
+            observed.map_err(|error| format!("hook status blocked on FIFO: {error}"))??;
+        assert_harness_audit_unavailable(&report);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn harness_invocation_status_uses_bounded_unlinked_snapshot() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let root = temp.path().join("state");
+        fs::create_dir(&root).map_err(|error| error.to_string())?;
+        let path = root.join("session_start_orient.last.json");
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "surface": "session_start_orient", "outcome": "emitted",
+            "updatedAt": "2026-11-01T00:00:00Z", "durationMs": 1,
+            "emittedBytes": 10, "degradedCodes": []
+        }))
+        .map_err(|error| error.to_string())?;
+        bytes.resize(16_384, b' ');
+        fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+        let mut audit = audit_harness_hook_install(HarnessHookTarget::ClaudeCode, None, &[]);
+        assert_eq!(read_harness_hook_invocations_at(&root, &mut audit).len(), 1);
+        assert!(
+            audit
+                .findings
+                .iter()
+                .all(|finding| finding.code != "hook_invocation_unreadable")
+        );
+        bytes.push(b' ');
+        fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+        assert!(read_harness_hook_invocations_at(&root, &mut audit).is_empty());
+        assert!(
+            audit
+                .findings
+                .iter()
+                .any(|finding| finding.code == "hook_invocation_unreadable")
+        );
+
+        bytes.truncate(16_384);
+        fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+        let linked = temp.path().join("linked-state");
+        symlink(&root, &linked).map_err(|error| error.to_string())?;
+        let before = audit.findings.len();
+        assert!(read_harness_hook_invocations_at(&linked, &mut audit).is_empty());
+        assert_eq!(audit.findings.len(), before + 2);
+        let missing = root.join("pre_edit_recall.last.json");
+        symlink(root.join("absent.json"), &missing).map_err(|error| error.to_string())?;
+        let before = audit.findings.len();
+        assert_eq!(read_harness_hook_invocations_at(&root, &mut audit).len(), 1);
+        assert_eq!(audit.findings.len(), before + 1);
+        assert_eq!(
+            audit.findings.last().map(|finding| finding.code.as_str()),
+            Some("hook_invocation_unreadable")
+        );
+        assert_eq!(fs::read(&path).map_err(|error| error.to_string())?, bytes);
+        Ok(())
+    }
+
     #[test]
     fn ambient_context_noise_governor_budgets_injected_text() -> TestResult {
         let mut governor = AmbientContextNoiseGovernor::new();
@@ -5475,6 +5996,7 @@ mod tests {
             pre_edit_python(),
             session_start_python(),
             session_end_capture_python(),
+            post_bash_failure_python(),
         ] {
             for event in ["[]", "null", "42", "\"unexpected\""] {
                 assert_eq!(run_python_snippet_exit_code(script, event), Some(0));
@@ -5505,10 +6027,19 @@ mod tests {
         event: &serde_json::Value,
         launcher: &Path,
     ) -> Result<std::process::Output, String> {
+        run_python_hook_probe(script, event, launcher, &launcher.join("missing-ee"))
+    }
+
+    fn run_python_hook_probe(
+        script: &str,
+        event: &serde_json::Value,
+        launcher: &Path,
+        ee_binary: &Path,
+    ) -> Result<std::process::Output, String> {
         let mut child = Command::new("python3")
             .arg("-c")
             .arg(format!("{}\n{script}", python_invocation_recorder()))
-            .arg(launcher.join("missing-ee"))
+            .arg(ee_binary)
             .current_dir(launcher)
             .env("EE_AMBIENT_CONTEXT", "true")
             .env("EE_AMBIENT_CONTEXT_VERBOSITY", "standard")
@@ -5518,12 +6049,15 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("spawn Python hook probe: {error}"))?;
-        child
+        if let Err(error) = child
             .stdin
             .take()
             .ok_or("hook probe stdin missing")?
             .write_all(event.to_string().as_bytes())
-            .map_err(|error| format!("write hook probe event: {error}"))?;
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(format!("write hook probe event: {error}"));
+        }
         let output = child
             .wait_with_output()
             .map_err(|error| error.to_string())?;
@@ -5536,6 +6070,163 @@ mod tests {
             ));
         }
         Ok(output)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_edit_hook_recalls_apply_patch_files_and_move_destinations() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).map_err(|error| error.to_string())?;
+        let ee_binary = temp.path().join("ee-probe");
+        fs::write(
+            &ee_binary,
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+pathlib.Path("recall-argv.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+print(json.dumps({"success": True, "data": {"ambientContext": {"text": "Anchored recall fixture"}}, "degraded": []}))
+"#,
+        )
+        .map_err(|error| error.to_string())?;
+        fs::set_permissions(&ee_binary, fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        let event = serde_json::json!({
+            "cwd": workspace,
+            "session_id": "patch-recall",
+            "tool_name": "apply_patch",
+            "tool_input": "*** Begin Patch\n*** Update File: src/old name.rs\n*** Move to: src/new name.rs\n@@\n-old\n+new\n*** Add File: src/added.rs\n+*** Update File: not-a-target.rs\n+*** Move to: also-not-a-target.rs\n+body\u{2028}*** Delete File: unicode-spoof.rs\n*** Delete File: src/removed.rs\n*** Update File: ./src/added.rs\n@@ *** Update File: quoted-context.rs\n *** Delete File: quoted-content.rs\n-old\n+new\n*** End of File\n*** End Patch\n"
+        });
+        let output = run_python_hook_probe(pre_edit_python(), &event, temp.path(), &ee_binary)?;
+        assert!(output.stderr.is_empty());
+        let command: Vec<String> = serde_json::from_slice(
+            &fs::read(workspace.join("recall-argv.json")).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(command[0], "recall");
+        assert_eq!(command[1], "--use-daemon");
+        let paths: Vec<_> = command
+            .iter()
+            .filter_map(|argument| argument.strip_prefix("--path="))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "src/old name.rs",
+                "src/new name.rs",
+                "src/added.rs",
+                "src/removed.rs"
+            ]
+        );
+        let response: serde_json::Value =
+            serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+        let context = response["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .ok_or("hook context missing")?;
+        assert!(context.contains("Anchored recall fixture"));
+        assert!(context.contains("provenance=ee:ee.ambient_context.v1"));
+        assert_eq!(
+            response["hookSpecificOutput"]["hookEventName"],
+            "PreToolUse"
+        );
+        let duplicate = run_python_hook_probe(pre_edit_python(), &event, temp.path(), &ee_binary)?;
+        assert!(
+            duplicate.stdout.is_empty(),
+            "repeat context must stay deduplicated"
+        );
+        assert!(duplicate.stderr.is_empty());
+        assert!(!temp.path().join("recall-argv.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pre_edit_hook_ignores_malformed_or_unrelated_patch_strings() -> TestResult {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        for patch in [
+            "*** Update File: src/lib.rs\n@@\n-old\n+new\n*** End Patch",
+            "*** Begin Patch\n*** Add File: src/lib.rs\n+new",
+            "*** Begin Patch\n*** Add File: src/lib.rs\nbare body\n*** End Patch",
+            "*** Begin Patch\n*** Move to: src/lib.rs\n*** End Patch",
+            "*** Begin Patch\n*** Delete File: src/lib.rs\n*** Move to: next.rs\n*** End Patch",
+            "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old\n+new\n*** Move to: next.rs\n*** End Patch",
+            "*** Begin Patch\n*** Add File: \n+new\n*** End Patch",
+            "*** Begin Patch\n*** Add File: src/\0lib.rs\n+new\n*** End Patch",
+            "*** Begin Patch\n*** Add File: src/lib.rs\n+new\n*** End Patch\ntrailer",
+        ] {
+            let event = serde_json::json!({
+                "cwd": temp.path(), "tool_name": "apply_patch", "tool_input": patch
+            });
+            let output = run_python_hook_state_probe(pre_edit_python(), &event, temp.path())?;
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+            assert!(
+                !temp.path().join("relative-state").exists(),
+                "malformed patch must not invoke EE or record a command failure: {patch:?}"
+            );
+        }
+        let patch = "*** Begin Patch\n*** Delete File: src/lib.rs\n*** End Patch";
+        for tool in ["Edit", "Write", "Bash", ""] {
+            let event = serde_json::json!({
+                "cwd": temp.path(), "tool_name": tool, "tool_input": patch
+            });
+            let output = run_python_hook_state_probe(pre_edit_python(), &event, temp.path())?;
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+            assert!(!temp.path().join("relative-state").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pre_edit_patch_paths_obey_workspace_scope_and_budget() -> TestResult {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).map_err(|error| error.to_string())?;
+        let mut patch = format!(
+            "*** Begin Patch\n*** Delete File: ../outside.rs\n*** Delete File: {}\n*** Delete File: --config=literal.rs\n*** Delete File: $(touch sentinel).rs\n",
+            temp.path().join("absolute-outside.rs").display()
+        );
+        for index in 0..12 {
+            patch.push_str(&format!("*** Delete File: src/file{index}.rs\n"));
+        }
+        patch.push_str("*** End Patch\n");
+        let event = serde_json::json!({
+            "cwd": "workspace", "tool_name": "apply_patch", "tool_input": patch
+        });
+        let prefix = pre_edit_python()
+            .split_once("try:\n    result = subprocess.run(cmd,")
+            .ok_or("recall subprocess boundary missing")?
+            .0;
+        for (verbosity, limit, budget) in [
+            ("quiet", 4, "200"),
+            ("standard", 8, "400"),
+            ("verbose", 12, "800"),
+        ] {
+            let probe = format!(
+                "os.environ['EE_AMBIENT_CONTEXT_VERBOSITY'] = '{verbosity}'\n{prefix}\nprint(json.dumps(cmd))\n"
+            );
+            let output = run_python_hook_state_probe(&probe, &event, temp.path())?;
+            assert!(output.stderr.is_empty());
+            let command: Vec<String> =
+                serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+            let paths: Vec<_> = command
+                .iter()
+                .filter_map(|argument| argument.strip_prefix("--path="))
+                .collect();
+            assert_eq!(paths.len(), limit);
+            assert_eq!(paths[..2], ["--config=literal.rs", "$(touch sentinel).rs"]);
+            let last_expected = format!("src/file{}.rs", limit - 3);
+            assert_eq!(paths.last().copied(), Some(last_expected.as_str()));
+            assert!(
+                command
+                    .windows(2)
+                    .any(|pair| pair[0] == "--budget-tokens" && pair[1] == budget)
+            );
+        }
+        assert!(!workspace.join("sentinel").exists());
+        assert!(!workspace.join("relative-state").exists());
+        Ok(())
     }
 
     #[test]
@@ -5886,6 +6577,156 @@ for definition in payload["definitions"]:
         )
     }
 
+    #[cfg(unix)]
+    fn run_ambient_context_boundary_probe(probe: &str) -> TestResult {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let input = serde_json::json!({
+            "cwd": temp.path(),
+            "scripts": {
+                "orient": format!("{}\n{}", python_invocation_recorder(), session_start_python()),
+                "recall": format!("{}\n{}", python_invocation_recorder(), pre_edit_python()),
+                "capture": format!("{}\n{}", python_invocation_recorder(), session_end_capture_python()),
+            },
+        });
+        let harness = r####"import json, os, pathlib, subprocess, sys, time
+payload = json.load(sys.stdin)
+root = pathlib.Path(payload["cwd"])
+workspace = root / "workspace"
+workspace.mkdir()
+transcript = workspace / "transcript.jsonl"
+transcript.write_text("initial context\n", encoding="utf-8")
+state = root / "shared-state"
+calls = root / "calls.log"
+binary = root / "ee-context-probe"
+binary.write_text("#!" + sys.executable + "\n" + r'''
+import json, os, pathlib, sys
+with pathlib.Path(os.environ["EE_HOOK_TEST_CALLS"]).open("a") as log:
+    log.write("call\n")
+if sys.argv[1] == "capture":
+    data = {"suggestions": [{"proposedFields": {"content": "Preserve the observed recovery", "kind": "fact"}, "confidence": 0.8, "acceptCommand": "ee capture accept candidate-1", "rejectCommand": "ee capture reject candidate-1"}]}
+else:
+    data = {"ambientContext": {"text": "Preserve committed transaction boundaries.", "omittedBlocks": 0}}
+print(json.dumps({"success": True, "data": data, "degraded": []}))
+''', encoding="utf-8")
+binary.chmod(0o700)
+def spawn(surface, event, verbosity="standard", gate=None):
+    env = dict(os.environ, EE_AMBIENT_CONTEXT="true", EE_AMBIENT_CONTEXT_VERBOSITY=verbosity,
+               EE_AMBIENT_CONTEXT_STATE_DIR=str(state), EE_HOOK_TEST_CALLS=str(calls))
+    code = payload["scripts"][surface]
+    if gate is not None:
+        env["EE_HOOK_TEST_GATE"] = str(gate)
+        code = "import os, time\nwhile not os.path.exists(os.environ['EE_HOOK_TEST_GATE']): time.sleep(0.001)\n" + code
+    child = subprocess.Popen([sys.executable, "-c", code, str(binary)], cwd=root,
+                             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True)
+    child.stdin.write(json.dumps(event))
+    child.stdin.close()
+    child.stdin = None
+    return child
+def finish(child):
+    output, error = child.communicate(timeout=12)
+    assert child.returncode == 0 and not error, (child.returncode, output, error)
+    return json.loads(output) if output else None
+def run(surface, event, verbosity="standard"):
+    return finish(spawn(surface, event, verbosity))
+common = {"cwd": str(workspace), "session_id": "session-one", "transcript_path": "transcript.jsonl"}
+start = dict(common, hook_event_name="SessionStart", source="startup")
+edit = dict(common, hook_event_name="PreToolUse", tool_name="Edit", tool_input={"file_path": "src/lib.rs"})
+capture = dict(common, hook_event_name="Stop")
+def advance(label):
+    with transcript.open("a", encoding="utf-8") as stream:
+        stream.write(label + "\n")
+"####;
+        let output =
+            run_python_hook_state_probe(&format!("{harness}\n{probe}"), &input, temp.path())?;
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambient_context_boundaries_restore_scoped_claims_and_quiet_recall() -> TestResult {
+        run_ambient_context_boundary_probe(
+            r####"for surface, event in [("orient", start), ("recall", edit), ("capture", capture)]:
+    assert run(surface, event) is not None
+    assert run(surface, event) is None, "ordinary repeats must stay suppressed"
+other_session = dict(edit, session_id="session-two")
+other_workspace = root / "other-workspace"
+other_workspace.mkdir()
+other_edit = dict(edit, cwd=str(other_workspace))
+assert run("recall", other_session) is not None
+assert run("recall", other_edit) is not None
+for index, kind in enumerate(["compact", "compact", "clear", "resume", "normalized"]):
+    advance("boundary-" + str(index))
+    boundary = dict(start, source=kind)
+    if kind == "normalized":
+        boundary = dict(common, hook_event_name="CompactionResume", resume={"compacted": True})
+    assert run("orient", boundary) is not None
+    assert run("orient", boundary) is None, "the same stable boundary must reset only once"
+    for surface, event in [("recall", edit), ("capture", capture)]:
+        assert run(surface, event) is not None, "context lost at compaction must be replayable"
+        assert run(surface, event) is None
+    assert run("orient", boundary) is None
+    assert run("recall", edit) is None, "duplicate lifecycle hooks must not clear fresh edit claims"
+    assert run("recall", other_session) is None, "another session must retain its claims"
+    assert run("recall", other_edit) is None, "another workspace must retain its claims"
+advance("quiet-compact")
+quiet_boundary = dict(start, source="compact")
+before_calls = calls.read_text()
+assert run("orient", quiet_boundary, "quiet") is None
+assert calls.read_text() == before_calls, "quiet must not invoke orientation"
+assert run("recall", edit, "quiet") is not None
+assert run("recall", edit, "quiet") is None
+assert run("orient", quiet_boundary, "quiet") is None
+assert run("recall", edit, "quiet") is None, "duplicate quiet hooks must not clear fresh claims"
+for transcript_path in ["missing.jsonl", str(workspace), "x" * 4097]:
+    boundary = dict(start, source="compact", transcript_path=transcript_path)
+    assert run("orient", boundary) is not None, "unidentified boundaries must fail open"
+    assert run("orient", start) is None, "forced replay must still register its own claim"
+    assert run("recall", edit) is not None
+    assert run("recall", edit) is None
+cache_text = (state / "ambient_context_seen.json").read_text()
+cache = json.loads(cache_text)
+assert len(cache) <= 1024 and len(cache_text.encode("utf-8")) <= 262144
+assert str(transcript) not in cache_text and "session-one" not in cache_text
+"####,
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambient_context_boundary_serializes_parallel_reset_and_claims() -> TestResult {
+        run_ambient_context_boundary_probe(
+            r####"assert run("orient", start) is not None
+assert run("recall", edit) is not None
+advance("parallel-compact")
+boundary = dict(start, source="compact")
+gate = root / "boundary-ready"
+children = [spawn("orient", boundary, gate=gate) for _ in range(4)]
+gate.touch()
+outputs = [finish(child) for child in children]
+assert sum(output is not None for output in outputs) == 1, outputs
+assert run("orient", boundary) is None
+assert run("recall", edit) is not None
+assert run("recall", edit) is None
+
+# A busy cache must not suppress the fresh context. The best-effort claim
+# after replay also leaves later ordinary startup de-duplication intact.
+import fcntl
+advance("locked-compact")
+with (state / "ambient_context_seen.json.lock").open("a+b") as lock:
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    started = time.monotonic()
+    assert run("orient", boundary) is not None
+    assert time.monotonic() - started < 3
+assert run("orient", boundary) is not None
+assert run("orient", boundary) is None
+assert run("orient", start) is None
+"####,
+        )
+    }
+
     #[test]
     fn ambient_dedup_upgrade_recognizes_previous_unmanaged_hook_bodies() -> TestResult {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
@@ -6000,6 +6841,146 @@ for definition in payload["definitions"]:
             assert_eq!(state.degraded_messages, expected);
             assert_eq!(state.emitted_bytes, 0);
         }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn journal_hook_probe_binary(root: &Path) -> Result<PathBuf, String> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let binary = root.join("ee-journal-probe");
+        fs::write(
+            &binary,
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+payload = sys.stdin.read()
+pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.argv[1:], "stdin": payload}), encoding="utf-8")
+"#,
+        )
+        .map_err(|error| error.to_string())?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
+            .map_err(|error| error.to_string())?;
+        Ok(binary)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_bash_failure_hook_preserves_jsonl_evidence_and_session_identity() -> TestResult {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).map_err(|error| error.to_string())?;
+        let binary = journal_hook_probe_binary(temp.path())?;
+        let command = format!("--literal-option\n{}\0tail", "é".repeat(2500));
+        let stderr = format!("--stderr-option\n{}\0last failure", "失敗".repeat(1500));
+        assert!(
+            post_bash_failure_python().contains(&format!(
+                "SESSION_KEY_MAX_BYTES = {}",
+                crate::core::journal::JOURNAL_SESSION_KEY_MAX_BYTES
+            )),
+            "the hook identity bound must match the journal contract"
+        );
+        for (field, session) in [
+            ("session_id", " session-one ".to_owned()),
+            ("sessionId", "s".repeat(128)),
+            ("session_id", "會".repeat(43)),
+            ("sessionId", format!("{}different", "會".repeat(43))),
+        ] {
+            let mut event = serde_json::json!({
+                "cwd": workspace,
+                "tool_name": "Bash",
+                "tool_input": {"command": command},
+                "tool_response": {"exitCode": "-9", "stderr": stderr},
+            });
+            event[field] = serde_json::json!(session);
+            let output =
+                run_python_hook_probe(post_bash_failure_python(), &event, temp.path(), &binary)?;
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+            let captured: serde_json::Value = serde_json::from_slice(
+                &fs::read(workspace.join("journal-hook-capture.json"))
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            assert_eq!(
+                captured["argv"],
+                serde_json::json!(["journal", "append", "--stdin", "--source", "hook", "--json"]),
+                "no observed command, error text, session, or path belongs in argv"
+            );
+            let payload = captured["stdin"].as_str().ok_or("missing JSONL input")?;
+            assert_eq!(payload.lines().count(), 1);
+            let draft: serde_json::Value =
+                serde_json::from_str(payload).map_err(|error| error.to_string())?;
+            assert_eq!(draft["kind"], "command_failure");
+            assert_eq!(draft["cmd"], command);
+            assert_eq!(draft["stderrTail"], stderr);
+            assert_eq!(draft["cwd"], workspace.display().to_string());
+            assert_eq!(draft["exitCode"], -9);
+            let session = session.trim();
+            let expected_session =
+                if session.len() > crate::core::journal::JOURNAL_SESSION_KEY_MAX_BYTES {
+                    format!("hook-session:{}", harness_settings_hash(session.as_bytes()))
+                } else {
+                    session.to_owned()
+                };
+            assert_eq!(draft["sessionKey"], expected_session);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_bash_failure_hook_ignores_invalid_successful_and_oversized_events() -> TestResult {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let binary = journal_hook_probe_binary(temp.path())?;
+        let mut events = Vec::new();
+        for code in [
+            serde_json::json!(0),
+            serde_json::json!(true),
+            serde_json::json!(false),
+            serde_json::json!(1.5),
+            serde_json::json!("failed"),
+            serde_json::json!(null),
+            serde_json::json!({}),
+            serde_json::json!([]),
+            serde_json::json!("9223372036854775808"),
+        ] {
+            events.push(serde_json::json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": "cargo test"},
+                "tool_response": {"exit_code": code},
+            }));
+        }
+        events.push(serde_json::json!({
+            "tool_name": "Read",
+            "tool_input": {"command": "cargo test"},
+            "tool_response": {"exit_code": 1},
+        }));
+        events.push(serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "x".repeat(1_048_576)},
+            "tool_response": {"exit_code": 1},
+        }));
+        for mut event in events {
+            event["cwd"] = serde_json::json!(temp.path());
+            let output =
+                run_python_hook_probe(post_bash_failure_python(), &event, temp.path(), &binary)?;
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+            assert!(
+                !temp.path().join("journal-hook-capture.json").exists(),
+                "invalid or non-failure events must not invoke the journal writer"
+            );
+        }
+
+        let event = serde_json::json!({
+            "cwd": temp.path(),
+            "tool_name": "Bash",
+            "tool_input": {"command": "cargo test"},
+            "tool_response": {"exit_code": 101},
+        });
+        let output = run_python_hook_state_probe(post_bash_failure_python(), &event, temp.path())?;
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
         Ok(())
     }
 
@@ -6286,6 +7267,27 @@ for definition in payload["definitions"]:
             );
         }
         Ok(())
+    }
+
+    /// bd-pj9oc: a child forked by a parallel test holds the lock until it execs, so the
+    /// lock must wait out a short-lived holder instead of failing on the first try.
+    #[test]
+    fn harness_settings_lock_waits_out_a_briefly_held_lock() -> TestResult {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let backup = harness_backup_path(&temp.path().join("settings.json"));
+        let held = HarnessSettingsLock::acquire(&backup).map_err(|error| error.message())?;
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                HarnessSettingsLock::acquire(&backup)
+                    .map(drop)
+                    .map_err(|error| error.message())
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(held);
+            waiter
+                .join()
+                .map_err(|_| "lock waiter panicked".to_owned())?
+        })
     }
 
     #[cfg(unix)]

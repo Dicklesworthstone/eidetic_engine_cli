@@ -306,7 +306,40 @@
       "topPositive": [],
       "topNegative": [],
       "entries": []
-    }
+    },
+    "cards": [
+      {
+        "id": "card_selection_score",
+        "kind": "certificate",
+        "title": "Memory selection score",
+        "summary": "Intrinsic selection score 0.840",
+        "math": {
+          "value": 0.840000,
+          "substitutedValues": "selection_score = 0.5 * confidence(0.92) + 0.3 * utility(0.80) + 0.2 * importance(0.70) = 0.84"
+        }
+      },
+      {
+        "id": "card_pack_selection",
+        "kind": "audit",
+        "title": "Latest recorded pack selection",
+        "summary": "Rank 1 in the latest recorded pack",
+        "math": {
+          "value": 0.910000,
+          "unit": "recorded relevance"
+        }
+      },
+      {
+        "id": "card_posterior_mean",
+        "kind": "certificate",
+        "title": "Estimated helpfulness",
+        "summary": "Estimated helpful rate 50.0%",
+        "math": {
+          "formula": "mean = alpha / (alpha + beta)",
+          "value": 0.500000,
+          "substitutedValues": "alpha = 0.5, beta = 0.5"
+        }
+      }
+    ]
   },
   "degraded": [
     {

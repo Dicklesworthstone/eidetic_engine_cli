@@ -4,11 +4,12 @@
   "title": "ee.orient.v1",
   "description": "Read-only agent-orientation bundle. The root and orient-owned fast-content and nearby-store fields are strict; independently versioned component payloads remain delegated to their own public contracts.",
   "field_presets": {
-    "minimal": ["schema", "command", "mode", "workspace", "task", "nextCommands"],
+    "minimal": ["schema", "command", "mode", "embed_backend", "workspace", "task", "nextCommands"],
     "summary": [
       "schema",
       "command",
       "mode",
+      "embed_backend",
       "workspace",
       "task",
       "fastContent",

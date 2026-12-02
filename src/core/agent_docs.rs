@@ -5,7 +5,7 @@ use crate::core::decide::{
 };
 use crate::core::docs_bootstrap::{DOCS_BOOTSTRAP_APPLY_SCHEMA_V1, DOCS_BOOTSTRAP_RUN_SCHEMA_V1};
 use crate::core::recall::RECALL_SCHEMA_V1;
-use crate::hooks::HARNESS_HOOK_INSTALL_SCHEMA_V1;
+use crate::hooks::HARNESS_HOOK_INSTALL_SCHEMA_V2;
 use crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2;
 use crate::models::{ERROR_SCHEMA_V2, PACK_SCHEMA_V2, RESPONSE_SCHEMA_V2};
 
@@ -262,18 +262,23 @@ pub struct PathEntry {
     pub env_override: Option<&'static str>,
 }
 
+/// `env_override` names a variable only when commands read it to resolve the
+/// path. `EE_DATABASE_PATH` and `EE_INDEX_DIR` are registered and feed the
+/// merged `[storage]` config, but workspace commands open `--database` or the
+/// `<workspace>/.ee` default regardless, so neither is listed
+/// (bd-env-store-override-advertised-not-read-p6iqy).
 pub const DEFAULT_PATHS: &[PathEntry] = &[
     PathEntry {
         name: "database",
         default: "<workspace>/.ee/ee.db",
         description: "SQLite database storing memories, sessions, and metadata",
-        env_override: Some(EnvVar::DatabasePath.name()),
+        env_override: None,
     },
     PathEntry {
         name: "index_dir",
         default: "<workspace>/.ee/index/",
         description: "Directory containing search indexes",
-        env_override: Some(EnvVar::IndexDir.name()),
+        env_override: None,
     },
     PathEntry {
         name: "config",
@@ -537,7 +542,7 @@ pub const CONTRACTS: &[ContractEntry] = &[
     ContractEntry {
         name: "memory_anchors",
         schema: MEMORY_ANCHORS_SCHEMA_V1,
-        description: "Redaction-safe code-anchor listing, preview, and additive attachment preserving the existing memory's content and source provenance",
+        description: "Redaction-safe code-anchor listing, attachment, and commit-bound revalidation of explicitly attached paths",
         stability: "stable",
     },
     ContractEntry {
@@ -572,7 +577,7 @@ pub const CONTRACTS: &[ContractEntry] = &[
     },
     ContractEntry {
         name: "hook_harness_install",
-        schema: HARNESS_HOOK_INSTALL_SCHEMA_V1,
+        schema: HARNESS_HOOK_INSTALL_SCHEMA_V2,
         description: "Agent-harness hook generation, install, and undo report for Claude Code, Codex, and capability-gap targets",
         stability: "stable",
     },
@@ -1173,6 +1178,12 @@ pub const JOURNAL_CAPTURE_RECIPE_FAILURES: &[FailureBranchEntry] = &[
     },
 ];
 
+const OUTCOME_CALIBRATION_RECIPE_FAILURES: &[FailureBranchEntry] = &[FailureBranchEntry {
+    condition: "the window contains no feedback with a historical prediction",
+    jq: r#".data | select(.sampleCount == 0) | {eventsInWindow, exclusions}"#,
+    next_action: "Inspect exclusions and retry with an explicit window containing applied feedback.",
+}];
+
 const OUTCOME_HARVEST_RECIPE_FAILURES: &[FailureBranchEntry] = &[
     FailureBranchEntry {
         condition: "the bounded scan has no eligible corroborated promotion candidates",
@@ -1240,7 +1251,7 @@ pub const AGENT_DOC_RECIPES: &[AgentDocsRecipeEntry] = &[
     AgentDocsRecipeEntry {
         id: "attach-code-anchors",
         title: "Attach code anchors without revising a memory",
-        description: "Preview validated additive anchors, then remove --dry-run to apply. Omit --path and --symbol to list existing code anchors. Content and source provenance remain unchanged.",
+        description: "Preview validated additive anchors, then remove --dry-run to apply. Omit --path and --symbol to list existing code anchors. To revalidate reviewed path anchors, use --path and --revalidate-at with the full current workspace HEAD commit ID.",
         category: "memory",
         command: "ee memory anchors <memory-id> --path src/db/mod.rs --symbol DbConnection::open_memory --dry-run --workspace . --json",
         jq: r#".data | {memoryId, status, dryRun, persisted, changed, addedAnchorCount, anchors, auditId, indexJobId}"#,
@@ -1366,6 +1377,16 @@ pub const AGENT_DOC_RECIPES: &[AgentDocsRecipeEntry] = &[
         jq: r#"{status: .data.status, targetId: .data.targetId, targetType: .data.targetType, feedback: .data.feedback, degraded: (.data.degraded // .degraded // [])}"#,
         success_check: r#".schema == "ee.response.v2" and .success == true"#,
         failure_branches: JOURNAL_CAPTURE_RECIPE_FAILURES,
+    },
+    AgentDocsRecipeEntry {
+        id: "calibrate-outcome-confidence",
+        title: "Compare historical confidence with later feedback",
+        description: "Inspect reliability buckets and Brier scores for admitted memory and rule feedback. Add --honesty for per-class intervals and sparse-class abstention.",
+        category: "feedback",
+        command: "ee outcome calibration --since <RFC3339-start> --until <RFC3339-end> --workspace . --json",
+        jq: r#".data | {sampleCount, brierScore, classes, exclusions, tableHash}"#,
+        success_check: r#".data.schema == "ee.outcome.calibration.v1" and .data.readOnly == true"#,
+        failure_branches: OUTCOME_CALIBRATION_RECIPE_FAILURES,
     },
     AgentDocsRecipeEntry {
         id: "harvest-pack-outcomes",
@@ -1504,8 +1525,8 @@ pub const AGENT_DOC_RECIPES: &[AgentDocsRecipeEntry] = &[
         description: "Preview, install, or undo managed recall hook snippets for Claude Code or Codex while preserving the harness settings file.",
         category: "hooks",
         command: "ee hook claude-code --print --workspace . --json",
-        jq: r#"{harness: .data.harness, mode: .data.mode, supported: .data.supported, writtenPaths: .data.writtenPaths, capabilityGaps: .data.capabilityGaps}"#,
-        success_check: r#".schema == "ee.response.v2" and .success == true and .data.schema == "ee.hook.harness_install.v1""#,
+        jq: r#".data.harnessInstall | {harness, mode, supported, writtenPaths, capabilityGaps, installAudit}"#,
+        success_check: r#".schema == "ee.response.v2" and .success == true and .data.harnessInstall.schema == "ee.hook.harness_install.v2""#,
         failure_branches: HOOK_HARNESS_RECIPE_FAILURES,
     },
 ];
@@ -1635,6 +1656,24 @@ mod tests {
         for path in DEFAULT_PATHS {
             ensure(!path.name.is_empty(), "path name non-empty")?;
             ensure(!path.default.is_empty(), "path default non-empty")?;
+        }
+        Ok(())
+    }
+
+    /// bd-env-store-override-advertised-not-read-p6iqy: workspace commands
+    /// resolve the store from `--database` or `<workspace>/.ee` and read
+    /// neither variable, so listing one as a path override tells agents to set
+    /// something that changes nothing. List it again only with its resolver.
+    #[test]
+    fn default_paths_advertise_no_store_override_commands_ignore() -> TestResult {
+        for path in DEFAULT_PATHS {
+            ensure(
+                !matches!(
+                    path.env_override,
+                    Some(name) if name == EnvVar::DatabasePath.name() || name == EnvVar::IndexDir.name()
+                ),
+                format!("{} advertises an override no command reads", path.name),
+            )?;
         }
         Ok(())
     }

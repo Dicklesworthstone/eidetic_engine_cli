@@ -123,7 +123,7 @@ fn resource_admission_sample(decision: &str, recommended_profile: &str) -> Value
         "nextCommands": if decision == "wait_for_rch" {
             json!(["rch status --json"])
         } else {
-            json!(["ee pack <task> --resource-profile constrained --json"])
+            json!(["ee pack <task> --resource-profile lean --json"])
         },
         "nextCommandActions": [
             {
@@ -1674,6 +1674,9 @@ fn actionable_queue_collection_is_read_only_and_records_command_ids() -> TestRes
                 "scripts/br_retry.sh".to_owned(),
                 "actionable".to_owned(),
                 "--json".to_owned(),
+                "--no-auto-import".to_owned(),
+                "--no-auto-flush".to_owned(),
+                "--allow-stale".to_owned(),
             ],
             stdout.to_owned(),
         )],

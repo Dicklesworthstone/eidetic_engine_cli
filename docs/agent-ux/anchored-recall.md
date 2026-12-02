@@ -108,9 +108,10 @@ are exact, case-sensitive names; a trailing `()` is normalized away. File
 existence is not proof of an anchor's meaning: the caller supplies the
 relationship, and attachment does not read or index source-file contents.
 
-Reports use `ee.memory.anchors.v1` under `data`. `status` is `listed`,
-`would_attach`, `attached`, or `unchanged`; `dryRun`, `persisted`, `changed`,
-and `addedAnchorCount` describe the result. `anchors[]` always contains typed
+Reports use `ee.memory.anchors.v1` under `data`. Listing returns `listed`.
+Attachment returns `would_attach`, `attached`, or `unchanged`. Revalidation
+returns `would_revalidate`, `revalidated`, or `unchanged`. The report includes
+`dryRun`, `persisted`, `changed`, and `addedAnchorCount`. `anchors[]` always contains typed
 hashes and redacted display values. Its optional `locator` field shows the
 exact normalized path or symbol when the same public redaction screen used
 by recall admits it, so a preview identifies the relationship being added.
@@ -118,6 +119,46 @@ The human renderer shows this locator too. Unsafe or unavailable locators
 are omitted rather than replaced with a misleading path; their hashes remain
 available. Raw memory bodies and source provenance are not included.
 `auditId` and `indexJobId` identify the durable operation when one was needed.
+
+## Revalidate a Reviewed Path
+
+When a path anchor drifts, read the existing memory and review the current
+committed file to confirm that the memory still applies. Run the commands
+from the EE workspace directory. The `:./` prefix resolves the committed path
+from that directory even when the workspace is nested inside a larger Git
+repository. Here `$memory_id` identifies the memory reviewed above.
+
+```bash
+commit=$(git rev-parse --verify 'HEAD^{commit}') &&
+  git show "${commit}:./src/db/mod.rs" &&
+  ee memory anchors "$memory_id" --path src/db/mod.rs --revalidate-at "$commit" \
+    --actor reviewer --dry-run --workspace . --json
+```
+
+After reviewing the preview, apply the same commit and paths.
+
+```bash
+ee memory anchors "$memory_id" --path src/db/mod.rs --revalidate-at "$commit" \
+  --actor reviewer --workspace . --json
+```
+
+Supply the full lowercase 40-character SHA-1 of the current workspace HEAD.
+Each selected path must be public, explicitly attached to this live eligible
+memory, and match its committed bytes on disk. Repeat `--path` for files
+reviewed at the same commit. Symbol selectors are ineligible. Revalidation
+updates freshness and its Git baseline while preserving the immutable memory
+body. A persisted change returns its `auditId` and `indexJobId`.
+`addedAnchorCount` is zero because each selected anchor already exists.
+
+The preview, apply, and unchanged responses all echo the verified commit in
+`data.revalidation.reviewedCommit`. For each selected path,
+`data.revalidation.paths[]` records the prior canonical freshness state,
+the prior explicit binding's commit (`null` if unavailable), and whether the
+path needs an update. On apply, these fields describe the state before the
+transaction. For example, a stale path in a mixed batch can report
+`changed: true` alongside an already-current path with `changed: false`.
+Match each `anchorValueHash` to `data.anchors[].anchorValueHash` for its public
+locator. The human output shows the same decision and prior capture per path.
 
 ## Preview and Backfill Existing Memories
 
@@ -214,8 +255,35 @@ ee hook codex --install --workspace . --json
 ee hook codex --undo --workspace . --json
 ```
 
-The install report uses `ee.hook.harness_install.v1`. It includes the harness,
-mode, written paths, backup path, snippets, plan entries, and capability gaps.
+The install report uses `ee.hook.harness_install.v2` under
+`data.harnessInstall`. It includes the harness, mode, written paths, backup
+path, snippets, plan entries, capability gaps, and installation audit.
+
+### Harness report migration from v1 to v2
+
+Version 2 adds `installAudit.findings[].hookCounts` for each expected event:
+
+- `managedCount`: commands owned by explicit EE hook or group metadata.
+- `legacyUnmanagedCount`: recognized EE commands without ownership metadata,
+  including exact current commands copied without their marker.
+- `eeHookCount`: the sum of the managed and legacy counts.
+- `duplicateCount`: the number of extra EE commands beyond one for the event.
+
+Custom ownership markers take precedence over copied EE command text. Custom
+hooks are excluded from these counts and preserved during installation.
+`installAudit.duplicateEventCount` counts events with duplicates;
+`duplicateHookCount` sums their extra commands. The counts come from the same
+ownership classification used for migration and deduplication.
+
+A confirmed missing configuration or absent expected event has zero counts.
+Unreadable, malformed, unsupported, or unresolved settings produce `null`
+counts; non-event findings also have `hookCounts: null`. Consumers should
+retain that distinction when deciding whether a reinstall is needed.
+`ee hook status --json` exposes the same audit under `data.installAudit`
+and includes per-event counts in duplicate/stale degradation details.
+Update report schema checks to v2 and read these fields directly instead of
+extracting numbers from diagnostic prose.
+
 The managed snippets inject a small recall block before edits and capture
 failure context after commands when the harness supports those events. Unsupported
 targets return capability gaps; keep recall as an explicit pre-edit command for
@@ -280,7 +348,7 @@ is under `data.recall` and declares `schema: "ee.recall.v1"`.
 ee schema export ee.recall.v1 --json
 ee schema export ee.memory.anchors.v1 --json
 ee schema export ee.index.backfill_anchors.v1 --json
-ee schema export ee.hook.harness_install.v1 --json
+ee schema export ee.hook.harness_install.v2 --json
 ```
 
 Budget truncation uses the shared governor code `output_truncated_budget`, not

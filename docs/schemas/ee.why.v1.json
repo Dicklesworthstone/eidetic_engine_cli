@@ -9,6 +9,22 @@
   "properties": {
     "schema": { "type": "string", "const": "ee.why.v1" },
     "memoryId": { "type": "string" },
+    "cards": {
+      "type": "array",
+      "description": "Selection, recorded pack relevance, and posterior cards backed by this explanation. The cards profile controls math and provenance.",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "title", "summary"],
+        "properties": {
+          "id": { "type": "string" },
+          "kind": { "enum": ["certificate", "audit"] },
+          "title": { "type": "string" },
+          "summary": { "type": "string" },
+          "math": { "type": "object" },
+          "provenance": { "type": "string" }
+        }
+      }
+    },
     "graph": {
       "type": "object",
       "additionalProperties": false,

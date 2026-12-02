@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Output, Stdio};
 
-use ee::hooks::{HarnessHookInstallOptions, HarnessHookTarget, generate_harness_hook_install};
+use ee::hooks::{
+    HARNESS_HOOK_INSTALL_SCHEMA_V2, HarnessHookCounts, HarnessHookInstallOptions,
+    HarnessHookTarget, generate_harness_hook_install,
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -48,6 +51,172 @@ fn successful(output: Output) -> Result<Value, String> {
             String::from_utf8_lossy(&output.stdout)
         )
     })
+}
+
+#[cfg(unix)]
+fn hook_argv_probe_binary(root: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let binary = root.join("ee-hook-argv-probe");
+    fs::write(
+        &binary,
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys
+with pathlib.Path("hook-argv.jsonl").open("a", encoding="utf-8") as stream:
+    stream.write(json.dumps(sys.argv) + "\n")
+print(json.dumps({"success": True, "degraded": [], "data": {"ambientContext": {"text": "Preserve release evidence.", "omittedBlocks": 0}, "suggestions": []}}))
+"#,
+    )
+    .map_err(|error| error.to_string())?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))
+        .map_err(|error| error.to_string())?;
+    Ok(binary)
+}
+
+#[cfg(unix)]
+fn run_generated_hook(root: &Path, command: &str, event: &[u8]) -> Result<Output, String> {
+    let mut child = isolated_command("sh", root)
+        .args(["-c", command])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| error.to_string())?;
+    if let Err(error) = child
+        .stdin
+        .take()
+        .ok_or("missing hook stdin")?
+        .write_all(event)
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(error.to_string());
+    }
+    child.wait_with_output().map_err(|error| error.to_string())
+}
+
+#[cfg(unix)]
+#[test]
+fn generated_session_hook_keeps_tasks_literal_through_the_cli_parser() -> TestResult {
+    use clap::Parser as _;
+
+    for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        let binary = hook_argv_probe_binary(root)?;
+        let mut opts = options(target, &root.join("settings.json"), false, false);
+        opts.ee_binary_path = Some(binary);
+        let report = generate_harness_hook_install(&opts).map_err(|error| error.message())?;
+        let snippet = report
+            .snippets
+            .iter()
+            .find(|snippet| snippet.event == "SessionStart")
+            .ok_or("SessionStart snippet missing")?;
+        for (index, task) in [
+            "--help",
+            "--database=other.db",
+            "--max-tokens=1",
+            "--workspace=other",
+            "--",
+            "- prepare release",
+            "Release 'quoted' files\n$(touch hook-task-sentinel)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let event = json!({
+                "cwd": root,
+                "session_id": format!("literal-task-{index}"),
+                "task": task,
+                "hook_event_name": "SessionStart"
+            });
+            let output = run_generated_hook(root, &snippet.command, event.to_string().as_bytes())?;
+            assert!(output.stderr.is_empty());
+            let response = successful(output)?;
+            assert!(
+                response["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Preserve release evidence."))
+            );
+            let calls = fs::read_to_string(root.join("hook-argv.jsonl"))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(calls.lines().count(), index + 1);
+            let argv: Vec<String> =
+                serde_json::from_str(calls.lines().last().ok_or("hook argv missing")?)
+                    .map_err(|error| error.to_string())?;
+            // Parse what the generated Python actually passed, using the real
+            // CLI contract. A successful fixture response alone cannot detect
+            // tasks that Clap would interpret as flags or built-in help.
+            let parsed = ee::cli::Cli::try_parse_from(argv).map_err(|error| error.to_string())?;
+            assert_eq!(parsed.workspace.as_deref(), Some(Path::new(".")));
+            let Some(ee::cli::Command::Orient(orient)) = parsed.command else {
+                return Err("session hook did not invoke orient".to_owned());
+            };
+            assert_eq!(orient.task, task);
+            assert_eq!(orient.database, None);
+            assert_eq!(orient.max_tokens, 1072);
+            assert_eq!(orient.candidate_pool, Some(20));
+            assert!(orient.fast && orient.include_primer && orient.use_daemon);
+        }
+        assert!(!root.join("hook-task-sentinel").exists());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn generated_hooks_ignore_invalid_events_without_invoking_ee_or_recording_state() -> TestResult {
+    for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        let binary = hook_argv_probe_binary(root)?;
+        let mut opts = options(target, &root.join("settings.json"), false, false);
+        opts.ee_binary_path = Some(binary);
+        let report = generate_harness_hook_install(&opts).map_err(|error| error.message())?;
+        assert_eq!(report.snippets.len(), 4);
+        for snippet in &report.snippets {
+            for event in ["", "{", "null", "42", "true", "[]", "\"unexpected\""] {
+                let output = run_generated_hook(root, &snippet.command, event.as_bytes())?;
+                assert!(output.status.success(), "{}: {event:?}", snippet.event);
+                assert!(output.stdout.is_empty(), "{}: {event:?}", snippet.event);
+                assert!(output.stderr.is_empty(), "{}: {event:?}", snippet.event);
+                assert!(
+                    !root.join("hook-argv.jsonl").exists(),
+                    "{} invoked EE for invalid input {event:?}",
+                    snippet.event
+                );
+                assert!(
+                    !root.join(".ee").exists(),
+                    "{} wrote hook state for invalid input {event:?}",
+                    snippet.event
+                );
+            }
+        }
+        // Positive controls prove both session wrappers can invoke the same
+        // executable from this launcher when a valid event is supplied.
+        for (index, id) in [
+            "ee-ambient-session-orient",
+            "ee-ambient-session-capture-suggest",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let snippet = report
+                .snippets
+                .iter()
+                .find(|snippet| snippet.id == id)
+                .ok_or("session snippet missing")?;
+            let event = json!({
+                "cwd": root, "session_id": id, "hook_event_name": snippet.event
+            });
+            let output = run_generated_hook(root, &snippet.command, event.to_string().as_bytes())?;
+            assert!(output.status.success());
+            assert!(output.stderr.is_empty());
+            let calls = fs::read_to_string(root.join("hook-argv.jsonl"))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(calls.lines().count(), index + 1);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -328,7 +497,7 @@ fn generated_session_hook_delivers_context_and_records_runtime_outcomes() -> Tes
         .iter()
         .find(|snippet| snippet.event == "SessionStart")
         .ok_or("SessionStart snippet missing")?;
-    let invoke = |command: &str, session: &str| -> Result<Output, String> {
+    let invoke = |command: &str, session: &str, task: &str| -> Result<Output, String> {
         let mut child = isolated_command("sh", root)
             .args(["-c", command])
             .stdin(Stdio::piped())
@@ -336,7 +505,7 @@ fn generated_session_hook_delivers_context_and_records_runtime_outcomes() -> Tes
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| error.to_string())?;
-        let event = serde_json::json!({"cwd": root, "session_id": session, "task": "prepare release", "hook_event_name": "SessionStart"});
+        let event = serde_json::json!({"cwd": root, "session_id": session, "task": task, "hook_event_name": "SessionStart"});
         child
             .stdin
             .take()
@@ -353,7 +522,7 @@ fn generated_session_hook_delivers_context_and_records_runtime_outcomes() -> Tes
     // what a 2026-10-23 dispatch actually returned and which names none of the
     // three. The outcome IS recorded, in the state file this test already reads
     // below, so read it here instead of reporting the emptiness.
-    let first = invoke(&snippet.command, "first")?;
+    let first = invoke(&snippet.command, "first", "prepare release")?;
     if first.stdout.is_empty() {
         let recorded = root.join(".ee/hook-state/session_start_orient.last.json");
         return Err(format!(
@@ -393,11 +562,23 @@ fn generated_session_hook_delivers_context_and_records_runtime_outcomes() -> Tes
             .map_err(|error| error.to_string())?;
     assert_eq!(state["outcome"], "emitted");
     assert_eq!(state["emittedBytes"], context.len());
-    let duplicate = invoke(&snippet.command, "first")?;
+    let duplicate = invoke(&snippet.command, "first", "prepare release")?;
     assert!(duplicate.status.success());
     assert!(
         duplicate.stdout.is_empty(),
         "same-session context must be deduplicated"
+    );
+
+    let literal = successful(invoke(
+        &snippet.command,
+        "leading-hyphen-task",
+        "- prepare release",
+    )?)?;
+    assert!(
+        literal["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .is_some_and(|text| text.contains("Verify release checksums")),
+        "a leading-hyphen task must still retrieve real stored context: {literal}"
     );
 
     // A real exec failure must remain fail-open but be visible even though
@@ -412,7 +593,7 @@ fn generated_session_hook_delivers_context_and_records_runtime_outcomes() -> Tes
         .find(|snippet| snippet.event == "SessionStart")
         .ok_or("broken test snippet missing")?
         .command;
-    let failed = invoke(broken_command, "second")?;
+    let failed = invoke(broken_command, "second", "prepare release")?;
     assert!(
         failed.status.success(),
         "hook failures must leave the harness running"
@@ -793,6 +974,17 @@ fn install_audit_reports_missing_fresh_and_docs() -> TestResult {
     if missing.install_audit.hook_missing_count == 0 {
         return Err("missing audit should count missing installable hooks".to_owned());
     }
+    assert_eq!(missing.schema, HARNESS_HOOK_INSTALL_SCHEMA_V2);
+    assert_eq!(missing.install_audit.duplicate_event_count, Some(0));
+    assert_eq!(missing.install_audit.duplicate_hook_count, Some(0));
+    assert!(
+        missing
+            .install_audit
+            .findings
+            .iter()
+            .filter(|finding| finding.code == "missing_hook")
+            .all(|finding| finding.hook_counts == Some(HarnessHookCounts::default()))
+    );
     if !missing.written_paths.is_empty() || settings_path.exists() {
         return Err("read-only audit must not write a missing settings file".to_owned());
     }
@@ -840,6 +1032,21 @@ fn install_audit_reports_missing_fresh_and_docs() -> TestResult {
     }
     if !fresh.install_audit.repair_plan.is_empty() {
         return Err("fresh audit should not emit repair actions".to_owned());
+    }
+    assert_eq!(fresh.install_audit.duplicate_event_count, Some(0));
+    assert_eq!(fresh.install_audit.duplicate_hook_count, Some(0));
+    for finding in &fresh.install_audit.findings {
+        if finding.code == "hook_present_fresh" {
+            assert_eq!(
+                finding.hook_counts,
+                Some(HarnessHookCounts {
+                    managed_count: 1,
+                    legacy_unmanaged_count: 0,
+                    ee_hook_count: 1,
+                    duplicate_count: 0,
+                })
+            );
+        }
     }
 
     Ok(())
@@ -895,12 +1102,12 @@ fn install_audit_reclaims_exact_commands_without_metadata() -> TestResult {
 #[test]
 fn install_audit_detects_and_repairs_duplicate_commands_per_event() -> TestResult {
     for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
-        for (same_group, strip_first_marker, strip_duplicate_marker) in [
-            (false, false, false),
-            (false, false, true),
-            (false, true, true),
-            (true, false, false),
-            (true, true, true),
+        for (same_group, strip_first_marker, strip_duplicate_marker, managed_count) in [
+            (false, false, false, 2),
+            (false, false, true, 1),
+            (false, true, true, 0),
+            (true, false, false, 2),
+            (true, true, true, 0),
         ] {
             let temp = TempDir::new().map_err(|error| error.to_string())?;
             let settings_path = temp.path().join("settings.json");
@@ -944,16 +1151,46 @@ fn install_audit_detects_and_repairs_duplicate_commands_per_event() -> TestResul
                 .filter(|finding| finding.code == "duplicate_hook")
                 .collect();
             assert_eq!(duplicates.len(), 4, "each duplicate event needs a finding");
-            assert!(
-                duplicates
-                    .iter()
-                    .all(|finding| finding.message.starts_with("2 ee-managed"))
-            );
+            assert_eq!(audit.install_audit.duplicate_event_count, Some(4));
+            assert_eq!(audit.install_audit.duplicate_hook_count, Some(4));
+            for finding in &duplicates {
+                assert_eq!(
+                    finding.hook_counts,
+                    Some(HarnessHookCounts {
+                        managed_count,
+                        legacy_unmanaged_count: 2 - managed_count,
+                        ee_hook_count: 2,
+                        duplicate_count: 1,
+                    })
+                );
+            }
+            let serialized = serde_json::to_value(&audit).map_err(|error| error.to_string())?;
+            assert_eq!(serialized["schema"], HARNESS_HOOK_INSTALL_SCHEMA_V2);
+            assert_eq!(serialized["installAudit"]["duplicateEventCount"], 4);
+            assert_eq!(serialized["installAudit"]["duplicateHookCount"], 4);
+            for finding in serialized["installAudit"]["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|finding| finding["code"] == "duplicate_hook")
+            {
+                assert_eq!(
+                    finding["hookCounts"],
+                    json!({
+                        "managedCount": managed_count,
+                        "legacyUnmanagedCount": 2 - managed_count,
+                        "eeHookCount": 2,
+                        "duplicateCount": 1
+                    })
+                );
+            }
             assert!(!audit.install_audit.repair_plan.is_empty());
 
             let repaired =
                 generate_harness_hook_install(&install).map_err(|error| error.message())?;
             assert_eq!(repaired.install_audit.status, "fresh");
+            assert_eq!(repaired.install_audit.duplicate_event_count, Some(0));
+            assert_eq!(repaired.install_audit.duplicate_hook_count, Some(0));
             let repaired_bytes = fs::read(&settings_path).unwrap();
             let repaired_document: Value = serde_json::from_slice(&repaired_bytes).unwrap();
             for snippet in &repaired.snippets {
@@ -968,6 +1205,12 @@ fn install_audit_detects_and_repairs_duplicate_commands_per_event() -> TestResul
                 generate_harness_hook_install(&install).map_err(|error| error.message())?;
             assert!(repeated.written_paths.is_empty());
             assert_eq!(fs::read(&settings_path).unwrap(), repaired_bytes);
+            let undone =
+                generate_harness_hook_install(&options(target, &settings_path, false, true))
+                    .map_err(|error| error.message())?;
+            assert_eq!(fs::read(&settings_path).unwrap(), duplicated_bytes);
+            assert_eq!(undone.install_audit.duplicate_event_count, Some(4));
+            assert_eq!(undone.install_audit.duplicate_hook_count, Some(4));
         }
     }
     Ok(())
@@ -1103,6 +1346,24 @@ fn install_audit_preserves_explicit_user_ownership_of_copied_ee_commands() -> Te
                 .all(|finding| finding.code != "duplicate_hook"),
             "user-owned copies must not be counted as managed duplicates"
         );
+        let counts = before
+            .install_audit
+            .findings
+            .iter()
+            .find(|finding| finding.event.as_deref() == Some("SessionStart"))
+            .and_then(|finding| finding.hook_counts)
+            .ok_or("SessionStart counts missing")?;
+        assert_eq!(
+            counts,
+            HarnessHookCounts {
+                managed_count: 1,
+                legacy_unmanaged_count: 0,
+                ee_hook_count: 1,
+                duplicate_count: 0,
+            }
+        );
+        assert_eq!(before.install_audit.duplicate_event_count, Some(0));
+        assert_eq!(before.install_audit.duplicate_hook_count, Some(0));
 
         let install = options(target, &settings_path, true, false);
         let installed = generate_harness_hook_install(&install).map_err(|error| error.message())?;
@@ -1132,6 +1393,93 @@ fn install_audit_preserves_explicit_user_ownership_of_copied_ee_commands() -> Te
         let restored = fs::read(&settings_path).map_err(|error| error.to_string())?;
         assert_eq!(sha256_hex(&restored), sha256_hex(&original));
         assert_eq!(restored, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn install_audit_distinguishes_empty_counts_from_unavailable_settings() -> TestResult {
+    for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let settings_path = temp.path().join("settings.json");
+        for contents in [
+            b"{invalid".as_slice(),
+            b"[]".as_slice(),
+            br#"{"hooks":[]}"#.as_slice(),
+            br#"{"hooks":{"PreToolUse":{}}}"#.as_slice(),
+            br#"{"hooks":{"PreToolUse":[null]}}"#.as_slice(),
+            br#"{"hooks":{"PreToolUse":[{}]}}"#.as_slice(),
+            br#"{"hooks":{"PreToolUse":[{"hooks":null}]}}"#.as_slice(),
+            br#"{"hooks":{"PreToolUse":[{"hooks":"bad"}]}}"#.as_slice(),
+            br#"{"hooks":{"PreToolUse":[{"hooks":[42]}]}}"#.as_slice(),
+            br#"{"hooks":{"PreToolUse":[{"hooks":[{}]}]}}"#.as_slice(),
+            br#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command"}]}]}}"#.as_slice(),
+            b"\xff".as_slice(),
+        ] {
+            fs::write(&settings_path, contents).map_err(|error| error.to_string())?;
+            let report =
+                generate_harness_hook_install(&options(target, &settings_path, false, false))
+                    .map_err(|error| error.message())?;
+            assert_eq!(report.install_audit.duplicate_event_count, None);
+            assert_eq!(report.install_audit.duplicate_hook_count, None);
+            assert!(
+                report
+                    .install_audit
+                    .findings
+                    .iter()
+                    .all(|finding| finding.hook_counts.is_none())
+            );
+            let json = serde_json::to_value(&report).map_err(|error| error.to_string())?;
+            assert!(json["installAudit"]["duplicateEventCount"].is_null());
+            assert!(json["installAudit"]["duplicateHookCount"].is_null());
+            assert_eq!(fs::read(&settings_path).unwrap(), contents);
+        }
+
+        for contents in [
+            r#"{}"#,
+            r#"{"hooks":{}}"#,
+            r#"{"hooks":{"PreToolUse":[]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"hooks":[]}]}}"#,
+            r#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"prompt","prompt":"Preserve custom review hook"}]}]}}"#,
+        ] {
+            fs::write(&settings_path, contents).map_err(|error| error.to_string())?;
+            let report =
+                generate_harness_hook_install(&options(target, &settings_path, false, false))
+                    .map_err(|error| error.message())?;
+            assert_eq!(report.install_audit.duplicate_event_count, Some(0));
+            assert_eq!(report.install_audit.duplicate_hook_count, Some(0));
+            let events: Vec<_> = report
+                .install_audit
+                .findings
+                .iter()
+                .filter(|finding| finding.code == "missing_hook")
+                .collect();
+            assert_eq!(events.len(), 4);
+            assert!(
+                events
+                    .iter()
+                    .all(|finding| finding.hook_counts == Some(HarnessHookCounts::default()))
+            );
+            assert_eq!(fs::read_to_string(&settings_path).unwrap(), contents);
+        }
+
+        let directory = temp.path().join("settings-directory");
+        fs::create_dir(&directory).map_err(|error| error.to_string())?;
+        let unreadable = generate_harness_hook_install(&options(target, &directory, false, false))
+            .map_err(|error| error.message())?;
+        assert_eq!(unreadable.install_audit.duplicate_event_count, None);
+        assert_eq!(unreadable.install_audit.duplicate_hook_count, None);
+        assert!(directory.is_dir());
+
+        let unsupported = generate_harness_hook_install(&options(
+            HarnessHookTarget::Gemini,
+            &settings_path,
+            false,
+            false,
+        ))
+        .map_err(|error| error.message())?;
+        assert_eq!(unsupported.install_audit.duplicate_event_count, None);
+        assert_eq!(unsupported.install_audit.duplicate_hook_count, None);
     }
     Ok(())
 }
@@ -1301,7 +1649,11 @@ fn legacy_pre_015_hook_command(event: &str, legacy_ee_bin: &str) -> String {
 fn install_reclaims_released_wrappers_without_claiming_user_python() -> TestResult {
     let fixture = released_hook_wrappers();
     let wrappers = fixture["wrappers"].as_array().unwrap();
-    assert_eq!(wrappers.len(), 11, "exercise every unique released body");
+    assert_eq!(
+        wrappers.len(),
+        18,
+        "exercise every published or prior-main body"
+    );
     for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
         let temp = TempDir::new().map_err(|error| error.to_string())?;
         for (index, wrapper) in wrappers.iter().enumerate() {
@@ -1502,7 +1854,7 @@ fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets()
         // PreToolUse has 2 legacy unmanaged EE hooks (duplicate_hook),
         // PostToolUse has 1 legacy unmanaged EE hook (stale_hook),
         // SessionStart has 1 legacy unmanaged EE hook mixed with user hooks (stale_hook),
-        // Stop/SessionEnd has 2 legacy unmanaged EE hooks in the same group (duplicate_hook).
+        // Stop/SessionEnd has 3 legacy unmanaged EE hooks in the same group (duplicate_hook).
         let legacy_document = serde_json::json!({
             "userSettings": {"theme": "user-choice"},
             "hooks": {
@@ -1533,6 +1885,7 @@ fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets()
                     {
                         "hooks": [
                             {"type": "command", "command": legacy_capture.clone(), "timeout": 10},
+                            {"type": "command", "command": legacy_capture.clone(), "timeout": 10},
                             {"type": "command", "command": legacy_capture, "timeout": 10}
                         ]
                     }
@@ -1559,6 +1912,30 @@ fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets()
             .filter_map(|finding| finding.event.as_deref())
             .collect();
         assert_eq!(duplicate_events, vec!["PreToolUse", capture_event]);
+        assert_eq!(audit.install_audit.duplicate_event_count, Some(2));
+        assert_eq!(audit.install_audit.duplicate_hook_count, Some(3));
+        for (event, ee_hook_count) in [
+            ("PreToolUse", 2),
+            ("PostToolUse", 1),
+            ("SessionStart", 1),
+            (capture_event, 3),
+        ] {
+            let finding = audit
+                .install_audit
+                .findings
+                .iter()
+                .find(|finding| finding.event.as_deref() == Some(event))
+                .ok_or("expected legacy event finding")?;
+            assert_eq!(
+                finding.hook_counts,
+                Some(HarnessHookCounts {
+                    managed_count: 0,
+                    legacy_unmanaged_count: ee_hook_count,
+                    ee_hook_count,
+                    duplicate_count: ee_hook_count - 1,
+                })
+            );
+        }
         let stale_events: Vec<&str> = audit
             .install_audit
             .findings
@@ -1628,5 +2005,238 @@ fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets()
             target.as_str()
         );
     }
+    Ok(())
+}
+
+/// The GH #41 cycle through the built binary rather than the library:
+/// legacy duplicates, then `ee hook status` reports them, then `ee hook
+/// claude-code --install` migrates them, then status is clean, then a repeat
+/// install writes nothing, then `--undo` restores the exact pre-install
+/// bytes. HOME, XDG and the settings file are isolated, and each step
+/// appends an ee.test_event.v1 line to a log kept under CARGO_TARGET_TMPDIR.
+#[cfg(unix)]
+#[test]
+fn hook_cli_cycle_migrates_legacy_duplicates_and_undo_restores_the_bytes() -> TestResult {
+    use std::fs::OpenOptions;
+
+    let binary = env!("CARGO_BIN_EXE_ee");
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let root = temp.path();
+    let home = root.join("home");
+    let settings = home.join(".claude").join("settings.json");
+    fs::create_dir_all(settings.parent().ok_or("settings path has no parent")?)
+        .map_err(|error| error.to_string())?;
+    let settings_arg = settings.to_str().ok_or("settings path is not UTF-8")?;
+
+    let log_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("harness_hook_cli_cycle");
+    fs::create_dir_all(&log_dir).map_err(|error| error.to_string())?;
+    let log_path = log_dir.join(format!("{}.jsonl", std::process::id()));
+    let log = |phase: &str, payload: Value| -> TestResult {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|error| format!("open {}: {error}", log_path.display()))?;
+        let entry = json!({
+            "schema": "ee.test_event.v1",
+            "suite": "harness_hook_install_audit",
+            "test": "hook_cli_cycle_migrates_legacy_duplicates_and_undo_restores_the_bytes",
+            "phase": phase,
+            "payload": payload,
+        });
+        writeln!(file, "{entry}").map_err(|error| format!("write {}: {error}", log_path.display()))
+    };
+    let ee = |args: &[&str]| -> Result<Value, String> {
+        successful(
+            isolated_command(binary, root)
+                .env("HOME", &home)
+                .args(args)
+                .output()
+                .map_err(|error| error.to_string())?,
+        )
+    };
+    let status_args: &[&str] = &[
+        "hook",
+        "status",
+        "--harness",
+        "claude-code",
+        "--settings-path",
+        settings_arg,
+        "--ee-binary",
+        binary,
+        "--json",
+    ];
+    let install_args: &[&str] = &[
+        "hook",
+        "claude-code",
+        "--install",
+        "--settings-path",
+        settings_arg,
+        "--ee-binary",
+        binary,
+        "--json",
+    ];
+    let undo_args: &[&str] = &[
+        "hook",
+        "claude-code",
+        "--undo",
+        "--settings-path",
+        settings_arg,
+        "--ee-binary",
+        binary,
+        "--json",
+    ];
+
+    // Two pre-0.15.0 PreToolUse hooks without eeManaged, one beside a user
+    // hook in the same group, and one legacy Stop hook. Two events are absent.
+    let legacy_ee = "/opt/ee-0.14.4/bin/ee";
+    let legacy_pre_edit = legacy_pre_015_hook_command("PreToolUse", legacy_ee);
+    let legacy_capture = legacy_pre_015_hook_command("Stop", legacy_ee);
+    let user_command = "echo user-pre-edit-check";
+    let matcher = "Edit|Write|MultiEdit|NotebookEdit";
+    let legacy_document = json!({
+        "userSettings": {"theme": "user-choice"},
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": matcher,
+                    "hooks": [
+                        {"type": "command", "command": legacy_pre_edit.clone(), "timeout": 10},
+                        {"type": "command", "command": user_command, "timeout": 5}
+                    ]
+                },
+                {
+                    "matcher": matcher,
+                    "hooks": [{"type": "command", "command": legacy_pre_edit, "timeout": 10}]
+                }
+            ],
+            "Stop": [
+                {"hooks": [{"type": "command", "command": legacy_capture, "timeout": 10}]}
+            ]
+        }
+    });
+    let pre_install_bytes =
+        serde_json::to_vec_pretty(&legacy_document).map_err(|error| error.to_string())?;
+    let pre_install_sha256 = sha256_hex(&pre_install_bytes);
+    fs::write(&settings, &pre_install_bytes).map_err(|error| error.to_string())?;
+    log(
+        "arrange",
+        json!({"settings": settings_arg, "home": home.display().to_string(), "sha256": pre_install_sha256}),
+    )?;
+
+    // 1. status reports the PreToolUse duplicate, with the repair, and writes nothing.
+    let before = ee(status_args)?;
+    let audit = &before["data"]["installAudit"];
+    assert_eq!(audit["duplicateEventCount"], 1, "{before:#}");
+    assert_eq!(audit["duplicateHookCount"], 1, "{before:#}");
+    let duplicate = audit["findings"]
+        .as_array()
+        .ok_or("status findings must be an array")?
+        .iter()
+        .find(|finding| finding["code"] == "duplicate_hook")
+        .ok_or_else(|| format!("status must report duplicate_hook: {before:#}"))?;
+    assert_eq!(duplicate["event"], "PreToolUse");
+    assert_eq!(
+        duplicate["hookCounts"],
+        json!({
+            "managedCount": 0,
+            "legacyUnmanagedCount": 2,
+            "eeHookCount": 2,
+            "duplicateCount": 1
+        })
+    );
+    let degraded = before["degraded"]
+        .as_array()
+        .ok_or("status degraded must be an array")?;
+    let degraded_duplicate = degraded
+        .iter()
+        .find(|entry| entry["code"] == "duplicate_hook")
+        .ok_or_else(|| format!("degraded[] must carry duplicate_hook: {before:#}"))?;
+    assert_eq!(
+        degraded_duplicate["repairCommand"],
+        "ee hook claude-code --install --workspace . --json"
+    );
+    assert_eq!(
+        sha256_hex(&fs::read(&settings).map_err(|error| error.to_string())?),
+        pre_install_sha256,
+        "status must not write the settings file"
+    );
+    log(
+        "status_before",
+        json!({"duplicateEventCount": audit["duplicateEventCount"], "duplicateHookCount": audit["duplicateHookCount"], "findingCodes": audit["findings"].as_array().map(|findings| findings.iter().map(|finding| finding["code"].clone()).collect::<Vec<_>>())}),
+    )?;
+
+    // 2. install migrates the legacy hooks and keeps the user's hook and settings.
+    let installed = ee(install_args)?;
+    let installed_audit = &installed["data"]["harnessInstall"]["installAudit"];
+    assert_eq!(installed_audit["status"], "fresh", "{installed:#}");
+    assert_eq!(installed_audit["duplicateHookCount"], 0, "{installed:#}");
+    let installed_bytes = fs::read(&settings).map_err(|error| error.to_string())?;
+    let installed_text = String::from_utf8_lossy(&installed_bytes);
+    assert_eq!(
+        installed_text.matches(user_command).count(),
+        1,
+        "the user's hook must survive exactly once: {installed_text}"
+    );
+    assert!(
+        !installed_text.contains(legacy_ee),
+        "no legacy hook may survive the migration: {installed_text}"
+    );
+    let installed_document: Value =
+        serde_json::from_slice(&installed_bytes).map_err(|error| error.to_string())?;
+    assert_eq!(installed_document["userSettings"]["theme"], "user-choice");
+    log(
+        "install",
+        json!({"status": installed_audit["status"], "writtenPaths": installed["data"]["harnessInstall"]["writtenPaths"]}),
+    )?;
+
+    // 3. status is clean afterwards.
+    let after = ee(status_args)?;
+    let after_audit = &after["data"]["installAudit"];
+    assert_eq!(after_audit["status"], "fresh", "{after:#}");
+    assert_eq!(after_audit["duplicateEventCount"], 0, "{after:#}");
+    assert_eq!(after_audit["duplicateHookCount"], 0, "{after:#}");
+    assert!(
+        after["degraded"]
+            .as_array()
+            .ok_or("status degraded must be an array")?
+            .iter()
+            .all(|entry| entry["code"] != "duplicate_hook"),
+        "{after:#}"
+    );
+    log(
+        "status_after",
+        json!({"status": after_audit["status"], "duplicateHookCount": after_audit["duplicateHookCount"]}),
+    )?;
+
+    // 4. a repeat install writes nothing and leaves the bytes alone.
+    let repeated = ee(install_args)?;
+    assert_eq!(
+        repeated["data"]["harnessInstall"]["writtenPaths"],
+        json!([]),
+        "{repeated:#}"
+    );
+    assert_eq!(
+        fs::read(&settings).map_err(|error| error.to_string())?,
+        installed_bytes
+    );
+    log(
+        "reinstall",
+        json!({"writtenPaths": repeated["data"]["harnessInstall"]["writtenPaths"]}),
+    )?;
+
+    // 5. undo restores the exact pre-install bytes.
+    let undone = ee(undo_args)?;
+    let restored_sha256 = sha256_hex(&fs::read(&settings).map_err(|error| error.to_string())?);
+    log(
+        "undo",
+        json!({"sha256": restored_sha256, "matchesPreInstall": restored_sha256 == pre_install_sha256}),
+    )?;
+    assert_eq!(
+        restored_sha256,
+        pre_install_sha256,
+        "undo must restore the pre-install bytes: {undone:#}\nlog: {}",
+        log_path.display()
+    );
     Ok(())
 }

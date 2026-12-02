@@ -36,8 +36,8 @@
   },
   "field_presets": {
     "minimal": ["command"],
-    "summary": ["command", "report.databasePath", "report.exists", "report.error", "degraded"],
-    "standard": ["command", "report", "degraded"],
+    "summary": ["command", "report.databasePath", "report.exists", "report.error"],
+    "standard": ["command", "report"],
     "full": ["*"]
   },
   "examples": [

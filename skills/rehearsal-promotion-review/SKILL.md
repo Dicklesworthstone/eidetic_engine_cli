@@ -26,11 +26,15 @@ The required mechanical evidence comes from explicit JSON commands:
 
 ```bash
 ee status --workspace <workspace> --json
-ee rehearse plan --workspace <workspace> --json
-ee rehearse run --workspace <workspace> --dry-run --json
-ee rehearse inspect --workspace <workspace> --json
-ee rehearse promote <plan-id> --workspace <workspace> --dry-run --json
+ee rehearse plan --commands <spec.json> --workspace <workspace> --json
+ee rehearse run --commands <spec.json> --workspace <workspace> --json
+ee rehearse inspect <run-id> --workspace <workspace> --json
+ee rehearse promote-plan <run-id> --workspace <workspace> --json
 ```
+
+`ee rehearse run` always executes inside an isolated sandbox, so it takes no
+`--dry-run` flag. `ee rehearse promote-plan` is read-only: it prints the steps,
+preconditions and rollback commands for a real execution and runs none of them.
 
 The skill may consume `ee.response.v2`, `ee.error.v2`, `ee.rehearse.*`, or
 `ee.skill_evidence_bundle.v1` artifacts only when command provenance, redaction,
@@ -47,11 +51,12 @@ dry-run plan that the user approves before execution.
 Before producing any recommendation:
 
 1. Run `ee status --workspace <workspace> --json` to verify workspace readiness
-2. Run `ee rehearse plan --workspace <workspace> --json` or equivalent
-3. Run `ee rehearse run --workspace <workspace> --dry-run --json` when a plan
-   needs execution evidence
-4. Run `ee rehearse inspect --workspace <workspace> --json` when artifact
-   details are needed
+2. Run `ee rehearse plan --commands <spec.json> --workspace <workspace> --json`
+   or equivalent
+3. Run `ee rehearse run --commands <spec.json> --workspace <workspace> --json`
+   when a plan needs execution evidence
+4. Run `ee rehearse inspect <run-id> --workspace <workspace> --json` when
+   artifact details are needed
 5. If unavailable, the skill must refuse with explicit degraded status
 6. Parse the rehearsal JSON for artifacts, mutations, preconditions, and status
 
@@ -66,7 +71,8 @@ Acceptable input schemas:
 Do not proceed if:
 
 - Rehearsal JSON is missing or malformed
-- Command returned `rehearsal_unavailable` degradation
+- A run reported `executor_unavailable`, or `ee rehearse` is missing
+  (`rehearsal_unavailable`)
 - Evidence lacks workspace or artifact provenance
 - Redaction status is unknown for sensitive artifacts
 
@@ -134,8 +140,8 @@ Collect from rehearsal output:
 **Escalation Required:** <yes/no> - <reason if yes>
 
 ### Recommended Explicit Commands
-- `ee rehearse promote <plan_id> --workspace <workspace> --dry-run --json` (preview)
-- `ee rehearse promote <plan_id> --workspace <workspace> --json` (execute, requires user approval)
+- `ee rehearse promote-plan <run-id> --workspace <workspace> --json` (read-only plan)
+- each `plan_steps[]` command, run outside the rehearsal (execute, requires user approval)
 ```
 
 ## Uncertainty Handling
@@ -183,18 +189,22 @@ When `ee rehearse` returns degraded output:
 
 ## Unavailable Handling
 
-If `ee rehearse` is entirely unavailable (nd65 not yet wired):
+`rehearsal_unavailable` is this skill's own status label; `ee` never emits it.
+Use it when the installed `ee` has no `rehearse` command (`ee rehearse --help`
+fails), or when a run reports `executor_unavailable`, which means the sandbox
+had no `ee` binary to execute and the commands were planned but not run:
 
 ```text
 ## Rehearsal Review Unavailable
 
 **Status:** rehearsal_unavailable
 
-Rehearsal commands are not yet wired to real dry-run isolation.
-This skill cannot review artifacts that do not exist.
+The rehearsal produced no executed commands, so there are no run artifacts
+to review.
 
-**Repair:** Wait for ee rehearse implementation or check ee doctor --json
-**Follow-up Bead:** eidetic_engine_cli-nd65
+**Repair:** Check `ee --version`, then rerun
+`ee rehearse run --commands <spec.json> --workspace <workspace> --json`
+from an installed ee binary.
 ```
 
 ## Unsupported Claims
@@ -206,7 +216,8 @@ Unsupported claims include:
 - `ee recommends promotion` beyond explicit command JSON
 - claims from sample, mock, placeholder, stale, degraded, or unredacted evidence
 - conclusions from forbidden direct DB scraping or hidden index access
-- durable memory mutation outside explicit `ee rehearse promote ... --json`
+- durable memory mutation; `ee rehearse promote-plan` only plans, and the
+  real execution is the user's to approve
 
 Put useful but unsupported concerns in mutation risks, verification steps, or
 the no-go rationale, not in the evidence-backed decision.

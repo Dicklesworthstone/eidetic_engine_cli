@@ -36,6 +36,12 @@ pub const IMPORT_CURSOR_SCHEMA_V1: &str = "ee.import.cursor.v1";
 /// Schema for recorder import dry-run plans.
 pub const RECORDER_IMPORT_PLAN_SCHEMA_V1: &str = "ee.recorder.import_plan.v1";
 
+/// Schema for completed or replayed recorder import receipts.
+pub const RECORDER_IMPORT_RESULT_SCHEMA_V1: &str = "ee.recorder.import_result.v1";
+
+/// Schema for durable recorder associations and idempotent write receipts.
+pub const RECORDER_LINKS_SCHEMA_V2: &str = "ee.recorder.links.v2";
+
 /// Schema for safe rationale traces attached to recorder/evidence artifacts.
 pub const RATIONALE_TRACE_SCHEMA_V1: &str = "ee.rationale_trace.v1";
 

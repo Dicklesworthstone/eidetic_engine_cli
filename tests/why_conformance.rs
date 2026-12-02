@@ -1013,6 +1013,55 @@ fn why_response_schema_is_ee_response_v1() -> TestResult {
     let why_json = stdout_json(&why)?;
     persist_json_artifact("schema_why", &why_json);
 
+    let data = &why_json["data"];
+    let selection = &data["cards"][0];
+    ensure(
+        selection["id"] == "card_selection_score",
+        "default selection card",
+    )?;
+    ensure(
+        selection["math"]["substitutedValues"] == data["selection"]["scoreBreakdown"],
+        "card must use the selection formula reported by the engine",
+    )?;
+    ensure(
+        selection.get("provenance").is_none(),
+        "math profile excludes provenance",
+    )?;
+    for level in ["none", "summary", "full"] {
+        let response = run_ee(&[
+            "--workspace",
+            &workspace,
+            "why",
+            memory_id,
+            "--cards",
+            level,
+            "--json",
+        ])?;
+        ensure(
+            response.status.success(),
+            format!("why --cards {level} exit"),
+        )?;
+        let response = stdout_json(&response)?;
+        let cards = response["data"].get("cards");
+        if level == "none" {
+            ensure(cards.is_none(), "none omits cards")?;
+        } else {
+            let card = &response["data"]["cards"][0];
+            ensure(
+                card["summary"] == selection["summary"],
+                "stable card summary",
+            )?;
+            ensure(
+                card.get("math").is_some() == (level == "full"),
+                "profile-specific math",
+            )?;
+            ensure(
+                card.get("provenance").is_some() == (level == "full"),
+                "profile-specific provenance",
+            )?;
+        }
+    }
+
     // Schema assertions
     ensure_equal(
         &why_json["schema"],
@@ -1116,6 +1165,10 @@ fn why_result_target_non_memory_doc_id_explains_unsupported_source() -> TestResu
 
     let why_json = stdout_json(&why)?;
     persist_json_artifact("result_target_session_why", &why_json);
+    ensure(
+        why_json["data"].get("cards").is_none(),
+        "unsupported search documents have no observed scores to explain",
+    )?;
 
     ensure_equal(
         &why_json["schema"],

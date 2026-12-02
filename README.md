@@ -75,7 +75,7 @@ durable learned memory (see [CASS Integration](#cass-integration)).
 | **Procedural rules with decay** | Confidence ages out, harmful feedback demotes faster than helpful feedback promotes |
 | **Anti-patterns first-class** | Explicit advisory queries surface matching risk, anti-pattern, and failure memories with provenance |
 | **Memory hygiene** | `ee curate doctor` ranks content debt, `ee learn gaps` turns missed demand into capture templates, and steward snapshots show whether hygiene is improving |
-| **Graph-aware** | PageRank, HITS, Gomory-Hu proximity, dominance, causal paths, structural health, Pack DNA, and skyline views. Personalized PageRank is the one exception: it is wired but **not currently available in production** — see [Limitations](#limitations) |
+| **Graph-aware** | PageRank, personalized PageRank, HITS, Gomory-Hu proximity, dominance, causal paths, structural health, Pack DNA, and skyline views |
 | **CASS session import** | Mines your existing `cass` corpus (Claude Code, Codex, Cursor, Gemini, ChatGPT) for evidence |
 | **Context profiles** | `compact`, `balanced`, `grounding`, `orientation`, `thorough`, and `submodular` quota/objective mixes |
 | **Local-first** | No cloud service or paid LLM API is required. Embeddings run locally through Frankensearch, with one-time pinned model download and offline hash fallback |
@@ -147,17 +147,21 @@ A typical session:
 ```bash
 # 1. Initialize a workspace
 $ ee init --workspace .
-✓ database opened at ~/.local/share/ee/ee.db
-✓ workspace registered: eidetic_engine_cli (a7f2c19e)
-✓ index dir ready: ~/.local/share/ee/indexes/combined
-✓ semantic backend: ready (neural_local, potion-multilingual-128M)
+Initialized ee workspace
+
+  Workspace: /path/to/project
+  ee directory: /path/to/project/.ee
+  Database: /path/to/project/.ee/ee.db
+  Index: /path/to/project/.ee/index
+  Semantic retrieval: ready
 
 # 2. Capture a durable rule you just learned
 $ ee remember --workspace . --level procedural --kind rule \
     --tags rust,ci \
     "This project treats clippy warnings as errors with pedantic and nursery enabled."
-✓ memory mem_01HQ3K5Z stored (procedural · rule · confidence 0.80)
-✓ indexed in 14ms
+Stored procedural memory (rule): This project treats clippy warnings as errors with pedantic and nursery enabled.
+  ID: mem_01HQ3K5Z8YJ2R4N6P7W9X0ABCD
+  …
 
 # 3. Pull session evidence from your cass history and inspect the v2 payload
 $ ee import cass --workspace . --limit 50 --json | jq '.data | {schema, status, sessionsDiscovered, sessionsImported, sessionsSkipped, spansImported, indexJobsQueued, indexRequiredAction, evidenceAdmission}'
@@ -187,11 +191,17 @@ $ ee search "release workflow failure" --workspace . --limit 20 --explain --json
 $ ee pack "enforce clippy warnings as errors in CI" --workspace . --profile thorough --json
 
 # 7. Inspect that manually remembered rule
-$ ee why mem_01HQ3K5Z --workspace . --json
+$ ee why mem_01HQ3K5Z8YJ2R4N6P7W9X0ABCD --workspace . --json
 
 # 8. Record that the rule helped
-$ ee outcome mem_01HQ3K5Z --signal helpful --reason "Caught a clippy regression"
-✓ utility +0.08 → confidence 0.63
+$ ee outcome mem_01HQ3K5Z8YJ2R4N6P7W9X0ABCD --workspace . --signal helpful \
+    --reason "Caught a clippy regression"
+Recorded outcome feedback
+
+  Target: memory mem_01HQ3K5Z8YJ2R4N6P7W9X0ABCD
+  Signal: helpful
+  …
+  Confidence: 0.5000 → 0.7500 (↑)
 ```
 
 `evidenceAdmission` says how many imported spans are searchable and why the
@@ -319,7 +329,7 @@ Every promotion, consolidation, replacement, and tombstone produces an audit ent
 | Procedural rules with decay | ✅ | ❌ | ❌ | ❌ |
 | Anti-patterns + harmful feedback | ✅ | ❌ | ❌ | manual |
 | Explainable scores | ✅ | ❌ | partial | n/a |
-| Graph analytics (HITS, PageRank, proximity, causal paths; PPR pending upstream) | ✅ | ❌ | ❌ | ❌ |
+| Graph analytics (HITS, PageRank, personalized PageRank, proximity, causal paths) | ✅ | ❌ | ❌ | ❌ |
 | Deterministic JSON output | ✅ | varies | varies | n/a |
 | CASS session corpus import | ✅ | manual ETL | ❌ | manual |
 | Works without daemon | ✅ | ❌ | ❌ | ✅ |
@@ -698,6 +708,56 @@ Current top-level groups:
 | `ee preflight check --cmd "<shell command>" --json` | Retrieve advisory risk, failure, and anti-pattern memory for a command; never block execution |
 | `ee verify proofs --json` | Check committed Lean4 and TLA+ proof artifacts |
 
+### Persisted recorder associations
+
+Connect a recorded run to an existing context pack, preflight run, accepted
+outcome (`fb_` ID), tripwire, or task episode in the selected workspace:
+
+```bash
+ee recorder link add <run-id> --type context_pack --artifact-id <pack-id> --json
+ee recorder links list --run-id <run-id> --limit 100 --json
+ee recorder links list --type context_pack --artifact-id <pack-id> --json
+```
+
+Each new association and its audit commit together. Repeating the same request
+returns the original receipt with `replayed: true`; conflicting metadata is
+rejected. Optional `--metadata` accepts JSON and is redacted before storage.
+`--dry-run` produces a deterministic preview without opening or migrating a
+store, so it does not confirm that the target exists. Persisted writes validate
+both identities and workspace ownership. Associations preserve recorder event
+chains and survive authenticated backup, restore, and workspace shard migration.
+
+### Explicit code-anchor freshness maintenance
+
+Preview a bounded page, then apply the same inspection to persist conservative
+anchor downgrades and their audit records:
+
+```bash
+ee job run freshness_sweep --workspace . --item-limit 500 --dry-run --json
+ee job run freshness_sweep --workspace . --item-limit 500 --json
+ee job run freshness_sweep --workspace . --item-limit 500 --after-memory <nextAfter> --json
+```
+
+The `ee.steward.freshness_sweep.v1` job details include transitions, skipped
+memories, `nextAfter`, and `complete`. Continue with `nextAfter` until it is null;
+skipped rows still require inspection even when no further page remains.
+`ee maintenance run --job freshness_sweep` exposes the same operation. The page
+limit is 1–10,000 memories, with a default of 500 and a cooperative 30-second
+budget. Git subprocesses and source reads have independent time and byte caps.
+
+The sweep checks canonical path anchors, including attachments absent from the
+memory body, without relying on a rebuilt reverse index. Only an anchor's own
+recorded Git capture can establish a content change; missing baselines,
+unresolved moves, oversized sources, and failed inspections remain `suspect`.
+Confirmed changes or deletions become `stale`. A page commits atomically or
+rolls back on cancellation or failure. Applied changes advance the workspace's
+source generation and queue one index update per changed memory in that same
+transaction. The report exposes `queuedIndexJobCount`; publish pending updates
+with `ee job run index_coalesce --workspace . --json`. It preserves capture timestamps and
+never promotes an anchor back to current. Symbol resolution and human
+revalidation remain separate, and the sweep is explicitly invoked rather than
+automatically scheduled.
+
 ### Deferred index publication for individual memories
 
 Use `--defer-index` when a capture should commit its source memory and durable
@@ -764,8 +824,13 @@ change together. Leave the cap disabled when identical optional detail matters.
 
 | Command | Purpose |
 |---|---|
-| `ee hook claude-code --print\|--install\|--undo --json` | Preview, install, or undo managed Claude Code recall hooks; report schema `ee.hook.harness_install.v1` |
+| `ee hook claude-code --print\|--install\|--undo --json` | Preview, install, or undo managed Claude Code recall hooks; report schema `ee.hook.harness_install.v2` |
 | `ee hook codex --print\|--install\|--undo --json` | Preview, install, or undo managed Codex recall hooks; unsupported targets report capability gaps instead of mutating settings |
+
+`ee hook status --json` reports per-event managed, legacy unmanaged, total,
+and extra EE command counts in `data.installAudit.findings[].hookCounts`.
+`duplicateEventCount` counts affected events; `duplicateHookCount` counts
+extra commands. Counts are `null` when settings cannot be inspected.
 
 ### JSON output and exit codes
 
@@ -884,7 +949,7 @@ Common red flags:
 | JSON diet | `--no-rendered-text`, `--no-skipped`, `--no-meta`, `--no-pack-dna` | Suppress bulky sections for structured consumers |
 | Persistence | `--read-only`, `--no-persist` | Assemble prompt context without writing pack records, audit rows, or L2 cache entries |
 | Coordination | `--coordination-snapshot <path>`, `--coordination-stale-after-ms N` | Embed a redacted coordination snapshot |
-| Code-change hints | `--changed-symbol <selector>`, `--changed-symbols-from-git` | Bias toward memories linked to changed symbols |
+| Code-change hints | `--changed-symbol <selector>`, `--changed-symbols-from-git` | Bias toward memories linked to changed symbols; `ee pack "<task>"` only, not `--query-file` or `ee pack build` |
 | Time windows | `--as-of <RFC3339>`, `--include-expired`, `--include-future`, `--include-stale`, `--include-tombstoned` | Inspect validity-window behavior |
 | Trust lane | `--memory-scope self\|team\|global\|workspace\|verified\|swarm`, `--strict-scope` | Bound which trust lane can contribute. On `ee pack`/`pack build` an explicit value overrides any task-lens scope overlay; omitted keeps lens-then-`swarm` behavior. `self`/`swarm` are agent scopes; `team` covers explicit local-origin ownership plus receiver-derived member projections (no `trust.team_members` nickname compatibility) |
 | Privacy | `--redaction none\|minimal\|standard\|strict\|paranoid` | Tune output redaction where the command allows it |
@@ -1991,14 +2056,16 @@ Full annotated example:
 # ~/.config/ee/config.toml
 
 [storage]
+# Parsed but not yet read: workspace commands open <workspace>/.ee/ee.db (or
+# --database) and the index under .ee/index; nothing writes memory.jsonl itself.
 database_path = "~/.local/share/ee/ee.db"
 index_dir     = "~/.local/share/ee/indexes"
-jsonl_export  = false                # auto-export memory.jsonl on each commit
+jsonl_export  = false
 
 [runtime]
-daemon            = false            # one-shot CLI mode
-job_budget_ms     = 5000             # cancel any in-process job after this
-import_batch_size = 200
+daemon            = false            # parsed, not read yet: start one with `ee daemon`
+job_budget_ms     = 5000             # parsed, not read yet
+import_batch_size = 200              # parsed, not read yet
 explanation_budget_ms = 0            # optional why / Pack DNA work; 0 disables
 
 [cass]
@@ -2034,21 +2101,25 @@ query_miss_retention_days = 30        # retained hash-only miss demand for `ee l
 
 [pack]
 default_profile  = "balanced"
-default_format   = "markdown"
+default_format   = "markdown"         # parsed but not yet read; pass --format
 default_max_tokens = 4000
 adaptive_budget  = false
-mmr_lambda       = 0.7
+mmr_lambda       = 0.75
+# MMR profiles: higher favors relevance, lower favors diversity (0.0..=1.0).
+# Resolved from user/workspace config on each request, including daemon packs.
+# The submodular profile keeps its independent facility-location objective.
+# Set with: ee config set pack.mmr_lambda 0.5 --workspace .
 candidate_pool   = 100
 memory_tier_admission = false
 
 [curation]
 duplicate_similarity = 0.92
-harmful_weight       = 2.5            # harmful feedback hits harder than helpful
-decay_half_life_days = 60
+harmful_weight       = 2.5            # parsed, not read yet: harmful feedback weighs a fixed 2.5
+decay_half_life_days = 60             # parsed, not read yet
 
 [journal]
 enabled = true
-retention_days = 14                   # applied only by the explicit journal-retention steward job
+retention_days = 14                   # parsed but not yet enforced; nothing prunes the journal
 
 [learn]
 cluster_coherence_threshold = 0.55     # average-linkage merge floor for `ee learn cluster`
@@ -2066,6 +2137,9 @@ default_half_life_days = 30
 [feedback]
 harmful_per_source_per_hour = 5        # excess harmful events are quarantined
 harmful_burst_window_seconds = 3600
+write_immune_writes_per_hour = 500     # one agent's `ee remember` writes per hour before a hold
+write_immune_near_duplicate_ratio = 0.5  # share of an agent's hour that may repeat its writes
+write_immune_source_whitelist = []     # agent names exempt from holds, e.g. ["orchestrator"]
 
 [privacy]
 redact_secrets   = true
@@ -2080,7 +2154,7 @@ primer_keyword_gate = "keyword"       # keyword | value_only — which matches w
                                       # matches are listed in `keywordGateAdmitted`.
 
 [trust]
-default_class = "agent_assertion"     # bumped on validation, demoted on contradiction
+default_class = "agent_assertion"     # parsed, not read yet: manual remember is human_explicit (ADR 0009)
 prompt_injection_guard = true
 
 [graph.memory]
@@ -2109,14 +2183,14 @@ Environment variable overrides:
 
 | Variable | Equivalent |
 |---|---|
-| `EE_DATABASE_PATH` | `[storage].database_path` |
-| `EE_INDEX_DIR`     | `[storage].index_dir` |
+| `EE_DATABASE_PATH` | `[storage].database_path`, parsed but not yet read (see `[storage]` above) |
+| `EE_INDEX_DIR`     | `[storage].index_dir`, parsed but not yet read |
 | `EE_PROFILE`       | `[pack].default_profile` |
 | `EE_MAX_TOKENS`    | `[pack].default_max_tokens` |
 | `EE_AGENT_NAME` | agent identity for outcome attribution and per-agent bias |
 | `EE_SECURITY_PROFILE` | workspace/import security posture; it does not govern shell commands |
 | `EE_JOURNAL_ENABLED` | `[journal].enabled` capture gate; false makes journal surfaces report `journal_disabled` |
-| `EE_JOURNAL_RETENTION_DAYS` | `[journal].retention_days` for the explicit journal-retention steward job |
+| `EE_JOURNAL_RETENTION_DAYS` | `[journal].retention_days`; parsed but not yet enforced |
 | `EE_HARMFUL_PER_SOURCE_PER_HOUR` | `[feedback].harmful_per_source_per_hour` |
 | `EE_HARMFUL_BURST_WINDOW_SECONDS` | `[feedback].harmful_burst_window_seconds` |
 | `EE_QUERY_PLAN_CACHE_ENTRIES` | query-plan cache size (environment-only; no TOML key) |
@@ -2213,28 +2287,26 @@ Additional runtime-adjacent modules:
 ## Storage Layout
 
 ```
-~/.local/share/ee/
+<workspace>/.ee/            # the workspace store, created by `ee init`
 ├── ee.db                   # FrankenSQLite source of truth (WAL mode)
-├── indexes/
-│   └── combined/
-│       ├── manifest.json   # generation, model id, lexical+vector files
-│       └── ...             # Frankensearch artifacts
-├── cache/                  # transient, safe to wipe
-└── logs/                   # tracing-subscriber JSON logs
-
-<workspace>/.ee/            # optional project artifacts (git-friendly)
+├── index/                  # derived Frankensearch index; `ee index rebuild` recreates it
 ├── config.toml             # checked-in project overrides
 ├── backups/                # default `ee backup create` root
-├── index/                  # default workspace index dir for local runs
 ├── discovery_policy.toml   # optional mesh discovery/responder policy
 ├── discovery_allowlist.toml / discovery_denylist.toml / respond_allowlist.toml
 ├── auto_enroll_overrides.toml  # reviewed mesh auto-enrollment overrides
 ├── playbook.yaml           # human-editable rules promoted into the project
 ├── memory.jsonl            # optional auto-export
 └── README.txt
+
+~/.local/share/ee/          # $XDG_DATA_HOME/ee when that is set
+├── global/                 # the user-global lane (ADR 0069)
+│   ├── ee.db
+│   └── indexes/
+└── models/                 # downloaded embedding models
 ```
 
-Workspaces are first-class rows inside the user-global DB. A project can opt into a project-local DB via `[storage] database_path = "./.ee/db.sqlite"` when isolation matters more than global recall.
+Each workspace has its own store. Commands that take `--workspace` read and write `<workspace>/.ee/ee.db` unless `--database` names another file. The user-global lane is a separate store beside them: packs consult it whenever it exists, and label what they take from it.
 
 ---
 
@@ -2244,10 +2316,19 @@ Workspaces are first-class rows inside the user-global DB. A project can opt int
 
 | Level | Examples | Decay | Packing priority |
 |---|---|---|---|
-| `working` | Active task notes, scratch, in-progress facts | fastest | low (suppressed across sessions) |
-| `episodic` | "On 2026-03-12 the release failed because…" | medium | medium |
-| `semantic` | Project conventions, architectural facts | slow | high |
-| `procedural` | Rules, anti-patterns, playbooks | slowest, decays only on contradiction | highest |
+| `working` | Active task notes, scratch, in-progress facts | fastest (1-day half-life) | low (suppressed across sessions) |
+| `episodic` | "On 2026-03-12 the release failed because…" | medium (30 days for events, 90 for failures) | medium |
+| `semantic` | Project conventions, architectural facts | slow (180 days) | high |
+| `procedural` | Rules, anti-patterns, playbooks | slowest (365 days) | highest |
+
+The half-lives are the `[learn.decay]` defaults shown under Configuration. Decay
+maintenance applies the same rule at every level: a memory whose freshness ×
+confidence × utility falls below `demote_threshold` is demoted, which halves its
+importance and moves it down one level (`procedural` -> `semantic` ->
+`episodic`; `episodic` and `working` keep their level), and below
+`forget_threshold` it is tombstoned. Contradiction has no decay path of its
+own: a `contradiction` outcome is harmful feedback, which lowers the memory's
+confidence, one factor of that product.
 
 Level changes are explicit lifecycle transitions, not silent rewrites. Automatic
 paths include workflow close (`working` -> `episodic`), curate apply for repeated
@@ -2375,6 +2456,20 @@ preserves the lane's trust, privacy, and query filters. Read-only retrieval
 leaves the source store, queued jobs, and persisted index unchanged. Explicit
 historical requests and corrupt or incompatible indexes retain the
 `global_index_unavailable` refusal instead of substituting current source rows.
+
+Hybrid and semantic-only searches score global vectors when the request's
+semantic model matches the global index producer and the index matches the
+pinned global source generation. Best-effort hybrid search can still return
+verified lexical matches for a different producer or a recoverable inference
+failure. The hits carry lexical scores and the response identifies the fallback.
+If the workspace is empty, the reported source mode reflects the engine that
+actually searched the global store, including on a query with zero matches.
+
+Strict hybrid and semantic-only searches with an active semantic execution
+withhold the global lane when its index is missing, behind, or incompatible.
+The response reports `global_index_unavailable` and keeps available workspace
+matches. A model-free strict search of an empty workspace can also report
+this condition. Reading the global lane never loads a second model.
 
 ---
 
@@ -2607,9 +2702,9 @@ current inventory records `unsupported.resource_profile_budget_admission` with
 `abstentionReason=unsupported_policy_domain` until that decision plane has a
 safe shadow implementation.
 
-Use `--shadow compare --policy <policy-id>` only to collect comparison evidence.
-Shadow mode does not promote candidates, mutate live policy, or replace the
-incumbent result without an explicit future apply step.
+Use `ee shadow run --policy <policy-id>` to collect comparison evidence; the
+global `--shadow` flag is reserved and no command reads it yet. A shadow run does
+not promote or mutate live policy; `ee shadow promote` is the explicit apply step.
 
 The retrieval-weights domain is the first with a full runnable loop:
 `ee shadow run --policy candidate.retrieval.outcome_tuned_weights --json`
@@ -3056,6 +3151,29 @@ signed by a new key. It cannot recover keys already evicted from that window.
 Recovered keys are published with owner-only permissions. Ordinary redacted
 data backups contain neither plaintext keys nor the recovery envelope. Mesh
 enrollment credentials are a separate recovery concern.
+
+#### Recover a legacy database with misordered catalog rows
+
+Some older stores still open in EE but stock SQLite reports
+`malformed database schema (idx_curation_candidates_workspace) - no such table`.
+An index or trigger can precede its owning table or view in the on-disk catalog. The following
+commands use Python 3 and its stock SQLite library (3.38 or newer) to inspect
+the physical row order and recover a separate database file.
+
+```bash
+python3 scripts/recover_sqlite_catalog.py /workspace/.ee/ee.db
+python3 scripts/recover_sqlite_catalog.py /workspace/.ee/ee.db --output /recovery/ee.db
+```
+
+Inspection exits 0 when the catalog has no misplaced indexes or triggers, 1 when it finds
+them, and 2 on error. Recovery takes a read-only snapshot including committed
+WAL pages. It moves misplaced index entries and affected trigger groups in
+the copy, preserving trigger load order within each table or view. It then
+reopens that copy with stock SQLite and checks the schema, indexes, data, and
+foreign keys. Success publishes an owner-only file at a new path. Use a
+destination directory on a filesystem that supports hard links. The source
+workspace stays in service. This procedure recovers the database file only;
+workspace signing keys and other assets follow the backup procedures above.
 
 JSONL import and backup restore replay memory relationships with their weights,
 confidence, evidence counts, origin, metadata, and original timestamps. Redacted
@@ -3602,7 +3720,6 @@ Boundaries to know:
 | Model choice | Embeddings are delegated to Frankensearch. Default installs use the pinned local `potion-multilingual-128M` fast tier; semantic quality follows that model and the derived index unless the operator explicitly changes Frankensearch posture. |
 | MCP | MCP sits above the CLI. The CLI has the richest contract surface. |
 | Release distribution | Multi-platform GitHub release binaries use mandatory SHA-256 verification via the release installer. Homebrew (`Dicklesworthstone/tap/ee`) is refreshed by hand after asset verification. Starting with 0.15.1, Cargo builds resolve the complete dependency graph from crates.io using `Cargo.lock`. Current releases (`v0.16.0`–`v0.19.0`) are cut outside GitHub Actions and ship platform archives, per-archive `.sha256` sidecars and `.minisig` minisign signatures, installers, `SHA256SUMS`, and `SHA256SUMS.minisig` without a release `manifest.json`, Sigstore bundles, or SLSA provenance; `--require-provenance` therefore fails by design. See the installation table for current publication status and the release notes for validation and remaining limits. |
-| Personalized PageRank | PPR ranking influence and Pack DNA's `pprNeighbors` are **unavailable**, not merely degraded: the pinned FrankenNetworkX revision exposes no deterministic personalized-PageRank API, so a request for PPR emits `graph_ppr_upstream_unavailable` and falls back to textual ranking with `--ppr-weight 0` as the repair. Every other graph surface above is unaffected. Tracked on `bd-reality-core-convergence-1azkt.82` (successor to closed `bd-reality-core-convergence-1azkt.15`) as an upstream dependency blocker. |
 | Reserved adapters | Lightweight deterministic science metrics are built in (`ee analyze science-status`), while `science-analytics` is an empty reservation for heavier backends; the loopback-only `serve` adapter is compiled into every build, and both Cargo feature flags only flip their `features[]` `enabled` boolean in `ee capabilities` / `ee version`. |
 | Doctor repairs | Start with `ee doctor --fix-plan --json`; use `--fix` only after reviewing the run summary and undo path. |
 

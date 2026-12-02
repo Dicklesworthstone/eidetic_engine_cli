@@ -342,7 +342,7 @@ pub const PREFLIGHT_SCHEMAS: &[SchemaEntry] = &[
     ),
     SchemaEntry::new(
         "recorder_links",
-        "ee.recorder.links.v1",
+        "ee.recorder.links.v2",
         SchemaCategory::Recorder,
     ),
     SchemaEntry::new(
@@ -465,7 +465,7 @@ pub const HOOKS_SCHEMAS: &[SchemaEntry] = &[
     SchemaEntry::new("hook_status", "ee.hooks.status.v1", SchemaCategory::Hooks),
     SchemaEntry::new(
         "hook_harness_install",
-        "ee.hook.harness_install.v1",
+        "ee.hook.harness_install.v2",
         SchemaCategory::Hooks,
     ),
     SchemaEntry::new(
@@ -526,6 +526,13 @@ pub const JOURNAL_SCHEMAS: &[SchemaEntry] = &[
         SchemaCategory::Memory,
     ),
 ];
+
+/// Bounded memory-maintenance response schemas.
+pub const MAINTENANCE_SCHEMAS: &[SchemaEntry] = &[SchemaEntry::new(
+    "freshness_sweep",
+    "ee.steward.freshness_sweep.v1",
+    SchemaCategory::Memory,
+)];
 
 /// Audit schemas.
 pub const AUDIT_SCHEMAS: &[SchemaEntry] = &[
@@ -663,6 +670,7 @@ pub fn all_schemas() -> Vec<&'static SchemaEntry> {
     schemas.extend(LEARN_SCHEMAS.iter());
     schemas.extend(RULE_SCHEMAS.iter());
     schemas.extend(JOURNAL_SCHEMAS.iter());
+    schemas.extend(MAINTENANCE_SCHEMAS.iter());
     schemas.extend(AUDIT_SCHEMAS.iter());
     schemas.extend(EVAL_SCHEMAS.iter());
     schemas.extend(VERIFICATION_SCHEMAS.iter());
@@ -1925,6 +1933,7 @@ mod tests {
         "rationale_traces",
         "rch_verify_runs",
         "recorder_events",
+        "recorder_links",
         "recorder_runs",
         "reflection_request_ledger",
         "remember_idempotency_keys",
@@ -1981,6 +1990,8 @@ mod tests {
         "idx_preflight_bypass_tokens_revoked",
         "idx_preflight_bypass_tokens_scope",
         "idx_preflight_bypass_tokens_workspace",
+        "idx_recorder_links_artifact",
+        "idx_recorder_links_workspace_created",
         "idx_recorder_runs_workspace",
         "idx_search_index_jobs_workspace",
         "idx_workspaces_path",
@@ -2243,6 +2254,10 @@ mod tests {
         AppendixDivergence {
             table: "recorder_events",
             reason: "recorder event chains are persisted separately from sessions",
+        },
+        AppendixDivergence {
+            table: "recorder_links",
+            reason: "typed recorder associations persist without changing immutable event chains",
         },
         AppendixDivergence {
             table: "certificates",
@@ -3639,7 +3654,7 @@ mod tests {
             "hooks schemas must include status (EE-321)",
         )?;
         ensure(
-            versions.contains(&"ee.hook.harness_install.v1"),
+            versions.contains(&"ee.hook.harness_install.v2"),
             "hooks schemas must include harness install (bd-u875s.4)",
         )?;
         ensure(

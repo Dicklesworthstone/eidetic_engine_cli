@@ -269,13 +269,14 @@ pub use recorder::{
     ParsePayloadContentTypeError, ParseRationaleTraceKindError, ParseRationaleTracePostureError,
     ParseRationaleTraceVisibilityError, ParseRecorderEventTypeError, ParseRecorderRunStatusError,
     ParseRedactionStatusError, PayloadContentType, RATIONALE_TRACE_SCHEMA_V1,
-    RECORDER_EVENT_SCHEMA_V1, RECORDER_IMPORT_PLAN_SCHEMA_V1, RECORDER_PAYLOAD_SCHEMA_V1,
-    RECORDER_RUN_SCHEMA_V1, RECORDER_SCHEMA_CATALOG_V1, REDACTION_STATUS_SCHEMA_V1, RationaleTrace,
-    RationaleTraceKind, RationaleTracePosture, RationaleTraceValidationError,
-    RationaleTraceValidationErrorKind, RationaleTraceVisibility, RecorderEvent,
-    RecorderEventChainStatus, RecorderEventType, RecorderFieldSchema, RecorderObjectSchema,
-    RecorderPayload, RecorderRunMeta, RecorderRunStatus, RedactionStatus, RedactionStatusSnapshot,
-    recorder_schema_catalog_json, recorder_schemas, validate_rationale_summary,
+    RECORDER_EVENT_SCHEMA_V1, RECORDER_IMPORT_PLAN_SCHEMA_V1, RECORDER_IMPORT_RESULT_SCHEMA_V1,
+    RECORDER_LINKS_SCHEMA_V2, RECORDER_PAYLOAD_SCHEMA_V1, RECORDER_RUN_SCHEMA_V1,
+    RECORDER_SCHEMA_CATALOG_V1, REDACTION_STATUS_SCHEMA_V1, RationaleTrace, RationaleTraceKind,
+    RationaleTracePosture, RationaleTraceValidationError, RationaleTraceValidationErrorKind,
+    RationaleTraceVisibility, RecorderEvent, RecorderEventChainStatus, RecorderEventType,
+    RecorderFieldSchema, RecorderObjectSchema, RecorderPayload, RecorderRunMeta, RecorderRunStatus,
+    RedactionStatus, RedactionStatusSnapshot, recorder_schema_catalog_json, recorder_schemas,
+    validate_rationale_summary,
 };
 pub use regression_causality::{
     NormalizedRegressionEvidenceRow, REGRESSION_CAUSALITY_SCHEMA_V1,
@@ -315,23 +316,24 @@ pub use rule::{
     RuleLifecycleTrigger, RuleMaturity, RuleScope,
 };
 pub use schema::{
-    AMBIENT_CONTEXT_SCHEMA_V1, CACHE_HOTSET_COLLECT_SCHEMA_V1, COVERAGE_GAP_SCHEMA_V1,
-    EMBEDDING_POSTURE_MODE_DETERMINISTIC_HASH, EMBEDDING_POSTURE_MODE_NEURAL_LOCAL,
-    EMBEDDING_POSTURE_MODE_NEURAL_LOCAL_PENDING, EMBEDDING_POSTURE_MODE_NEURAL_LOCAL_UNCONFIRMED,
-    EMBEDDING_POSTURE_MODE_NEURAL_REMOTE, EMBEDDING_POSTURE_MODE_NEURAL_REMOTE_BLOCKED,
-    EMBEDDING_POSTURE_MODE_NEURAL_REMOTE_UNAVAILABLE, EMBEDDING_POSTURE_SCHEMA_V1,
-    GLOBAL_MEMORY_SCHEMA_V1, HOTSET_MANIFEST_SCHEMA_V1,
+    AMBIENT_CONTEXT_SCHEMA_V1, CACHE_HOTSET_COLLECT_SCHEMA_V1, CALIBRATION_HONESTY_SCHEMA_V1,
+    COVERAGE_GAP_SCHEMA_V1, EMBEDDING_POSTURE_MODE_DETERMINISTIC_HASH,
+    EMBEDDING_POSTURE_MODE_NEURAL_LOCAL, EMBEDDING_POSTURE_MODE_NEURAL_LOCAL_PENDING,
+    EMBEDDING_POSTURE_MODE_NEURAL_LOCAL_UNCONFIRMED, EMBEDDING_POSTURE_MODE_NEURAL_REMOTE,
+    EMBEDDING_POSTURE_MODE_NEURAL_REMOTE_BLOCKED, EMBEDDING_POSTURE_MODE_NEURAL_REMOTE_UNAVAILABLE,
+    EMBEDDING_POSTURE_SCHEMA_V1, GLOBAL_MEMORY_SCHEMA_V1, HOTSET_MANIFEST_SCHEMA_V1,
     INDEX_INTAKE_FALLBACK_CORPUS_REVISION_MISMATCH, INDEX_INTAKE_FALLBACK_DELTA_OVER_THRESHOLD,
     INDEX_INTAKE_FALLBACK_FORCED_REINDEX, INDEX_INTAKE_FALLBACK_GENERATION_SKEW,
     INDEX_INTAKE_FALLBACK_INDEX_ABSENT, INDEX_INTAKE_FALLBACK_TIER_UNAVAILABLE,
     INDEX_INTAKE_MODE_FULL_REBUILD, INDEX_INTAKE_MODE_INCREMENTAL, INDEX_INTAKE_MODE_SEGMENT_MERGE,
-    INDEX_INTAKE_SCHEMA_V1, KNOWN_SCHEMAS, ORIENT_SCHEMA_V1, PROVENANCE_HEALTH_SCHEMA_V1,
-    SCALE_ENVELOPE_SCHEMA_V1, SCALE_FIXTURE_UNAVAILABLE_CODE, SCALE_POSTURE_THRASHING_CODE,
-    SCALE_POSTURE_WARMING_CODE, SCALE_PROBE_BUDGET_EXCEEDED_CODE, SESSION_BUDGET_SCHEMA_V1,
-    SchemaValidationError, TRUST_REPORT_SCHEMA_V1, WRITE_GROUP_COMMIT_FALLBACK_DEGRADED,
-    WRITE_GROUP_COMMIT_FALLBACK_DISABLED, WRITE_GROUP_COMMIT_FALLBACK_OVERSIZED,
-    WRITE_GROUP_COMMIT_FALLBACK_SINGLE_WRITER, WRITE_GROUP_COMMIT_SCHEMA_V1, is_known_schema,
-    parse_schema_parts, validate_schema, validate_schema_match,
+    INDEX_INTAKE_SCHEMA_V1, KNOWN_SCHEMAS, ORIENT_SCHEMA_V1, OUTCOME_CALIBRATION_SCHEMA_V1,
+    PROVENANCE_HEALTH_SCHEMA_V1, SCALE_ENVELOPE_SCHEMA_V1, SCALE_FIXTURE_UNAVAILABLE_CODE,
+    SCALE_POSTURE_THRASHING_CODE, SCALE_POSTURE_WARMING_CODE, SCALE_PROBE_BUDGET_EXCEEDED_CODE,
+    SESSION_BUDGET_SCHEMA_V1, SchemaValidationError, TRUST_REPORT_SCHEMA_V1,
+    WRITE_GROUP_COMMIT_FALLBACK_DEGRADED, WRITE_GROUP_COMMIT_FALLBACK_DISABLED,
+    WRITE_GROUP_COMMIT_FALLBACK_OVERSIZED, WRITE_GROUP_COMMIT_FALLBACK_SINGLE_WRITER,
+    WRITE_GROUP_COMMIT_SCHEMA_V1, is_known_schema, parse_schema_parts, validate_schema,
+    validate_schema_match,
 };
 pub use singleflight::{
     SINGLEFLIGHT_KEY_CANONICAL_VERSION, SINGLEFLIGHT_KEY_SCHEMA_V1, SINGLEFLIGHT_POSTURE_SCHEMA_V1,
@@ -643,6 +645,9 @@ pub const IMPORT_CASS_SCHEMA_V1: &str = "ee.import.cass.v1";
 
 /// Schema for read-only legacy Eidetic import scans.
 pub const IMPORT_EIDETIC_LEGACY_SCAN_SCHEMA_V1: &str = "ee.import.eidetic_legacy.scan.v1";
+
+/// Schema for importing the original Eidetic memory JSON export.
+pub const IMPORT_EIDETIC_LEGACY_SCHEMA_V1: &str = "ee.import.eidetic_legacy.v1";
 
 /// Schema for JSONL import reports (`ee import jsonl`).
 pub const IMPORT_JSONL_SCHEMA_V1: &str = "ee.import.jsonl.v1";
@@ -1115,10 +1120,13 @@ pub fn repair_action_safety(kind: RecoveryKind, command: Option<&str>) -> Repair
         || command_lower.starts_with("ee memory show")
         || command_lower.starts_with("ee status")
         || command_lower.starts_with("ee why")
-        || command_lower.starts_with("ee schema show")
+        || command_lower.starts_with("ee schema export")
+        || command_lower.starts_with("ee schema list")
         || command_lower.starts_with("ee curate candidates")
         || command_lower.starts_with("ee curate show")
-        || command_lower.starts_with("ee curate validate")
+        // Without --dry-run, validate updates the candidate's status and writes audit.
+        || (command_lower.starts_with("ee curate validate")
+            && command_has_flag(&command_lower, "--dry-run"))
         || command_lower.starts_with("ee reflect request-ledger diagnostics")
         || command_lower.starts_with("ee preflight check")
         || command_lower.starts_with("git status")
@@ -1127,6 +1135,8 @@ pub fn repair_action_safety(kind: RecoveryKind, command: Option<&str>) -> Repair
         || command_lower.starts_with("rch check")
         || command_lower.starts_with("rch queue")
         || (command_lower.starts_with("ee support bundle")
+            && command_has_flag(&command_lower, "--dry-run"))
+        || (command_lower.starts_with("ee reflect ingest")
             && command_has_flag(&command_lower, "--dry-run"))
         || command_lower.starts_with("cargo fmt --check")
         || command_lower.starts_with("cargo metadata")
@@ -1163,6 +1173,7 @@ pub fn repair_action_safety(kind: RecoveryKind, command: Option<&str>) -> Repair
         || command_lower.starts_with("ee init")
         || command_lower.starts_with("ee doctor --fix")
         || command_lower.starts_with("ee curate propose-derived")
+        || command_lower.starts_with("ee curate validate")
         || command_lower.starts_with("ee curate apply")
         || command_lower.starts_with("ee reflect propose")
         || command_lower.starts_with("ee support bundle")
@@ -1721,8 +1732,8 @@ fn derivation_reflection_recovery_actions_for_code(code: &str) -> Vec<RecoveryAc
             ),
             recovery_command(
                 2,
-                "ee schema show ee.curate.show.v1 --json",
-                "Inspect the expected derived candidate shape before retrying.",
+                "ee curate validate <candidate-id> --workspace . --dry-run --json",
+                "Validate the regenerated candidate's memorySpec before applying it.",
             ),
         ],
         REFLECT_REQUEST_EXPIRED_CODE | "reflection_request_expired" => vec![
@@ -1805,8 +1816,8 @@ fn derivation_reflection_recovery_actions_for_code(code: &str) -> Vec<RecoveryAc
             ),
             recovery_command(
                 2,
-                "ee schema show ee.reflect.result.v1 --json",
-                "Inspect the result schema before retrying ingest.",
+                "ee reflect ingest --file <result.json> --workspace . --dry-run --json",
+                "Check the corrected result against the response schema without ingesting it.",
             ),
         ],
         REFLECT_RAW_COT_REJECTED_CODE => vec![
@@ -2341,7 +2352,9 @@ impl DomainError {
             // A missing addressed store is not evidence that the caller
             // intended to create a new one. Agents follow recovery actions
             // mechanically, so point at an existing workspace first and
-            // keep state creation last and explicitly conditional.
+            // keep state creation last and explicitly conditional. No
+            // EE_DATABASE_PATH action: workspace commands do not read it
+            // (bd-env-store-override-advertised-not-read-p6iqy).
             Self::Storage { .. } if message.contains("database not found") => {
                 vec![
                 RecoveryAction::flag(
@@ -2350,14 +2363,8 @@ impl DomainError {
                     "<path>",
                     "Re-check the addressed path and point at the intended initialized workspace.",
                 ),
-                RecoveryAction::env(
-                    2,
-                    "EE_DATABASE_PATH",
-                    "<absolute path to ee.db>",
-                    "Override the default <workspace>/.ee/ee.db location when the database lives elsewhere.",
-                ),
                 RecoveryAction {
-                    priority: 3,
+                    priority: 2,
                     kind: RecoveryKind::Seed,
                     rationale: "Only if this path was intentionally chosen for a new store, initialize it explicitly."
                         .to_owned(),
@@ -2805,6 +2812,23 @@ mod tests {
         assert!(!support_bundle_create.requires_human_approval);
         assert!(!support_bundle_create.mutates_external_state);
 
+        let validate_dry_run = super::repair_action_safety(
+            super::RecoveryKind::Command,
+            Some("ee curate validate curate_x --workspace . --dry-run --json"),
+        );
+        assert_eq!(
+            validate_dry_run.risk_class,
+            super::RepairActionRiskClass::ReadOnlyProbe
+        );
+        let validate = super::repair_action_safety(
+            super::RecoveryKind::Command,
+            Some("ee curate validate curate_x --workspace . --json"),
+        );
+        assert_eq!(
+            validate.risk_class,
+            super::RepairActionRiskClass::MutatingLocalRepair
+        );
+
         let agent_mail_repair = super::repair_action_safety(
             super::RecoveryKind::Command,
             Some("am doctor repair --yes"),
@@ -3044,18 +3068,27 @@ mod tests {
             repair: Some("ee init --workspace .".to_owned()),
         };
         let actions = error.recovery_actions();
-        assert_eq!(actions.len(), 3, "expected 3 options, got {actions:?}");
+        assert_eq!(actions.len(), 2, "expected 2 options, got {actions:?}");
         assert_eq!(actions[0].kind, super::RecoveryKind::Flag);
         assert_eq!(actions[0].priority, 1);
         assert_eq!(actions[0].flag_name.as_deref(), Some("--workspace"));
-        assert_eq!(actions[1].kind, super::RecoveryKind::Env);
-        assert_eq!(actions[1].env_name.as_deref(), Some("EE_DATABASE_PATH"));
-        assert_eq!(actions[2].kind, super::RecoveryKind::Seed);
-        assert_eq!(actions[2].priority, 3);
+        assert_eq!(actions[1].kind, super::RecoveryKind::Seed);
+        assert_eq!(actions[1].priority, 2);
         assert_eq!(
-            actions[2].command.as_deref(),
+            actions[1].command.as_deref(),
             Some("ee init --workspace ."),
             "ee init must remain the final, conditional recovery action"
+        );
+        // Workspace commands resolve the store from --database or
+        // <workspace>/.ee/ee.db and read no environment variable for it, so an
+        // env action here is an instruction that changes nothing
+        // (bd-env-store-override-advertised-not-read-p6iqy). Restore one only
+        // together with a resolver that reads it.
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.kind != super::RecoveryKind::Env),
+            "a store miss must not advertise an env override no command reads: {actions:?}"
         );
     }
 

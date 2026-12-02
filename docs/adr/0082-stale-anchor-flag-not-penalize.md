@@ -43,13 +43,14 @@ re-verify"), and trust is served by a visible flag, not by suppression.
 
 2. **Penalty is opt-in and a tie-breaker at most.** `stale_anchor_penalty`
    lives in the retrieval contract (`SearchScoringConfig.stale_anchor_penalty`,
-   `RecallQuery.stale_anchor_penalty`) and is intended to be resolved from
+   `RecallQuery.stale_anchor_penalty`) and is resolved from
    `[retrieval] stale_anchor_penalty` in workspace config. A penalty `p` in
    `(0.0, 1.0]` lets a `Stale` anchor fall at most to `1.0 - p` and a `Suspect`
-   anchor to the midpoint; the multiplier never reaches zero, so a drifted
+   anchor to the midpoint between the effective floor and `1.0`. The floor is
+   clamped to a minimum of `0.4`, so a drifted
    memory never vanishes. `freshness_drift_multiplier(state, floor)` itself is
    unchanged — only the *floor it is given* now comes from the configurable
-   penalty (`floor = 1.0 - penalty`).
+   penalty (`floor = max(0.4, 1.0 - penalty)`).
 
 3. **Determinism is preserved.** The pack/recall flag derives from the
    **persisted** `memory_anchors.freshness_state` (deterministic given the DB),
@@ -62,6 +63,15 @@ re-verify"), and trust is served by a visible flag, not by suppression.
    long-drifted, never-revalidated anchored memory remains a distinct, audited
    steward action (`memory.freshness_transition` / curation path), never a
    retrieval-time penalty.
+
+Search and context-pack ranking use the worst persisted state among each
+candidate's path and symbol anchors when the penalty is enabled. The owning
+store supplies the observation. An anchor-free candidate keeps its neutral
+multiplier. Explicit historical requests also keep the multiplier neutral and
+report when past freshness is unavailable. The current anchor table cannot
+establish which anchors existed at an earlier time. Current packs that fall
+back to lexical retrieval use the same ranking rule. Path and symbol recall
+score the matching anchor selected for each memory.
 
 ## Consequences
 
@@ -83,6 +93,10 @@ re-verify"), and trust is served by a visible flag, not by suppression.
 - `src/core/recall.rs`:
   `drifted_anchor_is_flagged_not_penalized_by_default`,
   `opt_in_stale_anchor_penalty_ranks_drift_down_without_vanishing`.
-- Remaining leaf step (tracked under bd-2vq2z.1): wire
-  `[retrieval] stale_anchor_penalty` through `src/config` so the recall handler
-  resolves an operator override instead of always using the `0.0` default.
+- `ee config set retrieval.stale_anchor_penalty 0.6 --workspace .` sets the
+  workspace override. `ee config get retrieval.stale_anchor_penalty --workspace .`
+  reports the effective value and its source.
+- The file-backed `workspace_recall_applies_configured_drift_penalty_and_binds_page_order`
+  test covers neutral ordering, an opt-in reordering and continuation cursors.
+  Recall preserves existing neutral-policy cursors. Changing the effective
+  multiplier invalidates a cursor because its rank offset can change.

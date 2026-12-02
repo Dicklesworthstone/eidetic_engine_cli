@@ -139,7 +139,15 @@ impl ExpectedRecords {
                 return Err(mismatch("memory or link population differs"));
             }
         }
+        let simhashes: BTreeMap<_, _> = connection
+            .workspace_memory_simhashes(workspace_id, true)
+            .map_err(unreadable)?
+            .into_iter()
+            .collect();
         for expected in &self.memories {
+            if simhashes.get(&expected.id) != expected.content_simhash.as_ref() {
+                return Err(mismatch("memory dedup fingerprint differs"));
+            }
             let actual = connection
                 .get_memory(&expected.id)
                 .map_err(unreadable)?
@@ -195,11 +203,16 @@ impl ExpectedRecords {
             if tags != expected_tags {
                 return Err(mismatch("memory tag ownership differs"));
             }
-            if let Some(posterior) = expected.bayes_posterior
-                && connection
-                    .get_memory_bayes_posterior(&expected.id)
-                    .map_err(unreadable)?
-                    != Some(posterior)
+            // A new restore inserts the schema's Jeffreys prior when an older
+            // archive omits the counts. Verify that no evidence was invented.
+            let posterior = expected.bayes_posterior.unwrap_or((
+                crate::core::bayes::DEFAULT_PRIOR_ALPHA,
+                crate::core::bayes::DEFAULT_PRIOR_BETA,
+            ));
+            if connection
+                .get_memory_bayes_posterior(&expected.id)
+                .map_err(unreadable)?
+                != Some(posterior)
             {
                 return Err(mismatch("Bayesian evidence differs"));
             }
@@ -248,10 +261,13 @@ impl ExpectedRecords {
 /// recovery writers and derived rebuilding: rereading a mutable staging file
 /// could let a paired file/database rewrite redefine the expected result.
 /// This is not archive authentication; the caller must authenticate the
-/// manifest and copied records before capturing the projection.
+/// manifest, bind the captured bytes to its artifact entry, and verify the
+/// copied records before importing them.
 pub(crate) struct BackupRecordsExpectation {
     workspace_id: String,
     records: ExpectedRecords,
+    source_hash: String,
+    source_size: u64,
 }
 
 impl BackupRecordsExpectation {
@@ -263,14 +279,75 @@ impl BackupRecordsExpectation {
     ) -> Result<Self, DomainError> {
         ensure_import_source_path_is_regular_file(records_path).map_err(unreadable)?;
         let source = read_jsonl_source_bounded(records_path).map_err(unreadable)?;
+        if let Some(root) = source_auth {
+            return Self::from_manifest_bound_source(&source, workspace_id, root);
+        }
         let parsed = parse_jsonl_source(&source);
-        let auth = match source_auth {
-            Some(root) => native_import_auth_state_with_root(&parsed, root, workspace_id),
-            None => native_import_auth_state(&parsed, workspace_path, workspace_id),
-        };
+        let auth = native_import_auth_state(&parsed, workspace_path, workspace_id);
         Ok(Self {
             workspace_id: workspace_id.to_owned(),
             records: ExpectedRecords::from_parsed(&parsed, workspace_id, &auth)?,
+            source_hash: format!("blake3:{}", blake3::hash(source.as_bytes()).to_hex()),
+            source_size: source.len() as u64,
+        })
+    }
+
+    /// Prepare the exact bytes already checked against an authenticated
+    /// manifest. This avoids reopening a mutable artifact after its hash check.
+    /// The records MAC still controls native trust independently: a missing
+    /// footer MAC retains the existing recovery trust cap, not new authority.
+    pub(crate) fn from_manifest_bound_source(
+        source: &str,
+        workspace_id: &str,
+        source_auth: &StoreAuthRoot,
+    ) -> Result<Self, DomainError> {
+        if source.len() as u64 > JSONL_IMPORT_MAX_INPUT_BYTES {
+            return Err(mismatch(
+                "backup record stream exceeds the import byte limit",
+            ));
+        }
+        let parsed = parse_jsonl_source(source);
+        let auth = native_import_auth_state_with_root(&parsed, source_auth, workspace_id);
+        Ok(Self {
+            workspace_id: workspace_id.to_owned(),
+            records: ExpectedRecords::from_parsed(&parsed, workspace_id, &auth)?,
+            source_hash: format!("blake3:{}", blake3::hash(source.as_bytes()).to_hex()),
+            source_size: source.len() as u64,
+        })
+    }
+
+    /// Bind the exact bytes used for preparation to the authenticated manifest,
+    /// including previews that do not create a destination or copied artifact.
+    pub(crate) fn verify_source_artifact(
+        &self,
+        expected_hash: Option<&str>,
+        expected_size: Option<u64>,
+    ) -> Result<(), DomainError> {
+        if expected_hash != Some(self.source_hash.as_str())
+            || expected_size != Some(self.source_size)
+        {
+            return Err(mismatch("captured record stream differs from its manifest"));
+        }
+        Ok(())
+    }
+
+    /// Identities after the importer's redaction and revision validation.
+    pub(crate) fn memory_ids(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.records
+            .memories
+            .iter()
+            .map(|memory| memory.id.as_str())
+    }
+
+    /// Explicit public code bindings after primary identity preparation.
+    pub(crate) fn code_anchors(
+        &self,
+    ) -> impl Iterator<Item = (&str, &crate::models::ExtractedAnchorSurface)> {
+        self.records.memories.iter().flat_map(|memory| {
+            memory
+                .code_anchors
+                .iter()
+                .map(move |anchor| (memory.id.as_str(), anchor))
         })
     }
 

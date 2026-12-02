@@ -1,0 +1,26 @@
+{
+  "schema": "ee.failure_mode_fixture.v1",
+  "code": "integrity_workspace_unresolved",
+  "introduced_by": {
+    "bead": "bd-17c65.10.6",
+    "epic_letter": "J"
+  },
+  "surfaces": ["diag integrity"],
+  "severity": "medium",
+  "repair_present": true,
+  "trigger": {
+    "description": "An explicit --database is readable, but it has no workspace row for the addressed --workspace, so canaries and provenance samples have no workspace to belong to.",
+    "setup_commands": [
+      "ee init --workspace bound",
+      "mkdir unbound"
+    ],
+    "invocation": "ee diag integrity --workspace unbound --database bound/.ee/ee.db --json"
+  },
+  "expected_emission": {
+    "code": "integrity_workspace_unresolved",
+    "severity": "medium",
+    "message_contains": ["no binding for this workspace"],
+    "repair_contains": "--workspace",
+    "repair_string": "Pass --workspace for a workspace registered in this database."
+  }
+}

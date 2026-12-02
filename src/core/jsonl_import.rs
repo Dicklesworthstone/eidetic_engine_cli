@@ -612,6 +612,7 @@ impl ParsedJsonlImport {
 }
 
 struct PreparedMemory {
+    content_simhash: Option<crate::db::MemoryContentSimHash>,
     id: String,
     logical_id: String,
     input: CreateMemoryInput,
@@ -887,13 +888,49 @@ fn import_jsonl_records_with_policy(
     native_trust_policy: NativeTrustPolicy,
     source_auth: Option<&StoreAuthRoot>,
 ) -> Result<JsonlImportReport, JsonlImportError> {
-    let workspace_path = normalize_path(&options.workspace_path);
     ensure_import_source_path_is_regular_file(&options.source_path)?;
     let source_path = normalize_path(&options.source_path);
-    let source_id = source_id(&source_path);
     let input = read_jsonl_source_bounded(&source_path)?;
+    import_jsonl_text_with_policy(options, &input, native_trust_policy, source_auth, None)
+}
 
-    let parsed = parse_jsonl_source(&input);
+/// Import an internally adapted record stream through the same validation,
+/// transaction, replay checks, and index publication as a file import.
+/// Callers screen and bound their original source before adapting it. The
+/// provenance map contains generated, screened audit metadata keyed by memory
+/// ID; it cannot grant native trust or change the record's storage fields.
+pub(crate) fn import_jsonl_records_from_text(
+    options: &JsonlImportOptions,
+    input: &str,
+    provenance: &BTreeMap<String, JsonValue>,
+) -> Result<JsonlImportReport, JsonlImportError> {
+    import_jsonl_text_with_policy(
+        options,
+        input,
+        NativeTrustPolicy::StoreAuthenticatedOnly,
+        None,
+        Some(provenance),
+    )
+}
+
+fn import_jsonl_text_with_policy(
+    options: &JsonlImportOptions,
+    input: &str,
+    native_trust_policy: NativeTrustPolicy,
+    source_auth: Option<&StoreAuthRoot>,
+    provenance: Option<&BTreeMap<String, JsonValue>>,
+) -> Result<JsonlImportReport, JsonlImportError> {
+    if input.len() as u64 > JSONL_IMPORT_MAX_INPUT_BYTES {
+        return Err(JsonlImportError::Io {
+            path: options.source_path.clone(),
+            message: "adapted JSONL source exceeds the import byte limit".to_owned(),
+        });
+    }
+    let workspace_path = normalize_path(&options.workspace_path);
+    let source_path = normalize_path(&options.source_path);
+    let source_id = source_id(&source_path);
+
+    let parsed = parse_jsonl_source(input);
     let mut report = report_from_parsed(
         &workspace_path,
         &source_path,
@@ -923,6 +960,14 @@ fn import_jsonl_records_with_policy(
         Ok(memories) => memories,
         Err(issues) => {
             report.issues.extend(issues);
+            report.status = "rejected".to_owned();
+            return Ok(report);
+        }
+    };
+    let mut new_family_origins = match import_family_origins(&parsed) {
+        Ok(origins) => origins,
+        Err(issue) => {
+            report.issues.push(issue);
             report.status = "rejected".to_owned();
             return Ok(report);
         }
@@ -987,13 +1032,33 @@ fn import_jsonl_records_with_policy(
             report.status = "rejected".to_owned();
             return Ok(());
         }
+        // Family origin is shared by every sibling. A new memory may restore
+        // a missing declaration but cannot relabel a family already present.
+        let mut preserved = Vec::new();
+        for (&family_id, &origin) in &new_family_origins {
+            if let Some((_, existing)) =
+                connection.get_attempt_family_declaration(&workspace_id, family_id)?
+            {
+                if existing != origin {
+                    report.issues.push(JsonlImportIssue::error(
+                        None,
+                        "reimport_divergent_existing_family",
+                        "attempt family origin conflicts with the destination; no memories or links were imported",
+                    ));
+                    report.status = "rejected".to_owned();
+                    return Ok(());
+                }
+                preserved.push(family_id);
+            }
+        }
+        for family_id in preserved {
+            new_family_origins.remove(family_id);
+        }
         for memory in prepared.memories {
             match connection.get_memory(&memory.id)? {
                 Some(existing) => {
                     skipped_duplicate = skipped_duplicate.saturating_add(1);
-                    if let Some(issue) = reimport_conflict_issue(&existing, &memory)
-                        .or(typed_fields_conflict_issue(&connection, &memory)?)
-                        .or(code_anchor_conflict_issue(&connection, &memory)?)
+                    if let Some(issue) = existing_memory_conflict(&connection, &existing, &memory)?
                     {
                         report.issues.push(issue);
                         conflicting_memory_ids.insert(memory.id.clone());
@@ -1008,9 +1073,10 @@ fn import_jsonl_records_with_policy(
             }
         }
         for memory in &to_insert {
-            connection.insert_memory_with_timestamps(
+            connection.insert_memory_inner(
                 &memory.id,
                 &memory.input,
+                memory.content_simhash,
                 &memory.created_at,
                 &memory.updated_at,
                 &memory.logical_id,
@@ -1059,10 +1125,13 @@ fn import_jsonl_records_with_policy(
                         disposition: family.disposition.clone(),
                     },
                 )?;
-                if let Some(origin) = family.origin.as_deref() {
+                let family_id = family.family_id.trim();
+                if family.origin.is_some()
+                    && let Some(origin) = new_family_origins.remove(family_id)
+                {
                     connection.set_attempt_family_origin(
                         &memory.input.workspace_id,
-                        &family.family_id,
+                        family_id,
                         origin,
                     )?;
                 }
@@ -1089,6 +1158,18 @@ fn import_jsonl_records_with_policy(
                 )?;
             }
             connection.restore_imported_memory_updated_at(&memory.id, &memory.updated_at)?;
+            let audit_details = match provenance.and_then(|items| items.get(&memory.id)) {
+                Some(source_provenance) => {
+                    let mut details: JsonValue = serde_json::from_str(&memory.details)
+                        .map_err(|_| DbError::MalformedRow {
+                            operation: DbOperation::Execute,
+                            message: "prepared import audit details are not valid JSON".to_owned(),
+                        })?;
+                    details["sourceProvenance"] = source_provenance.clone();
+                    details.to_string()
+                }
+                None => memory.details.clone(),
+            };
             connection.insert_audit(
                 &crate::db::generate_audit_id(),
                 &CreateAuditInput {
@@ -1097,7 +1178,7 @@ fn import_jsonl_records_with_policy(
                     action: IMPORT_ACTION.to_owned(),
                     target_type: Some("memory".to_owned()),
                     target_id: Some(memory.id.clone()),
-                    details: Some(memory.details.clone()),
+                    details: Some(audit_details),
                 },
             )?;
         }
@@ -1207,9 +1288,11 @@ fn import_jsonl_records_with_policy(
         // path so a prior failed deterministic job is requeued and retried.
         // A drain failure downgrades to a truthful non-fatal issue while the
         // durable jobs remain retryable (bd-index-auto-freshness-m5kwf).
-        let index_dir = workspace_path
-            .join(".ee")
-            .join(crate::core::index::DEFAULT_INDEX_SUBDIR);
+        let index_dir = crate::config::workspace::resolve_store_index_dir(
+            &workspace_path,
+            Some(&database_path),
+            None,
+        );
         let expected_job_ids = publication_memory_ids
             .iter()
             .map(|memory_id| import_search_index_job_id(&workspace_id, memory_id))
@@ -1404,6 +1487,40 @@ fn jsonl_import_shell_quote_arg(value: &str) -> String {
 /// A revision archive may fill missing rows in an identical existing chain,
 /// but cannot attach new members to divergent or unrepresented local history.
 /// Run before the first insert, inside the import transaction.
+/// An omitted origin in an older archive makes no claim. Every explicit
+/// claim for the same destination family must agree regardless of row order.
+fn import_family_origins(
+    parsed: &ParsedJsonlImport,
+) -> Result<BTreeMap<&str, &str>, JsonlImportIssue> {
+    let mut origins = BTreeMap::new();
+    for memory in &parsed.memories {
+        let Some(family) = &memory.attempt_family else {
+            continue;
+        };
+        let Some(origin) = family.origin.as_deref() else {
+            continue;
+        };
+        if !matches!(origin, "declared" | "legacy_v094") {
+            return Err(JsonlImportIssue::error(
+                None,
+                "invalid_memory_attempt_family",
+                "attempt family origin must be declared or legacy_v094",
+            ));
+        }
+        if origins
+            .insert(family.family_id.trim(), origin)
+            .is_some_and(|previous| previous != origin)
+        {
+            return Err(JsonlImportIssue::error(
+                None,
+                "invalid_memory_attempt_family",
+                "the archive gives conflicting origins for one attempt family",
+            ));
+        }
+    }
+    Ok(origins)
+}
+
 fn destination_lineage_issues(
     connection: &DbConnection,
     memories: &[PreparedMemory],
@@ -1422,9 +1539,7 @@ fn destination_lineage_issues(
         let existing_logical_id = connection.get_memory_logical_id(&memory.id)?;
         let chain_changed = existing_logical_id.as_deref() != Some(memory.logical_id.as_str());
         let fields_changed = revision_roots.contains(memory.logical_id.as_str())
-            && (reimport_conflict_issue(&existing, memory).is_some()
-                || typed_fields_conflict_issue(connection, memory)?.is_some()
-                || code_anchor_conflict_issue(connection, memory)?.is_some());
+            && existing_memory_conflict(connection, &existing, memory)?.is_some();
         let supersession_changed = if memory.supersession_known || memory.superseded_at.is_some() {
             connection.get_memory_superseded_at(&memory.id)? != memory.superseded_at
         } else {
@@ -1454,6 +1569,71 @@ fn destination_lineage_issues(
         }
     }
     Ok(issues)
+}
+
+/// Use the same identity check before extending a revision chain or attaching
+/// incoming links to a pre-existing endpoint. Only inspect sidecars after
+/// cheaper row comparisons pass.
+fn existing_memory_conflict(
+    connection: &DbConnection,
+    existing: &StoredMemory,
+    incoming: &PreparedMemory,
+) -> Result<Option<JsonlImportIssue>, DbError> {
+    if let Some(issue) = reimport_conflict_issue(existing, incoming) {
+        return Ok(Some(issue));
+    }
+    // Evidence counts can differ even when the scalar confidence agrees.
+    // A legacy record that omits both counts makes no claim about them.
+    if let Some(posterior) = incoming.bayes_posterior
+        && connection.get_memory_bayes_posterior(&incoming.id)? != Some(posterior)
+    {
+        return Ok(Some(JsonlImportIssue::warning(
+            None,
+            "reimport_divergent_existing_row",
+            "existing memory differs on bayes_alpha or bayes_beta; the existing row is preserved",
+        )));
+    }
+    // Both sides use canonical tag spelling and ascending order.
+    if connection.get_memory_tags(&incoming.id)? != incoming.input.tags {
+        return Ok(Some(JsonlImportIssue::warning(
+            None,
+            "reimport_divergent_existing_row",
+            format!(
+                "memory `{}` differs on tags; the existing row is preserved",
+                incoming.id
+            ),
+        )));
+    }
+    let stored_family = connection.get_memory_attempt_family(&incoming.id)?;
+    let family_matches = match (stored_family.as_ref(), incoming.attempt_family.as_ref()) {
+        (None, None) => true,
+        (Some(stored), Some(archived)) => {
+            stored.family_id == archived.family_id.trim()
+                && archived
+                    .declared_size
+                    .is_none_or(|size| stored.declared_size == Some(size))
+                // Revisions share a logical ledger slot. A projection with
+                // no slot cannot contradict a sibling that restored one.
+                && ((archived.attempt_index.is_none() && archived.disposition.is_none())
+                    || (stored.attempt_index == archived.attempt_index
+                        && stored.disposition == archived.disposition))
+        }
+        _ => false,
+    };
+    if !family_matches {
+        return Ok(Some(JsonlImportIssue::warning(
+            None,
+            "reimport_divergent_existing_row",
+            format!(
+                "memory `{}` differs on attempt_family; the existing row is preserved",
+                incoming.id
+            ),
+        )));
+    }
+    if let Some(issue) = typed_fields_conflict_issue(connection, incoming)? {
+        return Ok(Some(issue));
+    }
+    code_anchor_conflict_issue(connection, incoming)
 }
 
 fn typed_fields_conflict_issue(
@@ -1554,6 +1734,21 @@ fn reimport_conflict_issue(
     if existing.valid_to != incoming.input.valid_to {
         divergences.push("valid_to");
     }
+    if existing.confidence != incoming.input.confidence {
+        divergences.push("confidence");
+    }
+    if existing.utility != incoming.input.utility {
+        divergences.push("utility");
+    }
+    if existing.importance != incoming.input.importance {
+        divergences.push("importance");
+    }
+    if existing.provenance_uri != incoming.input.provenance_uri {
+        divergences.push("provenance_uri");
+    }
+    if existing.trust_subclass != incoming.input.trust_subclass {
+        divergences.push("trust_subclass");
+    }
     if existing.trust_class != incoming.input.trust_class {
         divergences.push("trust_class");
     }
@@ -1567,6 +1762,9 @@ fn reimport_conflict_issue(
         }
         (None, Some(_)) => {
             divergences.push("tombstone (import carries a tombstone; the existing row is live)");
+        }
+        (Some(stored), Some(archived)) if stored != archived => {
+            divergences.push("tombstoned_at");
         }
         _ => {}
     }
@@ -2485,7 +2683,15 @@ fn prepare_memory(
         .unwrap_or_default();
     let tag_count = saturating_len(tags.len());
 
+    // Only verified recovery reconstructs source dedup participation.
+    // The archive never supplies a candidate fingerprint or changes live
+    // retrieval policy. Older backups and ordinary imports keep NULL.
+    let content_simhash = (native_trust_policy == NativeTrustPolicy::VerifiedBackupRestore
+        && memory.dedup_indexed == Some(true)
+        && validated.content.as_str() != crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT)
+        .then(|| crate::search::simhash::simhash_128(validated.content.as_str()).to_be_bytes());
     Ok(PreparedMemory {
+        content_simhash,
         id: validated.id,
         logical_id: validated.logical_id,
         created_at: normalize_imported_timestamp(&memory.created_at, TimestampClass::Row),
@@ -2592,12 +2798,12 @@ fn exported_bayes_posterior(
 ) -> Result<Option<(f64, f64)>, JsonlImportIssue> {
     match (memory.bayes_alpha, memory.bayes_beta) {
         (Some(alpha), Some(beta)) => {
-            if !positive_finite(alpha) || !positive_finite(beta) {
+            if !storable_bayes_parameter(alpha) || !storable_bayes_parameter(beta) {
                 return Err(JsonlImportIssue::error(
                     None,
                     "invalid_memory_bayes_posterior",
                     format!(
-                        "memory `{}` bayes_alpha and bayes_beta must be positive finite values",
+                        "memory `{}` bayes_alpha and bayes_beta must both be greater than zero and less than 1e9",
                         memory.memory_id
                     ),
                 ));
@@ -2616,8 +2822,9 @@ fn exported_bayes_posterior(
     }
 }
 
-fn positive_finite(value: f64) -> bool {
-    value.is_finite() && value > 0.0
+// V041's storage CHECK is strict at both endpoints.
+fn storable_bayes_parameter(value: f64) -> bool {
+    value > 0.0 && value < 1e9
 }
 
 fn source_graph_fields_json(memory: &ExportMemoryRecord) -> JsonValue {
@@ -3117,6 +3324,31 @@ mod tests {
         } else {
             Err(format!("{context}: expected {expected:?}, got {actual:?}"))
         }
+    }
+
+    fn index_files(root: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>, String> {
+        let mut files = BTreeMap::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let path = entry.path();
+                if entry
+                    .file_type()
+                    .map_err(|error| error.to_string())?
+                    .is_dir()
+                {
+                    directories.push(path);
+                } else {
+                    let relative = path
+                        .strip_prefix(root)
+                        .map_err(|error| error.to_string())?
+                        .to_path_buf();
+                    files.insert(relative, fs::read(path).map_err(|error| error.to_string())?);
+                }
+            }
+        }
+        Ok(files)
     }
 
     fn unauthenticated() -> NativeAuthState {
@@ -3741,7 +3973,7 @@ mod tests {
             .list_audit_entries(Some(&workspace_id), None)
             .map_err(|error| error.to_string())?;
         drop(connection);
-        for case in ["content", "logical_id", "valid_to", "new_head"] {
+        for case in ["content", "logical_id", "valid_to", "tag", "new_head"] {
             let mut records = base.clone();
             match case {
                 "content" => {
@@ -3750,6 +3982,7 @@ mod tests {
                 }
                 "logical_id" => records[3]["logical_id"] = records[3]["memory_id"].clone(),
                 "valid_to" => records[1]["valid_to"] = json!("2026-04-30T12:00:00Z"),
+                "tag" => records[2]["tag"] = json!("different-review"),
                 "new_head" => {
                     let new_id = json!(MemoryId::from_uuid(Uuid::from_u128(77)).to_string());
                     records[3]["memory_id"] = new_id.clone();
@@ -5208,6 +5441,7 @@ mod tests {
                 source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
                 strict_source_mode: true,
                 memory_scope: crate::models::MemoryScope::Workspace,
+                no_global: false,
                 strict_scope: false,
             },
             None,
@@ -5232,6 +5466,196 @@ mod tests {
             false,
             "no stale advisory after import drain",
         )
+    }
+
+    #[test]
+    fn import_jsonl_publishes_to_selected_store_without_changing_workspace_index() -> TestResult {
+        for store_marker in [".ee", ".ee-campaign"] {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = temp.path().join("workspace");
+            fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+            let source = temp.path().join("source.jsonl");
+            fs::write(
+                &source,
+                sample_jsonl().replace(
+                    "Run cargo fmt --check before release.",
+                    "Defaultstoreguard preserve the original workspace memory.",
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            import_jsonl_records(&JsonlImportOptions {
+                workspace_path: workspace.clone(),
+                database_path: None,
+                source_path: source.clone(),
+                dry_run: false,
+            })
+            .map_err(|error| error.to_string())?;
+            let workspace_index = workspace.join(".ee/index");
+            let before = index_files(&workspace_index)?;
+            ensure(before.is_empty(), false, "default index was published")?;
+
+            let store_dir = temp.path().join("alternate").join(store_marker);
+            let database = store_dir.join("ee.db");
+            fs::write(&source, sample_jsonl()).map_err(|error| error.to_string())?;
+            let report = import_jsonl_records(&JsonlImportOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(database.clone()),
+                source_path: source,
+                dry_run: false,
+            })
+            .map_err(|error| error.to_string())?;
+            ensure(
+                report.memories_imported,
+                1,
+                "alternate store imported memory",
+            )?;
+            ensure(
+                report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.code == "import_index_publish_failed"),
+                false,
+                "selected store publication succeeds",
+            )?;
+            let status =
+                crate::core::index::get_index_status(&crate::core::index::IndexStatusOptions {
+                    workspace_path: workspace.clone(),
+                    database_path: Some(database.clone()),
+                    index_dir: None,
+                })
+                .map_err(|error| error.to_string())?;
+            ensure(
+                status.health == crate::core::index::IndexHealth::Ready
+                    && status.db_generation.is_some()
+                    && status.db_generation == status.index_generation,
+                true,
+                "selected store index covers the committed generation",
+            )?;
+            ensure(
+                store_dir.join("index").is_dir(),
+                true,
+                "index is beside selected database",
+            )?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let workspace_id =
+                ensure_workspace(&connection, &workspace).map_err(|error| error.to_string())?;
+            let jobs = connection
+                .list_search_index_jobs(&workspace_id, None)
+                .map_err(|error| error.to_string())?;
+            ensure(
+                jobs.len() == 1 && jobs.iter().all(|job| job.status == "completed"),
+                true,
+                "selected store durable publication job completed",
+            )?;
+            let search = crate::core::search::run_search_with_filters(
+                &crate::core::search::SearchOptions {
+                    workspace_path: workspace.clone(),
+                    database_path: Some(database),
+                    index_dir: None,
+                    query: "cargo fmt release".to_owned(),
+                    limit: 5,
+                    speed: crate::search::SpeedMode::Instant,
+                    explain: false,
+                    as_of: None,
+                    include_tombstoned: false,
+                    include_expired: false,
+                    include_future: false,
+                    include_stale: false,
+                    relevance_floor: Some(0.0),
+                    dedup_mode: crate::core::search::SearchDedupMode::DocId,
+                    source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
+                    strict_source_mode: true,
+                    memory_scope: crate::models::MemoryScope::Workspace,
+                    no_global: false,
+                    strict_scope: false,
+                },
+                None,
+                &[],
+            )
+            .map_err(|error| format!("selected store search: {error:?}"))?;
+            ensure(
+                search
+                    .results
+                    .iter()
+                    .map(|hit| hit.doc_id.as_str())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["mem_01234567890123456789012345"]),
+                "selected memory is immediately searchable",
+            )?;
+            ensure(
+                index_files(&workspace_index)?,
+                before,
+                "alternate store import leaves every default index file unchanged",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_jsonl_selected_store_failure_keeps_publication_retryable() -> TestResult {
+        for store_marker in [".ee", ".ee-campaign"] {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = temp.path().join("workspace with spaces");
+            fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+            let store_dir = temp.path().join("alternate store").join(store_marker);
+            fs::create_dir_all(&store_dir).map_err(|error| error.to_string())?;
+            let database = store_dir.join("ee.db");
+            let blocker = temp.path().join("index-blocker");
+            fs::create_dir(&blocker).map_err(|error| error.to_string())?;
+            std::os::unix::fs::symlink(&blocker, store_dir.join("index"))
+                .map_err(|error| error.to_string())?;
+            let source = temp.path().join("source.jsonl");
+            fs::write(&source, sample_jsonl()).map_err(|error| error.to_string())?;
+
+            let report = import_jsonl_records(&JsonlImportOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(database.clone()),
+                source_path: source,
+                dry_run: false,
+            })
+            .map_err(|error| error.to_string())?;
+            ensure(
+                report.memories_imported,
+                1,
+                "selected store memory remains durable",
+            )?;
+            let expected_repair = format!(
+                "ee index rebuild --workspace {} --database {}",
+                jsonl_import_shell_quote_arg(workspace.to_string_lossy().as_ref()),
+                jsonl_import_shell_quote_arg(database.to_string_lossy().as_ref()),
+            );
+            ensure(
+                report.issues.iter().any(|issue| {
+                    issue.code == "import_index_publish_failed"
+                        && issue.repair.as_deref() == Some(expected_repair.as_str())
+                }),
+                true,
+                "publication failure names the exact selected store repair",
+            )?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let workspace_id =
+                ensure_workspace(&connection, &workspace).map_err(|error| error.to_string())?;
+            let jobs = connection
+                .list_search_index_jobs(&workspace_id, None)
+                .map_err(|error| error.to_string())?;
+            ensure(
+                jobs.len() == 1
+                    && jobs
+                        .iter()
+                        .all(|job| matches!(job.status.as_str(), "pending" | "failed")),
+                true,
+                "selected store publication remains retryable",
+            )?;
+            ensure(
+                workspace.join(".ee/index").exists(),
+                false,
+                "failed selected store publication never creates an unrelated workspace index",
+            )?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -5418,6 +5842,7 @@ mod tests {
                 source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
                 strict_source_mode: true,
                 memory_scope: crate::models::MemoryScope::Workspace,
+                no_global: false,
                 strict_scope: false,
             },
             None,
@@ -6292,6 +6717,168 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_family_origins_reject_preview_and_apply_without_creating_storage() -> TestResult
+    {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        for origin in ["declared", "unknown"] {
+            let mut records = linked_jsonl_values()?;
+            records[1]["attempt_family"] = json!({"family_id": "review", "origin": "legacy_v094"});
+            records[3]["attempt_family"] = json!({"family_id": "review", "origin": origin});
+            let options = JsonlImportOptions {
+                workspace_path: dir.path().join("workspace"),
+                database_path: None,
+                source_path: dir.path().join("source.jsonl"),
+                dry_run: false,
+            };
+            fs::write(&options.source_path, jsonl_values_text(&records))
+                .map_err(|error| error.to_string())?;
+            for dry_run in [true, false] {
+                let report = import_jsonl_records(&JsonlImportOptions {
+                    dry_run,
+                    ..options.clone()
+                })
+                .map_err(|error| error.to_string())?;
+                assert_eq!(report.status, "rejected");
+                assert!(
+                    report
+                        .issues
+                        .iter()
+                        .any(|issue| issue.code == "invalid_memory_attempt_family")
+                );
+                assert!(!database_path(&options).exists());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn new_imported_siblings_preserve_existing_family_origin() -> TestResult {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let options = JsonlImportOptions {
+            workspace_path: dir.path().join("workspace"),
+            database_path: None,
+            source_path: dir.path().join("source.jsonl"),
+            dry_run: false,
+        };
+        let mut seed = sample_jsonl()
+            .lines()
+            .map(serde_json::from_str::<JsonValue>)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        seed[1]["attempt_family"] = json!({"family_id": "review", "origin": "legacy_v094"});
+        fs::write(&options.source_path, jsonl_values_text(&seed))
+            .map_err(|error| error.to_string())?;
+        let imported = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+        assert_eq!(imported.memories_imported, 1);
+        let mut records = linked_jsonl_values()?;
+        // An older record with no explicit origin defers to the destination.
+        records[1]["attempt_family"] = json!({"family_id": "review"});
+        records[3]["attempt_family"] = json!({"family_id": "review", "origin": "declared"});
+        fs::write(&options.source_path, jsonl_values_text(&records))
+            .map_err(|error| error.to_string())?;
+        let conflict = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+        assert_eq!(conflict.status, "rejected");
+        assert!(
+            conflict
+                .issues
+                .iter()
+                .any(|issue| issue.code == "reimport_divergent_existing_family")
+        );
+        let db =
+            DbConnection::open_file(database_path(&options)).map_err(|error| error.to_string())?;
+        let original = db
+            .get_memory(records[1]["memory_id"].as_str().ok_or("seed id")?)
+            .map_err(|error| error.to_string())?
+            .ok_or("seed memory")?;
+        assert_eq!(
+            db.get_attempt_family_declaration(&original.workspace_id, "review")
+                .map_err(|error| error.to_string())?,
+            Some((None, "legacy_v094".to_owned()))
+        );
+        assert_eq!(
+            db.count_table_rows("memories")
+                .map_err(|error| error.to_string())?,
+            1
+        );
+        assert_eq!(
+            db.count_table_rows("memory_links")
+                .map_err(|error| error.to_string())?,
+            0
+        );
+        db.close().map_err(|error| error.to_string())?;
+
+        records[3]["attempt_family"] = json!({"family_id": "review"});
+        fs::write(&options.source_path, jsonl_values_text(&records))
+            .map_err(|error| error.to_string())?;
+        let legacy = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+        assert_eq!((legacy.memories_imported, legacy.links_imported), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn reimport_skips_new_links_to_semantically_different_existing_memories() -> TestResult {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let options = JsonlImportOptions {
+            workspace_path: dir.path().join("workspace"),
+            database_path: None,
+            source_path: dir.path().join("source.jsonl"),
+            dry_run: false,
+        };
+        fs::write(&options.source_path, sample_jsonl()).map_err(|error| error.to_string())?;
+        let seed = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+        assert_eq!(seed.memories_imported, 1);
+
+        let mut base = linked_jsonl_values()?;
+        // The legacy seed has the stored Jeffreys prior. Explicitly naming
+        // the same parameters may reuse its endpoint, changing either may not.
+        base[1]["bayes_alpha"] = json!(0.5);
+        base[1]["bayes_beta"] = json!(0.5);
+        for (key, changed) in [
+            ("bayes_alpha", json!(2.5)),
+            ("bayes_beta", json!(3.5)),
+            ("provenance_uri", json!("ee-export://different-source")),
+            ("trust_subclass", json!("different-review")),
+            ("confidence", json!(0.25)),
+            ("utility", json!(0.25)),
+            ("importance", json!(0.25)),
+            ("tags", json!("different-review")),
+            ("attempt_family", json!({"family_id": "another-review"})),
+        ] {
+            let mut records = base.clone();
+            if key == "tags" {
+                records[2]["tag"] = changed;
+            } else {
+                records[1][key] = changed;
+            }
+            fs::write(&options.source_path, jsonl_values_text(&records))
+                .map_err(|error| error.to_string())?;
+            let report = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+            assert_eq!(report.status, "completed", "{key}: {:?}", report.issues);
+            assert_eq!(
+                (report.links_imported, report.links_skipped_conflict),
+                (0, 1)
+            );
+            assert!(
+                report.issues.iter().any(|issue| {
+                    issue.code == "reimport_divergent_existing_row" && issue.message.contains(key)
+                }),
+                "{key}: {:?}",
+                report.issues
+            );
+        }
+
+        // The exact endpoints are still present, without the conflicting link.
+        // The original export can attach it, and then replay it idempotently.
+        fs::write(&options.source_path, jsonl_values_text(&base))
+            .map_err(|error| error.to_string())?;
+        let matched = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+        assert_eq!((matched.memories_imported, matched.links_imported), (0, 1));
+        let repeat = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+        assert_eq!(repeat.links_skipped_duplicate, 1);
+        Ok(())
+    }
+
+    #[test]
     fn reimport_preserves_existing_row_and_flags_divergence() -> TestResult {
         let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = tempdir.path().join("workspace");
@@ -6498,6 +7085,8 @@ mod tests {
             ("importance", json!(1.1), "invalid_memory_importance"),
             ("bayes_alpha", json!(2.5), "invalid_memory_bayes_posterior"),
             ("bayes_alpha", json!(0.0), "invalid_memory_bayes_posterior"),
+            ("bayes_alpha", json!(1e9), "invalid_memory_bayes_posterior"),
+            ("bayes_beta", json!(1e10), "invalid_memory_bayes_posterior"),
             ("created_at", json!("yesterday"), "invalid_memory_timestamp"),
             ("updated_at", json!(""), "invalid_memory_timestamp"),
             (
@@ -6523,8 +7112,10 @@ mod tests {
             if field == "memory_id" {
                 records[2]["memory_id"] = value;
             }
-            if field == "bayes_alpha" && records[1][field] == json!(0.0) {
+            if field == "bayes_alpha" && records[1][field] != json!(2.5) {
                 records[1]["bayes_beta"] = json!(1.5);
+            } else if field == "bayes_beta" {
+                records[1]["bayes_alpha"] = json!(2.5);
             }
             let source_path = tempdir.path().join(format!("invalid-{index}.jsonl"));
             fs::write(

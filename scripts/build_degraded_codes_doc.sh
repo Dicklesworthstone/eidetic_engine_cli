@@ -325,6 +325,8 @@ HEADER
         retired="$(jq -r '.retired // false' "$fixture")"
         retired_bead="$(jq -r '.retired_by.bead // ""' "$fixture")"
         retired_reason="$(jq -r '.retired_by.reason // ""' "$fixture")"
+        not_yet_emitted="$(jq -r '.not_yet_emitted // false' "$fixture")"
+        not_yet_emitted_reason="$(jq -r '.not_yet_emitted_reason // ""' "$fixture")"
 
         echo "## \`$code\`"
         echo ""
@@ -352,6 +354,17 @@ HEADER
             echo ""
             echo "**Historical trigger.** $trigger_desc"
         else
+            # A registered code that no production path reaches yet. Its
+            # surfaces are where it is specified to appear, not where an
+            # agent will see it today (bd-uhq97).
+            if [ "$not_yet_emitted" = "true" ]; then
+                echo "**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today."
+                if [ -n "$not_yet_emitted_reason" ] && [ "$not_yet_emitted_reason" != "null" ]; then
+                    echo ""
+                    echo "**Why not yet.** $not_yet_emitted_reason"
+                fi
+                echo ""
+            fi
             echo "**Trigger.** $trigger_desc"
         fi
 
@@ -661,6 +674,31 @@ FIXTURE
     rc=0
     "$SCRIPT_PATH" --no-such-flag >/dev/null 2>&1 || rc=$?
     arm "arm18 an unknown flag exits 2 rather than regenerating" 2 "$rc"
+
+    # A not-yet-emitted fixture must say so in its own section, with its
+    # reason, and an unmarked fixture must not.
+    cat > "$root/fixtures/delta_code.json" <<'FIXTURE'
+{"schema":"ee.failure_mode_fixture.v1","code":"delta_code","severity":"warning",
+ "surfaces":["search"],"introduced_by":{"bead":"bd-selftest"},
+ "trigger":{"description":"delta trigger","invocation":"ee search z"},
+ "repair_present":false,"not_yet_emitted":true,"not_yet_emitted_reason":"delta reason"}
+FIXTURE
+    rc=0; run_under || rc=$?
+    section_of() {
+        awk -v head="## \`$1\`" '$0 == head {f=1; next} /^## /{f=0} f' "$root/doc.md"
+    }
+    rc=1
+    if section_of delta_code | grep -q '^\*\*Status:\*\* not yet emitted\.' \
+        && section_of delta_code | grep -qx '\*\*Why not yet\.\*\* delta reason'; then
+        rc=0
+    fi
+    arm "arm19 a not_yet_emitted fixture renders its status and reason" 0 "$rc"
+    rc=1
+    if [ -n "$(section_of alpha_code)" ] \
+        && ! section_of alpha_code | grep -q 'not yet emitted'; then
+        rc=0
+    fi
+    arm "arm20 ... and an unmarked fixture's section carries no such status" 0 "$rc"
 
     # Clean up without a recursive delete: only the files these arms created,
     # then rmdir, which refuses rather than removing anything unexpected.

@@ -4,6 +4,25 @@ expression: canonical_json_text(value)
 ---
 {
   "data": {
+    "cards": [
+      {
+        "id": "card_pack_budget",
+        "kind": "audit",
+        "math": {
+          "assumptions": [
+            "Token estimates use the active deterministic estimator."
+          ],
+          "decisionChange": "A larger max token budget could admit omitted items.",
+          "formula": "utilization (%) = 100 × used_tokens / max_tokens",
+          "intuition": "Higher utilization means less room remains for additional memories.",
+          "substitutedValues": "8/4000 tokens (0.2%), 1 items packed, 0 omitted",
+          "unit": "%",
+          "value": 0.2
+        },
+        "summary": "8/4000 tokens (0.2%), 1 items packed, 0 omitted",
+        "title": "Pack Token Budget"
+      }
+    ],
     "command": "pack",
     "conflicts": [],
     "consensus": [],
@@ -301,6 +320,7 @@ expression: canonical_json_text(value)
       "memoryScope": "swarm",
       "profile": "compact",
       "query": "format before release",
+      "recencyReferenceUnixMinute": 29624400,
       "sections": [
         "procedural_rules",
         "decisions",

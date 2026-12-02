@@ -1309,7 +1309,7 @@ mod tests {
                     pack_id: pack.to_owned(),
                     memory_id: self.memory.clone(),
                     rank: 1,
-                    section: "facts".to_owned(),
+                    section: "evidence".to_owned(),
                     estimated_tokens: 30,
                     relevance: 0.9,
                     utility: 0.7,
@@ -1397,8 +1397,13 @@ mod tests {
         }
 
         fn feedback(&self, target_type: &str) -> TestResult {
+            // feedback_events.id is CHECKed as `fb_` plus 26 characters, the
+            // shape generate_feedback_event_id mints; `feedback_<32 hex>` was
+            // refused before either harvest test reached an assertion.
+            let mut payload = uuid::Uuid::now_v7().simple().to_string();
+            payload.truncate(26);
             self.connection()?.insert_feedback_event(
-                &format!("feedback_{}", uuid::Uuid::now_v7().simple()),
+                &format!("fb_{payload}"),
                 &crate::db::CreateFeedbackEventInput {
                     workspace_id: self.workspace.clone(),
                     target_type: target_type.to_owned(),

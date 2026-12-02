@@ -4,7 +4,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use ee::core::index::{IndexRebuildOptions, IndexRebuildStatus, rebuild_index};
 use ee::db::{
     CreateMemoryInput, CreatePackItemInput, CreatePackRecordInput, CreateWorkspaceInput,
     DbConnection,
@@ -120,9 +119,9 @@ fn graph_surfaces_preserve_pre_epic_json_shape_additively() -> TestResult {
 /// Three surfaces borrow a snapshot written by `tests/json_contract_snapshots.rs`
 /// rather than captured from the command they are compared against. That is two
 /// producers, and a borrowed fixture can legitimately declare a field the live
-/// command never emits -- `$.data.degraded[embed_model_unavailable]` is exactly
-/// that: a literal at json_contract_snapshots.rs:1209, emitted live only when
-/// EE_EMBED_MODEL_PATH points at a missing path, which this fixture never sets.
+/// command never emits. `$.data.degraded[embed_model_unavailable]` was exactly
+/// that: emitted live only when no embedding model resolves, a posture the
+/// snapshot's producer pins and this fixture did not until `run_ee` matched it.
 ///
 /// Without this note the failure reads as a REMOVAL, and three panes spent a
 /// cycle hunting for the commit that stopped emitting a code nothing had
@@ -370,8 +369,37 @@ fn graph_payload_for_baseline_rejects_bare_health_payload() {
     assert!(error.contains("ee.response.v2"));
 }
 
+/// Every spawn runs with no embedding model resolvable: download off, an
+/// absent model directory and no explicit model path. That is the posture the
+/// borrowed baselines were recorded under, since json_contract_snapshots'
+/// `run_ee_at` sets the same three on every command. Without them `ee`
+/// resolves the default model. Live status then omits
+/// `embed_model_unavailable` from `degradationsApplied` and `degraded[]`, and
+/// this gate reports it as a removal on any host where the model resolves.
+/// The fixture's index is built through here too (see `build_search_index`),
+/// so it cannot be built for a different embedder than status selects.
 fn run_ee(args: &[String]) -> Result<Output, String> {
-    crate::common_spawn::serialized_real_ee(args)
+    crate::common_spawn::serialized_real_ee_with(|command| {
+        command
+            .args(args)
+            .env("EE_EMBED_DOWNLOAD", "off")
+            .env(
+                "EE_EMBED_MODEL_DIR",
+                std::env::temp_dir().join("ee-graph-additive-only-model-absent"),
+            )
+            .env_remove("EE_EMBED_MODEL_PATH");
+    })
+    .map_err(|error| format!("failed to run ee {}: {error}", args.join(" ")))
+}
+
+/// Compact JSON for a failure message, cut at 400 characters so one large
+/// array cannot bury the rest of the message.
+fn bounded_json(value: &Value) -> String {
+    let rendered = value.to_string();
+    match rendered.char_indices().nth(400) {
+        Some((cut, _)) => format!("{}...", &rendered[..cut]),
+        None => rendered,
+    }
 }
 
 fn assert_additive_shape(
@@ -404,10 +432,14 @@ fn assert_additive_shape(
         }
         (Value::Array(expected_items), Value::Array(actual_items)) => {
             if actual_items.len() < expected_items.len() {
+                // Both arrays, so the failure names the entry that went
+                // missing; the count alone could not (lane, 23525cf36).
                 return Err(format!(
-                    "{surface} removed populated array entries at {path}: expected at least {}, got {}",
+                    "{surface} removed populated array entries at {path}: expected at least {}, got {}; expected {}, got {}",
                     expected_items.len(),
-                    actual_items.len()
+                    actual_items.len(),
+                    bounded_json(expected),
+                    bounded_json(actual)
                 ));
             }
             for (index, expected_item) in expected_items.iter().enumerate() {
@@ -435,8 +467,15 @@ fn assert_additive_shape(
                         let Some(found) = actual_items.iter().find(|item| {
                             entry_identity(item).as_deref() == Some(identity.as_str())
                         }) else {
+                            // Name what IS there. The missing identity alone
+                            // cannot say what replaced it: on the lane at
+                            // d796547ef this read "removed
+                            // $.degraded[embed_model_unavailable]" and the
+                            // entries present had to be inferred from source.
+                            let present: Vec<String> =
+                                actual_items.iter().filter_map(entry_identity).collect();
                             return Err(format!(
-                                "{surface} removed array entry {path}[{identity}]"
+                                "{surface} removed array entry {path}[{identity}]; present: {present:?}"
                             ));
                         };
                         (format!("{path}[{identity}]"), found)
@@ -512,6 +551,13 @@ fn additive_shape_accepts_a_prepended_entry_but_still_rejects_a_removed_one() ->
     if !message.contains("embed_model_unavailable") {
         return Err(format!(
             "the removal failure must name the missing entry; got: {message}"
+        ));
+    }
+    if !message.contains("neural_local_unconfirmed")
+        || !message.contains("context_evidence_freshness_missing_source")
+    {
+        return Err(format!(
+            "the removal failure must name the entries that are present; got: {message}"
         ));
     }
     Ok(())
@@ -679,25 +725,57 @@ fn stable_workspace_id(workspace: &Path) -> String {
     WorkspaceId::from_uuid(uuid::Uuid::from_bytes(bytes)).to_string()
 }
 
+/// Build the index through `run_ee`, under the same posture as every command
+/// this test compares, then check it the way the borrowed baselines' producer
+/// checks its own (`build_search_index` in tests/json_contract_snapshots.rs).
+///
+/// This used to call `rebuild_index` in-process, so the index was built under
+/// the test process's environment while the commands ran under `run_ee`'s.
+/// Where the test process resolves an embedding model, those differ. Status
+/// adds `embed_model_unavailable` only when search is ready, and otherwise
+/// reports `search_index_degraded` and `search_unavailable`. On the lane at
+/// d796547ef, status carried at least two degraded entries, none of them
+/// `embed_model_unavailable`. That fits the mismatch, but it was not
+/// observed directly. If it recurs, the check below names the index health
+/// and the embedder instead of a shape difference.
 fn build_search_index(workspace: &Path, database: &Path, index_dir: &Path) -> TestResult {
-    let report = rebuild_index(&IndexRebuildOptions {
-        workspace_path: workspace.to_path_buf(),
-        database_path: Some(database.to_path_buf()),
-        index_dir: Some(index_dir.to_path_buf()),
-        dry_run: false,
-    })
-    .map_err(|error| error.to_string())?;
+    let workspace = workspace.to_string_lossy().into_owned();
+    let database = database.to_string_lossy().into_owned();
+    let index_dir = index_dir.to_string_lossy().into_owned();
+    let index_args = |subcommand: &str| {
+        vec![
+            "--json".to_owned(),
+            "--workspace".to_owned(),
+            workspace.clone(),
+            "index".to_owned(),
+            subcommand.to_owned(),
+            "--database".to_owned(),
+            database.clone(),
+            "--index-dir".to_owned(),
+            index_dir.clone(),
+        ]
+    };
 
-    if report.status != IndexRebuildStatus::Success {
-        return Err(format!(
-            "index rebuild failed with status {:?}",
-            report.status
-        ));
+    let report = run_json(&index_args("rebuild"))?;
+    if report["data"]["status"] != "success" {
+        return Err(format!("index rebuild failed: {}", bounded_json(&report)));
     }
-    if report.documents_total != 1 {
+    if report["data"]["documents_total"] != 1 {
         return Err(format!(
             "expected one indexed document, got {}",
-            report.documents_total
+            report["data"]["documents_total"]
+        ));
+    }
+
+    let status = run_json(&index_args("status"))?;
+    if status["data"]["health"] != "ready"
+        || status["data"]["embedding"]["mode"] != "deterministic_hash"
+    {
+        return Err(format!(
+            "the fixture index must be ready under the hash embedder the borrowed baselines \
+             were recorded with; got health {} and embedding {}",
+            status["data"]["health"],
+            bounded_json(&status["data"]["embedding"])
         ));
     }
     Ok(())

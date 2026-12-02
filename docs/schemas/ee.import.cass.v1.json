@@ -34,7 +34,7 @@
         "spansImported": { "type": "integer" },
         "indexJobsQueued": { "type": "integer" },
         "indexRequiredAction": { "type": ["string", "null"] },
-        "status": { "type": "string", "description": "completed, completed_with_refusals, or dry_run. A completed_with_refusals run preserves refused sessions and processes other sessions." },
+        "status": { "type": "string", "description": "completed, completed_with_refusals, completed_with_deferred_recall, or dry_run. A completed_with_refusals run preserves refused sessions and processes other sessions." },
         "evidenceAdmission": {
           "type": "object",
           "description": "Admission of the spans this run wrote. quarantineReasons counts each kept-out span by its first policy reason: record_kind:<kind>, record_role:<role>, span:<kind>/<role>, or instruction:<signal>.",
@@ -52,7 +52,7 @@
         "review": { "$ref": "#/$defs/importReview" },
         "sessions": {
           "type": "array",
-          "description": "Per-session status is imported, skipped, would_import, or refused. Refused entries additionally carry refusalCode and repair; their historical rows were not changed.",
+          "description": "Per-session status is imported, skipped, would_import, or refused. Refused entries additionally carry refusalCode and repair; their historical rows were not changed. Committed sources with incomplete error recall carry recallStatus=deferred, including in mixed runs with refusals.",
           "items": { "type": "object", "additionalProperties": { "$ref": "#/$defs/jsonValue" } }
         }
       }

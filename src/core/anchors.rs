@@ -125,6 +125,24 @@ pub struct AnchorAttachReport {
     pub added_anchor_count: usize,
     pub audit_id: Option<String>,
     pub index_job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revalidation: Option<AnchorRevalidationReport>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnchorRevalidationReport {
+    pub reviewed_commit: String,
+    pub paths: Vec<RevalidatedPath>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevalidatedPath {
+    pub anchor_value_hash: String,
+    pub previous_state: &'static str,
+    pub previous_commit: Option<String>,
+    pub changed: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -268,7 +286,7 @@ fn require_eligible(db: &DbConnection, memory: &StoredMemory) -> Result<(), Doma
     }
 }
 
-fn eligible(db: &DbConnection, memory: &StoredMemory) -> Result<bool, DbError> {
+pub(crate) fn eligible(db: &DbConnection, memory: &StoredMemory) -> Result<bool, DbError> {
     if memory.tombstoned_at.is_some() || db.get_memory_superseded_at(&memory.id)?.is_some() {
         return Ok(false);
     }
@@ -407,6 +425,7 @@ fn plan(
         added_anchor_count: added,
         audit_id: None,
         index_job_id: None,
+        revalidation: None,
     })
 }
 
@@ -454,8 +473,7 @@ fn apply_in_transaction(
     report.added_anchor_count =
         db.attach_memory_code_anchor_sources(&live.workspace_id, &live.id, surfaces)?;
     let audit_id = generate_audit_id();
-    let id = MemoryId::now().to_string();
-    let index_job_id = format!("sidx_{}", id.trim_start_matches("mem_"));
+
     let audit_anchors = report
         .anchors
         .iter()
@@ -474,21 +492,240 @@ fn apply_in_transaction(
         details: Some(serde_json::json!({"operation": operation, "anchors": audit_anchors,
             "addedAnchorCount": report.added_anchor_count, "contentChanged": false, "provenanceChanged": false}).to_string()),
     })?;
-    db.insert_search_index_job(
-        &index_job_id,
-        &CreateSearchIndexJobInput {
-            workspace_id: live.workspace_id.clone(),
-            job_type: SearchIndexJobType::SingleDocument,
-            document_source: Some("memory".to_owned()),
-            document_id: Some(live.id.clone()),
-            documents_total: 1,
-        },
-    )?;
+    let index_job_id = enqueue_anchor_reindex(db, &live.workspace_id, &live.id)?;
     report.status = "attached";
     report.persisted = true;
     report.audit_id = Some(audit_id);
     report.index_job_id = Some(index_job_id);
     Ok(report)
+}
+
+fn enqueue_anchor_reindex(
+    db: &DbConnection,
+    workspace: &str,
+    memory_id: &str,
+) -> Result<String, DbError> {
+    let id = MemoryId::now().to_string();
+    let index_job_id = format!("sidx_{}", id.trim_start_matches("mem_"));
+    db.insert_search_index_job(
+        &index_job_id,
+        &CreateSearchIndexJobInput {
+            workspace_id: workspace.to_owned(),
+            job_type: SearchIndexJobType::SingleDocument,
+            document_source: Some("memory".to_owned()),
+            document_id: Some(memory_id.to_owned()),
+            documents_total: 1,
+        },
+    )?;
+    Ok(index_job_id)
+}
+
+/// Fetch both authorities for each reviewed identity in the caller's snapshot.
+/// A body-derived path alone cannot authorize changing a durable capture.
+fn reviewed_path_states(
+    db: &DbConnection,
+    memory_id: &str,
+    requested: &[ExtractedAnchorSurface],
+) -> crate::db::Result<Option<Vec<(StoredMemoryAnchor, ExtractedAnchorSurface)>>> {
+    let canonical: BTreeMap<_, _> = db
+        .list_memory_anchors(memory_id)?
+        .into_iter()
+        .filter(|row| row.anchor_kind == MemoryAnchorKind::Path)
+        .map(|row| (row.anchor_value_hash.clone(), row))
+        .collect();
+    let bindings: BTreeMap<_, _> = db
+        .list_memory_code_anchor_sources(memory_id)?
+        .into_iter()
+        .filter(|row| {
+            row.anchor.anchor_kind == MemoryAnchorKind::Path
+                && row.anchor.source == crate::models::MemoryAnchorSource::Explicit
+        })
+        .map(|row| (row.anchor.anchor_value_hash.clone(), row))
+        .collect();
+    Ok(requested
+        .iter()
+        .map(|path| {
+            let hash = &path.anchor.anchor_value_hash;
+            let binding = bindings.get(hash)?;
+            if binding.normalized_value != path.normalized_value {
+                return None;
+            }
+            Some((canonical.get(hash)?.clone(), binding.clone()))
+        })
+        .collect())
+}
+
+fn recorded_git_commit(provenance: &str) -> Option<&str> {
+    provenance
+        .strip_prefix("git-sha://")
+        .filter(|id| id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Record an operator's review of existing, explicitly bound files at one
+/// exact commit. Freshness sweeps and ordinary reattachment never call this.
+pub fn revalidate_anchor_paths(
+    options: &AttachAnchorsOptions<'_>,
+    reviewed_commit: &str,
+) -> Result<AnchorAttachReport, DomainError> {
+    use crate::models::MemoryAnchorFreshnessState;
+    use crate::models::memory_anchor::MemoryAnchorFreshnessTransition;
+
+    validate_actor(options.actor)?;
+    if options.memory_id.parse::<MemoryId>().is_err()
+        || options.paths.is_empty()
+        || options.paths.len() > MAX_BACKFILL_ANCHORS_PER_MEMORY
+        || !options.symbols.is_empty()
+    {
+        return Err(usage(
+            "Revalidation requires a complete memory ID and 1–256 explicit file paths.",
+        ));
+    }
+    if reviewed_commit.len() != 40
+        || !reviewed_commit
+            .bytes()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, b'a'..=b'f'))
+    {
+        return Err(usage(
+            "Supply the full lowercase Git SHA-1 of the reviewed commit.",
+        ));
+    }
+    let mut paths = validate_surfaces(options)?;
+    let db = open(options.database_path, false)?;
+    let (workspace, memory, observed) = read_snapshot(&db, || {
+        let workspace = workspace_binding(&db, options.workspace_path, options.database_path)?;
+        let memory = memory_in_workspace(&db, &workspace, options.memory_id)?;
+        require_eligible(&db, &memory)?;
+        let observed = reviewed_path_states(&db, &memory.id, &paths).map_err(storage)?
+            .ok_or_else(|| usage("Each reviewed path must have an explicit binding and a canonical anchor in this memory."))?;
+        Ok((workspace, memory, observed))
+    })?;
+    db.close().map_err(storage)?;
+
+    // Read the committed blobs before taking the writer lock. The final
+    // check compares the worktree with these saved hashes and verifies HEAD.
+    let capture = super::memory_drift::verified_path_captures(options.workspace_path, &mut paths)
+        .filter(|capture| capture.covers(reviewed_commit, &paths))
+        .ok_or_else(|| usage("Every reviewed path must match its tracked bytes at the supplied, current Git HEAD."))?;
+    let at = chrono::Utc::now().to_rfc3339();
+    let provenance = format!("git-sha://{reviewed_commit}");
+    let reviewed_paths: Vec<_> = observed
+        .iter()
+        .map(|(row, binding)| RevalidatedPath {
+            anchor_value_hash: row.anchor_value_hash.clone(),
+            previous_state: row.freshness_state.as_str(),
+            previous_commit: recorded_git_commit(&binding.anchor.provenance).map(str::to_owned),
+            changed: row.freshness_state != MemoryAnchorFreshnessState::Current
+                || binding.anchor.provenance != provenance
+                || row.provenance != provenance,
+        })
+        .collect();
+    // The preview and the transaction select the same rows. Keep the original
+    // state and capture in the receipt even after a successful commit.
+    let changed: Vec<_> = observed
+        .iter()
+        .zip(&reviewed_paths)
+        .filter_map(|(observation, path)| path.changed.then_some(observation))
+        .collect();
+    let mut report = AnchorAttachReport {
+        schema: MEMORY_ANCHORS_SCHEMA_V1,
+        version: env!("CARGO_PKG_VERSION"),
+        memory_id: memory.id.clone(),
+        workspace_id: workspace.clone(),
+        status: if changed.is_empty() {
+            "unchanged"
+        } else {
+            "would_revalidate"
+        },
+        dry_run: options.dry_run,
+        persisted: false,
+        changed: !changed.is_empty(),
+        anchors: paths.iter().map(AnchorDescriptor::from_surface).collect(),
+        added_anchor_count: 0,
+        audit_id: None,
+        index_job_id: None,
+        revalidation: Some(AnchorRevalidationReport {
+            reviewed_commit: reviewed_commit.to_owned(),
+            paths: reviewed_paths,
+        }),
+    };
+    if options.dry_run || changed.is_empty() {
+        return Ok(report);
+    }
+
+    let db = open(options.database_path, true)?;
+    if workspace_binding(&db, options.workspace_path, options.database_path)? != workspace {
+        return Err(usage("Workspace binding changed during review; retry."));
+    }
+    db.with_transaction(|| {
+        let conflict = || DbError::MalformedRow {
+            operation: DbOperation::Execute,
+            message: "Code-anchor evidence changed during review.".to_owned(),
+        };
+        let owns_workspace = || workspace_binding(&db, options.workspace_path, options.database_path)
+            .is_ok_and(|owner| owner == workspace);
+        if !owns_workspace() || db.get_memory(&memory.id)?.as_ref() != Some(&memory) || !eligible(&db, &memory)?
+            || reviewed_path_states(&db, &memory.id, &paths)?.as_ref() != Some(&observed)
+        {
+            return Err(conflict());
+        }
+        let actor = options.actor.or(Some("ee memory anchors"));
+        let mut previous = Vec::with_capacity(changed.len());
+        for (row, binding) in &changed {
+            db.revalidate_bound_code_path(&workspace, row, binding, reviewed_commit, &at)?;
+            let transition = MemoryAnchorFreshnessTransition {
+                memory_id: memory.id.clone(),
+                anchor_kind: MemoryAnchorKind::Path,
+                anchor_value_hash: row.anchor_value_hash.clone(),
+                previous_state: row.freshness_state,
+                new_state: MemoryAnchorFreshnessState::Current,
+                drift_code: None,
+                file_line: None,
+                reason: "operator_revalidated_committed_path".to_owned(),
+                automatic: false,
+                detected_at: at.clone(),
+            };
+            let transition_id = db.insert_memory_freshness_transition_audit(&workspace, actor, &transition)?;
+            let old_commit = recorded_git_commit(&binding.anchor.provenance);
+            previous.push(serde_json::json!({
+                "anchorValueHash": row.anchor_value_hash,
+                "previousCommit": old_commit,
+                "previousBindingProvenanceHash": format!("blake3:{}", blake3::hash(binding.anchor.provenance.as_bytes()).to_hex()),
+                "previousCanonicalProvenanceHash": format!("blake3:{}", blake3::hash(row.provenance.as_bytes()).to_hex()),
+                "transitionAuditId": transition_id,
+            }));
+        }
+        let audit_id = generate_audit_id();
+        db.insert_audit(&audit_id, &CreateAuditInput {
+            workspace_id: Some(workspace.clone()),
+            actor: actor.map(str::to_owned),
+            action: "memory.anchors.revalidate".to_owned(),
+            target_type: Some("memory".to_owned()),
+            target_id: Some(memory.id.clone()),
+            details: Some(serde_json::json!({
+                "reviewedCommit": reviewed_commit, "anchors": previous,
+            }).to_string()),
+        })?;
+        let index_job_id = enqueue_anchor_reindex(&db, &workspace, &memory.id)?;
+        // Later audit/index writes can invalidate an earlier path in a batch.
+        // Verify the whole receipt before publication, including the Git HEAD
+        // and files that may have changed while waiting for the writer.
+        let final_states = reviewed_path_states(&db, &memory.id, &paths)?.ok_or_else(conflict)?;
+        if !owns_workspace() || !eligible(&db, &memory)?
+            || db.get_memory(&memory.id)?.as_ref() != Some(&memory)
+            || final_states.iter().any(|(row, binding)| {
+                row.freshness_state != MemoryAnchorFreshnessState::Current
+                    || row.provenance != provenance || binding.anchor.provenance != provenance
+            })
+            || !capture.still_current(options.workspace_path)
+        {
+            return Err(conflict());
+        }
+        report.status = "revalidated";
+        report.persisted = true;
+        report.audit_id = Some(audit_id);
+        report.index_job_id = Some(index_job_id);
+        Ok(report)
+    }).map_err(storage)
 }
 
 /// List or attach code anchors without creating a replacement memory revision.
@@ -499,7 +736,7 @@ pub fn attach_anchors(
     if options.memory_id.parse::<MemoryId>().is_err() {
         return Err(usage("A complete memory ID is required."));
     }
-    let surfaces = validate_surfaces(options)?;
+    let mut surfaces = validate_surfaces(options)?;
     let listing = surfaces.is_empty();
     // Resolve scope and source eligibility read-only before any migration or
     // writer open. A wrong --database must never mutate somebody else's store.
@@ -563,6 +800,7 @@ pub fn attach_anchors(
                 added_anchor_count: 0,
                 audit_id: None,
                 index_job_id: None,
+                revalidation: None,
             };
             return Ok((workspace, memory, report));
         }
@@ -574,6 +812,12 @@ pub fn attach_anchors(
     if listing || options.dry_run || !report.changed {
         return Ok(report);
     }
+    // Only a byte-for-byte match with a stable Git HEAD establishes a capture
+    // baseline. Uncommitted sources remain attachable without invented proof.
+    super::memory_drift::capture_verified_path_anchor_provenance(
+        options.workspace_path,
+        &mut surfaces,
+    );
     let db = open(options.database_path, true)?;
     if workspace_binding(&db, options.workspace_path, options.database_path)? != workspace {
         return Err(usage("Workspace binding changed during planning; retry."));

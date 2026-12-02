@@ -12,6 +12,7 @@
       "profile": "compact",
       "maxTokens": 4000,
       "candidatePool": 10,
+      "recencyReferenceUnixMinute": 29637360,
       "maxResults": 2,
       "memoryScope": "swarm",
       "strictScope": false,
@@ -398,6 +399,25 @@
         "sources": [
           "context"
         ]
+      }
+    ],
+    "cards": [
+      {
+        "id": "card_pack_budget",
+        "kind": "audit",
+        "title": "Pack Token Budget",
+        "summary": "14/4000 tokens (0.4%), 2 items packed, 0 omitted",
+        "math": {
+          "formula": "utilization (%) = 100 × used_tokens / max_tokens",
+          "value": 0.350000,
+          "unit": "%",
+          "substitutedValues": "14/4000 tokens (0.4%), 2 items packed, 0 omitted",
+          "intuition": "Higher utilization means less room remains for additional memories.",
+          "assumptions": [
+            "Token estimates use the active deterministic estimator."
+          ],
+          "decisionChange": "A larger max token budget could admit omitted items."
+        }
       }
     ],
     "rerank": {

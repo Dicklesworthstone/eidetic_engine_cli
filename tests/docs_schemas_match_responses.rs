@@ -266,6 +266,362 @@ fn docs_schema_files_are_strict_draft_2020_12_documents() -> TestResult {
     Ok(())
 }
 
+/// Every `pattern` value and `patternProperties` key in a published schema
+/// must compile with regex_lite, the engine behind ee's own validator
+/// (ee::testing::validate_json_schema_instance). Three schemas used lookahead,
+/// which regex_lite, the Rust regex crate and Go's regexp all refuse. One of
+/// them, ee.hotset_manifest.v1, could not be validated at all as a result.
+#[test]
+fn docs_schema_patterns_compile_with_regex_lite() -> TestResult {
+    let paths = docs_schema_json_paths()?;
+    let mut checked = 0_usize;
+    let mut failures = Vec::new();
+    for path in &paths {
+        let schema = read_json(path)?;
+        collect_pattern_failures(
+            &schema,
+            &path.display().to_string(),
+            &mut checked,
+            &mut failures,
+        );
+    }
+    if checked == 0 {
+        return Err(format!(
+            "found no patterns in {} schema files; the walk is broken",
+            paths.len()
+        ));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} of {checked} schema patterns do not compile with regex_lite:\n{}",
+            failures.len(),
+            failures.join("\n")
+        ))
+    }
+}
+
+/// Every example a published schema carries must satisfy that schema under
+/// ee's own validator. `schema_drift` checks only ee.response.* and ee.error.*
+/// envelope examples, so nothing else was checked, and
+/// ee.host_calibration.recommendation.v1's example said `"configMutation":
+/// "never"` against its own `{"type": "boolean", "const": false}`. The
+/// validator ignores `if`/`then`/`else` and `not`, so this can miss a
+/// violation but cannot invent one.
+#[test]
+fn docs_schema_examples_validate_against_their_own_schema() -> TestResult {
+    let paths = docs_schema_json_paths()?;
+    let mut checked = 0_usize;
+    let mut failures = Vec::new();
+    for path in &paths {
+        let schema = read_json(path)?;
+        let Some(examples) = schema.get("examples").and_then(Value::as_array) else {
+            continue;
+        };
+        for (index, example) in examples.iter().enumerate() {
+            checked += 1;
+            if let Err(error) = ee::testing::validate_json_schema_instance(example, &schema) {
+                failures.push(format!("{} examples[{index}]: {error}", path.display()));
+            }
+        }
+    }
+    if checked == 0 {
+        return Err(format!(
+            "found no examples in {} schema files; the walk is broken",
+            paths.len()
+        ));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} of {checked} schema examples violate their own schema:\n{}",
+            failures.len(),
+            failures.join("\n")
+        ))
+    }
+}
+
+/// Every `$ref` in a published schema must resolve. From b2070fcdf onward,
+/// ee.graph.diff.v1 pointed `communities.births` and `.deaths` at an undefined
+/// `#/$defs/communityEndpoint`. A validator that resolves references (ee's own
+/// says "unresolved $ref") therefore rejected every diff with a community birth
+/// or death. Nothing noticed, because no test validated such an instance.
+/// Local fragments resolve against their own document, a file name against
+/// docs/schemas, and an absolute URI against a document's `$id`.
+#[test]
+fn docs_schema_refs_resolve() -> TestResult {
+    let mut documents = Vec::new();
+    for path in docs_schema_json_paths()? {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| format!("non-UTF-8 schema file name {}", path.display()))?
+            .to_owned();
+        let schema = read_json(&path)?;
+        documents.push((name, schema));
+    }
+    let by_name = documents
+        .iter()
+        .map(|(name, schema)| (name.as_str(), schema))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let by_id = documents
+        .iter()
+        .filter_map(|(_, schema)| Some((schema.get("$id")?.as_str()?, schema)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut checked = 0_usize;
+    let mut failures = Vec::new();
+    for (name, schema) in &documents {
+        let mut refs = Vec::new();
+        collect_schema_refs(schema, name, &mut refs);
+        for (location, reference) in refs {
+            checked += 1;
+            let (target, fragment) = reference
+                .split_once('#')
+                .unwrap_or((reference.as_str(), ""));
+            let document = if target.is_empty() {
+                Some(schema)
+            } else {
+                by_name.get(target).or_else(|| by_id.get(target)).copied()
+            };
+            match document {
+                None => failures.push(format!(
+                    "{location}: {reference}: no docs/schemas file or $id {target}"
+                )),
+                Some(document) if !fragment.is_empty() && document.pointer(fragment).is_none() => {
+                    failures.push(format!(
+                        "{location}: {reference}: {fragment} is not defined"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    if checked == 0 {
+        return Err(format!(
+            "found no $ref in {} schema files; the walk is broken",
+            documents.len()
+        ));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} of {checked} schema $ref values do not resolve:\n{}",
+            failures.len(),
+            failures.join("\n")
+        ))
+    }
+}
+
+/// A closed object (`additionalProperties: false` and no `patternProperties`)
+/// that requires a key it never declares accepts no instance at all.
+/// 9058cd8d6 added `calibrationId` to the required list of both
+/// ee.daemon.search.response.v2 and v3 without declaring it. #56 (2bed64be3)
+/// repaired v3 and left v2 unsatisfiable.
+#[test]
+fn docs_schema_closed_objects_declare_their_required_keys() -> TestResult {
+    let paths = docs_schema_json_paths()?;
+    let mut checked = 0_usize;
+    let mut failures = Vec::new();
+    for path in &paths {
+        let schema = read_json(path)?;
+        collect_undeclared_required_keys(
+            &schema,
+            &path.display().to_string(),
+            &mut checked,
+            &mut failures,
+        );
+    }
+    if checked == 0 {
+        return Err(format!(
+            "found no closed objects with a required list in {} schema files; the walk is broken",
+            paths.len()
+        ));
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} closed objects (of {checked}) require keys they do not declare:\n{}",
+            failures.len(),
+            failures.join("\n")
+        ))
+    }
+}
+
+/// Every `docs/schemas/*.json`, sorted so failures list in a stable order.
+fn docs_schema_json_paths() -> Result<Vec<PathBuf>, String> {
+    let schema_dir = repo_root().join("docs").join("schemas");
+    let mut paths = fs::read_dir(&schema_dir)
+        .map_err(|error| format!("read {}: {error}", schema_dir.display()))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("list {}: {error}", schema_dir.display()))?;
+    paths.retain(|path| {
+        path.extension()
+            .is_some_and(|extension| extension == "json")
+    });
+    paths.sort();
+    Ok(paths)
+}
+
+fn check_schema_pattern(pattern: &str, at: &str, checked: &mut usize, failures: &mut Vec<String>) {
+    *checked += 1;
+    if let Err(error) = regex_lite::Regex::new(pattern) {
+        failures.push(format!("{at}: {pattern:?}: {error}"));
+    }
+}
+
+/// Keywords whose values map arbitrary names to subschemas. The names are not
+/// keywords: a property called `default` or `pattern` is still a schema.
+const SUBSCHEMA_MAP_KEYWORDS: [&str; 5] = [
+    "properties",
+    "$defs",
+    "definitions",
+    "patternProperties",
+    "dependentSchemas",
+];
+
+/// Keywords whose values are instance data, not schema: a `pattern` key
+/// inside an example is a value, not a regex.
+const INSTANCE_DATA_KEYWORDS: [&str; 4] = ["examples", "default", "const", "enum"];
+
+fn collect_pattern_failures(
+    value: &Value,
+    location: &str,
+    checked: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let keyword = key.as_str();
+                let child_location = format!("{location}/{key}");
+                match child {
+                    Value::Object(subschemas) if SUBSCHEMA_MAP_KEYWORDS.contains(&keyword) => {
+                        for (name, subschema) in subschemas {
+                            if keyword == "patternProperties" {
+                                check_schema_pattern(name, &child_location, checked, failures);
+                            }
+                            collect_pattern_failures(
+                                subschema,
+                                &format!("{child_location}/{name}"),
+                                checked,
+                                failures,
+                            );
+                        }
+                    }
+                    _ if INSTANCE_DATA_KEYWORDS.contains(&keyword) => {}
+                    Value::String(pattern) if keyword == "pattern" => {
+                        check_schema_pattern(pattern, &child_location, checked, failures);
+                    }
+                    _ => collect_pattern_failures(child, &child_location, checked, failures),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_pattern_failures(item, &format!("{location}/{index}"), checked, failures);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_undeclared_required_keys(
+    value: &Value,
+    location: &str,
+    checked: &mut usize,
+    failures: &mut Vec<String>,
+) {
+    match value {
+        Value::Object(map) => {
+            let closed = map.get("additionalProperties") == Some(&Value::Bool(false))
+                && map
+                    .get("patternProperties")
+                    .and_then(Value::as_object)
+                    .is_none_or(serde_json::Map::is_empty);
+            if closed && let Some(required) = map.get("required").and_then(Value::as_array) {
+                *checked += 1;
+                let properties = map.get("properties").and_then(Value::as_object);
+                for key in required.iter().filter_map(Value::as_str) {
+                    if !properties.is_some_and(|properties| properties.contains_key(key)) {
+                        failures.push(format!("{location}: requires undeclared {key:?}"));
+                    }
+                }
+            }
+            for (key, child) in map {
+                let keyword = key.as_str();
+                let child_location = format!("{location}/{key}");
+                match child {
+                    Value::Object(subschemas) if SUBSCHEMA_MAP_KEYWORDS.contains(&keyword) => {
+                        for (name, subschema) in subschemas {
+                            collect_undeclared_required_keys(
+                                subschema,
+                                &format!("{child_location}/{name}"),
+                                checked,
+                                failures,
+                            );
+                        }
+                    }
+                    _ if INSTANCE_DATA_KEYWORDS.contains(&keyword) => {}
+                    _ => {
+                        collect_undeclared_required_keys(child, &child_location, checked, failures)
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_undeclared_required_keys(
+                    item,
+                    &format!("{location}/{index}"),
+                    checked,
+                    failures,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collect `(location, $ref)` pairs, skipping instance data the same way
+/// `collect_pattern_failures` does: a `$ref` key inside an example is a value.
+fn collect_schema_refs(value: &Value, location: &str, refs: &mut Vec<(String, String)>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let keyword = key.as_str();
+                let child_location = format!("{location}/{key}");
+                match child {
+                    Value::Object(subschemas) if SUBSCHEMA_MAP_KEYWORDS.contains(&keyword) => {
+                        for (name, subschema) in subschemas {
+                            collect_schema_refs(
+                                subschema,
+                                &format!("{child_location}/{name}"),
+                                refs,
+                            );
+                        }
+                    }
+                    _ if INSTANCE_DATA_KEYWORDS.contains(&keyword) => {}
+                    Value::String(reference) if keyword == "$ref" => {
+                        refs.push((child_location, reference.clone()));
+                    }
+                    _ => collect_schema_refs(child, &child_location, refs),
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_schema_refs(item, &format!("{location}/{index}"), refs);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn typed_memory_fields_schema_publishes_the_authoritative_utf8_byte_limit() -> TestResult {
     let schema = schema_doc(ee::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2)?;
@@ -2522,8 +2878,8 @@ fn pack_schema_accepts_permanent_rerank_advisory_and_rejects_fake_repair() -> Te
 
 /// GH #60: per-item `evidenceFreshness` and `origin` are additive, typed and
 /// closed: a valid shape validates, an unknown status/lane or stray key does
-/// not. The item schema's `oneOf` (memory vs evidence-span identity) ends this
-/// file's validator early, so the two property schemas are checked directly.
+/// not. The whole golden is validated first; the two property schemas are
+/// then checked directly so a rejection names the property, not the item.
 #[test]
 fn pack_schema_types_item_evidence_freshness_and_origin() -> TestResult {
     let schema = schema_doc("ee.pack.v2")?;
@@ -3241,6 +3597,37 @@ fn memory_show_sample() -> Result<Value, String> {
     serde_json::from_str(&render_memory_show_json(&report)).map_err(|error| error.to_string())
 }
 
+#[test]
+fn memory_show_freshness_summary_and_warning_match_schema() -> TestResult {
+    let mut report = MemoryShowReport::found(MemoryDetails {
+        memory: stored_memory_sample(),
+        tags: Vec::new(),
+        typed_fields: None,
+    });
+    report.freshness = Some(ee::core::memory_drift::MemoryDriftSelectionHint::new(
+        "mem_00000000000000000000010001",
+        ee::core::memory_drift::MemoryDriftStatus::Unverifiable,
+        "freshness_evidence_unavailable",
+        0,
+    ));
+    let value: Value = serde_json::from_str(&render_memory_show_json(&report))
+        .map_err(|error| error.to_string())?;
+    let show_schema = schema_doc("ee.memory.show.v1")?;
+    validate_json_schema(&value, &show_schema, &show_schema, "$")?;
+    ensure_json_str(&value, "/data/freshness/state", "unverifiable")?;
+    ensure_json_str(
+        &value,
+        "/data/freshness/topReason",
+        "freshness_evidence_unavailable",
+    )?;
+    ensure_json_str(
+        &value,
+        "/degraded/0/code",
+        "memory_drift_source_unverifiable",
+    )?;
+    ensure_json_bool(&value, "/success", true)
+}
+
 fn memory_list_sample() -> Result<Value, String> {
     let report = MemoryListReport::success(
         vec![MemorySummary {
@@ -3319,6 +3706,7 @@ fn import_cass_sample() -> Value {
             session_id: Some("session_fixture".to_string()),
             index_job_id: None,
             status: ImportSessionStatus::WouldImport,
+            recall_deferred: false,
             spans_imported: 0,
             message_count: Some(3),
             missing_metadata: Vec::new(),
@@ -3458,13 +3846,14 @@ fn validate_json_schema(
         }
     }
 
-    if let Some(options) = schema.get("oneOf").and_then(Value::as_array) {
-        if options
+    // A matching branch does not end validation: `properties`, `required` and
+    // the other keywords beside the union still apply
+    // (bd-test-validators-oneof-early-return-oadhv).
+    if let Some(options) = schema.get("oneOf").and_then(Value::as_array)
+        && !options
             .iter()
             .any(|candidate| validate_json_schema(value, candidate, root_schema, path).is_ok())
-        {
-            return Ok(());
-        }
+    {
         return Err(format!("{path} did not match any oneOf branch"));
     }
 
@@ -3614,4 +4003,44 @@ fn ensure_json_bool(value: &Value, pointer: &str, expected: bool) -> TestResult 
     } else {
         Err(format!("{pointer}: expected {expected}, got {actual}"))
     }
+}
+
+/// bd-test-validators-oneof-early-return-oadhv: a matching `oneOf` branch must
+/// not skip the `properties` beside it.
+#[test]
+fn validator_checks_properties_beside_a_matching_one_of() -> TestResult {
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "count": { "type": "integer" } },
+        "oneOf": [{ "required": ["count"] }]
+    });
+    if validate_json_schema(
+        &serde_json::json!({ "count": "seven" }),
+        &schema,
+        &schema,
+        "$",
+    )
+    .is_ok()
+    {
+        return Err("validator accepted a string count beside a matching oneOf".to_owned());
+    }
+    validate_json_schema(&serde_json::json!({ "count": 7 }), &schema, &schema, "$")
+}
+
+/// The pack item schema carries a `oneOf` beside its `properties`, so before
+/// bd-test-validators-oneof-early-return-oadhv nothing under a context-pack item
+/// was checked. A wrongly typed item field must now be rejected.
+#[test]
+fn pack_schema_checks_item_properties_beside_the_identity_one_of() -> TestResult {
+    let schema = schema_doc("ee.pack.v2")?;
+    let mut response = read_json(&fixture_path("golden/agent/context_pack.json.golden"))?;
+    validate_json_schema(&response, &schema, &schema, "$")?;
+    let rank = response
+        .pointer_mut("/data/pack/items/0/rank")
+        .ok_or("context-pack golden must carry an item rank")?;
+    *rank = json!("first");
+    if validate_json_schema(&response, &schema, &schema, "$").is_ok() {
+        return Err("ee.pack.v2 accepted a string item rank".to_owned());
+    }
+    Ok(())
 }

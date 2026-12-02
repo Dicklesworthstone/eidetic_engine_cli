@@ -69,6 +69,7 @@ impl Fixture {
             source_mode: SearchSourceMode::LexicalOnly,
             strict_source_mode: false,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         }
     }
@@ -746,6 +747,140 @@ fn real_search_orders_equal_lexical_memories_by_each_authoritative_quality_signa
                 .is_none()
         );
     }
+}
+
+fn put_anchor_state(
+    db: &DbConnection,
+    id: &str,
+    kind: MemoryAnchorKind,
+    value: &str,
+    state: MemoryAnchorFreshnessState,
+) {
+    let mut anchor = crate::models::CreateMemoryAnchorInput::from_raw(
+        id,
+        kind,
+        value,
+        1.0,
+        MemoryAnchorSource::Explicit,
+        "quality scoring test",
+        1,
+    )
+    .unwrap();
+    anchor.freshness_state = state;
+    db.upsert_memory_anchors(&[anchor]).unwrap();
+}
+
+#[test]
+fn operator_anchor_penalty_ranks_persisted_code_states_and_abstains_for_history() {
+    use MemoryAnchorFreshnessState::{Current, Stale, Suspect};
+    use MemoryAnchorKind::{EnvVar, Path, Symbol};
+
+    let fixture = Fixture::new();
+    let created = Utc::now() - chrono::Duration::days(1);
+    let stale = fixture.memory(1, 1.0, 1.0, created);
+    let suspect = fixture.memory(2, 1.0, 1.0, created);
+    let current = fixture.memory(3, 1.0, 1.0, created);
+    let other = fixture.memory(4, 1.0, 1.0, created);
+    let _embedder = fixture.publish_index();
+    put_anchor_state(&fixture.db, &stale, Path, "src/stale.rs", Stale);
+    put_anchor_state(&fixture.db, &stale, Symbol, "fresh_symbol", Current);
+    put_anchor_state(&fixture.db, &suspect, Path, "src/suspect.rs", Suspect);
+    put_anchor_state(&fixture.db, &current, Path, "src/current.rs", Current);
+    put_anchor_state(&fixture.db, &other, EnvVar, "RUST_LOG", Stale);
+
+    let neutral = fixture.search();
+    assert_eq!(neutral.results.len(), 4);
+    for hit in &neutral.results {
+        let scoring = hit.ranking_components_json().unwrap();
+        assert_eq!(scoring["observedSignals"]["freshnessDrift"], false);
+        assert_eq!(scoring["components"]["freshnessDrift"], 1.0);
+    }
+
+    std::fs::write(
+        fixture.root.join(".ee/config.toml"),
+        "[memory]\ninclude_global = false\n[retrieval]\nstale_anchor_penalty = 0.5\n",
+    )
+    .unwrap();
+    let options = fixture.options();
+    let enabled = run_pack_search(&options).unwrap();
+    assert!(!enabled.snapshot_matches(&options, &fixture.db));
+    let hits = &enabled.report.results;
+    assert_eq!(hits.len(), 4);
+    assert_eq!(hits[2].doc_id, suspect);
+    assert_eq!(hits[3].doc_id, stale);
+    assert!(hits[0].ranking_score() > hits[2].ranking_score());
+    assert!(hits[2].ranking_score() > hits[3].ranking_score());
+    for (id, state, factor) in [
+        (&stale, Some("stale"), 0.5),
+        (&suspect, Some("suspect"), 0.75),
+        (&current, Some("current"), 1.0),
+        (&other, None, 1.0),
+    ] {
+        let hit = hits.iter().find(|hit| &hit.doc_id == id).unwrap();
+        let scoring = hit.ranking_components_json().unwrap();
+        assert_eq!(
+            scoring["observedSignals"]["freshnessDrift"],
+            state.is_some()
+        );
+        assert_eq!(
+            scoring["inputs"]["freshnessDrift"],
+            serde_json::json!(state)
+        );
+        assert_eq!(scoring["components"]["freshnessDrift"], factor);
+    }
+
+    // Re-scoring a returned candidate must discard previous quality metadata.
+    let mut hits = hits.clone();
+    let historical = SearchOptions {
+        as_of: Some(created),
+        ..options
+    };
+    let config = resolved_search_scoring_config(&fixture.root).unwrap();
+    let mut degraded = Vec::new();
+    apply_quality_scoring(
+        &historical,
+        &mut hits,
+        config,
+        created,
+        Some(&fixture.db),
+        None,
+        None,
+        &mut degraded,
+    );
+    assert!(
+        degraded
+            .iter()
+            .any(|entry| entry.code == "search_quality_signals_unavailable"
+                && entry.message.contains("Historical code-anchor freshness")
+                && entry.repair.is_none())
+    );
+    for hit in &hits {
+        let scoring = hit.ranking_components_json().unwrap();
+        assert_eq!(scoring["observedSignals"]["freshnessDrift"], false);
+        assert!(scoring["inputs"]["freshnessDrift"].is_null());
+        assert_eq!(scoring["components"]["freshnessDrift"], 1.0);
+    }
+
+    fixture.db.execute_raw("DROP TABLE memory_anchors").unwrap();
+    let mut degraded = Vec::new();
+    apply_quality_scoring(
+        &fixture.options(),
+        &mut hits,
+        config,
+        Utc::now(),
+        Some(&fixture.db),
+        None,
+        None,
+        &mut degraded,
+    );
+    assert!(
+        degraded
+            .iter()
+            .any(|entry| entry.code == "search_quality_signals_unavailable")
+    );
+    assert!(hits.iter().all(|hit| {
+        hit.ranking_components_json().unwrap()["observedSignals"]["freshnessDrift"] == false
+    }));
 }
 
 #[test]
@@ -2311,6 +2446,40 @@ fn global_feedback_changes_search_quality_and_preserves_local_collisions() {
         .unwrap();
     assert_eq!(scoring["inputs"]["harmfulCount"], 4);
     assert_eq!(scoring["inputs"]["confidence"], 1.0);
+
+    put_anchor_state(
+        &global.db,
+        &local_clean,
+        MemoryAnchorKind::Path,
+        "src/global.rs",
+        MemoryAnchorFreshnessState::Stale,
+    );
+    put_anchor_state(
+        &fixture.db,
+        &local_clean,
+        MemoryAnchorKind::Path,
+        "src/local.rs",
+        MemoryAnchorFreshnessState::Current,
+    );
+    put_anchor_state(
+        &global.db,
+        &clean,
+        MemoryAnchorKind::Path,
+        "src/global.rs",
+        MemoryAnchorFreshnessState::Stale,
+    );
+    std::fs::write(
+        fixture.root.join(".ee/config.toml"),
+        "[memory]\ninclude_global = true\n[retrieval]\nstale_anchor_penalty = 0.5\n",
+    )
+    .unwrap();
+    let report = fixture.search();
+    for (id, expected) in [(&local_clean, "current"), (&clean, "stale")] {
+        let hit = report.results.iter().find(|hit| &hit.doc_id == id).unwrap();
+        let scoring = hit.ranking_components_json().unwrap();
+        assert_eq!(scoring["observedSignals"]["freshnessDrift"], true);
+        assert_eq!(scoring["inputs"]["freshnessDrift"], expected);
+    }
 }
 
 #[test]
@@ -2793,91 +2962,56 @@ fn assert_global_filter_collisions_obey_local_authority() {
 }
 
 #[test]
-fn global_memory_filter_admission_uses_the_pinned_local_source() {
+fn global_memory_ownership_admission_uses_the_pinned_local_source() {
     let fixture = Fixture::new();
-    let id = fixture.memory_with_kind(111, 0.8, 1.0, Utc::now(), BODY, "failure");
-    fixture
-        .db
-        .set_memory_typed_fields_json(&id, Some(r#"{"family":"target-cache"}"#))
-        .unwrap();
+    let id = fixture.memory(111, 0.8, 1.0, Utc::now());
     let mut global_only = fixture.db.get_memory(&id).unwrap().unwrap();
     global_only.id = MemoryId::from_uuid(uuid::Uuid::from_u128(112)).to_string();
     let candidates = vec![
         fixture.db.get_memory(&id).unwrap().unwrap(),
         global_only.clone(),
     ];
-    let fields = [TypedMemoryFieldFilter::parse("family=target-cache").unwrap()];
-    let filters = SearchMemoryFilters {
-        kind: Some("failure"),
-        fields: &fields,
-    };
     let reader =
         DbConnection::open_file_read_only(fixture.options().resolve_database_path()).unwrap();
     reader.begin_read_snapshot().unwrap();
-    assert!(
-        reader
-            .get_memory_typed_fields_json(&id)
-            .unwrap()
-            .unwrap()
-            .contains("target-cache")
-    );
-    fixture
-        .db
-        .set_memory_typed_fields_json(&id, Some(r#"{"family":"other-cache"}"#))
-        .unwrap();
+    assert!(reader.get_memory(&id).unwrap().is_some());
+
+    // A later local owner must not change the already-pinned candidate set.
+    assert_eq!(fixture.memory(112, 0.8, 1.0, Utc::now()), global_only.id);
     let mut pinned = candidates.clone();
-    filters
-        .retain_global_memories_with_local_authority(&reader, &mut pinned)
-        .unwrap();
+    retain_global_memories_without_local_owners(&reader, &mut pinned).unwrap();
     assert_eq!(
-        pinned.len(),
-        2,
-        "the local sidecar must use the held snapshot"
+        pinned.iter().map(|memory| &memory.id).collect::<Vec<_>>(),
+        vec![&global_only.id],
+        "ownership must use the held local snapshot"
     );
     reader.rollback_read_snapshot().unwrap();
     let mut current = candidates.clone();
-    filters
-        .retain_global_memories_with_local_authority(&reader, &mut current)
-        .unwrap();
-    assert_eq!(
-        current.iter().map(|memory| &memory.id).collect::<Vec<_>>(),
-        vec![&global_only.id]
+    retain_global_memories_without_local_owners(&reader, &mut current).unwrap();
+    assert!(
+        current.is_empty(),
+        "both IDs now have authoritative local owners"
     );
 
-    // Invalid typed data is not permission to reuse the global twin's fields.
+    // A failed local read cannot turn a global twin into source authority.
     fixture
         .db
         .execute_raw(&format!(
-            "UPDATE memories SET typed_fields_json = '{{\"family\":42}}' WHERE id = '{id}'"
+            "UPDATE memories SET content = X'ff' WHERE id = '{id}'"
         ))
         .unwrap();
     let mut malformed = candidates.clone();
-    filters
-        .retain_global_memories_with_local_authority(&reader, &mut malformed)
-        .unwrap();
-    assert_eq!(
-        malformed
-            .iter()
-            .map(|memory| &memory.id)
-            .collect::<Vec<_>>(),
-        vec![&global_only.id]
-    );
+    assert!(retain_global_memories_without_local_owners(&reader, &mut malformed).is_err());
+    assert_eq!(malformed, candidates, "failed admission must stay atomic");
 
     fixture
         .db
         .execute_raw("ALTER TABLE memories RENAME TO unavailable_global_collision_sources")
         .unwrap();
     let mut unavailable = candidates.clone();
-    assert!(
-        filters
-            .retain_global_memories_with_local_authority(&reader, &mut unavailable)
-            .is_err()
-    );
-    // Unfiltered retrieval adds neither a new store dependency nor extra reads.
-    SearchMemoryFilters::default()
-        .retain_global_memories_with_local_authority(&reader, &mut unavailable)
-        .unwrap();
-    assert_eq!(unavailable.len(), candidates.len());
+    assert!(retain_global_memories_without_local_owners(&reader, &mut unavailable).is_err());
+    assert_eq!(unavailable, candidates);
+    retain_global_memories_without_local_owners(&reader, &mut Vec::new()).unwrap();
 }
 
 #[test]
@@ -3502,6 +3636,193 @@ fn handoff_rejects_new_or_mutated_feedback_and_changed_reference_time() {
 }
 
 #[test]
+fn handoff_revalidation_keeps_the_captured_source_admission_instant() {
+    let fixture = Fixture::new();
+    let captured = Utc::now() - chrono::Duration::days(2);
+    let created = captured - chrono::Duration::hours(1);
+    let expired_since_capture = fixture.memory(1, 1.0, 1.0, created);
+    let future_at_capture = fixture.memory(2, 0.9, 1.0, created);
+    let superseded_since_capture = fixture.memory(3, 0.8, 1.0, created);
+    let superseded_before_capture = fixture.memory(4, 0.7, 1.0, created);
+    // The fixture backdates bookkeeping after insertion. Set applicability
+    // explicitly too; ordinary insertion otherwise starts it at wall time.
+    fixture
+        .db
+        .execute_raw("UPDATE memories SET valid_from = created_at")
+        .unwrap();
+    let boundary = (captured + chrono::Duration::hours(1)).to_rfc3339();
+    fixture
+        .db
+        .execute_raw(&format!(
+            "UPDATE memories SET valid_to = '{boundary}' WHERE id = '{expired_since_capture}'"
+        ))
+        .unwrap();
+    fixture
+        .db
+        .execute_raw(&format!(
+            "UPDATE memories SET valid_from = '{boundary}' WHERE id = '{future_at_capture}'"
+        ))
+        .unwrap();
+    for (id, superseded_at) in [
+        (
+            superseded_since_capture.as_str(),
+            captured + chrono::Duration::hours(1),
+        ),
+        (
+            superseded_before_capture.as_str(),
+            captured - chrono::Duration::minutes(1),
+        ),
+    ] {
+        assert!(
+            fixture
+                .db
+                .restore_imported_memory_supersession(id, &superseded_at.to_rfc3339())
+                .unwrap()
+        );
+    }
+    let _embedder = fixture.publish_index();
+    let reader =
+        DbConnection::open_file_read_only(fixture.options().resolve_database_path()).unwrap();
+    reader.begin_read_snapshot().unwrap();
+
+    for include_future in [false, true] {
+        let mut options = fixture.options();
+        options.as_of = Some(captured);
+        options.include_future = include_future;
+        let original = run_pack_search(&options).unwrap();
+        assert!(original.can_reuse_for_pack());
+        assert_eq!(original.scoring_reference_time(), captured);
+        assert!(
+            original
+                .report
+                .results
+                .iter()
+                .any(|hit| hit.doc_id == expired_since_capture)
+        );
+        assert!(
+            original
+                .report
+                .results
+                .iter()
+                .any(|hit| hit.doc_id == superseded_since_capture)
+        );
+        assert!(
+            original
+                .report
+                .results
+                .iter()
+                .all(|hit| hit.doc_id != superseded_before_capture)
+        );
+        let future = original
+            .report
+            .results
+            .iter()
+            .find(|hit| hit.doc_id == future_at_capture);
+        assert_eq!(future.is_some(), include_future);
+        if let Some(future) = future {
+            assert_eq!(hit_indexed_validity_status(future), Some("future"));
+        }
+        let expected = serde_json::to_value(&original.report.results).unwrap();
+
+        for explicit_as_of in [true, false] {
+            let mut handoff = original.clone();
+            let mut client_options = options.clone();
+            if !explicit_as_of {
+                // Model a default-clock request delivered after its temporal
+                // boundary without sleeps or changing the source snapshot.
+                // The original retrieval above supplies the past decision;
+                // only the caller's explicit-clock/request witnesses differ.
+                client_options.as_of = None;
+                handoff.quality_reference_time = None;
+                handoff.snapshot.request_identity =
+                    global_handoff::request_identity(&client_options);
+            }
+            let validated = handoff
+                .validate_snapshot(&client_options, &reader)
+                .expect("unchanged source and feedback admit the captured decision");
+            handoff.revalidate_with_feedback(&client_options, &reader, Some(&validated));
+            assert_eq!(
+                serde_json::to_value(&handoff.report.results).unwrap(),
+                expected,
+                "delivery must preserve source admission and ranking; explicit_as_of={explicit_as_of}, include_future={include_future}"
+            );
+        }
+    }
+    reader.rollback_read_snapshot().unwrap();
+}
+
+#[test]
+fn query_assistance_preserves_captured_applicability_and_source_content() {
+    let fixture = Fixture::new();
+    let captured = Utc::now() - chrono::Duration::days(2);
+    let created = captured - chrono::Duration::hours(1);
+    let expired_since_capture = fixture.memory(1, 1.0, 1.0, created);
+    let future_at_capture = fixture.memory(2, 1.0, 1.0, created);
+    let boundary = (captured + chrono::Duration::hours(1)).to_rfc3339();
+    fixture
+        .db
+        .execute_raw(&format!(
+            "UPDATE memories SET valid_from = created_at, valid_to = '{boundary}' WHERE id = '{expired_since_capture}'"
+        ))
+        .unwrap();
+    fixture
+        .db
+        .execute_raw(&format!(
+            "UPDATE memories SET valid_from = '{boundary}' WHERE id = '{future_at_capture}'"
+        ))
+        .unwrap();
+    let hits = [&expired_since_capture, &future_at_capture]
+        .into_iter()
+        .map(|id| SearchHit {
+            doc_id: id.clone(),
+            score: 0.01,
+            source: ScoreSource::Lexical,
+            fast_score: None,
+            quality_score: None,
+            lexical_score: Some(0.01),
+            rerank_score: None,
+            metadata: None,
+            explanation: None,
+        })
+        .collect::<Vec<_>>();
+
+    for include_future in [false, true] {
+        let mut options = fixture.options();
+        options.as_of = Some(captured);
+        options.include_future = include_future;
+        let visible =
+            query_assist_visible_candidates(&options, &hits, &mut Vec::new(), Some(&fixture.db));
+        assert!(
+            visible
+                .iter()
+                .any(|hit| hit.doc_id == expired_since_capture)
+        );
+        let future = visible.iter().find(|hit| hit.doc_id == future_at_capture);
+        assert_eq!(future.is_some(), include_future);
+        if let Some(future) = future {
+            assert_eq!(hit_indexed_validity_status(future), Some("future"));
+        }
+        for hit in &visible {
+            let suggestion =
+                query_assist_did_you_mean_json(hit, true, SearchContentPreview::Truncated);
+            assert_eq!(suggestion["content"].as_str(), Some(BODY));
+        }
+    }
+
+    // Reading the wall clock at delivery would reverse eligibility even
+    // though neither the candidate set nor the source rows changed.
+    let delivered = query_assist_visible_candidates(
+        &fixture.options(),
+        &hits,
+        &mut Vec::new(),
+        Some(&fixture.db),
+    );
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].doc_id, future_at_capture);
+    assert_eq!(hit_indexed_validity_status(&delivered[0]), Some("current"));
+}
+
+#[test]
 fn handoff_rejects_config_only_fusion_changes_with_unchanged_source_and_feedback() {
     let fixture = Fixture::new();
     let memory = fixture.memory(1, 1.0, 1.0, Utc::now());
@@ -3887,6 +4208,7 @@ fn native_handoff_pack_options(
         relevance_floor: None,
         redaction_level: crate::models::RedactionLevel::Minimal,
         memory_scope: MemoryScope::Workspace,
+        no_global: false,
         strict_scope: false,
         ppr_weight: None,
         changed_symbols: Vec::new(),

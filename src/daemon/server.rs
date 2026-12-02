@@ -68,10 +68,10 @@ use crate::core::context::{
     run_context_pack_with_runtime_and_performance_controlled,
 };
 use crate::core::search::{
-    PERFORMANCE_EXPLAIN_SCHEMA_V1, PERFORMANCE_FALLBACK_REDACTED_MESSAGE,
+    PERFORMANCE_EXPLAIN_SCHEMA_V1, PERFORMANCE_FALLBACK_REDACTED_MESSAGE, PackSearchHandoff,
     SearchAdvisoryDeliveryReservation, SearchAdvisorySession, SearchAdvisorySettlement,
-    SearchDedupMode, SearchOptions, SearchPerformanceTrace, SearchReport, SearchSourceMode,
-    TypedMemoryFieldFilter, elapsed_timing_json, normalize_memory_kind_filter,
+    SearchDedupMode, SearchOptions, SearchPerformanceRun, SearchPerformanceTrace, SearchReport,
+    SearchSourceMode, TypedMemoryFieldFilter, elapsed_timing_json, normalize_memory_kind_filter,
     run_pack_search_with_runtime_and_cached_local_embedder, run_search_for_daemon_with_runtime,
     run_search_unaudited_with_runtime,
 };
@@ -79,7 +79,10 @@ use crate::db::DatabaseConfig;
 use crate::db::read_pool::{
     PoolConfig, ProcessReadPoolResidency, registered_process_read_pool, retain_process_read_pools,
 };
-use crate::models::{MemoryScope, QueryFilters, RedactionLevel};
+use crate::models::{
+    MemoryScope, QueryFilters, RedactionLevel, SingleFlightKey, SingleFlightKeyInput,
+    SingleFlightSurface,
+};
 use crate::output::{ContextJsonRenderOptions, render_context_response_json_with_options};
 use crate::pack::{ContextPackProfile, DEFAULT_COORDINATION_STALE_AFTER_MS, PackResourceProfile};
 use crate::search::SpeedMode;
@@ -202,6 +205,10 @@ pub const DAEMON_TELEMETRY_ENCODE_FAILED_CODE: &str = "daemon_telemetry_encode_f
 /// Workspace-scoped (`SameUidWorkspace`) like
 /// `ee.daemon.context`, because a write mutates one specific workspace.
 pub const METHOD_WRITE: &str = "ee.daemon.write";
+
+/// Capability contract for durable, caller-keyed remember retries. Transport
+/// request IDs remain correlation IDs and do not provide this guarantee.
+pub const DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1: &str = "ee.daemon.remember.idempotency.v1";
 
 /// Error code returned when `ee.daemon.write` params cannot be mapped to a
 /// remember request shape (missing content, bad workspace path, etc.).
@@ -1619,16 +1626,7 @@ fn start_server_with_dispatch_policy(
                         ..crate::core::write_owner::WriteHotPathConfig::default()
                     };
                     let _ = owner
-                        .run_group_commit(&cx, write_config, |operations| {
-                            if batch_is_daemon_txn_coalescible(operations) {
-                                execute_daemon_txn_batch(operations)
-                            } else {
-                                Ok(operations
-                                    .iter()
-                                    .map(execute_write_operation)
-                                    .collect::<Vec<_>>())
-                            }
-                        })
+                        .run_group_commit(&cx, write_config, execute_daemon_write_batch)
                         .await;
                 })
                 .map_err(|error| DaemonStartError::Bind {
@@ -1800,6 +1798,7 @@ fn warm_daemon_search_stack(
         source_mode: SearchSourceMode::default(),
         strict_source_mode: false,
         memory_scope: MemoryScope::default(),
+        no_global: false,
         strict_scope: false,
     };
     run_search_unaudited_with_runtime(&options, runtime).map(|_| ())
@@ -3178,6 +3177,7 @@ impl DaemonSearchParams {
                 source_mode,
                 strict_source_mode: self.strict_source_mode,
                 memory_scope,
+                no_global: false,
                 strict_scope: self.strict_scope,
             },
             kind,
@@ -4765,11 +4765,12 @@ fn dispatch_pack_search_with_runtime(
     // A cold read-only request can use a complete current lexical snapshot,
     // but the core guard must reject every model-requiring execution before
     // model preparation, including a changed publication or incomplete scan.
-    let retrieval = run_pack_search_with_runtime_and_cached_local_embedder(
+    let (retrieval, singleflight_degraded_codes) = run_daemon_pack_search(
         &options,
         loaded,
         request_runtime,
         require_cached_local,
+        crate::core::singleflight::daemon_search_singleflight_enabled(),
     );
     match retrieval {
         Ok(handoff) if model_free_required && !handoff.supports_read_only_pack() => {
@@ -4782,12 +4783,15 @@ fn dispatch_pack_search_with_runtime(
             )
         }
         Ok(handoff) => {
-            let response = DaemonResponse::ok(
+            let mut response = DaemonResponse::ok(
                 request.request_id.clone(),
                 request.agent_id.clone(),
                 request.workspace_id.clone(),
                 serde_json::json!({ "schema": DAEMON_PACK_SEARCH_RESPONSE_SCHEMA_V4, "handoff": handoff }),
             );
+            for code in singleflight_degraded_codes {
+                response = response.with_degraded(code);
+            }
             if daemon_response_fits(&response, super::DAEMON_RESPONSE_MAX_BYTES) {
                 response
             } else {
@@ -4899,12 +4903,13 @@ fn dispatch_search_with_runtime(
     } else {
         None
     };
-    let search_run = match run_search_for_daemon_with_runtime(
+    let (search_run, singleflight_degraded_codes) = match run_daemon_search(
         &options,
         kind.as_deref(),
         &field_filters,
         request_runtime,
         loaded,
+        crate::core::singleflight::daemon_search_singleflight_enabled(),
     ) {
         Ok(run) => run,
         Err(error) => {
@@ -4968,6 +4973,9 @@ fn dispatch_search_with_runtime(
     for code in response_degraded_codes {
         response = response.with_degraded(code);
     }
+    for code in singleflight_degraded_codes {
+        response = response.with_degraded(code);
+    }
     if !daemon_response_fits(&response, super::DAEMON_RESPONSE_MAX_BYTES) {
         return DaemonResponse::err(
             request.request_id.clone(),
@@ -4978,6 +4986,332 @@ fn dispatch_search_with_runtime(
         );
     }
     pending_delivery.finish(response, defer_advisory_until_socket_write)
+}
+
+/// Run the canonical search for one daemon request, and return it with any
+/// single-flight degraded codes.
+///
+/// With `coalesce` (`EE_DAEMON_SEARCH_SINGLEFLIGHT`) on, identical concurrent
+/// requests share one search (bd-d67os.9). The shared search runs without its
+/// retrieval audit and every request then records its own, so coalescing
+/// changes how often the search runs and nothing that a request returns or
+/// leaves behind. A request whose key cannot be built runs on its own.
+fn run_daemon_search(
+    options: &SearchOptions,
+    kind: Option<&str>,
+    field_filters: &[TypedMemoryFieldFilter],
+    request_runtime: Option<&asupersync::runtime::Runtime>,
+    loaded: Option<crate::core::index::CachedLocalEmbedder>,
+    coalesce: bool,
+) -> Result<(SearchPerformanceRun, Vec<&'static str>), String> {
+    let key = if coalesce {
+        daemon_search_singleflight_key(options, kind, field_filters, loaded.as_ref())
+    } else {
+        None
+    };
+    let Some(key) = key else {
+        return run_search_for_daemon_with_runtime(
+            options,
+            kind,
+            field_filters,
+            request_runtime,
+            loaded,
+            true,
+        )
+        .map(|run| (run, Vec::new()))
+        .map_err(|error| error.to_string());
+    };
+    let request_start = Instant::now();
+    let shared = crate::core::singleflight::run_daemon_search(&key, || {
+        run_search_for_daemon_with_runtime(
+            options,
+            kind,
+            field_filters,
+            request_runtime,
+            loaded,
+            false,
+        )
+        .map_err(|error| error.to_string())
+    })
+    .map_err(daemon_singleflight_error_message)?;
+    let mut run = shared.value;
+    run.finish_coalesced_daemon_request(options, request_start);
+    Ok((run, shared.degraded_codes))
+}
+
+/// Run the pack retrieval for one daemon `pack_search` request, and return it
+/// with any single-flight degraded codes.
+///
+/// With `coalesce` on, identical concurrent requests share one retrieval
+/// (bd-d67os.9). Retrieval writes nothing; the requesting client records the
+/// audit. Before using a handoff, the client checks its source and calibration
+/// witnesses against its own stores. So a follower's client either uses what
+/// its own retrieval would have returned or rejects the handoff and retrieves
+/// locally if the source changes after its single-flight key was captured.
+fn run_daemon_pack_search(
+    options: &SearchOptions,
+    loaded: Option<crate::core::index::CachedLocalEmbedder>,
+    request_runtime: Option<&asupersync::runtime::Runtime>,
+    require_cached_local: bool,
+    coalesce: bool,
+) -> (Result<PackSearchHandoff, String>, Vec<&'static str>) {
+    let key = if coalesce {
+        daemon_pack_search_singleflight_key(options, require_cached_local, loaded.as_ref())
+    } else {
+        None
+    };
+    let retrieve = move || {
+        run_pack_search_with_runtime_and_cached_local_embedder(
+            options,
+            loaded,
+            request_runtime,
+            require_cached_local,
+        )
+        .map_err(|error| error.to_string())
+    };
+    let Some(key) = key else {
+        return (retrieve(), Vec::new());
+    };
+    match crate::core::singleflight::run_daemon_pack_search(&key, retrieve) {
+        Ok(shared) => (Ok(shared.value), shared.degraded_codes),
+        Err(error) => (Err(daemon_singleflight_error_message(error)), Vec::new()),
+    }
+}
+
+/// The message a coalesced daemon read reports for a failure. The leader and
+/// its followers get the operation's own message, as an uncoalesced request
+/// would. A follower that timed out and then failed running the operation
+/// itself gets that message prefixed with the fallback it took.
+fn daemon_singleflight_error_message(
+    error: crate::core::singleflight::SingleFlightError,
+) -> String {
+    match error {
+        crate::core::singleflight::SingleFlightError::LeaderFailed { message, .. } => message,
+        other => other.to_string(),
+    }
+}
+
+/// Bound admission to the separate key-read pool. Its short source snapshot
+/// reads generations and feedback, then releases before search/coalescing.
+const DAEMON_SEARCH_KEY_ACQUIRE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The single-flight key for one daemon search: every `SearchOptions` field,
+/// the kind, typed field filters, and the exact already-loaded model identity.
+/// Cold embedding requests prepare their model during execution, so they have
+/// no model witness yet and must run independently. Lexical execution does not
+/// read the model and remains coalescible during warm-up. See
+/// [`daemon_read_singleflight_key`] for the remaining source witnesses.
+fn daemon_search_singleflight_key(
+    options: &SearchOptions,
+    kind: Option<&str>,
+    field_filters: &[TypedMemoryFieldFilter],
+    loaded: Option<&crate::core::index::CachedLocalEmbedder>,
+) -> Option<SingleFlightKey> {
+    daemon_read_singleflight_key(
+        SingleFlightSurface::Search,
+        DAEMON_SEARCH_RESPONSE_SCHEMA_V4,
+        options,
+        &format!("{options:?} kind={kind:?} filters={field_filters:?}"),
+        loaded,
+    )
+}
+
+/// The single-flight key for one daemon pack retrieval: every
+/// `SearchOptions` field, whether the request requires a cached local model,
+/// and the attestation of the model already loaded for it, since that decides
+/// whether retrieval runs semantically. As with search, an unresolved embedding
+/// request runs independently. Its response schema keeps it apart from a search
+/// with the same options.
+fn daemon_pack_search_singleflight_key(
+    options: &SearchOptions,
+    require_cached_local: bool,
+    loaded: Option<&crate::core::index::CachedLocalEmbedder>,
+) -> Option<SingleFlightKey> {
+    daemon_read_singleflight_key(
+        SingleFlightSurface::Context,
+        DAEMON_PACK_SEARCH_RESPONSE_SCHEMA_V4,
+        options,
+        &format!("{options:?} require_cached_local={require_cached_local}"),
+        loaded,
+    )
+}
+
+/// Model witness shared by ordinary search and pack retrieval. The outer
+/// `None` declines coalescing: no admitted model describes an embedding read
+/// that has not prepared its producer yet. `Some(None)` is a lexical read,
+/// whose result cannot depend on an unused model or its warm-up state.
+fn daemon_read_model_witness<'a>(
+    options: &SearchOptions,
+    model: Option<&'a crate::core::index::CachedLocalEmbedder>,
+) -> Option<Option<&'a crate::core::index::CachedLocalEmbedder>> {
+    if options.execution_source_mode().uses_embeddings() {
+        Some(Some(model?))
+    } else {
+        Some(None)
+    }
+}
+
+/// The single-flight key for one daemon read, or `None` when something the
+/// key needs cannot be read, in which case the request runs on its own.
+///
+/// Two requests may share a read only when it would have answered both the
+/// same, so the key carries everything the read uses:
+/// - `request`: the caller's `Debug` rendering of its parameters. `Debug`
+///   picks up a field added to `SearchOptions` later without anyone
+///   remembering to add it here. The key is process-local and never stored,
+///   so that format need not be stable across versions;
+/// - the stores: the workspace store's generation, the user-global store's
+///   when the read may use it, and the published index generation. A write
+///   or rebuild that lands before a request arrives therefore keys it apart
+///   from a read that started earlier;
+/// - the exact workspace vector publication and loaded model for embedding reads,
+///   including rebuilds at an unchanged source generation;
+/// - complete feedback and calibration identities from each store's pinned
+///   source snapshot, including in-place edits that advance no generation;
+/// - the merged config, which no generation covers.
+fn daemon_read_singleflight_key(
+    surface: SingleFlightSurface,
+    response_schema: &str,
+    options: &SearchOptions,
+    request: &str,
+    loaded: Option<&crate::core::index::CachedLocalEmbedder>,
+) -> Option<SingleFlightKey> {
+    let model = daemon_read_model_witness(options, loaded)?;
+    let reference_time = options.as_of.unwrap_or_else(chrono::Utc::now);
+    let workspace = daemon_search_store_witness(
+        &options.workspace_path,
+        &options.resolve_database_path(),
+        reference_time,
+    )?;
+    let global = daemon_search_global_witness(options, reference_time)?;
+    let index_dir = options.resolve_index_dir();
+    let (index_generation, publication) = if let Some(model) = model {
+        let publication = crate::core::search::coalescible_index_generation(
+            &index_dir,
+            workspace.generation,
+            Some(model.embedder.as_ref()),
+        )?;
+        (Some(workspace.generation), publication)
+    } else {
+        (
+            crate::core::index::published_index_generation(&index_dir),
+            String::new(),
+        )
+    };
+    let attestation = format!("{:?}", model.map(|loaded| &loaded.attestation));
+    let config = crate::core::config_surface::merged_workspace_config(&options.workspace_path)
+        .ok()?
+        .values;
+
+    let config = format!("{config:?}");
+    let option_pairs = [
+        ("request", request),
+        ("workspace_publication", publication.as_str()),
+        ("model", attestation.as_str()),
+        (
+            "workspace_calibration",
+            workspace.calibration_input_identity.as_str(),
+        ),
+        ("global_witness", global.as_str()),
+        ("merged_config", config.as_str()),
+    ];
+    let workspace_identity = options.workspace_path.to_string_lossy();
+    let mut input = SingleFlightKeyInput::new(
+        surface,
+        &workspace_identity,
+        workspace.generation,
+        response_schema,
+    );
+    input.index_generation = index_generation;
+    input.query_text = Some(&options.query);
+    input.source_mode = Some(options.source_mode.as_str());
+    input.option_pairs = &option_pairs;
+    Some(SingleFlightKey::from_input(&input))
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DaemonSearchStoreWitness {
+    generation: u64,
+    calibration_input_identity: String,
+}
+
+/// Capture the source and, for a best-effort hybrid read, the exact current
+/// vector publication. A write to index files need not advance the DB
+/// watermark. Refusal of a witness runs the read independently.
+fn daemon_search_global_witness(
+    options: &SearchOptions,
+    reference_time: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if options.no_global
+        || options.query.trim().is_empty()
+        || !crate::core::search::global_store_participates_in_scope(options.memory_scope)
+    {
+        return Some("not_requested".to_owned());
+    }
+    let paths = crate::core::global_store::default_global_store_paths_from_env().ok()?;
+    if !paths.database_path.try_exists().ok()? {
+        return Some("absent".to_owned());
+    }
+    let policy = crate::config::workspace_memory_policy(&options.workspace_path).ok()?;
+    if !policy.participate.unwrap_or(true) || !policy.include_global.unwrap_or(true) {
+        // Admission may report a disabled store's presence. Its contents
+        // cannot affect this response, including its feedback ledger.
+        return Some("disabled".to_owned());
+    }
+
+    let store = daemon_search_store_witness(&paths.root, &paths.database_path, reference_time)?;
+    let mode = options.execution_source_mode();
+    if !mode.uses_embeddings() {
+        return Some(format!("lexical {store:?}"));
+    }
+    if mode != SearchSourceMode::Hybrid || options.strict_source_mode {
+        // Producer-constrained selection may skip the live directory for an
+        // independently retained producer. A live-only witness cannot key it.
+        return None;
+    }
+    let publication = crate::core::search::coalescible_index_generation(
+        &paths.index_dir,
+        store.generation,
+        None,
+    )?;
+    Some(format!("hybrid {store:?} {publication}"))
+}
+
+/// Read a store's generation and complete calibration authority together, or
+/// return no witness when either cannot be established.
+///
+/// It reads through a pool of its own. The search pins its snapshot on
+/// another pool for as long as it runs, and waiting on that pool would hold
+/// every follower back until its leader had finished. The key's pin is always
+/// released here; no connection survives into the leader/follower wait.
+fn daemon_search_store_witness(
+    workspace_path: &Path,
+    database_path: &Path,
+    reference_time: chrono::DateTime<chrono::Utc>,
+) -> Option<DaemonSearchStoreWitness> {
+    if !database_path.try_exists().ok()? {
+        return None;
+    }
+    let pool = registered_process_read_pool(
+        DatabaseConfig::file(database_path.to_path_buf()),
+        PoolConfig::default_single().with_acquire_timeout(DAEMON_SEARCH_KEY_ACQUIRE_TIMEOUT),
+    );
+    let snapshot = pool.pin_snapshot().ok()?;
+    let connection = snapshot.checked_connection().ok()?;
+    crate::core::workspace::addressed_workspace_row(connection, workspace_path, database_path)
+        .ok()?;
+    let generation = connection.total_workspace_generation().ok()?;
+    let calibration_input_identity = crate::core::search::search_calibration_input_identity(
+        workspace_path,
+        database_path,
+        connection,
+        reference_time,
+    )?;
+    snapshot.commit().ok()?;
+    Some(DaemonSearchStoreWitness {
+        generation,
+        calibration_input_identity,
+    })
 }
 
 fn daemon_search_advisory_workspace_id(options: &SearchOptions) -> String {
@@ -5056,6 +5390,12 @@ struct DaemonWriteParams {
     confidence: f32,
     source: Option<String>,
     workflow_id: Option<String>,
+    /// Producer identity is supplied by the caller, separately from the
+    /// envelope's transport `agent_id`. Omission stays anonymous.
+    #[serde(default)]
+    agent_name: Option<String>,
+    #[serde(default)]
+    idempotency_key: Option<String>,
     #[serde(default)]
     valid_from: Option<String>,
     #[serde(default)]
@@ -5084,6 +5424,10 @@ impl DaemonWriteParams {
             "workflow",
             "workflowId",
             "workflow_id",
+            "agentName",
+            "agent_name",
+            "idempotencyKey",
+            "idempotency_key",
             "validFrom",
             "valid_from",
             "validTo",
@@ -5123,6 +5467,14 @@ impl DaemonWriteParams {
             confidence,
             source: optional_string_any(object, &["source"])?,
             workflow_id: optional_string_any(object, &["workflow", "workflowId", "workflow_id"])?,
+            agent_name: Self::normalize_agent_name(optional_string_any(
+                object,
+                &["agentName", "agent_name"],
+            )?)?,
+            idempotency_key: Self::normalize_idempotency_key(optional_string_any(
+                object,
+                &["idempotencyKey", "idempotency_key"],
+            )?)?,
             valid_from: optional_string_any(object, &["validFrom", "valid_from"])?,
             valid_to: optional_string_any(object, &["validTo", "valid_to"])?,
             dry_run: optional_bool_any(object, &["dryRun", "dry_run"])?.unwrap_or(false),
@@ -5133,6 +5485,33 @@ impl DaemonWriteParams {
             )?
             .unwrap_or(true),
         })
+    }
+
+    fn normalize_idempotency_key(key: Option<String>) -> Result<Option<String>, String> {
+        key.as_deref()
+            .map(crate::core::memory::validate_remember_idempotency_key)
+            .transpose()
+            .map_err(|error| error.message())
+    }
+
+    fn normalize_agent_name(agent_name: Option<String>) -> Result<Option<String>, String> {
+        // Match EE_AGENT_NAME's trim/empty normalization. The durable trust
+        // subclass separates fields with these delimiters, so an explicit
+        // caller must also round-trip without injecting another field.
+        let agent_name = agent_name
+            .map(|agent| agent.trim().to_owned())
+            .filter(|agent| !agent.is_empty());
+        if agent_name.as_deref().is_some_and(|agent| {
+            agent
+                .chars()
+                .any(|character| matches!(character, ';' | ',' | '|') || character.is_control())
+        }) {
+            return Err(
+                "field `agentName` must not contain semicolons, commas, pipes, or control characters"
+                    .to_owned(),
+            );
+        }
+        Ok(agent_name)
     }
 
     fn options(&self) -> crate::core::memory::RememberMemoryOptions<'_> {
@@ -5172,7 +5551,7 @@ impl DaemonWriteParams {
     /// Reconstruct from a `WriteOperation::Custom` payload inside the actor's
     /// `process_batch`. Errors map to a domain write failure for that op.
     fn from_payload(payload: &serde_json::Value) -> Result<Self, String> {
-        let params: Self =
+        let mut params: Self =
             serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
         if params.dry_run {
             return Err("dry-run previews must not enter the durable write-owner actor".to_owned());
@@ -5180,6 +5559,8 @@ impl DaemonWriteParams {
         if !params.confidence.is_finite() || !(0.0..=1.0).contains(&params.confidence) {
             return Err("field `confidence` must be a number between 0 and 1".to_owned());
         }
+        params.agent_name = Self::normalize_agent_name(params.agent_name)?;
+        params.idempotency_key = Self::normalize_idempotency_key(params.idempotency_key)?;
         Ok(params)
     }
 }
@@ -5304,26 +5685,32 @@ fn dispatch_write(
 /// Preview through the canonical validation path without submitting an actor
 /// operation, opening a writable store, or claiming a committed memory/job.
 fn dispatch_write_preview(request: &DaemonRequest, params: &DaemonWriteParams) -> DaemonResponse {
-    let result =
-        crate::core::memory::remember_memory(&params.options()).and_then(|report| {
-            let remember = serde_json::from_str::<serde_json::Value>(&report.json_output())
-                .map_err(|error| crate::models::DomainError::Storage {
+    if params.idempotency_key.is_some() {
+        return daemon_write_response(request, execute_keyed_daemon_remember(params));
+    }
+    let result = crate::core::memory::remember_memory(&params.options()).and_then(|mut report| {
+        report.producer =
+            crate::core::memory::remember_producer_metadata_for_agent(params.agent_name.as_deref());
+        let remember =
+            serde_json::from_str::<serde_json::Value>(&report.json_output()).map_err(|error| {
+                crate::models::DomainError::Storage {
                     message: format!("Could not encode remember preview: {error}"),
                     repair: None,
-                })?;
-            Ok(serde_json::json!({
-                "schema": "ee.daemon.write.v1",
-                "success": true,
-                "workspaceId": report.workspace_id,
-                "workspacePath": report.workspace_path,
-                "persisted": false,
-                "dryRun": true,
-                "indexStatus": report.index_status,
-                "reportStatus": "complete",
-                "remember": remember,
-                "degraded": [],
-            }))
-        });
+                }
+            })?;
+        Ok(serde_json::json!({
+            "schema": "ee.daemon.write.v1",
+            "success": true,
+            "workspaceId": report.workspace_id,
+            "workspacePath": report.workspace_path,
+            "persisted": false,
+            "dryRun": true,
+            "indexStatus": report.index_status,
+            "reportStatus": "complete",
+            "remember": remember,
+            "degraded": [],
+        }))
+    });
     let result = result.unwrap_or_else(|error| {
         serde_json::json!({
             "schema": "ee.daemon.write.v1",
@@ -5416,6 +5803,9 @@ fn daemon_write_response(
                 &memory.index_status,
             ))
         }
+        crate::core::write_owner::WriteResult::MemoryRemembered { memory } => {
+            Some(daemon_remembered_memory_json(memory, true))
+        }
         _ => None,
     };
     let mut response = DaemonResponse::ok(
@@ -5479,6 +5869,7 @@ fn daemon_write_result_json(result: crate::core::write_owner::WriteResult) -> se
             "entityId": entity_id,
         }),
         WriteResult::MemoryCommitted { memory } => daemon_committed_memory_json(*memory),
+        WriteResult::MemoryRemembered { memory } => daemon_remembered_memory_json(&memory, false),
         WriteResult::Failed { error } => serde_json::json!({
             "schema": "ee.daemon.write.v1",
             "success": false,
@@ -5564,6 +5955,280 @@ fn daemon_write_degradation_json(
     })
 }
 
+struct DaemonKeyedMemoryAck<'a> {
+    memory_id: &'a str,
+    workspace_id: &'a str,
+    workspace_path: &'a Path,
+    idempotency_key: &'a str,
+    index_job_id: Option<&'a str>,
+    index_status: &'a str,
+    outcome: &'a str,
+    persisted: bool,
+    dry_run: bool,
+}
+
+fn daemon_keyed_memory_ack_json(
+    ack: &DaemonKeyedMemoryAck<'_>,
+    remember: Option<serde_json::Value>,
+    human: Option<String>,
+) -> serde_json::Value {
+    let complete = remember.is_some();
+    let degraded = remember
+        .as_ref()
+        .and_then(|report| report.get("degraded"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut value = serde_json::json!({
+        "schema": "ee.daemon.write.v1",
+        "success": true,
+        "idempotencySchema": DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1,
+        "idempotencyKey": ack.idempotency_key,
+        "outcome": ack.outcome,
+        "entityId": ack.memory_id,
+        "workspaceId": ack.workspace_id,
+        "workspacePath": ack.workspace_path,
+        "persisted": ack.persisted,
+        "dryRun": ack.dry_run,
+        "indexStatus": ack.index_status,
+        "indexJobId": ack.index_job_id,
+        "reportStatus": if complete { "complete" } else { "unavailable" },
+        "remember": remember,
+        "rememberHuman": human,
+        "degraded": degraded,
+    });
+    if !complete {
+        value["degraded"] = serde_json::json!([{
+            "code": "daemon_write_followup_failed",
+            "severity": "medium",
+            "message": "The complete remember report is unavailable. This acknowledgement retains the exact outcome and retry key; use that same key and content for any retry.",
+        }]);
+    }
+    value
+}
+
+fn daemon_remembered_memory_json(
+    memory: &crate::core::write_owner::RememberedMemoryWrite,
+    compact: bool,
+) -> serde_json::Value {
+    use crate::core::memory::RememberOutcome;
+    let (workspace_id, index_job_id, index_status, outcome, persisted, dry_run) =
+        match &memory.outcome {
+            RememberOutcome::Created(report) => (
+                report.workspace_id.as_str(),
+                report.index_job_id.as_deref(),
+                report.index_status.as_str(),
+                "created",
+                report.persisted,
+                report.dry_run,
+            ),
+            RememberOutcome::AlreadyRecorded(report) => (
+                report.workspace_id.as_str(),
+                None,
+                report.index_status.as_str(),
+                "already_recorded",
+                false,
+                report.dry_run,
+            ),
+            RememberOutcome::Reinforced(report) => (
+                report.workspace_id.as_str(),
+                report.index_job_id.as_deref(),
+                report.index_status.as_str(),
+                "reinforced",
+                report.persisted,
+                report.dry_run,
+            ),
+        };
+    let (report, human) = if compact {
+        (None, None)
+    } else {
+        match &memory.outcome {
+            RememberOutcome::Created(report) => (
+                serde_json::from_str(&report.json_output()).ok(),
+                Some(report.human_output()),
+            ),
+            RememberOutcome::AlreadyRecorded(report) => (
+                Some(serde_json::json!({
+                    "schema": crate::models::RESPONSE_SCHEMA_V2,
+                    "success": true,
+                    "data": report.data_json(),
+                    "error": null,
+                    "degraded": [],
+                })),
+                Some(report.human_summary()),
+            ),
+            RememberOutcome::Reinforced(report) => (
+                Some(serde_json::json!({
+                    "schema": crate::models::RESPONSE_SCHEMA_V2,
+                    "success": true,
+                    "data": report.data_json(),
+                    "error": null,
+                    "degraded": [],
+                })),
+                Some(report.human_summary()),
+            ),
+        }
+    };
+    daemon_keyed_memory_ack_json(
+        &DaemonKeyedMemoryAck {
+            memory_id: &memory.memory_id,
+            workspace_id,
+            workspace_path: &memory.workspace_path,
+            idempotency_key: &memory.idempotency_key,
+            index_job_id,
+            index_status,
+            outcome,
+            persisted,
+            dry_run,
+        },
+        report,
+        human,
+    )
+}
+
+fn preflight_keyed_daemon_remember_ack(
+    params: &DaemonWriteParams,
+    workspace_path: &Path,
+    idempotency_key: &str,
+) -> Result<(), crate::models::DomainError> {
+    let database_path = params.database_path();
+    let connection = if params.dry_run && !database_path.exists() {
+        None
+    } else {
+        if !params.dry_run {
+            crate::core::ensure_addressed_database_exists(&database_path)?;
+        }
+        let connection = if params.dry_run {
+            crate::db::DbConnection::open_file_read_only(&database_path)
+        } else {
+            crate::db::DbConnection::open_file(&database_path)
+        }
+        .map_err(|error| crate::models::DomainError::Storage {
+            message: format!("Could not inspect keyed remember acknowledgement: {error}"),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+        if !params.dry_run {
+            connection
+                .migrate()
+                .map_err(|error| crate::models::DomainError::Storage {
+                    message: format!("Could not prepare keyed remember store: {error}"),
+                    repair: Some("ee doctor --json".to_owned()),
+                })?;
+        }
+        Some(connection)
+    };
+    let fallback_workspace_id = crate::core::workspace::stable_workspace_id(workspace_path);
+    let workspace_id = if let Some(connection) = connection.as_ref() {
+        crate::core::workspace::bound_workspace_id_or_hash(
+            connection,
+            &fallback_workspace_id,
+            &[params.workspace_path.as_path(), workspace_path],
+        )?
+    } else {
+        fallback_workspace_id
+    };
+    let existing = connection
+        .as_ref()
+        .map(|connection| connection.get_remember_idempotency_key(&workspace_id, idempotency_key))
+        .transpose()
+        .map_err(|error| crate::models::DomainError::Storage {
+            message: format!("Could not inspect keyed remember receipt: {error}"),
+            repair: Some("ee doctor --json".to_owned()),
+        })?
+        .flatten();
+    // New IDs have fixed encoded lengths. Inspect a stored replay ID exactly,
+    // and reserve slack for generated fields and future status labels.
+    let memory_id = existing
+        .as_ref()
+        .map_or("mem_00000000000000000000000000", |receipt| {
+            receipt.memory_id.as_str()
+        });
+    let compact = daemon_keyed_memory_ack_json(
+        &DaemonKeyedMemoryAck {
+            memory_id,
+            workspace_id: &workspace_id,
+            workspace_path,
+            idempotency_key,
+            index_job_id: Some("sidx_00000000000000000000000000"),
+            index_status: "not_applicable",
+            outcome: "already_recorded",
+            persisted: false,
+            dry_run: false,
+        },
+        None,
+        None,
+    );
+    if !serde_json::to_vec(&compact)
+        .is_ok_and(|encoded| encoded.len() <= DAEMON_COMMITTED_MEMORY_ACK_MAX_BYTES - 512)
+    {
+        return Err(crate::models::DomainError::Storage {
+            message: "Write rejected before commit: its memory/workspace/key acknowledgement exceeds the daemon response budget.".to_owned(),
+            repair: Some("inspect the workspace identity with ee doctor --json".to_owned()),
+        });
+    }
+    Ok(())
+}
+
+fn execute_keyed_daemon_remember(
+    params: &DaemonWriteParams,
+) -> crate::core::write_owner::WriteResult {
+    use crate::core::memory::{RememberOutcome, RememberWriteControls};
+    use crate::core::write_owner::{RememberedMemoryWrite, WriteResult};
+    let result = (|| {
+        let idempotency_key = params.idempotency_key.as_deref().ok_or_else(|| {
+            crate::models::DomainError::Storage {
+                message: "Keyed remember request has no idempotency key".to_owned(),
+                repair: None,
+            }
+        })?;
+        if !params.dry_run {
+            crate::core::ensure_addressed_database_exists(&params.database_path())?;
+        }
+        let workspace_path = canonical_workspace_path(&params.workspace_path, "workspacePath")
+            .map_err(|message| crate::models::DomainError::Storage {
+                message,
+                repair: None,
+            })?;
+        preflight_keyed_daemon_remember_ack(params, &workspace_path, idempotency_key)?;
+        // The daemon authorizes an exact local store. Do not let the ordinary
+        // CLI workspace search redirect a child preview into an ancestor's
+        // database or reveal an ancestor's idempotency receipt.
+        let database_path = params.database_path();
+        let options = crate::core::memory::RememberMemoryOptions {
+            workspace_path: &workspace_path,
+            database_path: Some(&database_path),
+            ..params.options()
+        };
+        let outcome = crate::core::memory::remember_memory_with_controls_for_agent(
+            &options,
+            &RememberWriteControls {
+                idempotency_key: Some(idempotency_key),
+                ..RememberWriteControls::default()
+            },
+            params.agent_name.as_deref(),
+        )?;
+        let memory_id = match &outcome {
+            RememberOutcome::Created(report) => report.memory_id.to_string(),
+            RememberOutcome::AlreadyRecorded(report) => report.memory_id.clone(),
+            RememberOutcome::Reinforced(report) => report.memory_id.clone(),
+        };
+        Ok(RememberedMemoryWrite {
+            memory_id,
+            workspace_path,
+            idempotency_key: idempotency_key.to_owned(),
+            outcome,
+        })
+    })();
+    match result {
+        Ok(memory) => WriteResult::MemoryRemembered {
+            memory: Box::new(memory),
+        },
+        // A post-commit audit-file error may arrive here. Do not claim
+        // persisted=false: the same explicit key recovers the durable receipt.
+        Err(error) => WriteResult::Failed { error },
+    }
+}
+
 fn daemon_write_repair_command(workspace_path: &Path, command: &str) -> String {
     let quoted_workspace = workspace_path.display().to_string().replace('\'', "'\\''");
     format!("ee --workspace '{quoted_workspace}' {command}")
@@ -5637,35 +6302,19 @@ fn dispatch_journal(
     )
 }
 
-/// Execute one `WriteOperation` inside the write-owner actor's `process_batch`
-/// (Inc 2, bd-wx6ou.3). Only the `ee.daemon.remember` Custom op is supported —
-/// the daemon write path carries `DaemonWriteParams` in the payload and runs
-/// the same transaction boundary the grouped path uses. Unsupported ops fail that single request
-/// (the actor maps a per-op error onto its `WriteResult`).
+/// Execute a non-coalescible request independently. Keyed remembers retain
+/// the canonical receipt transaction; journal/outcome neighbors still execute
+/// through their existing source transaction rather than being rejected.
 fn execute_write_operation(
     operation: &crate::core::write_owner::WriteOperation,
 ) -> crate::core::write_owner::WriteResult {
-    use crate::core::write_owner::{WriteOperation, WriteResult};
-    let WriteOperation::Custom { operation_type, .. } = operation else {
-        return WriteResult::Failed {
-            error: crate::models::DomainError::Storage {
-                message: format!(
-                    "write-owner actor received an unsupported operation: {}",
-                    operation.operation_type()
-                ),
-                repair: Some("only ee.daemon.remember is wired in this build".to_string()),
-            },
-        };
-    };
-    if operation_type != DaemonWriteParams::ACTOR_OPERATION_TYPE {
-        return WriteResult::Failed {
-            error: crate::models::DomainError::Storage {
-                message: format!(
-                    "write-owner actor received an unsupported custom op: {operation_type}"
-                ),
-                repair: Some("only ee.daemon.remember is wired in this build".to_string()),
-            },
-        };
+    use crate::core::write_owner::WriteResult;
+    match parse_daemon_txn_batch_entry(operation) {
+        Ok(DaemonTxnBatchEntry::Remember(params)) if params.idempotency_key.is_some() => {
+            return execute_keyed_daemon_remember(&params);
+        }
+        Ok(_) => {}
+        Err(error) => return WriteResult::Failed { error },
     }
     match execute_daemon_txn_batch(std::slice::from_ref(operation)) {
         Ok(mut results) => results.pop().unwrap_or_else(|| WriteResult::Failed {
@@ -5810,20 +6459,39 @@ impl DaemonTxnBatchEntry {
     }
 }
 
+/// A keyed boundary uses per-operation results. Never return a batch-wide
+/// error after an earlier independent operation has already committed.
+fn execute_daemon_write_batch(
+    operations: &[crate::core::write_owner::WriteOperation],
+) -> Result<Vec<crate::core::write_owner::WriteResult>, crate::models::DomainError> {
+    if batch_is_daemon_txn_coalescible(operations) {
+        execute_daemon_txn_batch(operations)
+    } else {
+        Ok(operations.iter().map(execute_write_operation).collect())
+    }
+}
+
 /// True when every op in the batch can share one daemon transaction.
 fn batch_is_daemon_txn_coalescible(
     operations: &[crate::core::write_owner::WriteOperation],
 ) -> bool {
     use crate::core::write_owner::WriteOperation;
     !operations.is_empty()
-        && operations.iter().all(|operation| {
-            matches!(
-                operation,
-                WriteOperation::Custom { operation_type, .. }
-                    if operation_type == DaemonJournalParams::ACTOR_OPERATION_TYPE
-                        || operation_type == DaemonOutcomeParams::ACTOR_OPERATION_TYPE
-                        || operation_type == DaemonWriteParams::ACTOR_OPERATION_TYPE
-            )
+        && operations.iter().all(|operation| match operation {
+            WriteOperation::Custom { operation_type, .. }
+                if operation_type == DaemonJournalParams::ACTOR_OPERATION_TYPE
+                    || operation_type == DaemonOutcomeParams::ACTOR_OPERATION_TYPE =>
+            {
+                true
+            }
+            WriteOperation::Custom {
+                operation_type,
+                payload,
+            } if operation_type == DaemonWriteParams::ACTOR_OPERATION_TYPE => {
+                DaemonWriteParams::from_payload(payload)
+                    .is_ok_and(|params| params.idempotency_key.is_none())
+            }
+            _ => false,
         })
 }
 
@@ -5891,7 +6559,17 @@ fn execute_daemon_txn_batch(
     use crate::core::write_owner::WriteResult;
     let mut entries = Vec::with_capacity(operations.len());
     for operation in operations {
-        entries.push(parse_daemon_txn_batch_entry(operation)?);
+        let entry = parse_daemon_txn_batch_entry(operation)?;
+        if matches!(&entry, DaemonTxnBatchEntry::Remember(params) if params.idempotency_key.is_some())
+        {
+            return Err(crate::models::DomainError::Storage {
+                message: "Keyed remembers require the controlled receipt transaction".to_owned(),
+                repair: Some(
+                    "submit keyed remembers through the daemon write dispatcher".to_owned(),
+                ),
+            });
+        }
+        entries.push(entry);
     }
     let Some(first) = entries.first() else {
         return Ok(Vec::new());
@@ -5937,11 +6615,13 @@ fn execute_daemon_txn_batch(
                 prepared_entries.push(PreparedDaemonTxnBatchEntry::Outcome(entry));
             }
             DaemonTxnBatchEntry::Remember(entry) => {
-                let write = crate::core::memory::prepare_remember_txn_write_for_connection(
-                    &connection,
-                    &entry.options(),
-                    true,
-                )?;
+                let write =
+                    crate::core::memory::prepare_remember_txn_write_for_connection_with_agent(
+                        &connection,
+                        &entry.options(),
+                        true,
+                        entry.agent_name.as_deref(),
+                    )?;
                 // Use the longest reachable status so successful publication
                 // cannot grow a boundary-sized acknowledgement after COMMIT.
                 let compact = daemon_compact_committed_memory_json(
@@ -5963,10 +6643,33 @@ fn execute_daemon_txn_batch(
             }
         }
     }
+    // The actor serializes its own queue, while direct CLI remembers use the
+    // durable workspace lease. Share that lease so neither path can decide a
+    // write-immune window before a concurrent writer commits. Acquire one per
+    // workspace in a stable order rather than letting a batch contend with
+    // its own earlier memory.
+    let mut workspace_lock_holders = BTreeMap::new();
+    for entry in &prepared_entries {
+        if let PreparedDaemonTxnBatchEntry::Remember(write) = entry {
+            workspace_lock_holders
+                .entry(write.workspace_id().to_owned())
+                .or_insert_with(|| write.memory_id().to_owned());
+        }
+    }
+    let mut workspace_write_locks = BTreeMap::new();
+    for (workspace_id, holder_id) in workspace_lock_holders {
+        let guard = crate::core::memory::acquire_remember_workspace_lock(
+            &connection,
+            &workspace_id,
+            &holder_id,
+        )?;
+        workspace_write_locks.insert(workspace_id, guard);
+    }
+
     let mut results = connection
         .with_transaction(|| {
             let mut out = Vec::with_capacity(prepared_entries.len());
-            for entry in &prepared_entries {
+            for entry in &mut prepared_entries {
                 match entry {
                     PreparedDaemonTxnBatchEntry::Journal(entry) => {
                         let workspace_id = crate::core::journal::ensure_workspace(
@@ -6013,9 +6716,17 @@ fn execute_daemon_txn_batch(
                         });
                     }
                     PreparedDaemonTxnBatchEntry::Remember(write) => {
-                        crate::core::memory::record_prepared_remember_txn_write_in_txn(
+                        let guard = workspace_write_locks
+                            .get(write.workspace_id())
+                            .ok_or_else(|| crate::db::DbError::MalformedRow {
+                                operation: crate::db::DbOperation::Execute,
+                                message: "daemon remember batch lost its workspace write lease"
+                                    .to_owned(),
+                            })?;
+                        crate::core::memory::record_prepared_remember_txn_write_with_write_immune_in_txn(
                             &connection,
                             write,
+                            guard,
                         )?;
                         out.push(WriteResult::Success {
                             entity_id: Some(write.memory_id().to_owned()),
@@ -6029,6 +6740,10 @@ fn execute_daemon_txn_batch(
             message: format!("daemon transaction batch failed: {error}"),
             repair: Some("retry the write".to_string()),
         })?;
+    // The memory and any hold are now visible together. Like direct remember,
+    // release source-write leases before optional follow-up work and index
+    // publication, which can wait for a separate publisher or load a model.
+    drop(workspace_write_locks);
 
     let mut index_drains: BTreeMap<String, (PathBuf, PathBuf)> = BTreeMap::new();
     for (index, entry) in prepared_entries.into_iter().enumerate() {
@@ -6451,6 +7166,7 @@ impl DaemonContextParams {
             relevance_floor: self.relevance_floor,
             redaction_level: self.redaction_level,
             memory_scope: self.memory_scope,
+            no_global: false,
             strict_scope: self.strict_scope,
             ppr_weight: self.ppr_weight,
             changed_symbols: self.changed_symbols.clone(),
@@ -7404,6 +8120,10 @@ fn daemon_capabilities_result(policy: &DaemonDispatchPolicy) -> serde_json::Valu
             "ee.daemon.write_journal": daemon_method_authority(METHOD_WRITE_JOURNAL).expect("registered method").as_wire_label()
         },
         "method_schemas": {
+            "ee.daemon.write": {
+                "response": "ee.daemon.write.v1",
+                "idempotency": DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1
+            },
             "ee.daemon.orient_hook": {
                 "request": DAEMON_ORIENT_HOOK_REQUEST_SCHEMA_V1,
                 "response": DAEMON_MEMORY_READ_RESPONSE_SCHEMA_V1
@@ -9797,12 +10517,31 @@ mod tests {
         let jobs = connection.list_search_index_jobs(bound_id, None).unwrap();
         let registry = connection.list_model_registry_entries(bound_id).unwrap();
         let mut previous = None;
+        let mut key_options = options.clone();
+        key_options.no_global = true;
+        let mut previous_keys: Option<(String, String)> = None;
         for signal in ["neutral", "harmful", "helpful", "harmful", "neutral"] {
             connection
                 .execute_raw(&format!(
                     "UPDATE feedback_events SET signal = '{signal}' WHERE id = 'fb_52000000000000000000000090'"
                 ))
                 .expect("same-count feedback update");
+            let keys = (
+                daemon_search_singleflight_key(&key_options, None, &[], None)
+                    .expect("bound workspace search witness")
+                    .key_hash,
+                daemon_pack_search_singleflight_key(&key_options, false, None)
+                    .expect("bound workspace pack witness")
+                    .key_hash,
+            );
+            if let Some(previous_keys) = &previous_keys {
+                assert_ne!(
+                    keys.0, previous_keys.0,
+                    "search uses the stored workspace ID"
+                );
+                assert_ne!(keys.1, previous_keys.1, "pack uses the stored workspace ID");
+            }
+            previous_keys = Some(keys);
             if let Some(previous) = &previous {
                 assert!(
                     !crate::core::search::PackSearchHandoff::snapshot_matches(
@@ -10062,6 +10801,1332 @@ mod tests {
         let pack_resp =
             dispatch_pack_search_with_runtime(&pack_req, &shutdown, &pools, Some(&runtime), None);
         assert!(pack_resp.error.is_none(), "{pack_resp:?}");
+    }
+
+    /// A migrated workspace store holding one memory, for the single-flight
+    /// tests (bd-d67os.9).
+    fn singleflight_search_fixture(
+        content: &str,
+    ) -> (tempfile::TempDir, PathBuf, crate::db::DbConnection, String) {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let workspace_path = fs::canonicalize(workspace.path()).expect("canonical workspace");
+        let ee_dir = workspace_path.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        let connection = crate::db::DbConnection::open_file(ee_dir.join("ee.db")).expect("open db");
+        connection.migrate().expect("migrate db");
+        let workspace_id = crate::core::workspace::stable_workspace_id(&workspace_path);
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &crate::db::CreateWorkspaceInput {
+                    path: workspace_path.display().to_string(),
+                    name: Some("singleflight".to_owned()),
+                },
+            )
+            .expect("insert workspace");
+        insert_singleflight_memory(
+            &connection,
+            &workspace_id,
+            "mem_01J00000000000000000000091",
+            content,
+        );
+        (workspace, workspace_path, connection, workspace_id)
+    }
+
+    fn insert_singleflight_memory(
+        connection: &crate::db::DbConnection,
+        workspace_id: &str,
+        memory_id: &str,
+        content: &str,
+    ) {
+        connection
+            .insert_memory(
+                memory_id,
+                &crate::db::CreateMemoryInput {
+                    workspace_id: workspace_id.to_owned(),
+                    level: "semantic".to_owned(),
+                    kind: "fact".to_owned(),
+                    content: content.to_owned(),
+                    workflow_id: None,
+                    tags: vec![],
+                    confidence: 0.9,
+                    importance: 0.8,
+                    utility: 0.7,
+                    provenance_uri: None,
+                    trust_class: "agent_validated".to_owned(),
+                    trust_subclass: None,
+                    valid_from: None,
+                    valid_to: None,
+                },
+            )
+            .expect("insert memory");
+    }
+
+    fn singleflight_search_parts(
+        workspace_path: &Path,
+        query: &str,
+        limit: u32,
+    ) -> (SearchOptions, Option<String>, Vec<TypedMemoryFieldFilter>) {
+        let (options, kind, filters, _) = DaemonSearchParams::from_value(&serde_json::json!({
+            "schema": DAEMON_SEARCH_REQUEST_SCHEMA_V2,
+            "query": query,
+            "workspacePath": workspace_path,
+            "sourceMode": "lexical_only",
+            "speed": "instant",
+            "limit": limit,
+        }))
+        .expect("search params")
+        .into_search_parts(&workspace_path.display().to_string())
+        .expect("search parts");
+        (options, kind, filters)
+    }
+
+    /// A read's results as JSON with each hit's quality-scoring
+    /// `referenceTime` removed, so that two reads can be compared. The stamp
+    /// is the request's own clock. Two uncoalesced reads a moment apart
+    /// already differ there, and a coalesced follower carries its leader's.
+    /// Pinning `as_of` instead makes the read historical, and a historical
+    /// read refuses the index-free lexical source these fixtures search
+    /// ("explicit historical/reference-time retrieval retains its indexed
+    /// view"), which is how pinning it failed every baseline with "Search
+    /// index not found". Scoring reads the clock only by the minute
+    /// (`recencyReferenceUnixMinute`), which stays in the comparison; see
+    /// [`start_clear_of_a_minute_boundary`].
+    fn results_without_reference_time<T: serde::Serialize>(results: &T) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if let Some(serde_json::Value::Object(scoring)) =
+                        object.get_mut("_ee_quality_scoring")
+                    {
+                        scoring.remove("referenceTime");
+                    }
+                    object.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let mut value = serde_json::to_value(results).expect("encode results");
+        strip(&mut value);
+        value
+    }
+
+    /// Recency is scored from the minute of the request's clock, so a
+    /// comparison whose reads straddle a minute boundary differs for a
+    /// reason that has nothing to do with coalescing. Start at least twenty
+    /// seconds before the next boundary.
+    fn start_clear_of_a_minute_boundary() {
+        use chrono::Timelike;
+        let second = chrono::Utc::now().second();
+        if second >= 40 {
+            thread::sleep(Duration::from_secs(u64::from(61 - second)));
+        }
+    }
+
+    /// bd-d67os.9: a search may be shared only by requests it would have
+    /// answered the same. The key moves with the exact query (not just its
+    /// lowercased shape), with any option and with a write to the store. A
+    /// workspace with no store to read a generation from gets no key, so its
+    /// request runs on its own.
+    #[test]
+    fn daemon_search_singleflight_key_moves_with_the_request_and_with_a_write() {
+        let (_workspace, workspace_path, connection, workspace_id) =
+            singleflight_search_fixture("Singleflight key fixture memory");
+        let key = |query: &str, limit: u32| {
+            let (options, kind, filters) = singleflight_search_parts(&workspace_path, query, limit);
+            daemon_search_singleflight_key(&options, kind.as_deref(), &filters, None)
+                .expect("an initialized store yields a key")
+                .key_hash
+        };
+        let base = key("Singleflight key", 5);
+        assert_eq!(key("Singleflight key", 5), base, "identical requests share");
+        assert_ne!(key("singleflight key", 5), base, "the exact query");
+        assert_ne!(key("Singleflight key", 6), base, "every option");
+        insert_singleflight_memory(
+            &connection,
+            &workspace_id,
+            "mem_01J00000000000000000000092",
+            "A memory written after the first key",
+        );
+        assert_ne!(key("Singleflight key", 5), base, "a write to the store");
+
+        let bare = tempfile::tempdir().expect("bare workspace");
+        let bare_path = fs::canonicalize(bare.path()).expect("canonical bare workspace");
+        let (options, kind, filters) = singleflight_search_parts(&bare_path, "Singleflight key", 5);
+        assert!(
+            daemon_search_singleflight_key(&options, kind.as_deref(), &filters, None).is_none(),
+            "no store, no key"
+        );
+    }
+
+    fn publish_singleflight_workspace_index(workspace: &Path, workspace_id: &str) {
+        let _selected = crate::core::index::install_test_hash_workspace_embedder(workspace_id);
+        let report = crate::core::index::rebuild_index(&crate::core::index::IndexRebuildOptions {
+            workspace_path: workspace.to_path_buf(),
+            database_path: None,
+            index_dir: None,
+            dry_run: false,
+        })
+        .expect("publish workspace vectors");
+        assert_eq!(
+            report.status,
+            crate::core::index::IndexRebuildStatus::Success
+        );
+    }
+
+    /// Use the same deterministic producer for publication and query admission.
+    /// The transport attestation can then vary independently in key tests.
+    fn singleflight_test_model(
+        attestation: serde_json::Value,
+    ) -> crate::core::index::CachedLocalEmbedder {
+        crate::core::index::CachedLocalEmbedder {
+            embedder: Arc::new(crate::search::HashEmbedder::default_256()),
+            attestation: serde_json::from_value(attestation).expect("test model attestation"),
+        }
+    }
+
+    #[test]
+    fn daemon_search_singleflight_requires_exact_loaded_model_for_embeddings() {
+        let (_workspace, workspace_path, _connection, workspace_id) =
+            singleflight_search_fixture("Loaded model identity belongs to each search.");
+        publish_singleflight_workspace_index(&workspace_path, &workspace_id);
+        let (mut options, kind, filters) =
+            singleflight_search_parts(&workspace_path, "loaded model identity", 5);
+        options.no_global = true;
+        options.as_of = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        let identity = serde_json::json!({
+            "backend": "neural_local",
+            "modelId": "potion-base-8m",
+            "modelHash": "blake3:private-model-identity-fixture",
+            "dimension": 256,
+        });
+        let model = singleflight_test_model(identity.clone());
+        // None is ordinary search; the other cases are pack retrieval with
+        // and without its stronger cached-local admission requirement.
+        for require_cached_local in [None, Some(false), Some(true)] {
+            let key =
+                |options: &SearchOptions,
+                 model: Option<&crate::core::index::CachedLocalEmbedder>| {
+                    match require_cached_local {
+                        Some(required) => {
+                            daemon_pack_search_singleflight_key(options, required, model)
+                        }
+                        None => daemon_search_singleflight_key(
+                            options,
+                            kind.as_deref(),
+                            &filters,
+                            model,
+                        ),
+                    }
+                };
+            options.speed = SpeedMode::Default;
+            for source_mode in [SearchSourceMode::Hybrid, SearchSourceMode::SemanticOnly] {
+                options.source_mode = source_mode;
+                assert!(
+                    key(&options, None).is_none(),
+                    "cold model preparation cannot attest the eventual retrieval backend"
+                );
+                let original = key(&options, Some(&model)).expect("loaded model witness");
+                assert_eq!(
+                    key(&options, Some(&model)).unwrap().key_hash,
+                    original.key_hash,
+                    "equal admitted model identities may share work"
+                );
+                for (field, value) in [
+                    ("backend", serde_json::json!("hash_fallback")),
+                    ("modelId", serde_json::json!("potion-base-32m")),
+                    ("modelHash", serde_json::json!("blake3:replacement-model")),
+                    ("dimension", serde_json::json!(512)),
+                ] {
+                    let mut changed = identity.clone();
+                    changed[field] = value;
+                    let changed = singleflight_test_model(changed);
+                    assert_ne!(
+                        key(&options, Some(&changed)).unwrap().key_hash,
+                        original.key_hash,
+                        "an embedding request must bind model {field}"
+                    );
+                }
+                let encoded = serde_json::to_string(&original).expect("redaction-safe key");
+                assert!(!encoded.contains("private-model-identity-fixture"));
+                assert!(!encoded.contains("potion-base-8m"));
+            }
+
+            for (speed, source_mode) in [
+                (SpeedMode::Default, SearchSourceMode::LexicalOnly),
+                (SpeedMode::Instant, SearchSourceMode::Hybrid),
+                (SpeedMode::Instant, SearchSourceMode::SemanticOnly),
+            ] {
+                options.speed = speed;
+                options.source_mode = source_mode;
+                let lexical = key(&options, None).expect("model-free execution still coalesces");
+                assert_eq!(
+                    key(&options, Some(&model)).unwrap().key_hash,
+                    lexical.key_hash,
+                    "unused model identity must not partition lexical execution"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strict_daemon_search_keys_follow_workspace_vector_republication() {
+        let (_workspace, root, connection, workspace_id) =
+            singleflight_search_fixture("Release validation needs a signed receipt.");
+        let (mut options, _, _) = singleflight_search_parts(&root, "release validation", 5);
+        options.no_global = true;
+        options.as_of = Some(chrono::Utc::now());
+        options.speed = SpeedMode::Default;
+        options.source_mode = SearchSourceMode::SemanticOnly;
+        options.strict_source_mode = true;
+        let model = singleflight_test_model(serde_json::json!({
+            "backend": "neural_local",
+            "modelId": "potion-base-8m",
+            "modelHash": "blake3:fixture-model",
+            "dimension": 256,
+        }));
+        let keys = |model: &crate::core::index::CachedLocalEmbedder| {
+            (
+                daemon_search_singleflight_key(&options, None, &[], Some(model))
+                    .map(|key| key.key_hash),
+                daemon_pack_search_singleflight_key(&options, true, Some(model))
+                    .map(|key| key.key_hash),
+            )
+        };
+        assert_eq!(keys(&model), (None, None), "no workspace publication");
+        publish_singleflight_workspace_index(&root, &workspace_id);
+        let original = keys(&model);
+        assert!(original.0.is_some() && original.1.is_some());
+        assert_eq!(original, keys(&model));
+        let generation = connection.get_workspace_generation(&workspace_id).unwrap();
+        let index = options.resolve_index_dir();
+        fs::rename(&index, root.join("displaced-index")).unwrap();
+        publish_singleflight_workspace_index(&root, &workspace_id);
+        assert_eq!(
+            connection.get_workspace_generation(&workspace_id).unwrap(),
+            generation
+        );
+        let replacement = keys(&model);
+        assert!(replacement.0.is_some() && replacement.1.is_some());
+        assert_ne!(original.0, replacement.0);
+        assert_ne!(original.1, replacement.1);
+        let incompatible = crate::core::index::CachedLocalEmbedder {
+            embedder: Arc::new(crate::search::HashEmbedder::new(
+                128,
+                frankensearch::HashAlgorithm::JLProjection { seed: 71 },
+            )),
+            attestation: model.attestation.clone(),
+        };
+        assert_eq!(
+            keys(&incompatible),
+            (None, None),
+            "a retained producer may be selected"
+        );
+        insert_singleflight_memory(
+            &connection,
+            &workspace_id,
+            "mem_01J00000000000000000000092",
+            "A deferred release note needs publication.",
+        );
+        assert_eq!(
+            keys(&model),
+            (None, None),
+            "read repair may change the result"
+        );
+    }
+
+    #[test]
+    fn overlapping_daemon_searches_with_different_models_do_not_share_results() {
+        use crate::core::singleflight::{SingleFlightGroup, SingleFlightRole};
+
+        let (_workspace, workspace_path, _connection, workspace_id) =
+            singleflight_search_fixture("Independent model executions must remain independent.");
+        publish_singleflight_workspace_index(&workspace_path, &workspace_id);
+        let (mut options, kind, filters) =
+            singleflight_search_parts(&workspace_path, "independent models", 5);
+        options.no_global = true;
+        options.as_of = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        options.speed = SpeedMode::Default;
+        options.source_mode = SearchSourceMode::Hybrid;
+        for pack_search in [false, true] {
+            let key = |model_hash: &str| {
+                let model = singleflight_test_model(serde_json::json!({
+                    "backend": "neural_local",
+                    "modelId": "potion-base-8m",
+                    "modelHash": model_hash,
+                    "dimension": 256,
+                }));
+                let selected = if pack_search {
+                    daemon_pack_search_singleflight_key(&options, false, Some(&model))
+                } else {
+                    daemon_search_singleflight_key(
+                        &options,
+                        kind.as_deref(),
+                        &filters,
+                        Some(&model),
+                    )
+                };
+                selected.expect("admitted model key")
+            };
+            let first_key = key("blake3:first-model");
+            let next_key = key("blake3:next-model");
+            let group = Arc::new(SingleFlightGroup::<&'static str>::new());
+            let first_group = Arc::clone(&group);
+            let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+            let (release_tx, release_rx) = mpsc::sync_channel(1);
+            let first = thread::spawn(move || {
+                first_group.run(&first_key, Duration::from_secs(5), || {
+                    entered_tx.send(()).map_err(|error| error.to_string())?;
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .map_err(|error| error.to_string())?;
+                    Ok("first model result")
+                })
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first model's computation is in flight");
+            // Keep the first computation alive throughout the second. If model
+            // identity is omitted, this becomes a follower timeout and retry.
+            let next = group.run(&next_key, Duration::from_millis(25), || {
+                Ok("next model result")
+            });
+            release_tx.send(()).expect("release the first computation");
+            let first = first
+                .join()
+                .expect("first model thread")
+                .expect("first run");
+            let next = next.expect("next run");
+            assert_eq!(first.value, "first model result");
+            assert_eq!(next.value, "next model result");
+            assert_eq!(first.role, SingleFlightRole::Leader);
+            assert_eq!(next.role, SingleFlightRole::Leader);
+            assert!(!first.shared && !next.shared);
+            assert!(first.degraded_codes.is_empty());
+            assert!(next.degraded_codes.is_empty());
+            assert_eq!(group.active_len().unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn daemon_search_singleflight_keys_track_complete_feedback_and_calibration() {
+        let (_workspace, workspace_path, connection, workspace_id) =
+            singleflight_search_fixture("Release checksums require verification.");
+        let (mut options, kind, filters) =
+            singleflight_search_parts(&workspace_path, "release checksums", 5);
+        options.no_global = true;
+        options.as_of = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        let keys = || {
+            (
+                daemon_search_singleflight_key(&options, kind.as_deref(), &filters, None)
+                    .expect("search witness")
+                    .key_hash,
+                daemon_pack_search_singleflight_key(&options, false, None)
+                    .expect("pack witness")
+                    .key_hash,
+            )
+        };
+        let generation = connection.total_workspace_generation().expect("generation");
+        let empty = keys();
+        assert_eq!(keys(), empty, "an unchanged empty ledger still coalesces");
+        connection
+            .insert_feedback_event(
+                "fb_01J00000000000000000000091",
+                &crate::db::CreateFeedbackEventInput {
+                    workspace_id: workspace_id.clone(),
+                    target_type: "memory".to_owned(),
+                    target_id: "mem_01J00000000000000000000091".to_owned(),
+                    signal: "neutral".to_owned(),
+                    weight: 1.0,
+                    source_type: "outcome_observed".to_owned(),
+                    source_id: None,
+                    reason: Some("PRIVATE-FEEDBACK-REASON".to_owned()),
+                    evidence_json: None,
+                    session_id: None,
+                },
+            )
+            .expect("neutral non-calibrating feedback");
+        let mut previous = keys();
+        assert_ne!(previous.0, empty.0, "feedback invalidates search");
+        assert_ne!(previous.1, empty.1, "feedback invalidates pack retrieval");
+        let append_fingerprint = connection
+            .feedback_events_fingerprint(&workspace_id)
+            .expect("append fingerprint");
+        assert!(
+            connection
+                .apply_feedback_event_at("fb_01J00000000000000000000091", "2026-11-26T12:00:00Z",)
+                .expect("apply feedback")
+        );
+        for update in [
+            None,
+            Some("UPDATE feedback_events SET signal = 'harmful'"),
+            Some(
+                "UPDATE feedback_events SET evidence_json = '{\"score\":0.8,\"groundTruthRelevance\":0.2}'",
+            ),
+        ] {
+            if let Some(update) = update {
+                connection.execute_raw(update).expect("same-count edit");
+            }
+            let changed = keys();
+            assert_ne!(changed.0, previous.0, "every row edit invalidates search");
+            assert_ne!(
+                changed.1, previous.1,
+                "every row edit invalidates pack retrieval"
+            );
+            assert_eq!(keys(), changed, "unchanged feedback still coalesces");
+            assert_eq!(
+                connection
+                    .feedback_events_fingerprint(&workspace_id)
+                    .expect("same append fingerprint"),
+                append_fingerprint
+            );
+            previous = changed;
+        }
+
+        let path = workspace_path.join(".ee/search/calibration.jsonl");
+        fs::create_dir_all(path.parent().expect("calibration parent")).expect("search dir");
+        let first = "{\"score\":0.8,\"groundTruthRelevance\":0.8}\n".repeat(24);
+        let second = "{\"score\":0.8,\"groundTruthRelevance\":0.2}\n".repeat(24);
+        assert_eq!(first.len(), second.len());
+        fs::write(&path, &first).expect("initial calibration");
+        let first_key = keys();
+        assert_ne!(
+            first_key.0, previous.0,
+            "calibration creation invalidates search"
+        );
+        assert_ne!(
+            first_key.1, previous.1,
+            "calibration creation invalidates pack"
+        );
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, second).expect("same-size replacement");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        let changed = keys();
+        assert_ne!(changed.0, first_key.0, "search binds bytes, not metadata");
+        assert_ne!(changed.1, first_key.1, "pack binds bytes, not metadata");
+        assert_eq!(
+            connection.total_workspace_generation().expect("generation"),
+            generation,
+            "none of these edits advances the old generation-only key"
+        );
+        let key =
+            daemon_search_singleflight_key(&options, kind.as_deref(), &filters, None).unwrap();
+        let encoded = serde_json::to_string(&key).unwrap();
+        assert!(!encoded.contains("PRIVATE-FEEDBACK-REASON"));
+        assert!(!encoded.contains("fb_01J00000000000000000000091"));
+    }
+
+    #[test]
+    fn daemon_search_singleflight_unavailable_witness_uses_canonical_execution() {
+        let (_workspace, workspace_path, connection, _workspace_id) =
+            singleflight_search_fixture("Release checksums require verification.");
+        let (mut options, kind, filters) =
+            singleflight_search_parts(&workspace_path, "release checksums", 5);
+        options.no_global = true;
+        start_clear_of_a_minute_boundary();
+        assert!(
+            daemon_search_singleflight_key(&options, kind.as_deref(), &filters, None).is_some()
+        );
+        // A directory is consistently unreadable as a JSONL file even when
+        // tests run as root. The canonical search reports its normal gap.
+        fs::create_dir_all(workspace_path.join(".ee/search/calibration.jsonl"))
+            .expect("unreadable calibration fixture");
+        assert!(
+            daemon_search_singleflight_key(&options, kind.as_deref(), &filters, None).is_none()
+        );
+        assert!(daemon_pack_search_singleflight_key(&options, false, None).is_none());
+        let (baseline, _) =
+            run_daemon_search(&options, kind.as_deref(), &filters, None, None, false)
+                .expect("canonical search");
+        let (fallback, codes) =
+            run_daemon_search(&options, kind.as_deref(), &filters, None, None, true)
+                .expect("uncoalesced fallback");
+        assert!(codes.is_empty());
+        assert_eq!(
+            results_without_reference_time(&fallback.report.results),
+            results_without_reference_time(&baseline.report.results)
+        );
+        assert_eq!(
+            serde_json::to_value(&fallback.report.degraded).unwrap(),
+            serde_json::to_value(&baseline.report.degraded).unwrap()
+        );
+        // Keep the unavailable-file arm separate from the ledger-read arm.
+        let (_other, other_path, other_db, _) =
+            singleflight_search_fixture("Separate feedback authority fixture");
+        let (mut other_options, _, _) = singleflight_search_parts(&other_path, "feedback", 5);
+        other_options.no_global = true;
+        other_db
+            .execute_raw("ALTER TABLE feedback_events RENAME TO withheld_feedback_events")
+            .expect("withhold ledger without deleting it");
+        assert!(other_db.total_workspace_generation().is_ok());
+        assert!(daemon_search_singleflight_key(&other_options, None, &[], None).is_none());
+        assert!(daemon_pack_search_singleflight_key(&other_options, false, None).is_none());
+        assert!(connection.total_workspace_generation().is_ok());
+    }
+
+    #[test]
+    fn daemon_search_singleflight_keys_track_global_feedback() {
+        const CHILD_MARKER: &str = "EIDETIC_TEST_DAEMON_SINGLEFLIGHT_GLOBAL_FEEDBACK";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let root = tempfile::tempdir().expect("isolated user data");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("daemon::server::tests::daemon_search_singleflight_keys_track_global_feedback")
+                .arg("--nocapture")
+                .env(CHILD_MARKER, "1")
+                .env("XDG_DATA_HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path())
+                .env("LOCALAPPDATA", root.path())
+                .output()
+                .expect("isolated global test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"));
+            return;
+        }
+        let (_workspace, workspace_path, _local, _) =
+            singleflight_search_fixture("Local release provenance");
+        let (mut options, _, _) = singleflight_search_parts(&workspace_path, "release", 5);
+        options.memory_scope = MemoryScope::Swarm;
+        options.as_of = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        let keys = |options: &SearchOptions| {
+            (
+                daemon_search_singleflight_key(options, None, &[], None)
+                    .expect("search witness")
+                    .key_hash,
+                daemon_pack_search_singleflight_key(options, false, None)
+                    .expect("pack witness")
+                    .key_hash,
+            )
+        };
+        let absent = keys(&options);
+        let mut excluded = options.clone();
+        excluded.no_global = true;
+        let excluded_keys = keys(&excluded);
+        let paths = crate::core::global_store::default_global_store_paths_from_env().unwrap();
+        assert!(
+            !paths.database_path.exists(),
+            "key reads must not create a global store"
+        );
+        let (global, workspace_id) =
+            crate::core::global_store::open_or_create_global_store(&paths).unwrap();
+        let present = keys(&options);
+        assert_ne!(present.0, absent.0, "present search authority differs");
+        assert_ne!(present.1, absent.1, "present pack authority differs");
+        let generation = global.total_workspace_generation().unwrap();
+        global
+            .insert_feedback_event(
+                "fb_01J00000000000000000000093",
+                &crate::db::CreateFeedbackEventInput {
+                    workspace_id: workspace_id.clone(),
+                    target_type: "memory".to_owned(),
+                    target_id: "mem_01J00000000000000000000093".to_owned(),
+                    signal: "neutral".to_owned(),
+                    weight: 1.0,
+                    source_type: "outcome_observed".to_owned(),
+                    source_id: None,
+                    reason: None,
+                    evidence_json: None,
+                    session_id: None,
+                },
+            )
+            .expect("global feedback");
+        let inserted = keys(&options);
+        assert_ne!(inserted.0, present.0, "global feedback invalidates search");
+        assert_ne!(inserted.1, present.1, "global feedback invalidates pack");
+        let append_fingerprint = global.feedback_events_fingerprint(&workspace_id).unwrap();
+        global
+            .execute_raw("UPDATE feedback_events SET signal = 'harmful'")
+            .expect("same-count global feedback edit");
+        let changed = keys(&options);
+        assert_ne!(changed.0, inserted.0, "global row edits invalidate search");
+        assert_ne!(changed.1, inserted.1, "global row edits invalidate pack");
+        assert_eq!(
+            global.feedback_events_fingerprint(&workspace_id).unwrap(),
+            append_fingerprint
+        );
+        assert_eq!(global.total_workspace_generation().unwrap(), generation);
+        assert_eq!(
+            keys(&excluded),
+            excluded_keys,
+            "excluded global feedback is irrelevant"
+        );
+        #[cfg(feature = "lexical-bm25")]
+        assert_global_publication_changes_daemon_keys(&options, &global, &workspace_id, &paths);
+        global
+            .execute_raw("ALTER TABLE feedback_events RENAME TO withheld_feedback_events")
+            .expect("withhold global ledger");
+        assert!(daemon_search_singleflight_key(&options, None, &[], None).is_none());
+        assert!(daemon_pack_search_singleflight_key(&options, false, None).is_none());
+        assert_eq!(keys(&excluded), excluded_keys);
+        for policy in ["include_global = false", "participate = false"] {
+            fs::write(
+                workspace_path.join(".ee/config.toml"),
+                format!("[memory]\n{policy}\n"),
+            )
+            .expect("disable global store in workspace policy");
+            assert!(daemon_search_singleflight_key(&options, None, &[], None).is_some());
+            assert!(daemon_pack_search_singleflight_key(&options, false, None).is_some());
+        }
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    fn assert_global_publication_changes_daemon_keys(
+        options: &SearchOptions,
+        global: &crate::db::DbConnection,
+        workspace_id: &str,
+        paths: &crate::core::global_store::GlobalStorePaths,
+    ) {
+        let mut request = options.clone();
+        request.speed = SpeedMode::Default;
+        request.source_mode = SearchSourceMode::Hybrid;
+        publish_singleflight_workspace_index(
+            &request.workspace_path,
+            &crate::core::workspace::stable_workspace_id(&request.workspace_path),
+        );
+        let model = singleflight_test_model(serde_json::json!({
+            "backend": "neural_local",
+            "modelId": "potion-base-8m",
+            "modelHash": "blake3:fixture-model",
+            "dimension": 256,
+        }));
+        let keys = |options: &SearchOptions| {
+            (
+                daemon_search_singleflight_key(options, None, &[], Some(&model))
+                    .map(|key| key.key_hash),
+                daemon_pack_search_singleflight_key(options, false, Some(&model))
+                    .map(|key| key.key_hash),
+            )
+        };
+        insert_singleflight_memory(
+            global,
+            workspace_id,
+            "mem_01J00000000000000000000094",
+            "A global notebook for release verification",
+        );
+        let _selected = crate::core::index::install_test_hash_workspace_embedder(workspace_id);
+        let rebuild = crate::core::index::IndexRebuildOptions {
+            workspace_path: paths.root.clone(),
+            database_path: Some(paths.database_path.clone()),
+            index_dir: Some(paths.index_dir.clone()),
+            dry_run: false,
+        };
+        let publish = || {
+            let report = crate::core::index::rebuild_index(&rebuild).expect("publish global index");
+            assert_eq!(
+                report.status,
+                crate::core::index::IndexRebuildStatus::Success
+            );
+        };
+        assert_eq!(keys(&request), (None, None), "unpublished global vectors");
+        publish();
+        let original = keys(&request);
+        assert!(original.0.is_some() && original.1.is_some());
+        assert_eq!(original, keys(&request));
+        let generation = global
+            .total_workspace_generation()
+            .expect("source generation");
+        // Keep the displaced bytes alive so the replacement cannot reuse the inode.
+        fs::rename(
+            &paths.index_dir,
+            paths.root.join("first-global-publication"),
+        )
+        .expect("displace first publication");
+        publish();
+        assert_eq!(global.total_workspace_generation().unwrap(), generation);
+        let replacement = keys(&request);
+        assert!(replacement.0.is_some() && replacement.1.is_some());
+        assert_ne!(original.0, replacement.0);
+        assert_ne!(original.1, replacement.1);
+
+        request.strict_source_mode = true;
+        assert_eq!(keys(&request), (None, None), "retained producer selection");
+        request.strict_source_mode = false;
+        fs::write(paths.index_dir.join("vector.fast.idx.wal"), b"mutable")
+            .expect("mutable-index control");
+        assert_eq!(keys(&request), (None, None));
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn daemon_quarantine_witness_covers_foreign_global_memory_in_the_same_store() {
+        const MEMORY: &str = "mem_01J00000000000000000000094";
+        const REVIEW: &str = "fq_01J00000000000000000000094";
+        const CONTENT: &str = "Copper kestrel release validation requires integration checks.";
+        let directory = tempfile::tempdir().expect("reader workspace");
+        let workspace = fs::canonicalize(directory.path()).expect("canonical reader workspace");
+        let owner = workspace.join("owner");
+        fs::create_dir_all(workspace.join(".ee")).expect("reader state directory");
+        fs::create_dir(&owner).expect("owner workspace");
+        fs::write(
+            workspace.join(".ee/config.toml"),
+            "[memory]\ninclude_global = false\n",
+        )
+        .expect("disable separate global store");
+        let database = workspace.join(".ee/ee.db");
+        let index = workspace.join(".ee/index");
+        let reader_id = crate::core::workspace::stable_workspace_id(&workspace);
+        let owner_id = crate::core::workspace::stable_workspace_id(&owner);
+        let connection =
+            crate::db::DbConnection::open_file(&database).expect("shared source store");
+        connection.migrate().expect("schema");
+        for (id, path) in [(&reader_id, &workspace), (&owner_id, &owner)] {
+            connection
+                .insert_workspace(
+                    id,
+                    &crate::db::CreateWorkspaceInput {
+                        path: path.display().to_string(),
+                        name: None,
+                    },
+                )
+                .expect("workspace binding");
+        }
+        insert_singleflight_memory(&connection, &owner_id, MEMORY, CONTENT);
+        connection
+            .add_memory_tags(MEMORY, &[crate::models::GLOBAL_MEMORY_SCOPE_TAG.to_owned()])
+            .expect("share owner memory with global scope");
+        connection.close().expect("close source writer");
+        let _embedder = crate::core::index::install_test_hash_workspace_embedder(&reader_id);
+        let rebuilt = crate::core::index::rebuild_index(&crate::core::index::IndexRebuildOptions {
+            workspace_path: workspace.clone(),
+            database_path: Some(database.clone()),
+            index_dir: Some(index.clone()),
+            dry_run: false,
+        })
+        .expect("build reader index");
+        assert_eq!(
+            rebuilt.status,
+            crate::core::index::IndexRebuildStatus::Success
+        );
+        assert_eq!(rebuilt.memories_indexed, 1);
+        let connection =
+            crate::db::DbConnection::open_file(&database).expect("shared source writer");
+        let (mut options, kind, filters) = singleflight_search_parts(&workspace, CONTENT, 5);
+        options.memory_scope = MemoryScope::Global;
+        options.no_global = true;
+        options.relevance_floor = Some(0.0);
+        options.strict_source_mode = true;
+        options.as_of = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+        let generations = (
+            connection.get_workspace_generation(&reader_id).unwrap(),
+            connection.get_workspace_generation(&owner_id).unwrap(),
+        );
+        let jobs = (
+            connection.list_search_index_jobs(&reader_id, None).unwrap(),
+            connection.list_search_index_jobs(&owner_id, None).unwrap(),
+        );
+        let metadata = fs::read(index.join("meta.json")).expect("published reader index");
+        let assert_sources_unchanged = || {
+            assert_eq!(
+                (
+                    connection.get_workspace_generation(&reader_id).unwrap(),
+                    connection.get_workspace_generation(&owner_id).unwrap(),
+                ),
+                generations,
+                "pending review is separate from indexed source generations"
+            );
+            assert_eq!(
+                (
+                    connection.list_search_index_jobs(&reader_id, None).unwrap(),
+                    connection.list_search_index_jobs(&owner_id, None).unwrap(),
+                ),
+                jobs,
+                "review-only changes must not create or consume index jobs"
+            );
+            assert_eq!(fs::read(index.join("meta.json")).unwrap(), metadata);
+            let status =
+                crate::core::index::get_index_status(&crate::core::index::IndexStatusOptions {
+                    workspace_path: workspace.clone(),
+                    database_path: Some(database.clone()),
+                    index_dir: Some(index.clone()),
+                })
+                .expect("reader index status");
+            assert_eq!(status.health, crate::core::index::IndexHealth::Ready);
+            assert_eq!(status.db_generation, generations.0);
+            assert_eq!(status.index_generation, generations.0);
+            assert!(
+                connection
+                    .list_feedback_quarantine(&reader_id, None)
+                    .unwrap()
+                    .is_empty(),
+                "the held memory belongs to a different workspace in this same store"
+            );
+        };
+        let keys = || {
+            (
+                daemon_search_singleflight_key(&options, kind.as_deref(), &filters, None)
+                    .expect("search witness")
+                    .key_hash,
+                daemon_pack_search_singleflight_key(&options, false, None)
+                    .expect("pack witness")
+                    .key_hash,
+            )
+        };
+        let retrieve = || {
+            let (handoff, codes) = run_daemon_pack_search(&options, None, None, false, true);
+            assert!(codes.is_empty(), "{codes:?}");
+            let handoff = handoff.expect("global-scope pack retrieval");
+            assert!(handoff.snapshot_matches(&options, &connection));
+            handoff
+        };
+        let searchable = || {
+            let (run, _) = run_daemon_search(&options, kind.as_deref(), &filters, None, None, true)
+                .expect("global-scope daemon search");
+            run.report.results.iter().any(|hit| hit.doc_id == MEMORY)
+        };
+        let before = retrieve();
+        assert!(before.report.results.iter().any(|hit| hit.doc_id == MEMORY));
+        assert!(
+            searchable(),
+            "the foreign owner memory is admitted before review"
+        );
+        let before_keys = keys();
+        assert_sources_unchanged();
+
+        connection
+            .insert_feedback_quarantine(
+                REVIEW,
+                &crate::db::CreateFeedbackQuarantineInput {
+                    workspace_id: owner_id.clone(),
+                    source_id: "agent:foreign-global-review".to_owned(),
+                    target_type: "memory".to_owned(),
+                    target_id: MEMORY.to_owned(),
+                    signal: "harmful".to_owned(),
+                    weight: 1.0,
+                    source_type: "outcome_observed".to_owned(),
+                    proposed_event_id: None,
+                    recorded_at: "2026-11-26T00:00:00Z".to_owned(),
+                    reason: "pending owner review".to_owned(),
+                    event_reason: None,
+                    evidence_json: None,
+                    session_id: None,
+                    raw_event_hash: format!("blake3:{}", "a".repeat(64)),
+                },
+            )
+            .expect("hold in the foreign owner's workspace");
+        let held_keys = keys();
+        assert_ne!(
+            held_keys.0, before_keys.0,
+            "search must bind the foreign owner's hold"
+        );
+        assert_ne!(
+            held_keys.1, before_keys.1,
+            "pack must bind the foreign owner's hold"
+        );
+        assert!(!before.snapshot_matches(&options, &connection));
+        let held = retrieve();
+        assert!(!held.report.results.iter().any(|hit| hit.doc_id == MEMORY));
+        assert!(
+            !searchable(),
+            "fresh search must honor the foreign owner's hold"
+        );
+        assert_sources_unchanged();
+
+        assert!(
+            connection
+                .update_feedback_quarantine_status(REVIEW, "released", Some("operator"), None)
+                .expect("release owner review")
+        );
+        let released_keys = keys();
+        assert_ne!(released_keys.0, held_keys.0, "release must refresh search");
+        assert_ne!(
+            released_keys.1, held_keys.1,
+            "release must refresh pack retrieval"
+        );
+        assert!(
+            !held.snapshot_matches(&options, &connection),
+            "the previously omitted foreign memory needs a fresh candidate set"
+        );
+        let released = retrieve();
+        assert!(
+            released
+                .report
+                .results
+                .iter()
+                .any(|hit| hit.doc_id == MEMORY)
+        );
+        assert!(
+            searchable(),
+            "fresh search must restore the released foreign memory"
+        );
+        assert_sources_unchanged();
+    }
+
+    /// bd-d67os.9: requests that share a search get what an uncoalesced
+    /// request gets, and each records its own retrieval audit, as that many
+    /// uncoalesced requests would. Whether the requests below overlap depends
+    /// on scheduling; neither property does.
+    #[test]
+    fn coalesced_daemon_searches_return_the_uncoalesced_result_and_audit_each_request() {
+        let (_workspace, workspace_path, connection, _workspace_id) =
+            singleflight_search_fixture("Daemon singleflight coalescing parity memory");
+        let (options, kind, filters) =
+            singleflight_search_parts(&workspace_path, "singleflight coalescing parity", 5);
+        start_clear_of_a_minute_boundary();
+        let executed = || {
+            connection
+                .list_audit_by_action(crate::db::audit_actions::SEARCH_EXECUTED, None)
+                .expect("audit rows")
+                .len()
+        };
+        let before = executed();
+        let (baseline, codes) =
+            run_daemon_search(&options, kind.as_deref(), &filters, None, None, false)
+                .expect("uncoalesced search");
+        assert!(codes.is_empty(), "{codes:?}");
+        assert!(
+            !baseline.report.results.is_empty(),
+            "the fixture memory must be found"
+        );
+        assert_eq!(
+            executed(),
+            before + 1,
+            "one audit for the uncoalesced search"
+        );
+        let expected = results_without_reference_time(&baseline.report.results);
+
+        const REQUESTS: usize = 4;
+        let barrier = std::sync::Barrier::new(REQUESTS);
+        let runs: Vec<_> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..REQUESTS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        run_daemon_search(&options, kind.as_deref(), &filters, None, None, true)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("search thread"))
+                .collect()
+        });
+        for run in runs {
+            let (run, _codes) = run.expect("coalesced search");
+            assert_eq!(
+                results_without_reference_time(&run.report.results),
+                expected
+            );
+            let request_totals = run
+                .performance
+                .timings()
+                .filter(|(name, _)| *name == "search::requestTotal")
+                .count();
+            assert_eq!(request_totals, 1, "each request closes one request span");
+        }
+        assert_eq!(
+            executed(),
+            before + 1 + REQUESTS,
+            "every coalesced request records its own audit"
+        );
+    }
+
+    /// bd-d67os.9: identical concurrent pack retrievals hand each request a
+    /// handoff its client accepts, holding what an uncoalesced retrieval
+    /// returns, and a pack retrieval never shares a search's key. Client
+    /// validation remains necessary if feedback changes after the daemon
+    /// captured its key: a handoff taken before the write no longer validates.
+    #[test]
+    fn coalesced_daemon_pack_searches_return_handoffs_the_client_accepts() {
+        let (_workspace, workspace_path, connection, workspace_id) =
+            singleflight_search_fixture("Release provenance requires verified checksums.");
+        fs::write(
+            workspace_path.join(".ee/config.toml"),
+            "[memory]\ninclude_global = false\n",
+        )
+        .expect("workspace-only retrieval");
+        connection
+            .insert_search_index_job(
+                "sidx_01J00000000000000000000091",
+                &crate::db::CreateSearchIndexJobInput {
+                    workspace_id: workspace_id.clone(),
+                    job_type: crate::db::SearchIndexJobType::SingleDocument,
+                    document_source: Some("memory".to_owned()),
+                    document_id: Some("mem_01J00000000000000000000091".to_owned()),
+                    documents_total: 1,
+                },
+            )
+            .expect("queued source publication");
+        let (options, _, _, _) = DaemonSearchParams::from_value(&serde_json::json!({
+            "schema": DAEMON_SEARCH_REQUEST_SCHEMA_V2,
+            "query": "release",
+            "workspacePath": workspace_path,
+            "sourceMode": "lexical_only",
+            "strictSourceMode": true,
+            "relevanceFloor": 0.0,
+            "requireCachedLocalEmbedder": false,
+        }))
+        .expect("pack params")
+        .into_search_parts(&workspace_path.display().to_string())
+        .expect("pack parts");
+        start_clear_of_a_minute_boundary();
+
+        let pack_key = |require_cached_local: bool| {
+            daemon_pack_search_singleflight_key(&options, require_cached_local, None)
+                .expect("an initialized store yields a key")
+                .key_hash
+        };
+        let search_key = daemon_search_singleflight_key(&options, None, &[], None)
+            .expect("an initialized store yields a key")
+            .key_hash;
+        assert_eq!(pack_key(false), pack_key(false), "identical requests share");
+        assert_ne!(pack_key(false), search_key, "never a search's key");
+        assert_ne!(
+            pack_key(false),
+            pack_key(true),
+            "the cached-model requirement"
+        );
+
+        let (baseline, codes) = run_daemon_pack_search(&options, None, None, false, false);
+        let baseline = baseline.expect("uncoalesced pack retrieval");
+        assert!(codes.is_empty(), "{codes:?}");
+        assert!(
+            !baseline.report.results.is_empty(),
+            "the fixture memory must be found"
+        );
+        let expected = results_without_reference_time(&baseline.report.results);
+
+        const REQUESTS: usize = 4;
+        let barrier = std::sync::Barrier::new(REQUESTS);
+        let retrievals: Vec<_> = thread::scope(|scope| {
+            let handles: Vec<_> = (0..REQUESTS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        run_daemon_pack_search(&options, None, None, false, true)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("pack thread"))
+                .collect()
+        });
+        let mut handoffs = Vec::with_capacity(REQUESTS);
+        for (handoff, _codes) in retrievals {
+            let handoff = handoff.expect("coalesced pack retrieval");
+            assert_eq!(
+                results_without_reference_time(&handoff.report.results),
+                expected
+            );
+            assert!(handoff.matches_request(&options), "names its request");
+            assert!(
+                handoff.snapshot_matches(&options, &connection),
+                "validates against the store"
+            );
+            handoffs.push(handoff);
+        }
+
+        connection
+            .insert_feedback_event(
+                "fb_01J00000000000000000000091",
+                &crate::db::CreateFeedbackEventInput {
+                    workspace_id,
+                    target_type: "memory".to_owned(),
+                    target_id: "mem_01J00000000000000000000091".to_owned(),
+                    signal: "harmful".to_owned(),
+                    weight: 1.0,
+                    source_type: "outcome_observed".to_owned(),
+                    source_id: None,
+                    reason: None,
+                    evidence_json: None,
+                    session_id: None,
+                },
+            )
+            .expect("feedback after the retrievals");
+        assert!(
+            handoffs
+                .iter()
+                .all(|handoff| !handoff.snapshot_matches(&options, &connection)),
+            "a handoff taken before a feedback write must not validate after it"
+        );
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn daemon_review_holds_invalidate_keys_and_refill_pack_handoffs() {
+        let (_workspace, workspace_path, connection, workspace_id) =
+            singleflight_search_fixture("Release provenance requires verified checksums.");
+        let memory_ids = [
+            "mem_01J00000000000000000000091",
+            "mem_01J00000000000000000000092",
+        ];
+        insert_singleflight_memory(
+            &connection,
+            &workspace_id,
+            memory_ids[1],
+            "Release provenance includes verified checksums and manifests.",
+        );
+        fs::write(
+            workspace_path.join(".ee/config.toml"),
+            "[memory]\ninclude_global = false\n",
+        )
+        .unwrap();
+        for (ordinal, memory_id) in memory_ids.iter().enumerate() {
+            connection
+                .insert_search_index_job(
+                    &format!("sidx_{:026}", ordinal + 401),
+                    &crate::db::CreateSearchIndexJobInput {
+                        workspace_id: workspace_id.clone(),
+                        job_type: crate::db::SearchIndexJobType::SingleDocument,
+                        document_source: Some("memory".to_owned()),
+                        document_id: Some((*memory_id).to_owned()),
+                        documents_total: 1,
+                    },
+                )
+                .unwrap();
+        }
+        let (mut options, _, _, _) = DaemonSearchParams::from_value(&serde_json::json!({
+            "schema": DAEMON_SEARCH_REQUEST_SCHEMA_V2,
+            "query": "release",
+            "workspacePath": workspace_path,
+            "sourceMode": "lexical_only",
+            "strictSourceMode": true,
+            "relevanceFloor": 0.0,
+            "limit": 1,
+            "requireCachedLocalEmbedder": false,
+        }))
+        .unwrap()
+        .into_search_parts(&workspace_path.display().to_string())
+        .unwrap();
+        options.no_global = true;
+        let keys = || {
+            (
+                daemon_search_singleflight_key(&options, None, &[], None)
+                    .expect("search authority")
+                    .key_hash,
+                daemon_pack_search_singleflight_key(&options, false, None)
+                    .expect("pack authority")
+                    .key_hash,
+            )
+        };
+        let retrieve = || {
+            run_daemon_pack_search(&options, None, None, false, true)
+                .0
+                .expect("complete source retrieval")
+        };
+        let baseline_keys = keys();
+        let generation = connection.total_workspace_generation().unwrap();
+        let feedback = connection
+            .feedback_events_fingerprint(&workspace_id)
+            .unwrap();
+        let mut previous = retrieve();
+        assert_eq!(previous.report.results.len(), 1);
+        let first_id = previous.report.results[0].doc_id.clone();
+        assert!(previous.snapshot_matches(&options, &connection));
+
+        for (ordinal, status) in ["rejected", "released"].into_iter().enumerate() {
+            let quarantine_id = format!("fq_{:026}", ordinal + 401);
+            connection
+                .insert_feedback_quarantine(
+                    &quarantine_id,
+                    &crate::db::CreateFeedbackQuarantineInput {
+                        workspace_id: workspace_id.clone(),
+                        source_id: "test-review-source".to_owned(),
+                        target_type: "memory".to_owned(),
+                        target_id: first_id.clone(),
+                        signal: "harmful".to_owned(),
+                        weight: 1.0,
+                        source_type: "outcome_observed".to_owned(),
+                        proposed_event_id: None,
+                        recorded_at: "2026-01-01T00:00:00Z".to_owned(),
+                        reason: "pending review fixture".to_owned(),
+                        event_reason: None,
+                        evidence_json: None,
+                        session_id: None,
+                        raw_event_hash: format!("blake3:{}", "a".repeat(64)),
+                    },
+                )
+                .unwrap();
+            let held_keys = keys();
+            assert_ne!(
+                held_keys.0, baseline_keys.0,
+                "pending hold invalidates search"
+            );
+            assert_ne!(
+                held_keys.1, baseline_keys.1,
+                "pending hold invalidates pack"
+            );
+            assert!(!previous.snapshot_matches(&options, &connection));
+            let held = retrieve();
+            assert!(held.snapshot_matches(&options, &connection));
+            assert_eq!(
+                held.report.results.len(),
+                1,
+                "refill beyond the held top hit"
+            );
+            assert_ne!(held.report.results[0].doc_id, first_id);
+            let (canonical, _) = run_daemon_search(&options, None, &[], None, None, false).unwrap();
+            assert_eq!(canonical.report.results.len(), 1);
+            assert_eq!(
+                canonical.report.results[0].doc_id,
+                held.report.results[0].doc_id
+            );
+            assert_eq!(connection.total_workspace_generation().unwrap(), generation);
+            assert_eq!(
+                connection
+                    .feedback_events_fingerprint(&workspace_id)
+                    .unwrap(),
+                feedback,
+                "quarantined feedback never entered the accepted ledger"
+            );
+
+            assert!(
+                connection
+                    .update_feedback_quarantine_status(
+                        &quarantine_id,
+                        status,
+                        Some("test-reviewer"),
+                        None,
+                    )
+                    .unwrap()
+            );
+            let restored_keys = keys();
+            assert_ne!(restored_keys.0, held_keys.0, "review invalidates search");
+            assert_ne!(restored_keys.1, held_keys.1, "review invalidates pack");
+            assert_eq!(restored_keys, baseline_keys, "no pending holds remain");
+            assert!(!held.snapshot_matches(&options, &connection));
+            previous = retrieve();
+            assert!(previous.snapshot_matches(&options, &connection));
+            assert_eq!(previous.report.results.len(), 1);
+            assert_eq!(previous.report.results[0].doc_id, first_id);
+            assert_eq!(connection.total_workspace_generation().unwrap(), generation);
+            assert_eq!(
+                connection
+                    .feedback_events_fingerprint(&workspace_id)
+                    .unwrap(),
+                feedback
+            );
+        }
+
+        // Withhold the review table on a store that only key reads have
+        // touched. The rename is DDL, and on the store above, after its
+        // searches and pack retrievals, it failed with "database is busy
+        // (snapshot conflict on pages: )" (pinned dispatch C53b at
+        // 33d4af894). The same rename after key reads alone succeeds, as in
+        // daemon_search_singleflight_keys_track_global_feedback.
+        let (_other, other_path, other_db, _) =
+            singleflight_search_fixture("Separate review authority fixture");
+        let (mut other_options, _, _) = singleflight_search_parts(&other_path, "review", 5);
+        other_options.no_global = true;
+        assert!(daemon_search_singleflight_key(&other_options, None, &[], None).is_some());
+        assert!(daemon_pack_search_singleflight_key(&other_options, false, None).is_some());
+        other_db
+            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO withheld_review_holds")
+            .unwrap();
+        assert!(daemon_search_singleflight_key(&other_options, None, &[], None).is_none());
+        assert!(daemon_pack_search_singleflight_key(&other_options, false, None).is_none());
     }
 
     #[test]
@@ -11946,7 +14011,14 @@ mod tests {
         assert!(params.options().valid_from.is_none());
         assert!(params.options().valid_to.is_none());
         let mut legacy_payload = params.to_payload();
-        for field in ["dry_run", "valid_from", "valid_to"] {
+        assert!(params.agent_name.is_none());
+        for field in [
+            "dry_run",
+            "valid_from",
+            "valid_to",
+            "agent_name",
+            "idempotency_key",
+        ] {
             legacy_payload
                 .as_object_mut()
                 .expect("payload")
@@ -11985,7 +14057,7 @@ mod tests {
 
     #[test]
     fn daemon_write_params_nullable_strings_round_trip_through_rpc_and_actor() {
-        for present in 0_u8..32 {
+        for present in 0_u8..128 {
             let expected = DaemonWriteParams {
                 workspace_path: PathBuf::from("/tmp/daemon-write-roundtrip"),
                 content: "Preserve every optional write string.".to_owned(),
@@ -11995,6 +14067,8 @@ mod tests {
                 confidence: 0.5,
                 source: (present & 2 != 0).then(|| "manual://roundtrip".to_owned()),
                 workflow_id: (present & 4 != 0).then(|| "workflow-roundtrip".to_owned()),
+                agent_name: (present & 32 != 0).then(|| "caller-roundtrip".to_owned()),
+                idempotency_key: (present & 64 != 0).then(|| "retry-roundtrip".to_owned()),
                 valid_from: (present & 8 != 0).then(|| "2020-01-01T00:00:00Z".to_owned()),
                 valid_to: (present & 16 != 0).then(|| "2120-01-01T00:00:00Z".to_owned()),
                 dry_run: false,
@@ -12007,6 +14081,8 @@ mod tests {
                 ("tags", expected.tags.as_deref()),
                 ("source", expected.source.as_deref()),
                 ("workflow_id", expected.workflow_id.as_deref()),
+                ("agent_name", expected.agent_name.as_deref()),
+                ("idempotency_key", expected.idempotency_key.as_deref()),
                 ("valid_from", expected.valid_from.as_deref()),
                 ("valid_to", expected.valid_to.as_deref()),
             ] {
@@ -12057,6 +14133,8 @@ mod tests {
             "workflow",
             "workflowId",
             "workflow_id",
+            "agentName",
+            "agent_name",
             "validFrom",
             "valid_from",
             "validTo",
@@ -12070,6 +14148,89 @@ mod tests {
                 "null must match omission for {field}"
             );
         }
+    }
+
+    #[test]
+    fn daemon_write_agent_aliases_normalize_without_falling_back_to_later_identity() {
+        for (aliases, expected) in [
+            (
+                serde_json::json!({ "agentName": "  Amber Finch  " }),
+                Some("Amber Finch"),
+            ),
+            (
+                serde_json::json!({ "agent_name": "  Cedar-Pine  " }),
+                Some("Cedar-Pine"),
+            ),
+            (
+                serde_json::json!({ "agentName": "", "agent_name": "ignored" }),
+                None,
+            ),
+            (
+                serde_json::json!({ "agentName": "  \t ", "agent_name": "ignored" }),
+                None,
+            ),
+            (
+                serde_json::json!({ "agentName": null, "agent_name": "ignored" }),
+                None,
+            ),
+            (
+                serde_json::json!({ "agentName": "Amber Finch", "agent_name": 42 }),
+                Some("Amber Finch"),
+            ),
+        ] {
+            let mut value = serde_json::json!({
+                "workspacePath": "/tmp/daemon-write-agent", "content": "Keep caller attribution.",
+            });
+            for (key, alias_value) in aliases.as_object().expect("alias object") {
+                value[key.as_str()] = alias_value.clone();
+            }
+            let params = DaemonWriteParams::from_value(&value).expect("valid caller identity");
+            assert_eq!(params.agent_name.as_deref(), expected, "{aliases}");
+            assert_eq!(
+                DaemonWriteParams::from_payload(&params.to_payload()).expect("actor identity"),
+                params
+            );
+            let mut actor_payload = params.to_payload();
+            actor_payload["agent_name"] =
+                serde_json::json!(expected.map(|name| format!("  {name}  ")));
+            assert_eq!(
+                DaemonWriteParams::from_payload(&actor_payload).expect("normalize actor identity"),
+                params
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_write_rejects_ambiguous_agent_names_before_source_mutation() {
+        let fixture = DaemonRememberReportFixture::new();
+        for name in [
+            "first; agent:second",
+            "first,second",
+            "first|second",
+            "first\nsecond",
+            "first\tsecond",
+            "first\0second",
+        ] {
+            let mut payload = fixture
+                .params("Reject ambiguous producer attribution.")
+                .to_payload();
+            payload["agent_name"] = serde_json::json!(name);
+            assert!(DaemonWriteParams::from_payload(&payload).is_err());
+            let operation = crate::core::write_owner::WriteOperation::Custom {
+                operation_type: DaemonWriteParams::ACTOR_OPERATION_TYPE.to_owned(),
+                payload: payload.clone(),
+            };
+            assert!(execute_daemon_txn_batch(&[operation]).is_err());
+            let mut request =
+                DaemonRequest::new("req-invalid-agent", TEST_AGENT_ID, METHOD_WRITE, payload);
+            request.workspace_id = Some(fixture.workspace_path.display().to_string());
+            let response = dispatch_write(&request, None);
+            assert_eq!(
+                response.error.expect("reject invalid caller").code,
+                DAEMON_WRITE_PARAMS_INVALID_CODE
+            );
+        }
+        fixture.assert_no_source_write();
     }
 
     #[test]
@@ -12142,6 +14303,10 @@ mod tests {
             ("workflow", Some("workflowId")),
             ("workflowId", Some("workflow_id")),
             ("workflow_id", None),
+            ("agentName", Some("agent_name")),
+            ("agent_name", None),
+            ("idempotencyKey", Some("idempotency_key")),
+            ("idempotency_key", None),
             ("validFrom", Some("valid_from")),
             ("valid_from", None),
             ("validTo", Some("valid_to")),
@@ -12226,7 +14391,10 @@ mod tests {
     fn daemon_write_rejects_unknown_controls_and_malformed_confidence_before_routing() {
         let fixture = DaemonRememberReportFixture::new();
         let mut invalid_fields = vec![
-            ("idempotencyKey", serde_json::json!("must-not-be-ignored")),
+            (
+                "idempotencyKeyTypo",
+                serde_json::json!("must-not-be-ignored"),
+            ),
             ("allowSecretMention", serde_json::json!(true)),
             ("dry_run_typo", serde_json::json!(true)),
         ];
@@ -12904,6 +15072,8 @@ mod tests {
                     confidence: 0.8,
                     source: Some("manual://daemon-invalid-remember-batch".to_string()),
                     workflow_id: None,
+                    agent_name: None,
+                    idempotency_key: None,
                     valid_from: None,
                     valid_to: None,
                     dry_run: false,
@@ -12951,6 +15121,8 @@ mod tests {
                 confidence: 0.8,
                 source: Some("manual://daemon-storeless-remember-batch".to_string()),
                 workflow_id: None,
+                agent_name: None,
+                idempotency_key: None,
                 valid_from: None,
                 valid_to: None,
                 dry_run: false,
@@ -12998,35 +15170,42 @@ mod tests {
             crate::core::index::install_test_hash_workspace_embedder(&workspace_id);
         initialized.close().expect("close daemon fixture database");
 
-        let remember_op = |content: &str| crate::core::write_owner::WriteOperation::Custom {
-            operation_type: DaemonWriteParams::ACTOR_OPERATION_TYPE.to_string(),
-            payload: serde_json::to_value(DaemonWriteParams {
-                workspace_path: workspace_path.clone(),
-                content: content.to_string(),
-                level: "procedural".to_string(),
-                kind: "rule".to_string(),
-                tags: Some("daemon-batch".to_string()),
-                confidence: 0.8,
-                source: Some("manual://daemon-remember-batch".to_string()),
-                workflow_id: None,
-                valid_from: None,
-                valid_to: None,
-                dry_run: false,
-                auto_link: false,
-                propose_candidates: false,
-            })
-            .expect("remember payload"),
+        let remember_op = |content: &str, agent_name: Option<&str>| {
+            crate::core::write_owner::WriteOperation::Custom {
+                operation_type: DaemonWriteParams::ACTOR_OPERATION_TYPE.to_string(),
+                payload: serde_json::to_value(DaemonWriteParams {
+                    workspace_path: workspace_path.clone(),
+                    content: content.to_string(),
+                    level: "procedural".to_string(),
+                    kind: "rule".to_string(),
+                    tags: Some("daemon-batch".to_string()),
+                    confidence: 0.8,
+                    source: Some("manual://daemon-remember-batch".to_string()),
+                    workflow_id: None,
+                    agent_name: agent_name.map(str::to_owned),
+                    idempotency_key: None,
+                    valid_from: None,
+                    valid_to: None,
+                    dry_run: false,
+                    auto_link: false,
+                    propose_candidates: false,
+                })
+                .expect("remember payload"),
+            }
         };
 
+        let callers = [Some("Amber Finch"), Some("Cedar-Pine"), None];
         let results = execute_daemon_txn_batch(&[
-            remember_op("Daemon remember batch row one."),
-            remember_op("Daemon remember batch row two."),
+            remember_op("Daemon remember batch row one.", callers[0]),
+            remember_op("Daemon remember batch row two.", callers[1]),
+            remember_op("Daemon remember batch row three.", callers[2]),
         ])
         .expect("remember batch");
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
         let memory_ids = results
             .iter()
-            .map(|result| match result {
+            .zip(callers)
+            .map(|(result, caller)| match result {
                 crate::core::write_owner::WriteResult::MemoryCommitted { memory } => {
                     assert_eq!(memory.index_status, "indexed");
                     let report = memory.report.as_ref().expect("full remember report");
@@ -13037,6 +15216,7 @@ mod tests {
                         Some(memory.index_job_id.as_str())
                     );
                     assert_eq!(report.workspace_id, workspace_id);
+                    assert_eq!(report.producer.identity.agent_name.as_deref(), caller);
                     memory.memory_id.clone()
                 }
                 other => panic!("expected successful memory result, got {other:?}"),
@@ -13045,6 +15225,7 @@ mod tests {
         for (result, expected_content) in results.into_iter().zip([
             "Daemon remember batch row one.",
             "Daemon remember batch row two.",
+            "Daemon remember batch row three.",
         ]) {
             let wire = daemon_write_result_json(result);
             assert_eq!(wire["success"], true);
@@ -13072,11 +15253,15 @@ mod tests {
 
         let connection = crate::db::DbConnection::open_file(&database_path).expect("open db");
         let mut workspace_id = None;
-        for memory_id in &memory_ids {
+        for (memory_id, caller) in memory_ids.iter().zip(callers) {
             let memory = connection
                 .get_memory(memory_id)
                 .expect("query memory")
                 .expect("memory exists");
+            assert_eq!(
+                crate::core::memory_scope::memory_producer_agent(&memory).as_deref(),
+                caller
+            );
             workspace_id = Some(memory.workspace_id);
         }
         let workspace_id = workspace_id.expect("workspace id");
@@ -13101,7 +15286,7 @@ mod tests {
                 .index_document_counts
                 .as_ref()
                 .map(|counts| counts.memories),
-            Some(2)
+            Some(3)
         );
         let search = crate::core::search::run_search_with_filters(
             &crate::core::search::SearchOptions {
@@ -13122,6 +15307,7 @@ mod tests {
                 source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
                 strict_source_mode: true,
                 memory_scope: crate::models::MemoryScope::Workspace,
+                no_global: false,
                 strict_scope: false,
             },
             None,
@@ -13137,6 +15323,460 @@ mod tests {
             actual_ids,
             memory_ids.into_iter().collect(),
             "daemon batch response IDs must be exactly searchable without a manual rebuild"
+        );
+    }
+
+    #[test]
+    fn daemon_keyed_remember_advertises_and_normalizes_the_retry_contract() {
+        let capabilities = daemon_capabilities_result(&DaemonDispatchPolicy::default());
+        assert_eq!(
+            capabilities["method_schemas"][METHOD_WRITE]["idempotency"],
+            DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1
+        );
+        let mut value = serde_json::json!({
+            "workspacePath": "/tmp/keyed-daemon-contract",
+            "content": "The explicit retry key is separate from request correlation.",
+            "idempotencyKey": "  durable-retry  ",
+            "idempotency_key": 42,
+        });
+        let params = DaemonWriteParams::from_value(&value).expect("first key alias wins");
+        assert_eq!(params.idempotency_key.as_deref(), Some("durable-retry"));
+        assert_eq!(
+            DaemonWriteParams::from_payload(&params.to_payload()).expect("actor key roundtrip"),
+            params
+        );
+        value["idempotencyKey"] = serde_json::Value::Null;
+        assert!(
+            DaemonWriteParams::from_value(&value)
+                .expect("null first alias stays absent")
+                .idempotency_key
+                .is_none()
+        );
+        for invalid in [
+            String::new(),
+            "   ".to_owned(),
+            "retry\nkey".to_owned(),
+            "k".repeat(129),
+        ] {
+            value["idempotencyKey"] = serde_json::json!(invalid);
+            assert!(DaemonWriteParams::from_value(&value).is_err());
+        }
+    }
+
+    #[test]
+    fn daemon_keyed_remember_returns_original_receipt_without_repeating_source_writes() {
+        let fixture = DaemonRememberReportFixture::new();
+        let content = "A lost daemon acknowledgement must not duplicate this memory.";
+        let mut params = fixture.params(content);
+        params.agent_name = Some("socket-caller".to_owned());
+        params.idempotency_key = Some("durable-daemon-retry".to_owned());
+        let mut request = DaemonRequest::new(
+            "first-correlation",
+            "transport-agent",
+            METHOD_WRITE,
+            params.to_payload(),
+        );
+        request.workspace_id = Some(fixture.workspace_path.display().to_string());
+        let first = dispatch_write(&request, None)
+            .result
+            .expect("created acknowledgement");
+        fixture.assert_committed(&first, content);
+        assert_eq!(
+            first["idempotencySchema"],
+            DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1
+        );
+        assert_eq!(first["idempotencyKey"], "durable-daemon-retry");
+        assert_eq!(first["outcome"], "created");
+        assert_eq!(first["dryRun"], false);
+        assert_eq!(
+            first["remember"]["schema"],
+            crate::models::RESPONSE_SCHEMA_V2
+        );
+        assert_eq!(
+            first["remember"]["data"]["producer"]["identity"]["agentName"],
+            "socket-caller"
+        );
+        let memory_id = first["entityId"]
+            .as_str()
+            .expect("created memory")
+            .to_owned();
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect first commit");
+        let before = connection
+            .logical_table_digests()
+            .expect("source after first commit");
+        let audit_bytes =
+            fs::read(fixture.workspace_path.join(".ee/audit.jsonl")).expect("first audit append");
+        request.request_id = "new-correlation-for-the-same-key".to_owned();
+        let replay = dispatch_write(&request, None)
+            .result
+            .expect("replay acknowledgement");
+        assert_eq!(replay["success"], true);
+        assert_eq!(replay["outcome"], "already_recorded");
+        assert_eq!(replay["persisted"], false);
+        assert_eq!(replay["entityId"], memory_id);
+        assert_eq!(replay["workspaceId"], fixture.workspace_id);
+        assert_eq!(
+            replay["workspacePath"],
+            fixture.workspace_path.display().to_string()
+        );
+        assert!(replay["indexJobId"].is_null());
+        assert_eq!(replay["remember"]["data"]["status"], "already_recorded");
+        assert_eq!(replay["remember"]["data"]["memoryId"], memory_id);
+        assert_eq!(
+            replay["remember"]["data"]["idempotencyKey"],
+            "durable-daemon-retry"
+        );
+        assert_eq!(replay["remember"]["data"]["persisted"], false);
+        assert_eq!(
+            connection.logical_table_digests().expect("replay source"),
+            before
+        );
+        assert_eq!(
+            fs::read(fixture.workspace_path.join(".ee/audit.jsonl")).expect("audit after replay"),
+            audit_bytes
+        );
+
+        params.content = "Different content must not consume the old retry identity.".to_owned();
+        request.params = params.to_payload();
+        let conflict = dispatch_write(&request, None)
+            .result
+            .expect("conflict result");
+        assert_eq!(conflict["success"], false);
+        assert_eq!(
+            conflict["error"]["code"],
+            crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE
+        );
+        assert_eq!(
+            connection.logical_table_digests().expect("conflict source"),
+            before
+        );
+    }
+
+    #[test]
+    fn daemon_keyed_preview_preserves_receipts_and_queued_publication() {
+        let fixture = DaemonRememberReportFixture::new();
+        let mut params = fixture.params("A keyed preview reserves no memory or retry receipt.");
+        params.idempotency_key = Some("daemon-preview-key".to_owned());
+        params.dry_run = true;
+        let preview = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        assert_eq!(preview["success"], true);
+        assert_eq!(preview["outcome"], "created");
+        assert_eq!(preview["persisted"], false);
+        assert_eq!(preview["dryRun"], true);
+        assert!(preview["indexJobId"].is_null());
+        assert_eq!(preview["indexStatus"], "dry_run_not_queued");
+        fixture.assert_no_source_write();
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect preview");
+        assert!(
+            connection
+                .get_remember_idempotency_key(&fixture.workspace_id, "daemon-preview-key")
+                .expect("preview receipt lookup")
+                .is_none()
+        );
+        params.dry_run = false;
+        let created = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        fixture.assert_committed(&created, &params.content);
+        let before = connection.logical_table_digests().expect("created state");
+        params.dry_run = true;
+        let replay = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        assert_eq!(replay["outcome"], "already_recorded");
+        assert_eq!(replay["entityId"], created["entityId"]);
+        assert_eq!(replay["persisted"], false);
+        assert_eq!(replay["dryRun"], true);
+        assert!(replay["indexJobId"].is_null());
+        assert_eq!(replay["indexStatus"], "not_applicable");
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .expect("replay preview state"),
+            before
+        );
+    }
+
+    #[test]
+    fn daemon_keyed_retry_recovers_a_receipt_after_post_commit_audit_failure() {
+        let fixture = DaemonRememberReportFixture::new();
+        fs::create_dir(fixture.workspace_path.join(".ee/audit.jsonl"))
+            .expect("block optional audit file append");
+        let mut params = fixture.params("The durable source survives an audit stream failure.");
+        params.idempotency_key = Some("audit-stream-retry".to_owned());
+        let failed = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        assert_eq!(failed["success"], false);
+        assert!(
+            failed.get("persisted").is_none(),
+            "an error must not deny a possible commit"
+        );
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect committed receipt");
+        let receipt = connection
+            .get_remember_idempotency_key(&fixture.workspace_id, "audit-stream-retry")
+            .expect("receipt query")
+            .expect("the source and receipt committed before the audit append");
+        let memories = connection
+            .list_memories(&fixture.workspace_id, None, true)
+            .expect("committed source");
+        let audits = connection
+            .list_audit_entries(Some(&fixture.workspace_id), None)
+            .expect("committed audit");
+        assert_eq!(memories.len(), 1);
+        assert_eq!(memories[0].id, receipt.memory_id);
+        let generation = connection
+            .get_workspace_generation(&fixture.workspace_id)
+            .expect("committed generation");
+        let replay = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        assert_eq!(replay["success"], true);
+        assert_eq!(replay["outcome"], "already_recorded");
+        assert_eq!(replay["entityId"], receipt.memory_id);
+        assert_eq!(replay["persisted"], false);
+        assert_eq!(
+            connection
+                .list_memories(&fixture.workspace_id, None, true)
+                .expect("replayed source"),
+            memories
+        );
+        assert_eq!(
+            connection
+                .list_audit_entries(Some(&fixture.workspace_id), None)
+                .expect("replayed audit"),
+            audits
+        );
+        assert_eq!(
+            connection
+                .get_workspace_generation(&fixture.workspace_id)
+                .expect("replayed generation"),
+            generation
+        );
+        assert_eq!(
+            connection
+                .list_search_index_jobs(&fixture.workspace_id, None)
+                .expect("one publication")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn daemon_keyed_child_preview_cannot_replay_an_ancestor_receipt() {
+        let fixture = DaemonRememberReportFixture::new();
+        let mut params =
+            fixture.params("A receipt belongs only to its explicitly addressed store.");
+        params.idempotency_key = Some("ancestor-only-key".to_owned());
+        let parent = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        fixture.assert_committed(&parent, &params.content);
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect ancestor");
+        let before = connection.logical_table_digests().expect("ancestor source");
+        let child = fixture.workspace_path.join("uninitialized-child");
+        fs::create_dir(&child).expect("child directory without a store");
+        params.workspace_path = child.clone();
+        params.dry_run = true;
+        let preview = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        assert_eq!(preview["success"], true);
+        assert_eq!(preview["outcome"], "created");
+        assert_eq!(preview["dryRun"], true);
+        assert_eq!(preview["persisted"], false);
+        assert_eq!(preview["workspacePath"], child.display().to_string());
+        assert_ne!(preview["workspaceId"], parent["workspaceId"]);
+        assert_ne!(preview["entityId"], parent["entityId"]);
+        assert_eq!(
+            preview["remember"]["data"]["database_path"],
+            child.join(".ee/ee.db").display().to_string()
+        );
+        assert!(!child.join(".ee").exists());
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .expect("unchanged ancestor"),
+            before
+        );
+    }
+
+    #[test]
+    fn daemon_keyed_remember_preserves_compact_acknowledgements_and_store_admission() {
+        use crate::core::memory::RememberOutcome;
+        use crate::core::write_owner::WriteResult;
+        let fixture = DaemonRememberReportFixture::new();
+        let mut params =
+            fixture.params("An oversized optional report cannot hide a committed key.");
+        params.idempotency_key = Some("compact-keyed-receipt".to_owned());
+        let WriteResult::MemoryRemembered { mut memory } = execute_keyed_daemon_remember(&params)
+        else {
+            panic!("expected controlled remember acknowledgement");
+        };
+        let RememberOutcome::Created(report) = &mut memory.outcome else {
+            panic!("first key must create");
+        };
+        report.content = "r".repeat(crate::daemon::DAEMON_RESPONSE_MAX_BYTES);
+        let memory_id = memory.memory_id.clone();
+        let mut request = DaemonRequest::new(
+            "compact-keyed",
+            "transport",
+            METHOD_WRITE,
+            params.to_payload(),
+        );
+        request.workspace_id = Some(fixture.workspace_path.display().to_string());
+        let response = daemon_write_response(&request, WriteResult::MemoryRemembered { memory });
+        assert!(daemon_response_fits(
+            &response,
+            crate::daemon::DAEMON_RESPONSE_MAX_BYTES
+        ));
+        let result = response.result.expect("compact acknowledgement");
+        assert_eq!(result["success"], true);
+        assert_eq!(result["persisted"], true);
+        assert_eq!(result["outcome"], "created");
+        assert_eq!(result["idempotencyKey"], "compact-keyed-receipt");
+        assert_eq!(result["entityId"], memory_id);
+        assert_eq!(result["workspaceId"], fixture.workspace_id);
+        assert_eq!(result["reportStatus"], "unavailable");
+        assert!(result["remember"].is_null());
+        assert!(result["rememberHuman"].is_null());
+        assert!(
+            result["indexJobId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+        );
+
+        let absent = fixture.workspace_path.join("never-initialized");
+        params.workspace_path = absent.clone();
+        params.idempotency_key = Some("missing-store-key".to_owned());
+        let rejected = execute_keyed_daemon_remember(&params);
+        assert!(matches!(
+            rejected,
+            WriteResult::Failed {
+                error: crate::models::DomainError::WorkspaceStoreMissing { .. }
+            }
+        ));
+        assert!(
+            !absent.exists(),
+            "the daemon must not create an addressed store"
+        );
+    }
+
+    #[test]
+    fn daemon_keyed_boundaries_preserve_mixed_batch_successes_and_failures() {
+        use crate::core::write_owner::{WriteOperation, WriteResult};
+        let fixture = DaemonRememberReportFixture::new();
+        let mut original =
+            fixture.params("The original keyed memory is a durable feedback target.");
+        original.idempotency_key = Some("mixed-original-key".to_owned());
+        let initial = daemon_write_result_json(execute_keyed_daemon_remember(&original));
+        let target_id = initial["entityId"]
+            .as_str()
+            .expect("original memory")
+            .to_owned();
+        let operation = |params: &DaemonWriteParams| WriteOperation::Custom {
+            operation_type: DaemonWriteParams::ACTOR_OPERATION_TYPE.to_owned(),
+            payload: params.to_payload(),
+        };
+        let mut conflict = original.clone();
+        conflict.content =
+            "This different content conflicts with the existing retry key.".to_owned();
+        let mut fresh = fixture.params("A later independent keyed memory still commits.");
+        fresh.idempotency_key = Some("mixed-next-key".to_owned());
+        let journal_id = crate::core::journal::generate_journal_entry_id();
+        let journal = WriteOperation::Custom {
+            operation_type: DaemonJournalParams::ACTOR_OPERATION_TYPE.to_owned(),
+            payload: serde_json::to_value(DaemonJournalParams {
+                workspace_path: fixture.workspace_path.clone(),
+                workspace_id: fixture.workspace_id.clone(),
+                entry_id: Some(journal_id.clone()),
+                agent_name: Some("mixed-caller".to_owned()),
+                session_key: None,
+                kind: "note".to_owned(),
+                source: "manual".to_owned(),
+                body: "Journal success precedes a conflicting keyed request.".to_owned(),
+                structured: None,
+                redaction_report: "{}".to_owned(),
+                instruction_risk: "none".to_owned(),
+            })
+            .expect("journal payload"),
+        };
+        let mut feedback_uuid = uuid::Uuid::now_v7().simple().to_string();
+        feedback_uuid.truncate(26);
+        let feedback_id = format!("fb_{feedback_uuid}");
+        let outcome = WriteOperation::Custom {
+            operation_type: DaemonOutcomeParams::ACTOR_OPERATION_TYPE.to_owned(),
+            payload: serde_json::to_value(DaemonOutcomeParams {
+                workspace_path: fixture.workspace_path.clone(),
+                event_id: feedback_id.clone(),
+                workspace_id: fixture.workspace_id.clone(),
+                target_type: "memory".to_owned(),
+                target_id: target_id.clone(),
+                signal: "helpful".to_owned(),
+                weight: 1.0,
+                source_type: "outcome_observed".to_owned(),
+                source_id: Some("mixed-caller".to_owned()),
+                reason: Some("Feedback succeeds after the keyed conflict.".to_owned()),
+                evidence_json: None,
+                session_id: None,
+                actor: Some("mixed-caller".to_owned()),
+                audit_id: crate::db::generate_audit_id(),
+                details: None,
+            })
+            .expect("outcome payload"),
+        };
+        let operations = [
+            journal,
+            operation(&conflict),
+            outcome,
+            operation(&original),
+            operation(&fresh),
+        ];
+        assert!(!batch_is_daemon_txn_coalescible(&operations));
+        assert!(batch_is_daemon_txn_coalescible(&[
+            fixture.operation("An unkeyed write stays coalescible.")
+        ]));
+        let results = execute_daemon_write_batch(&operations)
+            .expect("an independent keyed failure must not fail already-committed neighbors");
+        assert_eq!(results.len(), operations.len());
+        assert_eq!(
+            results
+                .iter()
+                .map(WriteResult::is_success)
+                .collect::<Vec<_>>(),
+            [true, false, true, true, true]
+        );
+        assert_eq!(results[0].entity_id(), Some(journal_id.as_str()));
+        assert_eq!(results[2].entity_id(), Some(feedback_id.as_str()));
+        assert_eq!(results[3].entity_id(), Some(target_id.as_str()));
+        let replay = daemon_write_result_json(results[3].clone());
+        assert_eq!(replay["outcome"], "already_recorded");
+        assert_eq!(replay["persisted"], false);
+        let fresh = daemon_write_result_json(results[4].clone());
+        assert_eq!(fresh["outcome"], "created");
+        assert_eq!(fresh["persisted"], true);
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect mixed outcomes");
+        assert_eq!(
+            connection
+                .list_memories(&fixture.workspace_id, None, true)
+                .expect("mixed memories")
+                .len(),
+            2
+        );
+        let journals = connection
+            .list_journal_entries(
+                &fixture.workspace_id,
+                &crate::db::JournalEntryListFilter {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .expect("mixed journals");
+        assert_eq!(journals.len(), 1);
+        assert!(
+            connection
+                .get_feedback_event(&feedback_id)
+                .expect("mixed feedback")
+                .is_some()
+        );
+        assert!(
+            connection
+                .get_remember_idempotency_key(&fixture.workspace_id, "mixed-next-key")
+                .expect("later receipt")
+                .is_some()
         );
     }
 
@@ -13192,6 +15832,8 @@ mod tests {
                 confidence: 0.73,
                 source: Some("manual://daemon-report".to_owned()),
                 workflow_id: None,
+                agent_name: None,
+                idempotency_key: None,
                 valid_from: None,
                 valid_to: None,
                 dry_run: false,
@@ -13205,6 +15847,62 @@ mod tests {
                 operation_type: DaemonWriteParams::ACTOR_OPERATION_TYPE.to_owned(),
                 payload: self.params(content).to_payload(),
             }
+        }
+
+        fn operation_for_agent(
+            &self,
+            content: &str,
+            agent: Option<&str>,
+        ) -> crate::core::write_owner::WriteOperation {
+            let mut params = self.params(content);
+            params.agent_name = agent.map(str::to_owned);
+            crate::core::write_owner::WriteOperation::Custom {
+                operation_type: DaemonWriteParams::ACTOR_OPERATION_TYPE.to_owned(),
+                payload: params.to_payload(),
+            }
+        }
+
+        fn seed_recent_memories(
+            &self,
+            content: &str,
+            agent: Option<&str>,
+            count: u32,
+        ) -> Vec<String> {
+            let connection = crate::db::DbConnection::open_file(&self.database_path)
+                .expect("seed write-immune window");
+            connection
+                .with_transaction(|| {
+                    let mut ids = Vec::new();
+                    for _ in 0..count {
+                        let id = crate::models::MemoryId::now().to_string();
+                        connection.insert_memory(
+                            &id,
+                            &crate::db::CreateMemoryInput {
+                                workspace_id: self.workspace_id.clone(),
+                                level: "semantic".to_owned(),
+                                kind: "fact".to_owned(),
+                                content: content.to_owned(),
+                                workflow_id: None,
+                                confidence: 0.73,
+                                utility: 0.5,
+                                importance: 0.5,
+                                provenance_uri: Some("manual://daemon-report".to_owned()),
+                                trust_class: "human_explicit".to_owned(),
+                                trust_subclass:
+                                    crate::core::memory_scope::remember_trust_subclass_for_agent(
+                                        "ee remember",
+                                        agent,
+                                    ),
+                                tags: Vec::new(),
+                                valid_from: None,
+                                valid_to: None,
+                            },
+                        )?;
+                        ids.push(id);
+                    }
+                    Ok(ids)
+                })
+                .expect("commit source window")
         }
 
         fn assert_no_source_write(&self) {
@@ -13268,6 +15966,377 @@ mod tests {
                 1,
                 "reporting must never repeat the committed source write"
             );
+        }
+    }
+
+    #[test]
+    fn daemon_remember_quarantines_floods_within_and_across_batches_without_pooling_callers() {
+        let fixture = DaemonRememberReportFixture::new();
+        let content = "Retry the quasar upload step only after checking the release receipt.";
+        let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
+        fs::write(
+            fixture.workspace_path.join(".ee/config.toml"),
+            "[feedback]\nwrite_immune_source_whitelist = [\"trusted-importer\"]\n",
+        )
+        .expect("write source whitelist");
+        fixture.seed_recent_memories(content, Some("flood-agent"), minimum - 2);
+        fixture.seed_recent_memories(content, Some("trusted-importer"), minimum - 1);
+        fixture.seed_recent_memories(content, None, minimum - 1);
+
+        let callers = [
+            Some("flood-agent"),
+            Some("flood-agent-extra"),
+            Some("trusted-importer"),
+            None,
+            Some("flood-agent"),
+        ];
+        let operations = callers
+            .iter()
+            .map(|agent| fixture.operation_for_agent(content, *agent))
+            .collect::<Vec<_>>();
+        let results = execute_daemon_txn_batch(&operations).expect("coalesced remembers");
+        let mut held_id = None;
+        let mut allowed_ids = Vec::new();
+        for (index, result) in results.iter().enumerate() {
+            let crate::core::write_owner::WriteResult::MemoryCommitted { memory } = result else {
+                panic!("expected committed memory, got {result:?}");
+            };
+            let report = memory.report.as_ref().expect("full remember report");
+            assert_eq!(
+                report.producer.identity.agent_name.as_deref(),
+                callers[index]
+            );
+            if index == callers.len() - 1 {
+                let hold = report
+                    .write_immune_hold
+                    .as_ref()
+                    .expect("twentieth source write held");
+                assert_eq!(hold.source_id, "flood-agent");
+                assert_eq!(hold.reason_codes, ["near_duplicate_ratio_exceeded"]);
+                held_id = Some(memory.memory_id.clone());
+                let wire = daemon_write_result_json(result.clone());
+                assert_eq!(wire["success"], true);
+                assert_eq!(wire["persisted"], true);
+                assert_eq!(
+                    wire["remember"]["data"]["write_immune_hold"]["quarantine_id"],
+                    hold.quarantine_id
+                );
+                assert!(
+                    wire["degraded"]
+                        .as_array()
+                        .expect("degraded array")
+                        .iter()
+                        .any(|item| {
+                            item["code"] == crate::core::memory::REMEMBER_WRITE_IMMUNE_HELD_CODE
+                        })
+                );
+            } else {
+                assert!(
+                    report.write_immune_hold.is_none(),
+                    "unexpected hold for {callers:?}"
+                );
+                allowed_ids.push(memory.memory_id.clone());
+            }
+        }
+        let held_id = held_id.expect("held memory ID");
+        // A fresh dispatcher invocation must use persisted observations, not
+        // just the writes retained by the preceding actor batch.
+        let next =
+            execute_daemon_txn_batch(&[fixture.operation_for_agent(content, Some("flood-agent"))])
+                .expect("next source write");
+        let crate::core::write_owner::WriteResult::MemoryCommitted { memory } = &next[0] else {
+            panic!("expected committed memory");
+        };
+        assert!(
+            memory
+                .report
+                .as_ref()
+                .expect("next report")
+                .write_immune_hold
+                .is_some()
+        );
+        let next_held_id = memory.memory_id.clone();
+
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect held writes");
+        let holds = connection
+            .list_feedback_quarantine(&fixture.workspace_id, Some("pending"))
+            .expect("durable holds");
+        assert_eq!(holds.len(), 2);
+        for id in [&held_id, &next_held_id] {
+            assert!(
+                holds
+                    .iter()
+                    .any(|hold| hold.target_type == "memory" && &hold.target_id == id)
+            );
+            assert!(connection.get_memory(id).expect("stored memory").is_some());
+            assert!(
+                connection
+                    .list_feedback_events_for_target("memory", id)
+                    .expect("feedback")
+                    .is_empty()
+            );
+        }
+        drop(connection);
+        let search = crate::core::search::run_search_with_filters(
+            &crate::core::search::SearchOptions {
+                workspace_path: fixture.workspace_path.clone(),
+                database_path: Some(fixture.database_path.clone()),
+                index_dir: None,
+                query: "quasar upload receipt".to_owned(),
+                limit: 100,
+                speed: crate::search::SpeedMode::Instant,
+                explain: false,
+                as_of: None,
+                include_tombstoned: false,
+                include_expired: false,
+                include_future: false,
+                include_stale: false,
+                relevance_floor: Some(0.0),
+                dedup_mode: crate::core::search::SearchDedupMode::DocId,
+                source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
+                strict_source_mode: true,
+                memory_scope: crate::models::MemoryScope::Workspace,
+                no_global: true,
+                strict_scope: false,
+            },
+            None,
+            &[],
+        )
+        .expect("search after daemon quarantine");
+        let retrieved = search
+            .results
+            .iter()
+            .map(|hit| hit.doc_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(!retrieved.contains(held_id.as_str()));
+        assert!(!retrieved.contains(next_held_id.as_str()));
+        for id in &allowed_ids {
+            assert!(
+                retrieved.contains(id.as_str()),
+                "allowed caller memory must stay searchable"
+            );
+        }
+    }
+
+    #[test]
+    fn daemon_coalescing_keeps_the_configured_per_source_write_ceiling() {
+        let fixture = DaemonRememberReportFixture::new();
+        let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
+        let content = "Capture the release receipt before starting the next upload.";
+        fs::write(
+            fixture.workspace_path.join(".ee/config.toml"),
+            format!("[feedback]\nwrite_immune_writes_per_hour = {minimum}\nwrite_immune_near_duplicate_ratio = 1.0\n"),
+        )
+        .expect("write source rate ceiling");
+        fixture.seed_recent_memories(content, Some("busy-agent"), minimum - 1);
+        let results = execute_daemon_txn_batch(&[
+            fixture.operation_for_agent(content, Some("busy-agent")),
+            fixture.operation_for_agent(content, Some("busy-agent")),
+        ])
+        .expect("coalesced individual remembers");
+        for (index, result) in results.iter().enumerate() {
+            let crate::core::write_owner::WriteResult::MemoryCommitted { memory } = result else {
+                panic!("expected committed memory, got {result:?}");
+            };
+            let hold = &memory
+                .report
+                .as_ref()
+                .expect("remember report")
+                .write_immune_hold;
+            if index == 0 {
+                assert!(hold.is_none(), "the configured ceiling is inclusive");
+            } else {
+                assert_eq!(
+                    hold.as_ref().expect("rate hold").reason_codes,
+                    ["writes_per_window_exceeded"],
+                    "internal group commit must not acquire the explicit bulk-capture exemption"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn daemon_remember_quarantine_rolls_back_with_a_failing_batch_peer() {
+        let fixture = DaemonRememberReportFixture::new();
+        let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
+        let content = "Retry the upload only after validating the release receipt.";
+        let prior = fixture.seed_recent_memories(content, Some("flood-agent"), minimum - 1);
+        let invalid_outcome = crate::core::write_owner::WriteOperation::Custom {
+            operation_type: DaemonOutcomeParams::ACTOR_OPERATION_TYPE.to_owned(),
+            payload: serde_json::to_value(DaemonOutcomeParams {
+                workspace_path: fixture.workspace_path.clone(),
+                event_id: "bad-feedback-id".to_owned(),
+                workspace_id: fixture.workspace_id.clone(),
+                target_type: "memory".to_owned(),
+                target_id: prior[0].clone(),
+                signal: "helpful".to_owned(),
+                weight: 1.0,
+                source_type: "outcome_observed".to_owned(),
+                source_id: Some("reviewer".to_owned()),
+                reason: Some("force rollback after the held memory".to_owned()),
+                evidence_json: None,
+                session_id: None,
+                actor: Some("reviewer".to_owned()),
+                audit_id: crate::db::generate_audit_id(),
+                details: None,
+            })
+            .expect("invalid outcome payload"),
+        };
+        let error = execute_daemon_txn_batch(&[
+            fixture.operation_for_agent(content, Some("flood-agent")),
+            invalid_outcome,
+        ])
+        .expect_err("later invalid feedback must roll back the batch");
+        assert!(error.message().contains("daemon transaction batch failed"));
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect rollback");
+        assert_eq!(
+            connection
+                .list_memories(&fixture.workspace_id, None, true)
+                .expect("memories")
+                .len(),
+            prior.len()
+        );
+        assert!(
+            connection
+                .list_feedback_quarantine(&fixture.workspace_id, None)
+                .expect("quarantine")
+                .is_empty()
+        );
+        assert!(
+            connection
+                .list_audit_entries(Some(&fixture.workspace_id), None)
+                .expect("audits")
+                .is_empty()
+        );
+        assert!(
+            connection
+                .list_search_index_jobs(&fixture.workspace_id, None)
+                .expect("jobs")
+                .is_empty()
+        );
+        drop(connection);
+        let next =
+            execute_daemon_txn_batch(&[fixture.operation_for_agent(content, Some("flood-agent"))])
+                .expect("failed batch releases its lease");
+        let crate::core::write_owner::WriteResult::MemoryCommitted { memory } = &next[0] else {
+            panic!("expected committed memory");
+        };
+        assert!(
+            memory
+                .report
+                .as_ref()
+                .expect("next report")
+                .write_immune_hold
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn daemon_remember_keeps_two_callers_and_anonymous_preview_storage_and_scope_separate() {
+        use crate::core::memory_scope::{MemoryScopeContext, memory_producer_agent};
+
+        let fixture = DaemonRememberReportFixture::new();
+        // Identical content must retain each producer even when remember's
+        // near-duplicate path finds a previously committed caller's memory.
+        let content = "Preserve each caller when several agents remember the same fact.";
+        let callers = [Some("Amber Finch"), Some("Cedar-Pine"), None];
+        let mut memory_ids = Vec::new();
+        for (ordinal, caller) in callers.into_iter().enumerate() {
+            let mut payload = fixture.params(content).to_payload();
+            payload["agentName"] = serde_json::json!(caller.map(|name| format!("  {name}  ")));
+            payload["dryRun"] = serde_json::json!(true);
+            let mut request = DaemonRequest::new(
+                format!("req-agent-{ordinal}"),
+                TEST_AGENT_ID,
+                METHOD_WRITE,
+                payload,
+            );
+            request.workspace_id = Some(fixture.workspace_path.display().to_string());
+            let preview = dispatch_write(&request, None);
+            assert!(preview.error.is_none(), "{preview:?}");
+            assert_eq!(
+                preview.agent_id, TEST_AGENT_ID,
+                "transport identity stays separate"
+            );
+            let preview = preview.result.expect("preview result");
+            assert_eq!(preview["success"], true, "{preview}");
+            assert_eq!(preview["persisted"], false);
+            let producer = &preview["remember"]["data"]["producer"];
+            assert_eq!(producer["identity"]["agentName"], serde_json::json!(caller));
+            assert_eq!(
+                producer["identity"]["status"],
+                if caller.is_some() {
+                    "known"
+                } else {
+                    "unobserved"
+                }
+            );
+            if ordinal == 0 {
+                fixture.assert_no_source_write();
+            }
+
+            request.params["dryRun"] = serde_json::json!(false);
+            let response = dispatch_write(&request, None);
+            assert!(response.error.is_none(), "{response:?}");
+            assert_eq!(response.agent_id, TEST_AGENT_ID);
+            let result = response.result.expect("committed result");
+            assert_eq!(result["success"], true, "{result}");
+            assert_eq!(result["persisted"], true);
+            assert_eq!(result["reportStatus"], "complete");
+            assert_eq!(&result["remember"]["data"]["producer"], producer);
+            memory_ids.push(result["entityId"].as_str().expect("memory ID").to_owned());
+        }
+
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect caller attribution");
+        let memories = connection
+            .list_memories(&fixture.workspace_id, None, false)
+            .expect("memories");
+        assert_eq!(
+            memories.len(),
+            callers.len(),
+            "each caller retains its source write"
+        );
+        let audits = connection
+            .list_audit_entries(Some(&fixture.workspace_id), None)
+            .expect("audit rows");
+        for (memory_id, caller) in memory_ids.iter().zip(callers) {
+            let stored = memories
+                .iter()
+                .find(|memory| &memory.id == memory_id)
+                .expect("caller memory");
+            assert_eq!(stored.content, content);
+            assert_eq!(stored.trust_class, "human_explicit");
+            assert_eq!(memory_producer_agent(stored).as_deref(), caller);
+            let audit = audits
+                .iter()
+                .find(|audit| {
+                    audit.target_id.as_deref() == Some(memory_id.as_str())
+                        && audit.action == crate::db::audit_actions::MEMORY_CREATE
+                })
+                .expect("memory-create audit");
+            let details: serde_json::Value =
+                serde_json::from_str(audit.details.as_deref().expect("audit details"))
+                    .expect("audit JSON");
+            assert_eq!(
+                details["trustSubclass"],
+                serde_json::json!(stored.trust_subclass)
+            );
+            for reader in callers {
+                let scope = MemoryScopeContext {
+                    scope: crate::models::MemoryScope::SelfOnly,
+                    strict_scope: true,
+                    current_agent: reader.map(str::to_owned),
+                    team_members: std::collections::BTreeSet::new(),
+                    team_roster_read_error: None,
+                };
+                assert_eq!(
+                    scope.memory_in_scope(stored),
+                    caller.is_some() && caller == reader
+                );
+            }
         }
     }
 

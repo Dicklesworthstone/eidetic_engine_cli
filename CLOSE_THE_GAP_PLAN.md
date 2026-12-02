@@ -825,9 +825,22 @@ task-episode recovery only; the broader four recovery rows remain open.
 
 #### D. Restore mandated dependency boundaries (`.4`, `.15`, `.18`)
 
-- [ ] Replace pack-path local personalized PageRank with the required
+- [x] Replace pack-path local personalized PageRank with the required
   FrankenNetworkX projection/API or obtain an explicit upstream capability;
   preserve deterministic ordering and cancellation semantics.
+  - 2026-11-26 (`.82`): 86bc5b8e0 replaced the local ACL kernel with
+    `fnx_algorithms::personalized_pagerank`, run under `run_with_budget`. In
+    330b7a9a3 the context rerank, Pack DNA `pprNeighbors` and the
+    suggest-links signal all use it, and `graph_ppr_upstream_unavailable`
+    is retired. fb0cd3525 makes the rerank work on the read-only connection
+    `ee context` opens. Without it, every real pack lost the rerank to a
+    refused cache write. Verified on the pinned lane at fb0cd3525:
+    - lib 520/520;
+    - `ppr_context_pack` green;
+    - integration_a_d 20/20.
+
+    The parity check against networkx.pagerank has not run there: the
+    workers have no networkx (bd-networkx-missing-on-lane-tb5o0).
 - [x] Remove the public custom BM25 production surface once all real callers use
   Frankensearch; retain only legitimate differential test code if still useful.
 - [x] Replace global-store token-overlap/substr ranking with a rebuildable
@@ -845,6 +858,7 @@ task-episode recovery only; the broader four recovery rows remain open.
   ranking, retain non-PPR Pack DNA signals, emit one typed
   `graph_ppr_upstream_unavailable` degradation, and catalog the code. Focused
   runtime verification is still blocked by local source-staging disk pressure.
+  Superseded 2026-11-26: PPR runs through fnx again (first item above).
 - [ ] Pin and expose one coherent dependency/version identity across manifest,
   lock, runtime status, proof capsule, and release artifacts.
   - [x] Align the Frankensearch index-manifest/runtime constant with the
@@ -4561,3 +4575,113 @@ failures.
   with multilingual token parity and bit-identical vectors.
 - [ ] Run `.89` and the full `.76` candidate capsule under DSR after their
   remaining prerequisites earn execution verdicts.
+
+### 23.8 Authenticated memory provenance recovery — 2026-11-23
+
+Implemented the provenance-history gap identified in §23.6 for `.88`.
+Trust-history v2 now carries the original chain, version, verification status,
+timestamp, and note for every exported memory, including tombstones and old
+revisions. Recovery restores all five columns atomically and compares them
+against an immutable authenticated expectation at both publication fences.
+Missing, duplicate, foreign, and substituted carrier rows are rejected. A
+positive verification state cannot survive changes to the committed fields,
+and recovery never generates a replacement commitment.
+
+Redacted exports omit commitments to withheld fields and sanitize verification
+notes and malformed timestamp text. This prevents the original digest from
+becoming a guessing oracle for private content. Historical negative states
+remain visible. Existing signed v1 archives retain their exact authentication
+encoding; legacy archives without provenance restore null commitments with an
+explicit warning in previews and real restores. Emergency unsigned memory
+exports still work when keys are unavailable, without publishing an authority
+carrier; durable trust decisions still require source keys.
+
+Added regression coverage for repeated backup/restore and actual reverification,
+all five source states, tombstoned and superseded rows, redaction, legacy MAC
+compatibility, missing legacy history, and count-preserving corruption at both
+publication fences. These Rust tests remain unexecuted in this environment.
+Whitespace, migration registry, degraded-code classification, repair-actionability,
+and generated-fixture documentation checks passed. The remote verification
+wrapper refused source admission before Cargo ran because all seven dependency
+repositories were unavailable; no Rust compiler, formatter, or RCH worker was
+available locally. This implementation does not close `.88` or establish its
+remaining evolved-recovery, scale, and release-stage acceptance.
+
+Public `backup verify` and restore previews now enforce the same provenance
+admission boundary before any destination writes. They authenticate each
+trust-history chunk, validate its scope and complete chunk population, and
+compare the exact carrier identities with the importer's canonical memory
+identities from manifest-bound primary bytes. An authenticated manifest and
+the right row count cannot conceal a substituted or incomplete carrier.
+Reads remain bounded and parse the same buffers whose hashes were checked.
+
+Real recovery reuses that immutable primary projection after checking the
+copied records, avoiding an additional full-corpus parse. A changed source
+key window falls back to preparing against the freshly admitted keys, retaining
+the existing native-trust cap when records-footer authentication is unavailable.
+Added public verification, preview, and real-restore rejection controls for
+malformed populations, scope/version/status changes, missing chunks, unsigned
+carriers, and stale family signatures, plus redacted-ID and legacy positives.
+These tests are also unexecuted here; the pinned verification attempt timed out
+during dependency materialization before Cargo or a remote worker ran.
+
+### 23.9 Atomic imports and current authority checks — 2026-11-23
+
+This implementation pass read the comprehensive plan and active Beads before
+prioritizing data integrity, usable recovery, and the remaining structured
+hook audit gap. It adds source fixes and regression coverage; it does not
+supply the executable evidence needed to close the acceptance Beads.
+
+- **Atomic playbook import.** Preview and apply now validate the same complete
+  candidate plan. Apply checks duplicates against the entire destination
+  population, including rules beyond the first 1,000-row display page, and
+  commits the workspace registration, rules, tags, audits, and durable index
+  jobs in one writer-fenced transaction. A later storage error leaves no
+  committed prefix. The existing index publisher runs once after the batch
+  commits; publication failures remain visible in JSON, human output, and
+  per-rule decisions while durable jobs remain retryable. Tests cover
+  invalid later input, a real later primary-key failure, missing workspace
+  registration, large-store deduplication, immediate search, duplicate-only
+  retries, and a real publication refusal. No throughput claim is made.
+- **Quarantine release revalidates current admission** (`43e0f811`).
+  Release checks native ownership and live evidence/session admission after
+  winning the pending review claim, inside the same transaction as accepted
+  feedback and learning. Refusal rolls back the claim and all effects.
+  Preview shares validation; rejection and accepted-receipt replay remain
+  available. A matching typed learning envelope preserves external experiment
+  support but cannot override the ownership of an existing native candidate.
+  Regressions cover withdrawn evidence, content and workspace drift,
+  invalidation at the claim boundary, and receipt replay.
+- **Redacted native rules require fresh review** (`e22c5ace`, supporting
+  `.88`). Newly captured backups turn changed live instructions or scope
+  into authenticated unprotected drafts, cap trust without raising lower
+  classes, and clear prior positive validation authority. Negative history,
+  applied feedback markers, source links, tags, and identities remain.
+  Unchanged and retired states stay intact. Five tests cover the trust and
+  lifecycle matrix, scope-only changes, truncation, two recovery generations,
+  and a late attempt to restore validated/protected authority. Older archives
+  lack enough authenticated information to retroclassify prior redaction.
+- **Machine-readable hook counts** (`505de530`, supporting `.80`).
+  Harness-install v2 reports managed, legacy, total and extra EE commands per
+  event, plus aggregate duplicate counts. Malformed or unreadable settings
+  report unavailable counts, while confirmed absence reports zero. Custom
+  hook ownership stays intact. The registry, schema, agent recipes, docs,
+  golden contract and shell schema assertions use v2; the v1 schema remains
+  as historical documentation.
+
+Independent source/API reviews and whitespace checks passed. Hook schema
+metaschema validation, relative-reference resolution, count-contract controls,
+registry/reference consistency and shell syntax checks passed. The degraded
+catalog was regenerated from 630 fixtures and its fingerprints checked.
+Rust compilation, formatting, behavioral tests and E2E execution remain
+unrun: Cargo, rustfmt, RCH and DSR are unavailable, and the workspace also
+experienced full storage and transport interruptions. No Actions workload
+was invoked and no behavioral Bead was closed.
+
+The next executable checks are the new `core::rule::tests::playbook_import_`
+and `core::outcome::tests::quarantine_release_rechecks_` controls,
+`core::backup::history_recovery_tests::rule_redaction_recovery`, existing
+backup compatibility tests, and `harness_hook_install_audit`. The full
+`.80` release audit, `.88` evolved mixed-family recovery/scale/retention,
+`.75` exact-source suite, and `.79` paired daemon measurement still require
+their recorded execution evidence before `.89` and `.76` qualification.

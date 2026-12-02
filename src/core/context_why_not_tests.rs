@@ -33,6 +33,7 @@ fn options(workspace: &Path) -> ContextPackOptions {
         relevance_floor: Some(0.0),
         redaction_level: RedactionLevel::Minimal,
         memory_scope: MemoryScope::Swarm,
+        no_global: false,
         strict_scope: false,
         ppr_weight: None,
         changed_symbols: Vec::new(),
@@ -47,6 +48,36 @@ fn options(workspace: &Path) -> ContextPackOptions {
         baseline_write: None,
         no_lod: true,
     }
+}
+
+/// The report `pack` builds when the search index is missing, for `options`' query and modes.
+/// The why-not probe reads only its hits, so the remaining search options need not match a pack.
+fn missing_index_report(options: &ContextPackOptions) -> crate::core::search::SearchReport {
+    let search = crate::core::search::SearchOptions {
+        no_global: options.no_global,
+        workspace_path: options.workspace_path.clone(),
+        database_path: options.database_path.clone(),
+        index_dir: options.index_dir.clone(),
+        query: options.query.clone(),
+        limit: 20,
+        speed: options.speed,
+        explain: false,
+        as_of: options.as_of,
+        include_tombstoned: options.include_tombstoned,
+        include_expired: options.include_expired,
+        include_future: options.include_future,
+        include_stale: options.include_stale,
+        relevance_floor: options.relevance_floor,
+        dedup_mode: crate::core::search::SearchDedupMode::DocId,
+        source_mode: options.source_mode,
+        strict_source_mode: options.strict_source_mode,
+        memory_scope: options.memory_scope,
+        strict_scope: options.strict_scope,
+    };
+    missing_index_search_report(
+        &search,
+        runtime_profile_for_workspace(&options.workspace_path),
+    )
 }
 
 fn memory(seed: u128, relevance: f32) -> TestResult<PackCandidate> {
@@ -134,6 +165,38 @@ fn memory_why_not_observes_native_displacement_instead_of_rerunning_memory_selec
     assert!(json.get("memoryId").is_some());
     assert!(json.get("entity").is_none());
     assert!(!json.to_string().contains(&candidate.content));
+    Ok(())
+}
+
+#[test]
+fn memory_why_not_uses_the_selection_weight_captured_before_config_changes() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let opts = options(directory.path());
+    let request = ContextRequest::new(ContextRequestInput::for_query(&opts.query))?;
+    let candidate = memory(0x110, 0.8)?;
+    let probe = WhyNotSelectionProbe::new(PackEntityRef::Memory(candidate.memory_id));
+    probe.observe_mmr_relevance_weight(1.0);
+    probe.observe_memories(std::slice::from_ref(&candidate), OmissionCause::Filter);
+    let draft = crate::pack::assemble_draft_with_profile_and_options(
+        request.profile,
+        request.query.clone(),
+        request.budget,
+        vec![candidate],
+        PackAssemblyOptions {
+            mmr_relevance_weight: 1.0,
+            lod_budget_shares: None,
+            ..PackAssemblyOptions::default()
+        },
+    )?;
+    std::fs::create_dir_all(directory.path().join(".ee"))?;
+    std::fs::write(
+        directory.path().join(".ee/config.toml"),
+        "[pack]\nmmr_lambda = 0.0\n",
+    )?;
+    let response = ContextResponse::new(request, draft, Vec::new())?;
+    let report = memory_report(&opts, response, probe.into_observation())?;
+    assert!(report.selected);
+    assert!((report.scores.target_composite - 0.8).abs() < 0.000_01);
     Ok(())
 }
 
@@ -571,11 +634,7 @@ fn why_not_foreign_native_targets_retain_only_identity_and_scope_reason() -> Tes
     let mut options = fixture.options.clone();
     options.workspace_path = other.path().canonicalize()?;
     let request = context_request_from_options(&options)?;
-    let search = missing_index_search_report(
-        &options.query,
-        20,
-        runtime_profile_for_workspace(&options.workspace_path),
-    );
+    let search = missing_index_report(&options);
     for target in [
         PackEntityRef::Rule(rule),
         PackEntityRef::EvidenceSpan(evidence),
@@ -644,11 +703,7 @@ fn why_not_query_exclusions_have_authoritative_filter_reasons_before_candidate_a
                 options.query = query.to_owned();
                 options.as_of = Some(Utc::now() + chrono::Duration::minutes(1));
                 let request = context_request_from_options(&options)?;
-                let mut search = missing_index_search_report(
-                    query,
-                    20,
-                    runtime_profile_for_workspace(&options.workspace_path),
-                );
+                let mut search = missing_index_report(&options);
                 if retrieved {
                     let mut hit = admission_probe_hit(target.id_string());
                     hit.metadata =
@@ -687,13 +742,17 @@ fn why_not_query_exclusions_have_authoritative_filter_reasons_before_candidate_a
                 assert_eq!(report["primaryReason"], "excluded_by_filter");
                 assert_eq!(report["reasonSource"], "authoritative");
                 assert_eq!(report["retrievalStageReached"], "candidate_filter");
-                assert!(
-                    report["reasonCodes"]
-                        .as_array()
-                        .ok_or("missing filter reason codes")?
-                        .iter()
-                        .any(|code| code == "context_filtered_results")
-                );
+                // Only the native v2 report has `reasonCodes`. The v1 memory report
+                // (`pack::WhyNotSelectedReport`) carries the reason in the fields above.
+                if !memory_v1 {
+                    assert!(
+                        report["reasonCodes"]
+                            .as_array()
+                            .ok_or("missing filter reason codes")?
+                            .iter()
+                            .any(|code| code == "context_filtered_results")
+                    );
+                }
                 let hints = report["counterfactualHints"]
                     .as_array()
                     .ok_or("missing filter hints")?;
@@ -761,11 +820,7 @@ fn why_not_missing_global_memories_keep_canonical_cross_workspace_admission() ->
             let mut options = fixture.options.clone();
             options.memory_scope = scope;
             let request = context_request_from_options(&options)?;
-            let search = missing_index_search_report(
-                &options.query,
-                20,
-                runtime_profile_for_workspace(&options.workspace_path),
-            );
+            let search = missing_index_report(&options);
             let probe = WhyNotSelectionProbe::new(PackEntityRef::Memory(id));
             probe.initialize(
                 &fixture.db,

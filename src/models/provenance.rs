@@ -6,7 +6,7 @@
 //! and must be both round-trippable through JSON and stable across
 //! tool versions.
 //!
-//! Thirty-three schemes are recognised in v1:
+//! Thirty-five schemes are recognised in v1:
 //!
 //! | Scheme            | Body shape                                          |
 //! |-------------------|-----------------------------------------------------|
@@ -15,6 +15,8 @@
 //! | `ee-mem://`       | A full [`MemoryId`] string (`mem_<26-char>`)        |
 //! | `https://` `http://` | Any RFC-3986 absolute URL with an authority    |
 //! | `agent-mail://`   | `<thread-id>` plus optional `/<message-id>`         |
+//! | `ee://`           | A native ee entity with no variant of its own, e.g. `rule/<rule-id>` |
+//! | `jsonl-import://` | Source agent (or `unknown`) of an `ee import jsonl` record |
 //! | `manual://`       | Opaque human/agent note source                      |
 //! | `bench-run://`    | Opaque benchmark-run identifier                     |
 //! | `git-sha://`      | Opaque commit/revision identifier                   |
@@ -48,12 +50,28 @@ use std::str::FromStr;
 
 use super::id::{MemoryId, ParseIdError};
 
-const ACCEPTED_PROVENANCE_SCHEMES: &str = "cass-session, file, ee-mem, http, https, agent-mail, manual, bench-run, git-sha, flamegraph, ee-reflect, journal, sec-filing, earnings-call, analyst-note, case, pacer, westlaw, ga4, mixpanel, campaign, interview, linear, notion, cve, mitre, incident, pubmed, guideline, emr, crm, salesforce, gong";
+/// Schemes that `from_str` dispatches to a variant of their own. Every other
+/// accepted scheme is in `REGISTERED_EXTERNAL_SCHEMES`. The unknown-scheme
+/// error lists both, read from these lists rather than from a copied string,
+/// which had fallen behind by `ee` and `jsonl-import`.
+const NATIVE_PROVENANCE_SCHEMES: &[&str] = &[
+    "cass-session",
+    "file",
+    "ee-mem",
+    "http",
+    "https",
+    "agent-mail",
+];
 
 const REGISTERED_EXTERNAL_SCHEMES: &[&str] = &[
     // Native ee entity references without a dedicated variant, such as a
     // procedural rule packed under its own identity: `ee://rule/<rule-id>`.
     "ee",
+    // Origin marker `ee import jsonl` writes for a record that carries no
+    // provenance: `jsonl-import://<source agent or "unknown">`. ee must be
+    // able to read back what it writes, or every pack holding such a memory
+    // reports `context_invalid_provenance`.
+    "jsonl-import",
     "manual",
     "bench-run",
     "git-sha",
@@ -553,7 +571,13 @@ impl fmt::Display for ProvenanceUriError {
             ),
             Self::UnknownScheme { input, scheme } => write!(
                 formatter,
-                "unknown provenance scheme `{scheme}` in `{input}`; expected one of {ACCEPTED_PROVENANCE_SCHEMES}"
+                "unknown provenance scheme `{scheme}` in `{input}`; expected one of {}",
+                NATIVE_PROVENANCE_SCHEMES
+                    .iter()
+                    .chain(REGISTERED_EXTERNAL_SCHEMES)
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
             Self::EmptyBody { input, scheme } => write!(
                 formatter,
@@ -606,7 +630,7 @@ mod tests {
     use std::str::FromStr;
 
     use super::super::id::MemoryId;
-    use super::{LineSpan, ProvenanceUri, ProvenanceUriError};
+    use super::{LineSpan, ProvenanceUri, ProvenanceUriError, REGISTERED_EXTERNAL_SCHEMES};
 
     fn must_parse(input: &str) -> ProvenanceUri {
         match ProvenanceUri::from_str(input) {
@@ -877,6 +901,28 @@ mod tests {
         }
     }
 
+    /// `ee import jsonl` writes `jsonl-import://<source agent>` for a record
+    /// with no provenance (`core::jsonl_import`). Before the scheme was
+    /// registered, every such memory failed to parse here, so each pack that
+    /// held one reported `context_invalid_provenance`.
+    #[test]
+    fn import_origin_markers_ee_writes_round_trip() {
+        for (input, agent) in [
+            ("jsonl-import://unknown", "unknown"),
+            ("jsonl-import://ExternalAgent", "ExternalAgent"),
+        ] {
+            let parsed = must_parse(input);
+            assert_eq!(
+                parsed,
+                ProvenanceUri::External {
+                    scheme: "jsonl-import".to_owned(),
+                    body: agent.to_owned(),
+                }
+            );
+            assert_eq!(parsed.to_string(), input);
+        }
+    }
+
     #[test]
     fn readme_domain_external_schemes_round_trip() {
         for input in [
@@ -980,6 +1026,29 @@ mod tests {
         match err {
             ProvenanceUriError::UnknownScheme { scheme, .. } => assert_eq!(scheme, "gopher"),
             other => panic!("wrong variant: {other:?}"),
+        }
+    }
+
+    /// The unknown-scheme error names only schemes `from_str` dispatches, and
+    /// it includes the two the copied list it replaced had dropped.
+    #[test]
+    fn unknown_scheme_error_lists_only_dispatched_schemes() {
+        let message = must_fail("gopher://example.com/path").to_string();
+        let listed: Vec<&str> = match message.rsplit_once("expected one of ") {
+            Some((_, list)) => list.split(", ").collect(),
+            None => panic!("message names no accepted schemes: {message}"),
+        };
+        for scheme in ["ee", "jsonl-import", "cass-session", "journal"] {
+            assert!(listed.contains(&scheme), "`{scheme}` missing: {message}");
+        }
+        for scheme in listed {
+            assert!(
+                !matches!(
+                    ProvenanceUri::from_str(&format!("{scheme}://")),
+                    Err(ProvenanceUriError::UnknownScheme { .. })
+                ),
+                "`{scheme}` is listed as accepted but from_str does not dispatch it"
+            );
         }
     }
 
@@ -1142,6 +1211,44 @@ mod tests {
             must_parse("salesforce://opportunity/006").scheme(),
             "salesforce"
         );
+    }
+
+    /// Invariant 4 of fuzz/fuzz_targets/provenance_uri.rs, executed here
+    /// because nothing runs the fuzz target: for every accepted scheme,
+    /// `scheme()` names the scheme the URI renders with. The external half
+    /// iterates the parser's own registry, so a scheme added there is covered
+    /// without editing this test.
+    #[test]
+    fn scheme_accessor_prefixes_the_rendered_uri_for_every_accepted_scheme() {
+        let mut inputs = vec![
+            "cass-session://abc#L40-50".to_owned(),
+            "file:///x#L7-7".to_owned(),
+            format!("ee-mem://{}", MemoryId::from_uuid(uuid_with_seed(9))),
+            "http://example.com/".to_owned(),
+            "https://example.com/".to_owned(),
+            "agent-mail://br-123/msg-42".to_owned(),
+            "journal://jrn_018ff8dc-3d85-7cc0-a6fd-a2d479e6d401".to_owned(),
+        ];
+        // `journal` is registered but dispatched to its own parser, which
+        // requires a v7 journal id, so it is covered by the line above.
+        inputs.extend(
+            REGISTERED_EXTERNAL_SCHEMES
+                .iter()
+                .filter(|scheme| **scheme != "journal")
+                .map(|scheme| format!("{scheme}://fixture-body")),
+        );
+        for input in inputs {
+            let parsed = must_parse(&input);
+            let rendered = parsed.to_string();
+            let scheme = parsed.scheme();
+            assert!(
+                !scheme.is_empty()
+                    && rendered
+                        .strip_prefix(scheme)
+                        .is_some_and(|rest| rest.starts_with("://")),
+                "scheme `{scheme}` does not prefix `{rendered}` (input `{input}`)"
+            );
+        }
     }
 
     fn uuid_with_seed(seed: u8) -> uuid::Uuid {

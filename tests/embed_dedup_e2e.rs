@@ -60,8 +60,13 @@ where
 fn run_ee(workspace: &Path, args: &[&str], env: DedupEnv<'_>) -> Result<TimedOutput, String> {
     let started = Instant::now();
     let mut command = crate::isolated_ee::isolated_ee_command(&workspace.join(".ee-iso"))?;
+    // Name the workspace rather than relying on discovery from the cwd: when the
+    // temp dir sits inside another workspace (an rch worker roots it under the
+    // checkout), the walk-up found that checkout's `.ee` and `init` targeted it.
     command
         .current_dir(workspace)
+        .arg("--workspace")
+        .arg(workspace)
         .args(args)
         .env_remove("EE_WORKSPACE")
         .env_remove("EE_WORKSPACE_REGISTRY")
@@ -89,10 +94,15 @@ fn run_ee(workspace: &Path, args: &[&str], env: DedupEnv<'_>) -> Result<TimedOut
 }
 
 fn assert_success(timed: &TimedOutput, context: &str) -> TestResult {
+    // Carry the child's output: a bare exit code (e.g. 2, Configuration) names no cause.
     ensure_equal(
         &timed.output.status.code(),
         &Some(EXIT_SUCCESS),
-        &format!("{context} exit code"),
+        &format!(
+            "{context} exit code (stdout: {}; stderr: {})",
+            String::from_utf8_lossy(&timed.output.stdout).trim(),
+            String::from_utf8_lossy(&timed.output.stderr).trim()
+        ),
     )?;
     ensure(
         String::from_utf8_lossy(&timed.output.stderr)

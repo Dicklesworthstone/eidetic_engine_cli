@@ -99,6 +99,8 @@ pub enum EnvVar {
     DaemonEnableEcho,
     /// `EE_DAEMON_MAX_INFLIGHT`
     DaemonMaxInflight,
+    /// `EE_DAEMON_SEARCH_SINGLEFLIGHT`
+    DaemonSearchSingleflight,
     /// `EE_DAEMON_SEARCH_TIMEOUT_MS`
     DaemonSearchTimeoutMs,
     /// `EE_DAEMON_WARM`
@@ -359,6 +361,7 @@ impl EnvVar {
             Self::CurationDerivedPreviewLimit,
             Self::DaemonEnableEcho,
             Self::DaemonMaxInflight,
+            Self::DaemonSearchSingleflight,
             Self::DaemonSearchTimeoutMs,
             Self::DaemonWarm,
             Self::DatabasePath,
@@ -501,6 +504,7 @@ impl EnvVar {
             Self::CurationDerivedPreviewLimit => "EE_CURATION_DERIVED_PREVIEW_LIMIT",
             Self::DaemonEnableEcho => "EE_DAEMON_ENABLE_ECHO",
             Self::DaemonMaxInflight => "EE_DAEMON_MAX_INFLIGHT",
+            Self::DaemonSearchSingleflight => "EE_DAEMON_SEARCH_SINGLEFLIGHT",
             Self::DaemonSearchTimeoutMs => "EE_DAEMON_SEARCH_TIMEOUT_MS",
             Self::DaemonWarm => "EE_DAEMON_WARM",
             Self::DatabasePath => "EE_DATABASE_PATH",
@@ -684,13 +688,22 @@ impl EnvVar {
             Self::DaemonMaxInflight => {
                 "Override the cap on in-flight `ee daemon` worker threads; saturated accepts emit `daemon_overloaded`."
             }
+            Self::DaemonSearchSingleflight => {
+                "Set to `on` to let `ee daemon` run one search for identical concurrent search requests."
+            }
             Self::DaemonSearchTimeoutMs => {
                 "Override the bounded deadline `ee search --use-daemon` gives the daemon before falling back to in-process search."
             }
             Self::DaemonWarm => {
                 "Set to `off` to stop a workspace-bound `ee daemon` from warming its search stack at startup."
             }
-            Self::DatabasePath => "Override the configured storage database path.",
+            // Not "Override the ... path": the key it sets is unread, and `ee capabilities` lists
+            // this text as what the variable controls (bd-env-store-override-advertised-not-read-p6iqy).
+            // TOON quotes a string holding a comma, colon, quote, backslash, bracket or brace
+            // (tru is_safe_unquoted), which would change the capabilities golden's shape.
+            Self::DatabasePath => {
+                "Set `storage.database_path` in config. Workspace commands do not read that key yet; they open `--database` or the workspace `.ee/ee.db`. `ee insights` reads this variable directly."
+            }
             Self::DemoEvidenceRoot => "Override the demo evidence storage root.",
             Self::DiagForceCapabilityGap => {
                 "Force selected capability probes to report build-gap diagnostics."
@@ -793,7 +806,10 @@ impl EnvVar {
             }
             Self::HarmfulPerSourcePerHour => "Override the harmful feedback rate limit per source.",
             Self::HookMode => "Use hook-oriented machine output defaults.",
-            Self::IndexDir => "Override the configured search index directory.",
+            // Same as DatabasePath: `storage.index_dir` is only displayed by `ee config show`.
+            Self::IndexDir => {
+                "Set `storage.index_dir` in config. No command reads that key yet; pass `--index-dir` to choose the search index directory."
+            }
             Self::IndexPublishLockRetryAttempts => {
                 "Override index publish advisory-lock retry attempts."
             }
@@ -1034,6 +1050,7 @@ impl EnvVar {
             Self::McpMaxRequestBytes => Some("16777216"),
             Self::DaemonEnableEcho => Some("false"),
             Self::DaemonMaxInflight => Some("32"),
+            Self::DaemonSearchSingleflight => Some("false"),
             Self::DaemonSearchTimeoutMs => Some("5000"),
             Self::DaemonWarm => Some("on"),
             Self::DisableAdaptive => Some("false"),
@@ -1077,7 +1094,8 @@ impl EnvVar {
             | Self::Workspace
             | Self::WorkspaceRegistry => "paths",
             Self::DaemonEnableEcho | Self::DiagForceCapabilityGap => "diagnostics",
-            Self::DaemonSearchTimeoutMs
+            Self::DaemonSearchSingleflight
+            | Self::DaemonSearchTimeoutMs
             | Self::DaemonWarm
             | Self::NearbyStoreScanBudgetMs
             | Self::ExplanationBudgetMs => "performance",

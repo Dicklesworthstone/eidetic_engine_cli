@@ -507,6 +507,7 @@ mod workflow_tests {
                 session_id: Some(session.id),
                 index_job_id: None,
                 status: ImportSessionStatus::Skipped,
+                recall_deferred: false,
                 spans_imported: 0,
                 message_count: Some(1),
                 missing_metadata: Vec::new(),

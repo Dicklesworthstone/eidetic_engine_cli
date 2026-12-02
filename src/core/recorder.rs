@@ -28,11 +28,7 @@ pub const RECORDER_TAIL_SCHEMA_V1: &str = "ee.recorder.tail.v1";
 /// Schema for recorder tail follow event (JSONL).
 pub const RECORDER_TAIL_FOLLOW_EVENT_SCHEMA_V1: &str = "ee.recorder.tail_follow_event.v1";
 
-/// Schema for recorder import dry-run plans.
-pub const RECORDER_IMPORT_PLAN_SCHEMA_V1: &str = "ee.recorder.import_plan.v1";
-
-/// Schema for recorder import execution results.
-pub const RECORDER_IMPORT_RESULT_SCHEMA_V1: &str = "ee.recorder.import_result.v1";
+pub use crate::models::{RECORDER_IMPORT_PLAN_SCHEMA_V1, RECORDER_IMPORT_RESULT_SCHEMA_V1};
 
 /// Schema for recorder events list response.
 pub const RECORDER_EVENTS_LIST_SCHEMA_V1: &str = "ee.recorder.events_list.v1";
@@ -116,7 +112,7 @@ impl RecorderStartReport {
             out.push_str(&format!("Workspace: {workspace}\n"));
         }
         out.push_str(&format!("Started:  {}\n", self.started_at));
-        out.push_str("\nNext:\n  ee recorder event <run-id> --type tool_call\n");
+        out.push_str("\nNext:\n  ee recorder event <run-id> --event-type tool_call\n");
         out
     }
 }
@@ -492,7 +488,7 @@ fn recorder_source_path_boundary(c: char) -> bool {
 // Import Recording Plan
 // ============================================================================
 
-/// Options for planning a dry-run recorder import.
+/// Options for planning or executing a recorder import.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecorderImportOptions {
     /// Source connector family.
@@ -617,7 +613,7 @@ impl RecorderImportPlanReport {
             ],
             "events": self.events.iter().map(|event| json!({
                 "action": event.action,
-                "sourceSpanId": event.source_span_id,
+                "sourceSpanId": redact_recorder_source_ref(&event.source_span_id),
                 "sourceLineStart": event.source_line_start,
                 "sourceLineEnd": event.source_line_end,
                 "eventId": event.event_id,
@@ -664,6 +660,7 @@ pub enum RecorderImportErrorCode {
     InvalidSourceType,
     InvalidSourceShape,
     PayloadTooLarge,
+    Conflict,
     DatabaseError,
 }
 
@@ -676,6 +673,7 @@ impl RecorderImportErrorCode {
             Self::InvalidSourceType => "recorder_import_invalid_source_type",
             Self::InvalidSourceShape => "recorder_import_invalid_source_shape",
             Self::PayloadTooLarge => "recorder_import_payload_too_large",
+            Self::Conflict => "recorder_import_conflict",
             Self::DatabaseError => "recorder_import_database_error",
         }
     }
@@ -688,9 +686,10 @@ impl RecorderImportErrorCode {
     pub const fn exit_code(self) -> crate::models::ProcessExitCode {
         match self {
             Self::DryRunRequired | Self::InvalidSourceType => crate::models::ProcessExitCode::Usage,
-            Self::InvalidInputJson | Self::InvalidSourceShape | Self::PayloadTooLarge => {
-                crate::models::ProcessExitCode::Import
-            }
+            Self::InvalidInputJson
+            | Self::InvalidSourceShape
+            | Self::PayloadTooLarge
+            | Self::Conflict => crate::models::ProcessExitCode::Import,
             Self::DatabaseError => crate::models::ProcessExitCode::Storage,
         }
     }
@@ -726,6 +725,18 @@ impl std::fmt::Display for RecorderImportError {
 
 impl std::error::Error for RecorderImportError {}
 
+impl From<crate::db::DbError> for RecorderImportError {
+    fn from(error: crate::db::DbError) -> Self {
+        Self {
+            code: RecorderImportErrorCode::DatabaseError,
+            message: format!("Recorder import transaction failed: {error}"),
+            repair: "Run ee doctor --json, then retry the same import after repairing the store."
+                .to_owned(),
+            details: Box::new(json!({})),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SourceEvent {
     span_id: String,
@@ -744,6 +755,21 @@ struct SourceEvent {
 pub fn plan_recorder_import(
     options: &RecorderImportOptions,
 ) -> Result<RecorderImportPlanReport, RecorderImportError> {
+    for (name, value) in [
+        ("source-id", Some(options.source_id.as_str())),
+        ("agent-id", options.agent_id.as_deref()),
+        ("session-id", options.session_id.as_deref()),
+        ("workspace-id", options.workspace_id.as_deref()),
+    ] {
+        if value.is_some_and(|value| value.trim().is_empty()) {
+            return Err(RecorderImportError {
+                code: RecorderImportErrorCode::InvalidSourceShape,
+                message: format!("Recorder import --{name} must not be empty."),
+                repair: format!("Pass a nonempty --{name} value."),
+                details: Box::new(json!({"field": name})),
+            });
+        }
+    }
     let source_events = parse_import_source_events(options)?;
     let discovered = usize_to_u64(source_events.len());
     let max_events = options.max_events.max(1);
@@ -1760,8 +1786,9 @@ fn recorder_event_summary_from_stored(
 // EE-403: Recorder Run Links
 // ============================================================================
 
-/// Schema for recorder links response.
-pub const RECORDER_LINKS_SCHEMA_V1: &str = "ee.recorder.links.v1";
+pub use crate::models::RECORDER_LINKS_SCHEMA_V2;
+
+const RECORDER_LINK_AUDIT_ACTION: &str = "recorder.link.add";
 
 /// Type of artifact linked to a recorder run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1789,6 +1816,23 @@ impl RecorderLinkType {
 impl std::fmt::Display for RecorderLinkType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
+    }
+}
+
+impl FromStr for RecorderLinkType {
+    type Err = crate::models::DomainError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().replace('-', "_").to_ascii_lowercase().as_str() {
+            "context_pack" => Ok(Self::ContextPack),
+            "preflight_run" => Ok(Self::PreflightRun),
+            "outcome" => Ok(Self::Outcome),
+            "tripwire" => Ok(Self::Tripwire),
+            "task_episode" => Ok(Self::TaskEpisode),
+            _ => Err(recorder_link_usage(
+                "Link type must be context_pack, preflight_run, outcome, tripwire, or task_episode.",
+            )),
+        }
     }
 }
 
@@ -1839,6 +1883,7 @@ pub struct RecorderLinkAddReport {
     pub schema: &'static str,
     pub link: RecorderLink,
     pub dry_run: bool,
+    pub replayed: bool,
 }
 
 impl RecorderLinkAddReport {
@@ -1850,6 +1895,7 @@ impl RecorderLinkAddReport {
             "command": "recorder link add",
             "link": self.link.to_json(),
             "dryRun": self.dry_run,
+            "replayed": self.replayed,
         })
     }
 
@@ -1859,6 +1905,8 @@ impl RecorderLinkAddReport {
         let mut out = String::with_capacity(256);
         if self.dry_run {
             out.push_str("Recorder Link [DRY RUN]\n");
+        } else if self.replayed {
+            out.push_str("Recorder Link Already Recorded\n");
         } else {
             out.push_str("Recorder Link Added\n");
         }
@@ -1872,29 +1920,296 @@ impl RecorderLinkAddReport {
     }
 }
 
-/// Plan a link between a recorder run and an artifact.
-///
-/// Durable recorder link writes are not wired yet, so this report is always
-/// marked as dry-run even if the caller requests mutation.
-#[must_use]
-pub fn add_link(options: &RecorderLinkAddOptions) -> RecorderLinkAddReport {
-    let timestamp = chrono::Utc::now().to_rfc3339();
-    let link_id = format!("link_{}", uuid::Uuid::now_v7());
-
-    let link = RecorderLink {
-        link_id,
-        run_id: options.run_id.clone(),
-        link_type: options.link_type,
-        artifact_id: options.artifact_id.clone(),
-        created_at: timestamp,
-        metadata: options.metadata.clone(),
-    };
-
-    RecorderLinkAddReport {
-        schema: RECORDER_LINKS_SCHEMA_V1,
-        link,
+/// Validate and redact a deterministic, store-free association preview.
+/// Target existence and ownership are checked only by the persisted write.
+pub fn plan_recorder_link(
+    options: &RecorderLinkAddOptions,
+) -> Result<RecorderLinkAddReport, crate::models::DomainError> {
+    validate_run_id_token(&options.run_id).map_err(|_| {
+        recorder_link_usage(
+            "Pass a recorder run ID returned by `ee recorder start` or `ee recorder import`.",
+        )
+    })?;
+    validate_recorder_artifact_id(options.link_type, &options.artifact_id)?;
+    Ok(RecorderLinkAddReport {
+        schema: RECORDER_LINKS_SCHEMA_V2,
+        link: RecorderLink {
+            link_id: recorder_link_id(None, options),
+            run_id: options.run_id.clone(),
+            link_type: options.link_type,
+            artifact_id: options.artifact_id.clone(),
+            created_at: DRY_RUN_TIMESTAMP.to_owned(),
+            metadata: canonical_recorder_link_metadata(options.metadata.as_deref())?,
+        },
         dry_run: true,
+        replayed: false,
+    })
+}
+
+/// Persist a scoped association and audit atomically without changing the run's
+/// immutable event chain. Exact replays retain the original ID and timestamp;
+/// conflicting metadata must be resolved explicitly rather than overwritten.
+pub fn add_link(
+    connection: &crate::db::DbConnection,
+    workspace_id: &str,
+    options: &RecorderLinkAddOptions,
+) -> Result<RecorderLinkAddReport, crate::models::DomainError> {
+    let plan = plan_recorder_link(options)?;
+    if options.dry_run {
+        return Ok(plan);
     }
+    connection
+        .with_transaction_error(|| -> Result<_, RecorderLinkTransactionError> {
+            validate_recorder_link_targets(connection, workspace_id, options)?;
+            if let Some(stored) = connection.get_recorder_link(
+                workspace_id,
+                &options.run_id,
+                options.link_type.as_str(),
+                &options.artifact_id,
+            )? {
+                if stored.metadata != plan.link.metadata {
+                    return Err(recorder_link_usage(
+                        "This recorder association already exists with different metadata. List its receipt and replay the original metadata; existing links are immutable.",
+                    ).into());
+                }
+                return Ok(RecorderLinkAddReport {
+                    schema: RECORDER_LINKS_SCHEMA_V2,
+                    link: recorder_link_from_stored(stored)?,
+                    dry_run: false,
+                    replayed: true,
+                });
+            }
+
+            let stored = crate::db::StoredRecorderLink {
+                link_id: recorder_link_id(Some(workspace_id), options),
+                workspace_id: workspace_id.to_owned(),
+                run_id: options.run_id.clone(),
+                link_type: options.link_type.as_str().to_owned(),
+                artifact_id: options.artifact_id.clone(),
+                metadata: plan.link.metadata.clone(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            };
+            connection.insert_recorder_link(&stored)?;
+            connection.insert_audit(
+                &crate::db::generate_audit_id(),
+                &crate::db::CreateAuditInput {
+                    workspace_id: Some(workspace_id.to_owned()),
+                    actor: None,
+                    action: RECORDER_LINK_AUDIT_ACTION.to_owned(),
+                    target_type: Some("recorder_link".to_owned()),
+                    target_id: Some(stored.link_id.clone()),
+                    details: Some(json!({
+                        "runId": stored.run_id,
+                        "linkType": stored.link_type,
+                        "artifactId": stored.artifact_id,
+                    }).to_string()),
+                },
+            )?;
+            Ok(RecorderLinkAddReport {
+                schema: RECORDER_LINKS_SCHEMA_V2,
+                link: recorder_link_from_stored(stored)?,
+                dry_run: false,
+                replayed: false,
+            })
+        })
+        .map_err(|error| error.0)
+}
+
+struct RecorderLinkTransactionError(crate::models::DomainError);
+
+impl From<crate::db::DbError> for RecorderLinkTransactionError {
+    fn from(error: crate::db::DbError) -> Self {
+        Self(recorder_link_storage(error))
+    }
+}
+
+impl From<crate::models::DomainError> for RecorderLinkTransactionError {
+    fn from(error: crate::models::DomainError) -> Self {
+        Self(error)
+    }
+}
+
+fn recorder_link_usage(message: &str) -> crate::models::DomainError {
+    crate::models::DomainError::Usage {
+        message: message.to_owned(),
+        repair: Some("Use `ee recorder link add --help` or inspect existing associations with `ee recorder links list --json`.".to_owned()),
+    }
+}
+
+fn recorder_link_storage(error: impl std::fmt::Display) -> crate::models::DomainError {
+    crate::models::DomainError::Storage {
+        message: format!("Failed to access recorder links: {error}"),
+        repair: Some("ee doctor --json".to_owned()),
+    }
+}
+
+fn recorder_link_id(workspace_id: Option<&str>, options: &RecorderLinkAddOptions) -> String {
+    let identity = json!([
+        workspace_id,
+        options.run_id,
+        options.link_type.as_str(),
+        options.artifact_id
+    ]);
+    format!(
+        "link_{}",
+        blake3::hash(identity.to_string().as_bytes()).to_hex()
+    )
+}
+
+fn validate_recorder_artifact_id(
+    link_type: RecorderLinkType,
+    artifact_id: &str,
+) -> Result<(), crate::models::DomainError> {
+    let prefix = match link_type {
+        RecorderLinkType::ContextPack => "pack_",
+        RecorderLinkType::PreflightRun => "pf_",
+        RecorderLinkType::Outcome => "fb_",
+        RecorderLinkType::Tripwire => "tw_",
+        RecorderLinkType::TaskEpisode => "ep_",
+    };
+    if !artifact_id.starts_with(prefix)
+        || artifact_id.len() <= prefix.len()
+        || artifact_id.len() > 128
+        || !artifact_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return Err(recorder_link_usage(
+            "Artifact ID must identify a persisted artifact of the requested type; paths and arbitrary text are not accepted.",
+        ));
+    }
+    Ok(())
+}
+
+fn canonical_recorder_link_metadata(
+    metadata: Option<&str>,
+) -> Result<Option<String>, crate::models::DomainError> {
+    let Some(metadata) = metadata else {
+        return Ok(None);
+    };
+    if metadata.len() > DEFAULT_MAX_RECORDER_PAYLOAD_BYTES {
+        return Err(recorder_link_usage(
+            "Recorder link metadata must not exceed 65536 bytes.",
+        ));
+    }
+    let mut value: JsonValue = serde_json::from_str(metadata)
+        .map_err(|_| recorder_link_usage("Recorder link metadata must be valid JSON."))?;
+    redact_recorder_metadata_paths(&mut value)?;
+    value.sort_all_objects();
+    let redacted = crate::policy::screen_external_text_for_ingestion(&value.to_string()).content;
+    let mut value: JsonValue = serde_json::from_str(&redacted).map_err(|_| {
+        recorder_link_usage("Recorder link metadata could not be redacted safely; remove sensitive values and retry.")
+    })?;
+    value.sort_all_objects();
+    Ok(Some(value.to_string()))
+}
+
+fn redact_recorder_metadata_paths(value: &mut JsonValue) -> Result<(), crate::models::DomainError> {
+    match value {
+        JsonValue::String(text) => *text = redact_recorder_source_path_segments(text),
+        JsonValue::Array(values) => {
+            for value in values {
+                redact_recorder_metadata_paths(value)?;
+            }
+        }
+        JsonValue::Object(values) => {
+            for (key, value) in values {
+                if redact_recorder_source_ref(key) != *key {
+                    return Err(recorder_link_usage(
+                        "Recorder link metadata keys must not contain private paths or credentials.",
+                    ));
+                }
+                redact_recorder_metadata_paths(value)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_recorder_link_targets(
+    connection: &crate::db::DbConnection,
+    workspace_id: &str,
+    options: &RecorderLinkAddOptions,
+) -> Result<(), crate::models::DomainError> {
+    let missing = |resource: &str, id: &str| {
+        crate::models::DomainError::NotFound {
+        resource: resource.to_owned(),
+        id: id.to_owned(),
+        repair: Some("Select an existing recorder run and artifact in the addressed workspace before linking them.".to_owned()),
+    }
+    };
+    connection
+        .get_recorder_run(&options.run_id)
+        .map_err(recorder_link_storage)?
+        .filter(|run| {
+            run.workspace_id
+                .as_deref()
+                .is_none_or(|owner| owner == workspace_id)
+        })
+        .ok_or_else(|| missing("recorder run", &options.run_id))?;
+    let target_workspace = match options.link_type {
+        RecorderLinkType::ContextPack => connection
+            .get_pack_record(&options.artifact_id)
+            .map_err(recorder_link_storage)?
+            .map(|row| Some(row.workspace_id)),
+        RecorderLinkType::Outcome => connection
+            .get_feedback_event(&options.artifact_id)
+            .map_err(recorder_link_storage)?
+            .map(|row| Some(row.workspace_id)),
+        RecorderLinkType::Tripwire => connection
+            .get_tripwire(&options.artifact_id)
+            .map_err(recorder_link_storage)?
+            .map(|row| Some(row.workspace_id)),
+        RecorderLinkType::TaskEpisode => connection
+            .get_task_episode(&options.artifact_id)
+            .map_err(recorder_link_storage)?
+            .map(|row| row.workspace_id),
+        RecorderLinkType::PreflightRun => {
+            let workspace = connection
+                .get_workspace(workspace_id)
+                .map_err(recorder_link_storage)?
+                .ok_or_else(|| missing("workspace", workspace_id))?;
+            let workspace_path =
+                std::fs::canonicalize(&workspace.path).map_err(recorder_link_storage)?;
+            crate::core::preflight::show_preflight(&crate::core::preflight::ShowOptions {
+                workspace: workspace_path,
+                run_id: options.artifact_id.clone(),
+                include_brief: false,
+                include_tripwires: false,
+            })?;
+            Some(Some(workspace_id.to_owned()))
+        }
+    };
+    match target_workspace {
+        Some(Some(owner)) if owner == workspace_id => Ok(()),
+        // Unscoped historical task episodes, like unscoped recorder runs, can
+        // be explicitly associated within the caller's selected workspace.
+        Some(None) => Ok(()),
+        _ => Err(missing(options.link_type.as_str(), &options.artifact_id)),
+    }
+}
+
+fn recorder_link_from_stored(
+    stored: crate::db::StoredRecorderLink,
+) -> Result<RecorderLink, crate::models::DomainError> {
+    let link_type = stored
+        .link_type
+        .parse::<RecorderLinkType>()
+        .map_err(|_| recorder_link_storage("stored link has an unknown artifact type"))?;
+    validate_run_id_token(&stored.run_id)
+        .map_err(|_| recorder_link_storage("stored link has an invalid recorder run ID"))?;
+    validate_recorder_artifact_id(link_type, &stored.artifact_id)
+        .map_err(|_| recorder_link_storage("stored link has an invalid artifact ID"))?;
+    Ok(RecorderLink {
+        link_id: stored.link_id,
+        run_id: stored.run_id,
+        link_type,
+        artifact_id: stored.artifact_id,
+        created_at: stored.created_at,
+        metadata: canonical_recorder_link_metadata(stored.metadata.as_deref())
+            .map_err(|_| recorder_link_storage("stored link metadata is invalid"))?,
+    })
 }
 
 /// Options for listing links.
@@ -1948,13 +2263,50 @@ impl RecorderLinksListReport {
     }
 }
 
-/// List links for a recorder run or artifact when no recorder store is wired.
-///
-/// Until callers supply persisted records, this returns an empty result rather
-/// than sample links.
-#[must_use]
-pub fn list_links(options: &RecorderLinksListOptions) -> RecorderLinksListReport {
-    list_links_from_records(options, &[])
+/// List a bounded page and its matching total from one persisted read snapshot.
+/// Existing caller-owned transactions are preserved, and no migration runs.
+pub fn list_links(
+    connection: &crate::db::DbConnection,
+    workspace_id: &str,
+    options: &RecorderLinksListOptions,
+) -> Result<RecorderLinksListReport, crate::models::DomainError> {
+    if options.limit == 0 {
+        return Err(recorder_link_usage(
+            "Recorder links --limit must be greater than zero.",
+        ));
+    }
+    if let Some(run_id) = &options.run_id {
+        validate_run_id_token(run_id)
+            .map_err(|_| recorder_link_usage("Pass a valid --run-id returned by the recorder."))?;
+    }
+    if let (Some(link_type), Some(artifact_id)) = (options.link_type, &options.artifact_id) {
+        validate_recorder_artifact_id(link_type, artifact_id)?;
+    }
+    let (rows, count) = with_recorder_finish_snapshot(connection, true, || {
+        let count = connection.count_recorder_links_filtered(
+            workspace_id,
+            options.run_id.as_deref(),
+            options.link_type.map(RecorderLinkType::as_str),
+            options.artifact_id.as_deref(),
+        )?;
+        let rows = connection.list_recorder_links_filtered(
+            workspace_id,
+            options.run_id.as_deref(),
+            options.link_type.map(RecorderLinkType::as_str),
+            options.artifact_id.as_deref(),
+            options.limit,
+        )?;
+        Ok((rows, count))
+    })
+    .map_err(recorder_link_storage)?;
+    Ok(RecorderLinksListReport {
+        schema: RECORDER_LINKS_SCHEMA_V2,
+        links: rows
+            .into_iter()
+            .map(recorder_link_from_stored)
+            .collect::<Result<_, _>>()?,
+        total_count: u32::try_from(count).unwrap_or(u32::MAX),
+    })
 }
 
 /// List links from caller-supplied persisted link records.
@@ -1988,7 +2340,7 @@ pub fn list_links_from_records(
     filtered.truncate(limit);
 
     RecorderLinksListReport {
-        schema: RECORDER_LINKS_SCHEMA_V1,
+        schema: RECORDER_LINKS_SCHEMA_V2,
         total_count,
         links: filtered,
     }
@@ -1998,7 +2350,9 @@ pub fn list_links_from_records(
 // Recorder Import Execution (EE-400, eidetic_engine_cli-nmxc)
 // ============================================================================
 
-/// Result of executing a recorder import (non-dry-run).
+pub(crate) const RECORDER_IMPORT_AUDIT_ACTION: &str = "recorder.import";
+
+/// Result of importing or replaying an identical mapped event chain and ownership.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecorderImportResult {
     pub schema: &'static str,
@@ -2008,6 +2362,7 @@ pub struct RecorderImportResult {
     pub agent_id: String,
     pub workspace_id: Option<String>,
     pub dry_run: bool,
+    pub replayed: bool,
     pub events_imported: u64,
     pub events_rejected: u64,
     pub payload_bytes: u64,
@@ -2031,6 +2386,7 @@ impl RecorderImportResult {
             "agentId": self.agent_id,
             "workspaceId": self.workspace_id,
             "dryRun": self.dry_run,
+            "replayed": self.replayed,
             "eventsImported": self.events_imported,
             "eventsRejected": self.events_rejected,
             "payloadBytes": self.payload_bytes,
@@ -2041,138 +2397,247 @@ impl RecorderImportResult {
             "warnings": self.warnings,
         })
     }
+
+    #[must_use]
+    pub fn human_summary(&self) -> String {
+        let heading = if self.dry_run {
+            "Recorder Import [DRY RUN]"
+        } else if self.replayed {
+            "Recorder Import Already Recorded"
+        } else {
+            "Recorder Import Completed"
+        };
+        format!(
+            "{heading}\n\nSource:   {} {}\nRun ID:   {}\nEvents imported: {}\nRedacted: {}\n",
+            self.source_type,
+            redact_recorder_source_ref(&self.source_id),
+            self.run_id,
+            self.events_imported,
+            self.redacted_count,
+        )
+    }
 }
 
-/// Execute a recorder import, persisting events to the database.
-///
-/// This function plans the import then persists the run and events. It requires
-/// a database connection and workspace ID for storage.
+/// Require a real supported source before opening the CLI's write connection.
+/// Future-connector empty plans remain available through `--dry-run`.
+pub(crate) fn validate_recorder_import_execution(
+    options: &RecorderImportOptions,
+) -> Result<(), RecorderImportError> {
+    if options.source_type != ImportSourceType::Cass || options.input_json.is_none() {
+        return Err(RecorderImportError {
+            code: RecorderImportErrorCode::InvalidSourceShape,
+            message: "Recorder import execution requires CASS view JSON input.".to_owned(),
+            repair: "Use ee recorder import --source-type cass --source-id <source> --input <cass-view.json> --json; use --dry-run for an empty future-connector plan.".to_owned(),
+            details: Box::new(json!({"sourceType": options.source_type.as_str()})),
+        });
+    }
+    Ok(())
+}
+
+/// Atomically persist the mapped source snapshot, or return its existing receipt.
+/// A replay requires identical mapped events and ownership. Input beyond the
+/// event limit is not persisted or compared. The source-derived run ID is
+/// immutable: a changed mapped chain or owner needs a new source ID.
 ///
 /// # Errors
 ///
-/// Returns [`RecorderImportError`] for planning failures or database errors.
+/// Returns [`RecorderImportError`] for invalid input, conflicting source
+/// snapshots, or storage failures. A failed transaction leaves no partial run.
 pub fn execute_recorder_import(
     options: &RecorderImportOptions,
     connection: &crate::db::DbConnection,
 ) -> Result<RecorderImportResult, RecorderImportError> {
-    use crate::db::{CreateRecorderEventInput, CreateRecorderRunInput};
+    use crate::db::{CreateAuditInput, CreateRecorderRunInput, generate_audit_id};
     use chrono::Utc;
 
-    let plan_options = RecorderImportOptions {
-        dry_run: true,
-        ..options.clone()
-    };
-    let plan = plan_recorder_import(&plan_options)?;
-
-    let started_at = Utc::now().to_rfc3339();
-
-    let run_input = CreateRecorderRunInput {
-        workspace_id: plan.workspace_id.clone(),
-        agent_id: plan.agent_id.clone(),
-        session_id: plan.session_id.clone(),
-        source_type: plan.source_type.as_str().to_string(),
-        source_id: Some(plan.source_id.clone()),
-        status: "imported".to_string(),
-        started_at: started_at.clone(),
-        ended_at: None,
-        event_count: plan.events_mapped,
-        redacted_count: plan.redacted_count,
-        payload_bytes: plan.payload_bytes,
-        chain_complete: plan.chain_complete,
-    };
-
-    connection
-        .insert_recorder_run(&plan.run_id, &run_input)
-        .map_err(|error| RecorderImportError {
-            code: RecorderImportErrorCode::DatabaseError,
-            message: format!("Failed to insert recorder run: {error}"),
-            repair: "Check database connectivity and workspace initialization.".to_string(),
-            details: Box::new(json!({"runId": plan.run_id, "dbError": error.to_string()})),
-        })?;
-
-    for event in &plan.events {
-        let event_input = CreateRecorderEventInput {
-            run_id: plan.run_id.clone(),
-            sequence: event.sequence,
-            event_type: event.event_type.as_str().to_string(),
-            timestamp: event.timestamp.clone(),
-            payload_hash: event.payload_hash.clone(),
-            payload_bytes: event.payload_bytes,
-            redaction_status: event.redaction_status.as_db_str().to_string(),
-            redacted_bytes: event.redacted_bytes,
-            previous_event_hash: event.previous_event_hash.clone(),
-            event_hash: event.event_hash.clone(),
-            chain_status: event.chain_status.as_str().to_string(),
-            source_span_id: Some(event.source_span_id.clone()),
-            source_line_start: Some(event.source_line_start),
-            source_line_end: Some(event.source_line_end),
-        };
-
-        connection
-            .insert_recorder_event(&event.event_id, &event_input)
-            .map_err(|error| RecorderImportError {
-                code: RecorderImportErrorCode::DatabaseError,
-                message: format!("Failed to insert recorder event: {error}"),
-                repair: "Check database connectivity.".to_string(),
-                details: Box::new(json!({
-                    "eventId": event.event_id,
-                    "sequence": event.sequence,
-                    "dbError": error.to_string()
-                })),
-            })?;
+    let plan = plan_recorder_import(options)?;
+    if options.dry_run {
+        return Ok(recorder_import_result(
+            &plan,
+            DRY_RUN_TIMESTAMP.to_owned(),
+            DRY_RUN_TIMESTAMP.to_owned(),
+            true,
+            false,
+        ));
     }
+    validate_recorder_import_execution(options)?;
 
-    let ended_at = Utc::now().to_rfc3339();
+    connection.with_transaction_error(|| {
+        if let Some(run) = connection.get_recorder_run(&plan.run_id)? {
+            if !recorder_import_run_matches(&run, &plan) {
+                return Err(recorder_import_conflict(&plan.run_id));
+            }
+            let events = connection.list_recorder_events(&plan.run_id)?;
+            if events.len() != plan.events.len()
+                || !events.iter().zip(&plan.events).all(|(stored, planned)| {
+                    recorder_import_event_matches(stored, &plan.run_id, planned)
+                })
+            {
+                return Err(recorder_import_conflict(&plan.run_id));
+            }
+            let ended_at = run
+                .ended_at
+                .ok_or_else(|| recorder_import_conflict(&plan.run_id))?;
+            return Ok(recorder_import_result(
+                &plan,
+                run.started_at,
+                ended_at,
+                false,
+                true,
+            ));
+        }
 
-    // Stamp ended_at on the run row that was inserted with `ended_at = None`
-    // before the event loop. Without this, the API response says the import
-    // completed at `ended_at` but the persisted row stays NULL forever —
-    // breaking `ee recorder list` filtering on completion time, breaking
-    // every join that gates on `ended_at IS NOT NULL`, and silently
-    // disagreeing with what the import report just told the caller.
-    //
-    // We pre-insert the run BEFORE the event loop because recorder_events
-    // has a foreign key into recorder_runs(run_id) (src/db/mod.rs:3637) —
-    // events cannot be persisted before the run row exists. The
-    // post-event-loop stamp is the only correct shape under that FK.
-    //
-    // Errors from this UPDATE are surfaced as DatabaseError so the caller
-    // knows the import is structurally incomplete; they are NOT silently
-    // dropped (the prior shape silently dropped the entire `ended_at`
-    // semantic because no UPDATE existed at all).
-    connection
-        .stamp_recorder_run_ended_at(&plan.run_id, &ended_at)
-        .map_err(|error| RecorderImportError {
-            code: RecorderImportErrorCode::DatabaseError,
-            message: format!(
-                "Failed to stamp ended_at on recorder run {}: {error}",
-                plan.run_id
-            ),
-            repair: "Check database connectivity.".to_string(),
-            details: Box::new(json!({
-                "runId": plan.run_id,
-                "endedAt": ended_at,
-                "dbError": error.to_string(),
-            })),
-        })?;
+        let started_at = Utc::now().to_rfc3339();
+        connection.insert_recorder_run(
+            &plan.run_id,
+            &CreateRecorderRunInput {
+                workspace_id: plan.workspace_id.clone(),
+                agent_id: plan.agent_id.clone(),
+                session_id: plan.session_id.clone(),
+                source_type: plan.source_type.as_str().to_owned(),
+                source_id: Some(plan.source_id.clone()),
+                status: RecorderRunStatus::Imported.as_str().to_owned(),
+                started_at: started_at.clone(),
+                ended_at: None,
+                event_count: plan.events_mapped,
+                redacted_count: plan.redacted_count,
+                payload_bytes: plan.payload_bytes,
+                chain_complete: plan.chain_complete,
+            },
+        )?;
+        for event in &plan.events {
+            connection.insert_recorder_event_for_import(
+                &event.event_id,
+                &recorder_import_event_input(&plan.run_id, event),
+            )?;
+        }
+        let ended_at = Utc::now().to_rfc3339();
+        connection.stamp_recorder_run_ended_at(&plan.run_id, &ended_at)?;
+        connection.insert_audit(
+            &generate_audit_id(),
+            &CreateAuditInput {
+                workspace_id: plan.workspace_id.clone(),
+                actor: Some(plan.agent_id.clone()),
+                action: RECORDER_IMPORT_AUDIT_ACTION.to_owned(),
+                target_type: Some("recorder_run".to_owned()),
+                target_id: Some(plan.run_id.clone()),
+                details: Some(
+                    json!({
+                        "sourceType": plan.source_type.as_str(),
+                        "eventCount": plan.events_mapped,
+                        "redactedCount": plan.redacted_count,
+                        "payloadBytes": plan.payload_bytes,
+                        "lastEventHash": plan.events.last().map(|event| event.event_hash.as_str()),
+                    })
+                    .to_string(),
+                ),
+            },
+        )?;
+        Ok(recorder_import_result(
+            &plan, started_at, ended_at, false, false,
+        ))
+    })
+}
 
-    Ok(RecorderImportResult {
+fn recorder_import_result(
+    plan: &RecorderImportPlanReport,
+    started_at: String,
+    ended_at: String,
+    dry_run: bool,
+    replayed: bool,
+) -> RecorderImportResult {
+    RecorderImportResult {
         schema: RECORDER_IMPORT_RESULT_SCHEMA_V1,
         source_type: plan.source_type,
-        source_id: plan.source_id,
-        run_id: plan.run_id,
-        agent_id: plan.agent_id,
-        workspace_id: plan.workspace_id,
-        dry_run: false,
-        events_imported: plan.events_mapped,
+        source_id: plan.source_id.clone(),
+        run_id: plan.run_id.clone(),
+        agent_id: plan.agent_id.clone(),
+        workspace_id: plan.workspace_id.clone(),
+        dry_run,
+        replayed,
+        events_imported: if dry_run || replayed {
+            0
+        } else {
+            plan.events_mapped
+        },
         events_rejected: plan.events_rejected,
         payload_bytes: plan.payload_bytes,
         redacted_count: plan.redacted_count,
         chain_complete: plan.chain_complete,
         started_at,
         ended_at,
-        warnings: plan.warnings,
-    })
+        warnings: plan.warnings.clone(),
+    }
+}
+
+fn recorder_import_conflict(run_id: &str) -> RecorderImportError {
+    RecorderImportError {
+        code: RecorderImportErrorCode::Conflict,
+        message: format!("Recorder run {run_id} already exists with different or incomplete source data."),
+        repair: "Retry with the original input and ownership options. For a different snapshot, run `ee recorder import --source-type cass --source-id <new-source-id> --input <cass-view.json>`.".to_owned(),
+        details: Box::new(json!({"runId": run_id})),
+    }
+}
+
+fn recorder_import_run_matches(
+    run: &crate::db::StoredRecorderRun,
+    plan: &RecorderImportPlanReport,
+) -> bool {
+    run.workspace_id == plan.workspace_id
+        && run.agent_id == plan.agent_id
+        && run.session_id == plan.session_id
+        && run.source_type == plan.source_type.as_str()
+        && run.source_id.as_deref() == Some(plan.source_id.as_str())
+        && run.status == RecorderRunStatus::Imported.as_str()
+        && run.ended_at.is_some()
+        && run.event_count == plan.events_mapped
+        && run.redacted_count == plan.redacted_count
+        && run.payload_bytes == plan.payload_bytes
+        && run.chain_complete == plan.chain_complete
+}
+
+fn recorder_import_event_input(
+    run_id: &str,
+    event: &RecorderImportEventPlan,
+) -> crate::db::CreateRecorderEventInput {
+    crate::db::CreateRecorderEventInput {
+        run_id: run_id.to_owned(),
+        sequence: event.sequence,
+        event_type: event.event_type.as_str().to_owned(),
+        timestamp: event.timestamp.clone(),
+        payload_hash: event.payload_hash.clone(),
+        payload_bytes: event.payload_bytes,
+        redaction_status: event.redaction_status.as_db_str().to_owned(),
+        redacted_bytes: event.redacted_bytes,
+        previous_event_hash: event.previous_event_hash.clone(),
+        event_hash: event.event_hash.clone(),
+        chain_status: event.chain_status.as_str().to_owned(),
+        source_span_id: Some(event.source_span_id.clone()),
+        source_line_start: Some(event.source_line_start),
+        source_line_end: Some(event.source_line_end),
+    }
+}
+
+fn recorder_import_event_matches(
+    stored: &crate::db::StoredRecorderEvent,
+    run_id: &str,
+    planned: &RecorderImportEventPlan,
+) -> bool {
+    stored.event_id == planned.event_id
+        && stored.run_id == run_id
+        && stored.sequence == planned.sequence
+        && stored.event_type == planned.event_type.as_str()
+        && stored.timestamp == planned.timestamp
+        && stored.payload_hash == planned.payload_hash
+        && stored.payload_bytes == planned.payload_bytes
+        && stored.redaction_status == planned.redaction_status.as_db_str()
+        && stored.redacted_bytes == planned.redacted_bytes
+        && stored.previous_event_hash == planned.previous_event_hash
+        && stored.event_hash == planned.event_hash
+        && stored.chain_status == planned.chain_status.as_str()
+        && stored.source_span_id.as_deref() == Some(planned.source_span_id.as_str())
+        && stored.source_line_start == Some(planned.source_line_start)
+        && stored.source_line_end == Some(planned.source_line_end)
 }
 
 // ============================================================================
@@ -2186,6 +2651,31 @@ pub fn execute_recorder_import(
 // The CLI handlers in `src/cli/mod.rs` call these helpers directly. We expose
 // a stable surface here so the CLI side stays thin.
 // ============================================================================
+
+#[cfg(test)]
+type RecorderFinishRollupHook = Box<dyn FnOnce(&crate::db::DbConnection)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static RECORDER_FINISH_ROLLUP_HOOK: std::cell::RefCell<Option<RecorderFinishRollupHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_recorder_finish_rollup_hook<T>(
+    hook: impl FnOnce(&crate::db::DbConnection) + 'static,
+    operation: impl FnOnce() -> T,
+) -> T {
+    struct RestoreHook(Option<RecorderFinishRollupHook>);
+    impl Drop for RestoreHook {
+        fn drop(&mut self) {
+            RECORDER_FINISH_ROLLUP_HOOK.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore =
+        RestoreHook(RECORDER_FINISH_ROLLUP_HOOK.with(|slot| slot.replace(Some(Box::new(hook)))));
+    operation()
+}
 
 /// Persist a new recorder run row alongside the in-memory start report.
 ///
@@ -2234,84 +2724,69 @@ pub fn record_and_persist_event(
 ) -> Result<RecorderEventReport, RecordPersistedEventError> {
     validate_run_id_token(&options.run_id).map_err(RecordPersistedEventError::InvalidRunId)?;
 
-    let mut recorder_error = None;
-    let report = conn
-        .with_transaction(|| {
-            if conn.get_recorder_run(&options.run_id)?.is_none() {
-                recorder_error = Some(RecordPersistedEventError::RunNotFound(
-                    options.run_id.clone(),
-                ));
-                return Err(crate::db::DbError::MalformedRow {
-                    operation: crate::db::DbOperation::Query,
-                    message: "recorder run not found".to_owned(),
-                });
-            }
-            let existing = conn.list_recorder_events(&options.run_id)?;
-            let sequence = u64::try_from(existing.len()).unwrap_or(u64::MAX) + 1;
-            let previous_event_hash = existing.last().map(|event| event.event_hash.clone());
+    conn.with_transaction_error(|| {
+        let run = conn
+            .get_recorder_run(&options.run_id)?
+            .ok_or_else(|| RecordPersistedEventError::RunNotFound(options.run_id.clone()))?;
+        if run.status != RecorderRunStatus::Active.as_str() || run.ended_at.is_some() {
+            return Err(RecordPersistedEventError::RunNotActive {
+                run_id: options.run_id.clone(),
+                status: run.status,
+            });
+        }
+        let tail = conn.recorder_append_tail(&options.run_id)?;
+        let sequence = tail
+            .as_ref()
+            .map_or(0, |event| event.sequence)
+            .checked_add(1)
+            .filter(|sequence| i64::try_from(*sequence).is_ok())
+            .ok_or_else(|| RecordPersistedEventError::Storage {
+                message: "recorder event sequence exceeds SQLite integer storage".to_owned(),
+            })?;
+        let previous_event_hash = tail.map(|event| event.event_hash);
 
-            // Honor any explicitly-provided previous-hash by validating it agrees with the
-            // tail of the persisted chain. Mismatch is a serious error: surface it.
-            if let (Some(provided), Some(actual)) = (
-                options.previous_event_hash.as_deref(),
-                previous_event_hash.as_deref(),
-            ) {
-                if provided != actual {
-                    recorder_error = Some(RecordPersistedEventError::ChainMismatch {
-                        expected: actual.to_owned(),
-                        provided: provided.to_owned(),
-                    });
-                    return Err(crate::db::DbError::MalformedRow {
-                        operation: crate::db::DbOperation::Query,
-                        message: "recorder previous_event_hash mismatch".to_owned(),
-                    });
-                }
-            }
+        // Honor an explicit predecessor even for the first event: silently
+        // dropping it would report success for a chain precondition that failed.
+        if let Some(provided) = options.previous_event_hash.as_deref()
+            && previous_event_hash.as_deref() != Some(provided)
+        {
+            return Err(RecordPersistedEventError::ChainMismatch {
+                expected: previous_event_hash
+                    .clone()
+                    .unwrap_or_else(|| "<root>".to_owned()),
+                provided: provided.to_owned(),
+            });
+        }
 
-            let opts_with_chain = RecorderEventOptions {
-                previous_event_hash: previous_event_hash.clone(),
-                ..options.clone()
+        let opts_with_chain = RecorderEventOptions {
+            previous_event_hash: previous_event_hash.clone(),
+            ..options.clone()
+        };
+        let report = record_event(&opts_with_chain, sequence)
+            .map_err(RecordPersistedEventError::Validation)?;
+
+        if !report.dry_run {
+            let input = crate::db::CreateRecorderEventInput {
+                run_id: report.run_id.clone(),
+                sequence: report.sequence,
+                event_type: report.event_type.as_str().to_owned(),
+                timestamp: report.timestamp.clone(),
+                payload_hash: report.payload_hash.clone(),
+                payload_bytes: report.payload_bytes,
+                redaction_status: report.redaction_status.as_db_str().to_owned(),
+                redacted_bytes: report.redacted_bytes,
+                previous_event_hash: report.previous_event_hash.clone(),
+                event_hash: report.event_hash.clone(),
+                chain_status: report.chain_status.as_str().to_owned(),
+                source_span_id: None,
+                source_line_start: None,
+                source_line_end: None,
             };
-            let report = match record_event(&opts_with_chain, sequence) {
-                Ok(report) => report,
-                Err(error) => {
-                    recorder_error = Some(RecordPersistedEventError::Validation(error));
-                    return Err(crate::db::DbError::MalformedRow {
-                        operation: crate::db::DbOperation::Query,
-                        message: "recorder event validation failed".to_owned(),
-                    });
-                }
-            };
+            conn.insert_recorder_event(&report.event_id, &input)?;
+        }
 
-            if !report.dry_run {
-                let input = crate::db::CreateRecorderEventInput {
-                    run_id: report.run_id.clone(),
-                    sequence: report.sequence,
-                    event_type: report.event_type.as_str().to_owned(),
-                    timestamp: report.timestamp.clone(),
-                    payload_hash: report.payload_hash.clone(),
-                    payload_bytes: report.payload_bytes,
-                    redaction_status: report.redaction_status.as_db_str().to_owned(),
-                    redacted_bytes: report.redacted_bytes,
-                    previous_event_hash: report.previous_event_hash.clone(),
-                    event_hash: report.event_hash.clone(),
-                    chain_status: report.chain_status.as_str().to_owned(),
-                    source_span_id: None,
-                    source_line_start: None,
-                    source_line_end: None,
-                };
-                conn.insert_recorder_event(&report.event_id, &input)?;
-            }
-
-            Ok(report)
-        })
-        .map_err(|error| {
-            recorder_error.unwrap_or_else(|| RecordPersistedEventError::Storage {
-                message: format!("Failed to persist recorder event transaction: {error}"),
-            })
-        })?;
-
-    Ok(report)
+        Ok(report)
+    })
 }
 
 /// Mark a persisted recorder run as finished and stamp its end timestamp +
@@ -2329,72 +2804,164 @@ pub fn finish_and_persist_recording(
         }
     })?;
 
-    if conn
-        .get_recorder_run(&options.run_id)
-        .map_err(|error| crate::models::DomainError::Storage {
-            message: format!("Failed to read recorder run {}: {error}", options.run_id),
-            repair: Some("ee status --json".to_owned()),
-        })?
-        .is_none()
-    {
-        return Err(crate::models::DomainError::NotFound {
-            resource: "recorder run".to_owned(),
-            id: options.run_id.clone(),
-            repair: Some(
-                "Start a run with `ee recorder start --json` before finishing it.".to_owned(),
-            ),
+    if !matches!(
+        options.status,
+        RecorderRunStatus::Completed | RecorderRunStatus::Abandoned
+    ) {
+        return Err(crate::models::DomainError::Usage {
+            message: "Recorder finish status must be completed or abandoned.".to_owned(),
+            // The run id was validated above (run_ plus [A-Za-z0-9_-]), so it is safe to echo.
+            repair: Some(format!(
+                "Pass a final status: ee recorder finish {} --status completed, or --status abandoned.",
+                options.run_id
+            )),
         });
     }
 
-    let stored_events = conn
-        .list_recorder_events(&options.run_id)
-        .map_err(|error| crate::models::DomainError::Storage {
-            message: format!(
-                "Failed to read recorder events for run {}: {error}",
-                options.run_id
-            ),
-            repair: Some("ee status --json".to_owned()),
+    let mut lifecycle_error = None;
+    with_recorder_finish_snapshot(conn, options.dry_run, || {
+        let Some(run) = conn.get_recorder_run(&options.run_id)? else {
+            lifecycle_error = Some(crate::models::DomainError::NotFound {
+                resource: "recorder run".to_owned(),
+                id: options.run_id.clone(),
+                repair: Some(
+                    "Start a run with `ee recorder start --json` before finishing it.".to_owned(),
+                ),
+            });
+            return Err(crate::db::DbError::MalformedRow {
+                operation: crate::db::DbOperation::Query,
+                message: "recorder run not found".to_owned(),
+            });
+        };
+        if run.status == options.status.as_str()
+            && let Some(ended_at) = &run.ended_at
+        {
+            return Ok(RecorderFinishReport {
+                schema: RECORDER_FINISH_SCHEMA_V1,
+                run_id: run.run_id,
+                status: options.status,
+                ended_at: ended_at.clone(),
+                event_count: run.event_count,
+                dry_run: options.dry_run,
+            });
+        }
+        // Recovery may abandon an interrupted run without inventing an end
+        // timestamp. That history is closed too; it cannot become a new live
+        // finish or fabricate the timestamp required by the finish report.
+        if run.status != RecorderRunStatus::Active.as_str() || run.ended_at.is_some() {
+            lifecycle_error = Some(crate::models::DomainError::UsageCodeWithDetails {
+                code: "recorder_run_already_finished",
+                message: format!(
+                    "Recorder run {} is already closed with status {}.",
+                    options.run_id, run.status
+                ),
+                repair: Some("Start a new run with `ee recorder start --json`; finished runs cannot be reopened or relabeled.".to_owned()),
+                details_json: json!({
+                    "runId": options.run_id,
+                    "status": run.status,
+                    "requestedStatus": options.status.as_str(),
+                }).to_string(),
+            });
+            return Err(crate::db::DbError::MalformedRow {
+                operation: crate::db::DbOperation::Execute,
+                message: "recorder run is already closed".to_owned(),
+            });
+        }
+
+        // A real finish keeps these reads and the status change under the same
+        // writer fence as append. Each accepted event is either in this rollup
+        // or refused after the run becomes terminal. Previews own no writes.
+        let stored_events = conn.list_recorder_events(&options.run_id)?;
+        let event_count = usize_to_u64(stored_events.len());
+        let payload_bytes = stored_events.iter().try_fold(0_u64, |total, event| {
+            total
+                .checked_add(event.payload_bytes)
+                .ok_or_else(|| crate::db::DbError::MalformedRow {
+                    operation: crate::db::DbOperation::Query,
+                    message: "recorder payload byte total overflowed".to_owned(),
+                })
         })?;
-    let event_count = u64::try_from(stored_events.len()).unwrap_or(u64::MAX);
-    let payload_bytes: u64 = stored_events.iter().map(|e| e.payload_bytes).sum();
-    let redacted_count: u64 = stored_events
-        .iter()
-        .filter(|e| e.redaction_status != "clean")
-        .count() as u64;
-    let chain_complete = stored_events.iter().all(|e| e.chain_status != "broken");
-
-    let report = finish_recording(options, event_count);
-
-    if !options.dry_run {
-        let sql = format!(
-            "UPDATE recorder_runs SET status = '{status}', ended_at = '{ended}', event_count = {events}, payload_bytes = {payload}, redacted_count = {redacted}, chain_complete = {chain} WHERE run_id = '{run}'",
-            status = options.status.as_str(),
-            ended = report.ended_at,
-            events = event_count,
-            payload = payload_bytes,
-            redacted = redacted_count,
-            chain = i64::from(chain_complete),
-            run = options.run_id,
+        let redacted_count = usize_to_u64(
+            stored_events
+                .iter()
+                .filter(|event| event.redaction_status != "clean")
+                .count(),
         );
-        // Route the durable UPDATE through `with_transaction` so it holds
-        // the cross-process write-owner flock, retries transient contention,
-        // and runs under the storage panic guard like every other production
-        // write in this file; a bare `execute_raw` has none of those
-        // (bd-d67os.27).
-        conn.with_transaction(|| conn.execute_raw(&sql))
-            .map_err(|error| crate::models::DomainError::Storage {
-                message: format!("Failed to mark recorder run finished: {error}"),
-                repair: Some("ee status --json".to_owned()),
-            })?;
+        let chain_complete = stored_events
+            .iter()
+            .all(|event| event.chain_status != "broken");
+        let report = finish_recording(options, event_count);
+
+        #[cfg(test)]
+        if let Some(hook) = RECORDER_FINISH_ROLLUP_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(conn);
+        }
+
+        if !options.dry_run {
+            conn.finish_recorder_run(
+                &options.run_id,
+                &crate::db::FinishRecorderRunInput {
+                    status: options.status,
+                    ended_at: report.ended_at.clone(),
+                    event_count,
+                    redacted_count,
+                    payload_bytes,
+                    chain_complete,
+                },
+            )?;
+        }
+        Ok(report)
+    })
+    .map_err(|error| {
+        lifecycle_error.unwrap_or_else(|| crate::models::DomainError::Storage {
+            message: format!("Failed to finish recorder run transaction: {error}"),
+            repair: Some("ee status --json".to_owned()),
+        })
+    })
+}
+
+fn with_recorder_finish_snapshot<T>(
+    conn: &crate::db::DbConnection,
+    dry_run: bool,
+    operation: impl FnOnce() -> crate::db::Result<T>,
+) -> crate::db::Result<T> {
+    if !dry_run {
+        return conn.with_transaction(operation);
     }
 
-    Ok(report)
+    let owned = match conn.begin_read_snapshot() {
+        Ok(()) => true,
+        Err(error) if crate::db::db_error_is_nested_transaction(&error) => false,
+        Err(error) => return Err(error),
+    };
+    struct ReadSnapshotGuard<'a> {
+        conn: &'a crate::db::DbConnection,
+        active: bool,
+    }
+    impl Drop for ReadSnapshotGuard<'_> {
+        fn drop(&mut self) {
+            if self.active
+                && let Err(error) = self.conn.rollback_read_snapshot()
+            {
+                tracing::error!(%error, "failed to release recorder finish preview snapshot");
+            }
+        }
+    }
+    let mut guard = ReadSnapshotGuard {
+        conn,
+        active: owned,
+    };
+    let result = operation();
+    if guard.active {
+        conn.rollback_read_snapshot()?;
+        guard.active = false;
+    }
+    result
 }
 
 /// Validate that `run_id` matches the constraint enforced by the recorder_runs
 /// CHECK clause: `GLOB 'run_*' AND length >= 8`, ASCII alphanumerics + `_-`. We
-/// reject anything else so the inline-string SQL in `finish_and_persist_recording`
-/// cannot be coaxed into injection.
+/// reject anything else before addressing the persisted recorder store.
 fn validate_run_id_token(run_id: &str) -> Result<(), String> {
     if !run_id.starts_with("run_") {
         return Err(format!(
@@ -2424,6 +2991,8 @@ pub enum RecordPersistedEventError {
     InvalidRunId(String),
     /// The supplied run id was syntactically valid but absent from the store.
     RunNotFound(String),
+    /// A terminal run, or a run with an end stamp, cannot accept live events.
+    RunNotActive { run_id: String, status: String },
     /// `record_event` rejected the inputs (usually payload too large).
     Validation(RecorderEventError),
     /// The caller asserted a previous-event-hash that disagrees with persisted chain.
@@ -2437,6 +3006,10 @@ impl std::fmt::Display for RecordPersistedEventError {
         match self {
             Self::InvalidRunId(message) | Self::Storage { message } => f.write_str(message),
             Self::RunNotFound(run_id) => write!(f, "recorder run not found: {run_id}"),
+            Self::RunNotActive { run_id, status } => write!(
+                f,
+                "recorder run {run_id} is not open for events (status {status})"
+            ),
             Self::Validation(error) => write!(f, "{error}"),
             Self::ChainMismatch { expected, provided } => write!(
                 f,
@@ -2447,6 +3020,14 @@ impl std::fmt::Display for RecordPersistedEventError {
 }
 
 impl std::error::Error for RecordPersistedEventError {}
+
+impl From<crate::db::DbError> for RecordPersistedEventError {
+    fn from(error: crate::db::DbError) -> Self {
+        Self::Storage {
+            message: format!("Failed to persist recorder event transaction: {error}"),
+        }
+    }
+}
 
 // ============================================================================
 // Events List
@@ -2981,7 +3562,9 @@ mod tests {
             source_type: ImportSourceType::Cass,
             source_id: "file:///Users/alice/private/cass.jsonl?api_key=redaction-fixture"
                 .to_string(),
-            input_json: None,
+            input_json: Some(
+                json!({"lines": [{"line": 1, "content": "source reference fixture"}]}).to_string(),
+            ),
             input_path: Some("/Volumes/USBNVME16TB/private/cass-view.json".to_string()),
             agent_id: Some("codex".to_string()),
             session_id: None,
@@ -2993,6 +3576,14 @@ mod tests {
         };
 
         let report = plan_recorder_import(&options).map_err(|error| error.to_string())?;
+        ensure(report.events.len(), 1, "source span present in preview")?;
+        ensure(
+            report.events[0]
+                .source_span_id
+                .contains("redaction-fixture"),
+            true,
+            "display redaction preserves internal source identity",
+        )?;
         let rendered = format!("{}\n{}", report.data_json(), report.human_summary());
 
         ensure(
@@ -3179,6 +3770,100 @@ mod tests {
         assert_eq!(report.run_id, "run_test");
         assert_eq!(report.status, RecorderRunStatus::Completed);
         assert_eq!(report.event_count, 10);
+    }
+
+    #[test]
+    fn finish_holds_writer_fence_from_rollup_through_terminal_publication() -> TestResult {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let database = directory.path().join("recorder-finish-fence.db");
+        let conn =
+            crate::db::DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        conn.migrate().map_err(|error| error.to_string())?;
+        let started = start_and_persist_recording(
+            &conn,
+            &RecorderStartOptions {
+                agent_id: "agent_finish_fence".to_owned(),
+                session_id: None,
+                workspace_id: None,
+                dry_run: false,
+            },
+        )
+        .map_err(|error| error.message())?;
+        let event = RecorderEventOptions {
+            run_id: started.run_id.clone(),
+            event_type: RecorderEventType::StateChange,
+            payload: Some("before finish".to_owned()),
+            redact: false,
+            previous_event_hash: None,
+            max_payload_bytes: DEFAULT_MAX_RECORDER_PAYLOAD_BYTES,
+            dry_run: false,
+        };
+        record_and_persist_event(&conn, &event).map_err(|error| error.to_string())?;
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (append_tx, append_rx) = mpsc::channel();
+        let (attempt_tx, attempt_rx) = mpsc::channel();
+        let contender = std::thread::spawn(move || -> Result<_, String> {
+            let writer =
+                crate::db::DbConnection::open_file(database).map_err(|error| error.to_string())?;
+            ready_tx.send(()).map_err(|error| error.to_string())?;
+            append_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| error.to_string())?;
+            attempt_tx.send(()).map_err(|error| error.to_string())?;
+            Ok(record_and_persist_event(&writer, &event))
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| error.to_string())?;
+        let finished = with_recorder_finish_rollup_hook(
+            move |connection| {
+                assert!(
+                    connection.write_owner_depth_for_test() > 0,
+                    "the rollup must be read under the same writer fence as finalization"
+                );
+                assert!(append_tx.send(()).is_ok(), "release waiting appender");
+                assert!(
+                    attempt_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+                    "appender reaches the contested transaction before finish commits"
+                );
+            },
+            || {
+                finish_and_persist_recording(
+                    &conn,
+                    &RecorderFinishOptions {
+                        run_id: started.run_id.clone(),
+                        status: RecorderRunStatus::Completed,
+                        dry_run: false,
+                    },
+                )
+            },
+        )
+        .map_err(|error| error.message())?;
+        let appended = contender
+            .join()
+            .map_err(|_| "append thread panicked".to_owned())??;
+        assert!(matches!(
+            appended,
+            Err(RecordPersistedEventError::RunNotActive { .. })
+        ));
+        assert_eq!(finished.event_count, 1);
+        let stored = conn
+            .get_recorder_run(&started.run_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "finished run disappeared".to_owned())?;
+        assert_eq!(stored.event_count, 1);
+        assert_eq!(stored.ended_at.as_deref(), Some(finished.ended_at.as_str()));
+        assert_eq!(
+            conn.list_recorder_events(&started.run_id)
+                .map_err(|error| error.to_string())?
+                .len(),
+            1
+        );
+        Ok(())
     }
 
     #[test]
@@ -3586,8 +4271,8 @@ mod tests {
     #[test]
     fn links_schema_is_stable() -> TestResult {
         ensure(
-            RECORDER_LINKS_SCHEMA_V1,
-            "ee.recorder.links.v1",
+            RECORDER_LINKS_SCHEMA_V2,
+            "ee.recorder.links.v2",
             "links schema",
         )
     }
@@ -3611,7 +4296,7 @@ mod tests {
             dry_run: false,
         };
 
-        let report = add_link(&options);
+        let report = plan_recorder_link(&options).expect("a well-formed association has a preview");
 
         assert!(report.link.link_id.starts_with("link_"));
         assert_eq!(report.link.run_id, "run_test");
@@ -3629,7 +4314,7 @@ mod tests {
             limit: 10,
         };
 
-        let report = list_links(&options);
+        let report = list_links_from_records(&options, &[]);
 
         assert!(report.links.is_empty());
         assert_eq!(report.total_count, 0);
@@ -3789,6 +4474,473 @@ mod tests {
         ensure(stored_events[1].sequence, 2, "second event sequence")
     }
 
+    fn recorder_link_fixture()
+    -> Result<(crate::db::DbConnection, String, RecorderLinkAddOptions), String> {
+        let connection =
+            crate::db::DbConnection::open_memory().map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let workspace_id = "wsp_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned();
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &crate::db::CreateWorkspaceInput {
+                    path: "/fixture/recorder-links".to_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let mut import = executable_recorder_import_options("cass://recorder-link-fixture");
+        import.workspace_id = Some(workspace_id.clone());
+        let run = execute_recorder_import(&import, &connection).map_err(|error| error.message)?;
+        connection.execute_raw("INSERT INTO pack_records (id, workspace_id, query, profile, max_tokens, used_tokens, item_count, omitted_count, pack_hash, created_at) VALUES ('pack_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'wsp_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'recorder fixture', 'compact', 256, 0, 0, 0, 'fixture-pack-hash', '2026-11-30T00:00:00Z')").map_err(|error| error.to_string())?;
+        Ok((
+            connection,
+            workspace_id,
+            RecorderLinkAddOptions {
+                run_id: run.run_id,
+                link_type: RecorderLinkType::ContextPack,
+                artifact_id: "pack_aaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                metadata: Some(r#"{"b":2,"a":1}"#.to_owned()),
+                dry_run: false,
+            },
+        ))
+    }
+
+    #[test]
+    fn persisted_recorder_links_replay_receipts_without_touching_events_or_audit() -> TestResult {
+        let (connection, workspace_id, mut options) = recorder_link_fixture()?;
+        let before_events = connection
+            .list_recorder_events(&options.run_id)
+            .map_err(|e| e.to_string())?;
+        let first = add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        assert!(!first.dry_run && !first.replayed);
+        assert_eq!(first.link.metadata.as_deref(), Some(r#"{"a":1,"b":2}"#));
+        let before_replay = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        options.metadata = Some(r#"{ "a": 1, "b": 2 }"#.to_owned());
+        let replay = add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        assert!(replay.replayed && !replay.dry_run);
+        assert_eq!(replay.link.to_json(), first.link.to_json());
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before_replay
+        );
+        assert_eq!(
+            connection
+                .list_recorder_events(&options.run_id)
+                .map_err(|e| e.to_string())?,
+            before_events
+        );
+        assert_eq!(
+            connection
+                .list_audit_by_action(RECORDER_LINK_AUDIT_ACTION, None)
+                .map_err(|e| e.to_string())?
+                .len(),
+            1
+        );
+        options.metadata = Some(r#"{"a":2}"#.to_owned());
+        let error = add_link(&connection, &workspace_id, &options)
+            .expect_err("a conflicting receipt must not overwrite an association");
+        assert!(error.message().contains("different metadata"));
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before_replay
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_link_dry_run_redacts_metadata_without_opening_or_mutating_a_store() -> TestResult {
+        let (connection, workspace_id, mut options) = recorder_link_fixture()?;
+        options.dry_run = true;
+        options.run_id = "run_unstored".to_owned();
+        options.metadata = Some(
+            r#"{"path":"/home/private/notes.txt","token":"ghp_abcdefghijklmnopqrstuvwxyz123456"}"#
+                .to_owned(),
+        );
+        let before = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        let planned = plan_recorder_link(&options).map_err(|e| e.message())?;
+        let repeated = add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        assert_eq!(planned.data_json(), repeated.data_json());
+        let output = planned.data_json().to_string();
+        assert!(!output.contains("abcdefghijklmnopqrstuvwxyz123456"));
+        assert!(!output.contains("/home/private/notes.txt"));
+        assert!(planned.dry_run && !planned.replayed);
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before
+        );
+        options.link_type = RecorderLinkType::PreflightRun;
+        options.artifact_id = "pf_../../private".to_owned();
+        assert!(
+            plan_recorder_link(&options).is_err(),
+            "artifact IDs cannot select a filesystem path"
+        );
+        options.artifact_id = "pf_existing".to_owned();
+        options.metadata = Some("{".to_owned());
+        assert!(
+            plan_recorder_link(&options).is_err(),
+            "invalid metadata fails before persistence"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_links_reject_missing_foreign_targets_and_roll_back_audit_failure() -> TestResult {
+        let (connection, workspace_id, options) = recorder_link_fixture()?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        for invalid in [
+            RecorderLinkAddOptions {
+                run_id: "run_missing".to_owned(),
+                ..options.clone()
+            },
+            RecorderLinkAddOptions {
+                artifact_id: "pack_missing".to_owned(),
+                ..options.clone()
+            },
+        ] {
+            let error = add_link(&connection, &workspace_id, &invalid)
+                .expect_err("unknown endpoints must not create a link");
+            assert!(matches!(error, crate::models::DomainError::NotFound { .. }));
+        }
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before
+        );
+        let foreign = "wsp_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+        connection
+            .insert_workspace(
+                foreign,
+                &crate::db::CreateWorkspaceInput {
+                    path: "/fixture/recorder-foreign".to_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let before_foreign = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        let foreign_error = add_link(&connection, foreign, &options)
+            .expect_err("a scoped run belongs to its own workspace");
+        assert!(matches!(
+            foreign_error,
+            crate::models::DomainError::NotFound { .. }
+        ));
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before_foreign
+        );
+        connection.execute_raw("CREATE TRIGGER reject_recorder_link_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'recorder.link.add' BEGIN SELECT RAISE(ABORT, 'recorder link audit rejected'); END;").map_err(|e| e.to_string())?;
+        let error = add_link(&connection, &workspace_id, &options)
+            .expect_err("audit failure must reject the whole link transaction");
+        assert!(error.message().contains("recorder link audit rejected"));
+        assert_eq!(
+            connection
+                .count_table_rows("recorder_links")
+                .map_err(|e| e.to_string())?,
+            0
+        );
+        assert_eq!(
+            connection
+                .list_audit_by_action(RECORDER_LINK_AUDIT_ACTION, None)
+                .map_err(|e| e.to_string())?
+                .len(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_link_lists_count_before_limit_and_preserve_caller_snapshot() -> TestResult {
+        let (connection, workspace_id, mut options) = recorder_link_fixture()?;
+        add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        connection.execute_raw("INSERT INTO pack_records (id, workspace_id, query, profile, max_tokens, used_tokens, item_count, omitted_count, pack_hash, created_at) VALUES ('pack_bbbbbbbbbbbbbbbbbbbbbbbbbb', 'wsp_aaaaaaaaaaaaaaaaaaaaaaaaaa', 'second recorder fixture', 'compact', 256, 0, 0, 0, 'fixture-second-pack', '2026-11-30T00:00:01Z')").map_err(|e| e.to_string())?;
+        options.artifact_id = "pack_bbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned();
+        add_link(&connection, &workspace_id, &options).map_err(|e| e.message())?;
+        let filter = RecorderLinksListOptions {
+            run_id: Some(options.run_id.clone()),
+            link_type: Some(RecorderLinkType::ContextPack),
+            artifact_id: None,
+            limit: 1,
+        };
+        connection
+            .begin_read_snapshot()
+            .map_err(|e| e.to_string())?;
+        let listed = list_links(&connection, &workspace_id, &filter).map_err(|e| e.message())?;
+        assert_eq!(listed.total_count, 2);
+        assert_eq!(listed.links.len(), 1);
+        assert!(
+            connection.begin_read_snapshot().is_err(),
+            "listing must leave the caller's snapshot open"
+        );
+        connection
+            .rollback_read_snapshot()
+            .map_err(|e| e.to_string())?;
+        let exact = list_links(
+            &connection,
+            &workspace_id,
+            &RecorderLinksListOptions {
+                artifact_id: Some(options.artifact_id),
+                ..filter.clone()
+            },
+        )
+        .map_err(|e| e.message())?;
+        assert_eq!(exact.total_count, 1);
+        assert_eq!(exact.links.len(), 1);
+        let foreign = list_links(&connection, "wsp_bbbbbbbbbbbbbbbbbbbbbbbbbb", &filter)
+            .map_err(|e| e.message())?;
+        assert_eq!(foreign.total_count, 0);
+        assert!(foreign.links.is_empty());
+        assert!(
+            list_links(
+                &connection,
+                &workspace_id,
+                &RecorderLinksListOptions { limit: 0, ..filter }
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    fn executable_recorder_import_options(source_id: &str) -> RecorderImportOptions {
+        RecorderImportOptions {
+            source_type: ImportSourceType::Cass,
+            source_id: source_id.to_owned(),
+            input_json: Some(
+                json!({
+                    "lines": [
+                        {"line": 1, "content": "first event"},
+                        {"line": 2, "content": "{\"type\":\"tool_use\",\"name\":\"shell\"}"},
+                    ]
+                })
+                .to_string(),
+            ),
+            input_path: None,
+            agent_id: Some("import-agent".to_owned()),
+            session_id: Some("import-session".to_owned()),
+            workspace_id: None,
+            max_events: DEFAULT_RECORDER_IMPORT_LIMIT,
+            redact: false,
+            max_payload_bytes: DEFAULT_MAX_RECORDER_PAYLOAD_BYTES,
+            dry_run: false,
+        }
+    }
+
+    #[test]
+    fn recorder_import_exact_replay_preserves_rows_timestamps_and_audit() -> TestResult {
+        let connection = crate::db::DbConnection::open_memory().map_err(|e| e.to_string())?;
+        connection.migrate().map_err(|e| e.to_string())?;
+        let options = executable_recorder_import_options("cass://immutable-import");
+        let first = execute_recorder_import(&options, &connection).map_err(|e| e.message)?;
+        assert!(!first.replayed);
+        assert_eq!(first.events_imported, 2);
+        let before = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        let replay = execute_recorder_import(&options, &connection).map_err(|e| e.message)?;
+        assert!(replay.replayed);
+        assert_eq!(replay.events_imported, 0);
+        assert_eq!(replay.run_id, first.run_id);
+        assert_eq!(replay.started_at, first.started_at);
+        assert_eq!(replay.ended_at, first.ended_at);
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before
+        );
+        assert_eq!(
+            connection
+                .list_audit_by_action(RECORDER_IMPORT_AUDIT_ACTION, None)
+                .map_err(|e| e.to_string())?
+                .len(),
+            1
+        );
+
+        let plan = plan_recorder_import(&options).map_err(|e| e.message)?;
+        for (schema_id, payload) in [
+            (RECORDER_IMPORT_PLAN_SCHEMA_V1, plan.data_json()),
+            (RECORDER_IMPORT_RESULT_SCHEMA_V1, first.data_json()),
+        ] {
+            assert!(crate::models::schema::is_known_schema(schema_id));
+            let schema: JsonValue =
+                serde_json::from_str(&crate::output::render_schema_export_json(Some(schema_id)))
+                    .map_err(|e| e.to_string())?;
+            let properties = schema["properties"]
+                .as_object()
+                .ok_or("import schema properties")?;
+            for field in payload.as_object().ok_or("import payload object")?.keys() {
+                assert!(properties.contains_key(field), "{schema_id} omits {field}");
+            }
+            for required in schema["required"]
+                .as_array()
+                .ok_or("import required fields")?
+            {
+                assert!(
+                    payload
+                        .get(required.as_str().ok_or("required field string")?)
+                        .is_some()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_import_refuses_changed_payload_or_ownership_without_mutation() -> TestResult {
+        let connection = crate::db::DbConnection::open_memory().map_err(|e| e.to_string())?;
+        connection.migrate().map_err(|e| e.to_string())?;
+        let options = executable_recorder_import_options("cass://owned-import");
+        execute_recorder_import(&options, &connection).map_err(|e| e.message)?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        for change in ["body", "agent", "session", "workspace", "limit"] {
+            let mut changed = options.clone();
+            match change {
+                "body" => {
+                    let mut source: JsonValue = serde_json::from_str(
+                        changed.input_json.as_deref().ok_or("fixture source")?,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    // Same byte length and rollup counters; the event hash
+                    // itself must prevent this from being called a replay.
+                    source["lines"][0]["content"] = json!("other event");
+                    changed.input_json = Some(source.to_string());
+                }
+                "agent" => changed.agent_id = Some("another-agent".to_owned()),
+                "session" => changed.session_id = Some("another-session".to_owned()),
+                "workspace" => {
+                    changed.workspace_id = Some("wsp_01234567890123456789012345".to_owned());
+                }
+                "limit" => changed.max_events = 1,
+                _ => return Err("unknown fixture mutation".to_owned()),
+            }
+            let error = execute_recorder_import(&changed, &connection).expect_err(change);
+            assert_eq!(error.code, RecorderImportErrorCode::Conflict, "{change}");
+            assert_eq!(
+                connection
+                    .logical_table_digests()
+                    .map_err(|e| e.to_string())?,
+                before,
+                "{change}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_import_event_failure_rolls_back_run_prior_events_and_audit() -> TestResult {
+        let connection = crate::db::DbConnection::open_memory().map_err(|e| e.to_string())?;
+        connection.migrate().map_err(|e| e.to_string())?;
+        let options = executable_recorder_import_options("cass://atomic-import");
+        let plan = plan_recorder_import(&options).map_err(|e| e.message)?;
+        // A preexisting event owned by a different run makes the second
+        // append fail after this import has inserted its run and first event.
+        let occupied = start_and_persist_recording(
+            &connection,
+            &RecorderStartOptions {
+                agent_id: "existing-owner".to_owned(),
+                session_id: None,
+                workspace_id: None,
+                dry_run: false,
+            },
+        )
+        .map_err(|e| e.message())?;
+        connection
+            .insert_recorder_event(
+                &plan.events[1].event_id,
+                &recorder_import_event_input(&occupied.run_id, &plan.events[1]),
+            )
+            .map_err(|e| e.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        let error = execute_recorder_import(&options, &connection)
+            .expect_err("event collision must abort import");
+        assert_eq!(error.code, RecorderImportErrorCode::DatabaseError);
+        assert!(
+            connection
+                .get_recorder_run(&plan.run_id)
+                .map_err(|e| e.to_string())?
+                .is_none()
+        );
+        assert!(
+            connection
+                .list_recorder_events(&plan.run_id)
+                .map_err(|e| e.to_string())?
+                .is_empty()
+        );
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_import_dry_run_and_invalid_sources_do_not_write() -> TestResult {
+        let connection = crate::db::DbConnection::open_memory().map_err(|e| e.to_string())?;
+        connection.migrate().map_err(|e| e.to_string())?;
+        let options = executable_recorder_import_options("cass://preview-import");
+        let before = connection
+            .logical_table_digests()
+            .map_err(|e| e.to_string())?;
+        let mut preview = options.clone();
+        preview.dry_run = true;
+        let report = execute_recorder_import(&preview, &connection).map_err(|e| e.message)?;
+        assert!(report.dry_run);
+        assert_eq!(report.events_imported, 0);
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|e| e.to_string())?,
+            before
+        );
+        for invalid in ["missing", "future_connector", "malformed", "empty_identity"] {
+            let mut changed = options.clone();
+            match invalid {
+                "missing" => changed.input_json = None,
+                "future_connector" => {
+                    changed.source_type = ImportSourceType::Manual;
+                    changed.input_json = None;
+                }
+                "malformed" => changed.input_json = Some("{".to_owned()),
+                "empty_identity" => changed.source_id = "  ".to_owned(),
+                _ => return Err("unknown invalid source fixture".to_owned()),
+            }
+            assert!(
+                execute_recorder_import(&changed, &connection).is_err(),
+                "{invalid}"
+            );
+            assert_eq!(
+                connection
+                    .logical_table_digests()
+                    .map_err(|e| e.to_string())?,
+                before,
+                "{invalid}"
+            );
+        }
+        Ok(())
+    }
+
     /// Regression: `execute_recorder_import` previously inserted the run
     /// row with `ended_at = NULL` and never updated it, so the DB row's
     /// `ended_at` stayed NULL forever even though the API response stamped
@@ -3928,6 +5080,7 @@ mod tests {
             agent_id: "agent_redaction".to_string(),
             workspace_id: None,
             dry_run: false,
+            replayed: false,
             events_imported: 0,
             events_rejected: 0,
             payload_bytes: 0,

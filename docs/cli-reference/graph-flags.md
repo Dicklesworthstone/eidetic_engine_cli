@@ -19,7 +19,7 @@ These flags are accepted by every command:
 | `--robot` | boolean | false | Uses agent-oriented output defaults; currently implies JSON where supported. |
 | `--format <FORMAT>` | `human`, `json`, `toon`, `jsonl`, `compact`, `hook`, `markdown`, `mermaid` | `human` | Selects the renderer. Graph exports and Mermaid-style outputs should use explicit formats. |
 | `--fields <PRESET|FIELD_LIST>` | preset or comma-separated canonical fields | `standard` generally; `summary` for bare JSON-like `status` and `swarm brief` | Narrows or expands JSON fields for agent consumers. |
-| `--cards <LEVEL>` | `none`, `summary`, `math`, `full` | `math` | Controls card verbosity for human-oriented renderers. |
+| `--cards <LEVEL>` | `none`, `summary`, `math`, `full` | `math` | Controls `data.cards` in structured `ee why` output and in batch JSON and TOON from `ee pack` and `ee context`. Why cards explain recorded scores and feedback. The pack budget card reports token use and selected and omitted item counts. `none` omits cards, `summary` adds a short explanation, `math` adds the calculation, and `full` also identifies the source fields. |
 | `--schema` | boolean | false | Prints the JSON schema for the response envelope and exits. |
 | `--schema-version <VERSION>` | `v0`, `v1` | `v1` | Selects the response envelope schema version. |
 | `--meta` | boolean | false | Includes additional response-envelope metadata. |
@@ -27,7 +27,7 @@ These flags are accepted by every command:
 Example:
 
 ```bash
-ee --fields standard --cards summary --meta graph pagerank \
+ee --fields standard --meta graph pagerank \
   --workspace . --limit 5 --json
 ```
 
@@ -36,8 +36,9 @@ ee --fields standard --cards summary --meta graph pagerank \
 `ee pack "<task>"` is the canonical agent-facing context-pack surface. The
 soft-deprecated `ee context "<task>"` compatibility surface still owns several
 context-diagnostic flags that have not been promoted to `ee pack`, including
-`--ppr-weight`, `--stream`, `--include-tombstoned`, `--changed-symbol`, and
-`--changed-symbols-from-git`.
+`--ppr-weight` and `--redaction`. `--changed-symbol` and
+`--changed-symbols-from-git` work on both `ee context "<task>"` and
+`ee pack "<task>"`, but not on `ee pack --query-file` or `ee pack build`.
 
 | Command | Flag | Values | Default | Use |
 | --- | --- | --- | --- | --- |
@@ -252,7 +253,8 @@ Command-specific graph flags:
 | `ee graph snapshot refresh` | `--graph <GRAPH>` | `memory_links`, `causal`, `revision`, `rules`, `contradictions`, `all` | `memory_links` | Selects which graph family to refresh. |
 | `ee graph snapshot refresh` | `--min-weight`, `--min-confidence`, `--link-limit` | see above | omitted | Filters `memory_links` refreshes. |
 | `ee graph feature-enrichment` | `--dry-run` | boolean | false | Reads the persisted graph snapshot and reports enrichment without writes. |
-| `ee graph feature-enrichment` | `--database`, `--min-weight`, `--min-confidence`, `--link-limit` | see above | see above | Filters the enrichment graph. |
+| `ee graph feature-enrichment` | `--database <PATH>` | filesystem path | `<workspace>/.ee/ee.db` | Reads the persisted graph snapshot. |
+| `ee graph feature-enrichment` | `--min-weight`, `--min-confidence`, `--link-limit` | see above | omitted | Accepted for parity, not applied: enrichment reads the persisted snapshot, so set them on `centrality-refresh` or `snapshot refresh`. |
 | `ee graph feature-enrichment` | `--max-features <COUNT>` | integer | omitted | Caps emitted enriched features. |
 | `ee graph feature-enrichment` | `--min-combined-score <SCORE>` | `0.0..=1.0` | omitted | Drops graph features below a combined score threshold. |
 | `ee graph feature-enrichment` | `--max-selection-boost <BOOST>` | float | omitted | Caps derived selection boosts. |

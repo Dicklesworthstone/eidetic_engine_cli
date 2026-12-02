@@ -674,6 +674,9 @@ pub fn redact_memory_record(
         anchor.value = redact_content(&anchor.value, level);
         anchor.provenance = redact_provenance_uri(&anchor.provenance, level);
     }
+    if record.content == crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT {
+        record.dedup_indexed = None;
+    }
     if level == RedactionLevel::None {
         return record;
     }
@@ -682,7 +685,11 @@ pub fn redact_memory_record(
     // exclude content that has not been revealed. Redacting it would turn a
     // sealed memory into an ordinary (redacted) search document on import.
     if record.content != crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT {
-        record.content = redact_content(&record.content, level);
+        let disclosed = redact_content(&record.content, level);
+        if disclosed != record.content {
+            record.dedup_indexed = None;
+        }
+        record.content = disclosed;
     }
     // Replace any incoming commitment as well: it may describe content that
     // has already been withheld, including the original body of a sealed row.
@@ -1154,6 +1161,7 @@ impl<W: Write> JsonlExporter<W> {
         let json = if self.export_scope == ExportScope::MetadataOnly {
             let mut meta_only = redacted;
             meta_only.content = String::new();
+            meta_only.dedup_indexed = None;
             // Scope can withhold a body even when redaction is disabled. Its
             // commitment must describe the emitted empty body in that case too.
             meta_only.content_hash = Some(blake3_digest(&meta_only.content));
@@ -2096,6 +2104,49 @@ mod tests {
             .created_at("2026-04-30T12:00:00Z")
             .build()
             .expect("memory has required fields")
+    }
+
+    #[test]
+    fn dedup_eligibility_requires_a_disclosed_unmodified_body() {
+        for (body, level, scope, included) in [
+            (
+                "Run tests before release",
+                RedactionLevel::Minimal,
+                ExportScope::All,
+                true,
+            ),
+            (
+                "Sensitive receipt",
+                RedactionLevel::Full,
+                ExportScope::All,
+                false,
+            ),
+            (
+                crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT,
+                RedactionLevel::None,
+                ExportScope::All,
+                false,
+            ),
+            (
+                "Private body",
+                RedactionLevel::None,
+                ExportScope::MetadataOnly,
+                false,
+            ),
+        ] {
+            let mut record = export_memory("mem-001", body);
+            record.dedup_indexed = Some(true);
+            let mut output = Vec::new();
+            JsonlExporter::new(&mut output, level, scope)
+                .write_memory(record)
+                .expect("write projected memory");
+            let row: serde_json::Value = serde_json::from_slice(&output).expect("memory line");
+            assert_eq!(
+                row.get("dedup_indexed")
+                    .and_then(serde_json::Value::as_bool),
+                included.then_some(true)
+            );
+        }
     }
 
     #[test]

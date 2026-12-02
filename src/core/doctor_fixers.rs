@@ -380,9 +380,8 @@ pub fn fix_cass_integration_drift(workspace_root: &Path) -> FixerDispatch {
     )
 }
 
-/// FM-PS-01: policy_safety rules are out of sync between the project TOML
-/// and the running binary's policy registry. Auto-fix is advisory; policy
-/// changes require explicit human review per AGENTS.md.
+/// FM-PS-01: the running binary rejected a workspace policy setting.
+/// Record guidance so the operator can preserve the intended policy.
 #[must_use]
 pub fn fix_policy_safety_inconsistent(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
@@ -390,8 +389,11 @@ pub fn fix_policy_safety_inconsistent(workspace_root: &Path) -> FixerDispatch {
         "error",
         workspace_root.join(".ee/config.toml"),
         &[
-            "Diff `.ee/config.toml` `[policy.safety]` block against the binary's policy registry.",
-            "Apply the reconciled values manually; doctor never silently mutates policy.",
+            "Review the policy section identified by the workspace check in .ee/config.toml.",
+            &format!(
+                "After correcting it, verify the configuration with ee config show --workspace {} --json.",
+                shell_quote_arg(&workspace_root.to_string_lossy())
+            ),
         ],
     )
 }
@@ -535,6 +537,7 @@ pub const FIX_DISPATCHED_FINDINGS: &[&str] = &[
     "model_staging_dirs_abandoned",
     "state_file_permission_drift",
     "state_directory_permission_drift",
+    "policy_safety_inconsistent",
 ];
 
 /// How `ee doctor --fix` treats one failing doctor check.
@@ -684,6 +687,7 @@ pub fn fix_finding_for_check(
         // directory. `--fix` is opt-in, and a detector whose repair never runs
         // is the gap this bead exists to close.
         Some("EE-E101") if check_name == "workspace" => Some("workspace_config_malformed_toml"),
+        Some("EE-E102") if check_name == "workspace" => Some("policy_safety_inconsistent"),
         Some("EE-E305") if check_name == "model_staging_dirs" => {
             Some("model_staging_dirs_abandoned")
         }
@@ -720,14 +724,11 @@ pub fn fix_dispatch_for_finding(workspace_root: &Path, finding: &str) -> Option<
             Some(fix_schema_migration_pending(workspace_root, "V_LATEST"))
         }
         "cass_integration_drift" => Some(fix_cass_integration_drift(workspace_root)),
+        "policy_safety_inconsistent" => Some(fix_policy_safety_inconsistent(workspace_root)),
         // bd-223vl. Takes only `workspace_root`, which is why this one of the
         // nine unwired fixers fits the table as it stands. FIVE of the others
         // need check-derived arguments (a row count, a summary, a label, a
         // path) that this signature cannot carry.
-        //
-        // The policy-safety fixer also takes only `workspace_root`, but has
-        // no detector. Graph snapshot inspection now emits EE-E304 and is
-        // dispatched above; its operation remains explicitly advisory.
         //
         // EDITING THIS BODY: never write a fixer name immediately followed by
         // an open paren inside a comment here. `dispatched_fixers` in the test

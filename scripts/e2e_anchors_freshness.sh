@@ -37,6 +37,9 @@ ee_supports() { "$EE_BIN" "$@" --help >/dev/null 2>&1; }
 ee_json() { "$EE_BIN" "$@" 2>/dev/null || true; }
 
 with_temp_workspace WS
+# All commands, including memory show's default store resolution, address
+# the same database.
+export EE_DATABASE_PATH="$WS/.ee/ee.db"
 
 step "seed a tiny source tree with a resolvable symbol"
 mkdir -p "$WS/src"
@@ -49,6 +52,11 @@ impl Widget {
     }
 }
 RUST
+git -C "$WS" init -q
+git -C "$WS" add src/widget.rs
+git -C "$WS" -c user.name="ee test" -c user.email="ee@example.test" \
+    -c commit.gpgsign=false commit -qm "capture the original renderer"
+baseline="$(git -C "$WS" rev-parse HEAD)"
 
 step "init workspace"
 init_out="$(ee_json init --workspace "$WS" --json)"
@@ -57,7 +65,7 @@ assert_jq "$init_out" '.success == true' "ee init succeeds"
 step "remember a memory anchored to the symbol Widget::render"
 remembered="$(ee_json remember \
     "The renderer lives at \`src/widget.rs\`; entry point \`Widget::render\` returns the version string." \
-    --workspace "$WS" --level procedural --kind rule --json)"
+    --workspace "$WS" --source "git-sha://$baseline" --level procedural --kind rule --json)"
 assert_jq "$remembered" '.success == true' "remember succeeds"
 mem_id="$(printf '%s' "$remembered" | jq -r '.data.memory_id // empty')"
 assert_eq "$([ -n "$mem_id" ] && echo present || echo missing)" "present" \
@@ -103,33 +111,38 @@ fi
 # Bounded steward drift job over git-changed files (bd-1n0np.3.7 part 2). When
 # wired, this run recomputes the anchored symbol's content-hash, detects the
 # v1->v2 change, and writes an audited memory.freshness_transition row.
+# Not built: there is no top-level `ee steward` command and no
+# --bounded-to-git-changed flag, and insert_memory_freshness_transition_audit
+# (src/db/mod.rs) has only a test caller. 3.7 and 3.8 were force-closed with
+# this wiring named as follow-up; bd-49mts tracks it and the drops below.
 if ee_supports steward run; then
     step "run the bounded freshness steward over git-changed files"
     steward_out="$(ee_json steward run --workspace "$WS" --bounded-to-git-changed --json)"
     assert_jq "$steward_out" '.success == true' "bounded steward run succeeds"
 else
-    log_drop 1 "bounded freshness steward absent (bd-1n0np.3.7): when wired, assert it writes an audited memory.freshness_transition row (previousState=current,newState=stale,driftCode=memory_drift_source_changed) for the content change"
+    log_drop 1 "bounded freshness steward not built (bd-49mts; left when bd-1n0np.3.7 was force-closed): when wired, assert it writes an audited memory.freshness_transition row (previousState=current,newState=stale,driftCode=memory_drift_source_changed) for the content change"
 fi
 
-# ee memory show freshness status (bd-1n0np.3.8).
-if ee_supports memory show; then
-    show_out="$(ee_json memory show "$mem_id" --workspace "$WS" --json)"
-    if printf '%s' "$show_out" | jq -e '.data.freshness != null' >/dev/null 2>&1; then
-        step "ee memory show surfaces freshness status after drift"
-        assert_jq "$show_out" '(.data.freshness.state // "") | test("changed|stale|suspect")' \
-            "memory show reports a non-current freshness state after the symbol changed"
-    else
-        log_drop 1 "ee memory show has no freshness block yet (bd-1n0np.3.8): when wired, assert data.freshness.state == symbol_changed/stale"
-    fi
-else
-    log_drop 1 "ee memory show absent; freshness-status assertion skipped"
-fi
+step "inspect the changed file through memory show and the show alias"
+show_out="$(ee_json memory show "$mem_id" --workspace "$WS" --json)"
+assert_jq "$show_out" '.success and (.data.freshness | .state == "changed" and .topReason == "code_anchor_hash_changed" and .anchorCount > 0)' \
+    "memory show reports changed bytes against the captured commit"
+alias_out="$(ee_json show "$mem_id" --workspace "$WS" --json)"
+assert_eq "$(jq -cS '.data.freshness' <<<"$alias_out")" "$(jq -cS '.data.freshness' <<<"$show_out")" \
+    "show alias reports identical freshness evidence"
+
+step "inspect the same database from another workspace"
+mkdir -p "$WS/other/src"
+cp "$WS/src/widget.rs" "$WS/other/src/widget.rs"
+other_out="$(ee_json memory show "$mem_id" --database "$EE_DATABASE_PATH" --workspace "$WS/other" --json)"
+assert_jq "$other_out" '.success and (.data.freshness | .state == "unverifiable" and .topReason == "code_anchor_workspace_mismatch")' \
+    "a different workspace cannot supply freshness evidence for this memory"
 
 # Pack per-item symbol_drift facet + rank-down + live file:line (bd-1n0np.3.7/3.8).
-log_drop 1 "pack symbol_drift facet absent (bd-1n0np.3.8): when wired, assert a pack for this task still INCLUDES the drifted memory (rank-down, not removed), tags it freshness: symbol_drift, and carries the live file:line in its provenance"
+log_drop 1 "pack freshness facet not asserted yet (bd-49mts): packs carry PackFreshnessFacet with kind stale_anchor or memory_drift (there is no symbol_drift kind); when this script can run, assert a pack for this task still INCLUDES the drifted memory (rank-down, not removed), carries that facet, and keeps the live file:line in its provenance"
 
 # Revalidate curation candidate (bd-1n0np.3.8).
-log_drop 1 "revalidate curation candidate absent (bd-1n0np.3.8): when wired, assert ee curate candidates surfaces a 'revalidate' candidate for the drifted memory"
+log_drop 1 "revalidate curation candidate not built (bd-49mts; left when bd-1n0np.3.8 was force-closed): when wired, assert ee curate candidates surfaces a 'revalidate' candidate for the drifted memory"
 
 # Conservatism: rename/move => unknown, never stale (bd-1n0np.3.7).
 step "rename the symbol (refactor ambiguity must stay advisory, never stale)"
@@ -142,6 +155,6 @@ impl Widget {
     }
 }
 RUST
-log_drop 1 "rename=unknown conservatism not observable without the steward (bd-1n0np.3.7): when wired, assert a rename/move yields freshness status=unknown/suspect (advisory), NEVER stale"
+log_drop 1 "rename=unknown conservatism not observable without the steward (bd-49mts; left when bd-1n0np.3.7 was force-closed): when wired, assert a rename/move yields freshness status=unknown/suspect (advisory), NEVER stale"
 
 harness_summary

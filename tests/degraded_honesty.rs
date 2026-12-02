@@ -750,6 +750,23 @@ fn init_workspace(workspace: &Path, context: &str) -> TestResult {
     )
 }
 
+/// An initialized workspace owned by one test. A command run without
+/// `--workspace` discovers the nearest `.ee/` above the cwd, which is the crate
+/// root, so its verdict depended on the store of whichever checkout ran it; a
+/// lane worker's holds a database fsqlite rejects as malformed
+/// (bd-tests-walk-up-into-checkout-store-uuaa3).
+fn initialized_workspace(name: &str) -> Result<PathBuf, String> {
+    let workspace = unique_artifact_dir(name)?.join("workspace");
+    fs::create_dir_all(&workspace).map_err(|error| {
+        format!(
+            "failed to create workspace {}: {error}",
+            workspace.display()
+        )
+    })?;
+    init_workspace(&workspace, name)?;
+    Ok(workspace)
+}
+
 #[test]
 fn context_without_database_uses_honest_error_envelope_and_e2e_log() -> TestResult {
     let workspace_root = unique_artifact_dir("context-missing-db-workspace")?;
@@ -862,10 +879,20 @@ fn context_without_database_uses_honest_error_envelope_and_e2e_log() -> TestResu
 
 #[test]
 fn successful_capabilities_output_has_no_fake_success_markers() -> TestResult {
+    // Without --workspace, capabilities probes storage, search, cass and the
+    // index at the bare cwd (default_workspace_path), which here is the crate
+    // root, and so reads the checkout's own store. The flag reaches the same
+    // gather_with_workspace, just with a store of the test's own.
+    let workspace = initialized_workspace("capabilities-success-workspace")?;
     let result = run_ee_logged(
         "capabilities-success",
-        None,
-        vec!["--json".to_owned(), "capabilities".to_owned()],
+        Some(&workspace),
+        vec![
+            "--workspace".to_owned(),
+            workspace.display().to_string(),
+            "--json".to_owned(),
+            "capabilities".to_owned(),
+        ],
     )?;
 
     ensure_equal(&result.exit_code, &0, "capabilities exit code")?;
@@ -921,10 +948,18 @@ fn retrieval_graph_memory_curate_rule_and_status_commands_have_no_fake_contract_
     .map_err(|error| format!("failed to write {}: {error}", query_file.display()))?;
     let query_file_arg = query_file.display().to_string();
 
+    // Status asserts exit 0, so it gets an initialized workspace of its own;
+    // the commands below keep the uninitialized one they were written against.
+    let status_workspace = initialized_workspace("status-success-workspace")?;
     let status_result = run_ee_logged(
         "status-success-contract",
-        None,
-        vec!["--json".to_owned(), "status".to_owned()],
+        Some(&status_workspace),
+        vec![
+            "--workspace".to_owned(),
+            status_workspace.display().to_string(),
+            "--json".to_owned(),
+            "status".to_owned(),
+        ],
     )?;
     ensure_equal(&status_result.exit_code, &0, "status exit code")?;
     ensure(
@@ -1334,11 +1369,15 @@ fn support_bundle_commands_create_real_bundles_with_redacted_diagnostics() -> Te
     let out_dir = artifact_dir.join("bundle-output");
     fs::create_dir_all(&out_dir)
         .map_err(|error| format!("failed to create {}: {error}", out_dir.display()))?;
+    let workspace = initialized_workspace("support-bundle-workspace")?;
+    let workspace_arg = workspace.display().to_string();
 
     let result = run_ee_logged(
         "support-bundle-dry-run",
-        None,
+        Some(&workspace),
         vec![
+            "--workspace".to_owned(),
+            workspace_arg.clone(),
             "--json".to_owned(),
             "support".to_owned(),
             "bundle".to_owned(),
@@ -1372,8 +1411,10 @@ fn support_bundle_commands_create_real_bundles_with_redacted_diagnostics() -> Te
 
     let result = run_ee_logged(
         "support-bundle-create",
-        None,
+        Some(&workspace),
         vec![
+            "--workspace".to_owned(),
+            workspace_arg.clone(),
             "--json".to_owned(),
             "support".to_owned(),
             "bundle".to_owned(),
@@ -1789,19 +1830,25 @@ fn support_bundle_commands_create_real_bundles_with_redacted_diagnostics() -> Te
             .is_some(),
         "support bundle QoS summary must include structured degraded array".to_owned(),
     )?;
-    let raw_workspace_path = env::current_dir()
+    // The bundle describes `workspace`, so that is the path that must not leak.
+    // The cwd is still checked, since the bundle has no business naming it.
+    let raw_cwd_path = env::current_dir()
         .map_err(|error| format!("failed to read current directory: {error}"))?
         .display()
         .to_string();
-    ensure(
-        !qos_lane_summary.contains(&raw_workspace_path),
-        "support bundle QoS summary must not include the raw workspace path".to_owned(),
-    )?;
+    for (raw_path, label) in [(&workspace_arg, "workspace"), (&raw_cwd_path, "cwd")] {
+        ensure(
+            !qos_lane_summary.contains(raw_path.as_str()),
+            format!("support bundle QoS summary must not include the raw {label} path"),
+        )?;
+    }
 
     let inspect_result = run_ee_logged(
         "support-bundle-inspect",
-        None,
+        Some(&workspace),
         vec![
+            "--workspace".to_owned(),
+            workspace_arg,
             "--json".to_owned(),
             "support".to_owned(),
             "inspect".to_owned(),
@@ -2686,10 +2733,13 @@ fn learn_read_and_proposal_commands_use_persisted_ledgers() -> TestResult {
 
 #[test]
 fn lab_replay_reports_missing_frozen_inputs_without_generated_success() -> TestResult {
+    let workspace = initialized_workspace("lab-replay-workspace")?;
     let result = run_ee_logged(
         "lab-replay-missing-frozen-inputs",
-        None,
+        Some(&workspace),
         vec![
+            "--workspace".to_owned(),
+            workspace.display().to_string(),
             "--json".to_owned(),
             "lab".to_owned(),
             "replay".to_owned(),
@@ -3135,10 +3185,13 @@ fn procedure_list_reports_persisted_records_without_unavailable_sentinel() -> Te
 
 #[test]
 fn situation_classify_reports_heuristic_routing_without_unavailable_sentinel() -> TestResult {
+    let workspace = initialized_workspace("situation-classify-workspace")?;
     let result = run_ee_logged(
         "situation-classify-heuristic",
-        None,
+        Some(&workspace),
         vec![
+            "--workspace".to_owned(),
+            workspace.display().to_string(),
             "--json".to_owned(),
             "situation".to_owned(),
             "classify".to_owned(),
@@ -3221,12 +3274,27 @@ fn situation_classify_reports_heuristic_routing_without_unavailable_sentinel() -
 
 #[test]
 fn plan_goal_and_explain_report_catalog_reasoning_without_unavailable_sentinel() -> TestResult {
+    // An explicit empty workspace. Without one, discovery walks up from the test's
+    // cwd (the crate root) and the recipe catalog reads whatever `.ee/ee.db` it finds
+    // there, so the result depended on the checkout running the test: a lane run
+    // exited 3 (storage), which the catalog-only path cannot produce.
+    let workspace_root = unique_artifact_dir("plan-catalog-workspace")?;
+    let workspace = workspace_root.join("workspace");
+    fs::create_dir_all(&workspace).map_err(|error| {
+        format!(
+            "failed to create workspace {}: {error}",
+            workspace.display()
+        )
+    })?;
+    let workspace_arg = workspace.display().to_string();
     let commands = [
         (
             "plan-goal-catalog",
             "plan goal",
-            "ee.plan.recommend.v1",
+            "ee.plan.goal.v1",
             vec![
+                "--workspace".to_owned(),
+                workspace_arg.clone(),
                 "--json".to_owned(),
                 "plan".to_owned(),
                 "goal".to_owned(),
@@ -3239,6 +3307,8 @@ fn plan_goal_and_explain_report_catalog_reasoning_without_unavailable_sentinel()
             "plan explain",
             "ee.plan.explain.v1",
             vec![
+                "--workspace".to_owned(),
+                workspace_arg,
                 "--json".to_owned(),
                 "plan".to_owned(),
                 "explain".to_owned(),
@@ -3248,9 +3318,13 @@ fn plan_goal_and_explain_report_catalog_reasoning_without_unavailable_sentinel()
     ];
 
     for (artifact_name, command, schema, args) in commands {
-        let result = run_ee_logged(artifact_name, None, args)?;
+        let result = run_ee_logged(artifact_name, Some(&workspace), args)?;
 
-        ensure_equal(&result.exit_code, &0, &format!("{command} exit code"))?;
+        ensure_equal(
+            &result.exit_code,
+            &0,
+            &format!("{command} exit code (stdout: {})", result.stdout.trim()),
+        )?;
         ensure(
             result.stderr.is_empty(),
             format!("{command} JSON response must keep stderr empty"),
@@ -3268,15 +3342,10 @@ fn plan_goal_and_explain_report_catalog_reasoning_without_unavailable_sentinel()
             json!(true),
             &format!("{command} success flag"),
         )?;
-        let expected_command = if command == "plan goal" {
-            "plan recommend"
-        } else {
-            "plan explain"
-        };
         ensure_json_pointer(
             &result.parsed,
             "/data/command",
-            json!(expected_command),
+            json!(command),
             &format!("{command} command label"),
         )?;
         ensure(
@@ -3284,13 +3353,29 @@ fn plan_goal_and_explain_report_catalog_reasoning_without_unavailable_sentinel()
             format!("{command} must not emit the removed unavailable sentinel"),
         )?;
         if command == "plan goal" {
+            // bd-2iqsl: plan goal returns the profile-aware GoalPlan, one catalog
+            // recipe as ordered steps, not plan recommend's ranked list.
             ensure(
                 result
                     .parsed
-                    .pointer("/data/recommendations")
+                    .pointer("/data/steps")
                     .and_then(Value::as_array)
-                    .is_some_and(|items| !items.is_empty()),
-                "plan goal must return at least one catalog recommendation",
+                    .is_some_and(|steps| !steps.is_empty()),
+                "plan goal must return at least one ordered step",
+            )?;
+            ensure(
+                result
+                    .parsed
+                    .pointer("/data/recipeId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|recipe| !recipe.is_empty() && recipe != "unknown"),
+                "plan goal must choose a catalog recipe for a release goal",
+            )?;
+            ensure_json_pointer(
+                &result.parsed,
+                "/data/profile",
+                json!("full"),
+                "plan goal default profile",
             )?;
         } else {
             ensure_json_pointer(
@@ -3330,11 +3415,16 @@ fn plan_goal_and_explain_report_catalog_reasoning_without_unavailable_sentinel()
             .map_err(|error| format!("failed to read {}: {error}", result.log_path.display()))?;
         let log_json: Value = serde_json::from_str(&log_text)
             .map_err(|error| format!("e2e log must be JSON: {error}"))?;
-        ensure_json_pointer(
-            &log_json,
-            "/degradationCodes",
-            json!([]),
-            &format!("logged {command} degradation code"),
+        // Both read the static recipe catalog only. plan goal classifies the goal
+        // by keyword (bd-2iqsl) and no longer scores recipes semantically, so the
+        // host's model cache cannot make it degrade. Neither may report anything.
+        let logged_codes = log_json
+            .pointer("/degradationCodes")
+            .cloned()
+            .unwrap_or(Value::Null);
+        ensure(
+            logged_codes == json!([]),
+            format!("logged {command} degradation codes: {logged_codes}"),
         )?;
         ensure_json_pointer(
             &log_json,
@@ -3573,15 +3663,8 @@ fn eval_run_pack_quality_reports_fixture_comparison_without_unavailable_sentinel
         ],
     )?;
 
-    // bd-tzlmo: the pack-quality comparison runs an eval whose fixture models
-    // failures, so EvalFailure is the designed exit (see EVAL_FAILURE_EXIT).
-    // This test's purpose is the unavailable-sentinel clause, not the exit
-    // value.
-    ensure_equal(
-        &result.exit_code,
-        &EVAL_FAILURE_EXIT,
-        "eval run pack-quality exit code",
-    )?;
+    // The exit code and success flag follow the verdict, so they are checked
+    // against it below rather than pinned here.
     ensure(
         result.stderr.is_empty(),
         "eval run pack-quality JSON response must keep stderr empty",
@@ -3592,12 +3675,6 @@ fn eval_run_pack_quality_reports_fixture_comparison_without_unavailable_sentinel
         "/schema",
         json!("ee.response.v2"),
         "eval run pack-quality response schema",
-    )?;
-    ensure_json_pointer(
-        &result.parsed,
-        "/success",
-        json!(false),
-        "eval run pack-quality success flag",
     )?;
     ensure_json_pointer(
         &result.parsed,
@@ -3623,37 +3700,36 @@ fn eval_run_pack_quality_reports_fixture_comparison_without_unavailable_sentinel
         json!("fx.release_failure.v1"),
         "eval run pack-quality fixture id",
     )?;
-    // bd-tzlmo: the verdict is not independent of the environment. This test
-    // already asserts a `semantic_disabled` degraded branch below, i.e. it runs
-    // where no embedding model is present; with semantic retrieval off the
-    // pack-quality comparison regresses, so `regression` is the consistent
-    // verdict and `within` was only reachable with models loaded. Derive the
-    // expectation from that same degraded branch rather than hardcoding either
-    // value, so the verdict and its cause cannot drift apart -- a bare
-    // `regression` here would bake a model-less worker into the contract.
-    let semantic_disabled = result
+    // The verdict is a retrieval-quality reading, and
+    // pack_quality_contracts' stable-fields snapshot pins it for this
+    // scenario. bd-tzlmo derived it from the semantic branch instead:
+    // `regression` without a model and exit 9, `within` with one. Since
+    // 0020c40a6 the model-less run reports `drift` with no regressed case,
+    // which passes, so the process exits 0 and the derived expectation went
+    // stale. This test's claim is honesty, so it checks that the exit code
+    // and the success flag agree with the verdict, using the mapping
+    // handle_eval_pack_quality_run applies.
+    let verdict = result
         .parsed
-        .pointer("/data/degradedBranches")
-        .and_then(Value::as_array)
-        .is_some_and(|branches| {
-            branches.iter().any(|branch| {
-                branch
-                    .get("code")
-                    .and_then(Value::as_str)
-                    .is_some_and(|code| {
-                        matches!(code, "semantic_disabled" | "embed_model_unavailable")
-                    })
-            })
-        });
+        .pointer("/data/report/aggregate_verdict")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "eval run pack-quality must report an aggregate verdict".to_owned())?;
+    let (expected_exit, expected_success) = match verdict {
+        "within" | "drift" => (0, true),
+        "regression" => (EVAL_FAILURE_EXIT, false),
+        "inconclusive" => (UNSATISFIED_DEGRADED_MODE_EXIT, false),
+        other => return Err(format!("unknown pack-quality verdict `{other}`")),
+    };
+    ensure_equal(
+        &result.exit_code,
+        &expected_exit,
+        &format!("eval run pack-quality exit code for verdict `{verdict}`"),
+    )?;
     ensure_json_pointer(
         &result.parsed,
-        "/data/report/aggregate_verdict",
-        json!(if semantic_disabled {
-            "regression"
-        } else {
-            "within"
-        }),
-        "eval run pack-quality verdict",
+        "/success",
+        json!(expected_success),
+        "eval run pack-quality success flag",
     )?;
     // bd-tzlmo: the old expectation was the literal string
     // "target/ee-e2e/usr_pre_task_brief/<run-id>/04-context.stdout.json",

@@ -134,7 +134,7 @@ pub struct RecallQuery {
     /// `0.0` means FLAG, DON'T PENALIZE: a drifted memory keeps its rank and is
     /// surfaced only via its `freshness_state`. The CLI resolves this from
     /// `[retrieval] stale_anchor_penalty`; `RecallQuery::default()` leaves it at
-    /// `0.0`, the neutral value. It never participates in the cursor query hash.
+    /// `0.0`, the neutral value. The cursor binds the effective rank multiplier.
     pub stale_anchor_penalty: f32,
 }
 
@@ -342,14 +342,16 @@ pub fn normalize_recall_symbol_selector(selector: &str) -> String {
     .unwrap_or_else(|| selector.to_owned())
 }
 
+// Diff paths name actual files. Whitespace is part of the identity, unlike
+// surrounding whitespace in an explicitly typed --path selector.
+fn diff_path_identity(path: &str) -> &str {
+    path.strip_prefix("./").unwrap_or(path)
+}
+
 fn diff_name_only_changed_paths(name_only_text: &str) -> Vec<String> {
     let mut paths = std::collections::BTreeSet::new();
-    for line in name_only_text.lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        paths.insert(normalize_recall_path_selector(line));
+    for line in name_only_text.lines().filter(|line| !line.is_empty()) {
+        paths.insert(diff_path_identity(line).to_owned());
     }
     paths.into_iter().collect()
 }
@@ -459,9 +461,8 @@ pub fn recall_item_token_estimate(item: &RecallItem) -> usize {
     text_len_words.saturating_mul(4) / 3
 }
 
-/// Stable hash binding a continuation cursor to the logical query (selector
-/// and filter fields only — budget and offset intentionally excluded so a
-/// continuation page reuses the same hash).
+/// Bind a continuation cursor to the selectors, filters and effective ranking
+/// policy. The page budget and offset may change across continuation requests.
 #[must_use]
 pub fn recall_query_hash(query: &RecallQuery) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -486,6 +487,13 @@ pub fn recall_query_hash(query: &RecallQuery) -> String {
     } else {
         b"\0stale:0"
     });
+    // Keep existing neutral-policy cursors valid. Only an actual change in
+    // ranking can invalidate a continuation (several penalties share a floor).
+    let floor = stale_anchor_floor(query.stale_anchor_penalty);
+    if floor < 1.0 {
+        hasher.update(b"\0stale-anchor-floor:");
+        hasher.update(&floor.to_bits().to_le_bytes());
+    }
     hasher.finalize().to_hex().chars().take(12).collect()
 }
 
@@ -572,10 +580,10 @@ pub fn evaluate_recall(
         .iter()
         .map(|selector| normalize_recall_path_selector(selector))
         .collect();
-    let diff_set: std::collections::BTreeSet<String> = query
+    let diff_set: std::collections::BTreeSet<&str> = query
         .diff_paths
         .iter()
-        .map(|selector| normalize_recall_path_selector(selector))
+        .map(|path| diff_path_identity(path))
         .collect();
     let symbol_set: std::collections::BTreeSet<String> = query
         .symbols
@@ -583,8 +591,9 @@ pub fn evaluate_recall(
         .map(|selector| normalize_recall_symbol_selector(selector))
         .collect();
 
-    // Surface matching (OR across selector families), tombstone exclusion,
-    // bounded scan, dedup by memory id keeping the freshest anchor.
+    // Select eligible anchors before choosing one representative per memory.
+    // A current sibling must not hide a matching drifted locator in --stale.
+    let mut filtered_memory_ids = std::collections::BTreeSet::new();
     let mut best_per_memory: std::collections::BTreeMap<&str, &RecallCandidateRow> =
         std::collections::BTreeMap::new();
     for row in rows.iter().take(RECALL_CANDIDATE_SCAN_CAP) {
@@ -604,6 +613,10 @@ pub fn evaluate_recall(
         if !path_matched && !symbol_matched {
             continue;
         }
+        if !matches_recall_filters(query, row) {
+            filtered_memory_ids.insert(row.memory_id.as_str());
+            continue;
+        }
         best_per_memory
             .entry(row.memory_id.as_str())
             .and_modify(|kept| {
@@ -613,25 +626,8 @@ pub fn evaluate_recall(
             })
             .or_insert(row);
     }
-    let surface_match_count = best_per_memory.len();
-
-    // Conjunctive pre-ranking filters (ADR §2).
-    let filtered: Vec<&RecallCandidateRow> = best_per_memory
-        .into_values()
-        .filter(|row| query.kinds.is_empty() || query.kinds.iter().any(|kind| kind == &row.kind))
-        .filter(|row| {
-            query.levels.is_empty() || query.levels.iter().any(|level| level == &row.level)
-        })
-        .filter(|row| {
-            !query.stale_only
-                || matches!(
-                    row.freshness_state,
-                    MemoryAnchorFreshnessState::Suspect | MemoryAnchorFreshnessState::Stale
-                )
-        })
-        .collect();
-
-    if surface_match_count > 0 && filtered.is_empty() {
+    if best_per_memory.is_empty() && !filtered_memory_ids.is_empty() {
+        let surface_match_count = filtered_memory_ids.len();
         degraded.push(RecallDegradation {
             code: RECALL_FILTERED_EMPTY_CODE,
             severity: "info",
@@ -643,8 +639,8 @@ pub fn evaluate_recall(
     }
 
     // Rank (ADR §3): score descending, stable tie-break by memory id.
-    let mut scored: Vec<RecallItem> = filtered
-        .into_iter()
+    let mut scored: Vec<RecallItem> = best_per_memory
+        .into_values()
         .map(|row| score_row(row, query.stale_anchor_penalty))
         .collect();
     scored.sort_by(|left, right| {
@@ -704,6 +700,12 @@ pub fn evaluate_recall(
         dropped_count,
         continuation_cursor,
     }
+}
+
+fn matches_recall_filters(query: &RecallQuery, row: &RecallCandidateRow) -> bool {
+    (query.kinds.is_empty() || query.kinds.contains(&row.kind))
+        && (query.levels.is_empty() || query.levels.contains(&row.level))
+        && (!query.stale_only || row.freshness_state != MemoryAnchorFreshnessState::Current)
 }
 
 /// Dedup preference when one memory matches through several anchors: freshest
@@ -854,7 +856,9 @@ pub fn collect_diff_paths_via_git(
         .arg("-C")
         .arg(workspace_path)
         .arg("diff")
-        .arg("--name-only");
+        .arg("--relative")
+        .arg("--name-only")
+        .arg("-z");
     if staged {
         command.arg("--cached");
     }
@@ -873,9 +877,17 @@ pub fn collect_diff_paths_via_git(
             stderr.trim()
         ));
     }
-    Ok(diff_name_only_changed_paths(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    // In -z mode Git emits literal bytes including embedded newlines. Anchor
+    // paths are UTF-8, so an unrepresentable name cannot match; never turn it
+    // into a different valid name through lossy decoding.
+    let paths: std::collections::BTreeSet<_> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .map(str::to_owned)
+        .collect();
+    Ok(paths.into_iter().collect())
 }
 
 /// Outcome of resolving an optional `--cursor` flag against the live query
@@ -1173,6 +1185,13 @@ fn recall_for_workspace_with_boundary(
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(database_path));
     }
+    let stale_anchor_penalty = crate::core::config_surface::workspace_stale_anchor_penalty(
+        workspace_path,
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: error.to_string(),
+        repair: Some("ee config show --workspace . --json".to_owned()),
+    })?;
     let storage_error = |message| DomainError::Storage {
         message,
         repair: Some("ee doctor --json".to_owned()),
@@ -1231,7 +1250,7 @@ fn recall_for_workspace_with_boundary(
         stale_only: request.stale_only,
         max_tokens: request.budget_tokens,
         offset: 0,
-        stale_anchor_penalty: crate::search::scoring::DEFAULT_STALE_ANCHOR_PENALTY,
+        stale_anchor_penalty,
     };
     let db_generation = connection
         .get_workspace_generation(&workspace_id)
@@ -1664,6 +1683,39 @@ mod cli_surface_tests {
     }
 
     #[test]
+    fn git_diff_yields_unquoted_names_relative_to_the_addressed_workspace() {
+        let repo = tempfile::tempdir().unwrap();
+        let workspace = repo.path().join("nested");
+        std::fs::create_dir(&workspace).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&["config", "core.quotePath", "true"]);
+        std::fs::write(workspace.join("café.rs"), "old").unwrap();
+        std::fs::write(repo.path().join("outside.rs"), "outside").unwrap();
+        git(&["add", "--", "."]);
+        assert_eq!(
+            collect_diff_paths_via_git(&workspace, None, true).unwrap(),
+            vec!["café.rs"]
+        );
+        std::fs::write(workspace.join("café.rs"), "new").unwrap();
+        assert_eq!(
+            collect_diff_paths_via_git(&workspace, None, false).unwrap(),
+            vec!["café.rs"]
+        );
+    }
+
+    #[test]
     fn git_ref_validation_rejects_option_shaped_refs() {
         let workspace = std::path::Path::new(".");
         let result = collect_diff_paths_via_git(workspace, Some("--output=/tmp/x"), false);
@@ -1853,6 +1905,18 @@ mod tests {
             diff_changed_paths(name_only),
             diff_name_only_changed_paths(name_only)
         );
+    }
+
+    #[test]
+    fn diff_paths_preserve_whitespace_when_matching_anchors() {
+        let rows = [row("mem_only", Some("src/worker.rs"), None)];
+        let mut query = RecallQuery {
+            diff_paths: vec!["src/worker.rs ".to_owned()],
+            ..RecallQuery::default()
+        };
+        assert!(evaluate_recall(&query, &rows, Some(7), 7).items.is_empty());
+        query.diff_paths = vec!["./src/worker.rs".to_owned()];
+        assert_eq!(evaluate_recall(&query, &rows, Some(7), 7).items.len(), 1);
     }
 
     #[test]
@@ -2294,10 +2358,16 @@ mod tests {
         suspect.freshness_state = MemoryAnchorFreshnessState::Suspect;
         let mut query = path_query(&["src/*.rs"]);
         query.stale_only = true;
-        let report = evaluate_recall(&query, &[current, suspect], Some(7), 7);
+        let sibling = row("mem_suspect", Some("src/unchanged.rs"), None);
+        let rows = [current, sibling, suspect];
+        let report = evaluate_recall(&query, &rows, Some(7), 7);
         assert_eq!(report.items.len(), 1);
         assert_eq!(report.items[0].memory_id, "mem_suspect");
+        assert_eq!(report.items[0].anchor.path.as_deref(), Some("src/a.rs"));
         assert!(report.items[0].repair.is_some());
+        let mut reversed = rows;
+        reversed.reverse();
+        assert_eq!(report, evaluate_recall(&query, &reversed, Some(7), 7));
     }
 
     #[test]
@@ -2793,6 +2863,81 @@ mod tests {
                 .starts_with("Replacement guidance.")
         );
         assert!(!recall_data_json(&next, &query).to_string().contains(&old));
+    }
+
+    #[test]
+    fn workspace_recall_applies_configured_drift_penalty_and_binds_page_order() {
+        let (temp, writer, workspace_id) = wrapper_test_file_db();
+        let config = temp.path().join(".ee/config.toml");
+        let set_penalty = |value: &str| {
+            std::fs::write(
+                &config,
+                format!("[retrieval]\nstale_anchor_penalty = {value}\n"),
+            )
+            .expect("write workspace config");
+        };
+        set_penalty("0.0");
+        let stale_id = format!("mem_{:026}", 1);
+        let current_id = format!("mem_{:026}", 2);
+        for id in [&stale_id, &current_id] {
+            wrapper_insert_memory(
+                &writer,
+                &workspace_id,
+                id,
+                "Stable guidance. anchor:path:src/db/mod.rs",
+            );
+        }
+        let observed = writer.list_memory_anchors(&stale_id).unwrap().remove(0);
+        let transitioned = writer
+            .with_transaction(|| {
+                writer.degrade_memory_anchor_freshness(
+                    &workspace_id,
+                    &observed,
+                    MemoryAnchorFreshnessState::Stale,
+                )
+            })
+            .unwrap();
+        assert!(transitioned);
+        writer
+            .refresh_memory_anchor_index_for_memory(
+                &workspace_id,
+                &stale_id,
+                "Stable guidance. anchor:path:src/db/mod.rs",
+            )
+            .unwrap();
+        let mut query = RecallQueryEcho {
+            paths: vec!["src/db/mod.rs".to_owned()],
+            ..RecallQueryEcho::default()
+        };
+        let read = |query: &RecallQueryEcho, cursor: Option<&str>| {
+            recall_for_workspace(temp.path(), None, query, cursor).unwrap()
+        };
+        let (neutral, _) = read(&query, None);
+        assert_eq!(neutral.items.len(), 2);
+        assert_eq!(neutral.items[0].memory_id, stale_id);
+        assert_eq!(neutral.items[0].freshness_state, "stale");
+        assert_eq!(neutral.items[0].score_components.freshness, 1.0);
+        query.budget_tokens =
+            Some(u32::try_from(recall_item_token_estimate(&neutral.items[0])).unwrap());
+        let first = read(&query, None).0;
+        let cursor = first.continuation_cursor.as_deref().unwrap();
+        set_penalty("0.6");
+        let (rejected, degraded) = read(&query, Some(cursor));
+        assert!(rejected.items.is_empty());
+        assert!(degraded.iter().any(|entry| entry.code == "cursor_invalid"));
+        let ranked = read(&query, None).0;
+        assert_eq!(ranked.items[0].memory_id, current_id);
+        let cursor = ranked.continuation_cursor.as_deref().unwrap();
+        set_penalty("1.0");
+        let (last, _) = read(&query, Some(cursor));
+        assert_eq!(last.items.len(), 1);
+        assert_eq!(last.items[0].memory_id, stale_id);
+        assert_eq!(last.items[0].score_components.freshness, 0.4);
+        set_penalty("1.1");
+        assert!(matches!(
+            recall_for_workspace(temp.path(), None, &query, None),
+            Err(crate::models::DomainError::Configuration { .. })
+        ));
     }
 
     #[test]

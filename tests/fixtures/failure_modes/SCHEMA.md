@@ -81,6 +81,16 @@ lists alphabetically and so the contract test can cross-check
     "reason": "The meta signal was replaced by concrete degraded[] entries."
   },
 
+  // Optional. True when the code is registered (it has this fixture and a
+  // taxonomy row) but no production path emits it yet, for example because
+  // the function that produces it is called only from tests. The generated
+  // catalog then says the surfaces are where the code is specified to
+  // appear, not where it appears today, and prints the reason verbatim.
+  // Remove the marker when an emitter is wired; set `retired` instead if
+  // the code is dropped (bd-uhq97).
+  "not_yet_emitted": false,
+  "not_yet_emitted_reason": "evaluate_discovery_cache is called only from its own module's tests.",
+
   // Required. Human-readable trigger description and the minimal
   // setup that should produce the emission. The setup commands are
   // documentation, not necessarily executed by the contract test —

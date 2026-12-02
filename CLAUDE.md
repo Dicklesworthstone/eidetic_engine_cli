@@ -13,6 +13,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 `check`, `test`, `bench`, `clippy`, `doc`, `run`, `install`, `rustc` and `fix`.
 `fmt` is the one exception, so it is also the only local syntax check you have.
 
+**MEASURED 2026-11-24: THE TOOLCHAIN IS ON THE INTERNAL DISK AGAIN, SO THAT
+CHECK RUNS WITH OR WITHOUT THE USB VOLUME, AND IT WAS RED.**
+`~/.rustup/toolchains` is now a real directory, not the link to the USB volume
+described below. The state check further down, `test -d "$(readlink …)"`,
+prints `dangling` for a real directory, because `readlink` prints nothing for
+one. It reported "cannot run" while `cargo fmt --check` was red with 29 hunks
+from 7b78286b0 and e5f5ec104 (fixed in a88c2f012). Test whether rustfmt RUNS,
+not how it is linked: `rustfmt --version` from the repo root, which resolves
+the pinned toolchain through `rust-toolchain.toml`. The next three paragraphs
+describe the symlinked layout and apply again only if it returns.
+
 **AND IT IS UNAVAILABLE WHENEVER THE USB VOLUME IS NOT MOUNTED, which is most
 of the time. Do not read its failure as a formatting verdict.** `~/.rustup/toolchains`
 is a symlink to `/Volumes/USBNVME16TB/rustup_toolchains`, so with the volume
@@ -39,7 +50,7 @@ stage — had been RED since 2026-10-27 with nobody able to see it. Check the
 state and then run the family:
 
 ```bash
-test -d "$(readlink ~/.rustup/toolchains)" && echo MOUNTED || echo dangling
+rustfmt --version && echo AVAILABLE || echo unavailable   # NOT readlink: see above
 cargo fmt --check                              # the gated stage; fix with `cargo fmt`
 ./scripts/check-format.sh --self-test          # 7 arms; INCONCLUSIVE (3) when absent
 ./scripts/check-include-fmt.sh                 # and --self-test, 6 arms
@@ -50,7 +61,10 @@ cargo fmt --check                              # the gated stage; fix with `carg
 
 All six were run on 2026-10-30: `cargo fmt --check` red (9 hunks in 3 files,
 fixed), then 7/7, 6/6 + rc 0, rc 0, rc 0 (1026 files), rc 0 ("all red gates have
-tracking beads"). The last five FAIL CLOSED while the volume is absent, which is
+tracking beads"). Run again 2026-11-24 with the local toolchain: `cargo fmt
+--check` red (29 hunks in 5 files), `check-include-fmt.sh` red on the
+include!-only `src/core/context_test_module.rs`, both fixed in a88c2f012, then
+all six rc 0 (1065 files). The last five FAIL CLOSED while the volume is absent, which is
 the correct direction and is why they are easy to mistake for permanent
 environment noise — they are not, they are gates waiting for a rail.
 
@@ -66,7 +80,8 @@ empty stream (no verdict at all)".
 
 **VERIFY.SH IS STILL BLOCKED, AND NOW FOR A DIFFERENT REASON THAN BEFORE.** With
 the toolchain present the remaining obstacle is `ee_require_current_binary`: the
-installed `ee` is 0.14.2 against a 0.18.0 tree, and the printed remedy
+installed `ee` is an arm64 0.17.0 against a 0.19.0 tree (measured
+2026-11-25; earlier text here said 0.14.2 against 0.18.0, which was stale), and the printed remedy
 (`cargo build --locked --bin ee`) is a tripwired subcommand. The fleet cannot
 supply one either — it is Linux, this is arm64 Darwin, and rch refuses the
 cross-platform artifact return with RCH-E327. So a mounted volume buys the five
@@ -192,12 +207,16 @@ YOURSELF.** Three numbers were on record and none matched: 6 s here (602/608),
 `verify_budget_manifest_has_p50_and_regression_factor_for_every_stage` in
 `tests/verification_drift_guard.rs`, which is dispatch-only, so nobody here can
 read it off a gate. Replaying its arithmetic at HEAD on 2026-11-08 gave
-**604/608, i.e. 4 s** — and 605/608 after the stage below. The conclusion above
-survives either way (41 s does not fit in 3), but a stage that *would* fit gets
-refused by a reader who trusts the wrong number. Two details that decide it:
-`budget_stage_p50` parses `Option<u64>`, so a fractional p50 reads as ABSENT
-and panics the guard — sub-second stages declare `1`; and the unmeasured
-allowance is full at 24/24, so a new stage cannot be added unmeasured.
+**604/608, i.e. 4 s** — and 605/608 after the stage below. **Re-measured
+2026-11-24 it is 594/608, i.e. 14 s**: the total moves both ways as stages are
+measured, added and put behind opt-in flags, so recompute it with the rule in
+`scripts/verify-budget.toml`'s header rather than quoting either number. The
+conclusion above survives every reading (41 s does not fit in 14), but a stage
+that *would* fit gets refused by a reader who trusts the wrong number. Two
+details that decide it: `budget_stage_p50` parses `Option<u64>`, so a
+fractional p50 reads as ABSENT and panics the guard — sub-second stages declare
+`1`; and the unmeasured allowance (`UNMEASURED_STAGE_ALLOWANCE`, 23) is full at
+23/23, so a new stage cannot be added unmeasured.
 
 **AND NOTE WHAT ADDING A STAGE DOES TO THE ENUMERATION ABOVE.**
 `run_stage "Degraded Codes Doc Fingerprint"
@@ -210,7 +229,7 @@ output:
 
 ```bash
 ./scripts/build_degraded_codes_doc.sh --check        # 0.25s, the verify.sh stage
-./scripts/build_degraded_codes_doc.sh --self-test    # 6.6s, 18 arms, NOT a stage
+./scripts/build_degraded_codes_doc.sh --self-test    # 6.6s, 20 arms, NOT a stage
 ```
 
 Re-measured 2026-11-08: the grep now matches **35** stages, not the 31 recorded
@@ -394,7 +413,9 @@ says 0.18.0, so downloading the v0.18.0 asset gives this Mac a binary that
 every `scripts/e2e_*.sh` in one step. Measured 2026-10-31, that binary would be
 **1320 commits** behind HEAD: v0.18.0 was tagged 2026-10-14 and the version in
 `Cargo.toml` does not move until the next release, so the whole 0.18.0
-development window satisfies the guard.
+development window satisfies the guard. **The trap moves with every release:**
+re-measured 2026-11-25, `Cargo.toml` says 0.19.0 and v0.19.0 (tagged
+2026-11-21 at `7869e47e8`) is already 208 commits behind HEAD.
 
 The guard knows and says so at `scripts/lib/ee_binary_resolution.sh:249`:
 
@@ -850,7 +871,7 @@ of that run's proof and pass it:
 ```bash
 RCH_WORKER=<the worker_id from the previous proof> \
 RCH_VERIFY_ATTEMPT_TIMEOUT_MS=18000000 \
-RCH_VERIFY_COMMITTED_TREE_BASE=/Volumes/EERCHExport/rch-committed-tree \
+RCH_VERIFY_COMMITTED_TREE_BASE=/Volumes/USBNVME16TB/temp_agent_space/eerchexport/rch-committed-tree \
 TMPDIR=/Volumes/USBNVME16TB/temp_agent_space/tmp scripts/rch_verify.sh \
     --pinned-franken-stack --treeish <sha> \
     --build-admission-ee-bin /Users/jemanuel/.local/bin/ee -- \
@@ -873,12 +894,37 @@ and five of the six are labelled `— retryable` by rch itself:
 
 | refusal | meaning | action |
 |---|---|---|
-| `(selection error: queue_timeout)` | transient: nothing free right now | retry is appropriate |
+| `(selection error: queue_timeout)` | transient: nothing free right now, but often DISK, not slots: see below the table | retry is appropriate, once `rch diagnose` shows a worker it would select |
 | `(no_free_slots)` naming a core estimate | ARITHMETIC: the request cannot fit that worker | retrying is useless; change `-j` or drop the pin |
 | `(unavailable); '<w>' is draining/unreachable` | that worker is GONE; its circuit is open | retrying the pin is useless; pin elsewhere |
 | `RCH_SYNC_LIVE_CHECKOUT_REFUSED ... (status Some(73))` | that worker's `/data/projects/<project>` is a live git checkout, so syncing your tree over it is refused | permanent for that box; pin elsewhere |
 | `[RCH-I002] ... refused (unavailable); failed admission under critical pressure (admission rejected: critical pressure (confidence=high, rule=memory_pressure>=critical_memory_pressure))` | that worker's MEMORY is exhausted; admission is rejected before any work | retrying the pin is useless, but this one is PREDICTABLE — see `pressure_state` below |
 | `[RCH-E410] ... missing source_entrypoint .../benches/._<name>.rs` | the export is on a filesystem that cannot store xattrs, so macOS wrote AppleDouble `._*` sidecars; rch's preflight REQUIRES them remotely and `.rchignore` deliberately EXCLUDES them | retrying is useless on any worker — put the export on APFS; see below |
+
+**A `queue_timeout` on a worker `rch status` shows with free slots can be
+DISK HEADROOM, and only `rch diagnose` says so.** Measured 2026-11-25: a
+pinned `-j 2` dispatch, to a worker `rch status` showed with free slots and
+`pressure_state` warning, waited the full ~300 s and came back
+`queue_timeout ... retryable`, as a `-j 1` pin to another worker had earlier
+that day. Then `rch diagnose -- cargo test --locked -j 2 ...` (add
+`RCH_WORKER=<id>` to simulate a pin) gave the real reason for the first:
+
+```text
+excluded <worker> build disk headroom requires 70 GiB including active reservations
+  and the reserve floor; worker reported 51 GiB free; request fits after
+  competing disk reservations retire [disk_headroom_reserved]
+```
+
+The requirement counts OTHER builds' reservations, which neither
+`rch status` nor `pressure_disk_free_gb` shows. That day it ran from 40 to
+100 GiB depending on the worker, so "51 GB free" was not enough, and in one
+later listing disk headroom excluded 10 of 19 workers. The same listing
+also caught the 4-free-slot box for `os=windows`. `diagnose` only simulates
+selection and costs nothing on the fleet, so run it, or poll it, before a
+dispatch rather than paying 300 s per refusal. A poller must key on
+`Selected: <id>`: diagnose prints `Result: No worker selected` only when
+nothing qualifies, and prints no `Result:` line on success, so a loop that
+reads a missing `Result:` line as "nothing free yet" never sees a success.
 
 **That sixth one is the one that will eat a whole session, because it is
 deterministic and rch calls it retryable.** Measured 2026-10-25, exit 103,
@@ -936,24 +982,51 @@ are stranded inside it. **The file is retained unmodified per RULE 1** and the
 deletion decision belongs to the operator; do not reach for `fsck_apfs -y`,
 which is a destructive-class repair needing explicit authorization.
 
-The replacement is `ee-rch-export-2.sparseimage`, same `EERCHExport` volname so
-every path below is unchanged. **The hazard is that attaching the ORIGINAL
+The replacement is `ee-rch-export-2.sparseimage`, with the same `EERCHExport`
+volname; where to mount it changed on 2026-11-25 (below). **The hazard is that attaching the ORIGINAL
 succeeds** — `hdiutil attach` returns 0 and the container appears — and only the
 VOLUME fails, after which `RCH_VERIFY_COMMITTED_TREE_BASE` falls through to the
 ExFAT default from `~/.zshenv:62` and every pinned dispatch is refused as an
 AppleDouble shim. The refusal names the right fix in its last sentence ("If that
 image is configured already, it is not currently attached"), but it reads as a
-filesystem problem rather than a dead volume. `ls -d /Volumes/EERCHExport` after
-attaching is the one-command check.
+filesystem problem rather than a dead volume. The one-command check after
+attaching is the `/sbin/mount` line in the recipe below.
+
+**MOUNT IT INSIDE THE BUILD ROOT, NOT AT `/Volumes/EERCHExport`.** Measured
+2026-11-25: with the image at its default mount point, every pinned dispatch was
+refused at build admission with `artifact_destination_not_external` and
+`cargo_target_not_external`. The installed `ee` (0.17.0) that runs the preflight
+accepts exactly one external root, `/Volumes/USBNVME16TB/temp_agent_space`, by
+path prefix. It ignores `EE_EXTERNAL_BUILD_ROOT` and does not follow symlinks.
+`/Volumes/EERCHExport` is outside that prefix. Pointing the base at an ExFAT
+directory inside the prefix is refused by the xattr guard, and
+`hdiutil attach -mountpoint` onto a directory on the ExFAT volume fails with
+"Permission denied". What works is attaching without mounting, then mounting the
+APFS volume with `diskutil` on a directory inside the root. With that, admission
+reported workspace, cargo target, tmpdir and artifact destination all
+`external: true`, and two dispatches went on to compile remotely.
+
+This is a limit of the 0.17.0 binary, not of the source. The source has
+recognized any mounted non-boot `/Volumes/<mount>` as external since
+`df0f6114f` (bd-build-admission-external-predicate-rejects-image-5bfb4), which
+is in v0.19.0. So a 0.19.0 `--build-admission-ee-bin` should admit
+`/Volumes/EERCHExport` too. That is unmeasured; the mount below is what was
+measured.
 
 ```bash
 # Create ONLY if ee-rch-export-2.sparseimage does not already exist. Never
 # overwrite an existing image: it may hold cached bundles.
 hdiutil create -size 240g -type SPARSE -fs APFS -volname EERCHExport \
     /Volumes/USBNVME16TB/temp_agent_space/tmp/ee-rch-export-2
-hdiutil attach /Volumes/USBNVME16TB/temp_agent_space/tmp/ee-rch-export-2.sparseimage
-ls -d /Volumes/EERCHExport   # MUST exist; attach can succeed while the volume does not mount
-RCH_VERIFY_COMMITTED_TREE_BASE=/Volumes/EERCHExport/rch-committed-tree \
+hdiutil attach -nomount /Volumes/USBNVME16TB/temp_agent_space/tmp/ee-rch-export-2.sparseimage
+diskutil list | grep EERCHExport   # the APFS Volume line's IDENTIFIER, e.g. disk16s1
+diskutil mount -mountPoint /Volumes/USBNVME16TB/temp_agent_space/eerchexport <identifier>
+# MUST print an apfs line. Do not test for the directory instead: it exists on
+# the ExFAT volume when nothing is mounted on it, and the first dispatch creates
+# rch-committed-tree with mkdir -p on whatever filesystem is there. (The xattr
+# guard then refuses that dispatch before exporting, so the mistake is loud.)
+/sbin/mount | grep ' on /Volumes/USBNVME16TB/temp_agent_space/eerchexport ('
+RCH_VERIFY_COMMITTED_TREE_BASE=/Volumes/USBNVME16TB/temp_agent_space/eerchexport/rch-committed-tree \
 TMPDIR=/Volumes/USBNVME16TB/temp_agent_space/tmp scripts/rch_verify.sh \
     --pinned-franken-stack --treeish <sha> \
     --build-admission-ee-bin /Users/jemanuel/.local/bin/ee -- \
@@ -1451,6 +1524,19 @@ layers: a filtered re-run after each repair is cheap on a warm pinned worker
 (80 s here against a 74-minute unfiltered shard sweep), and it is the only thing
 that finds the next layer.
 
+**AND A REPEAT OF THE SAME PINNED COMMAND RUNS NOTHING AT ALL.** The pinned
+lane's proof broker answers an identical command at an identical sha from its
+ledger. Measured 2026-11-26 in a loop meant to take two consecutive samples of a
+flaky lib filter: the second "run" came back exit 0 with `status:
+"proof_broker_reuse"`, `elapsed_ms: 0` and no remote log at all, so a loop that
+read the exit code reported two greens from one execution. That is the right
+behaviour for a proof and the wrong one for a flake check, which needs an
+independent sample. Read `status` before counting a run. On
+`--pinned-franken-stack`, `--proof-broker-bypass` with any reason other than the
+one token registered for the hermetic contract suite exits 2 with
+`rch_verify_pinned_proof_broker_bypass_refused`. That token is not for this use,
+so a second sample needs a command that differs.
+
 **The discriminator for the first three is the announcement, and it is cheap.**
 libtest prints
 `running N tests` *before* it runs them. A summary belongs to that announcement
@@ -1465,6 +1551,24 @@ test and the same job when its announcements do not reconcile).
 because the lib target carries known pre-existing failures (baseline 9795
 passed / 11 failed / 4 ignored of 9810). Both the exit status and the last
 summary line are unreliable there; the announced denominator is what is left.
+
+**FOUR TESTS FAIL ON EVERY RCH RAIL BY CONSTRUCTION, because rch never ships
+`.beads/`.** It is in rch's default excludes, and a project override would
+have to replace that whole list, secret exclusions included, so none is set
+(bd-pinned-bundle-drops-beads-9wg57, deferred upstream). These four read the
+repository's own `.beads/issues.jsonl` and cannot pass remotely. A red in one of
+them on the lane is not a regression, and nothing in it should be "fixed". Each
+one's verdict comes from its local mirror:
+
+| target | test | local mirror |
+|---|---|---|
+| `integration_e_f` | `fleet_identifier_guard::no_private_fleet_identifiers_are_published` (fails closed) | `scripts/check-fleet-identifier-census.py` |
+| `integration_n_r` | `readme_invariant_manifest_schema::readme_invariant_manifest_schema_is_pinned` | `scripts/check-readme-invariants.py` |
+| `integration_a_d` | `bridge_staleness_gate::bridge_completion_validator_inspects_live_repository_read_only` | `scripts/bridge-staleness.sh` |
+| `integration_s_z` | `swarm_schema_lifecycle::swarm_schema_availability_matches_bead_state` | none |
+
+`vision_coverage_gate` also reads the path, but it writes a one-bead fixture
+when the file is absent, so it is not one of them.
 
 **The defence is an assertion inside the job, not a habit.** All three traps are
 invisible for as long as the dispatch takes, so have the job grade itself and

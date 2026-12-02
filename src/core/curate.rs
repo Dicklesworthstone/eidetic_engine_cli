@@ -29,13 +29,13 @@ use crate::curate::{
     ReflectionPromptProfile, ReflectionRequestArtifact, ReflectionRequestLedgerMaterial,
     ReflectionRequestLifecycleConfig, ReflectionResultArtifact, ReflectionResultCandidateMaterial,
     ReflectionResultIngestDecision, ReflectionResultReplayGate, ReflectionSourceInput,
-    ReflectionSourceMetadata, ReflectionSourcePackageLimits, ReviewQueueState,
+    ReflectionSourceMetadata, ReflectionSourcePackageLimits, ReviewQueueState, SpecificityConfig,
     build_reflection_request_artifact_with_profile, build_reflection_source_package,
     canonical_derivation_metadata_json, canonical_derivation_source_refs_json,
     parse_reflection_result_artifact_json, prepare_reflection_request_with_config,
     reflection_ledger_source_refs, reflection_result_artifact_hash,
     reflection_result_ingest_decision_from_ledger, resolve_derivation_memory_scores,
-    validate_candidate, validate_candidate_trust_evidence,
+    validate_candidate_trust_evidence, validate_candidate_with_config,
     validate_reflection_request_matches_ledger_material, validate_review_queue_transition,
 };
 use crate::db::{
@@ -52,8 +52,8 @@ use crate::db::{
     default_curation_ttl_policy_id_for_review_state, generate_audit_id,
 };
 use crate::graph::decay::{
-    StructuralDecayMultiplier, compute_structural_decay_connectivity,
-    compute_structural_decay_index,
+    StructuralDecayMultiplier, StructuralDecayPolicy, compute_structural_decay_connectivity,
+    compute_structural_decay_index_with_policy,
 };
 use crate::models::degradation::GRAPH_CURATE_DISCONNECTED_GRAPH_CODE;
 use crate::models::{
@@ -5986,6 +5986,7 @@ pub fn validate_curation_candidate(
             repair: Some("ee curate candidates --json".to_owned()),
         })?;
 
+    require_memory_update_target_authority(&connection, &stored)?;
     let now = Utc::now().to_rfc3339();
     let prompt_injection_guard = crate::core::config_surface::get_config(
         &crate::core::config_surface::ConfigSurfaceOptions {
@@ -5996,6 +5997,7 @@ pub fn validate_curation_candidate(
     )
     .map(|c| c.value == "true")
     .unwrap_or(true);
+    let specificity = workspace_specificity_config(options.workspace_path);
     let parsed_candidate_type = CandidateType::from_str(&stored.candidate_type);
     let mut decision = if crate::core::conflict_proposal::is_candidate(&stored) {
         evaluate_conflict_candidate_for_validation(&connection, &stored)
@@ -6007,6 +6009,7 @@ pub fn validate_curation_candidate(
                     &stored,
                     &now,
                     prompt_injection_guard,
+                    &specificity,
                 )
             }
             Ok(_) | Err(_) => {
@@ -6022,6 +6025,7 @@ pub fn validate_curation_candidate(
                     target_memory.as_ref(),
                     &now,
                     prompt_injection_guard,
+                    &specificity,
                 )
             }
         }
@@ -6232,6 +6236,7 @@ pub fn show_curation_candidate(
                     &stored,
                     &now,
                     prompt_injection_guard,
+                    &workspace_specificity_config(options.workspace_path),
                 );
                 Some(planned_application_from_decision(&stored, &decision))
             }
@@ -6442,6 +6447,7 @@ fn apply_curation_candidate_with_recipe(
     // source has been sealed or held for review. Run before constructing any
     // response containing the retained target or proposed procedural text.
     source_admission::require_procedural_candidate_sources(&connection, &stored)?;
+    require_memory_update_target_authority(&connection, &stored)?;
     let global_merge_index_paths = crate::core::global_promotion::merge_index_paths(
         &connection,
         &stored,
@@ -6494,6 +6500,7 @@ fn apply_curation_candidate_with_recipe(
                     &stored,
                     &now,
                     prompt_injection_guard,
+                    &workspace_specificity_config(options.workspace_path),
                 )
             }
             Ok(_) | Err(_) => {
@@ -7322,24 +7329,24 @@ pub fn run_curation_disposition(
         .map(|policy| (policy.id.as_str(), policy))
         .collect::<BTreeMap<_, _>>();
     let mut degraded = Vec::new();
-    let runtime_structural_decay_enabled = if options.structural_decay {
-        structural_decay_feature_enabled(&prepared.workspace_path)?
+    let structural_decay_policy = if options.structural_decay {
+        structural_decay_feature_policy(&prepared.workspace_path)?
     } else {
-        false
+        None
     };
-    if options.structural_decay && !runtime_structural_decay_enabled {
+    if options.structural_decay && structural_decay_policy.is_none() {
         push_structural_decay_feature_disabled_degradation(&mut degraded);
     }
-    let structural_adjustments = if options.structural_decay && runtime_structural_decay_enabled {
-        curate_structural_decay_adjustments(
+    let structural_adjustments = match structural_decay_policy {
+        Some(structural_decay_policy) => curate_structural_decay_adjustments(
             &connection,
             &candidates,
             &policy_map,
             &now,
+            structural_decay_policy,
             &mut degraded,
-        )?
-    } else {
-        BTreeMap::new()
+        )?,
+        None => BTreeMap::new(),
     };
 
     let mut decisions = Vec::new();
@@ -7399,10 +7406,19 @@ pub fn run_curation_disposition(
     })
 }
 
+#[cfg(test)]
 fn structural_decay_feature_enabled(workspace_path: &Path) -> Result<bool, DomainError> {
+    structural_decay_feature_policy(workspace_path).map(|policy| policy.is_some())
+}
+
+/// The structural decay policy when `graph.feature.structural_decay` is on,
+/// with `[graph.curate]` tuning read from the same file. `None` when it is off.
+fn structural_decay_feature_policy(
+    workspace_path: &Path,
+) -> Result<Option<StructuralDecayPolicy>, DomainError> {
     let path = workspace_path.join(".ee").join("config.toml");
     let Some(contents) = structural_decay_config_contents(&path)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let config = ConfigFile::parse(&contents).map_err(|error| DomainError::Configuration {
         message: format!(
@@ -7415,7 +7431,38 @@ fn structural_decay_feature_enabled(workspace_path: &Path) -> Result<bool, Domai
         .graph
         .feature
         .structural_decay_enabled
-        .unwrap_or(false))
+        .unwrap_or(false)
+        .then(|| structural_decay_policy_from_config(&config)))
+}
+
+fn structural_decay_policy_from_config(config: &ConfigFile) -> StructuralDecayPolicy {
+    StructuralDecayPolicy::from_optional_config(
+        config.graph.curate.onion_decay_max,
+        config.graph.curate.articulation_protection_multiplier,
+    )
+}
+
+/// `graph.curate.onion_decay_max` and `articulation_protection_multiplier`
+/// from a workspace's `.ee/config.toml`, or the defaults when it has none or
+/// it does not parse. For `ee maintenance run --include-decay`, which has
+/// already refused an unparseable file before its steward job runs.
+#[must_use]
+pub fn workspace_structural_decay_policy(workspace_path: &Path) -> StructuralDecayPolicy {
+    crate::config::workspace_config(workspace_path)
+        .map_or_else(StructuralDecayPolicy::default, |config| {
+            structural_decay_policy_from_config(&config)
+        })
+}
+
+/// `[curation].specificity_min` from every config layer, for `ee curate
+/// validate`, `show` and `apply`. The proposers keep the default: the
+/// session-arc proposer uses it to choose the template that fixes a
+/// candidate's content and id.
+fn workspace_specificity_config(workspace_path: &Path) -> SpecificityConfig {
+    SpecificityConfig::from_optional_minimum(
+        crate::core::config_surface::effective_workspace_config(workspace_path)
+            .and_then(|config| config.curation.specificity_min),
+    )
 }
 
 /// Maximum bytes inspected when reading `<workspace>/.ee/config.toml` from
@@ -7476,7 +7523,7 @@ fn structural_decay_config_contents(path: &Path) -> Result<Option<String>, Domai
     // Bound the read so a peer-planted multi-GB `.ee/config.toml` (whether
     // accidental — `cat /dev/urandom > .ee/config.toml` — or hostile in a
     // shared multi-agent checkout) cannot pin a matching allocation on
-    // the curate hot path. `structural_decay_feature_enabled` is called
+    // the curate hot path. `structural_decay_feature_policy` is called
     // during `ee curate` to gate the structural-decay graph multiplier;
     // without the cap, one bad config silently OOMs every curate
     // invocation in the workspace. Same defect class that 7f56d89b
@@ -8377,7 +8424,7 @@ pub fn run_curate_auto_promote(
     }
 
     let next_action = if apply_mode {
-        "ee audit list --action memory.level_transition --json".to_owned()
+        "ee audit timeline --action memory.level_transition --json".to_owned()
     } else {
         "ee curate auto-promote --apply --json".to_owned()
     };
@@ -11128,6 +11175,7 @@ fn validate_guarded_candidate_for_review(
     workspace_id: &str,
     stored: &StoredCurationCandidate,
 ) -> Result<(), DomainError> {
+    require_memory_update_target_authority(connection, stored)?;
     crate::core::global_promotion::validate_merge_candidate(connection, stored).map_err(
         |message| DomainError::UsageCodeWithDetails {
             code: "global_merge_snapshot_changed",
@@ -11165,6 +11213,7 @@ fn evaluate_candidate_for_validation(
     target_memory: Option<&StoredMemory>,
     now_rfc3339: &str,
     prompt_injection_guard: bool,
+    specificity: &SpecificityConfig,
 ) -> ValidationDecision {
     let mut errors = Vec::new();
     let warnings = Vec::new();
@@ -11249,7 +11298,12 @@ fn evaluate_candidate_for_validation(
                 confidence: stored.confidence,
                 ttl_seconds: None,
             };
-            if let Err(error) = validate_candidate(input, now_rfc3339, prompt_injection_guard) {
+            if let Err(error) = validate_candidate_with_config(
+                input,
+                now_rfc3339,
+                prompt_injection_guard,
+                specificity,
+            ) {
                 errors.push(validation_issue(
                     error.code(),
                     error.to_string(),
@@ -11272,6 +11326,7 @@ fn evaluate_create_derived_candidate_for_validation(
     stored: &StoredCurationCandidate,
     now_rfc3339: &str,
     prompt_injection_guard: bool,
+    specificity: &SpecificityConfig,
 ) -> ValidationDecision {
     let mut errors = Vec::new();
     let warnings = Vec::new();
@@ -11365,9 +11420,13 @@ fn evaluate_create_derived_candidate_for_validation(
             // command/path tokens required by the generic rule-prose heuristic.
             // Every other validation error remains fatal, and the native
             // reconstruction is mandatory even when only this gate is waived.
-            if let Err(error) = validate_candidate(input, now_rfc3339, prompt_injection_guard)
-                && !(summary::is_summary(stored)
-                    && matches!(&error, CandidateValidationError::CandidateTooGeneric { .. }))
+            if let Err(error) = validate_candidate_with_config(
+                input,
+                now_rfc3339,
+                prompt_injection_guard,
+                specificity,
+            ) && !(summary::is_summary(stored)
+                && matches!(&error, CandidateValidationError::CandidateTooGeneric { .. }))
             {
                 errors.push(validation_issue(
                     error.code(),
@@ -12208,6 +12267,16 @@ fn consolidation_pair_preserves_metadata(
     ))
 }
 
+fn steward_consolidation_source_id(stored: &StoredCurationCandidate) -> Option<&str> {
+    if stored.source_type != crate::curate::CandidateSource::RuleEngine.as_str() {
+        return None;
+    }
+    stored
+        .source_id
+        .as_deref()
+        .filter(|id| id.starts_with("mem_"))
+}
+
 /// Revalidate a `Consolidate` candidate at apply time. A candidate only
 /// earns absorb semantics (lineage link + duplicate tombstone) when it is
 /// provably steward-derived for exactly this (workspace, source, target)
@@ -12221,13 +12290,9 @@ fn resolve_consolidate_absorb(
     stored: &StoredCurationCandidate,
     target_memory: Option<&StoredMemory>,
 ) -> Result<ConsolidateAbsorbResolution, DomainError> {
-    let steward_source_type = crate::curate::CandidateSource::RuleEngine.as_str();
-    let Some(source_id) = stored.source_id.as_deref() else {
+    let Some(source_id) = steward_consolidation_source_id(stored) else {
         return Ok(ConsolidateAbsorbResolution::LegacyUpdate);
     };
-    if stored.source_type != steward_source_type || !source_id.starts_with("mem_") {
-        return Ok(ConsolidateAbsorbResolution::LegacyUpdate);
-    }
 
     let mut issues = Vec::new();
     let Some(target_id) = stored.target_memory_id.as_deref() else {
@@ -12815,10 +12880,16 @@ fn evaluate_candidate_for_apply(
             }
         }
         CandidateType::CreateDerivedMemory => {
+            // Defensive: create-derived candidates are special-cased upstream
+            // through evaluate_create_derived_candidate_for_apply and must
+            // never reach the generic memory-mutation evaluator.
             errors.push(validation_issue(
-                "create_derived_memory_apply_unimplemented",
-                "create-derived-memory candidates are not yet wired into curation apply.",
-                "Keep the candidate pending until derived-memory apply support lands.",
+                "create_derived_generic_apply_refused",
+                "Create-derived candidates apply through the dedicated create-derived path, not generic memory mutation.",
+                format!(
+                    "Re-run `ee curate apply {}`; report this if it recurs.",
+                    stored.id
+                ),
             ));
         }
         CandidateType::LinkProposal | CandidateType::ContradictionReview => {
@@ -12963,6 +13034,7 @@ fn evaluate_create_derived_candidate_for_apply(
     stored: &StoredCurationCandidate,
     now_rfc3339: &str,
     prompt_injection_guard: bool,
+    specificity: &SpecificityConfig,
 ) -> ApplyDecision {
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
@@ -13019,6 +13091,7 @@ fn evaluate_create_derived_candidate_for_apply(
         stored,
         now_rfc3339,
         prompt_injection_guard,
+        specificity,
     );
     errors.extend(validation.validation.errors);
     warnings.extend(validation.validation.warnings);
@@ -13823,6 +13896,7 @@ fn curate_structural_decay_adjustments(
     candidates: &[StoredCurationCandidate],
     policies: &BTreeMap<&str, &StoredCurationTtlPolicy>,
     now: &DateTime<Utc>,
+    structural_decay_policy: StructuralDecayPolicy,
     degraded: &mut Vec<CurateCandidatesDegradation>,
 ) -> Result<BTreeMap<String, CurateStructuralDecayAdjustment>, DomainError> {
     let memory_ids = candidates
@@ -13843,7 +13917,8 @@ fn curate_structural_decay_adjustments(
         .collect::<Vec<_>>();
     let graph = curate_structural_decay_graph(&memory_ids, &visible_links);
     push_structural_decay_connectivity_degradation(&graph, degraded);
-    let structural_decay_index = compute_structural_decay_index(&graph);
+    let structural_decay_index =
+        compute_structural_decay_index_with_policy(&graph, structural_decay_policy);
     let mut adjustments = BTreeMap::new();
 
     for candidate in candidates {
@@ -14496,6 +14571,101 @@ fn blocked_validation(
         should_persist: false,
         next_action: "no action required".to_owned(),
     }
+}
+
+/// Generic rewrites may change the current memory, never a sealed body, a
+/// pending review, or an immutable predecessor. Historical rows remain valid
+/// source evidence for separate derived/procedural objects; explicit retirement
+/// also keeps its existing lifecycle semantics. Applied receipts authorize no
+/// new mutation and must remain replayable after the target changes lifecycle.
+fn require_memory_update_target_authority(
+    connection: &DbConnection,
+    stored: &StoredCurationCandidate,
+) -> Result<(), DomainError> {
+    if !matches!(stored.status.as_str(), "pending" | "approved")
+        || !matches!(
+            CandidateType::from_str(&stored.candidate_type),
+            Ok(CandidateType::Consolidate
+                | CandidateType::Supersede
+                | CandidateType::Merge
+                | CandidateType::ParaphraseDedupProposal
+                | CandidateType::Split
+                | CandidateType::Promote
+                | CandidateType::Deprecate)
+        )
+    {
+        return Ok(());
+    }
+    // Steward absorption has its own source/target metadata admission and
+    // blocked-plan contract. It must never be mistaken for a prose rewrite.
+    if stored.candidate_type == CandidateType::Consolidate.as_str()
+        && steward_consolidation_source_id(stored).is_some()
+    {
+        return Ok(());
+    }
+    source_admission::with_snapshot(connection, || {
+        let unavailable = || {
+            DomainError::Storage {
+            message: "Could not verify current curation target authority; no memory update was authorized."
+                .to_owned(),
+            repair: Some("ee doctor --json".to_owned()),
+        }
+        };
+        let target_id = required_stored_target_memory_id(stored)?;
+        let Some(target) = connection
+            .get_memory(target_id)
+            .map_err(|_| unavailable())?
+        else {
+            // The ordinary target validator owns missing and foreign rows.
+            return Ok(());
+        };
+        if target.workspace_id != stored.workspace_id || target.tombstoned_at.is_some() {
+            return Ok(());
+        }
+        let refuse = |reason: &str, repair: String| DomainError::Usage {
+            message: format!(
+                "Curation target {target_id} {reason}; no memory update was authorized."
+            ),
+            repair: Some(repair),
+        };
+        if connection
+            .get_memory_superseded_at(target_id)
+            .map_err(|_| unavailable())?
+            .is_some()
+        {
+            return Err(refuse(
+                "is superseded",
+                format!(
+                    "Inspect ee memory history {target_id} --json and propose against the current revision."
+                ),
+            ));
+        }
+        if crate::core::memory::resolve_memory_seal_lineage(connection, &target)
+            .map_err(|_| unavailable())?
+            .is_some_and(|seal| seal.is_sealed())
+        {
+            return Err(refuse(
+                "has a closed seal",
+                "Reveal the target through the verified memory reveal workflow before proposing a rewrite."
+                    .to_owned(),
+            ));
+        }
+        if crate::core::memory_lifecycle::pending_memory_review_ids(
+            connection,
+            &stored.workspace_id,
+            &[target_id],
+        )
+        .map_err(|_| unavailable())?
+        .contains(target_id)
+        {
+            return Err(refuse(
+                "is held for pending review",
+                "Resolve the target's pending feedback review before proposing a rewrite."
+                    .to_owned(),
+            ));
+        }
+        Ok(())
+    })
 }
 
 fn validate_target_memory(
@@ -16009,6 +16179,7 @@ fn revalidate_generic_candidate_application_in_transaction(
     if target.as_ref() != decision.target_snapshot.as_ref() {
         return Err(stale("target memory changed during preparation"));
     }
+    require_memory_update_target_authority(connection, stored)?;
     if decision.tombstone_memory
         && !decision.allow_tombstone_load_bearing
         && let Some(protection) =
@@ -17009,6 +17180,14 @@ fn candidate_summary_from_parts(
     let peer_evidence = curate_peer_evidence_summary(&stored);
     let trust_class = effective_candidate_trust_class(&stored, &proposal_source);
     let derivation_source_summary = derivation_source_summary_for_stored(&stored);
+    // A derived-memory candidate's type says nothing about what it creates;
+    // its derivation metadata names the level and kind (an episodic summary
+    // proposes a semantic summary memory).
+    let derived_memory_spec = (stored.candidate_type
+        == CandidateType::CreateDerivedMemory.as_str())
+    .then(|| parse_derivation_metadata(&stored).ok())
+    .flatten()
+    .map(|metadata| metadata.memory_spec);
 
     CurateCandidateSummary {
         candidate_id,
@@ -17017,8 +17196,13 @@ fn candidate_summary_from_parts(
         candidate_type,
         target_memory_id: stored.target_memory_id,
         proposed_content: stored.proposed_content,
-        proposed_level: proposed_level_for_candidate_type(&stored.candidate_type),
-        proposed_kind: proposed_kind_for_candidate_type(&stored.candidate_type),
+        proposed_level: derived_memory_spec
+            .as_ref()
+            .map(|spec| spec.level.clone())
+            .or_else(|| proposed_level_for_candidate_type(&stored.candidate_type)),
+        proposed_kind: derived_memory_spec
+            .map(|spec| spec.kind)
+            .or_else(|| proposed_kind_for_candidate_type(&stored.candidate_type)),
         proposed_tags,
         proposed_confidence: stored.proposed_confidence,
         proposed_trust_class: stored.proposed_trust_class,
@@ -20802,6 +20986,67 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn workspace_specificity_config_reads_curation_specificity_min() -> TestResult {
+        let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        assert_eq!(
+            super::workspace_specificity_config(tempdir.path()),
+            super::SpecificityConfig::default(),
+            "no config keeps the 0.45 default"
+        );
+
+        fs::create_dir_all(tempdir.path().join(".ee")).map_err(|error| error.to_string())?;
+        fs::write(
+            tempdir.path().join(".ee").join("config.toml"),
+            "[curation]\nspecificity_min = 0.9\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let minimum = super::workspace_specificity_config(tempdir.path()).minimum_score;
+        assert!((minimum - 0.9).abs() < 1e-6, "minimum {minimum}");
+        Ok(())
+    }
+
+    #[test]
+    fn structural_decay_feature_policy_carries_the_graph_curate_tuning() -> TestResult {
+        let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        fs::create_dir_all(tempdir.path().join(".ee")).map_err(|error| error.to_string())?;
+        let config = tempdir.path().join(".ee").join("config.toml");
+        let tuning =
+            "[graph.curate]\nonion_decay_max = 2.0\narticulation_protection_multiplier = 0.25\n";
+
+        fs::write(&config, tuning).map_err(|error| error.to_string())?;
+        assert_eq!(
+            super::structural_decay_feature_policy(tempdir.path())
+                .map_err(|error| error.to_string())?,
+            None,
+            "tuning alone does not enable the feature"
+        );
+
+        fs::write(
+            &config,
+            format!("[graph.feature.structural_decay]\nenabled = true\n{tuning}"),
+        )
+        .map_err(|error| error.to_string())?;
+        // Curate built its index with StructuralDecayPolicy::default(), 3.0
+        // and 0.5, whatever [graph.curate] said.
+        let expected = Some(super::StructuralDecayPolicy {
+            onion_decay_max: 2.0,
+            articulation_protection: 0.25,
+        });
+        assert_eq!(
+            super::structural_decay_feature_policy(tempdir.path())
+                .map_err(|error| error.to_string())?,
+            expected,
+            "curate reads [graph.curate] with the feature on"
+        );
+        assert_eq!(
+            Some(super::workspace_structural_decay_policy(tempdir.path())),
+            expected,
+            "ee maintenance run --include-decay reads the same keys"
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn structural_decay_feature_rejects_symlinked_workspace_config_parent() -> TestResult {
@@ -21209,8 +21454,13 @@ mod tests {
             derivation_metadata_json: None,
         };
 
-        let decision =
-            evaluate_candidate_for_validation(&stored, None, "2026-05-01T00:03:00Z", true);
+        let decision = evaluate_candidate_for_validation(
+            &stored,
+            None,
+            "2026-05-01T00:03:00Z",
+            true,
+            &Default::default(),
+        );
 
         assert_eq!(decision.validation.status, "failed");
         assert!(
@@ -23546,6 +23796,7 @@ mod tests {
             &stored,
             "2026-05-01T00:00:00Z",
             true,
+            &Default::default(),
         );
         let codes = decision
             .validation
@@ -24965,6 +25216,7 @@ mod tests {
                     source_mode: SearchSourceMode::LexicalOnly,
                     strict_source_mode: true,
                     memory_scope: MemoryScope::Workspace,
+                    no_global: false,
                     strict_scope: false,
                 },
                 None,
@@ -25145,6 +25397,7 @@ mod tests {
                     source_mode: SearchSourceMode::LexicalOnly,
                     strict_source_mode: true,
                     memory_scope: MemoryScope::Workspace,
+                    no_global: false,
                     strict_scope: false,
                 },
                 None,
@@ -25781,6 +26034,7 @@ mod tests {
                 source_mode: SearchSourceMode::LexicalOnly,
                 strict_source_mode: true,
                 memory_scope: MemoryScope::Workspace,
+                no_global: false,
                 strict_scope: false,
             },
             None,
@@ -25814,6 +26068,7 @@ mod tests {
                 source_mode: SearchSourceMode::LexicalOnly,
                 strict_source_mode: true,
                 memory_scope: MemoryScope::Workspace,
+                no_global: false,
                 strict_scope: false,
             },
             None,
@@ -29745,6 +30000,310 @@ mod tests {
         Ok(connection)
     }
 
+    fn withhold_curation_target_for_test(
+        connection: &DbConnection,
+        workspace_id: &str,
+        memory_id: &str,
+        condition: &str,
+    ) -> TestResult {
+        match condition {
+            "target_superseded" => connection
+                .execute_raw(&format!(
+                    "UPDATE memories SET superseded_at = '2026-08-01T00:00:00Z' WHERE id = '{memory_id}'"
+                ))
+                .map_err(|error| error.to_string()),
+            "target_sealed" => connection
+                .insert_memory_seal(
+                    memory_id,
+                    &crate::models::memory_seal_commitment(b"withheld release instruction"),
+                    "2026-08-01T00:00:00Z",
+                )
+                .map_err(|error| error.to_string()),
+            "target_review_pending" => connection
+                .insert_feedback_quarantine(
+                    &format!("fq_{:026}", 1),
+                    &crate::db::CreateFeedbackQuarantineInput {
+                        workspace_id: workspace_id.to_owned(),
+                        source_id: "curation-target-authority-test".to_owned(),
+                        target_type: "memory".to_owned(),
+                        target_id: memory_id.to_owned(),
+                        signal: "harmful".to_owned(),
+                        weight: 1.0,
+                        source_type: "automated_check".to_owned(),
+                        proposed_event_id: None,
+                        recorded_at: "2026-08-01T00:00:00Z".to_owned(),
+                        reason: "Pending target review".to_owned(),
+                        event_reason: None,
+                        evidence_json: None,
+                        session_id: None,
+                        raw_event_hash: format!("blake3:{}", "a".repeat(64)),
+                    },
+                )
+                .map_err(|error| error.to_string()),
+            "target_authority_unavailable" => connection
+                .execute_raw("ALTER TABLE memory_seals RENAME TO unavailable_curation_target_seals")
+                .map_err(|error| error.to_string()),
+            _ => Err("unknown curation target authority condition".to_owned()),
+        }
+    }
+
+    #[test]
+    fn generic_memory_update_authority_guards_validation_review_and_apply() -> TestResult {
+        let kinds = [
+            "supersede",
+            "consolidate",
+            "merge",
+            "paraphrase_dedup_proposal",
+            "split",
+            "promote",
+            "deprecate",
+        ];
+        for (condition, expected) in [
+            ("target_superseded", "is superseded"),
+            ("target_sealed", "has a closed seal"),
+            ("target_review_pending", "held for pending review"),
+            (
+                "target_authority_unavailable",
+                "Could not verify current curation target authority",
+            ),
+        ] {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            fs::create_dir(directory.path().join(".ee")).map_err(|error| error.to_string())?;
+            let database = directory.path().join("ee.db");
+            let workspace_id = test_workspace_id(directory.path());
+            let memory_id = MemoryId::from_uuid(uuid::Uuid::from_u128(0x7D61)).to_string();
+            let first_candidate_id = curate_id(0x7D70);
+            let connection = seed_candidate_database(
+                &database,
+                &workspace_id,
+                &memory_id,
+                &first_candidate_id,
+                kinds[0],
+                Some("approved"),
+                Some("Verify the signed artifact before deployment."),
+            )?;
+            for (offset, kind) in kinds.iter().enumerate().skip(1) {
+                insert_test_candidate(
+                    &connection,
+                    TestCandidateInput {
+                        workspace_id: &workspace_id,
+                        memory_id: &memory_id,
+                        candidate_id: &curate_id(0x7D70 + offset as u128),
+                        source_id: "fb_01234567890123456789012345",
+                        candidate_type: kind,
+                        status: Some("approved"),
+                        proposed_content: (!matches!(*kind, "promote" | "deprecate"))
+                            .then_some("Verify the signed artifact before deployment."),
+                    },
+                )?;
+            }
+            for (offset, kind) in kinds.iter().enumerate() {
+                let preview = apply_curation_candidate(&super::CurateApplyOptions {
+                    workspace_path: directory.path(),
+                    database_path: Some(&database),
+                    candidate_id: &curate_id(0x7D70 + offset as u128),
+                    actor: Some("target-authority-test"),
+                    dry_run: true,
+                    allow_tombstone_load_bearing: false,
+                })
+                .map_err(|error| error.message())?;
+                assert_eq!(preview.application.status, "would_apply", "{kind}");
+                assert!(!preview.durable_mutation);
+            }
+            withhold_curation_target_for_test(&connection, &workspace_id, &memory_id, condition)?;
+            let target_before = connection
+                .get_memory(&memory_id)
+                .map_err(|error| error.to_string())?;
+            let audits_before = connection
+                .list_audit_entries(Some(&workspace_id), None)
+                .map_err(|error| error.to_string())?;
+            for (offset, kind) in kinds.iter().enumerate() {
+                let candidate_id = curate_id(0x7D70 + offset as u128);
+                let candidate_before = connection
+                    .get_curation_candidate(&workspace_id, &candidate_id)
+                    .map_err(|error| error.to_string())?;
+                for dry_run in [true, false] {
+                    let errors = [
+                        validate_curation_candidate(&super::CurateValidateOptions {
+                            workspace_path: directory.path(),
+                            database_path: Some(&database),
+                            candidate_id: &candidate_id,
+                            actor: Some("target-authority-test"),
+                            dry_run,
+                        })
+                        .expect_err("withheld target cannot be validated"),
+                        apply_curation_candidate(&super::CurateApplyOptions {
+                            workspace_path: directory.path(),
+                            database_path: Some(&database),
+                            candidate_id: &candidate_id,
+                            actor: Some("target-authority-test"),
+                            dry_run,
+                            allow_tombstone_load_bearing: false,
+                        })
+                        .expect_err("withheld target cannot be rewritten"),
+                        super::review_curation_candidate(&super::CurateReviewOptions {
+                            workspace_path: directory.path(),
+                            database_path: Some(&database),
+                            candidate_id: &candidate_id,
+                            action: super::CurateReviewAction::Accept,
+                            actor: Some("target-authority-test"),
+                            dry_run,
+                            snoozed_until: None,
+                            reason: None,
+                            merge_into_candidate_id: None,
+                        })
+                        .expect_err("review acceptance cannot bypass target authority"),
+                    ];
+                    for error in errors {
+                        assert!(
+                            error.message().contains(expected),
+                            "{condition}/{kind}: {}",
+                            error.message()
+                        );
+                        assert!(!error.message().contains("Run cargo fmt"));
+                        assert!(!error.message().contains("Verify the signed artifact"));
+                        assert!(error.repair().is_some());
+                    }
+                }
+                assert_eq!(
+                    connection
+                        .get_curation_candidate(&workspace_id, &candidate_id)
+                        .map_err(|error| error.to_string())?,
+                    candidate_before,
+                );
+            }
+            assert_eq!(
+                connection
+                    .get_memory(&memory_id)
+                    .map_err(|error| error.to_string())?,
+                target_before,
+            );
+            assert_eq!(
+                connection
+                    .list_audit_entries(Some(&workspace_id), None)
+                    .map_err(|error| error.to_string())?,
+                audits_before,
+            );
+            assert!(
+                connection
+                    .list_search_index_jobs(&workspace_id, None)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generic_memory_update_authority_preserves_receipt_replay_and_rejection() -> TestResult {
+        for condition in [
+            "target_superseded",
+            "target_sealed",
+            "target_review_pending",
+            "target_authority_unavailable",
+        ] {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            fs::create_dir(directory.path().join(".ee")).map_err(|error| error.to_string())?;
+            let database = directory.path().join("ee.db");
+            let workspace_id = test_workspace_id(directory.path());
+            let memory_id = MemoryId::from_uuid(uuid::Uuid::from_u128(0x7D81)).to_string();
+            let applied_id = curate_id(0x7D82);
+            let rejected_id = curate_id(0x7D83);
+            let connection = seed_candidate_database(
+                &database,
+                &workspace_id,
+                &memory_id,
+                &applied_id,
+                "promote",
+                Some("approved"),
+                None,
+            )?;
+            let stored = connection
+                .get_curation_candidate(&workspace_id, &applied_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("candidate missing before application")?;
+            let target = connection
+                .get_memory(&memory_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("target missing before application")?;
+            let now = chrono::Utc::now().to_rfc3339();
+            let decision = super::evaluate_candidate_for_apply(
+                &stored,
+                Some(&target),
+                &super::ConsolidateAbsorbResolution::LegacyUpdate,
+                &now,
+            );
+            assert!(decision.should_persist);
+            super::persist_candidate_application(
+                &connection,
+                &workspace_id,
+                &stored,
+                &decision,
+                None,
+                &now,
+                "target-authority-test",
+            )
+            .map_err(|error| error.message())?;
+            insert_test_candidate(
+                &connection,
+                TestCandidateInput {
+                    workspace_id: &workspace_id,
+                    memory_id: &memory_id,
+                    candidate_id: &rejected_id,
+                    source_id: "fb_01234567890123456789012345",
+                    candidate_type: "supersede",
+                    status: Some("pending"),
+                    proposed_content: Some("Verify the signed artifact before deployment."),
+                },
+            )?;
+            withhold_curation_target_for_test(&connection, &workspace_id, &memory_id, condition)?;
+            let target_before = connection
+                .get_memory(&memory_id)
+                .map_err(|error| error.to_string())?;
+            let audits_before = connection
+                .list_audit_entries(Some(&workspace_id), None)
+                .map_err(|error| error.to_string())?;
+            let replay = apply_curation_candidate(&super::CurateApplyOptions {
+                workspace_path: directory.path(),
+                database_path: Some(&database),
+                candidate_id: &applied_id,
+                actor: Some("target-authority-test"),
+                dry_run: true,
+                allow_tombstone_load_bearing: false,
+            })
+            .map_err(|error| error.message())?;
+            assert_eq!(replay.application.status, "already_applied", "{condition}");
+            assert!(!replay.durable_mutation);
+            assert_eq!(
+                connection
+                    .list_audit_entries(Some(&workspace_id), None)
+                    .map_err(|error| error.to_string())?,
+                audits_before,
+            );
+            let rejection = super::review_curation_candidate(&super::CurateReviewOptions {
+                workspace_path: directory.path(),
+                database_path: Some(&database),
+                candidate_id: &rejected_id,
+                action: super::CurateReviewAction::Reject,
+                actor: Some("target-authority-test"),
+                dry_run: false,
+                snoozed_until: None,
+                reason: Some("Target is no longer available for this rewrite."),
+                merge_into_candidate_id: None,
+            })
+            .map_err(|error| error.message())?;
+            assert_eq!(rejection.mutation.to_status, "rejected", "{condition}");
+            assert!(rejection.durable_mutation);
+            assert_eq!(
+                connection
+                    .get_memory(&memory_id)
+                    .map_err(|error| error.to_string())?,
+                target_before,
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn generic_candidate_apply_rechecks_prepared_rows_and_expiry_before_writing() -> TestResult {
         for (interleave, candidate_type, expected_refusal) in [
@@ -29753,6 +30312,14 @@ mod tests {
             ("target_utility_changed", "rule", "target memory changed"),
             ("target_tombstoned", "procedure", "is tombstoned"),
             ("expired_during_wait", "supersede", "TTL expired"),
+            ("target_superseded", "supersede", "is superseded"),
+            ("target_sealed", "merge", "has a closed seal"),
+            ("target_review_pending", "split", "held for pending review"),
+            (
+                "target_authority_unavailable",
+                "paraphrase_dedup_proposal",
+                "Could not verify current curation target authority",
+            ),
         ] {
             let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
             let database = dir.path().join("ee.db");
@@ -29852,6 +30419,24 @@ mod tests {
                     );
                 }
                 "expired_during_wait" => {}
+                "target_superseded"
+                | "target_sealed"
+                | "target_review_pending"
+                | "target_authority_unavailable" => {
+                    withhold_curation_target_for_test(
+                        &connection,
+                        &workspace_id,
+                        &memory_id,
+                        interleave,
+                    )?;
+                    assert_eq!(
+                        connection
+                            .get_memory(&memory_id)
+                            .map_err(|error| error.to_string())?,
+                        Some(target.clone()),
+                        "sidecar-only drift must be caught even when StoredMemory is identical",
+                    );
+                }
                 _ => return Err("unknown apply interleaving".to_owned()),
             }
             let memory_before = connection

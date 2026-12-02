@@ -242,6 +242,60 @@ pub const DEFAULT_WRITE_IMMUNE_HIGH_TRUST_MISSING_EVIDENCE_RATIO: f32 = 0.20;
 /// Maximum write observations retained by the in-process write-owner diagnostics.
 pub const DEFAULT_WRITE_STREAM_OBSERVATION_CAPACITY: usize = 4_096;
 
+/// `ee remember` evaluates a named agent's window only once it holds this many
+/// writes, so a handful of repeated captures can never trip a ratio.
+pub const REMEMBER_WRITE_IMMUNE_MIN_WRITES: u32 = 20;
+
+/// `ee remember`'s per-agent write ceiling for one window. Legitimate bulk
+/// capture is bursty, so rate alone trips only far above ordinary use; the
+/// near-duplicate ratio is what identifies a flood.
+pub const REMEMBER_WRITE_IMMUNE_WRITES_PER_WINDOW: u32 = 500;
+
+/// `ee remember`'s near-duplicate ratio limit: more than half of an agent's
+/// window repeating earlier writes is a loop, not capture.
+pub const REMEMBER_WRITE_IMMUNE_NEAR_DUPLICATE_RATIO: f32 = 0.5;
+
+/// Thresholds for the write-immune check on `ee remember` (ADR 0059).
+///
+/// The write ceiling is [`REMEMBER_WRITE_IMMUNE_WRITES_PER_WINDOW`], not the
+/// harmful-feedback rate, and the near-duplicate limit is
+/// [`REMEMBER_WRITE_IMMUNE_NEAR_DUPLICATE_RATIO`]. Both evidence ratios are
+/// off. A remember without `--source` records no provenance, which is the
+/// ordinary case, and a named agent's manual remember is stored as
+/// `human_explicit`, one of the default high-trust classes. Either ratio
+/// would hold every agent's twentieth ordinary write in an hour.
+#[must_use]
+pub fn remember_write_immune_config() -> WriteImmuneQuarantineConfig {
+    WriteImmuneQuarantineConfig {
+        max_writes_per_window: REMEMBER_WRITE_IMMUNE_WRITES_PER_WINDOW,
+        max_near_duplicate_ratio: REMEMBER_WRITE_IMMUNE_NEAR_DUPLICATE_RATIO,
+        max_missing_evidence_ratio: 1.0,
+        max_high_trust_missing_evidence_ratio: 1.0,
+        ..WriteImmuneQuarantineConfig::default()
+    }
+}
+
+/// [`remember_write_immune_config`] with a workspace's `[feedback]`
+/// `write_immune_*` keys applied (bd-1n0np.8.6). Only the write ceiling, the
+/// near-duplicate limit and the source whitelist can be configured: the two
+/// evidence ratios stay off for the reason given above.
+#[must_use]
+pub fn remember_write_immune_config_for(
+    feedback: &crate::config::FeedbackConfig,
+) -> WriteImmuneQuarantineConfig {
+    let mut config = remember_write_immune_config();
+    if let Some(writes) = feedback.write_immune_writes_per_hour {
+        config.max_writes_per_window = u32::try_from(writes).unwrap_or(u32::MAX);
+    }
+    if let Some(ratio) = feedback.write_immune_near_duplicate_ratio {
+        config.max_near_duplicate_ratio = ratio as f32;
+    }
+    for source in feedback.write_immune_source_whitelist.iter().flatten() {
+        config = config.with_whitelisted_source(source.as_str());
+    }
+    config
+}
+
 /// Default wait-free write-hot-path enqueue capacity.
 pub const DEFAULT_WRITE_HOT_PATH_V2_QUEUE_CAPACITY: usize = DEFAULT_SPOOL_MAX_PENDING;
 
@@ -259,6 +313,11 @@ pub const DEFAULT_WRITE_HOT_PATH_V2_SNAPSHOT_SHARDS: usize = 16;
 
 /// Error code for write owner busy condition.
 pub const WRITE_OWNER_BUSY_CODE: &str = "write_owner_busy";
+
+/// Repair for a busy or unreachable write owner. `ee diag contention` reports the
+/// write-lock queue, read pool and group-commit coalescing. ADR 0013 planned a
+/// `ee diag locks` for this, but it was never built.
+pub const WRITE_OWNER_CONTENTION_REPAIR: &str = "ee diag contention --json";
 
 /// Error code for write spool backpressure.
 pub const WRITE_SPOOL_BACKPRESSURE_CODE: &str = "write_spool_backpressure";
@@ -1211,6 +1270,9 @@ pub enum WriteResult {
     /// The memory and its audit/index job committed. Derived work may still
     /// need repair; callers must not retry the source write in that case.
     MemoryCommitted { memory: Box<CommittedMemoryWrite> },
+    /// A controlled remember returned its canonical created or replay result.
+    /// Replays retain their original identity without claiming a new commit.
+    MemoryRemembered { memory: Box<RememberedMemoryWrite> },
     /// Operation failed with domain error.
     Failed { error: DomainError },
     /// Write owner is shutting down.
@@ -1221,7 +1283,10 @@ impl WriteResult {
     /// Returns true if the operation succeeded.
     #[must_use]
     pub const fn is_success(&self) -> bool {
-        matches!(self, Self::Success { .. } | Self::MemoryCommitted { .. })
+        matches!(
+            self,
+            Self::Success { .. } | Self::MemoryCommitted { .. } | Self::MemoryRemembered { .. }
+        )
     }
 
     /// Returns the entity ID if present.
@@ -1230,6 +1295,7 @@ impl WriteResult {
         match self {
             Self::Success { entity_id } => entity_id.as_deref(),
             Self::MemoryCommitted { memory } => Some(&memory.memory_id),
+            Self::MemoryRemembered { memory } => Some(&memory.memory_id),
             _ => None,
         }
     }
@@ -1251,6 +1317,16 @@ pub struct CommittedMemoryWrite {
     /// invent a report about work that may not have run.
     pub report: Option<Box<super::memory::RememberMemoryReport>>,
     pub degraded: Vec<super::memory::RememberSuggestedLinkDegradation>,
+}
+
+/// The original controlled result and the request's stable retry identity.
+/// A replay deliberately has no fabricated index job or created-memory report.
+#[derive(Clone, Debug)]
+pub struct RememberedMemoryWrite {
+    pub memory_id: String,
+    pub workspace_path: PathBuf,
+    pub idempotency_key: String,
+    pub outcome: super::memory::RememberOutcome,
 }
 
 /// Breakdown of group-commit fallback reasons.
@@ -1431,10 +1507,20 @@ impl WriteGroupCommitAccumulator {
 #[must_use]
 pub fn write_group_commit_telemetry(workspace_path: Option<&Path>) -> WriteGroupCommitTelemetry {
     let config = workspace_path
-        .and_then(crate::config::workspace_config)
-        .map(|config| WriteHotPathConfig::from_write_config(&config.write))
+        .map(write_hot_path_config)
         .unwrap_or_default();
     write_group_commit_telemetry_for_config(workspace_path, config.enabled)
+}
+
+/// `[write]` merged across every layer (environment, project, user, built-in).
+/// The project file alone ignored `EE_WRITE_GROUP_COMMIT_*` and the user
+/// config, and lacked the built-in bounds, so `group_commit_enabled = true` on
+/// its own resolved to disabled (bd-advertised-defaults-not-read-nh9xk). An
+/// unreadable config keeps the per-write path, as before.
+fn write_hot_path_config(workspace_path: &Path) -> WriteHotPathConfig {
+    crate::core::config_surface::merged_workspace_config(workspace_path)
+        .map(|merged| WriteHotPathConfig::from_write_config(&merged.values.write))
+        .unwrap_or_default()
 }
 
 /// Reset process-local group-commit telemetry for integration tests.
@@ -1460,9 +1546,7 @@ pub fn run_one_shot_write_intake<T, F>(
 where
     F: FnOnce() -> Result<T, DomainError>,
 {
-    let config = crate::config::workspace_config(workspace_path)
-        .map(|config| WriteHotPathConfig::from_write_config(&config.write))
-        .unwrap_or_default();
+    let config = write_hot_path_config(workspace_path);
     let payload_bytes = operation.estimated_payload_bytes();
     let fallback = if !config.enabled {
         WriteGroupCommitFallbackReason::Disabled
@@ -1672,7 +1756,7 @@ impl WriteHandle {
             .await
             .map_err(|e| DomainError::Storage {
                 message: format!("write owner channel error: {e}"),
-                repair: Some("ee diag locks --json".into()),
+                repair: Some(WRITE_OWNER_CONTENTION_REPAIR.into()),
             })?;
 
         // Phase 2: Commit the request
@@ -2077,7 +2161,7 @@ impl WriteOwnerBusyError {
                 "Write owner is busy with {queue_depth} pending requests. Try again later."
             ),
             queue_depth,
-            repair: "ee diag locks --json",
+            repair: WRITE_OWNER_CONTENTION_REPAIR,
         }
     }
 }
@@ -4397,7 +4481,7 @@ mod tests {
         let err = WriteOwnerBusyError::new(5);
         assert_eq!(err.code, WRITE_OWNER_BUSY_CODE);
         assert!(err.message.contains("5 pending"));
-        assert_eq!(err.repair, "ee diag locks --json");
+        assert_eq!(err.repair, "ee diag contention --json");
     }
 
     #[test]
@@ -4578,6 +4662,32 @@ mod tests {
         assert_eq!(decision.action, "allow");
         assert!(decision.whitelisted);
         assert!(!decision.reasons.is_empty());
+    }
+
+    /// bd-1n0np.8.6: unset keys leave `ee remember`'s thresholds alone, and
+    /// set ones replace only what they name. The evidence ratios stay off.
+    #[test]
+    fn remember_write_immune_config_for_applies_only_the_configured_keys() {
+        assert_eq!(
+            remember_write_immune_config_for(&crate::config::FeedbackConfig::default()),
+            remember_write_immune_config(),
+        );
+
+        let config = remember_write_immune_config_for(&crate::config::FeedbackConfig {
+            write_immune_writes_per_hour: Some(50),
+            write_immune_near_duplicate_ratio: Some(0.75),
+            write_immune_source_whitelist: Some(vec![" orchestrator ".to_owned(), String::new()]),
+            ..crate::config::FeedbackConfig::default()
+        });
+        assert_eq!(config.max_writes_per_window, 50);
+        assert!((config.max_near_duplicate_ratio - 0.75).abs() < f32::EPSILON);
+        assert_eq!(
+            config.source_whitelist,
+            BTreeSet::from(["orchestrator".to_owned()]),
+            "names are trimmed and a blank entry whitelists nobody"
+        );
+        assert!((config.max_missing_evidence_ratio - 1.0).abs() < f32::EPSILON);
+        assert!((config.max_high_trust_missing_evidence_ratio - 1.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -5150,6 +5260,26 @@ mod tests {
             invalid.group_commit_max_us,
             DEFAULT_WRITE_HOT_PATH_V2_GROUP_COMMIT_MAX_US
         );
+    }
+
+    // bd-advertised-defaults-not-read-nh9xk: read from the project file alone,
+    // this one-line opt-in had no bounds and resolved to disabled.
+    #[test]
+    fn write_hot_path_config_takes_built_in_bounds_when_only_the_switch_is_set()
+    -> Result<(), String> {
+        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(workspace.path().join(".ee")).map_err(|error| error.to_string())?;
+        std::fs::write(
+            workspace.path().join(".ee/config.toml"),
+            "[write]\ngroup_commit_enabled = true\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let resolved = write_hot_path_config(workspace.path());
+        assert!(resolved.enabled);
+        assert_eq!(resolved.group_commit_max_rows, 64);
+        assert_eq!(resolved.group_commit_max_us, 2_000);
+        assert_eq!(resolved.max_inflight_bytes, 4_194_304);
+        Ok(())
     }
 
     #[test]

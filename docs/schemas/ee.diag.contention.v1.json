@@ -9,6 +9,7 @@
   "properties": {
     "schema": { "type": "string", "const": "ee.response.v2" },
     "success": { "type": "boolean" },
+    "fields": { "type": "string" },
     "data": {
       "type": "object",
       "required": ["command", "report"],
@@ -30,10 +31,9 @@
       "report.schemaTag",
       "report.overallPosture",
       "report.topContention",
-      "report.unavailableSources",
-      "degraded"
+      "report.unavailableSources"
     ],
-    "standard": ["command", "report", "degraded"],
+    "standard": ["command", "report"],
     "full": ["*"]
   },
   "examples": [

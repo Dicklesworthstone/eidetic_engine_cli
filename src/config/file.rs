@@ -56,6 +56,7 @@ pub struct ConfigFile {
     pub write: WriteConfig,
     pub cass: CassConfig,
     pub search: SearchConfig,
+    pub retrieval: RetrievalConfig,
     pub scoring: ScoringConfig,
     pub pack: PackConfig,
     pub task_lens: TaskLensConfig,
@@ -118,6 +119,7 @@ impl ConfigFile {
             write: WriteConfig::parse(&document)?,
             cass: CassConfig::parse(&document)?,
             search: SearchConfig::parse(&document)?,
+            retrieval: RetrievalConfig::parse(&document)?,
             scoring: ScoringConfig::parse(&document)?,
             pack: PackConfig::parse(&document)?,
             task_lens: TaskLensConfig::parse(&document)?,
@@ -282,6 +284,33 @@ impl SearchConfig {
                 "query_miss_retention_days",
             )?,
             lexical_ram_tier: SearchLexicalRamTierConfig::parse(document)?,
+        })
+    }
+}
+
+/// Retrieval policy shared by recall and search (ADR 0082).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RetrievalConfig {
+    pub stale_anchor_penalty: Option<f64>,
+}
+
+impl RetrievalConfig {
+    fn parse(document: &DocumentMut) -> Result<Self, ConfigParseError> {
+        if document
+            .get("retrieval")
+            .is_some_and(|item| item.as_table_like().is_none())
+        {
+            return Err(ConfigParseError::InvalidType {
+                key: "retrieval".to_owned(),
+                expected: "a table",
+            });
+        }
+        Ok(Self {
+            stale_anchor_penalty: optional_unit_float(
+                document,
+                "retrieval",
+                "stale_anchor_penalty",
+            )?,
         })
     }
 }
@@ -1328,10 +1357,19 @@ impl LearnDecayConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct FeedbackConfig {
     pub harmful_per_source_per_hour: Option<u64>,
     pub harmful_burst_window_seconds: Option<u64>,
+    /// `ee remember`'s write ceiling per agent per hour before a write is
+    /// held for review. Unset, it is 500.
+    pub write_immune_writes_per_hour: Option<u64>,
+    /// `ee remember`'s limit on the share of an agent's hour that repeats
+    /// earlier writes. Unset, it is 0.5.
+    pub write_immune_near_duplicate_ratio: Option<f64>,
+    /// Agent names whose `ee remember` writes are never held, such as an
+    /// orchestrator that legitimately writes many similar memories.
+    pub write_immune_source_whitelist: Option<Vec<String>>,
 }
 
 impl FeedbackConfig {
@@ -1346,6 +1384,21 @@ impl FeedbackConfig {
                 document,
                 "feedback",
                 "harmful_burst_window_seconds",
+            )?,
+            write_immune_writes_per_hour: optional_positive_u32_as_u64(
+                document,
+                "feedback",
+                "write_immune_writes_per_hour",
+            )?,
+            write_immune_near_duplicate_ratio: optional_unit_float(
+                document,
+                "feedback",
+                "write_immune_near_duplicate_ratio",
+            )?,
+            write_immune_source_whitelist: optional_string_array(
+                document,
+                "feedback",
+                "write_immune_source_whitelist",
             )?,
         })
     }
@@ -1645,6 +1698,7 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
             "write",
             "cass",
             "search",
+            "retrieval",
             "scoring",
             "pack",
             "task_lens",
@@ -1704,6 +1758,7 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
         "search.lexical_ram_tier" => {
             ConfigKeyPolicy::Closed(&["enabled", "request_hugepages", "populate_on_open"])
         }
+        "retrieval" => ConfigKeyPolicy::Closed(&["stale_anchor_penalty"]),
         "scoring" => ConfigKeyPolicy::Closed(&[
             "recency_tau_days",
             "confidence_floor",
@@ -1888,6 +1943,9 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
         "feedback" => ConfigKeyPolicy::Closed(&[
             "harmful_per_source_per_hour",
             "harmful_burst_window_seconds",
+            "write_immune_writes_per_hour",
+            "write_immune_near_duplicate_ratio",
+            "write_immune_source_whitelist",
         ]),
         "redaction" => ConfigKeyPolicy::Closed(&["defaults"]),
         "redaction.defaults" => {
@@ -1934,6 +1992,16 @@ fn validate_config_keys(document: &DocumentMut) -> Result<(), ConfigParseError> 
     validate_config_table(document.as_table(), "", "")
 }
 
+/// Sections governing disclosure, trust, or participation in shared memory.
+pub(crate) fn policy_section(key: &str) -> Option<&str> {
+    let section = key.split('.').next()?;
+    matches!(
+        section,
+        "policy" | "privacy" | "redaction" | "trust" | "memory"
+    )
+    .then_some(section)
+}
+
 fn validate_config_table(
     table: &dyn TableLike,
     schema_path: &str,
@@ -1958,6 +2026,18 @@ fn validate_config_table(
 
         let child_schema_path = append_config_path(schema_path, key);
         let child_display_path = append_config_path(display_path, key);
+        // A scalar or array in place of a policy table hides every nested
+        // setting from the optional field readers. Reject it before callers
+        // can mistake those settings for absent and apply defaults.
+        if policy_section(&child_schema_path).is_some()
+            && config_key_policy(&child_schema_path).is_some()
+            && item.as_table_like().is_none()
+        {
+            return Err(ConfigParseError::InvalidType {
+                key: child_display_path,
+                expected: "a table",
+            });
+        }
         if let Some(tables) = item.as_array_of_tables() {
             let array_schema_path = format!("{child_schema_path}[]");
             if config_key_policy(&array_schema_path).is_some() {
@@ -3079,10 +3159,11 @@ fn optional_regex_array_path(
         return Ok(None);
     };
     for pattern in &patterns {
-        Regex::new(pattern).map_err(|source| ConfigParseError::InvalidValue {
+        Regex::new(pattern).map_err(|_| ConfigParseError::InvalidValue {
             key: key_path_name(sections, key),
             value: pattern.clone(),
-            message: format!("expected a valid regex: {source}"),
+            // regex::Error includes the entire pattern, which may be private.
+            message: "expected a valid regex".to_string(),
         })?;
     }
     Ok(Some(patterns))
@@ -3972,6 +4053,45 @@ prompt_injection_guard = true
         )
     }
 
+    /// bd-1n0np.8.6: `ee remember`'s write-immune keys parse in `[feedback]`
+    /// and are range-checked like their neighbours.
+    #[test]
+    fn parses_feedback_write_immune_keys_and_rejects_out_of_range_values() -> TestResult {
+        let config = ConfigFile::parse(
+            "[feedback]\n\
+             write_immune_writes_per_hour = 50\n\
+             write_immune_near_duplicate_ratio = 0.75\n\
+             write_immune_source_whitelist = [\"orchestrator\"]\n",
+        )
+        .map_err(|error| format!("write-immune keys should parse: {error}"))?;
+        ensure_equal(
+            &config.feedback.write_immune_writes_per_hour,
+            &Some(50),
+            "writes per hour",
+        )?;
+        ensure_equal(
+            &config.feedback.write_immune_near_duplicate_ratio,
+            &Some(0.75),
+            "near-duplicate ratio",
+        )?;
+        ensure_equal(
+            &config.feedback.write_immune_source_whitelist,
+            &Some(vec!["orchestrator".to_owned()]),
+            "source whitelist",
+        )?;
+        for bad in [
+            "write_immune_writes_per_hour = 0",
+            "write_immune_near_duplicate_ratio = 1.5",
+            "write_immune_source_whitelist = \"orchestrator\"",
+        ] {
+            ensure(
+                ConfigFile::parse(&format!("[feedback]\n{bad}\n")).is_err(),
+                format!("`{bad}` must be rejected"),
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn parses_task_lens_workspace_override() -> TestResult {
         let config = ConfigFile::parse(
@@ -4376,6 +4496,32 @@ source_mode = "random"
             ),
             format!("unexpected error: {error:?}"),
         )
+    }
+
+    #[test]
+    fn retrieval_penalty_requires_a_finite_unit_interval() -> TestResult {
+        for raw in ["-0.01", "1.01", "nan", "inf", "'high'"] {
+            let error = expect_config_error(&format!("[retrieval]\nstale_anchor_penalty = {raw}"))?;
+            ensure(
+                error.to_string().contains("retrieval.stale_anchor_penalty"),
+                "an invalid retrieval penalty must name the rejected key",
+            )?;
+        }
+        ensure(
+            expect_config_error("retrieval = false")?
+                .to_string()
+                .contains("a table"),
+            "invalid retrieval section",
+        )?;
+        for (raw, expected) in [("0", 0.0), ("0.6", 0.6), ("1", 1.0)] {
+            let config = ConfigFile::parse(&format!("[retrieval]\nstale_anchor_penalty = {raw}"))
+                .map_err(|error| error.to_string())?;
+            ensure(
+                config.retrieval.stale_anchor_penalty == Some(expected),
+                "parsed retrieval penalty",
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -5063,8 +5209,41 @@ requires_consent = true
     }
 
     #[test]
+    fn policy_tables_cannot_silently_fall_back_to_defaults() -> TestResult {
+        for (input, path) in [
+            ("memory = false", "memory"),
+            ("[[privacy]]\nredact_secrets = true", "privacy"),
+            (
+                "[policy]\noutput_redaction = true",
+                "policy.output_redaction",
+            ),
+            ("[redaction]\ndefaults = []", "redaction.defaults"),
+        ] {
+            let error = expect_config_error(input)?;
+            ensure(
+                matches!(error, ConfigParseError::InvalidType { key, expected: "a table" } if key == path),
+                format!("a malformed {path} table must be rejected"),
+            )?;
+        }
+        let config = ConfigFile::parse("policy = { output_redaction = { enabled = false } }")
+            .map_err(|error| error.to_string())?;
+        ensure(
+            config.policy.output_redaction.enabled == Some(false),
+            "valid inline policy tables must preserve the configured value",
+        )
+    }
+
+    #[test]
     fn rejects_invalid_secret_detector_allow_regex() -> TestResult {
-        let error = expect_config_error("[policy.secret_detector]\nallow_regex = [\"[\"]\n")?;
+        let error =
+            expect_config_error("[policy.secret_detector]\nallow_regex = ['private-literal[']")?;
+        let diagnostic = error.to_string();
+        ensure(
+            diagnostic.contains("policy.secret_detector.allow_regex")
+                && diagnostic.contains("valid regex")
+                && !diagnostic.contains("private-literal"),
+            "invalid regex diagnostic must identify the key without disclosing the pattern",
+        )?;
 
         ensure(
             matches!(

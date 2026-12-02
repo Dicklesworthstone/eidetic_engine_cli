@@ -29,6 +29,16 @@
       "type": "boolean",
       "description": "True when the fixture documents an explicit honesty-only degraded code rather than an implemented runtime failure mode. Required by closure-lint for codes ending in _unimplemented."
     },
+    "not_yet_emitted": {
+      "type": "boolean",
+      "default": false,
+      "description": "True when the code is registered but no production path emits it yet. docs/degraded_codes.md then says the surfaces are where the code is specified to appear, not where it appears today. Remove the marker when an emitter is wired; set retired instead if the code is dropped."
+    },
+    "not_yet_emitted_reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional explanation rendered with not_yet_emitted, naming what is missing (for example, the producing function's only callers are tests)."
+    },
     "introduced_by": {
       "type": "object",
       "required": ["bead"],

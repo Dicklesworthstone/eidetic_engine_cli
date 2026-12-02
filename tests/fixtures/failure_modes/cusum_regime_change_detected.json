@@ -7,6 +7,8 @@
   },
   "surfaces": ["daemon", "maintenance run"],
   "severity": "warning",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "apply_cusum_observation and schedule_cusum_regime_change_maintenance (src/steward/mod.rs) are called only from that file's tests, so the CUSUM detector never runs.",
   "repair_present": false,
   "trigger": {
     "description": "A workspace activity signal crosses the configured CUSUM threshold and schedules event-driven steward work.",

@@ -7,6 +7,8 @@
   },
   "surfaces": ["mesh audit", "support bundle"],
   "severity": "critical",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "No production code references this code. There is no ee mesh audit command, and nothing reads the mesh audit ledger back or checks its hash chain; only compute_mesh_audit_event and append_mesh_audit_event are called.",
   "repair_present": true,
   "trigger": {
     "description": "A mesh audit event row is present but its canonical event hash or previous-event hash does not match the redaction-safe details payload.",

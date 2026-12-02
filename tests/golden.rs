@@ -198,9 +198,13 @@ mod tests {
         }
     }
 
+    // Both plain helpers drop an inherited EE_WORKSPACE (bd-uuaa3): an exported
+    // one would redirect every spawn that names no workspace, and no test here
+    // can set it itself, since unsafe_code is forbidden.
     fn run_ee(args: &[&str]) -> Result<Output, String> {
         Command::new(ee_binary_path()?)
             .args(args)
+            .env_remove("EE_WORKSPACE")
             .output()
             .map_err(|error| format!("failed to run ee {}: {error}", args.join(" ")))
     }
@@ -269,6 +273,7 @@ mod tests {
     fn run_ee_offline(args: &[&str]) -> Result<Output, String> {
         Command::new(ee_binary_path()?)
             .env("EE_EMBED_DOWNLOAD", "off")
+            .env_remove("EE_WORKSPACE")
             .args(args)
             .output()
             .map_err(|error| format!("failed to run offline ee {}: {error}", args.join(" ")))
@@ -2932,11 +2937,25 @@ mod tests {
         assert_golden("agent", "search_unavailable.json", &normalized)
     }
 
+    /// An empty workspace for the gate16 preflight probes (bd-uuaa3). Without
+    /// `--workspace` they resolved to the checkout cargo runs in, so `preflight
+    /// run` wrote `.ee/preflight_runs.json` there and `show`/`close` read
+    /// whatever run store the checkout held. Their assertions are the empty-store
+    /// ones, so a fresh directory states that precondition instead of assuming it.
+    fn gate16_empty_workspace() -> Result<(tempfile::TempDir, String), String> {
+        let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = tempdir.path().to_string_lossy().into_owned();
+        Ok((tempdir, workspace))
+    }
+
     #[test]
     fn gate16_preflight_run_json_matches_golden() -> TestResult {
+        let (_tempdir, workspace) = gate16_empty_workspace()?;
         let value = run_json_stdout(
             &[
                 "--json",
+                "--workspace",
+                &workspace,
                 "preflight",
                 "run",
                 "deploy production database migration",
@@ -2967,8 +2986,16 @@ mod tests {
 
     #[test]
     fn gate16_preflight_show_json_matches_golden() -> TestResult {
+        let (_tempdir, workspace) = gate16_empty_workspace()?;
         let value = run_json_stdout(
-            &["--json", "preflight", "show", "pf_gate16_contract"],
+            &[
+                "--json",
+                "--workspace",
+                &workspace,
+                "preflight",
+                "show",
+                "pf_gate16_contract",
+            ],
             false,
         )?;
         ensure_equal(
@@ -2990,9 +3017,12 @@ mod tests {
 
     #[test]
     fn gate16_preflight_close_json_matches_golden() -> TestResult {
+        let (_tempdir, workspace) = gate16_empty_workspace()?;
         let value = run_json_stdout(
             &[
                 "--json",
+                "--workspace",
+                &workspace,
                 "preflight",
                 "close",
                 "pf_gate16_contract",
@@ -5929,11 +5959,14 @@ mod tests {
             .pointer("/error/details/recovery")
             .and_then(serde_json::Value::as_array)
             .ok_or("isolated workspace miss must include recovery actions")?;
+        // No env action since 260227264: workspace commands never read EE_DATABASE_PATH
+        // (bd-env-store-override-advertised-not-read-p6iqy). With no populated store nearby
+        // to retarget to, re-checking the address comes first and init second.
         ensure(
-            recovery.len() == 3
+            recovery.len() == 2
                 && recovery[0]["kind"] == serde_json::json!("flag")
-                && recovery[1]["kind"] == serde_json::json!("env")
-                && recovery[2]["command"]
+                && recovery[1]["kind"] == serde_json::json!("seed")
+                && recovery[1]["command"]
                     == serde_json::json!(format!(
                         "ee init --workspace {}",
                         expected_workspace.display()

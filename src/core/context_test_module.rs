@@ -897,6 +897,7 @@ mod tests {
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -1901,6 +1902,7 @@ mod tests {
             source_mode: options.source_mode,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -2561,10 +2563,7 @@ mod tests {
     fn ppr_context_fixture(
         snapshot_status: crate::db::GraphSnapshotStatus,
     ) -> Result<PprContextFixture, String> {
-        use crate::db::{
-            CreateGraphSnapshotInput, CreateMemoryLinkInput, GraphSnapshotType, MemoryLinkRelation,
-            MemoryLinkSource,
-        };
+        use crate::db::{CreateMemoryLinkInput, MemoryLinkRelation, MemoryLinkSource};
 
         let temp_root = std::env::temp_dir();
         let tempdir = tempfile::Builder::new()
@@ -2640,26 +2639,17 @@ mod tests {
                 },
             )
             .map_err(|error| error.to_string())?;
-        connection
-            .insert_graph_snapshot(
-                "gsnap_0000000000000000000000901",
-                &CreateGraphSnapshotInput {
-                    workspace_id: workspace_id.clone(),
-                    snapshot_version: 1,
-                    schema_version: "ee.graph.snapshot.v1".to_string(),
-                    graph_type: GraphSnapshotType::MemoryLinks,
-                    node_count: 3,
-                    edge_count: 1,
-                    metrics_json: "{}".to_string(),
-                    content_hash: "blake3:context-ppr".to_string(),
-                    source_generation: 1,
-                    expires_at: None,
-                },
-            )
-            .map_err(|error| error.to_string())?;
+        let snapshot = crate::graph::refresh_graph_snapshot(
+            &connection,
+            &workspace_id,
+            &crate::graph::CentralityRefreshOptions::default(),
+        )
+        .map_err(|error| error.to_string())?
+        .snapshot
+        .ok_or_else(|| "PPR fixture must publish its real source graph".to_owned())?;
         if snapshot_status != crate::db::GraphSnapshotStatus::Valid {
             connection
-                .update_graph_snapshot_status("gsnap_0000000000000000000000901", snapshot_status)
+                .update_graph_snapshot_status(&snapshot.id, snapshot_status)
                 .map_err(|error| error.to_string())?;
         }
 
@@ -2853,6 +2843,10 @@ mod tests {
     #[test]
     fn context_hits_refuses_legacy_snapshot_with_unknown_source_selection() -> TestResult {
         let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        fixture
+            .connection
+            .execute_raw("UPDATE graph_snapshots SET metrics_json = '{}'")
+            .map_err(|error| error.to_string())?;
         let mut candidates = hits_fixture_candidates(&fixture)?;
         let mut degraded = Vec::new();
         let metrics = super::apply_context_profile_hits_boost(
@@ -3339,11 +3333,13 @@ mod tests {
             source_mode: crate::core::search::SearchSourceMode::default(),
             strict_source_mode: false,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         };
         let (quality_hits, _policy_hash) = super::quality_scored_lexical_memory_fallback_hits(
             &connection,
             &search_options,
+            chrono::Utc::now(),
             super::FallbackMemorySelection::NotTombstoned,
             Vec::new(),
             None,
@@ -3371,7 +3367,7 @@ mod tests {
     }
 
     #[test]
-    fn seal_sidecar_admission_is_lazy_truthful_and_fail_closed() -> TestResult {
+    fn seal_sidecar_admission_is_authoritative_and_fail_closed() -> TestResult {
         let unavailable_connection =
             DbConnection::open_memory().map_err(|error| error.to_string())?;
         let ordinary_id = MemoryId::from_uuid(uuid::Uuid::from_u128(931));
@@ -3387,10 +3383,13 @@ mod tests {
         );
         assert_eq!(
             ordinary_admission,
-            super::ContextMemorySealAdmission::Admit,
-            "non-placeholder content must not query the unavailable sidecar"
+            super::ContextMemorySealAdmission::LookupUnavailable,
+            "ordinary body text cannot authorize content when seal storage is unavailable"
         );
-        assert!(degraded.is_empty());
+        assert!(degraded.iter().any(|entry| {
+            entry.code == "context_candidate_memory_batch_unavailable"
+                && entry.message.contains("excluded fail closed")
+        }));
 
         let mut unresolved_placeholder = ordinary.clone();
         unresolved_placeholder.content = crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT.to_owned();
@@ -4341,8 +4340,10 @@ pub fn unrelated_context() -> u64 {{
         assert_eq!(metrics.boosted_candidates, 0);
         assert!(degraded.iter().any(|entry| {
             entry.code == crate::models::symbol::SYMBOL_INDEX_STALE_CODE
-                && entry.repair.as_deref() == Some("ee symbol snapshot --workspace . --refresh")
+                && entry.repair.as_deref() == Some(super::SYMBOL_INDEX_STALE_REPAIR)
         }));
+        // There is no `ee symbol` command, so the repair must not send agents to one.
+        assert!(!super::SYMBOL_INDEX_STALE_REPAIR.contains("ee symbol"));
         Ok(())
     }
 
@@ -4824,16 +4825,34 @@ pub fn unrelated_context() -> u64 {{
                 assert_eq!(metrics.memory_batch_reads, expected_memory_reads);
                 let memory_reads = queries
                     .iter()
-                    .filter(|sql| sql.contains("FROM memories WHERE id IN ("))
+                    .filter(|sql| {
+                        sql.starts_with("SELECT id, workspace_id, level, kind, content,")
+                            && (sql.contains("FROM memories WHERE id =")
+                                || sql.contains("FROM memories WHERE id IN ("))
+                    })
                     .collect::<Vec<_>>();
                 assert_eq!(
                     memory_reads.len(),
                     expected_memory_reads,
-                    "all evidence links, duplicates and the ordinary hit must share one memory batch: {queries:?}"
+                    "all evidence links, duplicates and the ordinary hit must share one memory body read: {queries:?}"
                 );
                 assert!(
-                    memory_reads.iter().all(|sql| sql.contains("id IN (?1)")),
+                    memory_reads
+                        .iter()
+                        .all(|sql| { sql.contains("id = ?1") || sql.contains("id IN (?1)") }),
                     "shared links must be deduplicated before memory hydration: {memory_reads:?}"
+                );
+                assert_eq!(
+                    queries
+                        .iter()
+                        .filter(|sql| {
+                            sql.starts_with(
+                                "SELECT 1 WHERE EXISTS (SELECT 1 FROM memory_seals LIMIT 1)",
+                            )
+                        })
+                        .count(),
+                    usize::from(count > 0),
+                    "all linked hits share one body-free seal absence witness"
                 );
                 assert_eq!(
                     queries
@@ -4844,11 +4863,10 @@ pub fn unrelated_context() -> u64 {{
                 );
                 assert!(
                     !queries.iter().any(|sql| {
-                        sql.contains("FROM memories WHERE id =")
-                            || sql.contains("FROM evidence_spans WHERE id =")
+                        sql.contains("FROM evidence_spans WHERE id =")
                             || sql.contains("FROM sessions WHERE id =")
                     }),
-                    "linked source admission must not perform per-hit body reads: {queries:?}"
+                    "linked source admission must not perform per-hit evidence or session reads: {queries:?}"
                 );
             }
         }
@@ -5328,8 +5346,9 @@ pub fn unrelated_context() -> u64 {{
             assert_eq!(rejected_metrics.memory_batch_reads, 0);
             assert!(
                 !rejected_queries.iter().any(|sql| {
-                    sql.contains("FROM memories WHERE id =")
-                        || sql.contains("FROM memories WHERE id IN (")
+                    sql.starts_with("SELECT id, workspace_id, level, kind, content,")
+                        && (sql.contains("FROM memories WHERE id =")
+                            || sql.contains("FROM memories WHERE id IN ("))
                 }),
                 "a preloaded linked source must not be replaced by another memory body read"
             );
@@ -6549,27 +6568,12 @@ pub fn unrelated_context() -> u64 {{
                 },
             )
             .map_err(|error| error.to_string())?;
-        fixture
-            .connection
-            .insert_graph_snapshot(
-                "gsnap_0000000000000000000000902",
-                &crate::db::CreateGraphSnapshotInput {
-                    workspace_id: WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
-                    // graph_snapshots enforces UNIQUE(workspace_id, graph_type,
-                    // snapshot_version); this second seed-set fixture row must
-                    // occupy its own version slot.
-                    schema_version: "ee.graph.snapshot.v1".to_string(),
-                    graph_type: crate::db::GraphSnapshotType::MemoryLinks,
-                    snapshot_version: 2,
-                    node_count: 3,
-                    edge_count: 2,
-                    metrics_json: "{}".to_string(),
-                    content_hash: "blake3:context-ppr-second-seed".to_string(),
-                    source_generation: 2,
-                    expires_at: None,
-                },
-            )
-            .map_err(|error| error.to_string())?;
+        crate::graph::refresh_graph_snapshot(
+            &fixture.connection,
+            &WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
+            &crate::graph::CentralityRefreshOptions::default(),
+        )
+        .map_err(|error| error.to_string())?;
         let mut first_candidates = vec![
             ppr_candidate(fixture.seed, 0.10)?,
             ppr_candidate(fixture.neighbor, 0.10)?,
@@ -6768,6 +6772,461 @@ pub fn unrelated_context() -> u64 {{
         assert!(
             degraded.is_empty(),
             "enabled proximity should not degrade: {degraded:?}"
+        );
+        Ok(())
+    }
+
+    fn hold_context_graph_memory(fixture: &PprContextFixture, memory_id: MemoryId) -> TestResult {
+        fixture
+            .connection
+            .insert_feedback_quarantine(
+                "fq_00000000000000000000000901",
+                &crate::db::CreateFeedbackQuarantineInput {
+                    workspace_id: WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
+                    source_id: "private-context-review-source".to_owned(),
+                    target_type: "memory".to_owned(),
+                    target_id: memory_id.to_string(),
+                    signal: "harmful".to_owned(),
+                    weight: 1.0,
+                    source_type: "outcome_observed".to_owned(),
+                    proposed_event_id: None,
+                    recorded_at: Utc::now().to_rfc3339(),
+                    reason: "private-context-review-reason".to_owned(),
+                    event_reason: None,
+                    evidence_json: None,
+                    session_id: None,
+                    raw_event_hash: format!("blake3:{}", "b".repeat(64)),
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    fn release_context_graph_memory(fixture: &PprContextFixture) -> TestResult {
+        assert!(
+            fixture
+                .connection
+                .update_feedback_quarantine_status(
+                    "fq_00000000000000000000000901",
+                    "released",
+                    Some("context-reviewer"),
+                    None,
+                )
+                .map_err(|error| error.to_string())?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn context_graph_boosts_revalidate_holds_before_reusing_snapshots_and_trees() -> TestResult {
+        let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        let cache = RwLock::new(None);
+        let before = super::context_proximity_tree_with_cache(&fixture.connection, &cache)
+            .map_err(|error| format!("{error:?}"))?;
+        let search = ppr_search_report(vec![ppr_hit(fixture.seed, 0.9, None)]);
+        let mut warm = hits_fixture_candidates(&fixture)?;
+        assert_eq!(
+            super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut warm,
+                0.5,
+                &Ok(true),
+                &mut Vec::new(),
+            )
+            .reranked_candidates,
+            3,
+        );
+        let snapshot = fixture
+            .connection
+            .get_latest_graph_snapshot(
+                &WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string(),
+                crate::db::GraphSnapshotType::MemoryLinks,
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or("missing graph fixture snapshot")?;
+        assert!(
+            !fixture
+                .connection
+                .list_graph_algorithm_results(
+                    &snapshot.workspace_id,
+                    &snapshot.id,
+                    Some("personalized_pagerank"),
+                )
+                .map_err(|error| error.to_string())?
+                .is_empty(),
+            "owned source views finish before optional PPR cache persistence",
+        );
+        assert_eq!(
+            super::apply_context_profile_hits_boost(
+                &fixture.connection,
+                &fixture.workspace_path,
+                ContextPackProfile::Grounding,
+                &mut hits_fixture_candidates(&fixture)?,
+                &Ok(true),
+                &mut Vec::new(),
+            )
+            .boosted_candidates,
+            2,
+        );
+        hold_context_graph_memory(&fixture, fixture.neighbor)?;
+        let mut held = hits_fixture_candidates(&fixture)?;
+        let mut degraded = Vec::new();
+        assert_eq!(
+            super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut held,
+                0.5,
+                &Ok(true),
+                &mut degraded,
+            )
+            .reranked_candidates,
+            0,
+        );
+        assert_eq!(
+            super::apply_context_profile_hits_boost(
+                &fixture.connection,
+                &fixture.workspace_path,
+                ContextPackProfile::Grounding,
+                &mut held,
+                &Ok(true),
+                &mut degraded,
+            )
+            .boosted_candidates,
+            0,
+        );
+        assert_eq!(held[1].relevance.into_inner(), 0.2);
+        let held_tree = super::context_proximity_tree_with_cache(&fixture.connection, &cache)
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(!Arc::ptr_eq(&before, &held_tree));
+        assert_eq!(
+            crate::graph::gomory_hu::query_min_cut(
+                &held_tree,
+                &fixture.seed.to_string(),
+                &fixture.neighbor.to_string(),
+            ),
+            None,
+        );
+        assert!(!format!("{degraded:?}").contains("private-context-review"));
+
+        release_context_graph_memory(&fixture)?;
+        let mut released = hits_fixture_candidates(&fixture)?;
+        degraded.clear();
+        assert_eq!(
+            super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut released,
+                0.5,
+                &Ok(true),
+                &mut degraded,
+            )
+            .reranked_candidates,
+            3,
+        );
+        assert_eq!(released[1].relevance, warm[1].relevance);
+        assert!(degraded.is_empty());
+        assert_eq!(
+            super::apply_context_profile_hits_boost(
+                &fixture.connection,
+                &fixture.workspace_path,
+                ContextPackProfile::Grounding,
+                &mut hits_fixture_candidates(&fixture)?,
+                &Ok(true),
+                &mut degraded,
+            )
+            .boosted_candidates,
+            2,
+        );
+        let released_tree = super::context_proximity_tree_with_cache(&fixture.connection, &cache)
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            crate::graph::gomory_hu::query_min_cut(
+                &released_tree,
+                &fixture.seed.to_string(),
+                &fixture.neighbor.to_string(),
+            ),
+            Some(1.0),
+        );
+        fixture
+            .connection
+            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_context_review")
+            .map_err(|error| error.to_string())?;
+        assert!(super::context_proximity_tree_with_cache(&fixture.connection, &cache).is_err());
+        let mut unavailable = hits_fixture_candidates(&fixture)?;
+        degraded.clear();
+        assert_eq!(
+            super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut unavailable,
+                0.5,
+                &Ok(true),
+                &mut degraded,
+            )
+            .reranked_candidates,
+            0,
+        );
+        assert_eq!(unavailable[1].relevance.into_inner(), 0.2);
+        assert!(
+            degraded
+                .iter()
+                .any(|item| item.code == "context_graph_snapshot_unavailable")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn context_graph_hints_do_not_traverse_pending_review_bridges() -> TestResult {
+        let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        fixture
+            .connection
+            .insert_memory_link(
+                "link_00000000000000000000000913",
+                &crate::db::CreateMemoryLinkInput {
+                    src_memory_id: fixture.neighbor.to_string(),
+                    dst_memory_id: fixture.orphan.to_string(),
+                    relation: crate::db::MemoryLinkRelation::Supports,
+                    weight: 1.0,
+                    confidence: 1.0,
+                    directed: true,
+                    evidence_count: 1,
+                    last_reinforced_at: None,
+                    source: crate::db::MemoryLinkSource::Agent,
+                    created_by: None,
+                    metadata_json: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let hints = crate::models::QueryGraphHints {
+            enabled: true,
+            seed_memories: vec![fixture.seed.to_string()],
+            max_hops: 2,
+            ..Default::default()
+        };
+        let workspaces =
+            BTreeSet::from([WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string()]);
+        let (before, _, _) = super::graph_hint_nodes(
+            &fixture.connection,
+            &hints,
+            &workspaces,
+            false,
+            &mut Vec::new(),
+        );
+        assert_eq!(before.len(), 3);
+        hold_context_graph_memory(&fixture, fixture.neighbor)?;
+        let (held, _, _) = super::graph_hint_nodes(
+            &fixture.connection,
+            &hints,
+            &workspaces,
+            false,
+            &mut Vec::new(),
+        );
+        assert_eq!(
+            held.into_keys().collect::<Vec<_>>(),
+            [fixture.seed.to_string()]
+        );
+        let held_seed = crate::models::QueryGraphHints {
+            seed_memories: vec![fixture.neighbor.to_string()],
+            ..hints.clone()
+        };
+        assert!(
+            super::graph_hint_nodes(
+                &fixture.connection,
+                &held_seed,
+                &workspaces,
+                false,
+                &mut Vec::new(),
+            )
+            .0
+            .is_empty()
+        );
+        release_context_graph_memory(&fixture)?;
+        assert_eq!(
+            super::graph_hint_nodes(
+                &fixture.connection,
+                &hints,
+                &workspaces,
+                false,
+                &mut Vec::new(),
+            )
+            .0
+            .len(),
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn context_ppr_ranks_only_explicit_links_in_the_validated_projection() -> TestResult {
+        let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        let workspace = WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string();
+        fixture
+            .connection
+            .insert_memory_link(
+                "link_00000000000000000000000914",
+                &crate::db::CreateMemoryLinkInput {
+                    src_memory_id: fixture.seed.to_string(),
+                    dst_memory_id: fixture.orphan.to_string(),
+                    relation: crate::db::MemoryLinkRelation::Supports,
+                    weight: 0.25,
+                    confidence: 1.0,
+                    directed: true,
+                    evidence_count: 1,
+                    last_reinforced_at: None,
+                    source: crate::db::MemoryLinkSource::Agent,
+                    created_by: None,
+                    metadata_json: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let search = ppr_search_report(vec![ppr_hit(fixture.seed, 0.9, None)]);
+        for min_weight in [None, Some(0.5)] {
+            crate::graph::refresh_graph_snapshot(
+                &fixture.connection,
+                &workspace,
+                &crate::graph::CentralityRefreshOptions {
+                    min_weight,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            let mut candidates = vec![
+                ppr_candidate(fixture.seed, 0.8)?,
+                ppr_candidate(fixture.neighbor, 0.2)?,
+                ppr_candidate(fixture.orphan, 0.2)?,
+            ];
+            let mut degraded = Vec::new();
+            let metrics = super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut candidates,
+                1.0,
+                &Ok(true),
+                &mut degraded,
+            );
+            assert!(degraded.is_empty(), "{degraded:?}");
+            assert_eq!(metrics.reranked_candidates, candidates.len());
+            assert!(candidates[1].relevance.into_inner() > 0.0);
+            assert_eq!(
+                candidates[2].relevance.into_inner() > 0.0,
+                min_weight.is_none()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn context_ppr_cache_tracks_typed_edge_edits_and_review_holds() -> TestResult {
+        let fixture = ppr_context_fixture(crate::db::GraphSnapshotStatus::Valid)?;
+        let seed = MemoryId::from_uuid(uuid::Uuid::from_u128(904));
+        let typed_neighbor = MemoryId::from_uuid(uuid::Uuid::from_u128(905));
+        let workspace_id = WorkspaceId::from_uuid(uuid::Uuid::from_u128(900)).to_string();
+        for memory_id in [seed, typed_neighbor] {
+            fixture
+                .connection
+                .insert_memory(
+                    &memory_id.to_string(),
+                    &CreateMemoryInput {
+                        workspace_id: workspace_id.clone(),
+                        level: "episodic".to_owned(),
+                        kind: "failure".to_owned(),
+                        content: "The quasar upload failed after the release receipt expired."
+                            .to_owned(),
+                        workflow_id: None,
+                        confidence: 0.9,
+                        utility: 0.8,
+                        importance: 0.7,
+                        provenance_uri: None,
+                        trust_class: "human_explicit".to_owned(),
+                        trust_subclass: None,
+                        tags: Vec::new(),
+                        valid_from: None,
+                        valid_to: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            fixture
+                .connection
+                .set_memory_typed_fields_json(
+                    &memory_id.to_string(),
+                    Some(r#"{"family":"quasar upload retries"}"#),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        fixture
+            .connection
+            .insert_memory_link(
+                "link_00000000000000000000000914",
+                &crate::db::CreateMemoryLinkInput {
+                    src_memory_id: seed.to_string(),
+                    dst_memory_id: fixture.seed.to_string(),
+                    relation: crate::db::MemoryLinkRelation::Supports,
+                    weight: 1.0,
+                    confidence: 1.0,
+                    directed: true,
+                    evidence_count: 1,
+                    last_reinforced_at: None,
+                    source: crate::db::MemoryLinkSource::Agent,
+                    created_by: None,
+                    metadata_json: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        crate::graph::refresh_graph_snapshot(
+            &fixture.connection,
+            &workspace_id,
+            &crate::graph::CentralityRefreshOptions::default(),
+        )
+        .map_err(|error| error.to_string())?;
+        let search = ppr_search_report(vec![ppr_hit(seed, 0.9, None)]);
+        let score_neighbor = || -> Result<f32, String> {
+            let mut candidates = vec![
+                ppr_candidate(seed, 0.8)?,
+                ppr_candidate(fixture.neighbor, 0.2)?,
+            ];
+            let mut degraded = Vec::new();
+            let metrics = super::apply_personalized_pagerank_rerank(
+                &fixture.connection,
+                &fixture.workspace_path,
+                &search,
+                &mut candidates,
+                1.0,
+                &Ok(true),
+                &mut degraded,
+            );
+            assert_eq!(metrics.reranked_candidates, 2);
+            assert!(degraded.is_empty(), "{degraded:?}");
+            Ok(candidates[1].relevance.into_inner())
+        };
+        let before = score_neighbor()?;
+        hold_context_graph_memory(&fixture, typed_neighbor)?;
+        let inspection =
+            crate::graph::inspect_memory_link_snapshot(&fixture.connection, &workspace_id)
+                .map_err(|error| error.to_string())?;
+        assert!(
+            inspection.validation.is_usable(),
+            "explicit edges are unchanged"
+        );
+        let held = score_neighbor()?;
+        assert!(
+            held > before,
+            "a held typed neighbor must stop consuming graph rank"
+        );
+        release_context_graph_memory(&fixture)?;
+        assert!((score_neighbor()? - before).abs() < 1.0e-6);
+        fixture
+            .connection
+            .set_memory_typed_fields_json(&typed_neighbor.to_string(), None)
+            .map_err(|error| error.to_string())?;
+        assert!(
+            (score_neighbor()? - held).abs() < 1.0e-6,
+            "editing away the typed edge must release its rank even without a hold"
         );
         Ok(())
     }
@@ -8655,6 +9114,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -8827,6 +9287,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::SelfOnly,
+            no_global: false,
             strict_scope: true,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -8874,11 +9335,19 @@ pub fn unrelated_context() -> u64 {{
         Ok(())
     }
 
+    fn l2_search_report() -> SearchReport {
+        SearchReport {
+            source_mode_requested: super::SearchSourceMode::Hybrid,
+            source_mode_applied: super::SearchSourceMode::Hybrid,
+            source_mode_fallback: false,
+            ..ppr_search_report(Vec::new())
+        }
+    }
+
     #[test]
     fn l2_source_mode_metadata_uses_authoritative_search_report_policy() {
         let stale_options_requested = crate::core::search::SearchSourceMode::Hybrid;
-        let mut report =
-            super::missing_index_search_report("source metadata", 10, test_runtime_profile());
+        let mut report = l2_search_report();
         report.source_mode_requested = crate::core::search::SearchSourceMode::LexicalOnly;
         report.source_mode_applied = crate::core::search::SearchSourceMode::LexicalOnly;
         report.strict_source_mode = true;
@@ -8999,6 +9468,7 @@ pub fn unrelated_context() -> u64 {{
             // mutable-state bypass depend on whether a global store exists on
             // this host, as l2_try_hit_fixture already notes.
             memory_scope: MemoryScope::Verified,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -9031,6 +9501,7 @@ pub fn unrelated_context() -> u64 {{
             source_mode: crate::core::search::SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
         let key_input = super::PackL2CacheKeyInput {
@@ -9211,6 +9682,7 @@ pub fn unrelated_context() -> u64 {{
             // Verified, not Swarm: the Swarm scope makes the mutable-state
             // bypass depend on whether a global store exists on this host.
             memory_scope: MemoryScope::Verified,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -9243,6 +9715,7 @@ pub fn unrelated_context() -> u64 {{
             source_mode: crate::core::search::SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Verified,
+            no_global: false,
             strict_scope: false,
         };
         let key_input = super::PackL2CacheKeyInput {
@@ -9449,8 +9922,7 @@ pub fn unrelated_context() -> u64 {{
         let mut fixture = l2_try_hit_fixture(tempdir.path(), file_root)?;
         // Only a persisted producer writes L2.
         fixture.options.persist_pack = true;
-        let search_report =
-            super::missing_index_search_report("l2 phase invariant", 10, test_runtime_profile());
+        let search_report = l2_search_report();
         let mut response =
             context_response_with_pack_item(MemoryId::from_uuid(uuid::Uuid::from_u128(46)))?;
         super::finalize_context_response(&mut response, fixture.options.output_options, None, None);
@@ -9845,6 +10317,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::SelfOnly,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -9979,6 +10452,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -10127,6 +10601,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Verified,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -10186,6 +10661,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -10230,8 +10706,7 @@ pub fn unrelated_context() -> u64 {{
             key: "blake3:l2-source-mode-fallback".to_owned(),
             key_input,
         };
-        let mut search_report =
-            super::missing_index_search_report("lexical fallback", 10, test_runtime_profile());
+        let mut search_report = l2_search_report();
         search_report.source_mode_requested = crate::core::search::SearchSourceMode::SemanticOnly;
         search_report.source_mode_applied = crate::core::search::SearchSourceMode::LexicalOnly;
         search_report.source_mode_fallback = true;
@@ -10287,6 +10762,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Verified,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -10332,8 +10808,7 @@ pub fn unrelated_context() -> u64 {{
             key: lookup_key.clone(),
             key_input: key_input.clone(),
         };
-        let search_report =
-            super::missing_index_search_report("backend transition", 10, test_runtime_profile());
+        let search_report = l2_search_report();
         let mut response =
             context_response_with_pack_item(MemoryId::from_uuid(uuid::Uuid::from_u128(45)))?;
         response.data.embed_backend = EmbedBackend::NeuralLocal;
@@ -10439,6 +10914,7 @@ pub fn unrelated_context() -> u64 {{
                     relevance_floor: None,
                     redaction_level: crate::models::RedactionLevel::Minimal,
                     memory_scope: MemoryScope::Swarm,
+                    no_global: false,
                     strict_scope: false,
                     ppr_weight: None,
                     changed_symbols: Vec::new(),
@@ -10576,6 +11052,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -10748,6 +11225,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -11663,6 +12141,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -11961,6 +12440,7 @@ pub fn unrelated_context() -> u64 {{
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -12862,6 +13342,1092 @@ pub fn unrelated_context() -> u64 {{
         Ok(())
     }
 
+    fn selected_context_drift_fixture(
+        connection: &DbConnection,
+        workspace_path: &Path,
+        count: usize,
+        with_anchors: bool,
+    ) -> Result<(Vec<MemoryId>, BTreeMap<String, StoredMemory>), String> {
+        connection.migrate().map_err(|error| error.to_string())?;
+        let workspace_id = WorkspaceId::from_uuid(uuid::Uuid::from_u128(34_000)).to_string();
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &CreateWorkspaceInput {
+                    path: workspace_path.display().to_string(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let ids = (0..count)
+            .map(|index| MemoryId::from_uuid(uuid::Uuid::from_u128(34_100 + index as u128)))
+            .collect::<Vec<_>>();
+        connection
+            .with_transaction(|| {
+                for (index, memory_id) in ids.iter().enumerate() {
+                    let memory_id = memory_id.to_string();
+                    connection.insert_memory(
+                        &memory_id,
+                        &CreateMemoryInput {
+                            workspace_id: workspace_id.clone(),
+                            level: "working".to_owned(),
+                            kind: "fact".to_owned(),
+                            content: format!("Selected drift memory {index}."),
+                            workflow_id: None,
+                            confidence: 0.9,
+                            utility: 0.8,
+                            importance: 0.7,
+                            provenance_uri: None,
+                            trust_class: TrustClass::AgentAssertion.as_str().to_owned(),
+                            trust_subclass: None,
+                            tags: Vec::new(),
+                            valid_from: None,
+                            valid_to: None,
+                        },
+                    )?;
+                    let status = ["verified", "mismatch", "missing", "unverified", "skipped"]
+                        [index % 5];
+                    connection.execute_raw(&format!(
+                        "UPDATE memories SET provenance_verification_status = '{status}' WHERE id = '{memory_id}'"
+                    ))?;
+                    if !with_anchors || index % 5 == 0 {
+                        continue;
+                    }
+                    for (kind, value) in [
+                        (crate::models::MemoryAnchorKind::Schema, "ee.response.v2"),
+                        (crate::models::MemoryAnchorKind::Command, "cargo fmt --check"),
+                    ] {
+                        let mut anchor = crate::models::CreateMemoryAnchorInput::from_raw(
+                            &memory_id,
+                            kind,
+                            value,
+                            0.9,
+                            crate::models::MemoryAnchorSource::Explicit,
+                            "manual://selected-drift-fixture",
+                            1,
+                        )
+                        .expect("fixture anchors are valid");
+                        anchor.freshness_state = match index % 5 {
+                            3 => crate::models::MemoryAnchorFreshnessState::Stale,
+                            4 => crate::models::MemoryAnchorFreshnessState::Suspect,
+                            _ => crate::models::MemoryAnchorFreshnessState::Current,
+                        };
+                        connection.upsert_memory_anchors(&[anchor])?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        let mut memories = BTreeMap::new();
+        for memory_id in &ids {
+            let id = memory_id.to_string();
+            let memory = connection
+                .get_memory(&id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("fixture memory {id} is missing"))?;
+            memories.insert(id, memory);
+        }
+        Ok((ids, memories))
+    }
+
+    fn selected_context_drift_draft(ids: &[MemoryId]) -> Result<crate::pack::PackDraft, String> {
+        let mut draft = assemble_draft_with_profile(
+            ContextPackProfile::Balanced,
+            "selected memory drift batching",
+            TokenBudget::default_context(),
+            [pagination_candidate(34_001)?],
+        )
+        .map_err(|error| error.to_string())?;
+        let template = draft.items.pop().ok_or("fixture item was not selected")?;
+        draft.items = ids
+            .iter()
+            .enumerate()
+            .map(|(index, memory_id)| {
+                let mut item = template.clone();
+                item.rank = u32::try_from(index + 1).map_err(|error| error.to_string())?;
+                item.memory_id = *memory_id;
+                item.content = format!("Selected drift item {memory_id}.");
+                item.provenance = vec![
+                    PackProvenance::new(
+                        ProvenanceUri::EeMemory(*memory_id),
+                        "selected drift source",
+                    )
+                    .map_err(|error| error.to_string())?,
+                ];
+                Ok(item)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        draft.used_tokens = draft.items.iter().map(|item| item.estimated_tokens).sum();
+        draft.selection_audit.candidate_count = ids.len();
+        draft.selection_audit.selected_count = ids.len();
+        draft.selection_audit.budget_used = draft.used_tokens;
+        draft.hash = Some("blake3:drift-annotation-must-preserve-existing-fields".to_owned());
+        Ok(draft)
+    }
+
+    // Preserve the former point-read implementation as an independent oracle
+    // for batching, including per-selected-occurrence hints and error counts.
+    fn selected_context_drift_point_reference(
+        connection: &DbConnection,
+        workspace_path: &Path,
+        preloaded: &BTreeMap<String, StoredMemory>,
+        draft: &mut crate::pack::PackDraft,
+        degraded: &mut Vec<ContextResponseDegradation>,
+    ) {
+        if draft.items.is_empty() {
+            return;
+        }
+        let local_workspace_id = crate::core::workspace::bound_workspace_id_or_hash(
+            connection,
+            &crate::core::workspace::stable_workspace_id(workspace_path),
+            &[workspace_path],
+        )
+        .ok();
+        let git = crate::core::memory_drift::GitDriftProbe::new(workspace_path);
+        let mut hints = Vec::new();
+        let mut read_errors = 0usize;
+        for item in &mut draft.items {
+            let id = item.memory_id.to_string();
+            let cached = preloaded.get(&id).filter(|memory| {
+                local_workspace_id
+                    .as_deref()
+                    .is_some_and(|workspace_id| memory.workspace_id == workspace_id)
+            });
+            let fetched = if cached.is_some() {
+                None
+            } else {
+                match connection.get_memory(&id) {
+                    Ok(memory) => memory,
+                    Err(_) => {
+                        read_errors += 1;
+                        continue;
+                    }
+                }
+            };
+            let Some(memory) = cached.or(fetched.as_ref()) else {
+                continue;
+            };
+            match crate::core::memory_drift::memory_drift_selection_hint_for_memory(
+                connection, &git, memory,
+            ) {
+                Ok(Some(hint)) => {
+                    item.freshness_facets
+                        .push(super::pack_freshness_facet_from_memory_drift_hint(&hint));
+                    hints.push(hint);
+                }
+                Ok(None) => {}
+                Err(_) => read_errors += 1,
+            }
+        }
+        if let Some(hint) = super::highest_risk_context_memory_drift_hint(&hints) {
+            super::push_degradation(
+                degraded,
+                hint.degraded_code
+                    .as_deref()
+                    .unwrap_or("memory_drift_source_unverifiable"),
+                super::context_severity_for_memory_drift_hint(hint),
+                format!(
+                    "Context pack selected {count} memor{suffix} with stale provenance evidence; highest-risk status={} memoryId={} reason={} evidenceCount={}.",
+                    hint.drift_status.as_str(),
+                    hint.memory_id,
+                    hint.top_reason,
+                    hint.evidence_count,
+                    count = hints.len(),
+                    suffix = if hints.len() == 1 { "y" } else { "ies" },
+                ),
+                Some(hint.revalidation_command.clone()),
+            );
+        }
+        if read_errors > 0 {
+            super::push_degradation(
+                degraded,
+                "memory_drift_source_unverifiable",
+                ContextResponseSeverity::Medium,
+                format!(
+                    "Context pack could not inspect provenance drift status for {read_errors} selected memor{suffix}.",
+                    suffix = if read_errors == 1 { "y" } else { "ies" },
+                ),
+                Some("ee doctor --json".to_owned()),
+            );
+        }
+    }
+
+    #[test]
+    fn selected_context_drift_batches_preserve_point_read_output_and_local_scope() -> TestResult {
+        for (count, with_anchors) in [(0, false), (1, false), (64, false), (64, true)] {
+            let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+            let workspace_path = Path::new("/tmp/ee-selected-drift-batch");
+            let (ids, memories) =
+                selected_context_drift_fixture(&connection, workspace_path, count, with_anchors)?;
+            if !with_anchors {
+                assert!(
+                    connection
+                        .query("SELECT memory_id FROM memory_anchors LIMIT 1", &[])
+                        .map_err(|error| error.to_string())?
+                        .is_empty(),
+                    "the scale fixture must exercise the anchor-free fast path"
+                );
+            }
+            let mut selected_ids = ids.clone();
+            if let Some(id) = ids.first() {
+                selected_ids.extend([*id, *id]);
+            }
+            if let Some(id) = ids.get(1) {
+                selected_ids.extend([*id, *id]);
+            }
+            let absent_id = MemoryId::from_uuid(uuid::Uuid::from_u128(34_999));
+            if count > 0 {
+                selected_ids.extend([absent_id, absent_id]);
+            }
+            for preload_stride in [0, 2, 1] {
+                let mut preloaded = ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| preload_stride > 0 && index % preload_stride == 0)
+                    .map(|(_, id)| (id.to_string(), memories[&id.to_string()].clone()))
+                    .collect::<BTreeMap<_, _>>();
+                if let Some(source) = memories.values().next() {
+                    let mut foreign = source.clone();
+                    foreign.id = absent_id.to_string();
+                    foreign.workspace_id = "wsp_foreign_drift_fixture".to_owned();
+                    foreign.provenance_verification_status = "missing".to_owned();
+                    preloaded.insert(foreign.id.clone(), foreign.clone());
+                    if preload_stride == 2
+                        && let Some(id) = ids.get(1)
+                    {
+                        foreign.id = id.to_string();
+                        preloaded.insert(foreign.id.clone(), foreign);
+                    }
+                }
+                let mut expected = selected_context_drift_draft(&selected_ids)?;
+                let mut actual = expected.clone();
+                let mut expected_degraded = Vec::new();
+                let mut actual_degraded = Vec::new();
+                connection
+                    .begin_read_snapshot()
+                    .map_err(|error| error.to_string())?;
+                selected_context_drift_point_reference(
+                    &connection,
+                    workspace_path,
+                    &preloaded,
+                    &mut expected,
+                    &mut expected_degraded,
+                );
+                let (_, queries) = crate::db::capture_query_sql_for_test(|| {
+                    super::push_selected_context_memory_drift_degradations(
+                        &connection,
+                        workspace_path,
+                        &preloaded,
+                        &mut actual,
+                        &mut actual_degraded,
+                    );
+                });
+                assert_eq!(
+                    actual, expected,
+                    "count={count}, with_anchors={with_anchors}, preload_stride={preload_stride}"
+                );
+                assert_eq!(actual_degraded, expected_degraded);
+                let anchor_reads = queries
+                    .iter()
+                    .filter(|sql| sql.contains("FROM memory_anchors "))
+                    .count();
+                let expected_anchor_reads = if with_anchors {
+                    count + 1
+                } else {
+                    usize::from(count > 0)
+                };
+                assert_eq!(anchor_reads, expected_anchor_reads, "{queries:?}");
+                let unique_missing = selected_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<BTreeSet<_>>()
+                    .iter()
+                    .filter(|id| {
+                        !preloaded.get(*id).is_some_and(|memory| {
+                            memories
+                                .get(*id)
+                                .is_some_and(|local| memory.workspace_id == local.workspace_id)
+                        })
+                    })
+                    .count();
+                let memory_reads = queries
+                    .iter()
+                    .filter(|sql| sql.contains("FROM memories WHERE id "))
+                    .count();
+                assert_eq!(memory_reads, unique_missing, "{queries:?}");
+                if count == 0 {
+                    assert!(queries.is_empty());
+                }
+                assert!(
+                    connection.begin_read_snapshot().is_err(),
+                    "drift inspection must retain the caller's snapshot"
+                );
+                connection
+                    .rollback_read_snapshot()
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_context_drift_batch_errors_preserve_unaffected_items_and_error_counts() -> TestResult
+    {
+        for corrupt_anchors in [true, false] {
+            let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+            let workspace_path = Path::new("/tmp/ee-selected-drift-batch-error");
+            let (ids, memories) =
+                selected_context_drift_fixture(&connection, workspace_path, 3, true)?;
+            let mut selected_ids = ids.clone();
+            selected_ids.push(ids[2]);
+            connection.begin().map_err(|error| error.to_string())?;
+            let malformed_id = ids[2].to_string();
+            let sql = if corrupt_anchors {
+                format!(
+                    "UPDATE memory_anchors SET created_at = X'41' WHERE memory_id = '{malformed_id}'"
+                )
+            } else {
+                format!("UPDATE memories SET content = X'41' WHERE id = '{malformed_id}'")
+            };
+            connection
+                .execute_raw(&sql)
+                .map_err(|error| error.to_string())?;
+            if corrupt_anchors {
+                assert!(connection.list_memory_anchors(&malformed_id).is_err());
+            } else {
+                assert!(connection.get_memory(&malformed_id).is_err());
+            }
+            let preloaded = if corrupt_anchors {
+                memories
+            } else {
+                BTreeMap::new()
+            };
+            let mut expected = selected_context_drift_draft(&selected_ids)?;
+            let mut actual = expected.clone();
+            let mut expected_degraded = Vec::new();
+            let mut actual_degraded = Vec::new();
+            selected_context_drift_point_reference(
+                &connection,
+                workspace_path,
+                &preloaded,
+                &mut expected,
+                &mut expected_degraded,
+            );
+            let (_, queries) = crate::db::capture_query_sql_for_test(|| {
+                super::push_selected_context_memory_drift_degradations(
+                    &connection,
+                    workspace_path,
+                    &preloaded,
+                    &mut actual,
+                    &mut actual_degraded,
+                );
+            });
+            assert_eq!(actual, expected);
+            assert_eq!(actual_degraded, expected_degraded);
+            assert_eq!(actual.items[1].freshness_facets.len(), 1);
+            assert!(actual.items[2].freshness_facets.is_empty());
+            assert!(actual.items[3].freshness_facets.is_empty());
+            assert!(actual_degraded.iter().any(|entry| {
+                entry.code == "memory_drift_source_unverifiable"
+                    && entry.message.contains("2 selected memories")
+            }));
+            if corrupt_anchors {
+                let anchor_reads = queries
+                    .iter()
+                    .filter(|sql| sql.contains("FROM memory_anchors "))
+                    .count();
+                assert!(
+                    (5..=7).contains(&anchor_reads),
+                    "probe and failed batch followed by one read per unique memory: {queries:?}"
+                );
+            } else {
+                let memory_reads = queries
+                    .iter()
+                    .filter(|sql| sql.contains("FROM memories WHERE id "))
+                    .count();
+                assert_eq!(memory_reads, 3, "{queries:?}");
+                assert_eq!(
+                    queries
+                        .iter()
+                        .filter(|sql| sql.contains("FROM memory_anchors "))
+                        .count(),
+                    3
+                );
+            }
+            assert!(
+                connection.begin().is_err(),
+                "inspection must retain the caller's transaction"
+            );
+            connection.rollback().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_context_drift_batches_reuse_the_callers_pinned_anchor_snapshot() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace_path = temp.path();
+        let database_path = workspace_path.join("selected-drift.db");
+        let writer = DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        let (ids, memories) = selected_context_drift_fixture(&writer, workspace_path, 1, false)?;
+        let id = ids[0].to_string();
+        let anchor = crate::models::CreateMemoryAnchorInput::from_raw(
+            &id,
+            crate::models::MemoryAnchorKind::Command,
+            "cargo fmt --check",
+            0.9,
+            crate::models::MemoryAnchorSource::Explicit,
+            "manual://selected-drift-snapshot",
+            1,
+        )
+        .ok_or("snapshot anchor")?;
+        writer
+            .upsert_memory_anchors(&[anchor])
+            .map_err(|error| error.to_string())?;
+        let reader =
+            DbConnection::open_file_read_only(&database_path).map_err(|error| error.to_string())?;
+        reader
+            .begin_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        let original = selected_context_drift_draft(&[ids[0], ids[0]])?;
+        let mut expected = original.clone();
+        let mut expected_degraded = Vec::new();
+        selected_context_drift_point_reference(
+            &reader,
+            workspace_path,
+            &memories,
+            &mut expected,
+            &mut expected_degraded,
+        );
+        assert!(expected_degraded.is_empty());
+        writer
+            .execute_raw(&format!(
+                "UPDATE memory_anchors SET freshness_state = 'stale' WHERE memory_id = '{id}'"
+            ))
+            .map_err(|error| error.to_string())?;
+        let generation = writer
+            .get_workspace_generation(&memories[&id].workspace_id)
+            .map_err(|error| error.to_string())?;
+        let mut actual = original.clone();
+        let mut actual_degraded = Vec::new();
+        super::push_selected_context_memory_drift_degradations(
+            &reader,
+            workspace_path,
+            &memories,
+            &mut actual,
+            &mut actual_degraded,
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(actual_degraded, expected_degraded);
+        assert!(reader.begin_read_snapshot().is_err());
+        reader
+            .rollback_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        reader
+            .begin_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        let mut fresh = original;
+        let mut fresh_degraded = Vec::new();
+        super::push_selected_context_memory_drift_degradations(
+            &reader,
+            workspace_path,
+            &memories,
+            &mut fresh,
+            &mut fresh_degraded,
+        );
+        assert!(fresh.items.iter().all(|item| {
+            item.freshness_facets.len() == 1 && item.freshness_facets[0].stale_anchor
+        }));
+        assert_eq!(fresh_degraded.len(), 1);
+        assert!(fresh_degraded[0].message.contains("2 memories"));
+        assert!(reader.begin_read_snapshot().is_err());
+        reader
+            .rollback_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            writer
+                .get_workspace_generation(&memories[&id].workspace_id)
+                .map_err(|error| error.to_string())?,
+            generation
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn selected_context_drift_uses_persisted_bindings_and_keeps_orphans_out_of_l2() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+        let (ids, memories) = selected_context_drift_fixture(&connection, root, 1, false)?;
+        let memory = &memories[&ids[0].to_string()];
+        assert!(!super::context_pack_l2_requires_live_freshness(&connection));
+        let source = crate::models::CreateMemoryAnchorInput::from_code_surface(
+            &memory.id,
+            crate::models::MemoryAnchorKind::Path,
+            "src/absent.rs",
+            root,
+            "memory.anchors",
+        )
+        .ok_or("explicit context locator")?;
+        connection
+            .with_transaction(|| {
+                connection.attach_memory_code_anchor_sources(
+                    &memory.workspace_id,
+                    &memory.id,
+                    &[source],
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        let mut draft = selected_context_drift_draft(&[ids[0], ids[0]])?;
+        let mut degraded = Vec::new();
+        super::push_selected_context_memory_drift_degradations(
+            &connection,
+            root,
+            &memories,
+            &mut draft,
+            &mut degraded,
+        );
+        assert!(draft.items.iter().all(|item| {
+            item.freshness_facets.len() == 1 && item.freshness_facets[0].freshness == "missing"
+        }));
+        assert!(
+            degraded
+                .iter()
+                .any(|entry| entry.code == "memory_drift_source_missing")
+        );
+        assert!(super::context_pack_l2_requires_live_freshness(&connection));
+        connection
+            .execute_raw(&format!(
+                "DELETE FROM memory_anchors WHERE memory_id = '{}'",
+                memory.id
+            ))
+            .map_err(|error| error.to_string())?;
+        assert!(
+            connection
+                .list_memory_anchors(&memory.id)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        assert!(
+            super::context_pack_l2_requires_live_freshness(&connection),
+            "a durable orphan locator still needs live freshness assembly"
+        );
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let mut orphan_draft = selected_context_drift_draft(&[ids[0]])?;
+        let mut orphan_degraded = Vec::new();
+        super::push_selected_context_memory_drift_degradations(
+            &connection,
+            root,
+            &memories,
+            &mut orphan_draft,
+            &mut orphan_degraded,
+        );
+        assert_eq!(
+            orphan_draft.items[0].freshness_facets[0].freshness,
+            "unknown"
+        );
+        assert!(orphan_degraded.iter().any(|entry| {
+            entry.code == "memory_drift_source_unverifiable"
+                && entry.message.contains("code_anchor_state_unavailable")
+        }));
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        // A foreign row returned by a shared store is excluded after loading,
+        // including when it was absent from the preloaded-memory map.
+        let foreign_workspace = WorkspaceId::from_uuid(uuid::Uuid::from_u128(34_800)).to_string();
+        let foreign_id = MemoryId::from_uuid(uuid::Uuid::from_u128(34_801));
+        connection
+            .insert_workspace(
+                &foreign_workspace,
+                &CreateWorkspaceInput {
+                    path: root.join("other-workspace").display().to_string(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .insert_memory(
+                &foreign_id.to_string(),
+                &CreateMemoryInput {
+                    workspace_id: foreign_workspace.clone(),
+                    level: "working".to_owned(),
+                    kind: "fact".to_owned(),
+                    content: "Foreign anchored memory.".to_owned(),
+                    workflow_id: None,
+                    confidence: 0.9,
+                    utility: 0.8,
+                    importance: 0.7,
+                    provenance_uri: None,
+                    trust_class: "agent_assertion".to_owned(),
+                    trust_subclass: None,
+                    tags: Vec::new(),
+                    valid_from: None,
+                    valid_to: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let foreign_source = crate::models::CreateMemoryAnchorInput::from_stored_code_surface(
+            &foreign_id.to_string(),
+            crate::models::MemoryAnchorKind::Path,
+            "src/foreign.rs",
+            crate::models::MemoryAnchorSource::Explicit,
+            "memory.anchors",
+        )
+        .ok_or("foreign source binding")?;
+        connection
+            .with_transaction(|| {
+                connection.attach_memory_code_anchor_sources(
+                    &foreign_workspace,
+                    &foreign_id.to_string(),
+                    &[foreign_source],
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        for preload_foreign in [false, true] {
+            let mut preloaded = memories.clone();
+            if preload_foreign {
+                preloaded.insert(
+                    foreign_id.to_string(),
+                    connection
+                        .get_memory(&foreign_id.to_string())
+                        .map_err(|error| error.to_string())?
+                        .ok_or("foreign memory")?,
+                );
+            }
+            let mut scoped = selected_context_drift_draft(&[ids[0], foreign_id])?;
+            let mut scoped_degraded = Vec::new();
+            super::push_selected_context_memory_drift_degradations(
+                &connection,
+                root,
+                &preloaded,
+                &mut scoped,
+                &mut scoped_degraded,
+            );
+            assert_eq!(scoped.items[0].freshness_facets.len(), 1);
+            assert!(scoped.items[1].freshness_facets.is_empty());
+            assert!(
+                !scoped_degraded
+                    .iter()
+                    .any(|entry| entry.message.contains(&foreign_id.to_string()))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn selected_context_drift_binding_read_failure_preserves_healthy_items_and_caller_transaction()
+    -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path();
+        let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+        let (ids, memories) = selected_context_drift_fixture(&connection, root, 2, false)?;
+        for id in &ids {
+            let memory = &memories[&id.to_string()];
+            let source = crate::models::CreateMemoryAnchorInput::from_code_surface(
+                &memory.id,
+                crate::models::MemoryAnchorKind::Path,
+                "src/absent.rs",
+                root,
+                "memory.anchors",
+            )
+            .ok_or("explicit context locator")?;
+            connection
+                .with_transaction(|| {
+                    connection.attach_memory_code_anchor_sources(
+                        &memory.workspace_id,
+                        &memory.id,
+                        &[source],
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        connection.begin().map_err(|error| error.to_string())?;
+        connection.execute_raw(&format!(
+            "UPDATE memory_code_anchor_sources SET normalized_value = 'src/changed-locator.rs' WHERE memory_id = '{}'", ids[0]
+        )).map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let selected = [ids[0], ids[1], ids[0]];
+        let mut expected = selected_context_drift_draft(&selected)?;
+        let mut actual = expected.clone();
+        let mut expected_degraded = Vec::new();
+        let mut actual_degraded = Vec::new();
+        selected_context_drift_point_reference(
+            &connection,
+            root,
+            &memories,
+            &mut expected,
+            &mut expected_degraded,
+        );
+        super::push_selected_context_memory_drift_degradations(
+            &connection,
+            root,
+            &memories,
+            &mut actual,
+            &mut actual_degraded,
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(actual_degraded, expected_degraded);
+        assert!(actual.items[0].freshness_facets.is_empty());
+        assert!(actual.items[2].freshness_facets.is_empty());
+        assert_eq!(actual.items[1].freshness_facets[0].freshness, "missing");
+        assert!(actual_degraded.iter().any(|entry| {
+            entry.code == "memory_drift_source_unverifiable"
+                && entry.message.contains("2 selected memories")
+        }));
+        assert!(
+            connection.begin().is_err(),
+            "borrowed writer transaction remains open"
+        );
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        connection.rollback().map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn attempt_family_pack_guard_fixture(
+        connection: &DbConnection,
+        count: usize,
+    ) -> Result<(CreateMemoryInput, Vec<PackCandidate>), String> {
+        connection.migrate().map_err(|error| error.to_string())?;
+        let input = CreateMemoryInput {
+            workspace_id: WorkspaceId::from_uuid(uuid::Uuid::from_u128(9_000)).to_string(),
+            level: "working".to_owned(),
+            kind: "fact".to_owned(),
+            content: "ordinary pack candidate".to_owned(),
+            workflow_id: None,
+            confidence: 0.9,
+            utility: 0.6,
+            importance: 0.5,
+            provenance_uri: None,
+            trust_class: TrustClass::AgentAssertion.as_str().to_owned(),
+            trust_subclass: None,
+            tags: Vec::new(),
+            valid_from: None,
+            valid_to: None,
+        };
+        connection
+            .insert_workspace(
+                &input.workspace_id,
+                &CreateWorkspaceInput {
+                    path: "/tmp/ee-attempt-family-pack-guard".to_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let candidates = (0..count)
+            .map(|index| pagination_candidate(9_100 + index as u128))
+            .collect::<Result<Vec<_>, _>>()?;
+        connection
+            .with_transaction(|| {
+                for candidate in &candidates {
+                    connection.insert_memory(&candidate.memory_id.to_string(), &input)?;
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+        Ok((input, candidates))
+    }
+
+    #[test]
+    fn attempt_family_pack_guard_skips_empty_and_family_free_candidate_batches() -> TestResult {
+        for count in [0, 1, crate::db::ATTEMPT_FAMILY_MEMBERSHIP_BATCH_SIZE + 1] {
+            let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+            let (input, originals) = attempt_family_pack_guard_fixture(&connection, count)?;
+            for declaration_only in [false, true] {
+                if declaration_only {
+                    connection.execute_raw(&format!(
+                        "INSERT INTO attempt_families (workspace_id, family_id, declared_size, origin, created_at, updated_at) VALUES ('{}', 'orphan', 3, 'declared', '2026-01-01', '2026-01-01')",
+                        input.workspace_id,
+                    )).map_err(|error| error.to_string())?;
+                }
+                let before = connection
+                    .list_memories(&input.workspace_id, None, true)
+                    .map_err(|error| error.to_string())?;
+                let generation = connection
+                    .get_workspace_generation(&input.workspace_id)
+                    .map_err(|error| error.to_string())?;
+                connection
+                    .begin_read_snapshot()
+                    .map_err(|error| error.to_string())?;
+                let mut candidates = originals.clone();
+                if count > 0 {
+                    candidates.push(originals[0].clone());
+                    candidates.push(pagination_candidate(99_999)?);
+                    // The old resolver replaces annotations, including stale ones.
+                    candidates[0].attempt_family_multiplicity =
+                        Some(crate::pack::PackAttemptFamilyMultiplicitySnapshot {
+                            schema: crate::pack::PACK_ATTEMPT_FAMILY_MULTIPLICITY_SCHEMA_V1,
+                            effective_discount_factor: 0.5,
+                            promotion_posture: "blocked_incomplete".to_owned(),
+                            promotion_reason: "stale annotation".to_owned(),
+                            memberships: Vec::new(),
+                        });
+                }
+                let ids = candidates
+                    .iter()
+                    .map(|item| item.memory_id.to_string())
+                    .collect::<Vec<_>>();
+                let reference = connection
+                    .get_attempt_family_membership_snapshots_for_memory_ids_in_current_snapshot(
+                        &ids,
+                    )
+                    .map_err(|error| error.to_string())?;
+                if count > crate::db::ATTEMPT_FAMILY_MEMBERSHIP_BATCH_SIZE {
+                    assert!(
+                        reference.query_count > 1,
+                        "fixture crosses the candidate batch boundary"
+                    );
+                }
+                let mut expected = candidates.clone();
+                for item in &mut expected {
+                    item.attempt_family_multiplicity = reference
+                        .by_memory_id
+                        .get(&item.memory_id.to_string())
+                        .and_then(super::pack_attempt_family_multiplicity_snapshot);
+                }
+                let (result, queries) = crate::db::capture_query_sql_for_test(|| {
+                    super::annotate_attempt_family_multiplicity_in_current_snapshot(
+                        &connection,
+                        &mut candidates,
+                    )
+                });
+                result.map_err(|error| error.to_string())?;
+                assert_eq!(queries.len(), usize::from(count > 0));
+                for query in &queries {
+                    assert!(query.contains("EXISTS") && query.contains("LIMIT 1"));
+                    assert!(!query.contains("FROM memories AS candidate"));
+                }
+                assert_eq!(
+                    candidates, expected,
+                    "source identity, provenance and scores stay unchanged"
+                );
+                let request = ContextRequest::from_query("ordinary pack candidate")
+                    .map_err(|error| error.to_string())?;
+                let assemble = |items| {
+                    assemble_draft_with_profile(
+                        request.profile,
+                        request.query.clone(),
+                        request.budget,
+                        items,
+                    )
+                    .map_err(|error| error.to_string())
+                };
+                let actual_draft = assemble(candidates)?;
+                let expected_draft = assemble(expected)?;
+                assert_eq!(actual_draft, expected_draft);
+                assert_eq!(
+                    super::compute_pack_hash(&request, &actual_draft, &[]),
+                    super::compute_pack_hash(&request, &expected_draft, &[])
+                );
+                assert!(
+                    connection.begin_read_snapshot().is_err(),
+                    "annotation must retain the caller's snapshot"
+                );
+                connection
+                    .rollback_read_snapshot()
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(
+                    connection
+                        .list_memories(&input.workspace_id, None, true)
+                        .map_err(|error| error.to_string())?,
+                    before
+                );
+                assert_eq!(
+                    connection
+                        .get_workspace_generation(&input.workspace_id)
+                        .map_err(|error| error.to_string())?,
+                    generation
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attempt_family_pack_guard_retains_pointer_only_and_inherited_membership() -> TestResult {
+        for inheritance in ["direct", "logical_revision", "legacy_root"] {
+            let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+            let (input, mut candidates) = attempt_family_pack_guard_fixture(&connection, 1)?;
+            let root_id = candidates[0].memory_id.to_string();
+            connection.execute_raw(&format!(
+                "UPDATE memories SET attempt_family_id = 'legacy-pointer', attempt_family_size = 3 WHERE id = '{root_id}'"
+            )).map_err(|error| error.to_string())?;
+            if inheritance != "direct" {
+                if inheritance == "legacy_root" {
+                    connection
+                        .execute_raw(&format!(
+                            "UPDATE memories SET logical_id = NULL WHERE id = '{root_id}'"
+                        ))
+                        .map_err(|error| error.to_string())?;
+                }
+                let revision = pagination_candidate(99_998)?;
+                connection
+                    .insert_memory_revision(&revision.memory_id.to_string(), &root_id, &input)
+                    .map_err(|error| error.to_string())?;
+                candidates = vec![revision];
+            }
+            connection
+                .begin_read_snapshot()
+                .map_err(|error| error.to_string())?;
+            let id = candidates[0].memory_id.to_string();
+            let reference = connection
+                .get_attempt_family_membership_snapshots_for_memory_ids_in_current_snapshot(
+                    std::slice::from_ref(&id),
+                )
+                .map_err(|error| error.to_string())?;
+            let expected = reference
+                .by_memory_id
+                .get(&id)
+                .and_then(super::pack_attempt_family_multiplicity_snapshot)
+                .ok_or_else(|| format!("{inheritance} reference must retain legacy membership"))?;
+            let (result, queries) = crate::db::capture_query_sql_for_test(|| {
+                super::annotate_attempt_family_multiplicity_in_current_snapshot(
+                    &connection,
+                    &mut candidates,
+                )
+            });
+            result.map_err(|error| error.to_string())?;
+            assert_eq!(
+                candidates[0].attempt_family_multiplicity.as_ref(),
+                Some(&expected),
+                "{inheritance}"
+            );
+            assert_ne!(expected.promotion_posture, "eligible");
+            assert!(
+                queries
+                    .iter()
+                    .any(|sql| sql.contains("FROM memories AS candidate"))
+            );
+            assert!(connection.begin_read_snapshot().is_err());
+            connection
+                .rollback_read_snapshot()
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attempt_family_pack_guard_probe_failure_keeps_loader_errors_and_transaction() -> TestResult {
+        for table in ["attempt_family_members", "memories"] {
+            let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+            let (_, mut candidates) = attempt_family_pack_guard_fixture(&connection, 1)?;
+            connection.begin().map_err(|error| error.to_string())?;
+            connection
+                .execute_raw(&format!(
+                    "ALTER TABLE {table} RENAME TO temporarily_hidden_source"
+                ))
+                .map_err(|error| error.to_string())?;
+            let (result, queries) = crate::db::capture_query_sql_for_test(|| {
+                super::annotate_attempt_family_multiplicity_in_current_snapshot(
+                    &connection,
+                    &mut candidates,
+                )
+            });
+            let error =
+                result.expect_err("unavailable authority must not become an empty membership");
+            assert!(
+                error
+                    .to_string()
+                    .contains("failed to batch-resolve authoritative attempt-family membership")
+            );
+            assert!(
+                queries
+                    .iter()
+                    .any(|sql| sql.contains("FROM memories AS candidate")),
+                "failed probe still attempts the authoritative loader"
+            );
+            assert!(
+                connection.begin().is_err(),
+                "the helper must not roll back the caller's transaction"
+            );
+            connection.rollback().map_err(|error| error.to_string())?;
+            super::annotate_attempt_family_multiplicity_in_current_snapshot(
+                &connection,
+                &mut candidates,
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn attempt_family_pack_guard_keeps_absence_bound_to_the_read_snapshot() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = temp.path().join("family-guard.db");
+        let writer = DbConnection::open_file(&path).map_err(|error| error.to_string())?;
+        let (input, mut candidates) = attempt_family_pack_guard_fixture(&writer, 1)?;
+        let reader = DbConnection::open_file_read_only(&path).map_err(|error| error.to_string())?;
+        reader
+            .begin_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        super::annotate_attempt_family_multiplicity_in_current_snapshot(&reader, &mut candidates)
+            .map_err(|error| error.to_string())?;
+        writer
+            .set_memory_attempt_family(
+                &candidates[0].memory_id.to_string(),
+                &crate::db::MemoryAttemptFamily {
+                    family_id: "late-family".to_owned(),
+                    declared_size: Some(3),
+                    attempt_index: Some(1),
+                    disposition: Some("selected".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let generation = writer
+            .get_workspace_generation(&input.workspace_id)
+            .map_err(|error| error.to_string())?;
+        let (result, queries) = crate::db::capture_query_sql_for_test(|| {
+            super::annotate_attempt_family_multiplicity_in_current_snapshot(
+                &reader,
+                &mut candidates,
+            )
+        });
+        result.map_err(|error| error.to_string())?;
+        assert_eq!(queries.len(), 1);
+        assert!(
+            candidates[0].attempt_family_multiplicity.is_none(),
+            "concurrent membership stays outside the pinned snapshot"
+        );
+        reader
+            .rollback_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        reader
+            .begin_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        super::annotate_attempt_family_multiplicity_in_current_snapshot(&reader, &mut candidates)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            candidates[0]
+                .attempt_family_multiplicity
+                .as_ref()
+                .map(|snapshot| snapshot.effective_discount_factor),
+            Some(1.0 / 3.0)
+        );
+        assert!(reader.begin_read_snapshot().is_err());
+        reader
+            .rollback_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            writer
+                .get_workspace_generation(&input.workspace_id)
+                .map_err(|error| error.to_string())?,
+            generation
+        );
+        Ok(())
+    }
+
     #[test]
     fn authoritative_batch_annotation_drives_selected_and_rejected_pack_scores()
     -> Result<(), String> {
@@ -12953,11 +14519,18 @@ pub fn unrelated_context() -> u64 {{
         connection
             .begin_read_snapshot()
             .map_err(|error| error.to_string())?;
-        super::annotate_attempt_family_multiplicity_in_current_snapshot(
-            &connection,
-            &mut candidates,
-        )
-        .map_err(|error| error.to_string())?;
+        let (result, queries) = crate::db::capture_query_sql_for_test(|| {
+            super::annotate_attempt_family_multiplicity_in_current_snapshot(
+                &connection,
+                &mut candidates,
+            )
+        });
+        result.map_err(|error| error.to_string())?;
+        assert!(
+            queries
+                .iter()
+                .any(|sql| sql.contains("FROM memories AS candidate"))
+        );
         super::apply_attempt_family_multiplicity_discount(&mut candidates)
             .map_err(|error| error.to_string())?;
 
@@ -14063,7 +15636,8 @@ pub fn unrelated_context() -> u64 {{
         let root = directory.path().join("global");
         let paths = crate::core::global_store::GlobalStorePaths::from_root(&root);
         let mut policy = crate::config::MemoryConfig::default();
-        let (posture, binding) = super::context_global_store_scope_for_paths(&paths, &policy);
+        let (posture, binding) =
+            super::context_global_store_scope_for_paths(&paths, &policy, false);
         assert_eq!(posture, "store_absent");
         assert!(binding.is_none());
 
@@ -14071,7 +15645,8 @@ pub fn unrelated_context() -> u64 {{
         let connection =
             DbConnection::open_file(&paths.database_path).map_err(|error| error.to_string())?;
         connection.migrate().map_err(|error| error.to_string())?;
-        let (posture, binding) = super::context_global_store_scope_for_paths(&paths, &policy);
+        let (posture, binding) =
+            super::context_global_store_scope_for_paths(&paths, &policy, false);
         assert_eq!(posture, "included");
         let empty = binding.ok_or("empty global store should have an observed binding")?;
         assert!(empty.binding_available);
@@ -14087,7 +15662,7 @@ pub fn unrelated_context() -> u64 {{
                 },
             )
             .map_err(|error| error.to_string())?;
-        let (_, binding) = super::context_global_store_scope_for_paths(&paths, &policy);
+        let (_, binding) = super::context_global_store_scope_for_paths(&paths, &policy, false);
         let bound = binding.ok_or("global store should be included")?;
         assert!(bound.binding_available);
         assert_eq!(bound.workspace_id.as_deref(), Some(workspace_id.as_str()));
@@ -14099,11 +15674,16 @@ pub fn unrelated_context() -> u64 {{
         std::fs::write(&corrupt.database_path, b"not a database")
             .map_err(|error| error.to_string())?;
         policy.include_global = Some(false);
-        let (posture, binding) = super::context_global_store_scope_for_paths(&corrupt, &policy);
+        let (posture, binding) =
+            super::context_global_store_scope_for_paths(&corrupt, &policy, false);
         assert_eq!(posture, "disabled_by_config");
         assert!(binding.is_none(), "disabled stores must not be opened");
         policy.include_global = Some(true);
-        let (_, binding) = super::context_global_store_scope_for_paths(&corrupt, &policy);
+        let (posture, binding) =
+            super::context_global_store_scope_for_paths(&corrupt, &policy, true);
+        assert_eq!(posture, "disabled_by_flag");
+        assert!(binding.is_none());
+        let (_, binding) = super::context_global_store_scope_for_paths(&corrupt, &policy, false);
         assert!(!binding.ok_or("present global address")?.binding_available);
         assert_eq!(
             std::fs::read(&corrupt.database_path).map_err(|error| error.to_string())?,
@@ -14253,9 +15833,72 @@ pub fn unrelated_context() -> u64 {{
             source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
             strict_source_mode: false,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         };
         Ok((temp, options, connection))
+    }
+
+    #[test]
+    fn missing_index_pack_honors_strict_source_and_reports_actual_retrieval() -> TestResult {
+        use crate::core::search::{SearchError, SearchSourceMode};
+        use crate::search::SpeedMode;
+
+        let (_temp, search, connection) = pack_source_authority_fixture()?;
+        drop(connection);
+        let mut options = context_options_with_coordination_snapshot(PathBuf::new());
+        options.workspace_path = search.workspace_path;
+        options.database_path = search.database_path;
+        options.query = search.query;
+        options.as_of = search.as_of;
+        options.coordination_snapshot_path = None;
+        options.persist_pack = false;
+        options.relevance_floor = Some(0.0);
+        options.memory_scope = MemoryScope::Workspace;
+        options.strict_source_mode = true;
+        for requested in [SearchSourceMode::Hybrid, SearchSourceMode::SemanticOnly] {
+            options.source_mode = requested;
+            let result = super::run_context_pack_with_performance(&options, PACK_COMMAND);
+            assert!(matches!(
+                result,
+                Err(super::ContextPackError::Search(SearchError::SourceModeUnavailable {
+                    requested: refused,
+                    ..
+                })) if refused == requested
+            ));
+        }
+
+        for (requested, speed, strict, fallback) in [
+            (
+                SearchSourceMode::LexicalOnly,
+                SpeedMode::Default,
+                true,
+                false,
+            ),
+            (SearchSourceMode::Hybrid, SpeedMode::Default, false, true),
+            (SearchSourceMode::Hybrid, SpeedMode::Instant, false, false),
+        ] {
+            options.source_mode = requested;
+            options.speed = speed;
+            options.strict_source_mode = strict;
+            let run = super::run_context_pack_with_performance(&options, PACK_COMMAND)
+                .map_err(|error| error.to_string())?;
+            let plan = &run.performance["data"]["queryPlan"];
+            assert_eq!(plan["sourceModeRequested"], requested.as_str());
+            assert_eq!(plan["sourceModeApplied"], "lexical_only");
+            assert_eq!(plan["strictSourceMode"], strict);
+            assert_eq!(plan["fallbackApplied"], fallback);
+            assert_eq!(run.response.data.embed_backend, EmbedBackend::HashFallback);
+            assert!(
+                run.response
+                    .data
+                    .pack
+                    .items
+                    .iter()
+                    .any(|item| { item.memory_id.to_string() == pack_source_authority_id(4) })
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -14365,6 +16008,61 @@ pub fn unrelated_context() -> u64 {{
             ]),
             "reviewed and revealed content returns without reviving a superseded revision",
         );
+        Ok(())
+    }
+
+    #[test]
+    fn orient_fast_recent_honors_review_holds_and_borrows_the_callers_snapshot() -> TestResult {
+        let (_temp, search, writer) = pack_source_authority_fixture()?;
+        let mut options = context_options_with_coordination_snapshot(PathBuf::new());
+        options.workspace_path = search.workspace_path;
+        options.database_path = search.database_path;
+        options.as_of = search.as_of;
+        options.coordination_snapshot_path = None;
+        options.max_tokens = Some(4_000);
+        options.relevance_floor = Some(0.0);
+        let reader = DbConnection::open_file_read_only(
+            options
+                .database_path
+                .as_ref()
+                .ok_or("missing fixture path")?,
+        )
+        .map_err(|error| error.to_string())?;
+        let recent = || -> Result<BTreeSet<String>, String> {
+            super::admit_recent_context_memories_with_connection(&options, 10, Some(&reader))
+                .map(|rows| {
+                    rows.into_iter()
+                        .map(|row| row.item.memory_id.to_string())
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        };
+        reader
+            .begin_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        let live = BTreeSet::from([pack_source_authority_id(4)]);
+        assert_eq!(recent()?, live);
+        writer
+            .execute_raw(
+                "UPDATE feedback_quarantine SET status = 'rejected', \
+                 reviewed_at = '2026-07-01T00:00:00Z', reviewed_by = 'reviewer'",
+            )
+            .map_err(|error| error.to_string())?;
+        writer
+            .tombstone_memory(&pack_source_authority_id(4))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(recent()?, live, "the caller still owns its source view");
+        reader
+            .rollback_read_snapshot()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(recent()?, BTreeSet::from([pack_source_authority_id(3)]));
+
+        writer
+            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_review_state")
+            .map_err(|error| error.to_string())?;
+        let error = recent().expect_err("unreadable authority must withhold recent snippets");
+        assert!(error.contains("visibility could not be verified"));
+        assert!(!error.contains("unavailable_review_state"));
         Ok(())
     }
 
@@ -14572,12 +16270,14 @@ pub fn unrelated_context() -> u64 {{
             source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
             strict_source_mode: false,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         };
         let run = |options: &SearchOptions| {
             super::quality_scored_lexical_memory_fallback_hits(
                 &connection,
                 options,
+                options.as_of.unwrap_or_else(chrono::Utc::now),
                 super::FallbackMemorySelection::NotTombstoned,
                 Vec::new(),
                 None,
@@ -14655,6 +16355,49 @@ pub fn unrelated_context() -> u64 {{
         let (later, _) = run(&options)?;
         assert_eq!(digest(&first), digest(&later));
         options.limit = 1;
+        assert_eq!(run(&options)?.0[0].doc_id, weaker);
+
+        std::fs::write(
+            ee_dir.join("config.toml"),
+            "[retrieval]\nstale_anchor_penalty = 0.5\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let mut anchor = crate::models::CreateMemoryAnchorInput::from_raw(
+            &weaker,
+            crate::models::MemoryAnchorKind::Path,
+            "src/quality.rs",
+            1.0,
+            crate::models::MemoryAnchorSource::Explicit,
+            "fallback quality test",
+            1,
+        )
+        .ok_or_else(|| "expected a valid path anchor".to_owned())?;
+        anchor.freshness_state = crate::models::MemoryAnchorFreshnessState::Stale;
+        connection
+            .upsert_memory_anchors(&[anchor])
+            .map_err(|error| error.to_string())?;
+        options.limit = 2;
+        options.as_of = None;
+        let reference = query_time("2026-05-01T10:50:59.999Z");
+        let (current, _) = super::quality_scored_lexical_memory_fallback_hits(
+            &connection,
+            &options,
+            reference,
+            super::FallbackMemorySelection::NotTombstoned,
+            Vec::new(),
+            None,
+            &mut Vec::new(),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(current[0].doc_id, stronger);
+        assert_eq!(current[1].doc_id, weaker);
+        assert_eq!(
+            current[1]
+                .ranking_components_json()
+                .ok_or("missing score")?["inputs"]["freshnessDrift"],
+            "stale"
+        );
+        options.as_of = Some(reference);
         assert_eq!(run(&options)?.0[0].doc_id, weaker);
         Ok(())
     }
@@ -14818,17 +16561,19 @@ pub fn unrelated_context() -> u64 {{
             source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
             strict_source_mode: false,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         };
         let mut degraded = Vec::new();
         let mut preloaded = BTreeMap::new();
         let (memories, feedback) =
-            super::global_store_fallback_memories(&options, &mut degraded, &mut preloaded)
+            super::global_store_fallback_memories(&options, &local, &mut degraded, &mut preloaded)
                 .map_err(|error| error.to_string())?;
         assert_eq!(preloaded.len(), 2);
         let (hits, _) = super::quality_scored_lexical_memory_fallback_hits(
             &local,
             &options,
+            reference,
             super::FallbackMemorySelection::NotTombstoned,
             memories.clone(),
             feedback.as_ref(),
@@ -14856,6 +16601,7 @@ pub fn unrelated_context() -> u64 {{
         let (limited, _) = super::quality_scored_lexical_memory_fallback_hits(
             &local,
             &options,
+            reference,
             super::FallbackMemorySelection::NotTombstoned,
             memories,
             feedback.as_ref(),
@@ -14869,6 +16615,79 @@ pub fn unrelated_context() -> u64 {{
                 .iter()
                 .any(|entry| entry.code == "search_quality_signals_unavailable")
         );
+
+        // A global twin's body and harmful outcome must never be attributed to
+        // the local owner. The distinct global control must remain retrievable.
+        let stored_at = "2026-05-01T11:00:00Z";
+        local
+            .insert_memory_with_timestamps(
+                &harmful,
+                &CreateMemoryInput {
+                    workspace_id: local_workspace,
+                    content: "sharedfeedbacktoken local guidance".to_owned(),
+                    level: "semantic".to_owned(),
+                    kind: "note".to_owned(),
+                    workflow_id: None,
+                    confidence: 1.0,
+                    utility: 1.0,
+                    importance: 0.5,
+                    trust_class: "human_explicit".to_owned(),
+                    trust_subclass: None,
+                    provenance_uri: Some("manual://local-pack-feedback".to_owned()),
+                    tags: Vec::new(),
+                    valid_from: Some(stored_at.to_owned()),
+                    valid_to: None,
+                },
+                stored_at,
+                stored_at,
+                &harmful,
+            )
+            .map_err(|error| error.to_string())?;
+        options.limit = 2;
+        for retired in [false, true] {
+            if retired {
+                local
+                    .execute_raw(&format!(
+                        "UPDATE memories SET tombstoned_at = '{stored_at}' WHERE id = '{harmful}'"
+                    ))
+                    .map_err(|error| error.to_string())?;
+            }
+            let mut preloaded = BTreeMap::new();
+            let (memories, feedback) = super::global_store_fallback_memories(
+                &options,
+                &local,
+                &mut degraded,
+                &mut preloaded,
+            )
+            .map_err(|error| error.to_string())?;
+            assert_eq!(preloaded.keys().collect::<Vec<_>>(), vec![&helpful]);
+            let (hits, _) = super::quality_scored_lexical_memory_fallback_hits(
+                &local,
+                &options,
+                reference,
+                super::FallbackMemorySelection::NotTombstoned,
+                memories,
+                feedback.as_ref(),
+                &mut degraded,
+            )
+            .map_err(|error| error.to_string())?;
+            assert!(hits.iter().any(|hit| hit.doc_id == helpful));
+            let local_hit = hits.iter().find(|hit| hit.doc_id == harmful);
+            if retired {
+                assert!(
+                    local_hit.is_none(),
+                    "a global copy cannot revive a retired ID"
+                );
+            } else {
+                let local_hit = local_hit.ok_or("missing local owner")?;
+                assert_eq!(
+                    local_hit
+                        .ranking_components_json()
+                        .ok_or("missing local score")?["inputs"]["harmfulCount"],
+                    0,
+                );
+            }
+        }
         Ok(())
     }
 
@@ -14919,27 +16738,31 @@ pub fn unrelated_context() -> u64 {{
         options.coordination_snapshot_path = None;
         let search = ppr_search_report(Vec::new());
         let (mut request, draft) = pack_hash_v2_fixture(Vec::new())?;
-        let hash = |options: &super::ContextPackOptions| {
-            let mut request = request.clone();
-            request.effective_config_policy = Some(super::context_effective_config_policy(
-                options,
-                &super::context_effective_filters(options),
-                &super::ContextSelectionSettings::resolve(options),
-                &search,
-                None,
-                true,
-            ));
-            super::compute_pack_hash_components(
-                &request,
-                &draft,
-                &[],
-                Default::default(),
-                None,
-                None,
-                None,
-            )
-        };
-        let original = hash(&options);
+        let hash =
+            |options: &super::ContextPackOptions| -> Result<super::PackHashComponents, String> {
+                let settings = super::ContextSelectionSettings::resolve(options)
+                    .map_err(|error| error.to_string())?;
+                let mut request = request.clone();
+                request.effective_config_policy = Some(super::context_effective_config_policy(
+                    options,
+                    options.profile.unwrap_or(ContextPackProfile::Balanced),
+                    &super::context_effective_filters(options),
+                    &settings,
+                    &search,
+                    None,
+                    true,
+                ));
+                Ok(super::compute_pack_hash_components(
+                    &request,
+                    &draft,
+                    &[],
+                    Default::default(),
+                    None,
+                    None,
+                    None,
+                ))
+            };
+        let original = hash(&options)?;
         let cases: &[(&str, fn(&mut super::ContextPackOptions))] = &[
             ("speed", |o| o.speed = crate::search::SpeedMode::Instant),
             ("source", |o| {
@@ -14993,7 +16816,7 @@ pub fn unrelated_context() -> u64 {{
         for (name, mutate) in cases {
             let mut variant = options.clone();
             mutate(&mut variant);
-            let changed = hash(&variant);
+            let changed = hash(&variant)?;
             assert_eq!(
                 original.digests.differing_components(&changed.digests),
                 ["effectiveConfig"],
@@ -15004,9 +16827,9 @@ pub fn unrelated_context() -> u64 {{
         let mut independent_cutoff = options.clone();
         independent_cutoff.as_of = Some(query_time("2026-05-01T00:00:01Z"));
         independent_cutoff.filters.temporal.as_of = Some(query_time("2026-05-01T00:00:00.123Z"));
-        let first_cutoff = hash(&independent_cutoff);
+        let first_cutoff = hash(&independent_cutoff)?;
         independent_cutoff.filters.temporal.as_of = Some(query_time("2026-05-01T00:00:00.124Z"));
-        let second_cutoff = hash(&independent_cutoff);
+        let second_cutoff = hash(&independent_cutoff)?;
         assert_eq!(
             first_cutoff
                 .digests
@@ -15054,12 +16877,14 @@ pub fn unrelated_context() -> u64 {{
         }];
         options.changed_symbols = vec!["Parser::parse()".to_owned(), "Engine".to_owned()];
         let search = ppr_search_report(Vec::new());
-        let settings = super::ContextSelectionSettings::resolve(&options);
+        let settings = super::ContextSelectionSettings::resolve(&options)
+            .map_err(|error| error.to_string())?;
         let digest = |options: &super::ContextPackOptions,
                       settings: &super::ContextSelectionSettings,
                       search: &SearchReport| {
             super::context_effective_config_policy(
                 options,
+                options.profile.unwrap_or(ContextPackProfile::Balanced),
                 &super::context_effective_filters(options),
                 settings,
                 search,
@@ -15110,6 +16935,164 @@ pub fn unrelated_context() -> u64 {{
         Ok(())
     }
 
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn configured_mmr_weight_reaches_pack_selection_and_request_identity() -> TestResult {
+        let (mut options, _workspace, source, _guard) = daemon_pack_retrieval_fixture()?;
+        options.as_of = Some(Utc::now());
+        options.no_lod = true;
+        options.output_options.include_coverage_fill = false;
+        let config_path = options.workspace_path.join(".ee/config.toml");
+        let configure = |weight: &str| {
+            std::fs::write(
+                &config_path,
+                format!("[pack]\nmmr_lambda = {weight}\n[memory]\ninclude_global = false\n"),
+            )
+            .map_err(|error| error.to_string())
+        };
+        configure("0.75")?;
+        let original = super::run_context_pack(&options).map_err(|error| error.to_string())?;
+        configure("0.5")?;
+        let changed = super::run_context_pack(&options).map_err(|error| error.to_string())?;
+        let memory_id = MemoryId::from_str(&source).map_err(|error| error.to_string())?;
+        let gain = |response: &crate::pack::ContextResponse| {
+            response
+                .data
+                .pack
+                .selection_audit
+                .steps
+                .iter()
+                .find(|step| step.memory_id == memory_id)
+                .map(|step| step.marginal_gain)
+                .ok_or_else(|| "the fixture memory must reach the real selector".to_owned())
+        };
+        assert!(gain(&original)? > gain(&changed)?);
+        assert!((gain(&original)? * 2.0 - gain(&changed)? * 3.0).abs() < 0.000_01);
+        assert_eq!(
+            original
+                .data
+                .pack
+                .items
+                .iter()
+                .map(|item| item.memory_id)
+                .collect::<Vec<_>>(),
+            changed
+                .data
+                .pack
+                .items
+                .iter()
+                .map(|item| item.memory_id)
+                .collect::<Vec<_>>()
+        );
+        assert_ne!(
+            original.data.request.effective_config_policy,
+            changed.data.request.effective_config_policy
+        );
+        assert_ne!(
+            original
+                .data
+                .pack
+                .hash
+                .as_ref()
+                .ok_or("original pack hash")?,
+            changed.data.pack.hash.as_ref().ok_or("changed pack hash")?
+        );
+        // A subsequent request reads the edited value, including invalid
+        // values, rather than replaying a cached pack or falling back silently.
+        configure("1.5")?;
+        assert!(matches!(
+            super::run_context_pack(&options),
+            Err(super::ContextPackError::Search(
+                crate::core::search::SearchError::Configuration(_)
+            ))
+        ));
+        Ok(())
+    }
+
+    // bd-advertised-defaults-not-read-nh9xk: with neither flag given, the
+    // configured profile and budget reach the request, and explicit values
+    // still win. Both keys used to be ignored, so every such pack was balanced
+    // with 4000 tokens whatever the config said. 2500 sits under the smallest
+    // runtime-profile cap (3000), so no host can cap it.
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn configured_pack_defaults_reach_the_request_when_flags_are_omitted() -> TestResult {
+        let (mut options, _workspace, _source, _guard) = daemon_pack_retrieval_fixture()?;
+        options.as_of = Some(Utc::now());
+        options.profile = None;
+        options.max_tokens = None;
+        let config_path = options.workspace_path.join(".ee/config.toml");
+        std::fs::write(
+            &config_path,
+            "[pack]\ndefault_profile = \"thorough\"\ndefault_max_tokens = 2500\n[memory]\ninclude_global = false\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let configured = super::run_context_pack(&options).map_err(|error| error.to_string())?;
+        assert_eq!(
+            configured.data.request.profile,
+            ContextPackProfile::Thorough
+        );
+        assert_eq!(configured.data.request.budget.max_tokens(), 2500);
+
+        options.profile = Some(ContextPackProfile::Compact);
+        options.max_tokens = Some(1200);
+        let explicit = super::run_context_pack(&options).map_err(|error| error.to_string())?;
+        assert_eq!(explicit.data.request.profile, ContextPackProfile::Compact);
+        assert_eq!(explicit.data.request.budget.max_tokens(), 1200);
+
+        // A name the selector does not know is refused, never read as balanced.
+        options.profile = None;
+        std::fs::write(
+            &config_path,
+            "[pack]\ndefault_profile = \"verbose\"\n[memory]\ninclude_global = false\n",
+        )
+        .map_err(|error| error.to_string())?;
+        assert!(matches!(
+            super::run_context_pack(&options),
+            Err(super::ContextPackError::Search(
+                crate::core::search::SearchError::Configuration(_)
+            ))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn mmr_policy_preserves_default_identity_and_does_not_affect_facility_location() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let mut options = context_options_with_coordination_snapshot(PathBuf::new());
+        options.workspace_path = directory.path().to_owned();
+        options.coordination_snapshot_path = None;
+        let mut settings = super::ContextSelectionSettings::resolve(&options)
+            .map_err(|error| error.to_string())?;
+        settings.mmr_relevance_weight = crate::pack::DEFAULT_MMR_RELEVANCE_WEIGHT;
+        let search = ppr_search_report(Vec::new());
+        let digest = |options: &super::ContextPackOptions,
+                      settings: &super::ContextSelectionSettings| {
+            super::context_effective_config_policy(
+                options,
+                options.profile.unwrap_or(ContextPackProfile::Balanced),
+                &options.filters,
+                settings,
+                &search,
+                None,
+                true,
+            )
+        };
+        let default = digest(&options, &settings);
+        let mut custom = settings.clone();
+        custom.mmr_relevance_weight = 0.5;
+        assert_ne!(default, digest(&options, &custom));
+        custom.mmr_relevance_weight = 0.75;
+        assert_eq!(default, digest(&options, &custom));
+        custom.mmr_relevance_weight = 0.0;
+        let zero = digest(&options, &custom);
+        custom.mmr_relevance_weight = -0.0;
+        assert_eq!(zero, digest(&options, &custom));
+        options.profile = Some(ContextPackProfile::Submodular);
+        assert_eq!(digest(&options, &settings), digest(&options, &custom));
+        Ok(())
+    }
+
     #[test]
     fn pack_hash_v6_binds_captured_graph_lod_and_fusion_policy() -> TestResult {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -15117,11 +17100,13 @@ pub fn unrelated_context() -> u64 {{
         options.workspace_path = directory.path().to_owned();
         options.coordination_snapshot_path = None;
         let search = ppr_search_report(Vec::new());
-        let settings = super::ContextSelectionSettings::resolve(&options);
+        let settings = super::ContextSelectionSettings::resolve(&options)
+            .map_err(|error| error.to_string())?;
         let digest =
             |settings: &super::ContextSelectionSettings, search: &SearchReport, weights| {
                 super::context_effective_config_policy(
                     &options,
+                    options.profile.unwrap_or(ContextPackProfile::Balanced),
                     &options.filters,
                     settings,
                     search,
@@ -15131,6 +17116,9 @@ pub fn unrelated_context() -> u64 {{
             };
         let original = digest(&settings, &search, None);
         let mut variants = Vec::new();
+        let mut mmr = settings.clone();
+        mmr.mmr_relevance_weight = 0.5;
+        variants.push(mmr);
         let mut tier = settings.clone();
         tier.memory_tier_admission = Ok(true);
         variants.push(tier);
@@ -15655,6 +17643,91 @@ pub fn unrelated_context() -> u64 {{
     }
 
     #[test]
+    fn finalization_reuses_rendered_prompt_with_exact_footer_and_policy_parity() -> TestResult {
+        let (mut request, mut draft) = pack_hash_v2_fixture(Vec::new())?;
+        let literal_footer = crate::pack::context_markdown_identity_footer(
+            crate::models::RESPONSE_SCHEMA_V2,
+            crate::pack::PACK_HASH_TEXT_FOOTER_PLACEHOLDER,
+        );
+        request.query = format!("Preserve literal footer evidence {literal_footer}");
+        let source_content = format!(
+            "Keep ee.pack.hash.self.v1 literal in the selected body.{literal_footer}This is source text, not the terminal identity footer."
+        );
+        draft.items[0].content = source_content.clone();
+        let degradations = vec![
+            ContextResponseDegradation {
+                code: "context_lexical_fallback".to_owned(),
+                severity: ContextResponseSeverity::Medium,
+                message: "Canonical retrieval fallback remains in the prompt.".to_owned(),
+                repair: Some("ee index rebuild --workspace .".to_owned()),
+            },
+            ContextResponseDegradation {
+                code: "graph_feature_disabled".to_owned(),
+                severity: ContextResponseSeverity::Low,
+                message: "Non-affecting graph notice follows output policy.".to_owned(),
+                repair: None,
+            },
+            ContextResponseDegradation {
+                code: "pack_assembly_elapsed_over_budget".to_owned(),
+                severity: ContextResponseSeverity::Low,
+                message: "Delivery timing is excluded from canonical text.".to_owned(),
+                repair: None,
+            },
+        ];
+        for include_non_affecting_degradations in [false, true] {
+            for with_dna in [false, true] {
+                let options = super::ContextPackOutputOptions {
+                    include_non_affecting_degradations,
+                    ..super::ContextPackOutputOptions::default().with_pack_dna(with_dna)
+                };
+                let mut response = crate::pack::ContextResponse::new(
+                    request.clone(),
+                    draft.clone(),
+                    degradations.clone(),
+                )
+                .map_err(|error| error.to_string())?;
+                response.data.embed_backend = EmbedBackend::NeuralLocal;
+                if with_dna {
+                    response.data.pack_dna = Some(serde_json::json!({
+                        "schema": "ee.context.pack_dna.v1", "snapshotVersion": 17,
+                        "egoSubgraph": {"nodes": [], "edges": []}
+                    }));
+                }
+                let expected = super::compute_context_pack_hash_components(
+                    &crate::pack::ContextMarkdownInput::from(&response),
+                    options,
+                    Some(17),
+                    None,
+                );
+                let expected_text = crate::output::render_context_markdown_for_finalization(
+                    &crate::pack::ContextMarkdownInput::from(&response),
+                    include_non_affecting_degradations,
+                    &expected.composite_hash,
+                );
+
+                super::finalize_context_response(&mut response, options, Some(17), None);
+
+                assert_eq!(
+                    response.data.finalized_text.as_deref(),
+                    Some(expected_text.as_str())
+                );
+                assert_eq!(
+                    response.data.pack.hash.as_deref(),
+                    Some(expected.composite_hash.as_str())
+                );
+                assert_eq!(
+                    response.data.pack_hash_components.as_ref(),
+                    Some(&expected.digests)
+                );
+                assert_eq!(response.data.pack.items[0].content, source_content);
+                assert!(!expected_text.contains("Delivery timing is excluded"));
+                assert_finalized_text_contract(&response)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn finalized_text_binds_backend_dna_and_preserves_literal_footer_content() -> TestResult {
         let (request, mut draft) = pack_hash_v2_fixture(Vec::new())?;
         draft.items[0].content =
@@ -15849,6 +17922,7 @@ pub fn unrelated_context() -> u64 {{
             source_mode: options.source_mode,
             strict_source_mode: false,
             memory_scope: options.memory_scope,
+            no_global: false,
             strict_scope: false,
         };
         let capture = || -> Result<(String, String, String), String> {
@@ -16616,7 +18690,16 @@ pub fn unrelated_context() -> u64 {{
 
         fn assert_retained(&self, expected: usize) {
             let mut draft = self.draft.clone();
-            super::apply_context_pack_contradiction_guard(&self.db, &mut draft);
+            let (_, queries) = crate::db::capture_query_sql_for_test(|| {
+                super::apply_context_pack_contradiction_guard(&self.db, &mut draft);
+            });
+            assert_eq!(
+                queries.len(),
+                2,
+                "selected pair and its resolution authority"
+            );
+            assert!(queries[0].contains("src_memory_id IN (?1, ?2) AND dst_memory_id IN (?3, ?4)"));
+            assert!(queries[1].contains("target_type = 'conflict' AND target_id IN (?3)"));
             assert_eq!(draft.items.len(), expected);
             assert_eq!(draft.selection_audit.selected_count, expected);
             assert_eq!(draft.omitted.len(), 2 - expected);

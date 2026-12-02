@@ -1273,7 +1273,7 @@ struct TypedMemoryGraphRow {
 /// `pub(crate)` so the CLI's algorithm surfaces can project these alongside
 /// explicit links (bd-3tofq); before that they were visible only to
 /// `build_memory_graph`, which those surfaces do not call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct TypedMemoryGraphEdge {
     edge_id: String,
     pub(crate) src_memory_id: String,
@@ -1313,6 +1313,53 @@ pub struct FrontierProjectionOptions {
     pub min_confidence: Option<f32>,
 }
 
+/// Keep source rows and their review authority on one database view. Borrowed
+/// transactions remain entirely owned by the caller; an owned view is read-only
+/// and must finish before optional result-cache or witness writes.
+pub(crate) struct GraphReadSnapshot<'a> {
+    connection: &'a DbConnection,
+    active: bool,
+}
+
+impl<'a> GraphReadSnapshot<'a> {
+    pub(crate) fn begin_or_borrow(connection: &'a DbConnection) -> GraphResult<Self> {
+        let active = match connection.begin_read_snapshot() {
+            Ok(()) => true,
+            Err(error) if crate::db::db_error_is_nested_transaction(&error) => false,
+            Err(error) => return Err(GraphError::storage("begin graph source snapshot", error)),
+        };
+        let snapshot = Self { connection, active };
+        // BEGIN DEFERRED alone does not establish the first-read boundary.
+        connection
+            .query("SELECT name FROM sqlite_master LIMIT 1", &[])
+            .map_err(|error| GraphError::storage("pin graph source snapshot", error))?;
+        Ok(snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn owns_snapshot(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn finish(mut self) -> GraphResult<()> {
+        if self.active {
+            self.connection
+                .rollback_read_snapshot()
+                .map_err(|error| GraphError::storage("release graph source snapshot", error))?;
+            self.active = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for GraphReadSnapshot<'_> {
+    fn drop(&mut self) {
+        if self.active && self.connection.rollback_read_snapshot().is_err() {
+            tracing::error!(target: "ee::graph", "could not release graph source snapshot");
+        }
+    }
+}
+
 /// Build a graph projection from memory links in the database.
 ///
 /// Each memory becomes a node. Each memory_link becomes a directed edge
@@ -1322,10 +1369,13 @@ pub fn build_memory_graph(
     conn: &DbConnection,
     options: &ProjectionOptions,
 ) -> GraphResult<MemoryGraphProjection> {
+    let snapshot = GraphReadSnapshot::begin_or_borrow(conn)?;
     let links = graph_projection_links(conn, options)?;
     let typed_edges = typed_memory_graph_edges(conn, None)?;
     // Live build from DB → version 0 (not from a persisted snapshot)
-    build_memory_graph_from_links_and_typed_edges(&links, &typed_edges, 0)
+    let projection = build_memory_graph_from_links_and_typed_edges(&links, &typed_edges, 0)?;
+    snapshot.finish()?;
+    Ok(projection)
 }
 
 /// Build a bounded graph projection around a seed frontier.
@@ -1337,6 +1387,7 @@ pub fn build_memory_graph_for_frontier(
     seed_memory_ids: &[String],
     options: &FrontierProjectionOptions,
 ) -> GraphResult<MemoryGraphProjection> {
+    let snapshot = GraphReadSnapshot::begin_or_borrow(conn)?;
     let mut frontier = seed_memory_ids.iter().cloned().collect::<BTreeSet<_>>();
     let mut visited = BTreeSet::new();
     let mut links_by_id = BTreeMap::new();
@@ -1355,6 +1406,7 @@ pub fn build_memory_graph_for_frontier(
         let incident_links = conn
             .list_memory_links_for_memories(&frontier_refs, None)
             .map_err(|error| GraphError::storage("query memory link frontier", error))?;
+        let incident_links = filter_pending_review_links(conn, incident_links)?;
         visited.extend(frontier.iter().cloned());
 
         let mut next_frontier = BTreeSet::new();
@@ -1398,7 +1450,9 @@ pub fn build_memory_graph_for_frontier(
         })
         .collect::<Vec<_>>();
     typed_edges.truncate(remaining_edge_budget);
-    build_memory_graph_from_links_and_typed_edges(&links, &typed_edges, 0)
+    let projection = build_memory_graph_from_links_and_typed_edges(&links, &typed_edges, 0)?;
+    snapshot.finish()?;
+    Ok(projection)
 }
 
 /// Build the causal-evidence typed subgraph from persisted ledger rows.
@@ -2100,7 +2154,7 @@ fn build_memory_graph_from_links(
     build_memory_graph_from_links_and_typed_edges(links, &[], snapshot_version)
 }
 
-fn build_memory_graph_from_links_and_typed_edges(
+pub(crate) fn build_memory_graph_from_links_and_typed_edges(
     links: &[StoredMemoryLink],
     typed_edges: &[TypedMemoryGraphEdge],
     snapshot_version: u64,
@@ -2292,12 +2346,14 @@ pub(crate) fn typed_memory_graph_edges(
         return Ok(Vec::new());
     }
 
-    let active_memory_workspaces = active_memory_workspace_ids(conn, workspace_filter)?;
-    let rows = typed_memory_graph_rows(conn, workspace_filter)?;
-    Ok(build_typed_memory_graph_edges(
-        &rows,
-        &active_memory_workspaces,
-    ))
+    let snapshot = GraphReadSnapshot::begin_or_borrow(conn)?;
+    let mut active_memory_workspaces = active_memory_workspace_ids(conn, workspace_filter)?;
+    let held = pending_review_graph_memories_by_owner(conn, &active_memory_workspaces)?;
+    active_memory_workspaces.retain(|id, _| !held.contains(id));
+    let rows = typed_memory_graph_rows(conn, workspace_filter, &active_memory_workspaces)?;
+    let edges = build_typed_memory_graph_edges(&rows, &active_memory_workspaces);
+    snapshot.finish()?;
+    Ok(edges)
 }
 
 fn active_memory_workspace_ids(
@@ -2352,6 +2408,7 @@ fn workspace_ids_for_memory_ids(
 fn typed_memory_graph_rows(
     conn: &DbConnection,
     workspace_filter: Option<&BTreeSet<String>>,
+    admitted_memory_workspaces: &BTreeMap<String, String>,
 ) -> GraphResult<Vec<TypedMemoryGraphRow>> {
     let mut sql = String::from(
         "SELECT id, workspace_id, kind, typed_fields_json
@@ -2367,7 +2424,14 @@ fn typed_memory_graph_rows(
         .query(&sql, &params)
         .map_err(|error| GraphError::storage("query typed memory graph rows", error))?;
 
-    rows.iter().map(typed_memory_graph_row_from_row).collect()
+    let mut admitted = Vec::new();
+    for row in &rows {
+        let id = graph_row_text(row, 0, "memories.id")?;
+        if admitted_memory_workspaces.contains_key(&id) {
+            admitted.push(typed_memory_graph_row_from_row(row)?);
+        }
+    }
+    Ok(admitted)
 }
 
 fn append_workspace_filter(
@@ -2622,29 +2686,118 @@ fn cgse_value_to_json(value: &CgseValue) -> serde_json::Value {
         CgseValue::Float(value) => serde_json::Number::from_f64(*value)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         CgseValue::String(value) => serde_json::Value::String(value.clone()),
+        // fnx 0.4's AttrMap iterates in insertion order, and serde_json keeps
+        // insertion order here (preserve_order). Sort so content hashes keep
+        // the key order the old BTreeMap gave them.
         CgseValue::Map(value) => serde_json::Value::Object(
             value
                 .iter()
                 .map(|(key, value)| (key.clone(), cgse_value_to_json(value)))
+                .collect::<BTreeMap<_, _>>()
+                .into_iter()
                 .collect(),
         ),
     }
 }
 
-fn graph_projection_links(
+pub(crate) fn graph_projection_links(
     conn: &DbConnection,
     options: &ProjectionOptions,
 ) -> GraphResult<Vec<StoredMemoryLink>> {
+    graph_projection_links_in_scope(conn, None, options)
+}
+
+fn graph_projection_links_in_scope(
+    conn: &DbConnection,
+    workspace_id: Option<&str>,
+    options: &ProjectionOptions,
+) -> GraphResult<Vec<StoredMemoryLink>> {
+    let snapshot = GraphReadSnapshot::begin_or_borrow(conn)?;
     let links = conn
-        .list_all_memory_links(options.link_limit)
+        .list_projection_memory_links(workspace_id, options.link_limit)
         .map_err(|error| GraphError::storage("query memory links", error))?;
-    Ok(links
+    let links = links
         .into_iter()
         .filter(|link| {
             graph_link_matches_options(link, options)
                 && memory_link_mesh_metadata_visible(link.metadata_json.as_deref())
         })
+        .collect();
+    let links = filter_pending_review_links(conn, links)?;
+    snapshot.finish()?;
+    Ok(links)
+}
+
+/// A stored edge cannot authorize influence from a memory held for review.
+/// Apply current source authority before graph construction and cache identity,
+/// including when the edge predates the hold. The caller owns the read view.
+fn filter_pending_review_links(
+    conn: &DbConnection,
+    links: Vec<StoredMemoryLink>,
+) -> GraphResult<Vec<StoredMemoryLink>> {
+    let candidates = links
+        .iter()
+        .flat_map(|link| [link.src_memory_id.as_str(), link.dst_memory_id.as_str()])
+        .collect::<BTreeSet<_>>();
+    let held = pending_review_graph_memory_ids(conn, &candidates)?;
+    Ok(links
+        .into_iter()
+        .filter(|link| !held.contains(&link.src_memory_id) && !held.contains(&link.dst_memory_id))
         .collect())
+}
+
+fn pending_review_graph_memory_ids(
+    conn: &DbConnection,
+    candidates: &BTreeSet<&str>,
+) -> GraphResult<BTreeSet<String>> {
+    let mut owners = BTreeMap::new();
+    let ids = candidates.iter().copied().collect::<Vec<_>>();
+    // Endpoint ownership, not an edge's label or a foreign quarantine row,
+    // selects review authority. Read only IDs in bounded parameter batches.
+    for page in ids.chunks(256) {
+        let slots = (1..=page.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let params = page
+            .iter()
+            .map(|id| Value::Text((*id).to_owned()))
+            .collect::<Vec<_>>();
+        let rows = conn
+            .query(
+                &format!(
+                    "SELECT id, workspace_id FROM memories WHERE id IN ({slots}) ORDER BY workspace_id ASC, id ASC"
+                ),
+                &params,
+            )
+            .map_err(|error| GraphError::storage("query graph endpoint ownership", error))?;
+        for row in rows {
+            let id = graph_row_text(&row, 0, "memories.id")?;
+            let workspace = graph_row_text(&row, 1, "memories.workspace_id")?;
+            owners.insert(id, workspace);
+        }
+    }
+    pending_review_graph_memories_by_owner(conn, &owners)
+}
+
+fn pending_review_graph_memories_by_owner(
+    conn: &DbConnection,
+    owners: &BTreeMap<String, String>,
+) -> GraphResult<BTreeSet<String>> {
+    let mut by_workspace = BTreeMap::<&str, Vec<&str>>::new();
+    for (id, workspace) in owners {
+        by_workspace.entry(workspace).or_default().push(id);
+    }
+    let mut held = BTreeSet::new();
+    for (workspace, ids) in by_workspace {
+        held.extend(
+            conn.pending_memory_review_ids(workspace, &ids)
+                .map_err(|error| {
+                    GraphError::storage("verify graph memory review authority", error)
+                })?,
+        );
+    }
+    Ok(held)
 }
 
 fn graph_link_matches_options(link: &StoredMemoryLink, options: &ProjectionOptions) -> bool {
@@ -3454,7 +3607,8 @@ pub fn refresh_graph_snapshot(
     options: &CentralityRefreshOptions,
 ) -> GraphResult<GraphRefreshJobReport> {
     if options.dry_run {
-        let (centrality, _) = refresh_centrality_with_source_links(conn, options)?;
+        let (centrality, _) =
+            refresh_centrality_with_source_links(conn, Some(workspace_id), options)?;
         Ok(GraphRefreshJobReport {
             centrality,
             workspace_id: workspace_id.to_owned(),
@@ -3609,7 +3763,8 @@ fn refresh_graph_snapshot_in_transaction(
     options: &CentralityRefreshOptions,
     write_owner: &GraphSnapshotWriteOwner<'_>,
 ) -> GraphResult<GraphRefreshJobReport> {
-    let (centrality, links) = refresh_centrality_with_source_links(conn, options)?;
+    let (centrality, links) =
+        refresh_centrality_with_source_links(conn, Some(workspace_id), options)?;
     let mut report = GraphRefreshJobReport {
         centrality,
         workspace_id: workspace_id.to_owned(),
@@ -4073,12 +4228,13 @@ pub fn refresh_centrality(
     conn: &DbConnection,
     options: &CentralityRefreshOptions,
 ) -> GraphResult<CentralityRefreshReport> {
-    let (centrality, _) = refresh_centrality_with_source_links(conn, options)?;
+    let (centrality, _) = refresh_centrality_with_source_links(conn, None, options)?;
     Ok(centrality)
 }
 
 fn refresh_centrality_with_source_links(
     conn: &DbConnection,
+    workspace_id: Option<&str>,
     options: &CentralityRefreshOptions,
 ) -> GraphResult<(CentralityRefreshReport, Vec<StoredMemoryLink>)> {
     let projection_opts = ProjectionOptions {
@@ -4086,7 +4242,7 @@ fn refresh_centrality_with_source_links(
         min_weight: options.min_weight,
         min_confidence: options.min_confidence,
     };
-    let links = graph_projection_links(conn, &projection_opts)?;
+    let links = graph_projection_links_in_scope(conn, workspace_id, &projection_opts)?;
     let centrality = refresh_centrality_from_links(
         &links,
         options.dry_run,
@@ -5950,27 +6106,41 @@ pub(crate) struct MemoryLinkSnapshotInspection {
 }
 
 /// Inspect the exact source projection without running graph algorithms.
-/// The caller holds one read snapshot across this inspection and workspace
-/// resolution. Publication and inspection share edge serialization, filters,
+/// A caller's read snapshot is preserved; otherwise this inspection owns one.
+/// Publication and inspection share edge serialization, filters,
 /// and mesh visibility; link counts alone cannot detect weight/endpoint edits.
 pub(crate) fn inspect_memory_link_snapshot(
     conn: &DbConnection,
     workspace_id: &str,
 ) -> GraphResult<MemoryLinkSnapshotInspection> {
+    let source_snapshot = GraphReadSnapshot::begin_or_borrow(conn)?;
     let snapshot = conn
         .get_latest_graph_snapshot(workspace_id, GraphSnapshotType::MemoryLinks)
         .map_err(|error| GraphError::storage("inspect latest graph snapshot", error))?;
-    inspect_stored_memory_link_snapshot(conn, workspace_id, snapshot.as_ref())
+    let inspection = inspect_stored_memory_link_snapshot(conn, workspace_id, snapshot.as_ref())?;
+    source_snapshot.finish()?;
+    Ok(inspection)
 }
 
 /// Validate the exact snapshot a consumer will use, without selecting it again.
-/// Callers keep the snapshot and its source projection in one read transaction.
+/// Callers that select the snapshot separately should hold one read transaction.
 /// A persisted `valid` status alone cannot detect subsequent link edits.
 pub(crate) fn inspect_stored_memory_link_snapshot(
     conn: &DbConnection,
     workspace_id: &str,
     snapshot: Option<&StoredGraphSnapshot>,
 ) -> GraphResult<MemoryLinkSnapshotInspection> {
+    inspect_memory_link_sources(conn, workspace_id, snapshot).map(|(inspection, _)| inspection)
+}
+
+/// Return the same admitted links that were compared with the stored edges.
+/// A consumer building a graph from them must first check the inspection.
+pub(crate) fn inspect_memory_link_sources(
+    conn: &DbConnection,
+    workspace_id: &str,
+    snapshot: Option<&StoredGraphSnapshot>,
+) -> GraphResult<(MemoryLinkSnapshotInspection, Vec<StoredMemoryLink>)> {
+    let source_snapshot = GraphReadSnapshot::begin_or_borrow(conn)?;
     if snapshot.is_some_and(|snapshot| {
         snapshot.workspace_id != workspace_id
             || snapshot.graph_type != GraphSnapshotType::MemoryLinks
@@ -6016,10 +6186,14 @@ pub(crate) fn inspect_stored_memory_link_snapshot(
         options.current_generation = snapshot.source_generation;
         let mut validation = validate_stored_snapshot(Some(snapshot), &options);
         validation.generation_delta = None;
-        return Ok(MemoryLinkSnapshotInspection {
-            validation,
-            source_selection_known: false,
-        });
+        source_snapshot.finish()?;
+        return Ok((
+            MemoryLinkSnapshotInspection {
+                validation,
+                source_selection_known: false,
+            },
+            Vec::new(),
+        ));
     }
 
     let projection = projection.unwrap_or_default();
@@ -6030,7 +6204,7 @@ pub(crate) fn inspect_stored_memory_link_snapshot(
             "graph source projection thresholds must be finite",
         ));
     }
-    let links = graph_projection_links(conn, &projection)?;
+    let links = graph_projection_links_in_scope(conn, Some(workspace_id), &projection)?;
     options.current_generation =
         u32::try_from(links.len()).map_err(|_| GraphError::NumericOverflow {
             field: "source link count",
@@ -6062,10 +6236,14 @@ pub(crate) fn inspect_stored_memory_link_snapshot(
             );
         }
     }
-    Ok(MemoryLinkSnapshotInspection {
-        validation,
-        source_selection_known: true,
-    })
+    source_snapshot.finish()?;
+    Ok((
+        MemoryLinkSnapshotInspection {
+            validation,
+            source_selection_known: true,
+        },
+        links,
+    ))
 }
 
 fn canonical_graph_edges(edges: &[serde_json::Value]) -> Vec<&serde_json::Value> {
@@ -6299,6 +6477,7 @@ pub fn export_graph_snapshot(
     let snapshot = if let Some(snapshot_id) = &options.snapshot_id {
         conn.get_graph_snapshot(snapshot_id)
             .map_err(|error| GraphError::storage("query graph snapshot", error))?
+            .filter(|snapshot| snapshot.workspace_id == options.workspace_id)
     } else {
         conn.get_latest_graph_snapshot(&options.workspace_id, options.graph_type)
             .map_err(|error| GraphError::storage("inspect latest graph snapshot", error))?
@@ -7122,9 +7301,9 @@ mod tests {
 
     #[cfg(feature = "graph")]
     #[derive(Clone)]
-    struct CapturedGraphEvent {
-        target: String,
-        fields: std::collections::BTreeMap<String, String>,
+    pub(super) struct CapturedGraphEvent {
+        pub(super) target: String,
+        pub(super) fields: std::collections::BTreeMap<String, String>,
     }
 
     #[cfg(feature = "graph")]
@@ -7187,8 +7366,11 @@ mod tests {
         }
     }
 
+    /// Shared with the other graph test modules, such as `health`'s.
     #[cfg(feature = "graph")]
-    fn capture_graph_events<T>(thunk: impl FnOnce() -> T) -> (T, Vec<CapturedGraphEvent>) {
+    pub(super) fn capture_graph_events<T>(
+        thunk: impl FnOnce() -> T,
+    ) -> (T, Vec<CapturedGraphEvent>) {
         // Keep tracing's interest cache aware of threads without a subscriber.
         let _unsubscribed_threads =
             tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
@@ -8957,6 +9139,239 @@ mod tests {
     }
 
     #[cfg(feature = "graph")]
+    fn hold_graph_memory(connection: &DbConnection, memory_id: &str) -> TestResult {
+        connection
+            .insert_feedback_quarantine(
+                "fq_00000000000000000000000081",
+                &crate::db::CreateFeedbackQuarantineInput {
+                    workspace_id: WORKSPACE_ID.to_owned(),
+                    source_id: "private-graph-review-source".to_owned(),
+                    target_type: "memory".to_owned(),
+                    target_id: memory_id.to_owned(),
+                    signal: "harmful".to_owned(),
+                    weight: 1.0,
+                    source_type: "outcome_observed".to_owned(),
+                    proposed_event_id: None,
+                    recorded_at: chrono::Utc::now().to_rfc3339(),
+                    reason: "private-graph-review-reason".to_owned(),
+                    event_reason: None,
+                    evidence_json: None,
+                    session_id: None,
+                    raw_event_hash: format!("blake3:{}", "a".repeat(64)),
+                },
+            )
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn graph_source_readers_preserve_caller_transactions_and_release_owned_views() -> TestResult {
+        let connection = open_projection_db()?;
+        insert_link(
+            &connection,
+            "link_00000000000000000000000084",
+            MEMORY_A,
+            MEMORY_B,
+            true,
+            0.9,
+            0.9,
+        )?;
+        connection.begin().map_err(|error| error.to_string())?;
+        hold_graph_memory(&connection, MEMORY_B)?;
+        let borrowed = graph_result(super::GraphReadSnapshot::begin_or_borrow(&connection))?;
+        assert!(!borrowed.owns_snapshot());
+        graph_result(borrowed.finish())?;
+        let held = graph_result(super::build_memory_graph(
+            &connection,
+            &super::ProjectionOptions::default(),
+        ))?;
+        assert_eq!(held.node_count, 0);
+        let frontier = graph_result(super::build_memory_graph_for_frontier(
+            &connection,
+            &[MEMORY_A.to_owned()],
+            &super::FrontierProjectionOptions {
+                max_depth: 2,
+                max_edges: 10,
+                min_weight: None,
+                min_confidence: None,
+            },
+        ))?;
+        assert_eq!(frontier.node_count, 0);
+        let inspection = graph_result(super::inspect_memory_link_snapshot(
+            &connection,
+            WORKSPACE_ID,
+        ))?;
+        assert_eq!(inspection.validation.current_generation, 0);
+        // Neither successful readers nor their nested guards may commit or
+        // discard the caller's pending write.
+        connection.rollback().map_err(|error| error.to_string())?;
+        let released = graph_result(super::build_memory_graph(
+            &connection,
+            &super::ProjectionOptions::default(),
+        ))?;
+        assert!(released.graph.has_edge(MEMORY_A, MEMORY_B));
+        let owned = graph_result(super::GraphReadSnapshot::begin_or_borrow(&connection))?;
+        assert!(owned.owns_snapshot());
+        graph_result(owned.finish())?;
+        connection.begin().map_err(|error| error.to_string())?;
+        connection.rollback().map_err(|error| error.to_string())?;
+
+        connection
+            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_graph_review")
+            .map_err(|error| error.to_string())?;
+        assert!(
+            super::build_memory_graph(&connection, &super::ProjectionOptions::default()).is_err()
+        );
+        connection.begin().map_err(|error| error.to_string())?;
+        connection.rollback().map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn pending_review_blocks_stored_frontier_and_typed_edges_until_release() -> TestResult {
+        let connection = open_empty_projection_db()?;
+        insert_memory_with_kind(
+            &connection,
+            MEMORY_A,
+            "decision",
+            "Keep the reviewed decision.",
+        )?;
+        insert_memory(&connection, MEMORY_B, "Pending review bridge.")?;
+        insert_memory(&connection, MEMORY_C, "Independent eligible memory.")?;
+        connection
+            .set_memory_typed_fields_json(
+                MEMORY_A,
+                Some(&format!(r#"{{"supersedes":"{MEMORY_B}"}}"#)),
+            )
+            .map_err(|error| error.to_string())?;
+        insert_link(
+            &connection,
+            "link_00000000000000000000000081",
+            MEMORY_A,
+            MEMORY_C,
+            true,
+            0.9,
+            0.9,
+        )?;
+        insert_link(
+            &connection,
+            "link_00000000000000000000000082",
+            MEMORY_B,
+            MEMORY_C,
+            true,
+            0.9,
+            0.9,
+        )?;
+        let options = super::ProjectionOptions::default();
+        let before = graph_result(super::build_memory_graph(&connection, &options))?;
+        assert!(before.graph.has_edge(MEMORY_A, MEMORY_B));
+        assert!(before.graph.has_edge(MEMORY_B, MEMORY_C));
+        hold_graph_memory(&connection, MEMORY_B)?;
+        let held = graph_result(super::build_memory_graph(&connection, &options))?;
+        assert_eq!(held.node_count, 2);
+        assert!(held.graph.has_edge(MEMORY_A, MEMORY_C));
+        assert!(!held.graph.has_edge(MEMORY_A, MEMORY_B));
+        assert!(!held.graph.has_edge(MEMORY_B, MEMORY_C));
+        let frontier = graph_result(super::build_memory_graph_for_frontier(
+            &connection,
+            &[MEMORY_A.to_owned()],
+            &super::FrontierProjectionOptions {
+                max_depth: 3,
+                max_edges: 10,
+                min_weight: None,
+                min_confidence: None,
+            },
+        ))?;
+        assert_eq!(frontier.node_count, 2);
+        assert!(!frontier.graph.has_edge(MEMORY_A, MEMORY_B));
+        assert_eq!(
+            connection
+                .list_all_memory_links(None)
+                .map_err(|error| error.to_string())?
+                .len(),
+            2,
+            "admission preserves the original links for review"
+        );
+        assert!(
+            connection
+                .update_feedback_quarantine_status(
+                    "fq_00000000000000000000000081",
+                    "released",
+                    Some("graph-reviewer"),
+                    None,
+                )
+                .map_err(|error| error.to_string())?
+        );
+        let released = graph_result(super::build_memory_graph(&connection, &options))?;
+        assert!(released.graph.has_edge(MEMORY_A, MEMORY_B));
+        assert!(released.graph.has_edge(MEMORY_B, MEMORY_C));
+        connection.close().map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn memory_link_snapshot_revalidates_pending_review_without_link_mutation() -> TestResult {
+        let connection = open_projection_db()?;
+        insert_link(
+            &connection,
+            "link_00000000000000000000000083",
+            MEMORY_A,
+            MEMORY_B,
+            true,
+            0.9,
+            0.9,
+        )?;
+        graph_result(super::refresh_graph_snapshot(
+            &connection,
+            WORKSPACE_ID,
+            &super::CentralityRefreshOptions::default(),
+        ))?;
+        assert!(
+            graph_result(super::inspect_memory_link_snapshot(
+                &connection,
+                WORKSPACE_ID
+            ))?
+            .validation
+            .is_usable()
+        );
+        hold_graph_memory(&connection, MEMORY_B)?;
+        let held = graph_result(super::inspect_memory_link_snapshot(
+            &connection,
+            WORKSPACE_ID,
+        ))?;
+        assert_eq!(
+            held.validation.result,
+            super::SnapshotValidationResult::Stale
+        );
+        assert_eq!(held.validation.current_generation, 0);
+        connection
+            .update_feedback_quarantine_status(
+                "fq_00000000000000000000000081",
+                "released",
+                Some("graph-reviewer"),
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+        assert!(
+            graph_result(super::inspect_memory_link_snapshot(
+                &connection,
+                WORKSPACE_ID
+            ))?
+            .validation
+            .is_usable()
+        );
+        connection
+            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_graph_review")
+            .map_err(|error| error.to_string())?;
+        assert!(
+            super::build_memory_graph(&connection, &super::ProjectionOptions::default()).is_err()
+        );
+        assert!(super::inspect_memory_link_snapshot(&connection, WORKSPACE_ID).is_err());
+        connection.close().map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "graph")]
     #[test]
     fn projection_derives_decision_supersedes_typed_edge() -> TestResult {
         let connection = open_empty_projection_db()?;
@@ -9108,9 +9523,14 @@ mod tests {
         ))?;
         assert_eq!(seed_workspaces, BTreeSet::from([WORKSPACE_ID.to_string()]));
 
+        let admitted = graph_result(super::active_memory_workspace_ids(
+            &connection,
+            Some(&workspace_filter),
+        ))?;
         let scoped_rows = graph_result(super::typed_memory_graph_rows(
             &connection,
             Some(&workspace_filter),
+            &admitted,
         ))?;
         assert_eq!(
             scoped_rows
@@ -11370,6 +11790,18 @@ mod tests {
         assert_eq!(json["artifact"]["mediaType"], "text/vnd.mermaid");
         assert_eq!(json["graph"]["edgeCount"], 2);
 
+        let other = graph_result(super::export_graph_snapshot(
+            &connection,
+            &super::GraphExportOptions {
+                workspace_id: OTHER_WORKSPACE_ID.to_owned(),
+                snapshot_id: Some("gsnap_0000000000000000000000001".to_owned()),
+                ..Default::default()
+            },
+        ))?;
+        assert_eq!(other.status, super::GraphExportStatus::NoSnapshot);
+        assert!(other.snapshot.is_none());
+        assert!(!other.diagram.contains("Source Memory"));
+
         connection.close().map_err(|error| error.to_string())
     }
 
@@ -13055,6 +13487,83 @@ mod tests {
         );
         assert_eq!(moved.validation.generation_delta, Some(0));
         connection.close().map_err(|error| error.to_string())
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn memory_link_snapshots_apply_workspace_ownership_before_link_limit() -> TestResult {
+        let connection = open_projection_db()?;
+        connection
+            .insert_workspace(
+                OTHER_WORKSPACE_ID,
+                &CreateWorkspaceInput {
+                    path: "/tmp/ee-other-graph".to_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        for id in [MEMORY_D, MEMORY_E] {
+            insert_memory_in_workspace_with_kind(
+                &connection,
+                OTHER_WORKSPACE_ID,
+                id,
+                "fact",
+                "Other graph",
+            )?;
+        }
+        // A-B sorts first in the store. It must neither consume the other
+        // workspace's one-link budget nor appear in its persisted topology.
+        insert_link(
+            &connection,
+            "link_00000000000000000000000158",
+            MEMORY_A,
+            MEMORY_B,
+            true,
+            1.0,
+            1.0,
+        )?;
+        insert_link(
+            &connection,
+            "link_00000000000000000000000159",
+            MEMORY_D,
+            MEMORY_E,
+            true,
+            1.0,
+            1.0,
+        )?;
+        let options = super::CentralityRefreshOptions {
+            link_limit: Some(1),
+            ..Default::default()
+        };
+        let refreshed = graph_result(super::refresh_graph_snapshot(
+            &connection,
+            OTHER_WORKSPACE_ID,
+            &options,
+        ))?;
+        let scored: BTreeSet<_> = refreshed
+            .centrality
+            .scores
+            .iter()
+            .map(|score| score.memory_id.as_str())
+            .collect();
+        assert_eq!(scored, BTreeSet::from([MEMORY_D, MEMORY_E]));
+        let stored = connection
+            .get_latest_graph_snapshot(OTHER_WORKSPACE_ID, GraphSnapshotType::MemoryLinks)
+            .map_err(|error| error.to_string())?
+            .ok_or("missing workspace snapshot")?;
+        assert!(!stored.metrics_json.contains(MEMORY_A));
+        connection
+            .execute_raw(&format!(
+                "UPDATE memory_links SET weight = 0 WHERE src_memory_id = '{MEMORY_A}'"
+            ))
+            .map_err(|error| error.to_string())?;
+        let inspected = graph_result(super::inspect_memory_link_snapshot(
+            &connection,
+            OTHER_WORKSPACE_ID,
+        ))?;
+        assert!(inspected.validation.is_usable());
+        assert_eq!(inspected.validation.current_generation, 1);
+        Ok(())
     }
 
     #[cfg(feature = "graph")]

@@ -1791,6 +1791,7 @@ impl CassImportGuidance {
 pub struct IntegrityDiagnosticsOptions {
     pub workspace_path: PathBuf,
     pub database_path: Option<PathBuf>,
+    /// Supply a known workspace ID, or an empty string to resolve the addressed workspace.
     pub workspace_id: String,
     pub sample_size: u32,
     pub create_canary: bool,
@@ -2003,19 +2004,40 @@ impl IntegrityDiagnosticsReport {
             format!("Database found at {}.", database_path.display()),
         ));
 
-        let connection = match DbConnection::open_file(&database_path) {
-            Ok(connection) => connection,
-            Err(error) => {
-                checks.push(IntegrityDiagnosticCheck::error(
-                    "database_open",
+        // Even a read-only engine open may initialize an empty store or touch
+        // its sidecars. Inspect the selected file before handing it to the
+        // engine, including when --database selects a non-workspace path.
+        let opened = if let Some((code, reason)) = unreadable_database_file(&database_path) {
+            Err((
+                format!("Database left unopened: {reason}."),
+                code.default_repair,
+            ))
+        } else {
+            let result = if options.create_canary && !options.dry_run {
+                DbConnection::open_file(&database_path)
+            } else {
+                DbConnection::open_file_read_only(&database_path)
+            };
+            result.map_err(|error| {
+                (
                     format!("Failed to open database: {error}"),
                     Some("ee doctor --json"),
+                )
+            })
+        };
+        let connection = match opened {
+            Ok(connection) => connection,
+            Err((message, repair)) => {
+                checks.push(IntegrityDiagnosticCheck::error(
+                    "database_open",
+                    message,
+                    repair,
                 ));
                 degraded.push(IntegrityDiagnosticDegradation {
                     code: "integrity_database_open_failed",
                     severity: "high",
                     message: "The database exists but could not be opened.".to_string(),
-                    repair: Some("ee doctor --json"),
+                    repair,
                 });
                 let canary = canary_for_open_failure(options);
                 return Self::finalize(
@@ -2118,6 +2140,69 @@ impl IntegrityDiagnosticsReport {
                 );
             }
         }
+
+        let resolved;
+        let options = if options.workspace_id.is_empty() {
+            // Resolve on the inspected connection, after schema checks. A
+            // shared --database must not silently sample a different workspace.
+            let binding = crate::core::workspace::addressed_workspace_row(
+                &connection,
+                &options.workspace_path,
+                &database_path,
+            )
+            .map_err(|error| error.message())
+            .and_then(|row| {
+                row.map(|workspace| workspace.id).ok_or_else(|| {
+                    "The selected database has no binding for this workspace.".to_owned()
+                })
+            });
+            let workspace_id = match binding {
+                Ok(id) => id,
+                Err(message) => {
+                    let repair =
+                        Some("Pass --workspace for a workspace registered in this database.");
+                    checks.push(IntegrityDiagnosticCheck::warning(
+                        "workspace_binding",
+                        message.clone(),
+                        repair,
+                    ));
+                    degraded.push(IntegrityDiagnosticDegradation {
+                        code: "integrity_workspace_unresolved",
+                        severity: "medium",
+                        message,
+                        repair,
+                    });
+                    let canary = if options.create_canary {
+                        IntegrityCanaryReport {
+                            requested: true,
+                            dry_run: options.dry_run,
+                            memory_id: INTEGRITY_CANARY_MEMORY_ID,
+                            status: IntegrityCanaryStatus::Skipped,
+                            message: "Canary skipped because its workspace could not be resolved."
+                                .to_owned(),
+                            repair,
+                        }
+                    } else {
+                        IntegrityCanaryReport::not_requested()
+                    };
+                    return Self::finalize(
+                        options,
+                        database_path,
+                        checks,
+                        provenance_sample,
+                        canary,
+                        degraded,
+                    );
+                }
+            };
+            resolved = IntegrityDiagnosticsOptions {
+                workspace_id,
+                ..options.clone()
+            };
+            &resolved
+        } else {
+            options
+        };
 
         match connection
             .inspect_sampled_memory_provenance(&options.workspace_id, options.sample_size)
@@ -2348,18 +2433,28 @@ fn maybe_create_canary(
         return IntegrityCanaryReport::not_requested();
     }
 
-    if options.dry_run {
-        return IntegrityCanaryReport {
+    match connection.get_memory(INTEGRITY_CANARY_MEMORY_ID) {
+        Ok(Some(memory)) if memory.workspace_id != options.workspace_id => IntegrityCanaryReport {
+            requested: true,
+            dry_run: options.dry_run,
+            memory_id: INTEGRITY_CANARY_MEMORY_ID,
+            status: IntegrityCanaryStatus::Failed,
+            message: "The store's existing integrity canary belongs to another workspace."
+                .to_owned(),
+            repair: None,
+        },
+        Ok(existing) if options.dry_run => IntegrityCanaryReport {
             requested: true,
             dry_run: true,
             memory_id: INTEGRITY_CANARY_MEMORY_ID,
             status: IntegrityCanaryStatus::DryRun,
-            message: "Would create the integrity canary memory.".to_string(),
+            message: if existing.is_some() {
+                "Integrity canary memory already exists.".to_string()
+            } else {
+                "Would create the integrity canary memory.".to_string()
+            },
             repair: None,
-        };
-    }
-
-    match connection.get_memory(INTEGRITY_CANARY_MEMORY_ID) {
+        },
         Ok(Some(_)) => IntegrityCanaryReport {
             requested: true,
             dry_run: false,
@@ -2371,7 +2466,7 @@ fn maybe_create_canary(
         Ok(None) => insert_canary_memory(connection, &options.workspace_id),
         Err(error) => IntegrityCanaryReport {
             requested: true,
-            dry_run: false,
+            dry_run: options.dry_run,
             memory_id: INTEGRITY_CANARY_MEMORY_ID,
             status: IntegrityCanaryStatus::Failed,
             message: format!("Could not check for existing canary memory: {error}"),
@@ -2887,30 +2982,37 @@ fn check_workspace(workspace_path: Option<&Path>) -> CheckResult {
     let config_path = workspace_path.join(".ee").join("config.toml");
     match crate::config::read_workspace_config_contents(workspace_path) {
         Ok(Some(contents)) => {
-            // ONLY a syntax error, never a schema complaint. The fixer this
-            // reaches is `fix_workspace_config_malformed_toml`, whose op is
-            // `QuarantineByRename` -- moving a config aside because it holds
-            // one unrecognized key would be a destructive overreaction, and
-            // unknown keys already have their own surface (see
-            // `ConfigKeyPolicy` and tests/e2e_config_unknown_key.rs).
-            //
-            // `ConfigParseError`'s other variants -- UnknownKey, InvalidType,
-            // InvalidValue, PathExpansion -- all describe a file that PARSED
-            // and then failed schema validation. Matching them here would
-            // also make this check fire on fixtures that deliberately carry
-            // profile keys, which is how a narrow detector becomes a
-            // tree-wide snapshot change.
-            if let Err(crate::config::ConfigParseError::Toml { message }) =
-                crate::config::ConfigFile::parse(&contents)
-            {
-                return CheckResult::error(
-                    "workspace",
-                    format!(
-                        "Workspace config at {} is not valid TOML: {message}",
-                        config_path.display()
-                    ),
-                    error_codes::CONFIG_PARSE_ERROR,
-                );
+            use crate::config::{ConfigFile, ConfigParseError};
+            match ConfigFile::parse(&contents) {
+                Err(ConfigParseError::Toml { message }) => {
+                    return CheckResult::error(
+                        "workspace",
+                        format!(
+                            "Workspace config at {} is not valid TOML: {message}",
+                            config_path.display()
+                        ),
+                        error_codes::CONFIG_PARSE_ERROR,
+                    );
+                }
+                Err(
+                    ConfigParseError::InvalidType { key, .. }
+                    | ConfigParseError::InvalidValue { key, .. }
+                    | ConfigParseError::UnknownKey { key, .. },
+                ) => {
+                    // An unknown key or rejected value may be private. Only the
+                    // recognized section name belongs in the diagnostic.
+                    if let Some(section) = crate::config::file::policy_section(&key) {
+                        return CheckResult::error(
+                            "workspace",
+                            format!(
+                                "Workspace config at {} has an invalid setting in [{section}]. Review this section and validate the corrected file with ee config show.",
+                                config_path.display()
+                            ),
+                            error_codes::CONFIG_INVALID_VALUE,
+                        );
+                    }
+                }
+                _ => {}
             }
         }
         Ok(None) => {}
@@ -3288,10 +3390,13 @@ fn empty_database_message(workspace_path: &Path, database_path: &Path) -> String
 /// A missing database is not reported here; its own checks handle it. Damage
 /// the header cannot show is left to the normal open path.
 pub(crate) fn database_unreadable(workspace_path: &Path) -> Option<(ErrorCode, String)> {
+    unreadable_database_file(&workspace_path.join(".ee").join("ee.db"))
+}
+
+fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)> {
     use std::io::Read as _;
 
-    let database_path = workspace_path.join(".ee").join("ee.db");
-    let metadata = std::fs::metadata(&database_path).ok()?;
+    let metadata = std::fs::metadata(database_path).ok()?;
     if !metadata.is_file() {
         return None;
     }
@@ -3309,7 +3414,7 @@ pub(crate) fn database_unreadable(workspace_path: &Path) -> Option<(ErrorCode, S
         ));
     }
     let mut header = [0_u8; 100];
-    std::fs::File::open(&database_path)
+    std::fs::File::open(database_path)
         .and_then(|mut file| file.read_exact(&mut header))
         .ok()?;
     if &header[..16] != b"SQLite format 3\0" {
@@ -4328,7 +4433,9 @@ fn graph_numa_pin_check_from_result(result: &NumaPinResult) -> CheckResult {
             format_static_codes(&result.degraded_codes)
         ),
         error_code: None,
-        repair: Some("Inspect `ee status --json` graph.numaPin and graph NUMA env/config."),
+        repair: Some(
+            "No platform pins graph snapshots yet; run `EE_GRAPH_NUMA_PIN_DISABLE=1 ee doctor --json` to see this check as disabled.",
+        ),
         tier: CheckTier::Core,
     }
 }
@@ -4772,7 +4879,7 @@ pub const DEPENDENCY_CONTRACT_ENTRIES: &[DependencyContractEntry] = &[
         enabled_by_default: true,
         source: DependencySource {
             kind: "registry",
-            version: "0.3.0",
+            version: "0.4.1",
             path: "https://crates.io/crates/fnx-algorithms",
         },
         default_feature_profile: DependencyFeatureProfile {
@@ -5251,6 +5358,54 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn rejected_policy_config_requires_review_without_disclosing_values() -> TestResult {
+        use crate::core::doctor_fixers::{FixMode, fix_mode_for_check, unresolved_core_checks};
+
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let ee = temp.path().join(".ee");
+        std::fs::create_dir(&ee).map_err(|error| error.to_string())?;
+        let path = ee.join("config.toml");
+        for (section, contents) in [
+            (
+                "privacy",
+                "[privacy]\nprimer_keyword_gate = 'private-literal'",
+            ),
+            (
+                "policy",
+                "[policy.secret_detector]\nallow_regex = ['private-literal[']",
+            ),
+            ("redaction", "[redaction]\nprivate-literal = true"),
+            ("memory", "memory = 'private-literal'"),
+        ] {
+            std::fs::write(&path, contents).map_err(|error| error.to_string())?;
+            let check = check_workspace(Some(temp.path()));
+            ensure(
+                check.error_code,
+                Some(error_codes::CONFIG_INVALID_VALUE),
+                "rejected policy diagnosis",
+            )?;
+            ensure(check.severity, CheckSeverity::Error, "policy severity")?;
+            ensure(
+                check.message.contains(&format!("[{section}]"))
+                    && !check.message.contains("private-literal"),
+                true,
+                "diagnostic identifies only the public section",
+            )?;
+            ensure(
+                fix_mode_for_check(check.error_code.map(|code| code.id), check.name, false),
+                (FixMode::AutoGuidance, Some("policy_safety_inconsistent")),
+                "a schema mismatch may only record guidance",
+            )?;
+            ensure(
+                unresolved_core_checks(&[check]).len(),
+                1,
+                "rejected policy remains unresolved",
+            )?;
+        }
+        Ok(())
+    }
+
     /// NEGATIVE CONTROL for the detector above: it must be keyed on the PARSE
     /// outcome, not on the file's presence. A valid config has to stay
     /// silent, or the check would red every workspace that has one.
@@ -5268,8 +5423,8 @@ mod tests {
         Ok(())
     }
 
-    /// THIRD CONTROL, and the one that pins the narrowing: a config that
-    /// PARSES but fails schema validation must NOT be reported here.
+    /// THIRD CONTROL, and the one that pins the narrowing: an unknown
+    /// non-policy key must not be reported as a TOML syntax failure.
     ///
     /// `ConfigFile::parse` rejects unknown keys as well as bad syntax. If this
     /// check matched every Err, an unrecognized key would dispatch
@@ -5277,7 +5432,7 @@ mod tests {
     /// -- destroying a readable config over a typo. It would also fire on
     /// fixtures that legitimately carry profile keys, turning a narrow
     /// detector into a tree-wide snapshot change. Only
-    /// `ConfigParseError::Toml` may reach the error arm.
+    /// `ConfigParseError::Toml` may authorize quarantine.
     #[test]
     fn unknown_config_key_is_not_a_malformed_toml_finding_bd_bigu7() -> TestResult {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
@@ -7494,12 +7649,22 @@ mod tests {
                 },
             )
             .map_err(|error| error.to_string())?;
+        let alternate_path = temp.path().join("other");
+        connection
+            .insert_workspace(
+                "wsp_98765432109876543210987654",
+                &crate::db::CreateWorkspaceInput {
+                    path: alternate_path.to_string_lossy().into_owned(),
+                    name: Some("other".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
         connection.close().map_err(|error| error.to_string())?;
 
         let options = IntegrityDiagnosticsOptions {
             workspace_path: temp.path().to_path_buf(),
             database_path: Some(database_path.clone()),
-            workspace_id: TEST_WORKSPACE_ID.to_string(),
+            workspace_id: String::new(),
             sample_size: 8,
             create_canary: true,
             dry_run: false,
@@ -7514,11 +7679,36 @@ mod tests {
 
         let second = IntegrityDiagnosticsReport::gather(&options);
         ensure(
+            first.workspace_id.as_str(),
+            TEST_WORKSPACE_ID,
+            "resolved canary owner",
+        )?;
+        ensure(
+            second
+                .provenance_sample
+                .as_ref()
+                .map(|sample| sample.checked_count),
+            Some(1),
+            "second run samples the canary in the addressed workspace",
+        )?;
+        ensure(
             second.canary.status,
             IntegrityCanaryStatus::AlreadyExists,
             "second run is idempotent",
         )?;
 
+        for dry_run in [true, false] {
+            let other = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
+                workspace_path: alternate_path.clone(),
+                dry_run,
+                ..options.clone()
+            });
+            ensure(
+                other.canary.status,
+                IntegrityCanaryStatus::Failed,
+                "a foreign canary cannot verify this workspace",
+            )?;
+        }
         let connection = crate::db::DbConnection::open_file(&database_path)
             .map_err(|error| error.to_string())?;
         let memory = connection
@@ -7533,10 +7723,55 @@ mod tests {
     }
 
     #[test]
+    fn integrity_diagnostics_preserve_damaged_custom_databases_before_open() -> TestResult {
+        for bytes in [&b""[..], &b"SQLite format 3"[..], &[0xa5; 100][..]] {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let path = temp.path().join("recovery.db");
+            std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+            for (create_canary, dry_run) in [(false, false), (true, true), (true, false)] {
+                let report = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
+                    workspace_path: temp.path().to_path_buf(),
+                    database_path: Some(path.clone()),
+                    workspace_id: TEST_WORKSPACE_ID.to_owned(),
+                    sample_size: 8,
+                    create_canary,
+                    dry_run,
+                });
+                ensure(
+                    report.status,
+                    IntegrityDiagnosticsStatus::Failed,
+                    "damaged store",
+                )?;
+                ensure(
+                    report.provenance_sample.is_none(),
+                    true,
+                    "damaged database is never sampled",
+                )?;
+                ensure(
+                    std::fs::read(&path).map_err(|error| error.to_string())?,
+                    bytes.to_vec(),
+                    "original database bytes",
+                )?;
+                ensure(
+                    std::fs::read_dir(temp.path())
+                        .map_err(|error| error.to_string())?
+                        .count(),
+                    1,
+                    "no sidecar created",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn integrity_diagnostics_unmigrated_database_skips_canary() -> TestResult {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let database_path = temp.path().join("ee.db");
         let connection = crate::db::DbConnection::open_file(&database_path)
+            .map_err(|error| error.to_string())?;
+        connection
+            .execute_raw("CREATE TABLE unmigrated_fixture (id INTEGER PRIMARY KEY)")
             .map_err(|error| error.to_string())?;
         connection.close().map_err(|error| error.to_string())?;
 
@@ -7674,7 +7909,7 @@ mod tests {
         let report = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
             workspace_path: temp.path().to_path_buf(),
             database_path: Some(database_path),
-            workspace_id: TEST_WORKSPACE_ID.to_string(),
+            workspace_id: String::new(),
             sample_size: 8,
             create_canary: false,
             dry_run: false,
@@ -7684,6 +7919,32 @@ mod tests {
             report.status != IntegrityDiagnosticsStatus::Ok,
             true,
             "reference issues must not report an ok integrity status",
+        )?;
+        ensure(
+            report
+                .provenance_sample
+                .as_ref()
+                .map(|sample| sample.checked_count),
+            Some(1),
+            "the shared store samples only the addressed workspace",
+        )?;
+        let unmatched = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
+            workspace_path: temp.path().join("unregistered"),
+            database_path: Some(temp.path().join("ee.db")),
+            workspace_id: String::new(),
+            sample_size: 8,
+            create_canary: true,
+            dry_run: false,
+        });
+        ensure(
+            unmatched.provenance_sample.is_none(),
+            true,
+            "no unscoped sample",
+        )?;
+        ensure(
+            unmatched.canary.status,
+            IntegrityCanaryStatus::Skipped,
+            "no unscoped write",
         )?;
         let reference_check = report
             .checks

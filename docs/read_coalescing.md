@@ -40,10 +40,58 @@ at the same instant — do **not** share a group and each runs its own
 computation. This is intentional for v1: it needs no shared state, no liveness
 protocol, and cannot serve a stale cross-process result.
 
-The currently wired surface is graph feature enrichment
-(`graph_feature_enrichment`). The single-flight posture for every configured
-surface is reported, redaction-safe, under `ee status --json` and
+Three surfaces are wired: graph feature enrichment (`graph_feature_enrichment`),
+daemon search (`search`) and daemon pack retrieval (`context`); the daemon ones
+are described below. The single-flight posture for every surface is reported,
+redaction-safe, under `ee status --json` and
 `ee doctor --json` at `data.singleFlight` (and folded into `ee swarm brief`).
+Those commands report their own process. The daemon's counts are in its
+`ee.daemon.telemetry` response.
+
+## Daemon search (opt-in)
+
+`ee daemon` serves each connection on its own worker, so agents running
+`ee search --use-daemon`, `ee context --use-daemon` or `ee pack --use-daemon`
+at the same moment reach the same process. With `EE_DAEMON_SEARCH_SINGLEFLIGHT=on` in the
+daemon's environment, identical concurrent `ee.daemon.search` requests run one
+search, and identical concurrent `ee.daemon.pack_search` requests run one pack
+retrieval (bd-d67os.9). It is off by default.
+
+- **The key** holds the exact query and every search option, the workspace
+  store's generation, the user-global store's generation when the read may use
+  it, the published index generation and the merged config. It also binds each
+  store's complete feedback ledger, pending review-hold metadata, and the
+  calibration bytes used by retrieval. Inserts, same-count edits, application
+  markers, quarantine retargeting or review, and same-size calibration-file
+  replacements distinguish requests even when no generation advances. These
+  witnesses use the same identity rules as pack handoffs and short pinned
+  database snapshots, released before waiting for a leader. A search key adds
+  the kind and typed field filters. A pack retrieval key adds whether a cached
+  local model is required and which model is loaded. Missing or unreadable
+  authority disables coalescing for that request; canonical retrieval still runs.
+- **Audit.** The shared search runs without its retrieval audit, and every
+  request then records its own. N coalesced requests leave N
+  `search.executed` rows, as N uncoalesced ones do. Pack retrieval writes
+  nothing in the daemon; each client records its own pack.
+- **Not coalesced:** `ee.daemon.context`, which assembles and stores a whole
+  pack, and the swarm brief. `ee serve` answers one connection at a time and
+  runs the brief as a command, so no process ever computes two briefs at
+  once.
+
+A default-time follower evaluates validity windows at the leader's search
+instant, slightly before its own arrival. This difference remains bounded by
+the leader's run time. Explicit `as_of` requests carry their reference time in
+the key. Pack clients also revalidate source and calibration witnesses before
+using a handoff, so a change after the daemon captured its key can still force
+fresh local retrieval. Pending quarantine holds participate in that identity:
+a new hold cannot reuse an earlier candidate pool, and removing a hold triggers
+fresh selection instead of retaining a pool that omitted the held memory.
+Review identity covers every workspace in the addressed database: globally
+visible memories may be owned by a workspace other than the one making the
+request. Only hold IDs, owning workspace, target types and target IDs enter the
+hash; review reasons, source identities and quarantined payloads are never read
+for it. These admission checks leave indexed-content generations and index jobs
+unchanged.
 
 ## Agent UX
 
@@ -54,10 +102,12 @@ What an agent can rely on today:
   one computation and all callers get a byte-identical result.
 - **Separate commands are independent.** Running `ee search '<q>'` in two shells
   does not coalesce across the two processes. If you want the savings, batch the
-  work inside one invocation rather than spawning N identical processes.
-- **Writes are safe.** A coalesced read can never return data from before a
-  write you just made in the same workspace: the generation in the key changes,
-  so post-write reads re-run.
+  work inside one invocation, or send both searches through a daemon running
+  with `EE_DAEMON_SEARCH_SINGLEFLIGHT=on` (`ee search --use-daemon`).
+- **Changed inputs run independently.** Source/index generation changes and
+  complete feedback/calibration and pending-review witnesses distinguish
+  post-write requests from earlier in-flight work. The key carries hashes,
+  never raw feedback reasons, quarantine payloads or calibration rows.
 - **Observe it.** The hidden e2e harness exercises the live coalescer with the
   real binary:
 

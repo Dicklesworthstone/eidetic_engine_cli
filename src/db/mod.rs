@@ -45,16 +45,20 @@ use crate::models::{
 };
 use crate::models::{MemorySeal, validate_attestation_seal_fields};
 
+mod conflict_candidates;
 mod evidence_admission_counts;
 mod evidence_lifecycle;
 mod evidence_reader_projection;
+mod memory_seal_authority;
 mod memory_temporal;
 pub mod migrate;
 pub mod read_pool;
+mod search_index_job_posture;
 pub mod shard;
 
 pub(crate) use evidence_lifecycle::{CassEvidenceWithdrawal, CassEvidenceWithdrawalError};
 pub use evidence_reader_projection::EvidenceReaderProjection;
+pub(crate) use search_index_job_posture::SearchIndexJobPosture;
 
 pub const SUBSYSTEM: &str = "db";
 pub const MIGRATION_TABLE_NAME: &str = "ee_schema_migrations";
@@ -1504,7 +1508,7 @@ impl DbConnection {
     }
 
     #[cfg(test)]
-    fn write_owner_depth_for_test(&self) -> usize {
+    pub(crate) fn write_owner_depth_for_test(&self) -> usize {
         FILE_WRITE_OWNER_DEPTHS.with(|depths| {
             depths
                 .borrow()
@@ -1939,7 +1943,7 @@ impl DbConnection {
     pub fn list_user_tables(&self) -> Result<Vec<String>> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name ASC",
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name ASC",
             &[],
         )?;
 
@@ -11159,15 +11163,10 @@ CREATE INDEX idx_memories_workspace_content_simhash
 /// `V124_SOURCE_WRITE_STATS` (bd-1n0np.8.5). Compiled migrations must stay
 /// contiguous, so this repair could not take 125 and leave 124 free, which made
 /// three reserved slots consumed by unrelated work (122, 123, 124). bd-zs76e
-/// owned the renumbering and is now closed: the manifest allocates that work
-/// version 135 as `V135_SOURCE_WRITE_STATS`, so nothing is double-booked.
-///
-/// Still PLANNED, not shipped: allocation 135 has `"status": "planned"` and
-/// `"tables": ["source_write_stats"]`, and shipped migrations currently reach
-/// 132. The `source_write_stats` table therefore does not exist, which is why
-/// the write-immune evaluator in core/write_owner.rs has no production
-/// observation feed -- see bd-1n0np.8.13. Do not read this note as evidence
-/// that the table ships.
+/// owned the renumbering and is now closed. The manifest retains version 138
+/// as a `not_stored` documentary reservation. That work shipped an in-memory
+/// observation feed without a `source_write_stats` table; the reservation is
+/// not a compiled migration or evidence that the table ships.
 pub const V124_TIMESTAMP_SPELLING_REPAIR: Migration = Migration::new(
     124,
     "timestamp_spelling_repair",
@@ -12181,6 +12180,133 @@ END;
     "blake3:v133_memory_code_anchor_sources_2026_10_23",
 );
 
+/// Admits the `json_value_compare` sentinel kind (GH #90) by widening the
+/// `sentinel_kind` CHECK on `memory_sentinel_specs`. SQLite cannot alter a
+/// CHECK in place, so both sentinel tables are rebuilt exactly as V096 did:
+/// `memory_sentinel_results.spec_hash` references the specs table, and a bare
+/// RENAME would drag the child's foreign key along to the retired copy. Every
+/// row is copied unchanged, so stored hashes, polarity, the polarity-aware
+/// uniqueness key and all five indexes survive; the retired copies are dropped
+/// so the table set is unchanged.
+pub const V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE: Migration = Migration::new(
+    134,
+    "memory_sentinel_json_value_compare",
+    r#"
+DROP INDEX IF EXISTS idx_memory_sentinel_specs_memory;
+DROP INDEX IF EXISTS idx_memory_sentinel_specs_safety;
+DROP INDEX IF EXISTS idx_memory_sentinel_specs_polarity;
+DROP INDEX IF EXISTS idx_memory_sentinel_results_spec_checked;
+DROP INDEX IF EXISTS idx_memory_sentinel_results_status;
+
+ALTER TABLE memory_sentinel_results RENAME TO memory_sentinel_results_v096;
+ALTER TABLE memory_sentinel_specs RENAME TO memory_sentinel_specs_v096;
+
+CREATE TABLE memory_sentinel_specs (
+    spec_hash TEXT PRIMARY KEY CHECK (
+        length(spec_hash) = 71 AND substr(spec_hash, 1, 7) = 'blake3:'
+    ),
+    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    sentinel_kind TEXT NOT NULL CHECK (sentinel_kind IN (
+        'path_exists',
+        'file_hash_or_marker',
+        'json_schema_contains_field',
+        'config_key_exists',
+        'env_var_registered',
+        'degraded_code_fixture_exists',
+        'dependency_capability_present',
+        'command_help_contains_flag',
+        'json_value_compare'
+    )),
+    polarity TEXT NOT NULL DEFAULT 'gate' CHECK (polarity IN ('gate', 'revive')),
+    target TEXT NOT NULL CHECK (length(trim(target)) > 0),
+    expected_predicate TEXT NOT NULL CHECK (length(trim(expected_predicate)) > 0),
+    safety_class TEXT NOT NULL CHECK (safety_class IN (
+        'pure_predicate',
+        'allowlisted_introspection'
+    )),
+    provenance TEXT NOT NULL CHECK (length(trim(provenance)) > 0),
+    stale_threshold_seconds INTEGER CHECK (
+        stale_threshold_seconds IS NULL OR stale_threshold_seconds > 0
+    ),
+    created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+    updated_at TEXT NOT NULL CHECK (length(trim(updated_at)) > 0),
+    UNIQUE (memory_id, sentinel_kind, target, expected_predicate, polarity)
+);
+
+INSERT INTO memory_sentinel_specs (
+    spec_hash, memory_id, sentinel_kind, polarity, target, expected_predicate,
+    safety_class, provenance, stale_threshold_seconds, created_at, updated_at
+)
+SELECT
+    spec_hash, memory_id, sentinel_kind, polarity, target, expected_predicate,
+    safety_class, provenance, stale_threshold_seconds, created_at, updated_at
+FROM memory_sentinel_specs_v096;
+
+CREATE TABLE memory_sentinel_results (
+    result_hash TEXT PRIMARY KEY CHECK (
+        length(result_hash) = 71 AND substr(result_hash, 1, 7) = 'blake3:'
+    ),
+    spec_hash TEXT NOT NULL REFERENCES memory_sentinel_specs(spec_hash) ON DELETE CASCADE,
+    status TEXT NOT NULL CHECK (status IN ('pass', 'fail', 'unknown', 'degraded')),
+    checked_at TEXT NOT NULL CHECK (length(trim(checked_at)) > 0),
+    evidence_summary TEXT NOT NULL CHECK (length(trim(evidence_summary)) > 0),
+    stale_threshold_seconds INTEGER CHECK (
+        stale_threshold_seconds IS NULL OR stale_threshold_seconds > 0
+    ),
+    created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0)
+);
+
+INSERT INTO memory_sentinel_results (
+    result_hash, spec_hash, status, checked_at, evidence_summary,
+    stale_threshold_seconds, created_at
+)
+SELECT
+    result_hash, spec_hash, status, checked_at, evidence_summary,
+    stale_threshold_seconds, created_at
+FROM memory_sentinel_results_v096;
+
+DROP TABLE memory_sentinel_results_v096;
+DROP TABLE memory_sentinel_specs_v096;
+
+CREATE INDEX idx_memory_sentinel_specs_memory
+    ON memory_sentinel_specs(memory_id, sentinel_kind);
+CREATE INDEX idx_memory_sentinel_specs_safety
+    ON memory_sentinel_specs(safety_class, sentinel_kind);
+CREATE INDEX idx_memory_sentinel_specs_polarity
+    ON memory_sentinel_specs(polarity, memory_id);
+CREATE INDEX idx_memory_sentinel_results_spec_checked
+    ON memory_sentinel_results(spec_hash, checked_at);
+CREATE INDEX idx_memory_sentinel_results_status
+    ON memory_sentinel_results(status, checked_at);
+"#,
+    "blake3:v134_memory_sentinel_json_value_compare_2026_11_27",
+);
+
+/// Workspace-owned recorder associations are independent of immutable event chains.
+pub const V135_RECORDER_LINKS: Migration = Migration::new(
+    135,
+    "recorder_links",
+    r#"
+CREATE TABLE recorder_links (
+    link_id TEXT NOT NULL PRIMARY KEY CHECK (length(trim(link_id)) > 0),
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE CHECK (length(trim(workspace_id)) > 0),
+    run_id TEXT NOT NULL REFERENCES recorder_runs(run_id) ON DELETE CASCADE CHECK (length(trim(run_id)) > 0),
+    link_type TEXT NOT NULL CHECK (link_type IN (
+        'context_pack', 'preflight_run', 'outcome', 'tripwire', 'task_episode'
+    )),
+    artifact_id TEXT NOT NULL CHECK (length(trim(artifact_id)) > 0),
+    metadata TEXT CHECK (metadata IS NULL OR json_valid(metadata)),
+    created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+    UNIQUE (workspace_id, run_id, link_type, artifact_id)
+);
+CREATE INDEX idx_recorder_links_workspace_created
+    ON recorder_links(workspace_id, created_at, link_id);
+CREATE INDEX idx_recorder_links_artifact
+    ON recorder_links(workspace_id, link_type, artifact_id, created_at, link_id);
+"#,
+    "blake3:v135_recorder_links_2026_11_30",
+);
+
 /// All migrations in version order.
 pub const MIGRATIONS: &[Migration] = &[
     V001_INIT_SCHEMA,
@@ -12316,6 +12442,8 @@ pub const MIGRATIONS: &[Migration] = &[
     V131_EVIDENCE_ADMISSION_COUNTS,
     V132_PACK_RULE_FAILURE_SECTIONS,
     V133_MEMORY_CODE_ANCHOR_SOURCES,
+    V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE,
+    V135_RECORDER_LINKS,
 ];
 
 fn compiled_migration(version: u32) -> Option<&'static Migration> {
@@ -12371,6 +12499,7 @@ fn migration_requires_foreign_key_relaxation(migration: &Migration) -> bool {
         V102_RETRIEVAL_AFFINITY_PROJECTION.version(),
         V103_SUGGEST_LINK_CANDIDATE_TYPES.version(),
         V121_EVIDENCE_FEEDBACK_TARGETS.version(),
+        V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE.version(),
     ]
     .contains(&migration.version())
 }
@@ -12432,7 +12561,8 @@ impl DbConnection {
                 || migration.version == V093_PACK_ITEM_PEER_HUMAN_ATTESTED_TRUST.version
                 || migration.version == V096_MEMORY_SENTINEL_POLARITY.version
                 || migration.version == V121_EVIDENCE_FEEDBACK_TARGETS.version
-                || migration.version == V132_PACK_RULE_FAILURE_SECTIONS.version;
+                || migration.version == V132_PACK_RULE_FAILURE_SECTIONS.version
+                || migration.version == V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE.version;
             let outcome =
                 if rebuilds_existing_table && matches!(&self.location, DatabaseLocation::File(_)) {
                     self.apply_file_schema_rebuild_migration(migration, &now)?
@@ -13162,6 +13292,26 @@ impl DbConnection {
         rows.first()
             .map(|row| required_u64(row, 0, DbOperation::Query, "workspace_generation"))
             .transpose()
+    }
+
+    /// The sum of every workspace's generation in this store.
+    ///
+    /// The generation triggers only ever increment, so this moves on every
+    /// source write to any workspace in the store without having to resolve
+    /// which workspace id a store bound. The daemon keys coalesced searches on
+    /// it (bd-d67os.9), so a write always starts a fresh search. It can fall
+    /// only when a workspace row is deleted, which cascades its generation row
+    /// away.
+    pub fn total_workspace_generation(&self) -> Result<u64> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT generation FROM workspace_generations",
+            &[],
+        )?;
+        rows.iter().try_fold(0_u64, |total, row| {
+            required_u64(row, 0, DbOperation::Query, "workspace_generation")
+                .map(|generation| total.saturating_add(generation))
+        })
     }
 }
 
@@ -15463,6 +15613,14 @@ const INDEX_EVIDENCE_ROWID_COLUMN: usize = 4;
 /// secondary-index sort or whole-table scans that made paging quadratic.
 const INDEX_EVIDENCE_HYDRATION_SQL: &str = "SELECT e.id, e.workspace_id, e.session_id, e.memory_id, e.cass_span_id, e.span_kind, e.start_line, e.end_line, e.start_byte, e.end_byte, e.role, e.excerpt, e.content_hash, e.metadata_json, e.producer_kind, e.screening_version, e.secret_redaction_status, e.redaction_classes_json, e.instruction_risk, e.search_eligibility, e.pack_eligibility, e.canonical_provenance_revision, e.canonical_excerpt_hash, e.security_policy_epoch, e.upstream_ref_hash, e.created_at, e.updated_at, e.rowid FROM evidence_spans e WHERE e.rowid >= ?1 AND e.rowid <= ?2 ORDER BY e.rowid ASC LIMIT ?3";
 const INDEX_EVIDENCE_HYDRATED_ROWID_COLUMN: usize = 27;
+
+pub(crate) const CASS_BACKUP_CHUNK_ROWS: usize = 128;
+
+#[derive(Debug)]
+pub(crate) struct BackupEvidenceKey {
+    pub(crate) id: String,
+    rowid: i64,
+}
 
 /// One index-order page read by `read_index_evidence_page`.
 struct IndexEvidencePage {
@@ -18252,6 +18410,82 @@ impl DbConnection {
         self.evidence_spans_from_rows(&rows)
     }
 
+    /// Discover the workspace's archive order without sorting transcript bodies.
+    /// Rowids are transient addresses, consumed in the caller's source snapshot.
+    pub(crate) fn list_evidence_keys_for_backup(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<BackupEvidenceKey>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT id, rowid FROM evidence_spans WHERE workspace_id = ?1 ORDER BY session_id ASC, start_line ASC, end_line ASC, id ASC",
+            &[Value::Text(workspace_id.to_owned())],
+        )?;
+        rows.iter()
+            .map(|row| {
+                Ok(BackupEvidenceKey {
+                    id: required_text(row, 0, DbOperation::Query, "id")?.to_owned(),
+                    rowid: required_i64(row, 1, DbOperation::Query, "rowid")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Hydrate one archive chunk. Consecutive physical rows share a range seek,
+    /// even when their transcript order differs. Never read bodies in gaps:
+    /// they can belong to another workspace. Admission evaluates raw rows via
+    /// the ordinary uncached reader and egress checks.
+    pub(crate) fn read_evidence_chunk_for_backup(
+        &self,
+        workspace_id: &str,
+        keys: &[BackupEvidenceKey],
+    ) -> Result<Vec<StoredEvidenceSpan>> {
+        let mismatch = || DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "Backup evidence chunk disagrees with source discovery".to_owned(),
+        };
+        if keys.len() > CASS_BACKUP_CHUNK_ROWS {
+            return Err(mismatch());
+        }
+        let mut physical: Vec<_> = keys.iter().enumerate().collect();
+        physical.sort_unstable_by_key(|(_, key)| key.rowid);
+        let mut ordered = Vec::with_capacity(keys.len());
+        let cx = asupersync::Cx::current();
+        for run in physical.chunk_by(|(_, a), (_, b)| a.rowid.checked_add(1) == Some(b.rowid)) {
+            checkpoint_retry_cx(DbOperation::Query, cx.as_ref())?;
+            let (_, first) = run.first().ok_or_else(mismatch)?;
+            let (_, last) = run.last().ok_or_else(mismatch)?;
+            let limit = i64::try_from(run.len()).map_err(|_| mismatch())? + 1;
+            let rows = self.query_for(
+                DbOperation::Query,
+                INDEX_EVIDENCE_HYDRATION_SQL,
+                &[
+                    Value::BigInt(first.rowid),
+                    Value::BigInt(last.rowid),
+                    Value::BigInt(limit),
+                ],
+            )?;
+            if rows.len() != run.len() {
+                return Err(mismatch());
+            }
+            for ((position, key), row) in run.iter().zip(&rows) {
+                let span = stored_evidence_span_from_row(row)?;
+                let rowid = required_i64(
+                    row,
+                    INDEX_EVIDENCE_HYDRATED_ROWID_COLUMN,
+                    DbOperation::Query,
+                    "rowid",
+                )?;
+                if rowid != key.rowid || span.id != key.id || span.workspace_id != workspace_id {
+                    return Err(mismatch());
+                }
+                ordered.push((*position, span));
+            }
+        }
+        ordered.sort_unstable_by_key(|(position, _)| *position);
+        Ok(ordered.into_iter().map(|(_, span)| span).collect())
+    }
+
     /// List evidence spans for a workspace in deterministic transcript order.
     pub fn list_evidence_spans_for_workspace(
         &self,
@@ -20849,6 +21083,14 @@ pub struct CreateFeedbackQuarantineInput {
     pub raw_event_hash: String,
 }
 
+/// Rows read in a single snapshot for one memory's outcome trace.
+#[derive(Debug)]
+pub(crate) struct MemoryOutcomeTraceRows {
+    pub(crate) events: Vec<StoredFeedbackEvent>,
+    pub(crate) audits: Vec<StoredAuditEntry>,
+    pub(crate) quarantine: Vec<StoredFeedbackQuarantine>,
+}
+
 /// A stored feedback_quarantine row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -20872,6 +21114,42 @@ pub struct StoredFeedbackQuarantine {
     pub reviewed_at: Option<String>,
     pub reviewed_by: Option<String>,
     pub released_feedback_event_id: Option<String>,
+}
+
+pub(crate) const WRITE_IMMUNE_QUARANTINE_HASH_PREFIX: &str = "blake3:write-immune-v1:";
+
+impl StoredFeedbackQuarantine {
+    /// A write-immune row holds a memory for review; it is not an observed
+    /// harmful outcome. Recognition also covers partially damaged payloads so
+    /// neither review nor source admission can reinterpret a hold as feedback.
+    pub(crate) fn is_write_immune_hold(&self) -> bool {
+        is_write_immune_quarantine_payload(
+            &self.raw_event_hash,
+            &self.reason,
+            self.proposed_event_id.as_deref(),
+            &self.source_type,
+            self.evidence_json.as_deref(),
+        )
+    }
+}
+
+fn is_write_immune_quarantine_payload(
+    raw_event_hash: &str,
+    reason: &str,
+    proposed_event_id: Option<&str>,
+    source_type: &str,
+    evidence_json: Option<&str>,
+) -> bool {
+    raw_event_hash.starts_with(WRITE_IMMUNE_QUARANTINE_HASH_PREFIX)
+        || reason.starts_with("write-immune advisory quarantine:")
+        || (proposed_event_id.is_none()
+            && source_type == "automated_check"
+            && evidence_json.is_some_and(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw).is_ok_and(|evidence| {
+                    evidence.get("schema").and_then(serde_json::Value::as_str)
+                        == Some("ee.write_immune.quarantine_decision.v1")
+                })
+            }))
 }
 
 /// Harmful feedback counts grouped by source for status reporting.
@@ -24277,6 +24555,54 @@ impl DbConnection {
         rows.iter().map(stored_feedback_event_from_row).collect()
     }
 
+    /// Read one target's learning history, including holds with no accepted event.
+    /// The public CLI always supplies the addressed workspace. The database-level
+    /// trace API can inspect the history of a memory ID without a workspace path.
+    pub(crate) fn memory_outcome_trace_rows(
+        &self,
+        workspace_id: Option<&str>,
+        memory_id: &str,
+    ) -> Result<MemoryOutcomeTraceRows> {
+        let params = [
+            Value::Text(memory_id.to_owned()),
+            workspace_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),
+        ];
+        let events = self.query_for(
+            DbOperation::Query,
+            "SELECT id, workspace_id, target_type, target_id, signal, weight, source_type, source_id, reason, evidence_json, session_id, applied_at, created_at FROM feedback_events WHERE target_type = 'memory' AND target_id = ?1 AND (?2 IS NULL OR workspace_id = ?2) ORDER BY created_at ASC, id ASC",
+            &params,
+        )?;
+        let audits = self.query_for(
+            DbOperation::Query,
+            "SELECT id, workspace_id, timestamp, actor, action, target_type, target_id, details, surface, mutation_kind, before_hash, after_hash, prev_row_hash, this_row_hash FROM audit_log WHERE target_type = 'memory' AND target_id = ?1 AND (?2 IS NULL OR workspace_id = ?2) AND action IN (?3, ?4) ORDER BY timestamp ASC, id ASC",
+            &[
+                params[0].clone(),
+                params[1].clone(),
+                Value::Text(audit_actions::OUTCOME_BAYES_UPDATE.to_owned()),
+                Value::Text(audit_actions::TRUST_CLASS_TRANSITION.to_owned()),
+            ],
+        )?;
+        let quarantine = self.query_for(
+            DbOperation::Query,
+            "SELECT id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, proposed_event_id, recorded_at, reason, event_reason, evidence_json, session_id, raw_event_hash, status, reviewed_at, reviewed_by, released_feedback_event_id FROM feedback_quarantine WHERE target_type = 'memory' AND target_id = ?1 AND (?2 IS NULL OR workspace_id = ?2) ORDER BY recorded_at ASC, id ASC",
+            &params,
+        )?;
+        Ok(MemoryOutcomeTraceRows {
+            events: events
+                .iter()
+                .map(stored_feedback_event_from_row)
+                .collect::<Result<_>>()?,
+            audits: audits
+                .iter()
+                .map(stored_audit_from_row)
+                .collect::<Result<_>>()?,
+            quarantine: quarantine
+                .iter()
+                .map(stored_feedback_quarantine_from_row)
+                .collect::<Result<_>>()?,
+        })
+    }
+
     /// List feedback events for a workspace in deterministic order.
     pub fn list_feedback_events(&self, workspace_id: &str) -> Result<Vec<StoredFeedbackEvent>> {
         let rows = self.query_for(
@@ -24286,6 +24612,125 @@ impl DbConnection {
         )?;
 
         rows.iter().map(stored_feedback_event_from_row).collect()
+    }
+
+    /// The source's historical SPRT inputs, ordered by stored timestamp text and ID.
+    /// One statement reads accepted events and pending outcome holds together.
+    /// Write-immune memory holds are classified with the same metadata as the
+    /// review path, then discarded before constructing the observation stream.
+    pub(crate) fn list_sprt_source_signals(
+        &self,
+        workspace_id: &str,
+        source_id: &str,
+    ) -> Result<Vec<String>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT signal, weight, ledger_order, raw_event_hash, quarantine_reason,
+                    proposed_event_id, quarantine_source_type, quarantine_evidence_json FROM (
+                SELECT signal, weight, created_at AS observed_at, id AS entry_id, 0 AS ledger_order,
+                       NULL AS raw_event_hash, NULL AS quarantine_reason, NULL AS proposed_event_id,
+                       NULL AS quarantine_source_type, NULL AS quarantine_evidence_json
+                FROM feedback_events WHERE workspace_id = ?1 AND source_id = ?2
+                UNION ALL
+                SELECT signal, weight, recorded_at AS observed_at, id AS entry_id, 1 AS ledger_order,
+                       raw_event_hash, reason, proposed_event_id, source_type, evidence_json
+                FROM feedback_quarantine
+                WHERE workspace_id = ?1 AND source_id = ?2 AND status = 'pending'
+             ) AS history
+             ORDER BY observed_at ASC, entry_id ASC, ledger_order ASC",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(source_id.to_owned()),
+            ],
+        )?;
+        let mut signals = Vec::with_capacity(rows.len());
+        for row in rows {
+            if feedback_source_row_is_observation(&row)? {
+                signals.push(required_text(&row, 0, DbOperation::Query, "signal")?.to_owned());
+            }
+        }
+        Ok(signals)
+    }
+
+    /// Read a bounded calibration candidate slice from one workspace.
+    ///
+    /// The calendar-date bounds are deliberately wider than the requested
+    /// RFC3339 window: offsets and subsecond precision are interpreted by the
+    /// caller, never by lexicographic SQL timestamp comparison. Callers request
+    /// their budget plus one row and refuse overflow rather than report a
+    /// silently truncated reliability curve.
+    pub(crate) fn list_feedback_calibration_candidates(
+        &self,
+        workspace_id: &str,
+        earliest_date: &str,
+        latest_date_exclusive: &str,
+        limit: u32,
+    ) -> Result<Vec<StoredFeedbackEvent>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT id, workspace_id, target_type, target_id, signal, weight, source_type, source_id, reason, evidence_json, session_id, applied_at, created_at FROM feedback_events WHERE workspace_id = ?1 AND created_at >= ?2 AND created_at < ?3 ORDER BY created_at ASC, id ASC LIMIT ?4",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(earliest_date.to_owned()),
+                Value::Text(latest_date_exclusive.to_owned()),
+                Value::BigInt(i64::from(limit)),
+            ],
+        )?;
+        rows.iter().map(stored_feedback_event_from_row).collect()
+    }
+
+    /// Read historical prediction audits for a bounded batch of typed targets.
+    ///
+    /// Feedback can be released from quarantine after its observation window,
+    /// so the audit timestamp must not be filtered by that window. Only the
+    /// native target's learning action is eligible; the caller additionally
+    /// joins `feedbackEventId` and rejects duplicate or malformed predictions.
+    pub(crate) fn list_feedback_calibration_audits(
+        &self,
+        workspace_id: &str,
+        target_type: &str,
+        target_ids: &[String],
+        limit: u32,
+    ) -> Result<Vec<StoredAuditEntry>> {
+        let action = match target_type {
+            "memory" => audit_actions::OUTCOME_BAYES_UPDATE,
+            "rule" => audit_actions::RULE_MARK,
+            _ => {
+                return Err(DbError::MalformedRow {
+                    operation: DbOperation::Query,
+                    message: "calibration audits require a memory or native rule target".to_owned(),
+                });
+            }
+        };
+        if target_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if target_ids.len() > 128 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Query,
+                message: "calibration audit batches cannot exceed 128 targets".to_owned(),
+            });
+        }
+        let placeholders = (4..4 + target_ids.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut params = vec![
+            Value::Text(workspace_id.to_owned()),
+            Value::Text(target_type.to_owned()),
+            Value::Text(action.to_owned()),
+        ];
+        params.extend(target_ids.iter().cloned().map(Value::Text));
+        params.push(Value::BigInt(i64::from(limit)));
+        let rows = self.query_for(
+            DbOperation::Query,
+            &format!(
+                "SELECT id, workspace_id, timestamp, actor, action, target_type, target_id, details, surface, mutation_kind, before_hash, after_hash, prev_row_hash, this_row_hash FROM audit_log WHERE workspace_id = ?1 AND target_type = ?2 AND action = ?3 AND target_id IN ({placeholders}) ORDER BY target_id ASC, timestamp ASC, id ASC LIMIT ?{}",
+                params.len()
+            ),
+            &params,
+        )?;
+        rows.iter().map(stored_audit_from_row).collect()
     }
 
     /// Identity of the exact rows read for calibration and quality admission.
@@ -24532,12 +24977,24 @@ impl DbConnection {
         target_type: &str,
         target_id: &str,
     ) -> Result<FeedbackCounts> {
+        self.count_feedback_by_signal_in_scope(target_type, target_id, None)
+    }
+
+    /// Restrict an outcome receipt to its addressed workspace. External target
+    /// IDs (such as experiment names) can recur in a shared database.
+    pub(crate) fn count_feedback_by_signal_in_scope(
+        &self,
+        target_type: &str,
+        target_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<FeedbackCounts> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT signal, SUM(weight) as total_weight, COUNT(*) as count FROM feedback_events WHERE target_type = ?1 AND target_id = ?2 GROUP BY signal",
+            "SELECT signal, SUM(weight) as total_weight, COUNT(*) as count FROM feedback_events WHERE target_type = ?1 AND target_id = ?2 AND (?3 IS NULL OR workspace_id = ?3) GROUP BY signal",
             &[
                 Value::Text(target_type.to_string()),
                 Value::Text(target_id.to_string()),
+                workspace_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),
             ],
         )?;
 
@@ -24591,7 +25048,8 @@ impl DbConnection {
         })
     }
 
-    /// Count harmful feedback events from one source in a bounded time window.
+    /// Count nonzero harmful observations from one source in a bounded window.
+    /// Raw zero-weight events remain available in the feedback ledger summary.
     pub fn count_harmful_feedback_for_source_since(
         &self,
         workspace_id: &str,
@@ -24600,11 +25058,12 @@ impl DbConnection {
     ) -> Result<u32> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT COUNT(*) FROM feedback_events WHERE workspace_id = ?1 AND source_id = ?2 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?3",
+            "SELECT COUNT(*) FROM feedback_events WHERE workspace_id = ?1 AND source_id = ?2 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?3 AND weight > ?4",
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(source_id.to_string()),
                 Value::Text(since.to_string()),
+                feedback_observation_weight_floor(),
             ],
         )?;
         rows.first().map_or(Ok(0), |row| {
@@ -24612,7 +25071,7 @@ impl DbConnection {
         })
     }
 
-    /// Count pending quarantined harmful feedback events from one source.
+    /// Count pending nonzero harmful outcomes, excluding memory-write holds.
     pub fn count_pending_quarantine_for_source_since(
         &self,
         workspace_id: &str,
@@ -24621,19 +25080,25 @@ impl DbConnection {
     ) -> Result<u32> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT COUNT(*) FROM feedback_quarantine WHERE workspace_id = ?1 AND source_id = ?2 AND status = 'pending' AND recorded_at >= ?3",
+            "SELECT signal, weight, 1 AS ledger_order, raw_event_hash, reason,
+                    proposed_event_id, source_type, evidence_json
+             FROM feedback_quarantine
+             WHERE workspace_id = ?1 AND source_id = ?2 AND status = 'pending'
+               AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate')
+               AND recorded_at >= ?3 AND weight > ?4",
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(source_id.to_string()),
                 Value::Text(since.to_string()),
+                feedback_observation_weight_floor(),
             ],
         )?;
-        rows.first().map_or(Ok(0), |row| {
-            required_u32(row, 0, DbOperation::Query, "count")
+        rows.iter().try_fold(0_u32, |count, row| {
+            Ok(count.saturating_add(u32::from(feedback_source_row_is_observation(row)?)))
         })
     }
 
-    /// List harmful feedback counts by source in a bounded time window.
+    /// List accepted, nonzero harmful observations grouped by source.
     pub fn list_harmful_feedback_source_counts_since(
         &self,
         workspace_id: &str,
@@ -24641,10 +25106,11 @@ impl DbConnection {
     ) -> Result<Vec<FeedbackSourceHarmfulCount>> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT COALESCE(source_id, 'source:unknown') AS source_id, COUNT(*) AS harmful_count FROM feedback_events WHERE workspace_id = ?1 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?2 GROUP BY COALESCE(source_id, 'source:unknown') ORDER BY harmful_count DESC, source_id ASC",
+            "SELECT COALESCE(source_id, 'source:unknown') AS source_id, COUNT(*) AS harmful_count FROM feedback_events WHERE workspace_id = ?1 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?2 AND weight > ?3 GROUP BY COALESCE(source_id, 'source:unknown') ORDER BY harmful_count DESC, source_id ASC",
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(since.to_string()),
+                feedback_observation_weight_floor(),
             ],
         )?;
         rows.iter()
@@ -24778,6 +25244,75 @@ impl DbConnection {
             .collect()
     }
 
+    /// Fingerprint pending review holds for an owning workspace or the store.
+    ///
+    /// A None workspace scope includes every owning workspace in this
+    /// addressed database. Retrieval uses it when foreign-workspace memories
+    /// with global scope can participate in the same candidate pool.
+    ///
+    /// An Ok(None) result means the complete requested scope observed no
+    /// pending holds. Errors must not be treated as observed emptiness.
+    /// Callers composing this identity with other source authority must hold
+    /// one read snapshot across those reads.
+    ///
+    /// Only admission metadata is read; quarantined feedback payloads,
+    /// reasons and source identities never enter this fingerprint.
+    pub(crate) fn pending_feedback_quarantine_fingerprint(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        const PAGE_SIZE: usize = 256;
+
+        let mut hasher = blake3::Hasher::new();
+        if let Some(workspace_id) = workspace_id {
+            // Preserve the existing workspace-scoped identity byte for byte.
+            hasher.update(b"ee.feedback_quarantine.pending.v1\0");
+            hasher.update(&(workspace_id.len() as u64).to_be_bytes());
+            hasher.update(workspace_id.as_bytes());
+        } else {
+            hasher.update(b"ee.feedback_quarantine.pending_store.v1\0");
+        }
+
+        let mut after_id: Option<String> = None;
+        let mut observed_pending = false;
+        loop {
+            let rows = self.query_for(
+                DbOperation::Query,
+                "SELECT id, workspace_id, target_type, target_id FROM feedback_quarantine WHERE (?1 IS NULL OR workspace_id = ?1) AND status = 'pending' AND (?2 IS NULL OR id > ?2) ORDER BY id ASC LIMIT 256",
+                &[
+                    workspace_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),
+                    after_id.clone().map_or(Value::Null, Value::Text),
+                ],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+
+            for row in &rows {
+                let id = required_text(row, 0, DbOperation::Query, "id")?;
+                let owner = required_text(row, 1, DbOperation::Query, "workspace_id")?;
+                let target_type = required_text(row, 2, DbOperation::Query, "target_type")?;
+                let target_id = required_text(row, 3, DbOperation::Query, "target_id")?;
+                if workspace_id.is_none() {
+                    hasher.update(&(owner.len() as u64).to_be_bytes());
+                    hasher.update(owner.as_bytes());
+                }
+                for value in [id, target_type, target_id] {
+                    hasher.update(&(value.len() as u64).to_be_bytes());
+                    hasher.update(value.as_bytes());
+                }
+                after_id = Some(id.to_owned());
+                observed_pending = true;
+            }
+
+            if rows.len() < PAGE_SIZE {
+                break;
+            }
+        }
+
+        Ok(observed_pending.then(|| format!("blake3:{}", hasher.finalize().to_hex())))
+    }
+
     /// Mark a quarantine row released or rejected without deleting evidence.
     pub fn update_feedback_quarantine_status(
         &self,
@@ -24786,20 +25321,32 @@ impl DbConnection {
         reviewed_by: Option<&str>,
         released_feedback_event_id: Option<&str>,
     ) -> Result<bool> {
+        self.claim_feedback_quarantine_review(id, status, reviewed_by, released_feedback_event_id)
+            .map(|reviewed_at| reviewed_at.is_some())
+    }
+
+    /// Claim a pending review and return the timestamp bound by this write.
+    pub(crate) fn claim_feedback_quarantine_review(
+        &self,
+        id: &str,
+        status: &str,
+        reviewed_by: Option<&str>,
+        released_feedback_event_id: Option<&str>,
+    ) -> Result<Option<String>> {
         let now = Utc::now().to_rfc3339();
         let affected = self.execute_for(
             DbOperation::Execute,
             "UPDATE feedback_quarantine SET status = ?1, reviewed_at = ?2, reviewed_by = ?3, released_feedback_event_id = ?4 WHERE id = ?5 AND status = 'pending'",
             &[
                 Value::Text(status.to_string()),
-                Value::Text(now),
+                Value::Text(now.clone()),
                 reviewed_by.map_or(Value::Null, |value| Value::Text(value.to_string())),
                 released_feedback_event_id
                     .map_or(Value::Null, |value| Value::Text(value.to_string())),
                 Value::Text(id.to_string()),
             ],
         )?;
-        Ok(affected > 0)
+        Ok((affected > 0).then_some(now))
     }
 
     /// Finish a claimed release after its feedback event has been inserted.
@@ -25126,6 +25673,41 @@ impl FeedbackCounts {
     }
 }
 
+// Feedback weights have always been decoded as f32, including the fallback
+// for legacy rows. A positive f64 that rounds to zero is not an observation.
+fn feedback_weight_from_row(row: &Row, column: usize) -> f32 {
+    row.get(column)
+        .and_then(|value| value.as_f64())
+        .map(|value| value as f32)
+        .unwrap_or(1.0)
+}
+
+/// SQL's strict lower bound for a weight that survives the ledger's f32
+/// decoding. Half the smallest subnormal rounds to zero (ties to even).
+fn feedback_observation_weight_floor() -> Value {
+    Value::Double(f64::from(f32::from_bits(1)) / 2.0)
+}
+
+/// Decode the common source-admission projection: signal, weight, ledger kind,
+/// and the quarantine metadata needed to distinguish a memory hold. Accepted
+/// feedback rows carry ledger kind 0 and never need quarantine metadata.
+fn feedback_source_row_is_observation(row: &Row) -> Result<bool> {
+    let weight = feedback_weight_from_row(row, 1);
+    if !weight.is_finite() || weight <= 0.0 {
+        return Ok(false);
+    }
+    if row.get(2).and_then(Value::as_i64) == Some(0) {
+        return Ok(true);
+    }
+    Ok(!is_write_immune_quarantine_payload(
+        required_text(row, 3, DbOperation::Query, "raw_event_hash")?,
+        required_text(row, 4, DbOperation::Query, "reason")?,
+        optional_text(row, 5)?,
+        required_text(row, 6, DbOperation::Query, "source_type")?,
+        optional_text(row, 7)?,
+    ))
+}
+
 fn stored_feedback_event_from_row(row: &Row) -> Result<StoredFeedbackEvent> {
     Ok(StoredFeedbackEvent {
         id: required_text(row, 0, DbOperation::Query, "id")?.to_string(),
@@ -25133,11 +25715,7 @@ fn stored_feedback_event_from_row(row: &Row) -> Result<StoredFeedbackEvent> {
         target_type: required_text(row, 2, DbOperation::Query, "target_type")?.to_string(),
         target_id: required_text(row, 3, DbOperation::Query, "target_id")?.to_string(),
         signal: required_text(row, 4, DbOperation::Query, "signal")?.to_string(),
-        weight: row
-            .get(5)
-            .and_then(|v| v.as_f64())
-            .map(|v| v as f32)
-            .unwrap_or(1.0),
+        weight: feedback_weight_from_row(row, 5),
         source_type: required_text(row, 6, DbOperation::Query, "source_type")?.to_string(),
         source_id: optional_text(row, 7)?.map(str::to_string),
         reason: optional_text(row, 8)?.map(str::to_string),
@@ -25974,11 +26552,7 @@ fn stored_feedback_quarantine_from_row(row: &Row) -> Result<StoredFeedbackQuaran
         target_type: required_text(row, 3, DbOperation::Query, "target_type")?.to_string(),
         target_id: required_text(row, 4, DbOperation::Query, "target_id")?.to_string(),
         signal: required_text(row, 5, DbOperation::Query, "signal")?.to_string(),
-        weight: row
-            .get(6)
-            .and_then(|value| value.as_f64())
-            .map(|value| value as f32)
-            .unwrap_or(1.0),
+        weight: feedback_weight_from_row(row, 6),
         source_type: required_text(row, 7, DbOperation::Query, "source_type")?.to_string(),
         proposed_event_id: optional_text(row, 8)?.map(str::to_string),
         recorded_at: required_text(row, 9, DbOperation::Query, "recorded_at")?.to_string(),
@@ -26309,6 +26883,18 @@ pub struct StoredMemory {
     pub valid_to: Option<String>,
 }
 
+/// Authenticated recovery state, including negative or absent provenance.
+/// This is distinct from verifying a live row: restoration must not repair a
+/// source mismatch or replace an absent chain with a freshly computed hash.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RestoreMemoryProvenanceInput<'a> {
+    pub provenance_chain_hash: Option<&'a str>,
+    pub provenance_chain_hash_version: &'a str,
+    pub provenance_verification_status: &'a str,
+    pub provenance_verified_at: Option<&'a str>,
+    pub provenance_verification_note: Option<&'a str>,
+}
+
 /// Applicability bounds for a non-tombstoned current memory revision.
 /// This projection deliberately omits bodies and sidecars so cached read
 /// surfaces can revalidate temporal admission without hydrating every memory.
@@ -26366,6 +26952,13 @@ struct PreparedMemoryAnchorIndex<'a> {
     memory_id: &'a str,
     surfaces: Vec<ExtractedAnchorSurface>,
     missing_anchors: Vec<CreateMemoryAnchorInput>,
+}
+
+/// An immutable revision inherits the binding clock and its last canonical
+/// observation independently. Neither is a new observation of the code.
+struct InheritedCodeAnchor {
+    bound_at: String,
+    observation: StoredMemoryAnchor,
 }
 
 /// Attempt-family multiplicity sidecar on a memory row
@@ -27061,6 +27654,62 @@ fn stored_journal_entry_from_row(row: &Row) -> Result<StoredJournalEntry> {
 }
 
 impl DbConnection {
+    /// Resolve memory review holds without reading private feedback bodies.
+    /// The caller owns the snapshot spanning its source and authority reads.
+    /// Graph projection and memory retrieval share this exact admission rule.
+    pub(crate) fn pending_memory_review_ids(
+        &self,
+        workspace_id: &str,
+        candidate_ids: &[&str],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        use std::collections::BTreeSet;
+
+        let unavailable = || DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "Could not verify pending memory review authority".to_owned(),
+        };
+        let candidates = candidate_ids.iter().copied().collect::<BTreeSet<_>>();
+        if candidates.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let mut held = BTreeSet::new();
+        if candidates.len() <= 256 {
+            let ids = candidates.into_iter().collect::<Vec<_>>();
+            for page in ids.chunks(256) {
+                let slots = (2..page.len() + 2)
+                    .map(|index| format!("?{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!(
+                    "SELECT DISTINCT target_id FROM feedback_quarantine WHERE workspace_id = ?1 AND target_type = 'memory' AND status = 'pending' AND target_id IN ({slots}) ORDER BY target_id ASC"
+                );
+                let mut values = vec![Value::Text(workspace_id.to_owned())];
+                values.extend(page.iter().map(|id| Value::Text((*id).to_owned())));
+                for row in self.query(&sql, &values).map_err(|_| unavailable())? {
+                    let id = row.get(0).and_then(Value::as_str).ok_or_else(unavailable)?;
+                    if page.binary_search(&id).is_err() {
+                        return Err(unavailable());
+                    }
+                    held.insert(id.to_owned());
+                }
+            }
+        } else {
+            for row in self
+                .query(
+                    "SELECT DISTINCT target_id FROM feedback_quarantine WHERE workspace_id = ?1 AND target_type = 'memory' AND status = 'pending' ORDER BY target_id ASC",
+                    &[Value::Text(workspace_id.to_owned())],
+                )
+                .map_err(|_| unavailable())?
+            {
+                let id = row.get(0).and_then(Value::as_str).ok_or_else(unavailable)?;
+                if candidates.contains(id) {
+                    held.insert(id.to_owned());
+                }
+            }
+        }
+        Ok(held)
+    }
+
     /// Insert a new memory and its tags.
     pub fn insert_memory(&self, id: &str, input: &CreateMemoryInput) -> Result<()> {
         let now = Utc::now().to_rfc3339();
@@ -27104,7 +27753,8 @@ impl DbConnection {
         self.insert_memory_inner(id, input, Some(content_simhash), &now, &now, id)
     }
 
-    fn insert_memory_inner(
+    /// Insert one revision with explicit history and an optional locally computed fingerprint.
+    pub(crate) fn insert_memory_inner(
         &self,
         id: &str,
         input: &CreateMemoryInput,
@@ -27284,16 +27934,44 @@ impl DbConnection {
         &self,
         memory_id: &str,
     ) -> Result<Vec<ExtractedAnchorSurface>> {
-        if self.schema_version()?.unwrap_or(0) < V133_MEMORY_CODE_ANCHOR_SOURCES.version() {
-            return Ok(Vec::new());
-        }
         Ok(self
-            .code_anchor_sources_for_memories(&[memory_id])?
+            .list_memory_code_anchor_sources_batch(&[memory_id])?
             .remove(memory_id)
-            .unwrap_or_default()
+            .unwrap_or_default())
+    }
+
+    /// Read validated durable locators for selected memories in bounded pages.
+    /// The caller owns the source snapshot; a malformed binding fails the
+    /// whole read instead of becoming an absent locator or a partial map.
+    /// Older schemas have no durable bindings and keep text-anchor fallback.
+    pub(crate) fn list_memory_code_anchor_sources_batch(
+        &self,
+        memory_ids: &[&str],
+    ) -> Result<BTreeMap<String, Vec<ExtractedAnchorSurface>>> {
+        let mut sources = BTreeMap::new();
+        if memory_ids.is_empty()
+            || self.schema_version()?.unwrap_or(0) < V133_MEMORY_CODE_ANCHOR_SOURCES.version()
+        {
+            return Ok(sources);
+        }
+        let ids = memory_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
             .into_iter()
-            .map(|(surface, _, _)| surface)
-            .collect())
+            .collect::<Vec<_>>();
+        for page in ids.chunks(MEMORY_INDEX_METADATA_BATCH_SIZE) {
+            for (memory_id, bindings) in self.code_anchor_sources_for_memories(page)? {
+                sources.insert(
+                    memory_id,
+                    bindings
+                        .into_iter()
+                        .map(|(surface, _, _)| surface)
+                        .collect(),
+                );
+            }
+        }
+        Ok(sources)
     }
 
     /// One bounded source query also loads canonical freshness, without turning
@@ -27395,7 +28073,7 @@ impl DbConnection {
         memory_id: &str,
         surfaces: &[ExtractedAnchorSurface],
     ) -> Result<usize> {
-        self.attach_memory_code_anchor_sources_internal(workspace_id, memory_id, surfaces, false)
+        self.attach_memory_code_anchor_sources_internal(workspace_id, memory_id, surfaces, None)
     }
 
     // Only immutable revision carry may preserve private-path bindings already
@@ -27406,7 +28084,7 @@ impl DbConnection {
         workspace_id: &str,
         memory_id: &str,
         surfaces: &[ExtractedAnchorSurface],
-        allow_legacy_private_locators: bool,
+        inherited: Option<&BTreeMap<(MemoryAnchorKind, String), InheritedCodeAnchor>>,
     ) -> Result<usize> {
         if self
             .get_memory(memory_id)?
@@ -27437,7 +28115,7 @@ impl DbConnection {
                 )
                 || anchor.provenance.trim().is_empty()
                 || anchor.provenance.len() > 512
-                || (!allow_legacy_private_locators
+                || (inherited.is_none()
                     && !crate::models::memory_anchor::code_anchor_locator_is_public(
                         &surface.normalized_value,
                     ))
@@ -27470,17 +28148,31 @@ impl DbConnection {
                 )
             })
             .collect::<BTreeSet<_>>();
+        // A binding already attached to the successor has its own authority.
+        // In particular, replaying carry cannot reset a later observation.
+        if inherited.is_some() {
+            validated_surfaces.retain(|surface| {
+                !source_keys.contains(&(
+                    surface.anchor.anchor_kind,
+                    surface.anchor.anchor_value_hash.clone(),
+                ))
+            });
+        }
         let existing_anchors = self.list_memory_anchors(memory_id)?;
         let mut added = 0;
         let now = Utc::now().to_rfc3339();
         for surface in &validated_surfaces {
             let anchor = &surface.anchor;
-            if !source_keys.insert((anchor.anchor_kind, anchor.anchor_value_hash.clone())) {
+            let key = (anchor.anchor_kind, anchor.anchor_value_hash.clone());
+            if !source_keys.insert(key.clone()) {
                 continue;
             }
+            let bound_at = inherited
+                .and_then(|entries| entries.get(&key))
+                .map_or(&now, |entry| &entry.bound_at);
             self.execute_for(DbOperation::Execute,
                 "INSERT INTO memory_code_anchor_sources (memory_id, anchor_kind, anchor_value_hash, normalized_value, source, provenance, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(memory_id, anchor_kind, anchor_value_hash) DO NOTHING",
-                &[Value::Text(memory_id.to_owned()), Value::Text(anchor.anchor_kind.as_str().to_owned()), Value::Text(anchor.anchor_value_hash.clone()), Value::Text(surface.normalized_value.clone()), Value::Text(anchor.source.as_str().to_owned()), Value::Text(anchor.provenance.clone()), Value::Text(now.clone())],
+                &[Value::Text(memory_id.to_owned()), Value::Text(anchor.anchor_kind.as_str().to_owned()), Value::Text(anchor.anchor_value_hash.clone()), Value::Text(surface.normalized_value.clone()), Value::Text(anchor.source.as_str().to_owned()), Value::Text(anchor.provenance.clone()), Value::Text(bound_at.clone())],
             )?;
             added += 1;
         }
@@ -27488,24 +28180,40 @@ impl DbConnection {
             .unwrap_or(i64::MAX);
         let mut projected_keys = BTreeSet::new();
         for surface in &validated_surfaces {
-            if !projected_keys.insert((
+            let key = (
                 surface.anchor.anchor_kind,
                 surface.anchor.anchor_value_hash.clone(),
-            )) {
+            );
+            if !projected_keys.insert(key.clone()) {
                 continue;
             }
             let mut projected = surface.clone();
-            if let Some(existing) = existing_anchors.iter().find(|anchor| {
-                anchor.anchor_kind == projected.anchor.anchor_kind
-                    && anchor.anchor_value_hash == projected.anchor.anchor_value_hash
-            }) {
+            let existing = existing_anchors
+                .iter()
+                .find(|anchor| anchor.anchor_kind == key.0 && anchor.anchor_value_hash == key.1);
+            if let Some(existing) = existing {
                 projected.anchor.freshness_state = existing.freshness_state;
                 projected.anchor.generation = existing.generation;
             } else {
                 projected.anchor.generation = generation;
                 self.upsert_memory_anchors(&[projected.anchor.clone()])?;
             }
-            if !self.has_memory_code_anchor_projection(workspace_id, &projected)? {
+            if let Some(carried) = inherited.and_then(|entries| entries.get(&key))
+                && existing.is_none_or(|anchor| {
+                    anchor.freshness_state.rank() <= carried.observation.freshness_state.rank()
+                })
+            {
+                if !self.write_bound_code_anchor_observation(&carried.observation)? {
+                    return Err(DbError::MalformedRow {
+                        operation: DbOperation::Execute,
+                        message: "Could not carry the bound code-anchor observation.".to_owned(),
+                    });
+                }
+                projected.anchor.freshness_state = carried.observation.freshness_state;
+            }
+            if inherited.is_some()
+                || !self.has_memory_code_anchor_projection(workspace_id, &projected)?
+            {
                 // A malformed derived row must not defeat repair by claiming
                 // a future generation. Only this validated identity is replaced.
                 self.execute_for(DbOperation::Execute,
@@ -27537,14 +28245,64 @@ impl DbConnection {
                 });
             }
         }
-        let mut surfaces = self.list_memory_code_anchor_sources(original_id)?;
-        if surfaces.is_empty() {
+        if self.schema_version()?.unwrap_or(0) < V133_MEMORY_CODE_ANCHOR_SOURCES.version() {
             return Ok(());
         }
-        for surface in &mut surfaces {
-            surface.anchor.memory_id = new_id.to_owned();
+        let bindings = self
+            .code_anchor_sources_for_memories(&[original_id])?
+            .remove(original_id)
+            .unwrap_or_default();
+        if bindings.is_empty() {
+            return Ok(());
         }
-        self.attach_memory_code_anchor_sources_internal(workspace_id, new_id, &surfaces, true)?;
+        let mut observed = self
+            .list_memory_anchors(original_id)?
+            .into_iter()
+            .map(|anchor| {
+                (
+                    (anchor.anchor_kind, anchor.anchor_value_hash.clone()),
+                    anchor,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut inherited = BTreeMap::new();
+        let mut surfaces = Vec::with_capacity(bindings.len());
+        for (mut surface, bound_at, _) in bindings {
+            let anchor = &mut surface.anchor;
+            anchor.memory_id = new_id.to_owned();
+            let key = (anchor.anchor_kind, anchor.anchor_value_hash.clone());
+            // A binding proves the locator existed at capture. Without its
+            // canonical observation it cannot certify that the code is current.
+            let mut observation = observed.remove(&key).unwrap_or_else(|| StoredMemoryAnchor {
+                memory_id: new_id.to_owned(),
+                anchor_kind: anchor.anchor_kind,
+                anchor_value_hash: anchor.anchor_value_hash.clone(),
+                redacted_anchor_value: anchor.redacted_anchor_value.clone(),
+                confidence: anchor.confidence,
+                source: anchor.source,
+                provenance: anchor.provenance.clone(),
+                captured_span_hash: anchor.captured_span_hash.clone(),
+                freshness_state: MemoryAnchorFreshnessState::Suspect,
+                generation: 0,
+                created_at: bound_at.clone(),
+                updated_at: bound_at.clone(),
+            });
+            observation.memory_id = new_id.to_owned();
+            inherited.insert(
+                key,
+                InheritedCodeAnchor {
+                    bound_at,
+                    observation,
+                },
+            );
+            surfaces.push(surface);
+        }
+        self.attach_memory_code_anchor_sources_internal(
+            workspace_id,
+            new_id,
+            &surfaces,
+            Some(&inherited),
+        )?;
         Ok(())
     }
 
@@ -28166,6 +28924,300 @@ impl DbConnection {
         rows.iter().map(stored_memory_anchor_from_row).collect()
     }
 
+    /// Select drift-report bodies from the addressed workspace before reading
+    /// any anchor metadata. Named lookups can inspect a superseded revision.
+    pub(crate) fn memory_drift_report_sources(
+        &self,
+        workspace_id: &str,
+        memory_id: Option<&str>,
+        include_tombstoned: bool,
+        limit: u32,
+    ) -> Result<Vec<StoredMemory>> {
+        let mut sql = String::from(
+            "SELECT id, workspace_id, level, kind, content, workflow_id, confidence, utility, importance, provenance_uri, trust_class, trust_subclass, provenance_chain_hash, provenance_chain_hash_version, provenance_verification_status, provenance_verified_at, provenance_verification_note, created_at, updated_at, tombstoned_at, valid_from, valid_to FROM memories WHERE workspace_id = ?1",
+        );
+        let mut args = vec![Value::Text(workspace_id.to_owned())];
+        if let Some(id) = memory_id {
+            sql.push_str(" AND id = ?2");
+            args.push(Value::Text(id.to_owned()));
+        } else if !include_tombstoned {
+            sql.push_str(" AND tombstoned_at IS NULL AND superseded_at IS NULL");
+        }
+        args.push(Value::BigInt(i64::from(limit)));
+        sql.push_str(&format!(" ORDER BY id ASC LIMIT ?{}", args.len()));
+        self.query_for(DbOperation::Query, &sql, &args)?
+            .iter()
+            .map(stored_memory_from_row)
+            .collect()
+    }
+
+    /// Page current memories with canonical path anchors, independently of
+    /// the rebuildable reverse index. The cursor advances over examined rows,
+    /// including rows whose source has not changed.
+    pub(crate) fn memory_freshness_page(
+        &self,
+        workspace_id: &str,
+        after_memory: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>> {
+        self.query_for(
+            DbOperation::Query,
+            "SELECT m.id FROM memories m WHERE m.workspace_id = ?1 AND m.tombstoned_at IS NULL AND m.superseded_at IS NULL AND m.id > ?2 AND EXISTS (SELECT 1 FROM memory_anchors a WHERE a.memory_id = m.id AND a.anchor_kind = 'path') ORDER BY m.id ASC LIMIT ?3",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(after_memory.unwrap_or("").to_owned()),
+                Value::BigInt(i64::try_from(limit.min(10_001)).unwrap_or(10_001)),
+            ],
+        )?
+        .iter()
+        .map(|row| Ok(required_text(row, 0, DbOperation::Query, "id")?.to_owned()))
+        .collect()
+    }
+
+    /// Degrade exactly the canonical anchor that was observed. The caller
+    /// keeps this update and its freshness-transition audit in one transaction.
+    /// Capture clocks are deliberately unchanged: mtime comparisons use them
+    /// as evidence and a maintenance check must not impersonate revalidation.
+    pub(crate) fn degrade_memory_anchor_freshness(
+        &self,
+        workspace_id: &str,
+        observed: &StoredMemoryAnchor,
+        new_state: MemoryAnchorFreshnessState,
+    ) -> Result<bool> {
+        if new_state.rank() <= observed.freshness_state.rank() {
+            return Ok(false);
+        }
+        let affected = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE memory_anchors SET freshness_state = ?1 WHERE memory_id = ?2 AND anchor_kind = ?3 AND anchor_value_hash = ?4 AND freshness_state = ?5 AND generation = ?6 AND captured_span_hash = ?7 AND provenance = ?8 AND updated_at = ?9 AND EXISTS (SELECT 1 FROM memories m WHERE m.id = ?2 AND m.workspace_id = ?10 AND m.tombstoned_at IS NULL AND m.superseded_at IS NULL)",
+            &[
+                Value::Text(new_state.as_str().to_owned()),
+                Value::Text(observed.memory_id.clone()),
+                Value::Text(observed.anchor_kind.as_str().to_owned()),
+                Value::Text(observed.anchor_value_hash.clone()),
+                Value::Text(observed.freshness_state.as_str().to_owned()),
+                Value::BigInt(observed.generation),
+                Value::Text(observed.captured_span_hash.clone()),
+                Value::Text(observed.provenance.clone()),
+                Value::Text(observed.updated_at.clone()),
+                Value::Text(workspace_id.to_owned()),
+            ],
+        )?;
+        if affected != 1 {
+            return Ok(false);
+        }
+        // Freshness is canonical retrieval state. Unlike memory updates,
+        // anchor updates have no workspace-generation trigger, so fence
+        // daemon singleflight and source snapshots in this same transaction.
+        let advanced = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE workspace_generations SET generation = generation + 1, updated_at = ?1 WHERE workspace_id = ?2",
+            &[
+                Value::Text(Utc::now().to_rfc3339()),
+                Value::Text(workspace_id.to_owned()),
+            ],
+        )?;
+        if advanced != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "Freshness transition requires the owning workspace generation."
+                    .to_owned(),
+            });
+        }
+        Ok(true)
+    }
+
+    /// Revalidate one durable path at an operator-reviewed commit. The caller
+    /// owns the writer transaction, memory admission, audit and publication.
+    pub(crate) fn revalidate_bound_code_path(
+        &self,
+        workspace_id: &str,
+        observed: &StoredMemoryAnchor,
+        binding: &ExtractedAnchorSurface,
+        reviewed_commit: &str,
+        observed_at: &str,
+    ) -> Result<()> {
+        let conflict = || DbError::MalformedRow {
+            operation: DbOperation::Execute,
+            message: "The reviewed code path or its workspace changed before revalidation."
+                .to_owned(),
+        };
+        let anchor = &binding.anchor;
+        if reviewed_commit.len() != 40
+            || !reviewed_commit
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || DateTime::parse_from_rfc3339(observed_at).is_err()
+            || observed.anchor_kind != MemoryAnchorKind::Path
+            || anchor.anchor_kind != observed.anchor_kind
+            || anchor.memory_id != observed.memory_id
+            || anchor.anchor_value_hash != observed.anchor_value_hash
+            || anchor.source != MemoryAnchorSource::Explicit
+            || !crate::models::memory_anchor::code_anchor_locator_is_public(
+                &binding.normalized_value,
+            )
+        {
+            return Err(conflict());
+        }
+
+        // This reader verifies the locator's normalization and hash and keeps
+        // the durable provenance independent of the canonical capture source.
+        let memory_id = observed.memory_id.as_str();
+        let (_, bound_at, _) = self
+            .code_anchor_sources_for_memories(&[memory_id])?
+            .remove(memory_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|(surface, _, canonical)| *canonical && surface == binding)
+            .ok_or_else(conflict)?;
+        let generation = self
+            .get_workspace_generation(workspace_id)?
+            .and_then(|value| i64::try_from(value).ok())
+            .ok_or_else(conflict)?;
+        let next = generation
+            .max(observed.generation)
+            .checked_add(1)
+            .ok_or_else(conflict)?;
+        let provenance = format!("git-sha://{reviewed_commit}");
+        let id = Value::Text(observed.memory_id.clone());
+        let hash = Value::Text(observed.anchor_value_hash.clone());
+        let workspace = Value::Text(workspace_id.to_owned());
+        let path = Value::Text(binding.normalized_value.clone());
+        let time = Value::Text(observed_at.to_owned());
+        let commit = Value::Text(provenance.clone());
+
+        let updated = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE memory_anchors SET freshness_state = 'current', provenance = ?1, generation = ?2, updated_at = ?3 WHERE memory_id = ?4 AND anchor_kind = 'path' AND anchor_value_hash = ?5 AND redacted_anchor_value = ?6 AND confidence = ?7 AND source = ?8 AND provenance = ?9 AND captured_span_hash = ?10 AND freshness_state = ?11 AND generation = ?12 AND created_at = ?13 AND updated_at = ?14 AND EXISTS (SELECT 1 FROM memories m WHERE m.id = ?4 AND m.workspace_id = ?15 AND m.tombstoned_at IS NULL AND m.superseded_at IS NULL)",
+            &[commit.clone(), Value::BigInt(next), time.clone(), id.clone(), hash.clone(),
+              Value::Text(observed.redacted_anchor_value.clone()), Value::Float(observed.confidence),
+              Value::Text(observed.source.as_str().to_owned()), Value::Text(observed.provenance.clone()),
+              Value::Text(observed.captured_span_hash.clone()), Value::Text(observed.freshness_state.as_str().to_owned()),
+              Value::BigInt(observed.generation), Value::Text(observed.created_at.clone()),
+              Value::Text(observed.updated_at.clone()), workspace.clone()],
+        )?;
+        if updated != 1 {
+            return Err(conflict());
+        }
+        let rebound = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE memory_code_anchor_sources SET provenance = ?1 WHERE memory_id = ?2 AND anchor_kind = 'path' AND anchor_value_hash = ?3 AND normalized_value = ?4 AND source = 'explicit' AND provenance = ?5 AND created_at = ?6",
+            &[commit.clone(), id.clone(), hash.clone(), path.clone(), Value::Text(anchor.provenance.clone()), Value::Text(bound_at.clone())],
+        )?;
+        if rebound != 1 {
+            return Err(conflict());
+        }
+        let advanced = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE workspace_generations SET generation = ?1, updated_at = ?2 WHERE workspace_id = ?3 AND generation = ?4",
+            &[Value::BigInt(next), time.clone(), workspace.clone(), Value::BigInt(generation)],
+        )?;
+        if advanced != 1 {
+            return Err(conflict());
+        }
+        self.execute_for(
+            DbOperation::Execute,
+            "INSERT INTO memory_anchor_index (workspace_id, memory_id, anchor_kind, anchor_value_hash, normalized_path, symbol, freshness_state, generation, created_at, updated_at) VALUES (?1, ?2, 'path', ?3, ?4, NULL, 'current', ?5, ?6, ?6) ON CONFLICT(memory_id, anchor_kind, anchor_value_hash) DO UPDATE SET workspace_id = excluded.workspace_id, normalized_path = excluded.normalized_path, symbol = NULL, freshness_state = excluded.freshness_state, generation = excluded.generation, updated_at = excluded.updated_at",
+            &[workspace.clone(), id.clone(), hash.clone(), path.clone(), Value::BigInt(next), time.clone()],
+        )?;
+
+        // Verify all authoritative bytes and their exact projection after the
+        // last write. A trigger or partial repair cannot release a stale path.
+        let expected = StoredMemoryAnchor {
+            provenance,
+            freshness_state: MemoryAnchorFreshnessState::Current,
+            generation: next,
+            updated_at: observed_at.to_owned(),
+            ..observed.clone()
+        };
+        if !self.list_memory_anchors(memory_id)?.contains(&expected)
+            || self.query_for(
+                DbOperation::Query,
+                "SELECT 1 FROM memory_code_anchor_sources s JOIN memory_anchor_index i ON i.memory_id = s.memory_id AND i.anchor_kind = s.anchor_kind AND i.anchor_value_hash = s.anchor_value_hash JOIN workspace_generations g ON g.workspace_id = i.workspace_id JOIN memories m ON m.id = s.memory_id AND m.workspace_id = i.workspace_id WHERE s.memory_id = ?1 AND s.anchor_kind = 'path' AND s.anchor_value_hash = ?2 AND s.normalized_value = ?3 AND s.source = 'explicit' AND s.provenance = ?4 AND s.created_at = ?5 AND i.workspace_id = ?6 AND i.normalized_path = ?3 AND i.symbol IS NULL AND i.freshness_state = 'current' AND i.generation = ?7 AND i.updated_at = ?8 AND g.generation = ?7 AND g.updated_at = ?8 AND m.tombstoned_at IS NULL AND m.superseded_at IS NULL",
+                &[id, hash, path, commit, Value::Text(bound_at), workspace, Value::BigInt(next), time],
+            )?.is_empty()
+        {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+
+    /// Apply authenticated backup state to an already imported explicit code
+    /// binding. The recovery caller validates the carrier and exact identities.
+    /// Unlike ordinary upsert, this retains historical generations and clocks;
+    /// it does not create a binding or perform a new freshness observation.
+    pub(crate) fn restore_code_anchor_state_for_recovery(
+        &self,
+        anchor: &StoredMemoryAnchor,
+    ) -> Result<bool> {
+        self.write_bound_code_anchor_observation(anchor)
+    }
+
+    /// Reapply an existing observation to a bound identity without acquiring
+    /// a new observation clock during recovery or immutable revision carry.
+    fn write_bound_code_anchor_observation(&self, anchor: &StoredMemoryAnchor) -> Result<bool> {
+        let affected = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE memory_anchors SET redacted_anchor_value = ?1, confidence = ?2, source = ?3, provenance = ?4, captured_span_hash = ?5, freshness_state = ?6, generation = ?7, created_at = ?8, updated_at = ?9 WHERE memory_id = ?10 AND anchor_kind = ?11 AND anchor_value_hash = ?12 AND EXISTS (SELECT 1 FROM memory_code_anchor_sources WHERE memory_id = ?10 AND anchor_kind = ?11 AND anchor_value_hash = ?12)",
+            &[
+                Value::Text(anchor.redacted_anchor_value.clone()),
+                Value::Float(anchor.confidence),
+                Value::Text(anchor.source.as_str().to_owned()),
+                Value::Text(anchor.provenance.clone()),
+                Value::Text(anchor.captured_span_hash.clone()),
+                Value::Text(anchor.freshness_state.as_str().to_owned()),
+                Value::BigInt(anchor.generation),
+                Value::Text(anchor.created_at.clone()),
+                Value::Text(anchor.updated_at.clone()),
+                Value::Text(anchor.memory_id.clone()),
+                Value::Text(anchor.anchor_kind.as_str().to_owned()),
+                Value::Text(anchor.anchor_value_hash.clone()),
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Read selected memories' anchors without loading their bodies or derived
+    /// index metadata. Missing and anchor-free memories have no map entry.
+    /// The caller owns the snapshot; a failed read never returns a partial map.
+    pub(crate) fn list_memory_anchors_batch(
+        &self,
+        memory_ids: &[&str],
+    ) -> Result<BTreeMap<String, Vec<StoredMemoryAnchor>>> {
+        let ids = memory_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let mut anchors = BTreeMap::<String, Vec<StoredMemoryAnchor>>::new();
+        // Ordinary corpora may have no anchors at all. Validate the complete
+        // projection before treating absence as authoritative, and keep that
+        // proof within this call's source snapshot. A failed probe falls
+        // through to the normal reader instead of manufacturing empty state.
+        if ids.len() > 1
+            && self
+                .query_for(
+                    DbOperation::Query,
+                    "SELECT memory_id, anchor_kind, anchor_value_hash, redacted_anchor_value, confidence, source, provenance, captured_span_hash, freshness_state, generation, created_at, updated_at FROM memory_anchors LIMIT 1",
+                    &[],
+                )
+                .is_ok_and(|rows| rows.is_empty())
+        {
+            return Ok(anchors);
+        }
+        for id in ids {
+            // Retain the established indexed equality reads when anchors do
+            // exist. FrankenSQLite can turn a multi-bind IN predicate into a
+            // corpus scan, while UNION ALL still executes its arms separately.
+            let rows = self.list_memory_anchors(id)?;
+            if !rows.is_empty() {
+                anchors.insert(id.to_owned(), rows);
+            }
+        }
+        Ok(anchors)
+    }
+
     /// Load index-source sidecars in bounded ID batches inside the caller's
     /// snapshot. Keep typed fields separate from the anchor join so a large
     /// sidecar is never duplicated once per anchor. Existing anchor order and
@@ -28628,13 +29680,33 @@ impl DbConnection {
             .collect()
     }
 
-    /// List all sentinel specs in deterministic order for the explicit
-    /// `ee sentinel check` sweep.
+    /// List all stored sentinel specs across every workspace in deterministic order.
     pub fn list_all_memory_sentinel_specs(&self) -> Result<Vec<StoredMemorySentinelSpec>> {
         let rows = self.query_for(
             DbOperation::Query,
             "SELECT spec_hash, memory_id, sentinel_kind, target, expected_predicate, safety_class, provenance, stale_threshold_seconds, created_at, updated_at, polarity FROM memory_sentinel_specs ORDER BY memory_id ASC, sentinel_kind ASC, target ASC, expected_predicate ASC, spec_hash ASC",
             &[],
+        )?;
+        rows.iter()
+            .map(stored_memory_sentinel_spec_from_row)
+            .collect()
+    }
+
+    /// Load the check targets belonging to a single workspace binding. Including
+    /// its stored path lets a caller detect a relocation before publishing results.
+    pub(crate) fn workspace_sentinel_check_specs(
+        &self,
+        workspace: &StoredWorkspace,
+        memory_id: Option<&str>,
+    ) -> Result<Vec<StoredMemorySentinelSpec>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT s.spec_hash, s.memory_id, s.sentinel_kind, s.target, s.expected_predicate, s.safety_class, s.provenance, s.stale_threshold_seconds, s.created_at, s.updated_at, s.polarity FROM memory_sentinel_specs s JOIN memories m ON m.id = s.memory_id JOIN workspaces w ON w.id = m.workspace_id WHERE w.id = ?1 AND w.path = ?2 AND (?3 IS NULL OR s.memory_id = ?3) ORDER BY s.memory_id, s.sentinel_kind, s.target, s.expected_predicate, s.spec_hash",
+            &[
+                Value::Text(workspace.id.clone()),
+                Value::Text(workspace.path.clone()),
+                optional_text_value(memory_id),
+            ],
         )?;
         rows.iter()
             .map(stored_memory_sentinel_spec_from_row)
@@ -29614,6 +30686,48 @@ impl DbConnection {
             .collect()
     }
 
+    /// Page historical write candidates newest first in a UUIDv7 time window.
+    /// Retain tombstones and superseded originals. Revisions and imported
+    /// rows may carry the same producer stamp as a manual capture. Count each
+    /// ID only when its creation audit in this store also attests that writer.
+    pub(crate) fn list_write_source_candidates(
+        &self,
+        workspace_id: &str,
+        min_id: &str,
+        max_id: &str,
+        before_id: Option<&str>,
+        manual_producer: &str,
+        limit: u32,
+    ) -> Result<Vec<StoredMemory>> {
+        self.query_for(
+            DbOperation::Query,
+            "SELECT id, workspace_id, level, kind, content, workflow_id, confidence, utility, importance, provenance_uri, trust_class, trust_subclass, provenance_chain_hash, provenance_chain_hash_version, provenance_verification_status, provenance_verified_at, provenance_verification_note, created_at, updated_at, tombstoned_at, valid_from, valid_to FROM memories WHERE workspace_id = ?1 AND id >= ?2 AND id <= ?3 AND id <> ?4 AND trust_subclass = ?5 \
+             AND EXISTS (\
+                 SELECT 1 FROM audit_log AS creation \
+                 WHERE creation.target_type = 'memory' AND creation.target_id = memories.id \
+                   AND creation.workspace_id = ?1 AND creation.action = 'memory.create' \
+                   AND creation.actor = 'ee remember' \
+                   AND CASE WHEN json_valid(creation.details) THEN \
+                       json_extract(creation.details, '$.schema') = 'ee.audit.memory_create.v1' \
+                       AND json_extract(creation.details, '$.command') = 'ee remember' \
+                       AND json_extract(creation.details, '$.memoryId') = memories.id \
+                       AND json_extract(creation.details, '$.trustSubclass') = ?5 \
+                   ELSE 0 END\
+             ) ORDER BY id DESC LIMIT ?6",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(min_id.to_owned()),
+                Value::Text(before_id.unwrap_or(max_id).to_owned()),
+                Value::Text(before_id.unwrap_or("").to_owned()),
+                Value::Text(manual_producer.to_owned()),
+                Value::BigInt(i64::from(limit)),
+            ],
+        )?
+        .iter()
+        .map(stored_memory_from_row)
+        .collect()
+    }
+
     /// Test conflicting lineage inside a bounded source set without loading
     /// every incident edge or traversing the graph.
     pub(crate) fn summary_sources_have_conflict(&self, memory_ids: &[&str]) -> Result<bool> {
@@ -29860,10 +30974,27 @@ impl DbConnection {
         &self,
         workspace_id: &str,
     ) -> Result<Vec<(String, MemoryContentSimHash)>> {
+        self.workspace_memory_simhashes(workspace_id, false)
+    }
+
+    /// Recovery includes retired revisions; normal dedup candidate lookup
+    /// always excludes them. Both paths validate the same binary encoding.
+    pub(crate) fn workspace_memory_simhashes(
+        &self,
+        workspace_id: &str,
+        include_history: bool,
+    ) -> Result<Vec<(String, MemoryContentSimHash)>> {
+        let mut sql = String::from(
+            "SELECT id, content_simhash FROM memories WHERE workspace_id = ?1 AND content_simhash IS NOT NULL",
+        );
+        if !include_history {
+            sql.push_str(" AND tombstoned_at IS NULL AND superseded_at IS NULL");
+        }
+        sql.push_str(" ORDER BY id ASC");
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT id, content_simhash FROM memories WHERE workspace_id = ?1 AND content_simhash IS NOT NULL AND tombstoned_at IS NULL AND superseded_at IS NULL ORDER BY id ASC",
-            &[Value::Text(workspace_id.to_string())],
+            &sql,
+            &[Value::Text(workspace_id.to_owned())],
         )?;
         rows.iter()
             .map(|row| {
@@ -29958,6 +31089,36 @@ impl DbConnection {
             .map(|row| optional_text(row, 0).map(|value| value.map(str::to_string)))
             .transpose()
             .map(Option::flatten)
+    }
+
+    /// Read sparse typed fields for a workspace's selected revisions. Preserve
+    /// historical rows and keep the bind count bounded for every caller.
+    pub(crate) fn memory_typed_fields_for_export(
+        &self,
+        workspace_id: &str,
+        ids: &[&str],
+    ) -> Result<BTreeMap<String, String>> {
+        let mut fields = BTreeMap::new();
+        for page in ids.chunks(MEMORY_INDEX_METADATA_BATCH_SIZE) {
+            let placeholders = (2..=page.len() + 1)
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT id, typed_fields_json FROM memories WHERE workspace_id = ?1 \
+                 AND id IN ({placeholders}) AND typed_fields_json IS NOT NULL"
+            );
+            let mut params = Vec::with_capacity(page.len() + 1);
+            params.push(Value::Text(workspace_id.to_owned()));
+            params.extend(page.iter().map(|id| Value::Text((*id).to_owned())));
+            for row in self.query_for(DbOperation::Query, &sql, &params)? {
+                let id = required_text(&row, 0, DbOperation::Query, "id")?;
+                if let Some(raw) = optional_text(&row, 1)? {
+                    fields.insert(id.to_owned(), raw.to_owned());
+                }
+            }
+        }
+        Ok(fields)
     }
 
     /// Validate and store a memory kind-specific typed-field sidecar.
@@ -31832,6 +32993,39 @@ impl DbConnection {
                 Value::Text(verified_at.to_string()),
                 Value::Text(note.to_string()),
                 Value::Text(memory_id.to_string()),
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Restore all provenance fields on an existing imported row, including
+    /// tombstoned and superseded revisions. `None` clears the stored value.
+    ///
+    /// The authenticated recovery caller owns identity validation, duplicate
+    /// detection, and any redaction/remapping policy. Call inside its restore
+    /// transaction; this helper neither regenerates the chain nor changes
+    /// bookkeeping timestamps or emits a fresh verification/audit event.
+    pub(crate) fn restore_memory_provenance(
+        &self,
+        memory_id: &str,
+        input: &RestoreMemoryProvenanceInput<'_>,
+    ) -> Result<bool> {
+        let affected = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE memories SET provenance_chain_hash = ?1, provenance_chain_hash_version = ?2, provenance_verification_status = ?3, provenance_verified_at = ?4, provenance_verification_note = ?5 WHERE id = ?6",
+            &[
+                input
+                    .provenance_chain_hash
+                    .map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                Value::Text(input.provenance_chain_hash_version.to_owned()),
+                Value::Text(input.provenance_verification_status.to_owned()),
+                input
+                    .provenance_verified_at
+                    .map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                input
+                    .provenance_verification_note
+                    .map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                Value::Text(memory_id.to_owned()),
             ],
         )?;
         Ok(affected > 0)
@@ -33746,7 +34940,11 @@ impl DbConnection {
     /// AND length(id) = 31`, which `sidx_` plus the 26-character Crockford
     /// payload of a fresh id satisfies exactly (`src/models/id.rs`:
     /// `ENCODED_LEN = 26`).
-    fn enqueue_memory_reindex_job(&self, workspace_id: &str, memory_id: &str) -> Result<()> {
+    pub(crate) fn enqueue_memory_reindex_job(
+        &self,
+        workspace_id: &str,
+        memory_id: &str,
+    ) -> Result<()> {
         let index_job_id = format!(
             "sidx_{}",
             crate::models::MemoryId::now()
@@ -34696,6 +35894,26 @@ impl DbConnection {
             &[
                 Value::Text(target_type.to_string()),
                 Value::Text(target_id.to_string()),
+            ],
+        )?;
+        rows.iter().map(stored_audit_from_row).collect()
+    }
+
+    /// Read only reinforcement audits needed to recover one memory's original
+    /// publication obligation. Ordinary access/search/pack history must not be
+    /// decoded while a replay owns the writer fence.
+    pub(crate) fn list_memory_reinforcement_audits(
+        &self,
+        workspace_id: &str,
+        memory_id: &str,
+    ) -> Result<Vec<StoredAuditEntry>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT id, workspace_id, timestamp, actor, action, target_type, target_id, details, surface, mutation_kind, before_hash, after_hash, prev_row_hash, this_row_hash FROM audit_log WHERE workspace_id = ?1 AND target_type = 'memory' AND target_id = ?2 AND action = ?3 ORDER BY timestamp DESC, id DESC",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(memory_id.to_owned()),
+                Value::Text(audit_actions::MEMORY_REINFORCE.to_owned()),
             ],
         )?;
         rows.iter().map(stored_audit_from_row).collect()
@@ -36323,15 +37541,36 @@ impl DbConnection {
     ///
     /// Returns links in deterministic order for reproducible graph builds.
     pub fn list_all_memory_links(&self, limit: Option<u32>) -> Result<Vec<StoredMemoryLink>> {
-        let mut sql = String::from(
-            "SELECT id, src_memory_id, dst_memory_id, relation, weight, confidence, directed, evidence_count, last_reinforced_at, source, created_at, created_by, metadata_json FROM memory_links ORDER BY relation ASC, src_memory_id ASC, dst_memory_id ASC, id ASC",
-        );
+        self.list_projection_memory_links(None, limit)
+    }
 
+    pub(crate) fn list_projection_memory_links(
+        &self,
+        workspace_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<StoredMemoryLink>> {
+        let mut sql = String::from(
+            "SELECT l.id, l.src_memory_id, l.dst_memory_id, l.relation, l.weight, l.confidence,
+                    l.directed, l.evidence_count, l.last_reinforced_at, l.source, l.created_at,
+                    l.created_by, l.metadata_json FROM memory_links l",
+        );
+        let mut params = Vec::new();
+        if let Some(workspace_id) = workspace_id {
+            sql.push_str(
+                " JOIN memories src ON src.id = l.src_memory_id
+                  JOIN memories dst ON dst.id = l.dst_memory_id
+                  WHERE src.workspace_id = ?1 AND dst.workspace_id = ?1",
+            );
+            params.push(Value::Text(workspace_id.to_owned()));
+        }
+        sql.push_str(
+            " ORDER BY l.relation ASC, l.src_memory_id ASC, l.dst_memory_id ASC, l.id ASC",
+        );
         if let Some(lim) = limit {
             sql.push_str(&format!(" LIMIT {}", lim));
         }
 
-        let rows = self.query_for(DbOperation::Query, &sql, &[])?;
+        let rows = self.query_for(DbOperation::Query, &sql, &params)?;
         rows.iter().map(stored_memory_link_from_row).collect()
     }
 }
@@ -43736,6 +44975,16 @@ pub struct CreateRecorderEventInput {
     pub source_line_end: Option<u32>,
 }
 
+/// Final counters computed while holding the recorder's write transaction.
+pub(crate) struct FinishRecorderRunInput {
+    pub status: crate::models::RecorderRunStatus,
+    pub ended_at: String,
+    pub event_count: u64,
+    pub redacted_count: u64,
+    pub payload_bytes: u64,
+    pub chain_complete: bool,
+}
+
 /// Stored recorder run.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -43778,7 +45027,136 @@ pub struct StoredRecorderEvent {
     pub created_at: String,
 }
 
+/// A typed association kept outside the immutable recorder event chain.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoredRecorderLink {
+    pub link_id: String,
+    pub workspace_id: String,
+    pub run_id: String,
+    pub link_type: String,
+    pub artifact_id: String,
+    pub metadata: Option<String>,
+    pub created_at: String,
+}
+
 impl DbConnection {
+    /// Strict insert; callers own the transaction and typed target validation.
+    pub fn insert_recorder_link(&self, row: &StoredRecorderLink) -> Result<()> {
+        let inserted = self.execute_for(
+            DbOperation::Execute,
+            "INSERT INTO recorder_links (link_id, workspace_id, run_id, link_type, artifact_id, metadata, created_at)
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+             WHERE EXISTS (SELECT 1 FROM recorder_runs WHERE run_id = ?3 AND (workspace_id = ?2 OR workspace_id IS NULL))",
+            &[
+                Value::Text(row.link_id.clone()),
+                Value::Text(row.workspace_id.clone()),
+                Value::Text(row.run_id.clone()),
+                Value::Text(row.link_type.clone()),
+                Value::Text(row.artifact_id.clone()),
+                row.metadata.clone().map_or(Value::Null, Value::Text),
+                Value::Text(row.created_at.clone()),
+            ],
+        )?;
+        if inserted != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "recorder link run is missing or belongs to another workspace".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn get_recorder_link(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        link_type: &str,
+        artifact_id: &str,
+    ) -> Result<Option<StoredRecorderLink>> {
+        Ok(self
+            .list_recorder_links_filtered(
+                workspace_id,
+                Some(run_id),
+                Some(link_type),
+                Some(artifact_id),
+                1,
+            )?
+            .into_iter()
+            .next())
+    }
+
+    /// Stable chronological listing. A zero limit is reserved for full recovery snapshots.
+    pub fn list_recorder_links_filtered(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        link_type: Option<&str>,
+        artifact_id: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<StoredRecorderLink>> {
+        if self.schema_version()?.unwrap_or(0) < V135_RECORDER_LINKS.version() {
+            return Ok(Vec::new());
+        }
+        self.query_for(
+            DbOperation::Query,
+            "SELECT link_id, workspace_id, run_id, link_type, artifact_id, metadata, created_at
+             FROM recorder_links WHERE workspace_id = ?1
+             AND (?2 IS NULL OR run_id = ?2) AND (?3 IS NULL OR link_type = ?3)
+             AND (?4 IS NULL OR artifact_id = ?4) ORDER BY created_at ASC, link_id ASC LIMIT ?5",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                run_id.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                link_type.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                artifact_id.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                Value::BigInt(if limit == 0 { -1 } else { i64::from(limit) }),
+            ],
+        )?
+        .iter()
+        .map(stored_recorder_link_from_row)
+        .collect()
+    }
+
+    pub fn count_recorder_links_filtered(
+        &self,
+        workspace_id: &str,
+        run_id: Option<&str>,
+        link_type: Option<&str>,
+        artifact_id: Option<&str>,
+    ) -> Result<u64> {
+        if self.schema_version()?.unwrap_or(0) < V135_RECORDER_LINKS.version() {
+            return Ok(0);
+        }
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT COUNT(*) FROM recorder_links WHERE workspace_id = ?1
+             AND (?2 IS NULL OR run_id = ?2) AND (?3 IS NULL OR link_type = ?3)
+             AND (?4 IS NULL OR artifact_id = ?4)",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                run_id.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                link_type.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+                artifact_id.map_or(Value::Null, |value| Value::Text(value.to_owned())),
+            ],
+        )?;
+        let row = rows.first().ok_or_else(|| DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "recorder link count returned no row".to_owned(),
+        })?;
+        required_u64(row, 0, DbOperation::Query, "recorder_link_count")
+    }
+
+    pub(crate) fn list_recorder_links_for_recovery(
+        &self,
+        workspace_id: &str,
+    ) -> Result<Vec<StoredRecorderLink>> {
+        self.list_recorder_links_filtered(workspace_id, None, None, None, 0)
+    }
+
+    pub(crate) fn insert_recorder_link_for_recovery(&self, row: &StoredRecorderLink) -> Result<()> {
+        self.insert_recorder_link(row)
+    }
+
     /// Insert a recorder run record.
     pub fn insert_recorder_run(&self, run_id: &str, input: &CreateRecorderRunInput) -> Result<()> {
         let now = Utc::now().to_rfc3339();
@@ -43829,35 +45207,48 @@ impl DbConnection {
     /// breaks every consumer that joins recorder_runs on `ended_at IS NOT
     /// NULL`.
     ///
-    /// Uses parameterized `execute_for` rather than the
-    /// `format!`-into-`execute_raw` shape that `finish_and_persist_recording`
-    /// uses today — that older call site is safe by construction (every
-    /// interpolated value is either an enum-static-str, a chrono RFC3339
-    /// string, or a u64 / bool), but the safety relies on the caller
-    /// validating every input. Channeling new writes through the
-    /// parameterized path removes the validation-discipline dependency
-    /// for the new call site, and gives a single place to add cross-cutting
-    /// instrumentation later.
+    /// Only the unfinished import path may stamp this timestamp. Live runs
+    /// finish through the atomic status-and-counter transition instead.
     pub fn stamp_recorder_run_ended_at(&self, run_id: &str, ended_at: &str) -> Result<()> {
-        self.execute_for(
+        let changed = self.execute_for(
             DbOperation::Execute,
-            "UPDATE recorder_runs SET ended_at = ?1 WHERE run_id = ?2",
+            "UPDATE recorder_runs SET ended_at = ?1 WHERE run_id = ?2 AND status = 'imported' AND ended_at IS NULL",
             &[
                 Value::Text(ended_at.to_string()),
                 Value::Text(run_id.to_string()),
             ],
         )?;
+        if changed != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: format!("recorder import is absent or already finished: {run_id}"),
+            });
+        }
         Ok(())
     }
 
-    /// Insert a recorder event record.
+    /// Insert a live event only while its run is active and has no end stamp.
+    ///
+    /// The predicate is part of the INSERT, so even callers outside the core
+    /// append transaction cannot race a finish and append to a terminal run.
+    /// Historical import and recovery use separately named paths below.
     pub fn insert_recorder_event(
         &self,
         event_id: &str,
         input: &CreateRecorderEventInput,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        self.insert_recorder_event_at(event_id, input, &now)
+        self.insert_recorder_event_at(event_id, input, &now, Some("active"))
+    }
+
+    /// Populate an unfinished import without opening terminal runs to live writes.
+    pub(crate) fn insert_recorder_event_for_import(
+        &self,
+        event_id: &str,
+        input: &CreateRecorderEventInput,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        self.insert_recorder_event_at(event_id, input, &now, Some("imported"))
     }
 
     fn insert_recorder_event_at(
@@ -43865,14 +45256,15 @@ impl DbConnection {
         event_id: &str,
         input: &CreateRecorderEventInput,
         created_at: &str,
+        required_open_status: Option<&str>,
     ) -> Result<()> {
         let sequence = recorder_event_sequence_value(input.sequence)?;
         let payload_bytes = sqlite_u64_value("recorder event payload_bytes", input.payload_bytes)?;
         let redacted_bytes =
             sqlite_u64_value("recorder event redacted_bytes", input.redacted_bytes)?;
-        self.execute_for(
+        let inserted = self.execute_for(
             DbOperation::Execute,
-            "INSERT INTO recorder_events (event_id, run_id, sequence, event_type, timestamp, payload_hash, payload_bytes, redaction_status, redacted_bytes, previous_event_hash, event_hash, chain_status, source_span_id, source_line_start, source_line_end, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO recorder_events (event_id, run_id, sequence, event_type, timestamp, payload_hash, payload_bytes, redaction_status, redacted_bytes, previous_event_hash, event_hash, chain_status, source_span_id, source_line_start, source_line_end, created_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16 WHERE ?17 IS NULL OR EXISTS (SELECT 1 FROM recorder_runs WHERE run_id = ?2 AND status = ?17 AND ended_at IS NULL)",
             &[
                 Value::Text(event_id.to_string()),
                 Value::Text(input.run_id.clone()),
@@ -43894,8 +45286,58 @@ impl DbConnection {
                     .source_line_end
                     .map_or(Value::Null, |v| Value::BigInt(i64::from(v))),
                 Value::Text(created_at.to_owned()),
+                required_open_status.map_or(Value::Null, |status| Value::Text(status.to_owned())),
             ],
         )?;
+        if inserted != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: format!(
+                    "recorder event requires an unfinished {} run: {}",
+                    required_open_status.unwrap_or("historical"),
+                    input.run_id
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Finalize only an open live run; callers compute the rollup in the same
+    /// write transaction. The SQL predicate protects alternate callers too.
+    pub(crate) fn finish_recorder_run(
+        &self,
+        run_id: &str,
+        input: &FinishRecorderRunInput,
+    ) -> Result<()> {
+        if !matches!(
+            input.status,
+            crate::models::RecorderRunStatus::Completed
+                | crate::models::RecorderRunStatus::Abandoned
+        ) {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "recorder finish status must be completed or abandoned".to_owned(),
+            });
+        }
+        let changed = self.execute_for(
+            DbOperation::Execute,
+            "UPDATE recorder_runs SET status = ?1, ended_at = ?2, event_count = ?3, redacted_count = ?4, payload_bytes = ?5, chain_complete = ?6 WHERE run_id = ?7 AND status = 'active' AND ended_at IS NULL",
+            &[
+                Value::Text(input.status.as_str().to_owned()),
+                Value::Text(input.ended_at.clone()),
+                sqlite_u64_value("recorder run event_count", input.event_count)?,
+                sqlite_u64_value("recorder run redacted_count", input.redacted_count)?,
+                sqlite_u64_value("recorder run payload_bytes", input.payload_bytes)?,
+                Value::BigInt(i64::from(input.chain_complete)),
+                Value::Text(run_id.to_owned()),
+            ],
+        )?;
+        if changed != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: format!("recorder run is no longer active: {run_id}"),
+            });
+        }
         Ok(())
     }
 
@@ -43955,6 +45397,7 @@ impl DbConnection {
                 source_line_end: row.source_line_end,
             },
             &row.created_at,
+            None,
         )
     }
 
@@ -43976,6 +45419,74 @@ impl DbConnection {
             &[Value::Text(run_id.to_string())],
         )?;
         rows.iter().map(stored_recorder_event_from_row).collect()
+    }
+
+    /// Read one indexed tail row without hydrating the entire event history.
+    ///
+    /// The aggregate still scans the run: it preserves the old row decoder's
+    /// required-column checks and refuses sparse/duplicate sequences instead
+    /// of silently extending a damaged chain. Call inside the append's writer
+    /// transaction so the aggregate and tail describe the same history.
+    pub(crate) fn recorder_append_tail(&self, run_id: &str) -> Result<Option<StoredRecorderEvent>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            r"SELECT COUNT(*), COUNT(DISTINCT sequence), MIN(sequence), MAX(sequence),
+                COALESCE(SUM(CASE WHEN
+                    typeof(event_id) != 'text' OR typeof(run_id) != 'text'
+                    OR typeof(event_type) != 'text' OR typeof(timestamp) != 'text'
+                    OR typeof(redaction_status) != 'text' OR typeof(event_hash) != 'text'
+                    OR typeof(chain_status) != 'text' OR typeof(created_at) != 'text'
+                    OR typeof(sequence) != 'integer' OR sequence < 1
+                    OR typeof(payload_bytes) != 'integer' OR payload_bytes < 0
+                    OR typeof(redacted_bytes) != 'integer' OR redacted_bytes < 0
+                    OR (source_line_start IS NOT NULL AND
+                        (typeof(source_line_start) != 'integer' OR source_line_start < 0 OR source_line_start > 4294967295))
+                    OR (source_line_end IS NOT NULL AND
+                        (typeof(source_line_end) != 'integer' OR source_line_end < 0 OR source_line_end > 4294967295))
+                    THEN 1 ELSE 0 END), 0)
+                FROM recorder_events WHERE run_id = ?1",
+            &[Value::Text(run_id.to_owned())],
+        )?;
+        let row = rows.first().ok_or_else(|| DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "recorder append integrity aggregate is missing".to_owned(),
+        })?;
+        let count = required_u64(row, 0, DbOperation::Query, "event_count")?;
+        let distinct = required_u64(row, 1, DbOperation::Query, "distinct_sequence_count")?;
+        let malformed = required_u64(row, 4, DbOperation::Query, "malformed_event_count")?;
+        if malformed != 0 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Query,
+                message: format!("recorder run {run_id} contains malformed event rows"),
+            });
+        }
+        if count == 0 {
+            return Ok(None);
+        }
+        let first = required_u64(row, 2, DbOperation::Query, "first_sequence")?;
+        let last = required_u64(row, 3, DbOperation::Query, "last_sequence")?;
+        if distinct != count || first != 1 || last != count {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Query,
+                message: format!("recorder run {run_id} has non-contiguous event sequences"),
+            });
+        }
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT event_id, run_id, sequence, event_type, timestamp, payload_hash, payload_bytes, redaction_status, redacted_bytes, previous_event_hash, event_hash, chain_status, source_span_id, source_line_start, source_line_end, created_at FROM recorder_events WHERE run_id = ?1 ORDER BY sequence DESC LIMIT 1",
+            &[Value::Text(run_id.to_owned())],
+        )?;
+        let tail = rows
+            .first()
+            .map(stored_recorder_event_from_row)
+            .transpose()?;
+        if tail.as_ref().map(|event| event.sequence) != Some(last) {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Query,
+                message: format!("recorder run {run_id} changed while reading its append tail"),
+            });
+        }
+        Ok(tail)
     }
 
     /// List recorder events with optional filters.
@@ -44050,6 +45561,18 @@ fn sqlite_u64_value(field: &str, value: u64) -> Result<Value> {
         message: format!("{field} {value} exceeds SQLite integer storage"),
     })?;
     Ok(Value::BigInt(value))
+}
+
+fn stored_recorder_link_from_row(row: &Row) -> Result<StoredRecorderLink> {
+    Ok(StoredRecorderLink {
+        link_id: required_text(row, 0, DbOperation::Query, "link_id")?.to_owned(),
+        workspace_id: required_text(row, 1, DbOperation::Query, "workspace_id")?.to_owned(),
+        run_id: required_text(row, 2, DbOperation::Query, "run_id")?.to_owned(),
+        link_type: required_text(row, 3, DbOperation::Query, "link_type")?.to_owned(),
+        artifact_id: required_text(row, 4, DbOperation::Query, "artifact_id")?.to_owned(),
+        metadata: optional_text(row, 5)?.map(str::to_owned),
+        created_at: required_text(row, 6, DbOperation::Query, "created_at")?.to_owned(),
+    })
 }
 
 fn stored_recorder_run_from_row(row: &Row) -> Result<StoredRecorderRun> {
@@ -45421,6 +46944,125 @@ mod code_anchor_recovery_tests {
         (db, memory)
     }
 
+    #[test]
+    fn revalidating_a_bound_path_moves_only_its_baseline_and_projection() {
+        let (db, _) = fixture();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let reviewed_at = "2026-11-30T12:34:56Z";
+        let path = || {
+            db.list_memory_code_anchor_sources(MEMORY)
+                .unwrap()
+                .into_iter()
+                .find(|source| source.normalized_value == "src/manual.rs")
+                .unwrap()
+        };
+        let binding = path();
+        let old = db.list_memory_anchors(MEMORY).unwrap();
+        let captured = old
+            .iter()
+            .find(|a| a.anchor_value_hash == binding.anchor.anchor_value_hash)
+            .unwrap();
+        db.with_transaction(|| {
+            db.degrade_memory_anchor_freshness(
+                WORKSPACE,
+                captured,
+                MemoryAnchorFreshnessState::Stale,
+            )
+        })
+        .unwrap();
+        let observed = db
+            .list_memory_anchors(MEMORY)
+            .unwrap()
+            .into_iter()
+            .find(|a| a.anchor_value_hash == captured.anchor_value_hash)
+            .unwrap();
+        let binding = path();
+        let before = db.logical_table_digests().unwrap();
+        let revalidate = |workspace: &str,
+                          observation: &StoredMemoryAnchor,
+                          binding: &ExtractedAnchorSurface,
+                          commit: &str| {
+            db.with_transaction(|| {
+                db.revalidate_bound_code_path(workspace, observation, binding, commit, reviewed_at)
+            })
+        };
+        for invalid in [
+            "abcdef0",
+            "git-sha://0123456789abcdef0123456789abcdef01234567",
+            "ABCDEF6789abcdef0123456789abcdef01234567",
+        ] {
+            assert!(revalidate(WORKSPACE, &observed, &binding, invalid).is_err());
+        }
+        let mut stale_binding = binding.clone();
+        stale_binding.anchor.provenance = "another-capture".to_owned();
+        assert!(revalidate(WORKSPACE, &observed, &stale_binding, commit).is_err());
+        assert!(revalidate("another-workspace", &observed, &binding, commit).is_err());
+        assert!(revalidate(WORKSPACE, captured, &binding, commit).is_err());
+        assert_eq!(db.logical_table_digests().unwrap(), before);
+
+        db.execute_raw("CREATE TRIGGER change_reviewed_path AFTER UPDATE ON workspace_generations BEGIN UPDATE memory_code_anchor_sources SET provenance = 'changed-after-review' WHERE normalized_value = 'src/manual.rs'; END").unwrap();
+        assert!(revalidate(WORKSPACE, &observed, &binding, commit).is_err());
+        assert_eq!(db.logical_table_digests().unwrap(), before);
+        db.execute_raw("DROP TRIGGER change_reviewed_path").unwrap();
+
+        let before_generation = db.get_workspace_generation(WORKSPACE).unwrap().unwrap();
+        revalidate(WORKSPACE, &observed, &binding, commit).unwrap();
+        let generation = db.get_workspace_generation(WORKSPACE).unwrap().unwrap();
+        assert_eq!(generation, before_generation + 1);
+        let current = db.list_memory_anchors(MEMORY).unwrap();
+        let mut expected = observed.clone();
+        expected.generation = i64::try_from(generation).unwrap();
+        expected.provenance = format!("git-sha://{commit}");
+        expected.freshness_state = MemoryAnchorFreshnessState::Current;
+        expected.updated_at = reviewed_at.to_owned();
+        assert!(current.contains(&expected));
+        assert_eq!(current.len(), old.len());
+        assert!(
+            old.iter()
+                .filter(|a| a.anchor_value_hash != captured.anchor_value_hash)
+                .all(|a| current.contains(a))
+        );
+        assert_eq!(path().anchor.provenance, expected.provenance);
+        assert_eq!(
+            db.memory_anchor_index_generation(WORKSPACE).unwrap(),
+            Some(expected.generation)
+        );
+        let complete = db.logical_table_digests().unwrap();
+        assert!(revalidate(WORKSPACE, &observed, &binding, commit).is_err());
+        assert_eq!(db.logical_table_digests().unwrap(), complete);
+    }
+
+    #[test]
+    fn code_anchor_source_batch_matches_scalar_without_creating_an_absent_schema() {
+        let empty = DbConnection::open_memory().unwrap();
+        let (result, queries) =
+            capture_query_sql_for_test(|| empty.list_memory_code_anchor_sources_batch(&[]));
+        assert!(result.unwrap().is_empty());
+        assert!(queries.is_empty());
+        assert!(
+            empty
+                .list_memory_code_anchor_sources_batch(&[MEMORY])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!empty.migration_table_exists().unwrap());
+
+        let (db, _) = fixture();
+        db.begin_read_snapshot().unwrap();
+        let expected = db.list_memory_code_anchor_sources(MEMORY).unwrap();
+        let batch = db
+            .list_memory_code_anchor_sources_batch(&[
+                MEMORY,
+                "mem_00000000000000000000000999",
+                MEMORY,
+            ])
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[MEMORY], expected);
+        assert!(db.begin_read_snapshot().is_err());
+        db.rollback_read_snapshot().unwrap();
+    }
+
     fn path_query(path: &str) -> RecallQuery {
         RecallQuery {
             paths: vec![path.to_owned()],
@@ -45861,6 +47503,104 @@ mod code_anchor_recovery_tests {
             assert_eq!(db.list_memory_code_anchor_sources(MEMORY).unwrap(), sources);
             assert_eq!(db.get_workspace_generation(WORKSPACE).unwrap(), generation);
             assert_eq!(db.get_memory(MEMORY).unwrap().unwrap(), memory);
+        }
+    }
+
+    #[test]
+    fn revision_carry_preserves_observations_when_successor_text_already_has_the_anchor() {
+        const NEXT: &str = "mem_00000000000000000000000856";
+        const BOUND: &str = "2020-01-01T00:00:00Z";
+        for (parent_state, child_state) in [
+            ("current", "current"),
+            ("suspect", "current"),
+            ("stale", "current"),
+            ("suspect", "stale"),
+        ] {
+            let (db, _) = fixture();
+            db.insert_memory(NEXT, &CreateMemoryInput {
+                workspace_id: WORKSPACE.to_owned(),
+                level: "semantic".to_owned(),
+                kind: "fact".to_owned(),
+                content: "Revised. ee-anchor:path:src/manual.rs ee-anchor:symbol:Manual::run ee-anchor:path:src/child.rs".to_owned(),
+                workflow_id: None,
+                confidence: 0.8,
+                utility: 0.7,
+                importance: 0.5,
+                provenance_uri: None,
+                trust_class: "human_explicit".to_owned(),
+                trust_subclass: None,
+                tags: Vec::new(),
+                valid_from: None,
+                valid_to: None,
+            }).unwrap();
+
+            let path_hash = crate::models::memory_anchor::memory_anchor_value_hash(
+                MemoryAnchorKind::Path,
+                "src/manual.rs",
+            );
+            db.execute_raw(&format!(
+                "UPDATE memory_anchors SET freshness_state = '{parent_state}', confidence = 0.53, generation = 19, created_at = '{BOUND}', updated_at = '2021-05-01T00:00:00Z' WHERE memory_id = '{MEMORY}' AND anchor_value_hash = '{path_hash}';
+                 UPDATE memory_code_anchor_sources SET created_at = '{BOUND}' WHERE memory_id = '{MEMORY}';
+                 DELETE FROM memory_anchors WHERE memory_id = '{MEMORY}' AND anchor_kind = 'symbol';
+                 UPDATE memory_anchors SET freshness_state = '{child_state}' WHERE memory_id = '{NEXT}' AND anchor_value_hash = '{path_hash}';"
+            )).unwrap();
+            let anchors = |id: &str| db.list_memory_anchors(id).unwrap();
+            let before = anchors(NEXT);
+            let source_before = anchors(MEMORY);
+            let expected = if child_state == "stale" {
+                &before
+            } else {
+                &source_before
+            };
+            let mut expected = expected
+                .iter()
+                .find(|a| a.anchor_value_hash == path_hash)
+                .unwrap()
+                .clone();
+            expected.memory_id = NEXT.to_owned();
+            db.with_transaction(|| db.carry_memory_code_anchor_sources(MEMORY, NEXT, WORKSPACE))
+                .unwrap();
+            let after = anchors(NEXT);
+            assert_eq!(
+                after.iter().find(|a| a.anchor_value_hash == path_hash),
+                Some(&expected)
+            );
+            let symbol = after
+                .iter()
+                .find(|a| a.anchor_kind == MemoryAnchorKind::Symbol)
+                .unwrap();
+            assert_eq!(symbol.freshness_state, MemoryAnchorFreshnessState::Suspect);
+            assert_eq!(symbol.created_at, BOUND);
+            assert_eq!(symbol.updated_at, BOUND);
+            assert_eq!(symbol.source, MemoryAnchorSource::Explicit);
+            let unrelated = before
+                .iter()
+                .find(|a| {
+                    a.anchor_kind == MemoryAnchorKind::Path && a.anchor_value_hash != path_hash
+                })
+                .unwrap();
+            assert!(after.contains(unrelated));
+            let bindings = db.code_anchor_sources_for_memories(&[NEXT]).unwrap();
+            assert_eq!(bindings[NEXT].len(), 2);
+            assert!(
+                bindings[NEXT]
+                    .iter()
+                    .all(|(_, bound_at, canonical)| bound_at == BOUND && *canonical)
+            );
+
+            let mismatches = db.query(
+                "SELECT s.memory_id FROM memory_code_anchor_sources s LEFT JOIN memory_anchor_index i ON i.memory_id = s.memory_id AND i.anchor_kind = s.anchor_kind AND i.anchor_value_hash = s.anchor_value_hash LEFT JOIN memory_anchors a ON a.memory_id = s.memory_id AND a.anchor_kind = s.anchor_kind AND a.anchor_value_hash = s.anchor_value_hash WHERE s.memory_id = ?1 AND (i.memory_id IS NULL OR a.memory_id IS NULL OR i.freshness_state != a.freshness_state)",
+                &[Value::Text(NEXT.to_owned())],
+            ).unwrap();
+            assert!(mismatches.is_empty());
+            db.execute_raw(&format!(
+                "UPDATE memory_anchors SET updated_at = '2024-09-20T13:45:00Z' WHERE memory_id = '{NEXT}'"
+            )).unwrap();
+            let independently_reviewed = anchors(NEXT);
+            db.with_transaction(|| db.carry_memory_code_anchor_sources(MEMORY, NEXT, WORKSPACE))
+                .unwrap();
+            assert_eq!(anchors(NEXT), independently_reviewed);
+            assert_eq!(anchors(MEMORY), source_before);
         }
     }
 
@@ -46668,6 +48408,121 @@ mod tests {
                 .is_err(),
             "a non-identifier table name is refused"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn recorder_links_enforce_scope_identity_and_leave_runs_unchanged() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        assert!(
+            connection
+                .list_recorder_links_filtered("workspace-a", None, None, None, 10)?
+                .is_empty()
+        );
+        connection.migrate()?;
+        assert!(connection.migrate()?.is_empty());
+        for workspace in ["workspace-a", "workspace-b"] {
+            connection.insert_workspace(
+                workspace,
+                &CreateWorkspaceInput {
+                    path: format!("/fixture/{workspace}"),
+                    name: None,
+                },
+            )?;
+        }
+        for (run_id, workspace_id) in [
+            ("run-scoped", Some("workspace-a")),
+            ("run-shared", None),
+            ("run-foreign", Some("workspace-b")),
+        ] {
+            connection.insert_recorder_run(
+                run_id,
+                &CreateRecorderRunInput {
+                    workspace_id: workspace_id.map(str::to_owned),
+                    agent_id: "agent-fixture".to_owned(),
+                    session_id: None,
+                    source_type: "synthetic".to_owned(),
+                    source_id: None,
+                    status: "completed".to_owned(),
+                    started_at: "2026-11-30T00:00:00Z".to_owned(),
+                    ended_at: Some("2026-11-30T00:01:00Z".to_owned()),
+                    event_count: 0,
+                    redacted_count: 0,
+                    payload_bytes: 0,
+                    chain_complete: true,
+                },
+            )?;
+        }
+        let before = connection.get_recorder_run("run-scoped")?;
+        let link = super::StoredRecorderLink {
+            link_id: "rlink-a".to_owned(),
+            workspace_id: "workspace-a".to_owned(),
+            run_id: "run-scoped".to_owned(),
+            link_type: "context_pack".to_owned(),
+            artifact_id: "pack-a".to_owned(),
+            metadata: Some("{\"note\":\"kept\"}".to_owned()),
+            created_at: "2026-11-30T00:02:00Z".to_owned(),
+        };
+        connection.insert_recorder_link(&link)?;
+        assert_eq!(
+            connection.get_recorder_link("workspace-a", "run-scoped", "context_pack", "pack-a")?,
+            Some(link.clone())
+        );
+        assert!(
+            connection
+                .get_recorder_link("workspace-b", "run-scoped", "context_pack", "pack-a")?
+                .is_none()
+        );
+        let mut duplicate = link.clone();
+        duplicate.link_id = "rlink-duplicate".to_owned();
+        assert!(connection.insert_recorder_link(&duplicate).is_err());
+        for (field, value) in [
+            ("run", "run-foreign"),
+            ("run", "run-missing"),
+            ("type", "unknown"),
+            ("metadata", "invalid-json"),
+            ("artifact", " "),
+            ("timestamp", " "),
+        ] {
+            let mut invalid = link.clone();
+            invalid.link_id = format!("rlink-invalid-{field}-{value}");
+            invalid.artifact_id = "invalid-fixture".to_owned();
+            match field {
+                "run" => invalid.run_id = value.to_owned(),
+                "type" => invalid.link_type = value.to_owned(),
+                "metadata" => invalid.metadata = Some(value.to_owned()),
+                "artifact" => invalid.artifact_id = value.to_owned(),
+                "timestamp" => invalid.created_at = value.to_owned(),
+                _ => unreachable!(),
+            }
+            assert!(
+                connection.insert_recorder_link(&invalid).is_err(),
+                "accepted {field}"
+            );
+        }
+        let mut shared = link.clone();
+        shared.link_id = "rlink-b".to_owned();
+        shared.run_id = "run-shared".to_owned();
+        connection.insert_recorder_link(&shared)?;
+        assert_eq!(
+            connection.list_recorder_links_filtered("workspace-a", None, None, None, 1)?,
+            vec![link]
+        );
+        assert_eq!(
+            connection.count_recorder_links_filtered(
+                "workspace-a",
+                None,
+                Some("context_pack"),
+                Some("pack-a")
+            )?,
+            2
+        );
+        assert_eq!(
+            connection.count_recorder_links_filtered("workspace-b", None, None, None)?,
+            0
+        );
+        assert_eq!(connection.get_recorder_run("run-scoped")?, before);
+        assert!(connection.list_recorder_events("run-scoped")?.is_empty());
         Ok(())
     }
 
@@ -47894,6 +49749,129 @@ mod tests {
             }
         }
 
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn v134_sentinel_kind_rebuild_preserves_rows_and_admits_json_value_compare() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        seed_migrations_through(&connection, 133)?;
+        setup_workspace(&connection)?;
+
+        let memory_id = crate::models::MemoryId::from_uuid(uuid::Uuid::nil()).to_string();
+        let mut input = test_memory_input(
+            "wsp_01234567890123456789012345",
+            "V134 preserves sentinel rows while admitting json_value_compare.",
+        );
+        input.valid_from = Some("2026-11-27T00:00:00Z".to_owned());
+        connection.insert_memory(&memory_id, &input)?;
+
+        let spec = |raw: &str, polarity: super::MemorySentinelPolarity| {
+            super::MemorySentinelSpec::from_raw(
+                &memory_id,
+                raw,
+                polarity,
+                None,
+                "test://sentinel",
+                Some(600),
+            )
+            .map_err(|error| format!("build spec {raw}: {error:?}"))
+        };
+        let gate = spec(
+            "env_var_registered:EE_PACK_TRACE",
+            super::MemorySentinelPolarity::Gate,
+        )?;
+        let revive = spec(
+            "path_exists:ready.marker",
+            super::MemorySentinelPolarity::Revive,
+        )?;
+        let compare = spec(
+            "json_value_compare:watermark.json#schema_rev==14",
+            super::MemorySentinelPolarity::Gate,
+        )?;
+        connection.upsert_memory_sentinel_spec(&gate)?;
+        connection.upsert_memory_sentinel_spec(&revive)?;
+        ensure(
+            connection.upsert_memory_sentinel_spec(&compare).is_err(),
+            "the V096 sentinel_kind CHECK refuses json_value_compare before V134",
+        )?;
+        let result = super::MemorySentinelResult::new(crate::models::MemorySentinelResultInput {
+            spec_hash: gate.spec_hash.clone(),
+            status: super::MemorySentinelResultStatus::Pass,
+            checked_at: "2026-11-27T00:00:00Z".to_owned(),
+            evidence_summary: "EE_PACK_TRACE registered.".to_owned(),
+            stale_threshold_seconds: Some(600),
+        })
+        .map_err(|error| format!("build result: {error:?}"))?;
+        connection.execute_raw(&format!(
+            "INSERT INTO memory_sentinel_results (result_hash, spec_hash, status, checked_at, evidence_summary, stale_threshold_seconds, created_at) VALUES ('{}', '{}', 'pass', '2026-11-27T00:00:00Z', 'EE_PACK_TRACE registered.', 600, '2026-11-27T00:00:00Z')",
+            result.result_hash, gate.spec_hash,
+        ))?;
+
+        let migration_result = connection.migrate()?;
+        let expected_applied: Vec<u32> = super::MIGRATIONS
+            .iter()
+            .map(super::Migration::version)
+            .filter(|version| *version > 133)
+            .collect();
+        ensure(
+            migration_result.applied() == expected_applied.as_slice()
+                && expected_applied.first() == Some(&134),
+            "production migrate routing applies V134 and every later migration",
+        )?;
+
+        ensure_equal(
+            &table_row_count(&connection, "memory_sentinel_specs")?,
+            &2,
+            "spec rows preserved across the rebuild",
+        )?;
+        ensure_equal(
+            &table_row_count(&connection, "memory_sentinel_results")?,
+            &1,
+            "result rows preserved across the rebuild",
+        )?;
+        let listed = connection.list_memory_sentinel_specs(&memory_id)?;
+        for (expected, polarity) in [
+            (&gate, super::MemorySentinelPolarity::Gate),
+            (&revive, super::MemorySentinelPolarity::Revive),
+        ] {
+            ensure(
+                listed.iter().any(|stored| {
+                    stored.spec_hash == expected.spec_hash && stored.polarity == polarity
+                }),
+                format!("{} keeps its hash and polarity", expected.target),
+            )?;
+        }
+        ensure(
+            connection
+                .latest_memory_sentinel_result(&gate.spec_hash)?
+                .is_some(),
+            "the migrated result still resolves through the rebuilt foreign key",
+        )?;
+
+        connection.upsert_memory_sentinel_spec(&compare)?;
+        let listed = connection.list_memory_sentinel_specs(&memory_id)?;
+        ensure(
+            listed.iter().any(|stored| {
+                stored.spec_hash == compare.spec_hash
+                    && stored.sentinel_kind == super::MemorySentinelKind::JsonValueCompare
+                    && stored.target == "watermark.json#schema_rev==14"
+            }),
+            "a json_value_compare spec stores and decodes after V134",
+        )?;
+
+        let indexes = connection.query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_memory_sentinel_%' ORDER BY name",
+            &[],
+        )?;
+        ensure_equal(&indexes.len(), &5, "all five sentinel indexes are rebuilt")?;
+        for retired in ["memory_sentinel_specs_v096", "memory_sentinel_results_v096"] {
+            ensure(
+                !table_exists(&connection, retired)?,
+                format!("V134 leaves no retired {retired} table"),
+            )?;
+        }
         connection.close()?;
         Ok(())
     }
@@ -60606,23 +62584,58 @@ UPDATE memories
             "ev_91234567890123456789012345",
             &evidence_span_input("sess_51234567890123456789012345", "a2-line20", 20),
         )?;
-        connection.insert_evidence_span(
-            "ev_81234567890123456789012345",
-            &evidence_span_input("sess_41234567890123456789012345", "a1-line30", 30),
-        )?;
-        connection.insert_evidence_span(
-            "ev_71234567890123456789012345",
-            &evidence_span_input("sess_41234567890123456789012345", "a1-line10", 10),
-        )?;
+        let mut structured =
+            evidence_span_input("sess_41234567890123456789012345", "a1-line30", 30);
+        structured.excerpt = r#"{"role":"assistant","content":"The build passed."}"#.to_owned();
+        structured.content_hash = super::canonical_evidence_hash(&structured.excerpt);
+        connection.insert_evidence_span("ev_81234567890123456789012345", &structured)?;
         // Workspace B span, which must NOT appear in workspace A results.
         let mut span_b = evidence_span_input("sess_61234567890123456789012345", "b1-line5", 5);
         span_b.workspace_id = "wsp_91234567890123456789012345".to_string();
         connection.insert_evidence_span("ev_01234567890123456789012345", &span_b)?;
+        connection.insert_evidence_span(
+            "ev_71234567890123456789012345",
+            &evidence_span_input("sess_41234567890123456789012345", "a1-line10", 10),
+        )?;
 
         // Workspace A: filtered + ordered by (session_id ASC, start_line ASC),
         // with workspace B's span excluded.
         let spans_a =
             connection.list_evidence_spans_for_workspace("wsp_01234567890123456789012345")?;
+        let workspace = "wsp_01234567890123456789012345";
+        let keys = connection.list_evidence_keys_for_backup(workspace)?;
+        let (archived, reads) = super::capture_query_sql_for_test(|| {
+            connection.read_evidence_chunk_for_backup(workspace, &keys)
+        });
+        let archived = archived?;
+        ensure_equal(
+            &archived.iter().map(|span| &span.id).collect::<Vec<_>>(),
+            &spans_a.iter().map(|span| &span.id).collect::<Vec<_>>(),
+            "physical range seeks restore the logical transcript order",
+        )?;
+        for (raw, cached) in archived.iter().zip(&spans_a) {
+            ensure_equal(
+                &raw.reader_body(),
+                &cached.reader_body(),
+                "uncached backup body matches the persisted projection",
+            )?;
+            ensure_equal(
+                &raw.row_admission_verdict(),
+                &cached.row_admission_verdict(),
+                "uncached backup admission agrees with the hydrated row",
+            )?;
+        }
+        ensure_equal(
+            &reads,
+            &vec![super::INDEX_EVIDENCE_HYDRATION_SQL.to_owned(); 2],
+            "two contiguous runs separated by a foreign span require two range seeks",
+        )?;
+        ensure(
+            connection
+                .read_evidence_chunk_for_backup("wsp_91234567890123456789012345", &keys)
+                .is_err(),
+            "a foreign page cannot be relabeled for another workspace",
+        )?;
         let cass_a: Vec<&str> = spans_a.iter().map(|s| s.cass_span_id.as_str()).collect();
         let expected_a1_line10 = super::canonical_evidence_hash("a1-line10");
         let expected_a1_line30 = super::canonical_evidence_hash("a1-line30");
@@ -62881,6 +64894,336 @@ UPDATE memories
     }
 
     #[test]
+    fn calibration_candidate_reader_preserves_offset_guards_and_overflow_sentinel() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        setup_workspace(&connection)?;
+        let workspace = "wsp_01234567890123456789012345";
+        let other_workspace = "wsp_11234567890123456789012345";
+        connection.insert_workspace(
+            other_workspace,
+            &CreateWorkspaceInput {
+                path: "/calibration-reader-other".to_owned(),
+                name: Some("calibration other".to_owned()),
+            },
+        )?;
+        for (suffix, owner, created_at) in [
+            ("01", workspace, "2025-12-30T23:59:59Z"),
+            ("02", workspace, "2025-12-31T23:00:00-01:00"),
+            ("03", workspace, "2026-01-01T00:00:00.000000001Z"),
+            ("04", workspace, "2026-01-02T23:00:00+23:00"),
+            ("05", workspace, "2026-01-03T00:00:00Z"),
+            ("06", other_workspace, "2026-01-01T00:00:00Z"),
+        ] {
+            connection.insert_feedback_event_for_recovery(&super::StoredFeedbackEvent {
+                id: format!("fb_000000000000000000000000{suffix}"),
+                workspace_id: owner.to_owned(),
+                target_type: "memory".to_owned(),
+                target_id: "mem_01234567890123456789012345".to_owned(),
+                signal: "helpful".to_owned(),
+                weight: 1.0,
+                source_type: "outcome_observed".to_owned(),
+                source_id: None,
+                reason: None,
+                evidence_json: None,
+                session_id: None,
+                applied_at: Some(created_at.to_owned()),
+                created_at: created_at.to_owned(),
+            })?;
+        }
+        let full = connection.list_feedback_calibration_candidates(
+            workspace,
+            "2025-12-31",
+            "2026-01-03",
+            4,
+        )?;
+        ensure_equal(
+            &full.len(),
+            &3,
+            "candidate range keeps both offset guard days",
+        )?;
+        ensure_equal(
+            &full.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            &vec![
+                "fb_00000000000000000000000002",
+                "fb_00000000000000000000000003",
+                "fb_00000000000000000000000004",
+            ],
+            "candidate reader excludes unrelated workspace and outside date bounds",
+        )?;
+        let budget = 1;
+        let bounded = connection.list_feedback_calibration_candidates(
+            workspace,
+            "2025-12-31",
+            "2026-01-03",
+            budget + 1,
+        )?;
+        ensure_equal(
+            &bounded.len(),
+            &2,
+            "budget plus one preserves overflow evidence",
+        )?;
+        ensure_equal(
+            &bounded,
+            &full[..2].to_vec(),
+            "bounded scan has stable order",
+        )?;
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn sprt_source_history_matches_the_ordered_ledger_stream() -> TestResult {
+        let db = DbConnection::open_memory()?;
+        db.migrate()?;
+        setup_workspace(&db)?;
+        let owner = "wsp_01234567890123456789012345";
+        let other = "wsp_11234567890123456789012345";
+        db.insert_workspace(
+            other,
+            &CreateWorkspaceInput {
+                path: "/sprt-other".to_owned(),
+                name: None,
+            },
+        )?;
+        // The later text sorts first by actual instant. The legacy SPRT used
+        // raw text order, then ID, for floating-point accumulation.
+        let first = "2026-01-01T01:00:00Z";
+        let last = "2026-01-01T04:00:00+12:00";
+        for (id, workspace, source, at, signal, weight) in [
+            (3, owner, Some("source-A"), first, "helpful", 1.0),
+            (1, owner, Some("source-A"), first, "positive", 0.25),
+            (4, owner, Some("source-A"), last, "neutral", 1.0),
+            (5, owner, Some("source-A"), last, "confirmation", 1.0),
+            (6, owner, Some("source-A"), first, "harmful", -0.0),
+            (7, owner, Some("source-A"), first, "harmful", 1.0e-100),
+            (8, owner, Some("source-a"), first, "harmful", 1.0),
+            (9, other, Some("source-A"), first, "harmful", 1.0),
+            (10, owner, None, first, "harmful", 1.0),
+        ] {
+            db.execute(
+                "INSERT INTO feedback_events (id, workspace_id, target_type, target_id, signal, weight, source_type, source_id, created_at) VALUES (?1, ?2, 'source', 'task', ?3, ?4, 'outcome_observed', ?5, ?6)",
+                &[
+                    Value::Text(format!("fb_{id:026}")),
+                    Value::Text(workspace.to_owned()),
+                    Value::Text(signal.to_owned()),
+                    Value::Double(weight),
+                    source.map_or(Value::Null, |id| Value::Text(id.to_owned())),
+                    Value::Text(at.to_owned()),
+                ],
+            )?;
+        }
+        for (id, workspace, source, at, signal, status) in [
+            (2, owner, "source-A", first, "harmful", "pending"),
+            (1, owner, "source-A", last, "contradiction", "pending"),
+            (3, owner, "source-A", first, "harmful", "released"),
+            (4, owner, "source-A", first, "harmful", "rejected"),
+            (5, other, "source-A", first, "harmful", "pending"),
+            (6, owner, "source-a", first, "harmful", "pending"),
+        ] {
+            db.execute(
+                "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash, status) VALUES (?1, ?2, ?3, 'source', 'task', ?4, 1.0, 'outcome_observed', ?5, 'fixture', 'blake3:test', ?6)",
+                &[
+                    Value::Text(format!("fq_{id:026}")),
+                    Value::Text(workspace.to_owned()),
+                    Value::Text(source.to_owned()),
+                    Value::Text(signal.to_owned()),
+                    Value::Text(at.to_owned()),
+                    Value::Text(status.to_owned()),
+                ],
+            )?;
+        }
+
+        let signals = db.list_sprt_source_signals(owner, "source-A")?;
+        assert_eq!(
+            signals,
+            [
+                "positive",
+                "helpful",
+                "harmful",
+                "neutral",
+                "confirmation",
+                "contradiction"
+            ]
+        );
+        let mut historical: Vec<_> = db
+            .list_feedback_events(owner)?
+            .into_iter()
+            .filter(|row| row.source_id.as_deref() == Some("source-A") && row.weight > 0.0)
+            .map(|row| (row.created_at, row.id, row.signal))
+            .chain(
+                db.list_feedback_quarantine(owner, Some("pending"))?
+                    .into_iter()
+                    .filter(|row| row.source_id == "source-A" && row.weight > 0.0)
+                    .map(|row| (row.recorded_at, row.id, row.signal)),
+            )
+            .collect();
+        historical.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        assert_eq!(
+            signals,
+            historical.into_iter().map(|row| row.2).collect::<Vec<_>>()
+        );
+        assert!(db.list_sprt_source_signals(owner, "missing")?.is_empty());
+        assert_eq!(
+            db.count_harmful_feedback_for_source_since(owner, "source-A", "2026-01-01")?,
+            0,
+            "zero and f32-underflow weights cannot consume the harmful rate budget"
+        );
+        assert_eq!(
+            db.count_pending_quarantine_for_source_since(owner, "source-A", "2026-01-01")?,
+            2,
+            "legacy nonzero harmful holds remain source observations"
+        );
+        db.execute(
+            "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash) VALUES ('fq_00000000000000000000000007', ?1, 'source-A', 'source', 'task', 'harmful', ?3, 'outcome_observed', ?2, 'fixture', 'blake3:test')",
+            &[
+                Value::Text(owner.to_owned()),
+                Value::Text(first.to_owned()),
+                Value::Double(1.0e-100),
+            ],
+        )?;
+        db.execute(
+            "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash) VALUES ('fq_00000000000000000000000008', ?1, 'source-A', 'source', 'task', 'harmful', 0.0, 'outcome_observed', ?2, 'fixture', 'blake3:test')",
+            &[Value::Text(owner.to_owned()), Value::Text(first.to_owned())],
+        )?;
+        assert_eq!(
+            db.count_pending_quarantine_for_source_since(owner, "source-A", "2026-01-01")?,
+            2,
+            "zero and f32-underflow pending weights are not harmful observations"
+        );
+        let harmful_counts = db.list_harmful_feedback_source_counts_since(owner, "2026-01-01")?;
+        assert_eq!(
+            harmful_counts
+                .iter()
+                .map(|row| (row.source_id.as_str(), row.harmful_count))
+                .collect::<Vec<_>>(),
+            [("source-a", 1), ("source:unknown", 1)],
+            "source health uses the same weighted population as rate admission"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn calibration_audit_reader_is_typed_scoped_and_bounded() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        setup_workspace(&connection)?;
+        let workspace = "wsp_01234567890123456789012345";
+        let other_workspace = "wsp_11234567890123456789012345";
+        connection.insert_workspace(
+            other_workspace,
+            &CreateWorkspaceInput {
+                path: "/calibration-audit-other".to_owned(),
+                name: Some("calibration audit other".to_owned()),
+            },
+        )?;
+        for (suffix, owner, kind, target, action) in [
+            (
+                "01",
+                workspace,
+                "memory",
+                "mem_a",
+                super::audit_actions::OUTCOME_BAYES_UPDATE,
+            ),
+            (
+                "02",
+                workspace,
+                "memory",
+                "mem_a",
+                super::audit_actions::OUTCOME_BAYES_UPDATE,
+            ),
+            (
+                "03",
+                other_workspace,
+                "memory",
+                "mem_a",
+                super::audit_actions::OUTCOME_BAYES_UPDATE,
+            ),
+            (
+                "04",
+                workspace,
+                "rule",
+                "mem_a",
+                super::audit_actions::RULE_MARK,
+            ),
+            (
+                "05",
+                workspace,
+                "memory",
+                "mem_a",
+                super::audit_actions::MEMORY_CREATE,
+            ),
+            (
+                "06",
+                workspace,
+                "memory",
+                "mem_b",
+                super::audit_actions::OUTCOME_BAYES_UPDATE,
+            ),
+        ] {
+            connection.insert_audit(
+                &format!("audit_000000000000000000000000{suffix}"),
+                &super::CreateAuditInput {
+                    workspace_id: Some(owner.to_owned()),
+                    actor: None,
+                    action: action.to_owned(),
+                    target_type: Some(kind.to_owned()),
+                    target_id: Some(target.to_owned()),
+                    details: Some(format!(
+                        "{{\"feedbackEventId\":\"fb_{suffix}\",\"priorMean\":0.5}}"
+                    )),
+                },
+            )?;
+        }
+        let target_ids = vec!["mem_a".to_owned()];
+        let audits =
+            connection.list_feedback_calibration_audits(workspace, "memory", &target_ids, 3)?;
+        ensure_equal(
+            &audits.len(),
+            &2,
+            "only native memory learning audits are admitted",
+        )?;
+        ensure(
+            audits
+                .iter()
+                .all(|row| row.workspace_id.as_deref() == Some(workspace)),
+            "audits stay in addressed workspace",
+        )?;
+        let bounded =
+            connection.list_feedback_calibration_audits(workspace, "memory", &target_ids, 1)?;
+        ensure_equal(
+            &bounded,
+            &audits[..1].to_vec(),
+            "audit read honors its remaining budget",
+        )?;
+        ensure(
+            connection
+                .list_feedback_calibration_audits(workspace, "memory", &[], 1)?
+                .is_empty(),
+            "empty target set reads no audits",
+        )?;
+        ensure(
+            connection
+                .list_feedback_calibration_audits(workspace, "pack", &target_ids, 1)
+                .is_err(),
+            "unsupported native target is refused",
+        )?;
+        ensure(
+            connection
+                .list_feedback_calibration_audits(
+                    workspace,
+                    "memory",
+                    &vec!["mem_a".to_owned(); 129],
+                    1,
+                )
+                .is_err(),
+            "oversized audit batch is refused",
+        )?;
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
     fn count_feedback_by_signal_aggregates_correctly() -> TestResult {
         let connection = DbConnection::open_memory()?;
         connection.migrate()?;
@@ -62962,6 +65305,197 @@ UPDATE memories
             applied_at: None,
             created_at: created_at.to_owned(),
         }
+    }
+
+    #[test]
+    fn pending_quarantine_fingerprint_tracks_all_pages_without_payloads() -> TestResult {
+        const WORKSPACE: &str = "wsp_01234567890123456789012345";
+        const OTHER: &str = "wsp_11234567890123456789012345";
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        setup_workspace(&connection)?;
+        connection.insert_workspace(
+            OTHER,
+            &CreateWorkspaceInput {
+                path: "/tmp/quarantine-fingerprint-other".to_owned(),
+                name: None,
+            },
+        )?;
+        let input = |workspace_id: &str| super::CreateFeedbackQuarantineInput {
+            workspace_id: workspace_id.to_owned(),
+            source_id: "test:private-source".to_owned(),
+            target_type: "memory".to_owned(),
+            target_id: "mem_01234567890123456789012345".to_owned(),
+            signal: "harmful".to_owned(),
+            weight: 1.0,
+            source_type: "automated_check".to_owned(),
+            proposed_event_id: None,
+            recorded_at: "2026-11-26T00:00:00Z".to_owned(),
+            reason: "PRIVATE-QUARANTINE-REASON".to_owned(),
+            event_reason: None,
+            evidence_json: Some("{\"private\":\"payload\"}".to_owned()),
+            session_id: None,
+            raw_event_hash: format!("blake3:{}", "a".repeat(64)),
+        };
+        let generation = connection.total_workspace_generation()?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(Some(WORKSPACE))?,
+            &None,
+            "an observed empty review set has no hold fingerprint",
+        )?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(None)?,
+            &None,
+            "an empty addressed store preserves the empty identity",
+        )?;
+        connection.with_transaction(|| {
+            for number in 0..257 {
+                connection
+                    .insert_feedback_quarantine(&format!("fq_{number:026}"), &input(WORKSPACE))?;
+            }
+            Ok(())
+        })?;
+        let initial = connection
+            .pending_feedback_quarantine_fingerprint(Some(WORKSPACE))?
+            .ok_or_else(|| TestFailure::new("pending holds need a fingerprint"))?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(Some(WORKSPACE))?,
+            &Some(initial.clone()),
+            "unchanged complete pages have a stable identity",
+        )?;
+        ensure(
+            !initial.contains("PRIVATE") && !initial.contains("private-source"),
+            "only the digest leaves the metadata reader",
+        )?;
+        connection.execute(
+            "UPDATE feedback_quarantine SET target_id = ?1 WHERE id = ?2",
+            &[
+                Value::Text("mem_11234567890123456789012345".to_owned()),
+                Value::Text(format!("fq_{:026}", 256)),
+            ],
+        )?;
+        let retargeted = connection.pending_feedback_quarantine_fingerprint(Some(WORKSPACE))?;
+        ensure(
+            retargeted.as_ref() != Some(&initial),
+            "a same-count edit on the second page changes admission identity",
+        )?;
+        let store_retargeted = connection.pending_feedback_quarantine_fingerprint(None)?;
+        ensure(
+            store_retargeted.is_some() && store_retargeted != retargeted,
+            "whole-store and workspace-scoped identities use distinct domains",
+        )?;
+        connection.execute(
+            "UPDATE feedback_quarantine SET reason = ?1, evidence_json = ?2 WHERE id = ?3",
+            &[
+                Value::Text("CHANGED-PRIVATE-REASON".to_owned()),
+                Value::Text("{\"private\":\"replacement\"}".to_owned()),
+                Value::Text(format!("fq_{:026}", 256)),
+            ],
+        )?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(Some(WORKSPACE))?,
+            &retargeted,
+            "review payload edits do not change which targets are held",
+        )?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(None)?,
+            &store_retargeted,
+            "whole-store admission also excludes review payloads",
+        )?;
+        connection.insert_feedback_quarantine(&format!("fq_{:026}", 999), &input(OTHER))?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(Some(WORKSPACE))?,
+            &retargeted,
+            "a foreign workspace cannot change this admission identity",
+        )?;
+        let foreign_store = connection.pending_feedback_quarantine_fingerprint(None)?;
+        ensure(
+            foreign_store != store_retargeted,
+            "a foreign hold on the second page changes whole-store authority",
+        )?;
+        connection.execute(
+            "UPDATE feedback_quarantine SET workspace_id = ?1 WHERE id = ?2",
+            &[
+                Value::Text(WORKSPACE.to_owned()),
+                Value::Text(format!("fq_{:026}", 999)),
+            ],
+        )?;
+        ensure(
+            connection.pending_feedback_quarantine_fingerprint(None)? != foreign_store,
+            "reassigning the same hold must change its owning-store authority",
+        )?;
+        connection.execute(
+            "UPDATE feedback_quarantine SET workspace_id = ?1 WHERE id = ?2",
+            &[
+                Value::Text(OTHER.to_owned()),
+                Value::Text(format!("fq_{:026}", 999)),
+            ],
+        )?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(None)?,
+            &foreign_store,
+            "restoring the owner restores whole-store authority",
+        )?;
+        connection.execute(
+            "UPDATE feedback_quarantine SET target_type = 'rule' WHERE id = ?1",
+            &[Value::Text(format!("fq_{:026}", 999))],
+        )?;
+        ensure(
+            connection.pending_feedback_quarantine_fingerprint(None)? != foreign_store,
+            "same-count foreign target edits beyond the first page invalidate reuse",
+        )?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(Some(WORKSPACE))?,
+            &retargeted,
+            "foreign changes still leave explicitly scoped authority untouched",
+        )?;
+        connection.execute(
+            "UPDATE feedback_quarantine SET status = 'rejected' WHERE workspace_id = ?1",
+            &[Value::Text(WORKSPACE.to_owned())],
+        )?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(Some(WORKSPACE))?,
+            &None,
+            "reviewed rows no longer hold candidates",
+        )?;
+        ensure(
+            connection
+                .pending_feedback_quarantine_fingerprint(None)?
+                .is_some(),
+            "foreign pending authority survives a local review",
+        )?;
+        connection.execute(
+            "UPDATE feedback_quarantine SET status = 'rejected' WHERE workspace_id = ?1",
+            &[Value::Text(OTHER.to_owned())],
+        )?;
+        ensure_equal(
+            &connection.pending_feedback_quarantine_fingerprint(None)?,
+            &None,
+            "reviewing the final foreign hold restores the empty identity",
+        )?;
+        ensure_equal(
+            &connection.total_workspace_generation()?,
+            &generation,
+            "review metadata does not advance workspace generation",
+        )?;
+        ensure(
+            connection.list_feedback_events(WORKSPACE)?.is_empty(),
+            "pending review is not accepted feedback",
+        )?;
+        connection
+            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO withheld_review_holds")?;
+        ensure(
+            connection
+                .pending_feedback_quarantine_fingerprint(Some(WORKSPACE))
+                .is_err(),
+            "an unreadable review set must not look empty",
+        )?;
+        ensure(
+            connection
+                .pending_feedback_quarantine_fingerprint(None)
+                .is_err(),
+            "unreadable whole-store authority must not look empty",
+        )
     }
 
     #[test]
@@ -63781,6 +66315,25 @@ UPDATE memories
         let stored = connection
             .get_memory_typed_fields_json(memory_id)?
             .ok_or_else(|| TestFailure::new("typed fields sidecar missing"))?;
+        let mut page_ids = vec!["mem_missing"; super::MEMORY_INDEX_METADATA_BATCH_SIZE];
+        page_ids.push(memory_id);
+        let (fields, queries) = super::capture_query_sql_for_test(|| {
+            connection.memory_typed_fields_for_export(&input.workspace_id, &page_ids)
+        });
+        let fields = fields?;
+        ensure_equal(&queries.len(), &2, "one typed-fields query per bind page")?;
+        ensure_equal(&fields.len(), &1, "only populated selected fields")?;
+        ensure_equal(
+            &fields.get(memory_id),
+            &Some(&stored),
+            "scalar/batch fields",
+        )?;
+        ensure(
+            connection
+                .memory_typed_fields_for_export("another-workspace", &[memory_id])?
+                .is_empty(),
+            "other workspace sidecars must not enter an export",
+        )?;
         let parsed: serde_json::Value =
             serde_json::from_str(&stored).map_err(|error| error.to_string())?;
         ensure_equal(
@@ -63910,6 +66463,238 @@ UPDATE memories
         )?;
 
         connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn memory_anchor_batch_skips_empty_population_and_deduplicates_source_reads() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        setup_workspace(&connection)?;
+        let ids = (0..257)
+            .map(|index| format!("mem_{index:026}"))
+            .collect::<Vec<_>>();
+        let mut requested = ids.iter().rev().map(String::as_str).collect::<Vec<_>>();
+        requested.extend([ids[0].as_str(), ids[256].as_str()]);
+        let unrelated = "mem_00000000000000000000000999";
+        for id in [
+            ids[0].as_str(),
+            ids[1].as_str(),
+            ids[256].as_str(),
+            unrelated,
+        ] {
+            connection.insert_memory(
+                id,
+                &test_memory_input(
+                    "wsp_01234567890123456789012345",
+                    "Ordinary prose without extracted anchors.",
+                ),
+            )?;
+        }
+        let (empty, queries) =
+            super::capture_query_sql_for_test(|| connection.list_memory_anchors_batch(&requested));
+        ensure(empty?.is_empty(), "ordinary memories have no anchor rows")?;
+        ensure_equal(
+            &queries.len(),
+            &1,
+            "confirmed empty anchor population avoids all per-memory reads",
+        )?;
+        ensure(
+            queries[0].ends_with("FROM memory_anchors LIMIT 1"),
+            "absence is observed with a bounded schema-validating read",
+        )?;
+        for (id, kind, value, freshness) in [
+            (
+                ids[0].as_str(),
+                MemoryAnchorKind::Symbol,
+                "Source::run",
+                MemoryAnchorFreshnessState::Suspect,
+            ),
+            (
+                ids[0].as_str(),
+                MemoryAnchorKind::Path,
+                "src/zeta.rs",
+                MemoryAnchorFreshnessState::Current,
+            ),
+            (
+                ids[0].as_str(),
+                MemoryAnchorKind::Path,
+                "src/alpha.rs",
+                MemoryAnchorFreshnessState::Stale,
+            ),
+            (
+                ids[256].as_str(),
+                MemoryAnchorKind::EnvVar,
+                "EE_PACK_TRACE",
+                MemoryAnchorFreshnessState::Current,
+            ),
+            (
+                unrelated,
+                MemoryAnchorKind::Path,
+                "src/unrelated.rs",
+                MemoryAnchorFreshnessState::Stale,
+            ),
+        ] {
+            let mut anchor = crate::models::CreateMemoryAnchorInput::from_raw(
+                id,
+                kind,
+                value,
+                0.73,
+                crate::models::MemoryAnchorSource::Explicit,
+                "test://anchor-batch",
+                3,
+            )
+            .ok_or_else(|| TestFailure::new("test anchor should build"))?;
+            anchor.freshness_state = freshness;
+            connection.upsert_memory_anchors(&[anchor])?;
+        }
+        connection.begin_read_snapshot()?;
+        let (anchors, queries) =
+            super::capture_query_sql_for_test(|| connection.list_memory_anchors_batch(&requested));
+        let anchors = anchors?;
+        ensure_equal(
+            &queries.len(),
+            &258,
+            "257 distinct IDs with anchors require one probe and one read per unique memory",
+        )?;
+        ensure(
+            queries.iter().skip(1).all(|sql| {
+                sql.contains("FROM memory_anchors WHERE memory_id = ?1 ORDER BY")
+                    && !sql.contains("?2")
+                    && !sql.contains(" IN (")
+                    && !sql.contains("FROM memories")
+                    && !sql.contains("JOIN memories")
+            }),
+            "anchor reads preserve indexed equality predicates and never hydrate memory bodies",
+        )?;
+        ensure_equal(
+            &anchors.len(),
+            &2,
+            "missing, anchor-free and unrelated memories remain absent",
+        )?;
+        ensure_equal(
+            &anchors[&ids[0]].len(),
+            &3,
+            "all first-memory anchors survive",
+        )?;
+        ensure_equal(&anchors[&ids[256]].len(), &1, "last-memory anchor survives")?;
+        for id in [&ids[0], &ids[1], &ids[2], &ids[256]] {
+            ensure_equal(
+                &anchors.get(id).cloned().unwrap_or_default(),
+                &connection.list_memory_anchors(id)?,
+                "batch and scalar readers preserve every field and canonical order",
+            )?;
+        }
+        ensure(
+            connection.begin_read_snapshot().is_err(),
+            "successful batch leaves the caller's snapshot open",
+        )?;
+        connection.rollback_read_snapshot()?;
+        let (single, queries) = super::capture_query_sql_for_test(|| {
+            connection.list_memory_anchors_batch(&[ids[0].as_str(), ids[0].as_str()])
+        });
+        ensure_equal(
+            &single?,
+            &std::collections::BTreeMap::from([(ids[0].clone(), anchors[&ids[0]].clone())]),
+            "duplicate single-memory requests retain the complete anchor set",
+        )?;
+        ensure_equal(
+            &queries.len(),
+            &1,
+            "one unique memory uses its scalar read without an extra population probe",
+        )?;
+        let (empty, queries) =
+            super::capture_query_sql_for_test(|| connection.list_memory_anchors_batch(&[]));
+        ensure(
+            empty?.is_empty() && queries.is_empty(),
+            "empty anchor requests perform no SQL",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn memory_anchor_batch_rejects_late_malformed_rows_and_storage_failures() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        // A permissive fixture models damaged stored rows without disabling
+        // constraints on a real schema. No memory table is needed by this API.
+        connection.execute_raw(
+            "CREATE TABLE memory_anchors (memory_id TEXT, anchor_kind TEXT, anchor_value_hash TEXT, redacted_anchor_value TEXT, confidence REAL, source TEXT, provenance TEXT, captured_span_hash TEXT, freshness_state TEXT, generation INTEGER, created_at TEXT, updated_at TEXT)",
+        )?;
+        let ids = (0..257)
+            .map(|index| format!("mem_{index:026}"))
+            .collect::<Vec<_>>();
+        let hash = format!("blake3:{}", "a".repeat(64));
+        for (id, freshness) in [(ids[0].as_str(), "current"), (ids[256].as_str(), "invalid")] {
+            connection.execute_for(
+                DbOperation::Execute,
+                "INSERT INTO memory_anchors VALUES (?1, 'path', ?2, '[path]', 0.8, 'remember', 'test://anchor-batch', ?2, ?3, 3, '2026-11-24T00:00:00Z', '2026-11-24T00:00:00Z')",
+                &[
+                    Value::Text(id.to_owned()),
+                    Value::Text(hash.clone()),
+                    Value::Text(freshness.to_owned()),
+                ],
+            )?;
+        }
+        let requested = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        connection.begin_read_snapshot()?;
+        let (failed, queries) =
+            super::capture_query_sql_for_test(|| connection.list_memory_anchors_batch(&requested));
+        let error = failed.expect_err("a malformed later memory must not return a partial batch");
+        ensure(
+            matches!(&error, DbError::MalformedRow { .. }),
+            "malformed batch rows retain the scalar decoder's failure",
+        )?;
+        ensure_equal(
+            &queries.len(),
+            &258,
+            "malformed row follows the presence probe and all earlier memory reads",
+        )?;
+        ensure_equal(
+            &error.to_string(),
+            &connection
+                .list_memory_anchors(&ids[256])
+                .expect_err("scalar reader must refuse the same malformed row")
+                .to_string(),
+            "batch and scalar readers report the same malformed row",
+        )?;
+        ensure_equal(
+            &connection.list_memory_anchors(&ids[0])?.len(),
+            &1,
+            "healthy neighbors remain readable after a failed batch",
+        )?;
+        ensure(
+            connection.begin_read_snapshot().is_err(),
+            "failed batch leaves the caller's snapshot open",
+        )?;
+        connection.rollback_read_snapshot()?;
+
+        connection.begin()?;
+        connection.execute_raw("ALTER TABLE memory_anchors RENAME TO unavailable_batch_anchors")?;
+        ensure(
+            connection.list_memory_anchors_batch(&requested).is_err(),
+            "storage failure must not become successful anchor absence",
+        )?;
+        connection.execute_raw("CREATE TABLE memory_anchors (memory_id TEXT)")?;
+        ensure(
+            connection.list_memory_anchors_batch(&requested).is_err(),
+            "an empty table with a broken projection must not authorize empty state",
+        )?;
+        let (empty, queries) =
+            super::capture_query_sql_for_test(|| connection.list_memory_anchors_batch(&[]));
+        ensure(
+            empty?.is_empty() && queries.is_empty(),
+            "empty input does not require an available anchor table",
+        )?;
+        ensure(
+            connection.begin_read_snapshot().is_err(),
+            "storage failure does not commit or roll back the caller's transaction",
+        )?;
+        connection.rollback()?;
+        ensure_equal(
+            &connection.list_memory_anchors_batch(&[ids[0].as_str()])?[&ids[0]].len(),
+            &1,
+            "caller rollback restores the source for an isolated retry",
+        )?;
         Ok(())
     }
 
@@ -64572,6 +67357,225 @@ UPDATE memories
             after.provenance_verification_note.is_none(),
             "trust update clears stale provenance verification note",
         )?;
+
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_memory_provenance_preserves_all_revision_states() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        setup_workspace(&connection)?;
+        let workspace_id = "wsp_01234567890123456789012345";
+
+        for (memory_id, tombstoned, superseded, status, hash_override) in [
+            (
+                "mem_01234567890123456789012345",
+                false,
+                false,
+                super::PROVENANCE_STATUS_VERIFIED,
+                None,
+            ),
+            (
+                "mem_01234567890123456789012346",
+                true,
+                false,
+                super::PROVENANCE_STATUS_MISMATCH,
+                Some("blake3:source-mismatch"),
+            ),
+            (
+                "mem_01234567890123456789012347",
+                false,
+                true,
+                super::PROVENANCE_STATUS_SKIPPED,
+                Some("blake3:source-skipped"),
+            ),
+            (
+                "mem_01234567890123456789012348",
+                true,
+                true,
+                super::PROVENANCE_STATUS_MISSING,
+                None,
+            ),
+        ] {
+            connection.insert_memory(
+                memory_id,
+                &simhash_test_memory_input(workspace_id, "Preserve recovered source integrity."),
+            )?;
+            if tombstoned {
+                ensure(
+                    connection
+                        .restore_imported_memory_tombstone(memory_id, "2030-01-02T00:00:00Z")?,
+                    "fixture tombstone is present",
+                )?;
+            }
+            if superseded {
+                ensure(
+                    connection
+                        .restore_imported_memory_supersession(memory_id, "2030-01-01T00:00:00Z")?,
+                    "fixture supersession is present",
+                )?;
+            }
+            let before = connection
+                .get_memory(memory_id)?
+                .ok_or_else(|| TestFailure::new("recovery fixture missing"))?;
+            let source_hash = if status == super::PROVENANCE_STATUS_MISSING {
+                None
+            } else {
+                hash_override.or(before.provenance_chain_hash.as_deref())
+            };
+            let input = super::RestoreMemoryProvenanceInput {
+                provenance_chain_hash: source_hash,
+                provenance_chain_hash_version: super::PROVENANCE_CHAIN_HASH_VERSION,
+                provenance_verification_status: status,
+                provenance_verified_at: Some("2026-11-01T12:34:56+02:00"),
+                provenance_verification_note: Some("Retained source inspection outcome."),
+            };
+            let mut expected = before.clone();
+            expected.provenance_chain_hash = source_hash.map(str::to_owned);
+            expected.provenance_verification_status = status.to_owned();
+            expected.provenance_verified_at = input.provenance_verified_at.map(str::to_owned);
+            expected.provenance_verification_note =
+                input.provenance_verification_note.map(str::to_owned);
+            for _ in 0..2 {
+                ensure(
+                    connection.restore_memory_provenance(memory_id, &input)?,
+                    "recovery updates existing rows, including historical revisions",
+                )?;
+                ensure_equal(
+                    &connection.get_memory(memory_id)?,
+                    &Some(expected.clone()),
+                    "recovery preserves exact provenance and unrelated memory fields",
+                )?;
+                ensure_equal(
+                    &connection.get_memory_superseded_at(memory_id)?,
+                    &superseded.then(|| "2030-01-01T00:00:00Z".to_owned()),
+                    "recovery leaves revision visibility unchanged",
+                )?;
+            }
+        }
+
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_memory_provenance_clears_optional_fields_without_reverification() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        setup_workspace(&connection)?;
+        let memory_id = "mem_01234567890123456789012345";
+        let workspace_id = "wsp_01234567890123456789012345";
+        connection.insert_memory(
+            memory_id,
+            &simhash_test_memory_input(workspace_id, "Restore an explicitly absent chain."),
+        )?;
+        connection.verify_sampled_memory_provenance(workspace_id, 1)?;
+        let mut expected = connection
+            .get_memory(memory_id)?
+            .ok_or_else(|| TestFailure::new("verified fixture missing"))?;
+        ensure(
+            expected.provenance_chain_hash.is_some()
+                && expected.provenance_verified_at.is_some()
+                && expected.provenance_verification_note.is_some(),
+            "fixture starts with populated optional provenance fields",
+        )?;
+        let input = super::RestoreMemoryProvenanceInput {
+            provenance_chain_hash: None,
+            provenance_chain_hash_version: super::PROVENANCE_CHAIN_HASH_VERSION,
+            provenance_verification_status: super::PROVENANCE_STATUS_UNVERIFIED,
+            provenance_verified_at: None,
+            provenance_verification_note: None,
+        };
+        ensure(
+            connection.restore_memory_provenance(memory_id, &input)?,
+            "explicit null recovery updates the memory",
+        )?;
+        expected.provenance_chain_hash = None;
+        expected.provenance_verification_status = super::PROVENANCE_STATUS_UNVERIFIED.to_owned();
+        expected.provenance_verified_at = None;
+        expected.provenance_verification_note = None;
+        ensure_equal(
+            &connection.get_memory(memory_id)?,
+            &Some(expected),
+            "all optional fields clear without regenerating the chain or advancing updated_at",
+        )?;
+        let report = connection.inspect_sampled_memory_provenance(workspace_id, 1)?;
+        ensure_equal(
+            &report.missing_count,
+            &1,
+            "missing chain remains observable",
+        )?;
+        ensure_equal(
+            &report.verified_count,
+            &0,
+            "restore does not reverify missing provenance",
+        )?;
+
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn restore_memory_provenance_rejects_invalid_fields_without_partial_update() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        setup_workspace(&connection)?;
+        let memory_id = "mem_01234567890123456789012345";
+        connection.insert_memory(
+            memory_id,
+            &simhash_test_memory_input(
+                "wsp_01234567890123456789012345",
+                "Reject invalid provenance recovery atomically.",
+            ),
+        )?;
+        let before = connection.get_memory(memory_id)?;
+        let valid = super::RestoreMemoryProvenanceInput {
+            provenance_chain_hash: Some("blake3:retained-source-chain"),
+            provenance_chain_hash_version: super::PROVENANCE_CHAIN_HASH_VERSION,
+            provenance_verification_status: super::PROVENANCE_STATUS_MISMATCH,
+            provenance_verified_at: Some("2026-11-01T00:00:00Z"),
+            provenance_verification_note: Some("Retained source mismatch."),
+        };
+        ensure(
+            !connection.restore_memory_provenance("mem_nonexistent0000000000000", &valid)?,
+            "recovery does not create orphan memories",
+        )?;
+        for invalid in [
+            super::RestoreMemoryProvenanceInput {
+                provenance_chain_hash: Some("wrong-prefix"),
+                ..valid
+            },
+            super::RestoreMemoryProvenanceInput {
+                provenance_chain_hash_version: "ee.memory.provenance_chain.v2",
+                ..valid
+            },
+            super::RestoreMemoryProvenanceInput {
+                provenance_verification_status: "unknown",
+                ..valid
+            },
+            super::RestoreMemoryProvenanceInput {
+                provenance_verified_at: Some(" "),
+                ..valid
+            },
+            super::RestoreMemoryProvenanceInput {
+                provenance_verification_note: Some(""),
+                ..valid
+            },
+        ] {
+            ensure(
+                connection
+                    .restore_memory_provenance(memory_id, &invalid)
+                    .is_err(),
+                "schema constraints reject invalid recovery values",
+            )?;
+            ensure_equal(
+                &connection.get_memory(memory_id)?,
+                &before,
+                "rejected recovery leaves all memory fields unchanged",
+            )?;
+        }
 
         connection.close()?;
         Ok(())

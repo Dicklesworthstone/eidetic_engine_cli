@@ -7,6 +7,8 @@
   },
   "surfaces": ["mesh import", "mesh status", "doctor"],
   "severity": "high",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "It is declared only in src/mesh/anti_entropy_model.rs, which is outside the library's module tree; only tests/mesh_anti_entropy_model.rs compiles it. Its repair names ee mesh repair, which does not exist.",
   "repair_present": true,
   "trigger": {
     "description": "A peer event is malformed, hash-mismatched, policy-denied, or schema-incompatible and must be retained as quarantine evidence without advancing the import cursor.",

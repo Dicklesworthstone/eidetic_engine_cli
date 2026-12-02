@@ -422,6 +422,265 @@ fn native_rule_pack_hydration_batches_bodies_and_relations_without_changing_item
 }
 
 #[test]
+fn mixed_pack_hydration_reads_only_missing_rule_parents_and_preserves_pack() {
+    let f = Fixture::new();
+    let matched = (1..=100)
+        .map(|seed| f.add(seed, |_| {}, |_| {}))
+        .collect::<Vec<_>>();
+    let additional = f.add(101, |_| {}, |_| {});
+    let derived = f.add(
+        102,
+        |_| {},
+        |rule| {
+            rule.source_memory_ids = vec![matched[0].memory.clone(), additional.memory.clone()];
+        },
+    );
+    let matched_ids = matched
+        .iter()
+        .map(|pair| pair.memory.as_str())
+        .collect::<Vec<_>>();
+    let preloaded = f.db.get_memories_batch(&matched_ids).unwrap();
+    assert_eq!(preloaded.len(), 100);
+    let ids = matched_ids
+        .iter()
+        .copied()
+        .chain(std::iter::once(derived.rule.as_str()))
+        .collect::<Vec<_>>();
+    let filters = QueryFilters {
+        temporal: QueryTemporalFilters {
+            validity: Some(QueryTemporalValidity {
+                posture: QueryTemporalValidityPosture::Strict,
+                reference_time: Some(timestamp(BOUND)),
+            }),
+            ..QueryTemporalFilters::default()
+        },
+        ..QueryFilters::default()
+    };
+    let (cold, cold_queries) = crate::db::capture_query_sql_for_test(|| f.resolve(&ids, &filters));
+    let (warm, warm_queries) = crate::db::capture_query_sql_for_test(|| {
+        f.resolve_with_admission(report(&ids), &filters, false, Some(&preloaded))
+    });
+    let body_reads = |queries: &[String]| {
+        queries
+            .iter()
+            .filter(|sql| {
+                sql.starts_with("SELECT id, workspace_id, level, kind, content,")
+                    && (sql.contains("FROM memories WHERE id =")
+                        || sql.contains("FROM memories WHERE id IN ("))
+            })
+            .count()
+    };
+    assert_eq!(body_reads(&cold_queries), 101);
+    assert_eq!(
+        body_reads(&warm_queries),
+        1,
+        "one uncached parent must not rehydrate the hundred admitted search rows"
+    );
+    assert_eq!(warm.metrics.unique_memory_ids, 101);
+    assert_eq!(warm.metrics.memory_batch_reads, 1);
+    assert_eq!(warm.memories.len(), 100);
+    assert_eq!(warm.candidates.len(), 1);
+    assert_eq!(warm.memories, cold.memories);
+    assert_eq!(warm.candidates, cold.candidates);
+    assert_eq!(warm.degraded, cold.degraded);
+
+    let mut request = ContextRequest::from_query("prepare release").unwrap();
+    request.budget = crate::pack::TokenBudget::new(16_384).unwrap();
+    request.reference_time = Some(timestamp(BOUND));
+    let assemble = |mut resolved: Resolution| {
+        let mut draft =
+            crate::pack::assemble_draft(&request.query, request.budget, resolved.memories).unwrap();
+        append_ranked_native_pack_items(
+            resolved.candidates,
+            Vec::new(),
+            &request,
+            None,
+            &mut draft,
+            &mut resolved.degraded,
+        );
+        draft.hash = Some(compute_pack_hash(&request, &draft, &resolved.degraded));
+        draft
+    };
+    assert_eq!(
+        assemble(warm),
+        assemble(cold),
+        "partial source reuse must preserve ordered items, content, provenance, and pack hash"
+    );
+}
+
+#[test]
+fn mixed_pack_hydration_failure_withholds_preloaded_memories_and_rules() {
+    let f = Fixture::new();
+    let cached = f.add(1, |_| {}, |_| {});
+    let missing = f.add(2, |_| {}, |_| {});
+    let derived = f.add(
+        3,
+        |_| {},
+        |rule| rule.source_memory_ids = vec![cached.memory.clone(), missing.memory.clone()],
+    );
+    let preloaded = f.db.get_memories_batch(&[&cached.memory]).unwrap();
+    f.db.execute_raw("ALTER TABLE memories RENAME COLUMN content TO unavailable_content")
+        .unwrap();
+    let resolved = f.resolve_with_admission(
+        report(&[&cached.memory, &cached.rule, &derived.rule]),
+        &QueryFilters::default(),
+        false,
+        Some(&preloaded),
+    );
+    assert!(
+        resolved.memories.is_empty(),
+        "a failed missing-row read must not become success for the cached subset"
+    );
+    assert!(resolved.candidates.is_empty());
+    assert_eq!(resolved.metrics.memory_batch_reads, 1);
+    assert!(resolved.degraded.iter().any(|entry| {
+        entry.code == "context_candidate_memory_batch_unavailable"
+            && entry
+                .message
+                .contains("Context candidate memories could not be batch-loaded")
+    }));
+}
+
+#[test]
+fn mixed_pack_hydration_uses_local_parent_authority_over_global_preloads() {
+    let local = Fixture::new();
+    let global = Fixture::new();
+    let cached = local.add(1, |_| {}, |_| {});
+    let parent = local.add(2, |_| {}, |_| {});
+    let additional = local.add(3, |_| {}, |_| {});
+    let derived = local.add(
+        4,
+        |_| {},
+        |rule| rule.source_memory_ids = vec![parent.memory.clone(), additional.memory.clone()],
+    );
+    let global_pair = global.add(
+        2,
+        |memory| {
+            memory.content = "Unrelated global body must not supply a local parent.".to_owned()
+        },
+        |_| {},
+    );
+    let global_row = global.db.get_memory(&global_pair.memory).unwrap().unwrap();
+    for returned_global_hit in [false, true] {
+        for copied_workspace in [false, true] {
+            let mut preloaded = local.db.get_memories_batch(&[&cached.memory]).unwrap();
+            let mut global_row = global_row.clone();
+            if copied_workspace {
+                global_row.workspace_id = local.workspace_id.clone();
+            }
+            global_row.tombstoned_at = Some(OLD.to_owned());
+            preloaded.insert(parent.memory.clone(), global_row);
+            let mut search = report(&[&cached.memory, &derived.rule]);
+            if returned_global_hit {
+                let mut hit = report(&[&parent.memory]).results.remove(0);
+                hit.metadata = Some(serde_json::json!({
+                    "storeLane": crate::core::global_store::GLOBAL_PROVENANCE_LANE
+                }));
+                search.results.push(hit);
+            }
+            let cold = local.resolve_report(search.clone(), &QueryFilters::default());
+            let (warm, queries) = crate::db::capture_query_sql_for_test(|| {
+                local.resolve_with_admission(
+                    search,
+                    &QueryFilters::default(),
+                    false,
+                    Some(&preloaded),
+                )
+            });
+            assert_eq!(warm.metrics.unique_memory_ids, 3);
+            assert_eq!(warm.metrics.memory_batch_reads, 1);
+            assert_eq!(
+                sources(&warm.candidates),
+                BTreeSet::from([derived.rule.clone()]),
+                "a foreign or copied-workspace preload must not replace the live local parent"
+            );
+            assert_eq!(warm.memories, cold.memories);
+            assert_eq!(warm.candidates, cold.candidates);
+            assert_eq!(warm.degraded, cold.degraded);
+            assert_eq!(
+                queries
+                    .iter()
+                    .filter(|sql| {
+                        sql.starts_with("SELECT id, workspace_id, level, kind, content,")
+                            && (sql.contains("FROM memories WHERE id =")
+                                || sql.contains("FROM memories WHERE id IN ("))
+                    })
+                    .count(),
+                2,
+                "reuse the admitted local hit, but locally hydrate both native parents"
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_pack_hydration_local_absence_cannot_fall_back_to_a_global_parent() {
+    let local = Fixture::new();
+    let global = Fixture::new();
+    let cached = local.add(1, |_| {}, |_| {});
+    let additional = local.add(3, |_| {}, |_| {});
+    let global_pair = global.add(2, |_| {}, |_| {});
+    let mut global_row = global.db.get_memory(&global_pair.memory).unwrap().unwrap();
+    // Namespace equality is not proof that a separately admitted global row
+    // exists in the local source database.
+    global_row.workspace_id = local.workspace_id.clone();
+    let mut preloaded = local.db.get_memories_batch(&[&cached.memory]).unwrap();
+    preloaded.insert(global_pair.memory.clone(), global_row);
+    let ids = [
+        cached.memory.as_str(),
+        global_pair.memory.as_str(),
+        additional.memory.as_str(),
+    ];
+    let mut degraded = Vec::new();
+    let (memories, _, used_full_preload) = load_candidate_batch_maps_with_preloaded(
+        &local.db,
+        &ids,
+        Some(&preloaded),
+        std::iter::once(cached.memory.as_str()),
+        &mut degraded,
+    );
+    assert!(!used_full_preload);
+    assert!(memories.get(&cached.memory).is_some());
+    assert!(memories.get(&additional.memory).is_some());
+    assert!(memories.get(&global_pair.memory).is_none());
+    assert!(degraded.is_empty());
+
+    // A stale native projection still names the missing local row. Neither
+    // native parent gate may turn the global cache's same-ID bytes into proof.
+    let original = local.projection(&additional);
+    let projection = RuleIndexProjection::new(
+        original.rule().clone(),
+        &local.workspace,
+        original.tags().to_vec(),
+        vec![global_pair.memory.clone()],
+    );
+    assert!(
+        rule_sources_admission(
+            &local.db,
+            &projection,
+            &memories,
+            &QueryTemporalFilters::default(),
+            false,
+            &mut BTreeMap::new(),
+            &mut degraded,
+        )
+        .is_none()
+    );
+    assert!(!linked_evidence_memory_admitted(
+        &memories,
+        &global_pair.memory,
+        &local.workspace_id,
+        "ev_missing_local_parent",
+        &mut degraded,
+    ));
+    assert_eq!(
+        memories.into_owned(),
+        local.db.get_memories_batch(&ids).unwrap(),
+        "successful local absence must have exactly the cold source-read result"
+    );
+}
+
+#[test]
 fn cached_rule_hits_cannot_bypass_current_native_review_holds() {
     let f = Fixture::new();
     let admitted = f.add(1, |_| {}, |_| {});
@@ -1440,6 +1699,316 @@ fn path_scoped_and_retired_rules_cannot_hydrate_an_unscoped_pack() {
 }
 
 #[test]
+fn populated_closed_seals_block_memories_and_rules_but_revealed_placeholders_are_admitted() {
+    let f = Fixture::new();
+    let live = f.add(1, |_| {}, |_| {});
+    let sealed = f.add(
+        2,
+        |memory| memory.content = "Unrevealed release experiment.".to_owned(),
+        |_| {},
+    );
+    f.db.insert_memory_seal(
+        &sealed.memory,
+        &crate::models::memory_seal_commitment(b"Unrevealed release experiment."),
+        OLD,
+    )
+    .unwrap();
+    let revealed = f.add(
+        3,
+        |memory| memory.content = crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT.to_owned(),
+        |_| {},
+    );
+    f.db.insert_memory_seal(
+        &revealed.memory,
+        &crate::models::memory_seal_commitment(
+            crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT.as_bytes(),
+        ),
+        OLD,
+    )
+    .unwrap();
+    assert!(
+        f.db.mark_memory_seal_revealed(&revealed.memory, NEW)
+            .unwrap()
+    );
+
+    let resolved = f.resolve(
+        &[
+            &sealed.rule,
+            &live.rule,
+            &revealed.rule,
+            &sealed.memory,
+            &live.memory,
+            &revealed.memory,
+        ],
+        &QueryFilters::default(),
+    );
+    assert_eq!(
+        sources(&resolved.candidates),
+        BTreeSet::from([live.rule, revealed.rule])
+    );
+    assert_eq!(
+        resolved
+            .memories
+            .iter()
+            .map(|candidate| candidate.memory_id.to_string())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([live.memory, revealed.memory])
+    );
+    assert!(
+        resolved
+            .degraded
+            .iter()
+            .any(|entry| entry.code == "context_candidate_sealed")
+    );
+    assert_eq!(
+        f.db.get_memory(&sealed.memory).unwrap().unwrap().content,
+        "Unrevealed release experiment.",
+        "admission withholds the stored bytes without rewriting them"
+    );
+}
+
+#[test]
+fn inherited_seals_guard_memory_rule_and_graph_candidates_until_root_reveal() {
+    let f = Fixture::new();
+    let live = f.add(1, |_| {}, |_| {});
+    let root = f.add(
+        2,
+        |memory| memory.content = crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT.to_owned(),
+        |_| {},
+    );
+    let revision = f.add(
+        3,
+        |memory| memory.content = "Unrevealed release revision.".to_owned(),
+        |_| {},
+    );
+    f.db.execute_raw(&format!(
+        "UPDATE memories SET logical_id = '{}' WHERE id = '{}'",
+        root.memory, revision.memory
+    ))
+    .unwrap();
+    f.db.insert_memory_seal(
+        &root.memory,
+        &crate::models::memory_seal_commitment(b"Unrevealed release revision."),
+        OLD,
+    )
+    .unwrap();
+    assert!(f.db.get_memory_seal(&revision.memory).unwrap().is_none());
+
+    for revealed in [false, true] {
+        if revealed {
+            assert!(f.db.mark_memory_seal_revealed(&root.memory, NEW).unwrap());
+        }
+        let before = f.db.logical_table_digests().unwrap();
+        let (resolved, queries) = crate::db::capture_query_sql_for_test(|| {
+            f.resolve(
+                &[&revision.rule, &live.rule, &revision.memory, &live.memory],
+                &QueryFilters::default(),
+            )
+        });
+        let mut expected_rules = BTreeSet::from([live.rule.clone()]);
+        let mut expected_memories = BTreeSet::from([live.memory.clone()]);
+        if revealed {
+            expected_rules.insert(revision.rule.clone());
+            expected_memories.insert(revision.memory.clone());
+        }
+        assert_eq!(sources(&resolved.candidates), expected_rules);
+        assert_eq!(
+            resolved
+                .memories
+                .iter()
+                .map(|candidate| candidate.memory_id.to_string())
+                .collect::<BTreeSet<_>>(),
+            expected_memories
+        );
+        assert_eq!(
+            queries
+                .iter()
+                .filter(|sql| sql.contains("FROM memories AS candidate")
+                    && sql.contains("LEFT JOIN memory_seals AS direct_seal")
+                    && sql.contains("candidate.id IN ("))
+                .count(),
+            1,
+            "one effective-seal batch covers memories and their rule dependents"
+        );
+
+        let hints = crate::models::QueryGraphHints {
+            enabled: true,
+            seed_memories: vec![revision.memory.clone(), live.memory.clone()],
+            ..crate::models::QueryGraphHints::default()
+        };
+        let mut degraded = Vec::new();
+        let (nodes, _, _) = graph_hint_nodes(
+            &f.db,
+            &hints,
+            &BTreeSet::from([f.workspace_id.clone()]),
+            false,
+            &mut degraded,
+        );
+        assert_eq!(
+            nodes.into_keys().collect::<BTreeSet<_>>(),
+            expected_memories
+        );
+        assert_eq!(f.db.logical_table_digests().unwrap(), before);
+    }
+    assert_eq!(
+        f.db.get_memory(&revision.memory).unwrap().unwrap().content,
+        "Unrevealed release revision.",
+        "admission never rewrites revision content"
+    );
+}
+
+#[test]
+fn invalid_seal_lineage_isolated_fallback_keeps_unrelated_candidates() {
+    let f = Fixture::new();
+    let live = f.add(1, |_| {}, |_| {});
+    let broken = f.add(
+        2,
+        |memory| memory.content = "Unverified release revision.".to_owned(),
+        |_| {},
+    );
+    let missing_root = MemoryId::from_uuid(uuid::Uuid::from_u128(99)).to_string();
+    f.db.execute_raw(&format!(
+        "UPDATE memories SET logical_id = '{missing_root}' WHERE id = '{}'",
+        broken.memory
+    ))
+    .unwrap();
+    let before = f.db.logical_table_digests().unwrap();
+    let (resolved, queries) = crate::db::capture_query_sql_for_test(|| {
+        f.resolve(
+            &[&broken.rule, &live.rule, &broken.memory, &live.memory],
+            &QueryFilters::default(),
+        )
+    });
+    assert_eq!(sources(&resolved.candidates), BTreeSet::from([live.rule]));
+    assert_eq!(resolved.memories.len(), 1);
+    assert_eq!(resolved.memories[0].memory_id.to_string(), live.memory);
+    assert!(resolved.degraded.iter().any(|entry| {
+        entry.code == "context_candidate_memory_batch_unavailable"
+            && entry.message.contains("excluded fail closed")
+    }));
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|sql| {
+                sql.starts_with("SELECT 1 WHERE EXISTS (SELECT 1 FROM memory_seals LIMIT 1)")
+            })
+            .count(),
+        3,
+        "the batch and each unique fallback source still verify seal authority"
+    );
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|sql| sql.contains("FROM memories AS candidate")
+                && sql.contains("LEFT JOIN memory_seals AS direct_seal")
+                && sql.contains("candidate.id IN ("))
+            .count(),
+        2,
+        "the failed batch and broken source retain strict lineage reads; the healthy source proves absence"
+    );
+    let memory = f.db.get_memory(&broken.memory).unwrap().unwrap();
+    let mut degraded = Vec::new();
+    assert_eq!(
+        context_memory_seal_admission(
+            &f.db,
+            &memory,
+            &mut degraded,
+            "context_candidate_memory_batch_unavailable",
+            ContextResponseSeverity::Medium,
+            "Test revision admission",
+        ),
+        ContextMemorySealAdmission::LookupUnavailable
+    );
+    assert_eq!(f.db.logical_table_digests().unwrap(), before);
+}
+
+#[test]
+fn graph_seed_admission_checks_seals_independent_of_body_and_lexical_fallback_agrees() {
+    let f = Fixture::new();
+    let live = f.add(1, |_| {}, |_| {});
+    let sealed = f.add(
+        2,
+        |memory| memory.content = "Unrevealed release experiment.".to_owned(),
+        |_| {},
+    );
+    f.db.insert_memory_seal(
+        &sealed.memory,
+        &crate::models::memory_seal_commitment(b"Unrevealed release experiment."),
+        OLD,
+    )
+    .unwrap();
+    let hints = crate::models::QueryGraphHints {
+        enabled: true,
+        seed_memories: vec![sealed.memory.clone(), live.memory.clone()],
+        ..crate::models::QueryGraphHints::default()
+    };
+    let mut degraded = Vec::new();
+    let (nodes, _, _) = graph_hint_nodes(
+        &f.db,
+        &hints,
+        &BTreeSet::from([f.workspace_id.clone()]),
+        false,
+        &mut degraded,
+    );
+    assert_eq!(
+        nodes.into_keys().collect::<BTreeSet<_>>(),
+        BTreeSet::from([live.memory.clone()])
+    );
+    let fallback = lexical_memory_fallback_hits(
+        &f.db,
+        &f.workspace,
+        "release",
+        20,
+        FallbackMemorySelection::NotTombstoned,
+        Some(timestamp(BOUND)),
+        false,
+        false,
+        false,
+        Vec::new(),
+        &mut degraded,
+    );
+    assert_eq!(
+        fallback
+            .into_iter()
+            .map(|hit| hit.doc_id)
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([live.memory])
+    );
+}
+
+#[test]
+fn malformed_seal_batches_fall_back_without_admitting_affected_bodies_or_rules() {
+    let f = Fixture::new();
+    let live = f.add(1, |_| {}, |_| {});
+    let malformed = f.add(2, |_| {}, |_| {});
+    f.db.insert_memory_seal(
+        &malformed.memory,
+        &crate::models::memory_seal_commitment(b"private experiment"),
+        OLD,
+    )
+    .unwrap();
+    f.db.execute_raw(&format!(
+        "UPDATE memory_seals SET sealed_at = 'invalid-seal-time' WHERE memory_id = '{}'",
+        malformed.memory
+    ))
+    .unwrap();
+    assert!(f.db.get_memory_seal(&malformed.memory).is_err());
+    let resolved = f.resolve(
+        &[&malformed.rule, &live.rule, &malformed.memory, &live.memory],
+        &QueryFilters::default(),
+    );
+    assert_eq!(sources(&resolved.candidates), BTreeSet::from([live.rule]));
+    assert_eq!(resolved.memories.len(), 1);
+    assert_eq!(resolved.memories[0].memory_id.to_string(), live.memory);
+    assert!(
+        resolved
+            .degraded
+            .iter()
+            .any(|entry| entry.code == "context_candidate_memory_batch_unavailable")
+    );
+}
+
+#[test]
 fn source_lifecycle_and_seal_requirements_still_guard_rule_hydration() {
     let f = Fixture::new();
     let live = f.add(1, |_| {}, |_| {});
@@ -1582,18 +2151,24 @@ fn native_rule_sources_enforce_lifecycle_and_seals_in_either_source_position() {
     assert_eq!(
         queries
             .iter()
-            .filter(|sql| sql.contains("FROM memories WHERE id IN ("))
+            .filter(|sql| {
+                sql.starts_with("SELECT id, workspace_id, level, kind, content,")
+                    && (sql.contains("FROM memories WHERE id =")
+                        || sql.contains("FROM memories WHERE id IN ("))
+            })
             .count(),
-        1,
-        "all required parents share one candidate-memory batch"
+        5,
+        "the five unique parents are hydrated once each by primary-key seeks"
     );
     assert_eq!(
         queries
             .iter()
-            .filter(|sql| sql.contains("FROM memory_seals WHERE"))
+            .filter(|sql| sql.contains("FROM memories AS candidate")
+                && sql.contains("LEFT JOIN memory_seals AS direct_seal")
+                && sql.contains("candidate.id IN ("))
             .count(),
-        2,
-        "each shared placeholder source needs one sidecar lookup"
+        1,
+        "all memory hits and shared rule parents use one effective-seal batch"
     );
     assert!(
         resolved
@@ -1735,18 +2310,32 @@ fn native_rule_later_sources_cannot_hide_behind_partial_preloads_or_unreadable_s
         |rule| rule.source_memory_ids = vec![live.memory.clone(), sealed.memory.clone()],
     );
     let preloaded = f.db.get_memories_batch(&[&live.memory]).unwrap();
-    let resolved = f.resolve_with_admission(
-        report(&[&derived.rule, &live.rule, &live.memory]),
-        &QueryFilters::default(),
-        false,
-        Some(&preloaded),
-    );
+    let (resolved, queries) = crate::db::capture_query_sql_for_test(|| {
+        f.resolve_with_admission(
+            report(&[&derived.rule, &live.rule, &live.memory]),
+            &QueryFilters::default(),
+            false,
+            Some(&preloaded),
+        )
+    });
     assert_eq!(
         sources(&resolved.candidates),
         BTreeSet::from([live.rule.clone()])
     );
     assert_eq!(resolved.metrics.unique_memory_ids, 2);
     assert_eq!(resolved.metrics.memory_batch_reads, 1);
+    assert_eq!(
+        queries
+            .iter()
+            .filter(|sql| {
+                sql.starts_with("SELECT id, workspace_id, level, kind, content,")
+                    && (sql.contains("FROM memories WHERE id =")
+                        || sql.contains("FROM memories WHERE id IN ("))
+            })
+            .count(),
+        1,
+        "only the uncached parent body is read; its seal still denies the derived rule"
+    );
     assert_eq!(resolved.memories.len(), 1);
     assert!(
         resolved
@@ -1761,12 +2350,8 @@ fn native_rule_later_sources_cannot_hide_behind_partial_preloads_or_unreadable_s
         &[&derived.rule, &live.rule, &live.memory],
         &QueryFilters::default(),
     );
-    assert_eq!(
-        sources(&unresolved.candidates),
-        BTreeSet::from([live.rule.clone()])
-    );
-    assert_eq!(unresolved.memories.len(), 1);
-    assert_eq!(unresolved.memories[0].memory_id.to_string(), live.memory);
+    assert!(sources(&unresolved.candidates).is_empty());
+    assert!(unresolved.memories.is_empty());
     assert!(
         unresolved
             .degraded

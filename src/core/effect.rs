@@ -1279,6 +1279,7 @@ pub(crate) const DRY_RUN_CAPABLE: &[&str] = &[
     "rationale attach",
     "recorder event",
     "recorder finish",
+    "recorder link add",
     "recorder start",
     "reflect ingest",
     "reflect propose",
@@ -1794,10 +1795,18 @@ impl EffectManifest {
             CommandEffect::read_only_db("model list", "List model registry entries"),
             CommandEffect::read_only_db("model status", "Inspect model registry status"),
             CommandEffect::read_only_db(
+                "outcome calibration",
+                "Compare historical predictions with accepted feedback",
+            ),
+            CommandEffect::read_only_db(
                 "outcome harvest",
                 "Preview bounded promotion candidates from verification tied directly to packs without writing storage",
             ),
             CommandEffect::read_only_db("outcome quarantine list", "List feedback quarantine rows"),
+            CommandEffect::read_only_db(
+                "outcome trace",
+                "Trace memory feedback and quarantine review",
+            ),
             CommandEffect::read_only_db("pack diff", "Compare persisted pack ledgers"),
             CommandEffect::read_only_db("pack replay", "Inspect persisted pack ledger"),
             CommandEffect::read_only(
@@ -1844,7 +1853,7 @@ impl EffectManifest {
                 "preflight guard",
                 "Alias for read-only advisory command-risk memory retrieval",
             ),
-            CommandEffect::read_only("plan goal", "Recommends recipes for goals"),
+            CommandEffect::read_only("plan goal", "Builds an ordered command plan for a goal"),
             CommandEffect::read_only_db(
                 "plan explain",
                 "Explains recipe provenance and applicability",
@@ -1896,6 +1905,10 @@ impl EffectManifest {
             CommandEffect::read_only_db(
                 "recorder events list",
                 "List persisted recorder events without mutation",
+            ),
+            CommandEffect::read_only_db(
+                "recorder links list",
+                "List persisted recorder associations in the selected workspace without mutation",
             ),
             CommandEffect::read_only(
                 "recorder flight replay",
@@ -3151,17 +3164,28 @@ impl EffectManifest {
                 vec!["memory_links", "audit_log"],
                 "List or create explicit memory links with deterministic idempotent audits",
             ),
-            CommandEffect::durable_write(
-                "memory anchors",
-                vec![
-                    "memory_code_anchor_sources",
-                    "memory_anchors",
-                    "memory_anchor_index",
-                    "search_index_jobs",
-                    "audit_log",
-                ],
-                "List code anchors read-only, or attach validated workspace-local path/symbol metadata with an audit and derived-index job without revising memory content or provenance",
-            ),
+            {
+                let mut anchors = CommandEffect::durable_write(
+                    "memory anchors",
+                    vec![
+                        "memory_code_anchor_sources",
+                        "memory_anchors",
+                        "memory_anchor_index",
+                        "search_index_jobs",
+                        "audit_log",
+                    ],
+                    "List and attach code anchors, or revalidate existing explicit path anchors against a reviewed workspace HEAD commit",
+                );
+                anchors.mutation_contract.idempotency_key = Some(
+                    "memory and normalized anchor identities; path revalidation also binds the reviewed commit",
+                );
+                anchors.mutation_contract.dry_run_behavior = Some(
+                    "list reads current anchors; --dry-run validates selected anchors and previews attachment or revalidation",
+                );
+                anchors.mutation_contract.index_generation_effect =
+                    "a changed anchor schedules its memory for derived-index reconciliation";
+                anchors
+            },
             CommandEffect::durable_write(
                 "index backfill-anchors",
                 vec![
@@ -3447,6 +3471,11 @@ impl EffectManifest {
                 "generated recorder run id",
                 "recorder run store",
                 "Persist a recorder run start row",
+            ),
+            CommandEffect::durable_write(
+                "recorder link add",
+                vec!["recorder_links", "audit_log"],
+                "Attach an existing artifact to a recorder run with an immutable audited receipt",
             ),
             CommandEffect::durable_state_write(
                 "recorder event",

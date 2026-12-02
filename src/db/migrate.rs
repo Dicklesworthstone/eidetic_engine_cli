@@ -202,8 +202,34 @@ pub fn plan_shard_fanout_migration_from_database(
 ) -> Result<ShardFanoutMigrationPlan, DomainError> {
     let mut workspaces = Vec::new();
     let source_exists = source_database_path.exists();
+    // Keep the workspace inventory, row counts and physical digest on the
+    // same side of any ee writer's commit.
+    let plan_guard = if source_exists {
+        Some(
+            super::lock_file_write_owner_gate(&super::DatabaseLocation::File(
+                source_database_path.clone(),
+            ))
+            .map_err(|error| {
+                storage_error(
+                    format!("Failed to fence source migration inventory: {error}"),
+                    None,
+                )
+            })?,
+        )
+    } else {
+        None
+    };
     let source = if source_exists {
-        let conn = DbConnection::open_file(&source_database_path).map_err(|error| {
+        shard::ensure_standalone_database(&source_database_path).map_err(|error| {
+            storage_error(
+                error.to_string(),
+                Some(
+                    "Recover the source database and checkpoint its WAL before replanning."
+                        .to_owned(),
+                ),
+            )
+        })?;
+        let conn = DbConnection::open_file_read_only(&source_database_path).map_err(|error| {
             storage_error(
                 format!("Failed to open source database: {error}"),
                 Some("ee doctor".to_owned()),
@@ -237,6 +263,7 @@ pub fn plan_shard_fanout_migration_from_database(
     if let Some(source) = source.as_ref() {
         annotate_workspace_row_counts(source, &mut plan)?;
     }
+    drop(plan_guard);
     annotate_catalog_hash_mismatch_blockers(&mut plan)?;
 
     Ok(plan)
@@ -330,15 +357,19 @@ pub fn apply_shard_fanout_migration(
         }
     };
 
-    let source = DbConnection::open_file(&plan.source_database_path).map_err(|error| {
-        storage_error(
+    // A later commit to the legacy database must not change the source of a
+    // partially completed fan-out. Both discovery and ATTACH use the verified
+    // rollback image named by the preservation receipt.
+    let source =
+        DbConnection::open_file_read_only(&preserved_source.preserved_path).map_err(|error| {
+            storage_error(
             format!("Failed to open source database for shard fan-out copy: {error}"),
             Some(
                 "Inspect the source database and rerun `ee migrate shard-fanout --dry-run --json`."
                     .to_owned(),
             ),
         )
-    })?;
+        })?;
     let source_tables = source_user_tables(&source)?;
 
     let catalog =
@@ -358,7 +389,7 @@ pub fn apply_shard_fanout_migration(
         outcomes.push(copy_workspace_to_shard(
             plan,
             workspace,
-            &source,
+            &preserved_source,
             &source_tables,
             &catalog,
         )?);
@@ -417,15 +448,18 @@ fn domain_error_for_preserve_failure(
 enum CopyScope {
     WorkspaceRegistry,
     WorkspaceColumn,
-    MemoryTags,
+    MemoryChild,
+    SentinelResult,
     RuleSourceMemories,
     RuleTags,
-    PackItems,
-    PackOmissions,
+    PackItemOrOmission,
+    PackChild,
     MemoryLinks,
     ArtifactLinks,
     RationaleTraceLinks,
+    RecorderRunsWithLinks,
     RecorderEvents,
+    RecorderEventsWithLinks,
     Skip,
 }
 
@@ -451,7 +485,7 @@ fn annotate_catalog_hash_mismatch_blockers(
     if !catalog_path.exists() {
         return Ok(());
     }
-    let catalog = DbConnection::open_file(catalog_path).map_err(|error| {
+    let catalog = DbConnection::open_file_read_only(catalog_path).map_err(|error| {
         storage_error(
             format!(
                 "Failed to open shard fan-out catalog {}: {error}",
@@ -500,10 +534,21 @@ fn annotate_catalog_hash_mismatch_blockers(
     Ok(())
 }
 
+enum ShardCopyError {
+    Database(DbError),
+    Verification(DomainError),
+}
+
+impl From<DbError> for ShardCopyError {
+    fn from(error: DbError) -> Self {
+        Self::Database(error)
+    }
+}
+
 fn copy_workspace_to_shard(
     plan: &ShardFanoutMigrationPlan,
     workspace: &ShardFanoutMigrationWorkspacePlan,
-    _source: &DbConnection,
+    preserved_source: &ShardFanoutPreservedSourceReport,
     source_tables: &BTreeSet<String>,
     catalog: &DbConnection,
 ) -> Result<ShardFanoutMigrationWorkspaceOutcome, DomainError> {
@@ -548,14 +593,34 @@ fn copy_workspace_to_shard(
     apply_schema_migrations_deterministically(&target)?;
 
     let target_tables = source_user_tables(&target)?;
-    let before_counts = workspace_row_counts_excluding_migration_audit(
-        &target,
-        &target_tables,
-        &workspace.workspace_id,
-        None,
-    )?;
-    attach_source_database(&target, &plan.source_database_path)?;
-    let copy_result = target.with_transaction(|| {
+    attach_source_database(&target, &preserved_source.preserved_path)?;
+    let copy_result = target.with_transaction_error(|| {
+        // Counts below are scoped to the requested workspace. An unregistered
+        // destination can satisfy all those counts while retaining a second
+        // workspace's memories. Reject it before copying or issuing a receipt.
+        let foreign_workspace = target.query(
+            "SELECT 1 FROM main.workspaces WHERE id IS NULL OR id <> ?1 LIMIT 1",
+            &[Value::Text(workspace.workspace_id.clone())],
+        )?;
+        if !foreign_workspace.is_empty() {
+            return Err(ShardCopyError::Verification(storage_error(
+                format!(
+                    "Shard {} already contains a different workspace.",
+                    shard_path.display()
+                ),
+                Some("Inspect the existing shard and choose a clean shard directory.".to_owned()),
+            )));
+        }
+        let counts = || {
+            workspace_row_counts_excluding_migration_audit(
+                &target,
+                &target_tables,
+                &workspace.workspace_id,
+                Some("main"),
+            )
+            .map_err(ShardCopyError::Verification)
+        };
+        let before_counts = counts()?;
         for table in ordered_copy_tables(source_tables, &target_tables) {
             if table == "audit_log" {
                 continue;
@@ -576,14 +641,17 @@ fn copy_workspace_to_shard(
             source_tables,
             &target_tables,
         )?;
-        Ok(())
+        let after_counts = counts()?;
+        verify_workspace_counts(workspace, &after_counts).map_err(ShardCopyError::Verification)?;
+        diff_counts(&before_counts, &after_counts).map_err(ShardCopyError::Verification)
     });
     let detach_result = target.execute_raw("DETACH DATABASE \"source\"");
-    copy_result.map_err(|error| {
-        storage_error(
+    let copied_row_counts_by_table = copy_result.map_err(|error| match error {
+        ShardCopyError::Verification(error) => error,
+        ShardCopyError::Database(error) => storage_error(
             format!("Failed to copy workspace {} into shard: {error}", workspace.workspace_id),
             Some("Inspect the source and shard databases, then rerun `ee migrate shard-fanout --dry-run --json`.".to_owned()),
-        )
+        ),
     })?;
     detach_result.map_err(|error| {
         storage_error(
@@ -592,13 +660,6 @@ fn copy_workspace_to_shard(
         )
     })?;
 
-    let after_counts = workspace_row_counts_excluding_migration_audit(
-        &target,
-        &target_tables,
-        &workspace.workspace_id,
-        None,
-    )?;
-    verify_workspace_counts(workspace, &after_counts)?;
     target
         .wal_checkpoint(WalCheckpointMode::Truncate)
         .map_err(|error| {
@@ -622,7 +683,6 @@ fn copy_workspace_to_shard(
 
     write_catalog_row(catalog, plan, workspace, shard_id, shard_path, &target_hash)?;
 
-    let copied_row_counts_by_table = diff_counts(&before_counts, &after_counts)?;
     let copied_row_count = copied_row_counts_by_table.values().copied().sum();
 
     Ok(ShardFanoutMigrationWorkspaceOutcome {
@@ -687,7 +747,8 @@ fn workspace_row_counts_with_excluded_audit_id(
     let mut counts = BTreeMap::new();
     for table in ordered_count_tables(tables) {
         let source_columns = table_columns(conn, &table)?;
-        let scope = copy_scope_for_table(&table, &source_columns);
+        let scope =
+            copy_scope_for_table(&table, &source_columns, tables.contains("recorder_links"));
         if scope == CopyScope::Skip {
             continue;
         }
@@ -880,7 +941,11 @@ fn copy_table_for_workspace(
     }
     let source_columns = table_columns_db(target, table, Some("source"))?;
     let target_columns = table_columns_db(target, table, None)?;
-    let scope = copy_scope_for_table(table, &source_columns);
+    let scope = copy_scope_for_table(
+        table,
+        &source_columns,
+        source_tables.contains("recorder_links"),
+    );
     if scope == CopyScope::Skip {
         return Ok(());
     }
@@ -1231,17 +1296,26 @@ fn ordered_copy_tables(
         "memories",
         "audit_log",
         "memory_tags",
+        "memory_seals",
+        "memory_anchors",
+        "memory_code_anchor_sources",
+        "memory_sentinel_specs",
+        "memory_sentinel_results",
         "curation_candidates",
         "procedural_rules",
         "rule_source_memories",
         "rule_tags",
         "search_index_jobs",
         "pack_records",
-        "pack_items",
-        "pack_omissions",
         "memory_links",
         "sessions",
         "evidence_spans",
+        // Native pack rows validate both the owner and the rule or session evidence
+        // with insertion triggers. Copy them only after all source parents exist.
+        "pack_items",
+        "pack_omissions",
+        "pack_evidence_items",
+        "pack_rule_items",
         "import_ledger",
         "feedback_events",
         "task_episodes",
@@ -1260,6 +1334,7 @@ fn ordered_copy_tables(
         "rationale_trace_links",
         "recorder_runs",
         "recorder_events",
+        "recorder_links",
         "certificates",
         "trust_quarantine",
         "learning_observations",
@@ -1293,18 +1368,25 @@ fn ordered_copy_tables(
     ordered
 }
 
-fn copy_scope_for_table(table: &str, columns: &[String]) -> CopyScope {
+fn copy_scope_for_table(table: &str, columns: &[String], has_recorder_links: bool) -> CopyScope {
     match table {
         "ee_schema_migrations" | "ee_advisory_locks" => CopyScope::Skip,
         "workspaces" => CopyScope::WorkspaceRegistry,
-        "memory_tags" => CopyScope::MemoryTags,
+        "memory_tags"
+        | "memory_seals"
+        | "memory_anchors"
+        | "memory_code_anchor_sources"
+        | "memory_sentinel_specs" => CopyScope::MemoryChild,
+        "memory_sentinel_results" => CopyScope::SentinelResult,
         "rule_source_memories" => CopyScope::RuleSourceMemories,
         "rule_tags" => CopyScope::RuleTags,
-        "pack_items" => CopyScope::PackItems,
-        "pack_omissions" => CopyScope::PackOmissions,
+        "pack_items" | "pack_omissions" => CopyScope::PackItemOrOmission,
+        "pack_evidence_items" | "pack_rule_items" => CopyScope::PackChild,
         "memory_links" => CopyScope::MemoryLinks,
         "artifact_links" => CopyScope::ArtifactLinks,
         "rationale_trace_links" => CopyScope::RationaleTraceLinks,
+        "recorder_runs" if has_recorder_links => CopyScope::RecorderRunsWithLinks,
+        "recorder_events" if has_recorder_links => CopyScope::RecorderEventsWithLinks,
         "recorder_events" => CopyScope::RecorderEvents,
         _ if columns.iter().any(|column| column == "workspace_id") => CopyScope::WorkspaceColumn,
         _ => CopyScope::Skip,
@@ -1323,20 +1405,30 @@ fn workspace_predicate(
     let artifacts = table_ref(schema, "artifacts");
     let traces = table_ref(schema, "rationale_traces");
     let recorder_runs = table_ref(schema, "recorder_runs");
+    let recorder_links = table_ref(schema, "recorder_links");
     match scope {
         CopyScope::WorkspaceRegistry => Some(format!("row.\"id\" = {workspace}")),
         CopyScope::WorkspaceColumn => Some(format!("row.\"workspace_id\" = {workspace}")),
-        CopyScope::MemoryTags => Some(format!(
+        CopyScope::MemoryChild => Some(format!(
             "EXISTS (SELECT 1 FROM {memories} AS m WHERE m.\"id\" = row.\"memory_id\" AND m.\"workspace_id\" = {workspace})"
         )),
+        CopyScope::SentinelResult => {
+            let specs = table_ref(schema, "memory_sentinel_specs");
+            Some(format!(
+                "row.spec_hash IN (SELECT spec_hash FROM {specs} WHERE memory_id IN (SELECT id FROM {memories} WHERE workspace_id = {workspace}))"
+            ))
+        }
         CopyScope::RuleSourceMemories => Some(format!(
             "EXISTS (SELECT 1 FROM {rules} AS r WHERE r.\"id\" = row.\"rule_id\" AND r.\"workspace_id\" = {workspace}) AND EXISTS (SELECT 1 FROM {memories} AS m WHERE m.\"id\" = row.\"memory_id\" AND m.\"workspace_id\" = {workspace})"
         )),
         CopyScope::RuleTags => Some(format!(
             "EXISTS (SELECT 1 FROM {rules} AS r WHERE r.\"id\" = row.\"rule_id\" AND r.\"workspace_id\" = {workspace})"
         )),
-        CopyScope::PackItems | CopyScope::PackOmissions => Some(format!(
-            "EXISTS (SELECT 1 FROM {packs} AS p WHERE p.\"id\" = row.\"pack_id\" AND p.\"workspace_id\" = {workspace}) AND EXISTS (SELECT 1 FROM {memories} AS m WHERE m.\"id\" = row.\"memory_id\" AND m.\"workspace_id\" = {workspace})"
+        CopyScope::PackItemOrOmission => Some(format!(
+            "EXISTS (SELECT 1 FROM {packs} AS p WHERE p.id = row.pack_id AND p.workspace_id = {workspace}) AND (row.memory_id IS NULL OR EXISTS (SELECT 1 FROM {memories} AS m WHERE m.id = row.memory_id AND m.workspace_id = {workspace}))"
+        )),
+        CopyScope::PackChild => Some(format!(
+            "EXISTS (SELECT 1 FROM {packs} AS p WHERE p.id = row.pack_id AND p.workspace_id = {workspace})"
         )),
         CopyScope::MemoryLinks => Some(format!(
             "EXISTS (SELECT 1 FROM {memories} AS src WHERE src.\"id\" = row.\"src_memory_id\" AND src.\"workspace_id\" = {workspace}) AND EXISTS (SELECT 1 FROM {memories} AS dst WHERE dst.\"id\" = row.\"dst_memory_id\" AND dst.\"workspace_id\" = {workspace})"
@@ -1346,6 +1438,12 @@ fn workspace_predicate(
         )),
         CopyScope::RationaleTraceLinks => Some(format!(
             "EXISTS (SELECT 1 FROM {traces} AS t WHERE t.\"trace_id\" = row.\"trace_id\" AND t.\"workspace_id\" = {workspace})"
+        )),
+        CopyScope::RecorderRunsWithLinks => Some(format!(
+            "row.\"workspace_id\" = {workspace} OR (row.\"workspace_id\" IS NULL AND EXISTS (SELECT 1 FROM {recorder_links} AS l WHERE l.\"run_id\" = row.\"run_id\" AND l.\"workspace_id\" = {workspace}))"
+        )),
+        CopyScope::RecorderEventsWithLinks => Some(format!(
+            "EXISTS (SELECT 1 FROM {recorder_runs} AS r WHERE r.\"run_id\" = row.\"run_id\" AND (r.\"workspace_id\" = {workspace} OR (r.\"workspace_id\" IS NULL AND EXISTS (SELECT 1 FROM {recorder_links} AS l WHERE l.\"run_id\" = r.\"run_id\" AND l.\"workspace_id\" = {workspace}))))"
         )),
         CopyScope::RecorderEvents => Some(format!(
             "EXISTS (SELECT 1 FROM {recorder_runs} AS r WHERE r.\"run_id\" = row.\"run_id\" AND r.\"workspace_id\" = {workspace})"
@@ -1626,6 +1724,123 @@ mod tests {
     }
 
     #[test]
+    fn shard_copy_reads_preserved_content_after_live_source_changes() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = temp.path().join("ee.db");
+        let source = DbConnection::open_file(&path).map_err(|error| error.to_string())?;
+        apply_schema_migrations_deterministically(&source).map_err(|error| error.to_string())?;
+        seed_two_workspace_source(&source)?;
+        source
+            .wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
+        drop(source);
+
+        let plan = plan_shard_fanout_migration_from_database(
+            path.clone(),
+            Some(temp.path().join("shards")),
+        )
+        .map_err(|error| error.to_string())?;
+        let image = shard::preserve_shard_fanout_source_database(&plan)
+            .map_err(|error| error.to_string())?;
+        let workspace = plan
+            .workspaces
+            .iter()
+            .find(|row| row.workspace_id == WSP_A)
+            .ok_or("missing workspace A")?;
+        let current = DbConnection::open_file(&path).map_err(|error| error.to_string())?;
+        current
+            .execute_raw(&format!(
+                "UPDATE memories SET content = 'later rule' WHERE id = '{MEM_A}'"
+            ))
+            .map_err(|error| error.to_string())?;
+        let later = format!(
+            "SELECT COUNT(*) FROM memories WHERE id = '{MEM_A}' AND content = 'later rule'"
+        );
+        assert_eq!(scalar_count(&current, &later)?, 1);
+        current
+            .wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
+        drop(current);
+
+        let preserved = DbConnection::open_file_read_only(&image.preserved_path)
+            .map_err(|error| error.to_string())?;
+        let tables = source_user_tables(&preserved).map_err(|error| error.to_string())?;
+        drop(preserved);
+        let catalog = DbConnection::open_memory().map_err(|error| error.to_string())?;
+        ensure_catalog_schema(&catalog).map_err(|error| error.to_string())?;
+        copy_workspace_to_shard(&plan, workspace, &image, &tables, &catalog)
+            .map_err(|error| error.to_string())?;
+
+        let target = DbConnection::open_file_read_only(
+            workspace.shard_path.as_ref().ok_or("missing shard path")?,
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(scalar_count(&target, &later)?, 0);
+        assert_eq!(
+            scalar_count(
+                &target,
+                &format!(
+                    "SELECT COUNT(*) FROM memories WHERE id = '{MEM_A}' AND content = 'alpha rule'"
+                )
+            )?,
+            1
+        );
+        shard::ensure_standalone_database(&image.preserved_path)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            blake3_file_hash(&image.preserved_path).map_err(|error| error.to_string())?,
+            (image.preserved_hash, image.preserved_size_bytes)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fanout_refuses_to_register_a_shard_containing_another_workspace() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let source_path = temp.path().join("ee.db");
+        let shard_root = temp.path().join("shards");
+        let source = DbConnection::open_file(&source_path).map_err(|error| error.to_string())?;
+        apply_schema_migrations_deterministically(&source).map_err(|error| error.to_string())?;
+        seed_two_workspace_source(&source)?;
+        source
+            .wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
+        drop(source);
+
+        let plan = plan_shard_fanout_migration_from_database(source_path.clone(), Some(shard_root))
+            .map_err(|error| error.to_string())?;
+        let first = plan.workspaces.first().ok_or("missing workspace")?;
+        let target_path = first.shard_path.as_ref().ok_or("missing shard")?;
+        create_dir_all(target_path.parent().ok_or("missing parent")?)
+            .map_err(|error| error.to_string())?;
+        // Every planned row is present, as are the rows of a second workspace.
+        // There is no catalog receipt to detect this destination by file hash.
+        fs::copy(&source_path, target_path).map_err(|error| error.to_string())?;
+        let error = apply_shard_fanout_migration(&plan).expect_err("mixed workspace shard");
+        assert!(error.to_string().contains("contains a different workspace"));
+        let target =
+            DbConnection::open_file_read_only(target_path).map_err(|error| error.to_string())?;
+        assert_eq!(scalar_count(&target, "SELECT COUNT(*) FROM workspaces")?, 2);
+        assert_eq!(scalar_count(&target, "SELECT COUNT(*) FROM memories")?, 2);
+        assert_eq!(
+            scalar_count(
+                &target,
+                "SELECT COUNT(*) FROM audit_log WHERE action = 'migration.shard_fanout'",
+            )?,
+            0
+        );
+        let catalog_path = plan.catalog_path.as_ref().ok_or("missing catalog")?;
+        let catalog =
+            DbConnection::open_file_read_only(catalog_path).map_err(|error| error.to_string())?;
+        assert!(
+            catalog_target_hash(&catalog, &first.workspace_id)
+                .map_err(|error| error.to_string())?
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn apply_partitions_workspace_rows_and_is_idempotent() -> TestResult {
         let temp = tempfile::Builder::new()
             .prefix("ee-shard-fanout-apply")
@@ -1643,6 +1858,39 @@ mod tests {
         let source = DbConnection::open_file(&source_path).map_err(|error| error.to_string())?;
         apply_schema_migrations_deterministically(&source).map_err(|error| error.to_string())?;
         seed_two_workspace_source(&source)?;
+        seed_recorder_link_fanout(&source)?;
+        let surface = crate::models::CreateMemoryAnchorInput::from_stored_code_surface(
+            MEM_A,
+            crate::models::MemoryAnchorKind::Path,
+            "src/alpha.rs",
+            crate::models::MemoryAnchorSource::Explicit,
+            "memory.anchors",
+        )
+        .ok_or_else(|| "invalid test locator".to_owned())?;
+        source
+            .with_transaction(|| source.attach_memory_code_anchor_sources(WSP_A, MEM_A, &[surface]))
+            .map_err(|error| error.to_string())?;
+        source
+            .execute_raw(&format!(
+                "UPDATE memories SET content = '{}' WHERE id = '{MEM_B}'",
+                crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT,
+            ))
+            .map_err(|error| error.to_string())?;
+        let seal = crate::models::MemorySeal {
+            memory_id: MEM_B.to_owned(),
+            content_commitment: crate::models::memory_seal_commitment(b"unrevealed beta"),
+            sealed_at: "2026-01-01T00:00:00Z".to_owned(),
+            revealed_at: None,
+            reveal_verified: None,
+        };
+        source
+            .insert_memory_seal_for_recovery(&seal)
+            .map_err(|error| error.to_string())?;
+        // Fan-out refuses a source with a non-empty WAL (1bf15e2ce), as the
+        // sibling tests already account for.
+        source
+            .wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
         drop(source);
 
         let plan = plan_shard_fanout_migration_from_database(
@@ -1667,6 +1915,11 @@ mod tests {
             Some(&1)
         );
 
+        for table in ["memory_anchors", "memory_code_anchor_sources"] {
+            assert_eq!(workspace_a.row_counts_by_table.get(table), Some(&1));
+        }
+
+        assert_unverified_shard_is_rolled_back(&plan)?;
         let first = apply_shard_fanout_migration(&plan).map_err(|error| error.to_string())?;
         assert_eq!(first.outcome, ShardFanoutMigrationOutcome::Applied);
         assert_eq!(first.catalog_rows_written, 2);
@@ -1681,6 +1934,38 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let shard_b = DbConnection::open_file(shard_root.join(format!("{WSP_B}.db")))
             .map_err(|error| error.to_string())?;
+        for (shard, workspace, own_run, foreign_run) in [
+            (&shard_a, WSP_A, "run-a", "run-b"),
+            (&shard_b, WSP_B, "run-b", "run-a"),
+        ] {
+            let runs = shard
+                .list_recorder_runs_for_recovery(workspace)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(runs.len(), 2, "own run and explicitly linked unscoped run");
+            assert!(runs.iter().any(|run| run.run_id == own_run));
+            assert!(
+                runs.iter()
+                    .any(|run| run.run_id == "run-shared" && run.workspace_id.is_none())
+            );
+            assert!(
+                !runs
+                    .iter()
+                    .any(|run| run.run_id == foreign_run || run.run_id == "run-unrelated")
+            );
+            let links = shard
+                .list_recorder_links_for_recovery(workspace)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(links.len(), 2);
+            assert!(links.iter().all(|link| link.workspace_id == workspace));
+            assert_eq!(
+                scalar_count(shard, "SELECT COUNT(*) FROM recorder_events")?,
+                2
+            );
+            assert_eq!(
+                scalar_count(shard, "SELECT COUNT(*) FROM recorder_links")?,
+                2
+            );
+        }
         assert_eq!(
             scalar_count(&shard_a, "SELECT COUNT(*) FROM workspaces")?,
             1
@@ -1693,8 +1978,28 @@ mod tests {
             )?,
             0
         );
+        for (shard, pack, native_table, foreign_table) in [
+            (&shard_a, PACK_A, "pack_rule_items", "pack_evidence_items"),
+            (&shard_b, PACK_B, "pack_evidence_items", "pack_rule_items"),
+        ] {
+            assert_eq!(scalar_count(shard, "SELECT COUNT(*) FROM pack_items")?, 2);
+            assert_eq!(
+                scalar_count(
+                    shard,
+                    &format!("SELECT COUNT(*) FROM {native_table} WHERE pack_id = '{pack}'"),
+                )?,
+                1
+            );
+            assert_eq!(
+                scalar_count(shard, &format!("SELECT COUNT(*) FROM {foreign_table}"))?,
+                0
+            );
+        }
         assert_eq!(
-            scalar_count(&shard_a, "SELECT COUNT(*) FROM pack_items")?,
+            scalar_count(
+                &shard_b,
+                "SELECT COUNT(*) FROM pack_omissions WHERE rule_id IS NOT NULL",
+            )?,
             1
         );
         assert_eq!(
@@ -1706,6 +2011,41 @@ mod tests {
             1
         );
         assert_eq!(scalar_count(&shard_b, "SELECT COUNT(*) FROM memories")?, 1);
+        let anchors = shard_a
+            .list_memory_code_anchor_sources(MEM_A)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(anchors.len(), 1);
+        assert_eq!(anchors[0].normalized_value, "src/alpha.rs");
+        for table in ["memory_anchors", "memory_code_anchor_sources"] {
+            assert_eq!(
+                scalar_count(&shard_b, &format!("SELECT COUNT(*) FROM {table}"))?,
+                0
+            );
+        }
+        assert_eq!(
+            scalar_count(&shard_a, "SELECT COUNT(*) FROM memory_seals")?,
+            0
+        );
+        assert_eq!(
+            shard_b
+                .get_effective_memory_seal(MEM_B)
+                .map_err(|error| error.to_string())?,
+            Some(seal)
+        );
+        for (shard, spec_hash, status) in [(&shard_a, HASH_A, "fail"), (&shard_b, HASH_B, "pass")] {
+            for table in ["memory_sentinel_specs", "memory_sentinel_results"] {
+                assert_eq!(workspace_a.row_counts_by_table.get(table), Some(&1));
+                assert_eq!(
+                    scalar_count(shard, &format!("SELECT COUNT(*) FROM {table}"))?,
+                    1
+                );
+            }
+            let result = shard
+                .latest_memory_sentinel_result(spec_hash)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| "shard lost sentinel result".to_owned())?;
+            assert_eq!(result.status.as_str(), status);
+        }
         assert_shard_audit_chain(&shard_a, WSP_A, MEM_A)?;
         assert_shard_audit_chain(&shard_b, WSP_B, MEM_B)?;
         drop(shard_a);
@@ -1758,6 +2098,101 @@ mod tests {
         Ok(())
     }
 
+    fn assert_unverified_shard_is_rolled_back(plan: &ShardFanoutMigrationPlan) -> TestResult {
+        let mut inconsistent = plan.clone();
+        let workspace = inconsistent
+            .workspaces
+            .first_mut()
+            .ok_or("missing planned workspace")?;
+        let shard_path = workspace.shard_path.clone().ok_or("missing shard path")?;
+        workspace
+            .row_counts_by_table
+            .insert("memories".to_owned(), 2);
+        let error = apply_shard_fanout_migration(&inconsistent)
+            .expect_err("the source contains only one memory per workspace");
+        assert!(
+            error
+                .to_string()
+                .contains("Shard row-count verification failed")
+        );
+        let shard = DbConnection::open(DatabaseConfig::read_only_file(shard_path))
+            .map_err(|error| error.to_string())?;
+        for table in ["workspaces", "memories", "pack_items", "audit_log"] {
+            assert_eq!(
+                scalar_count(&shard, &format!("SELECT COUNT(*) FROM {table}"))?,
+                0,
+                "failed verification committed rows in {table}"
+            );
+        }
+        Ok(())
+    }
+
+    fn seed_recorder_link_fanout(conn: &DbConnection) -> TestResult {
+        for (run_id, workspace_id) in [
+            ("run-a", Some(WSP_A)),
+            ("run-b", Some(WSP_B)),
+            ("run-shared", None),
+            ("run-unrelated", None),
+        ] {
+            conn.insert_recorder_run(
+                run_id,
+                &crate::db::CreateRecorderRunInput {
+                    workspace_id: workspace_id.map(str::to_owned),
+                    agent_id: "agent-fixture".to_owned(),
+                    session_id: None,
+                    source_type: "synthetic".to_owned(),
+                    source_id: None,
+                    status: "completed".to_owned(),
+                    started_at: "2026-11-30T00:00:00Z".to_owned(),
+                    ended_at: Some("2026-11-30T00:01:00Z".to_owned()),
+                    event_count: 1,
+                    redacted_count: 0,
+                    payload_bytes: 0,
+                    chain_complete: true,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            conn.insert_recorder_event(
+                &format!("evt-{run_id}"),
+                &crate::db::CreateRecorderEventInput {
+                    run_id: run_id.to_owned(),
+                    sequence: 1,
+                    event_type: "tool_result".to_owned(),
+                    timestamp: "2026-11-30T00:00:30Z".to_owned(),
+                    payload_hash: None,
+                    payload_bytes: 0,
+                    redaction_status: "clean".to_owned(),
+                    redacted_bytes: 0,
+                    previous_event_hash: None,
+                    event_hash: HASH_A.to_owned(),
+                    chain_status: "root".to_owned(),
+                    source_span_id: None,
+                    source_line_start: None,
+                    source_line_end: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        for (workspace, run, pack) in [
+            (WSP_A, "run-a", PACK_A),
+            (WSP_B, "run-b", PACK_B),
+            (WSP_A, "run-shared", PACK_A),
+            (WSP_B, "run-shared", PACK_B),
+        ] {
+            conn.insert_recorder_link(&crate::db::StoredRecorderLink {
+                link_id: format!("rlink-{workspace}-{run}"),
+                workspace_id: workspace.to_owned(),
+                run_id: run.to_owned(),
+                link_type: "context_pack".to_owned(),
+                artifact_id: pack.to_owned(),
+                metadata: None,
+                created_at: "2026-11-30T00:02:00Z".to_owned(),
+            })
+            .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     fn seed_two_workspace_source(conn: &DbConnection) -> TestResult {
         conn.execute_raw(&format!(
             "INSERT INTO workspaces (id, path, created_at, updated_at) VALUES \
@@ -1771,6 +2206,18 @@ mod tests {
              ('{MEM_B}', '{WSP_B}', 'semantic', 'fact', 'beta fact', 0.9, 0.8, 0.7, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
         ))
         .map_err(|error| error.to_string())?;
+        for (memory, hash, status) in [(MEM_A, HASH_A, "fail"), (MEM_B, HASH_B, "pass")] {
+            conn.execute_raw(&format!(
+                "INSERT INTO memory_sentinel_specs (spec_hash, memory_id, sentinel_kind, target, expected_predicate, safety_class, provenance, created_at, updated_at) VALUES \
+                 ('{hash}', '{memory}', 'path_exists', 'src/lib.rs', 'exists', 'pure_predicate', 'migration test', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+            ))
+            .map_err(|error| error.to_string())?;
+            conn.execute_raw(&format!(
+                "INSERT INTO memory_sentinel_results (result_hash, spec_hash, status, checked_at, evidence_summary, created_at) VALUES \
+                 ('{hash}', '{hash}', '{status}', '2026-01-01T00:00:00Z', 'checked path', '2026-01-01T00:00:00Z')"
+            ))
+            .map_err(|error| error.to_string())?;
+        }
         conn.execute_raw(&format!(
             "INSERT INTO audit_log (id, workspace_id, timestamp, actor, action, target_type, target_id, details) VALUES \
              ('audit_aaaaaaaaaaaaaaaaaaaaaaaaaa', '{WSP_A}', '2026-01-01T00:00:00Z', 'tester', 'memory.create', 'memory', '{MEM_A}', '{{\"ok\":true}}'), \
@@ -1779,8 +2226,8 @@ mod tests {
         .map_err(|error| error.to_string())?;
         conn.execute_raw(&format!(
             "INSERT INTO pack_records (id, workspace_id, query, profile, max_tokens, used_tokens, item_count, omitted_count, pack_hash, created_at) VALUES \
-             ('{PACK_A}', '{WSP_A}', 'alpha', 'compact', 100, 10, 1, 0, '{HASH_A}', '2026-01-01T00:00:00Z'), \
-             ('{PACK_B}', '{WSP_B}', 'beta', 'compact', 100, 10, 1, 0, '{HASH_B}', '2026-01-01T00:00:00Z')"
+             ('{PACK_A}', '{WSP_A}', 'alpha', 'compact', 100, 10, 2, 0, '{HASH_A}', '2026-01-01T00:00:00Z'), \
+             ('{PACK_B}', '{WSP_B}', 'beta', 'compact', 100, 10, 2, 1, '{HASH_B}', '2026-01-01T00:00:00Z')"
         ))
         .map_err(|error| error.to_string())?;
         conn.execute_raw(&format!(
@@ -1789,6 +2236,7 @@ mod tests {
              ('{PACK_B}', '{MEM_B}', 1, 'decisions', 5, 0.9, 0.8, 'beta why')"
         ))
         .map_err(|error| error.to_string())?;
+        seed_native_pack_history(conn)?;
         conn.execute_raw(&format!(
             "INSERT INTO graph_snapshots (id, workspace_id, snapshot_version, schema_version, graph_type, node_count, edge_count, metrics_json, content_hash, source_generation, created_at) VALUES \
              ('gsnap_aaaaaaaaaaaaaaaaaaaaaaaaa', '{WSP_A}', 1, 'ee.graph.snapshot.v1', 'memory_links', 1, 0, '{{}}', '{HASH_A}', 1, '2026-01-01T00:00:00Z'), \
@@ -1801,6 +2249,47 @@ mod tests {
              ('{WSP_B}', 'tester', '{MEM_B}', '2026-01-01T00:00:00Z')"
         ))
         .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn seed_native_pack_history(conn: &DbConnection) -> TestResult {
+        let rule_a = "rule_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let rule_b = "rule_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let session = "sess_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let evidence = "ev_bbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let time = "2026-01-01T00:00:00Z";
+        for (workspace, rule) in [(WSP_A, rule_a), (WSP_B, rule_b)] {
+            conn.execute_raw(&format!(
+                "INSERT INTO procedural_rules (id, workspace_id, content, confidence, utility, importance, trust_class, created_at, updated_at) VALUES \
+                 ('{rule}', '{workspace}', 'Check release artifacts', 1, 1, 1, 'human_explicit', '{time}', '{time}')"
+            ))
+            .map_err(|error| error.to_string())?;
+        }
+        for sql in [
+            format!(
+                "INSERT INTO sessions (id, workspace_id, cass_session_id, content_hash, imported_at, updated_at) VALUES ('{session}', '{WSP_B}', '{HASH_B}', '{HASH_B}', '{time}', '{time}')"
+            ),
+            format!(
+                "INSERT INTO evidence_spans (id, workspace_id, session_id, cass_span_id, span_kind, start_line, end_line, excerpt, content_hash, created_at, updated_at) VALUES ('{evidence}', '{WSP_B}', '{session}', '{HASH_B}', 'message', 1, 1, 'Artifact verified', '{HASH_B}', '{time}', '{time}')"
+            ),
+            format!(
+                "INSERT INTO pack_rule_items (pack_id, rule_id, entity_revision, rank, section, estimated_tokens, relevance, utility, why, provenance_json, trust_class) VALUES ('{PACK_A}', '{rule_a}', '{HASH_A}', 2, 'procedural_rules', 5, 1, 1, 'Release rule', '{{}}', 'human_explicit')"
+            ),
+            format!(
+                "INSERT INTO pack_evidence_items (pack_id, evidence_id, entity_revision, rank, section, estimated_tokens, relevance, utility, why, provenance_json, trust_class) VALUES ('{PACK_B}', '{evidence}', '{HASH_B}', 2, 'evidence', 5, 1, 1, 'Release evidence', '{{}}', 'cass_evidence')"
+            ),
+            format!(
+                "INSERT INTO pack_items (pack_id, rule_id, rank, section, estimated_tokens, relevance, utility, why) VALUES ('{PACK_A}', '{rule_a}', 2, 'procedural_rules', 5, 1, 1, 'Release rule')"
+            ),
+            format!(
+                "INSERT INTO pack_items (pack_id, evidence_span_id, rank, section, estimated_tokens, relevance, utility, why) VALUES ('{PACK_B}', '{evidence}', 2, 'evidence', 5, 1, 1, 'Release evidence')"
+            ),
+            format!(
+                "INSERT INTO pack_omissions (pack_id, rule_id, estimated_tokens, reason) VALUES ('{PACK_B}', '{rule_b}', 12, 'token_budget_exceeded')"
+            ),
+        ] {
+            conn.execute_raw(&sql).map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
 

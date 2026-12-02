@@ -1858,6 +1858,7 @@ fn serve_search_options(
         source_mode: retrieval.source_mode,
         strict_source_mode: retrieval.strict_source_mode,
         memory_scope: retrieval.memory_scope,
+        no_global: false,
         strict_scope: retrieval.strict_scope,
     })
 }
@@ -1946,6 +1947,7 @@ fn serve_context_options(
         relevance_floor: retrieval.relevance_floor,
         redaction_level: RedactionLevel::Minimal,
         memory_scope: retrieval.memory_scope,
+        no_global: false,
         strict_scope: retrieval.strict_scope,
         ppr_weight: None,
         changed_symbols: Vec::new(),
@@ -2331,6 +2333,14 @@ fn remember_report_degraded_entries_json(report: &RememberMemoryReport) -> Vec<J
             "message": &bypass.message,
             "repair": &bypass.repair,
             "kind": &bypass.kind
+        }));
+    }
+    if let Some(hold) = &report.write_immune_hold {
+        degraded.push(json!({
+            "code": crate::core::memory::REMEMBER_WRITE_IMMUNE_HELD_CODE,
+            "severity": crate::core::memory::RememberWriteImmuneHold::SEVERITY,
+            "message": hold.degraded_message(),
+            "repair": hold.degraded_repair()
         }));
     }
     degraded.extend(
@@ -2866,6 +2876,10 @@ pub struct DaemonJobRow {
     pub error: Option<String>,
     pub dry_run: bool,
     pub durable_mutation: bool,
+    /// The handler may have written state, but its durable outcome could not
+    /// be established. A false durable_mutation alone is not proof of rollback.
+    #[serde(default)]
+    pub mutation_may_have_occurred: bool,
     pub recovered_from_orphan: bool,
     pub recovery_reason: Option<String>,
 }
@@ -3056,6 +3070,7 @@ pub fn record_daemon_foreground_start(
             error: None,
             dry_run: false,
             durable_mutation: false,
+            mutation_may_have_occurred: false,
             recovered_from_orphan: false,
             recovery_reason: None,
         });
@@ -3142,6 +3157,7 @@ pub fn recover_orphaned_daemon_jobs(
             error: Some(reason.to_owned()),
             dry_run: row.dry_run,
             durable_mutation: false,
+            mutation_may_have_occurred: !row.dry_run,
             recovered_from_orphan: true,
             recovery_reason: Some(reason.to_owned()),
         });
@@ -3471,6 +3487,12 @@ fn row_from_result(
             .details
             .as_ref()
             .and_then(|details| details.get("durableMutation"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false),
+        mutation_may_have_occurred: result
+            .details
+            .as_ref()
+            .and_then(|details| details.get("mutationMayHaveOccurred"))
             .and_then(JsonValue::as_bool)
             .unwrap_or(false),
         recovered_from_orphan: false,

@@ -33,9 +33,9 @@ use crate::config::env_registry::{EmbeddingTrapEnvVar, EnvVar, read_os};
 
 use crate::config::merge::{
     ConfigValueSource, MESH_ENABLED_KEY, PACK_DEFAULT_MAX_TOKENS_KEY, PACK_MMR_LAMBDA_KEY,
-    SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY,
-    SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY, SEARCH_SEMANTIC_WEIGHT_KEY,
-    STORAGE_DATABASE_PATH_KEY,
+    RETRIEVAL_STALE_ANCHOR_PENALTY_KEY, SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY,
+    SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
+    SEARCH_SEMANTIC_WEIGHT_KEY, STORAGE_DATABASE_PATH_KEY,
 };
 
 /// Schema identifier for the config-explain block.
@@ -116,7 +116,17 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
         ConfigKnob {
             key: PACK_MMR_LAMBDA_KEY,
             category: "pack",
-            effect: "MMR diversity/relevance tradeoff during pack selection: higher favors relevance, lower favors diversity.",
+            effect: "MMR diversity/relevance tradeoff during pack selection: higher favors relevance, lower favors diversity. The default is 0.75.",
+            valid_range: "0.0 ..= 1.0",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Applies to MMR pack profiles and their selection explanations. The submodular profile uses its independent facility-location objective; coverage-fill and anti-pattern reservation remain separate policies.",
+            ),
+        },
+        ConfigKnob {
+            key: RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+            category: "retrieval",
+            effect: "Adjusts search and recall scores for memories whose code anchors have drifted. The default of 0.0 preserves their scores and shows the freshness flag. Higher values lower the scores of stale anchors more than suspect anchors.",
             valid_range: "0.0 ..= 1.0",
             status: ConfigRuntimeStatus::Active,
             caveat: None,
@@ -176,10 +186,15 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
         ConfigKnob {
             key: STORAGE_DATABASE_PATH_KEY,
             category: "storage",
-            effect: "Filesystem path to the durable ee memory database (the source of truth).",
+            effect: "Intended filesystem path to the durable ee memory database (the source of truth).",
             valid_range: "filesystem path",
-            status: ConfigRuntimeStatus::Active,
-            caveat: None,
+            // The config layer parses and shows this key, but no command opens
+            // it: each falls back to default_workspace_database_path when
+            // --database is absent (bd-9ra55).
+            status: ConfigRuntimeStatus::ForwardLooking,
+            caveat: Some(
+                "Not read yet: workspace commands open --database, or <workspace>/.ee/ee.db when it is absent, whatever this key holds. EE_DATABASE_PATH sets this key too; `ee insights` is the one command that reads that variable directly.",
+            ),
         },
     ]
 }
@@ -533,6 +548,24 @@ mod tests {
     }
 
     #[test]
+    fn stale_anchor_penalty_explains_its_default_and_effective_override() {
+        let explanation = explain(
+            RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+            Some("0.6".to_owned()),
+            Some(ConfigValueSource::Project),
+        )
+        .expect("the anchor penalty has an explanation");
+        let data = explanation.data_json();
+        assert_eq!(data["key"], "retrieval.stale_anchor_penalty");
+        assert_eq!(data["category"], "retrieval");
+        assert_eq!(data["validRange"], "0.0 ..= 1.0");
+        assert_eq!(data["status"], "active");
+        assert_eq!(data["effectiveValue"], "0.6");
+        assert_eq!(data["sourceLayer"], "project");
+        assert!(explanation.knob.effect.contains("default of 0.0"));
+    }
+
+    #[test]
     fn semantic_weight_knob_is_honest_about_neural() {
         let knob = knob_for_key(SEARCH_SEMANTIC_WEIGHT_KEY).expect("semantic_weight is covered");
         assert_eq!(knob.status, ConfigRuntimeStatus::Active);
@@ -571,6 +604,39 @@ mod tests {
         assert!(
             !speed.valid_range.contains("instant") && !speed.valid_range.contains("quality"),
             "config explain must not advertise query-schema speed tokens for search.default_speed"
+        );
+    }
+
+    #[test]
+    fn mmr_lambda_knob_describes_the_active_selector_and_shared_default() {
+        let knob = knob_for_key(PACK_MMR_LAMBDA_KEY).expect("pack.mmr_lambda is covered");
+        assert_eq!(knob.status, ConfigRuntimeStatus::Active);
+        assert_eq!(knob.valid_range, "0.0 ..= 1.0");
+        let weight = crate::pack::DEFAULT_MMR_RELEVANCE_WEIGHT.to_string();
+        assert!(knob.effect.contains(&format!("default is {weight}")));
+        let caveat = knob.caveat.expect("the non-MMR profile is distinguished");
+        assert!(caveat.contains("submodular"));
+        assert!(caveat.contains("coverage-fill"));
+    }
+
+    /// bd-9ra55: no command opens storage.database_path. The caveat must name
+    /// the store commands do open, in the words every `--database` flag uses
+    /// ("Defaults to <workspace>/.ee/ee.db"), so wiring the key or moving the
+    /// default has to revisit this status.
+    #[test]
+    fn database_path_knob_is_forward_looking_while_commands_open_the_workspace_store() {
+        let knob = knob_for_key(STORAGE_DATABASE_PATH_KEY).expect("database_path is covered");
+        assert_eq!(knob.status, ConfigRuntimeStatus::ForwardLooking);
+        let caveat = knob
+            .caveat
+            .expect("storage.database_path must say it is not read");
+        assert!(
+            caveat.contains("--database") && caveat.contains("<workspace>/.ee/ee.db"),
+            "caveat must name the store commands actually open: {caveat}"
+        );
+        assert!(
+            caveat.contains("ee insights"),
+            "caveat must name the one command that reads EE_DATABASE_PATH: {caveat}"
         );
     }
 

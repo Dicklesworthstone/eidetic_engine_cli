@@ -17,9 +17,9 @@ use sha2::{Digest, Sha256};
 use crate::config::workspace_fingerprint;
 use crate::core::degraded_aggregation::{DegradationAggregationInput, aggregate_degraded_entries};
 use crate::core::index::{
-    DEFAULT_INDEX_SUBDIR, EMBEDDING_DOWNLOAD_TIMEOUT, EmbeddingPosture, IndexHealth,
-    IndexStatusOptions, IndexStatusReport, active_embedding_registry_input_with_source,
-    current_embedding_posture, default_embedder_model_root, get_index_status_in_current_snapshot,
+    EMBEDDING_DOWNLOAD_TIMEOUT, EmbeddingPosture, IndexHealth, IndexStatusOptions,
+    IndexStatusReport, active_embedding_registry_input_with_source, current_embedding_posture,
+    default_embedder_model_root, get_index_status_in_current_snapshot,
     get_index_status_with_connection, load_model2vec_model, model2vec_model_destination_dir,
     model2vec_model_dir_verification, model2vec_model_name, selected_embedding_registry_model_id,
     verified_default_local_model_available_for_workspace,
@@ -2874,18 +2874,19 @@ fn build_model_status_report_with_posture(
         fetch_command: format!("ee model fetch {DEFAULT_RERANK_MODEL_ALIAS}"),
     };
 
-    let (embedding_posture, cached_default_model_available) = observe_posture(
-        &connection,
-        &workspace_id,
-        &workspace_path.join(".ee").join(DEFAULT_INDEX_SUBDIR),
-    )
-    .map_err(|error| {
-        db_error_to_domain(
-            error,
-            "Failed to build embedding posture",
-            Some("ee index reembed --workspace .".to_string()),
-        )
-    })?;
+    let index_dir = crate::config::workspace::resolve_store_index_dir(
+        &workspace_path,
+        Some(&database_path),
+        None,
+    );
+    let (embedding_posture, cached_default_model_available) =
+        observe_posture(&connection, &workspace_id, &index_dir).map_err(|error| {
+            db_error_to_domain(
+                error,
+                "Failed to build embedding posture",
+                Some("ee index reembed --workspace .".to_string()),
+            )
+        })?;
     let selected_embedding_entry =
         embedding_posture
             .selected_registry_model
@@ -3853,7 +3854,10 @@ fn resolve_rerank_model_manifest(model_id: &str) -> Result<RerankModelManifest, 
                 RegisteredModel2Vec::BUILTIN_IDS.join("`, `"),
                 manifest.model_id
             ),
-            repair: Some(format!("ee model fetch {DEFAULT_RERANK_MODEL_ALIAS}")),
+            // Every unrecognised id lands here, including embedding requests
+            // (GH#89's blink model). Naming the reranker sent embedding users
+            // to the wrong model; the message above lists every accepted id.
+            repair: Some("ee model fetch --help".to_owned()),
         })
     }
 }
@@ -4355,9 +4359,16 @@ mod tests {
     }
 
     fn fresh_db_for_workspace(workspace_path: &Path) -> Result<(PathBuf, String), String> {
-        fs::create_dir_all(workspace_path.join(".ee"))
+        fresh_db_for_workspace_in_store(workspace_path, ".ee")
+    }
+
+    fn fresh_db_for_workspace_in_store(
+        workspace_path: &Path,
+        store_dir: &str,
+    ) -> Result<(PathBuf, String), String> {
+        fs::create_dir_all(workspace_path.join(store_dir))
             .map_err(|error| format!("create .ee: {error}"))?;
-        let database_path = workspace_path.join(".ee").join("ee.db");
+        let database_path = workspace_path.join(store_dir).join("ee.db");
         let connection =
             DbConnection::open_file(&database_path).map_err(|error| format!("open db: {error}"))?;
         connection
@@ -5190,6 +5201,87 @@ mod tests {
             fs::read(&real_path).map_err(|error| error.to_string())? == b"outside",
             "symlink destination target must remain unchanged",
         )
+    }
+
+    #[test]
+    fn status_vector_coverage_uses_the_addressed_store_index() -> TestResult {
+        for store_dir in [".ee", ".ee-campaign", "alternate/.ee"] {
+            let (_temp, workspace_path) = make_workspace()?;
+            let (database_path, workspace_id) =
+                fresh_db_for_workspace_in_store(&workspace_path, store_dir)?;
+            let connection =
+                DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+            let memory_id = crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(0x71));
+            connection
+                .insert_memory(
+                    &memory_id.to_string(),
+                    &crate::db::CreateMemoryInput {
+                        workspace_id,
+                        level: "semantic".to_owned(),
+                        kind: "fact".to_owned(),
+                        content: "Selected store memory for vector coverage".to_owned(),
+                        workflow_id: None,
+                        confidence: 0.8,
+                        utility: 0.6,
+                        importance: 0.7,
+                        provenance_uri: None,
+                        trust_class: "agent_validated".to_owned(),
+                        trust_subclass: None,
+                        tags: Vec::new(),
+                        valid_from: None,
+                        valid_to: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            connection.close().map_err(|error| error.to_string())?;
+
+            let selected_index = workspace_path.join(store_dir).join("index");
+            let default_index = workspace_path.join(".ee/index");
+            let mut indexes = vec![(selected_index, 1)];
+            if store_dir != ".ee" {
+                indexes.push((default_index.clone(), 2));
+            }
+            for (index, records) in indexes {
+                fs::create_dir_all(&index).map_err(|error| error.to_string())?;
+                let mut writer = frankensearch::VectorIndex::create(
+                    &index.join("vector.fast.idx"),
+                    "hash-128",
+                    128,
+                )
+                .map_err(|error| error.to_string())?;
+                let mut vector = [0.0_f32; 128];
+                vector[0] = 1.0;
+                for record in 0..records {
+                    writer
+                        .write_record(&format!("coverage-{record}"), &vector)
+                        .map_err(|error| error.to_string())?;
+                }
+                writer.finish().map_err(|error| error.to_string())?;
+            }
+            let default_bytes = fs::read(default_index.join("vector.fast.idx"))
+                .map_err(|error| error.to_string())?;
+
+            let report = build_model_status_report(&ModelStatusOptions {
+                workspace_path: &workspace_path,
+                database_path: Some(&database_path),
+            })
+            .map_err(|error| error.message())?;
+            assert_eq!(
+                report.active.posture.vector_coverage.embedded, 1,
+                "{store_dir}"
+            );
+            assert_eq!(
+                report.active.posture.vector_coverage.total, 1,
+                "{store_dir}"
+            );
+            assert_eq!(
+                fs::read(default_index.join("vector.fast.idx"))
+                    .map_err(|error| error.to_string())?,
+                default_bytes,
+                "model status must not change the unrelated published vectors"
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -6336,6 +6428,38 @@ mod tests {
                 "{request:?} must not select a default or differently sourced model"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_model_fetch_repair_does_not_name_the_reranker() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let model_store = temp.path().join("models");
+        for request in [
+            "blink-multilingual-64M",
+            "minishlab/blink-multilingual-64M",
+            "potion-base-2M",
+        ] {
+            let options = ModelFetchOptions {
+                workspace_path: temp.path(),
+                database_path: None,
+                model_id: request,
+                from_file: None,
+                model_store_root: Some(&model_store),
+            };
+            for result in [fetch_model(&options), fetch_rerank_model(&options)] {
+                let error = result.expect_err("an unpinned model id is refused");
+                assert!(matches!(error, DomainError::Usage { .. }));
+                assert!(error.message().contains("unknown model"), "{request}");
+                assert_eq!(
+                    error.repair(),
+                    Some("ee model fetch --help"),
+                    "the repair for {request:?} must not name the reranker"
+                );
+            }
+        }
+        assert!(!temp.path().join(".ee").exists());
+        assert!(!model_store.exists());
         Ok(())
     }
 

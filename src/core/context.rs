@@ -64,6 +64,7 @@ use crate::core::index::{
 };
 use crate::core::memory_drift::{
     GitDriftProbe, MemoryDriftSelectionHint, memory_drift_selection_hint_for_memory,
+    memory_drift_selection_hint_for_memory_with_anchors,
 };
 use crate::core::memory_scope::{
     MemoryScopeContext, MeshDisplayProvenance, MeshQueryVisibility, mesh_query_visibility,
@@ -94,7 +95,6 @@ use crate::db::{
 };
 use crate::models::degradation::{
     GRAPH_PACK_DNA_TIMEOUT_CODE, GRAPH_PPR_EMPTY_SEED_SET_CODE, GRAPH_PPR_SNAPSHOT_STALE_CODE,
-    GRAPH_PPR_UPSTREAM_UNAVAILABLE_CODE,
 };
 use crate::models::{
     AGENT_CONTEXT_PROFILE_SCHEMA_V1, AGENT_PROFILE_BIAS_CAP, AGENT_PROFILE_COLD_START_OUTCOMES,
@@ -102,6 +102,7 @@ use crate::models::{
     MemoryScope, MemoryScopeStats, MemorySentinelResultStatus, PACK_SCHEMA_V2, PackId,
     ProvenanceUri, RedactionLevel, RuleId, TrustClass, UnitScore, posture_for_trust_class,
 };
+use crate::pack::PackScoreBreakdown;
 use crate::pack::{
     ConflictKind, ConflictRecommendedAction, ConsensusConflictReport, ContextPackProfile,
     ContextRequest, ContextRequestInput, ContextResponse, ContextResponseDegradation,
@@ -116,15 +117,12 @@ use crate::pack::{
     budget_classifier::{AdaptiveBudgetDecision, AdaptiveBudgetInput, classify_adaptive_budget},
     estimate_tokens_default, pack_item_provenance_json, redact_pack_provenance_text,
 };
-// The production PPR rerank is cfg(test)-only until the pinned FrankenNetworkX
-// release exposes deterministic personalized PageRank; the breakdown type is
-// only constructed on that path.
-#[cfg(test)]
-use crate::pack::PackScoreBreakdown;
 use crate::runtime::determinism::{Deterministic, Seed};
 use crate::search::RuleIndexProjection;
 use crate::search::query::QueryExclusions;
-use crate::util::radix_ulid_sort::sort_by_ulid_payload_or_lexical;
+use crate::util::radix_ulid_sort::{
+    sort_by_ulid_payload_or_lexical, sort_slice_by_ulid_payload_or_lexical,
+};
 
 #[path = "context_turn.rs"]
 mod turn;
@@ -173,8 +171,6 @@ pub(crate) const PACK_L2_CACHE_KEY_SCHEMA_V12: &str = "ee.pack.l2_cache_key.v12"
 const PACK_L2_CONTEXT_RESPONSE_SCHEMA_V4: &str = "ee.pack.l2_context_response.v4";
 const CONTEXT_SEARCH_ADVISORY_SNAPSHOT_SCHEMA_V1: &str = "ee.context.search_advisory_snapshot.v1";
 pub const DEFAULT_CONTEXT_PPR_WEIGHT: f32 = 0.30;
-const GRAPH_PPR_UPSTREAM_UNAVAILABLE_MESSAGE: &str = "Personalized PageRank pack influence is unavailable because the pinned FrankenNetworkX dependency does not expose deterministic personalized PageRank; textual ranking and non-PPR graph explanations remain active.";
-const GRAPH_PPR_UPSTREAM_UNAVAILABLE_REPAIR: &str = "Use --ppr-weight 0 and rely on textual ranking until a pinned FrankenNetworkX personalized PageRank API is available.";
 const CONTEXT_CHANGED_SYMBOL_BOOST: f32 = 0.05;
 const CONTEXT_MEMORY_TIER_HOT_BOOST: f32 = 0.025;
 const CONTEXT_MEMORY_TIER_WARM_BOOST: f32 = 0.010;
@@ -791,6 +787,8 @@ pub struct ContextTaskLens {
 
 #[derive(Clone, Debug)]
 pub struct ContextPackOptions {
+    /// Exclude the separate user-global memory store for this pack.
+    pub no_global: bool,
     /// Literal workspace-relative task targets for directory/file-scoped rules.
     pub task_paths: Vec<String>,
     pub workspace_path: PathBuf,
@@ -1696,6 +1694,10 @@ pub(crate) fn admit_recent_context_memories_with_connection(
             .map_err(|error| ContextPackError::Storage(error.to_string()))?;
         &owned_connection
     };
+    // Keep recency, body hydration and every authority read on one view, even
+    // when the caller passed an open connection without a transaction.
+    let snapshot = crate::core::search::RevisionReadSnapshot::begin_or_borrow(connection)
+        .map_err(|error| ContextPackError::Storage(error.to_string()))?;
     let mut degraded = Vec::new();
     let reference_time =
         context_validity_reference_time(options, &options.filters).unwrap_or_else(Utc::now);
@@ -1722,6 +1724,27 @@ pub(crate) fn admit_recent_context_memories_with_connection(
         }
     }
 
+    // A recent, unexpired body can still be under a pending review hold or
+    // inherit a closed seal. Apply the same authority as direct pack search
+    // before tags, snippets or provenance can identify the memory.
+    let ids = memories.keys().map(String::as_str).collect();
+    let mut visibility = Vec::new();
+    let admitted = crate::core::search::admit_local_memory_ids(
+        connection,
+        &ids,
+        reference_time,
+        &mut visibility,
+    );
+    if admitted.is_empty()
+        && visibility
+            .iter()
+            .any(|entry| entry.code == "revision_visibility_unavailable")
+    {
+        return Err(ContextPackError::Storage(
+            "Recent memory visibility could not be verified.".to_owned(),
+        ));
+    }
+    memories.retain(|id, _| admitted.contains(id));
     let mut ordered = memories.values().cloned().collect::<Vec<_>>();
     ordered.sort_by(|left, right| {
         parse_stored_memory_timestamp(&right.created_at)
@@ -1743,16 +1766,6 @@ pub(crate) fn admit_recent_context_memories_with_connection(
             break;
         }
         if !matches!(
-            context_memory_seal_admission(
-                connection,
-                &memory,
-                &mut degraded,
-                "context_candidate_memory_batch_unavailable",
-                ContextResponseSeverity::Medium,
-                "Orient-fast candidate admission",
-            ),
-            ContextMemorySealAdmission::Admit
-        ) || !matches!(
             fallback_memory_validity_visibility(&memory, reference_time, false, false, false),
             FallbackMemoryVisibility::Visible
         ) || !crate::policy::redact_secret_like_content(&memory.content)
@@ -1843,7 +1856,10 @@ pub(crate) fn admit_recent_context_memories_with_connection(
             .then_with(|| left.memory_id.cmp(&right.memory_id))
     });
     candidates.truncate(limit);
-    annotate_attempt_family_multiplicity(connection, &mut candidates)?;
+    annotate_attempt_family_multiplicity_in_current_snapshot(connection, &mut candidates)?;
+    snapshot
+        .finish()
+        .map_err(|error| ContextPackError::Storage(error.to_string()))?;
 
     let budget = TokenBudget::new(options.max_tokens.unwrap_or(4_000))
         .map_err(|error| ContextPackError::Pack(error.to_string()))?;
@@ -1859,6 +1875,7 @@ pub(crate) fn admit_recent_context_memories_with_connection(
             include_coverage_fill: options.output_options.include_coverage_fill,
             include_anti_pattern_first: true,
             relevance_floor: options.relevance_floor,
+            mmr_relevance_weight: resolved_mmr_relevance_weight(options)?,
             output_redaction_enabled,
             lod_budget_shares: if options.no_lod {
                 None
@@ -2174,6 +2191,7 @@ fn pack_explanation_replay_command(
     for (enabled, flag) in [
         (options.strict_source_mode, "strict-source-mode"),
         (options.strict_scope, "strict-scope"),
+        (options.no_global, "no-global"),
         (options.include_tombstoned, "include-tombstoned"),
         (options.include_expired, "include-expired"),
         (options.include_future, "include-future"),
@@ -2260,16 +2278,12 @@ fn attach_pack_dna_from_snapshot(
         .map(|item| item.memory_id)
         .collect::<Vec<_>>();
 
-    let pack_dna_ppr_requested = !query_seed_weights.is_empty();
     let input = crate::graph::pack_dna::PackDnaInput {
         pack_memory_ids,
         query_seed_weights,
         trust_anchor_memory_ids,
         ego_radius: crate::graph::pack_dna::DEFAULT_PACK_DNA_EGO_RADIUS,
-        // Pack DNA remains useful without its PPR sub-signal. Keep the local
-        // ACL implementation off the production pack path until the pinned
-        // FrankenNetworkX dependency owns deterministic personalized PageRank.
-        ppr_neighbor_limit: 0,
+        ppr_neighbor_limit: crate::graph::pack_dna::DEFAULT_PACK_DNA_PPR_NEIGHBOR_LIMIT,
     };
     let projection_seed_ids = pack_dna_projection_seed_ids(&input, pack_dna_config.max_items);
     let projection = match crate::graph::build_memory_graph_for_frontier(
@@ -2306,7 +2320,7 @@ fn attach_pack_dna_from_snapshot(
         response.data.pack_dna = None;
         return;
     }
-    let mut pack_dna = match compute_context_pack_dna(&projection, &input) {
+    let pack_dna = match compute_context_pack_dna(&projection, &input) {
         Ok(pack_dna) => pack_dna,
         Err(crate::graph::GraphError::AlgorithmTimeout { timeout_ms, .. }) => {
             let pack_dna = crate::graph::pack_dna::PackDna {
@@ -2360,17 +2374,7 @@ fn attach_pack_dna_from_snapshot(
         }
     };
 
-    if pack_dna_ppr_requested {
-        pack_dna
-            .degraded
-            .push(graph_ppr_upstream_unavailable_pack_dna_degradation());
-    }
-
     for degradation in &pack_dna.degraded {
-        if degradation.code == GRAPH_PPR_UPSTREAM_UNAVAILABLE_CODE {
-            push_graph_ppr_upstream_unavailable_degradation(&mut response.data.degraded);
-            continue;
-        }
         push_degradation(
             &mut response.data.degraded,
             &degradation.code,
@@ -2505,35 +2509,6 @@ fn context_severity_from_pack_dna(severity: &str) -> ContextResponseSeverity {
     ContextResponseSeverity::parse_lossy(severity)
 }
 
-/// Pack-DNA-side degradation entry for a requested-but-unavailable pack PPR.
-fn graph_ppr_upstream_unavailable_pack_dna_degradation()
--> crate::graph::pack_dna::PackDnaDegradation {
-    crate::graph::pack_dna::PackDnaDegradation {
-        code: GRAPH_PPR_UPSTREAM_UNAVAILABLE_CODE.to_owned(),
-        severity: "medium".to_owned(),
-        message: GRAPH_PPR_UPSTREAM_UNAVAILABLE_MESSAGE.to_owned(),
-        repair: GRAPH_PPR_UPSTREAM_UNAVAILABLE_REPAIR.to_owned(),
-    }
-}
-
-/// Response-side twin of the pack-DNA entry. Idempotent: converging emit
-/// paths (pack pipeline, pack-DNA attach) cannot duplicate the code.
-fn push_graph_ppr_upstream_unavailable_degradation(degraded: &mut Vec<ContextResponseDegradation>) {
-    if degraded
-        .iter()
-        .any(|entry| entry.code == GRAPH_PPR_UPSTREAM_UNAVAILABLE_CODE)
-    {
-        return;
-    }
-    push_degradation(
-        degraded,
-        GRAPH_PPR_UPSTREAM_UNAVAILABLE_CODE,
-        ContextResponseSeverity::Medium,
-        GRAPH_PPR_UPSTREAM_UNAVAILABLE_MESSAGE,
-        Some(GRAPH_PPR_UPSTREAM_UNAVAILABLE_REPAIR.to_owned()),
-    );
-}
-
 pub fn run_context_pack_with_performance(
     options: &ContextPackOptions,
     command: &'static str,
@@ -2613,6 +2588,31 @@ fn resolved_candidate_pool(options: &ContextPackOptions) -> Result<Option<u32>, 
     .map_err(|error| ContextPackError::Search(SearchError::Configuration(error.to_string())))
 }
 
+fn resolved_mmr_relevance_weight(options: &ContextPackOptions) -> Result<f32, ContextPackError> {
+    crate::core::config_surface::resolve_pack_mmr_relevance_weight(&options.workspace_path)
+        .map_err(|error| ContextPackError::Search(SearchError::Configuration(error.to_string())))
+}
+
+/// An omitted budget follows `pack.default_max_tokens` through every config
+/// layer. `options.max_tokens` stays the caller's explicit request: adaptive
+/// budgeting and the L2 key both need to tell an explicit budget from a
+/// default one.
+fn resolved_max_tokens(options: &ContextPackOptions) -> Result<Option<u32>, ContextPackError> {
+    crate::core::config_surface::resolve_pack_max_tokens(
+        &options.workspace_path,
+        options.max_tokens,
+    )
+    .map_err(|error| ContextPackError::Search(SearchError::Configuration(error.to_string())))
+}
+
+/// An omitted profile follows `pack.default_profile` through every config layer.
+fn resolved_profile(
+    options: &ContextPackOptions,
+) -> Result<Option<ContextPackProfile>, ContextPackError> {
+    crate::core::config_surface::resolve_pack_profile(&options.workspace_path, options.profile)
+        .map_err(|error| ContextPackError::Search(SearchError::Configuration(error.to_string())))
+}
+
 struct RuntimeProfileCappedRequest {
     request: ContextRequest,
     effective_max_tokens: u32,
@@ -2628,8 +2628,8 @@ fn context_request_from_options_with_runtime_profile(
     bead_affinity::validate_request(options)?;
     let mut request = ContextRequest::new(ContextRequestInput {
         query: options.query.clone(),
-        profile: options.profile,
-        max_tokens: options.max_tokens,
+        profile: resolved_profile(options)?,
+        max_tokens: resolved_max_tokens(options)?,
         candidate_pool: resolved_candidate_pool(options)?,
         max_results: options.max_results,
         sections: Vec::new(),
@@ -3036,6 +3036,7 @@ async fn run_context_pack_attempt(
         source_mode: options.source_mode,
         strict_source_mode: options.strict_source_mode,
         memory_scope: options.memory_scope,
+        no_global: options.no_global,
         strict_scope: options.strict_scope,
     };
     search_options
@@ -3362,11 +3363,7 @@ async fn run_context_pack_attempt(
             }
             Err(SearchError::NoIndex) => {
                 decision_time = search_options.as_of.unwrap_or_else(Utc::now);
-                missing_index_search_report(
-                    &request.query,
-                    request.candidate_pool,
-                    runtime_profile.clone(),
-                )
+                missing_index_search_report(&search_options, runtime_profile.clone())
             }
             Err(SearchError::Cancelled(reason)) => {
                 return Err(context_pack_cancellation_error(reason));
@@ -3411,6 +3408,19 @@ async fn run_context_pack_attempt(
         search_report.status,
         SearchStatus::IndexError | SearchStatus::IndexNotFound
     );
+    if needs_index_fallback
+        && search_options.strict_source_mode
+        && search_options.execution_source_mode() != SearchSourceMode::LexicalOnly
+    {
+        return Err(ContextPackError::Search(
+            SearchError::SourceModeUnavailable {
+                requested: search_options.source_mode,
+                reason:
+                    "the search index is unavailable and stored-memory retrieval is lexical only"
+                        .to_owned(),
+            },
+        ));
+    }
     let can_add_tombstones = options.include_tombstoned
         && match search_options.execution_source_mode() {
             SearchSourceMode::LexicalOnly => true,
@@ -3427,6 +3437,7 @@ async fn run_context_pack_attempt(
             // A failed workspace index must not hide the separate global store.
             let (memories, feedback) = global_store_fallback_memories(
                 &fallback_options,
+                checked_context_read_snapshot(&read_pool, &read_snapshot)?,
                 &mut degraded,
                 &mut search_preloaded_memories,
             )?;
@@ -3457,7 +3468,8 @@ async fn run_context_pack_attempt(
         let read_connection = checked_context_read_snapshot(&read_pool, &read_snapshot)?;
         let (fallback_hits, quality_policy) = quality_scored_lexical_memory_fallback_hits(
             read_connection,
-            &fallback_options,
+            &search_options,
+            decision_time,
             selection,
             global_memories,
             global_feedback.as_ref(),
@@ -3468,8 +3480,16 @@ async fn run_context_pack_attempt(
             // Source fallback hits do not carry the complete calibration proof.
             search_calibration_identity = None;
             request.quality_scoring_policy = Some(quality_policy);
-            if needs_index_fallback {
+            if needs_index_fallback || search_report.results.is_empty() {
+                // A source scan serves the entire result, even when it finds no
+                // hits. Instant deliberately chooses lexical before retrieval.
+                search_report.source_mode_applied = SearchSourceMode::LexicalOnly;
+                search_report.source_mode_fallback =
+                    search_options.execution_source_mode() != SearchSourceMode::LexicalOnly;
+                search_report.embed_backend = EmbedBackend::HashFallback;
                 search_fusion_weights = None;
+            }
+            if needs_index_fallback {
                 push_degradation(
                     &mut degraded,
                     "context_lexical_fallback",
@@ -3492,13 +3512,6 @@ async fn run_context_pack_attempt(
                     ),
                     None,
                 );
-                if search_report.results.is_empty() {
-                    search_report.source_mode_applied = SearchSourceMode::LexicalOnly;
-                    search_report.source_mode_fallback =
-                        search_options.execution_source_mode() != SearchSourceMode::LexicalOnly;
-                    search_report.embed_backend = EmbedBackend::HashFallback;
-                    search_fusion_weights = None;
-                }
                 search_report.results.extend(fallback_hits);
                 crate::core::search::sort_search_hits_by_score_order(&mut search_report.results);
                 search_report
@@ -3666,9 +3679,13 @@ async fn run_context_pack_attempt(
     // L2 reuses assembly/rendering; retrieval and source admission still run.
     // Capture graph/admission/LOD controls once and reuse those exact values
     // below; equal selected items do not imply equal selection policies.
-    let selection_settings = ContextSelectionSettings::resolve(options);
+    let selection_settings = ContextSelectionSettings::resolve(options)?;
+    if let Some(probe) = control.why_not {
+        probe.observe_mmr_relevance_weight(selection_settings.mmr_relevance_weight);
+    }
     request.effective_config_policy = Some(context_effective_config_policy(
         options,
+        request.profile,
         &effective_filters,
         &selection_settings,
         &search_report,
@@ -4071,8 +4088,10 @@ async fn run_context_pack_attempt(
     }
     trace.record_elapsed("memoryTierAdmission", tier_admission_start);
 
+    let attempt_family_start = Instant::now();
     let read_connection = checked_context_read_snapshot(&read_pool, &read_snapshot)?;
     annotate_attempt_family_multiplicity_in_current_snapshot(read_connection, &mut candidates)?;
+    trace.record_elapsed("attemptFamilyAdmission", attempt_family_start);
 
     // Run after every memory fan-in, including graph, focus, and global lanes.
     // Stored trust and redaction opt-outs cannot authorize prompt overrides.
@@ -4369,6 +4388,7 @@ async fn run_context_pack_attempt(
             include_coverage_fill: options.output_options.include_coverage_fill,
             include_anti_pattern_first: true,
             relevance_floor: options.relevance_floor,
+            mmr_relevance_weight: selection_settings.mmr_relevance_weight,
             output_redaction_enabled,
             lod_budget_shares: selection_settings.lod_budget_shares,
             // bd-1prrl.7.3: arena mode is plumbed through the
@@ -4496,6 +4516,7 @@ async fn run_context_pack_attempt(
         .iter()
         .filter(|item| item.tombstoned_at.is_some())
         .count();
+    let memory_drift_start = Instant::now();
     let read_connection = checked_context_read_snapshot(&read_pool, &read_snapshot)?;
     push_selected_context_memory_drift_degradations(
         read_connection,
@@ -4504,6 +4525,7 @@ async fn run_context_pack_attempt(
         &mut draft,
         &mut degraded,
     );
+    trace.record_elapsed("selectedMemoryDrift", memory_drift_start);
     let read_pool_stats = read_pool.stats();
     let read_pool_request_ad_hoc_bypass_count = read_pool_stats
         .ad_hoc_bypass_count
@@ -5359,16 +5381,15 @@ fn context_degradation_json(degraded: &ContextResponseDegradation) -> serde_json
 }
 
 fn missing_index_search_report(
-    query: &str,
-    limit: u32,
+    options: &SearchOptions,
     runtime_profile: RuntimeProfileReport,
 ) -> SearchReport {
     SearchReport {
         index_freshness: None,
         status: SearchStatus::IndexNotFound,
-        embed_backend: crate::core::index::active_embed_backend(),
-        query: query.to_owned(),
-        requested_limit: limit,
+        embed_backend: EmbedBackend::HashFallback,
+        query: options.query.clone(),
+        requested_limit: options.limit,
         results: Vec::new(),
         elapsed_ms: 0.0,
         errors: vec!["Search index not found".to_owned()],
@@ -5386,13 +5407,13 @@ fn missing_index_search_report(
         relevance_floor_applied: None,
         candidates_below_floor: 0,
         query_assist: None,
-        source_mode_requested: crate::core::search::SearchSourceMode::Hybrid,
-        source_mode_applied: crate::core::search::SearchSourceMode::Hybrid,
+        source_mode_requested: options.source_mode,
+        source_mode_applied: options.execution_source_mode(),
         source_mode_fallback: false,
-        strict_source_mode: false,
-        memory_scope: MemoryScope::Swarm,
-        strict_scope: false,
-        scope_stats: MemoryScopeStats::new(MemoryScope::Swarm, false, None, 0),
+        strict_source_mode: options.strict_source_mode,
+        memory_scope: options.memory_scope,
+        strict_scope: options.strict_scope,
+        scope_stats: MemoryScopeStats::new(options.memory_scope, options.strict_scope, None, 0),
     }
 }
 
@@ -5506,6 +5527,22 @@ fn push_selected_context_memory_drift_degradations(
     if draft.items.is_empty() {
         return;
     }
+    // Context callers may opt out of the outer source snapshot. Canonical
+    // anchors and durable locators still need one coherent view; borrow an
+    // existing read/write transaction without ending the caller's ownership.
+    let snapshot = match crate::core::search::RevisionReadSnapshot::begin_or_borrow(connection) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            push_degradation(
+                degraded,
+                "memory_drift_source_unverifiable",
+                ContextResponseSeverity::Medium,
+                "Context pack could not pin selected code-anchor freshness inputs.".to_owned(),
+                Some("ee doctor --json".to_owned()),
+            );
+            return;
+        }
+    };
     let mut hints = Vec::new();
     let mut read_errors = 0usize;
     let local_workspace_id = crate::core::workspace::bound_workspace_id_or_hash(
@@ -5514,41 +5551,87 @@ fn push_selected_context_memory_drift_degradations(
         &[workspace_path],
     )
     .ok();
-    // GH #49: one git probe per pack, so HEAD, commit distances, and captured
-    // blobs are resolved once for all selected items instead of per item.
-    let git = GitDriftProbe::new(workspace_path);
-    for item in &mut draft.items {
-        let memory_id = item.memory_id.to_string();
+    let memory_ids = draft
+        .items
+        .iter()
+        .map(|item| item.memory_id.to_string())
+        .collect::<BTreeSet<_>>();
+    let mut memories = BTreeMap::new();
+    let mut unavailable_memories = BTreeSet::new();
+    for memory_id in &memory_ids {
         // Only reuse preloaded rows belonging to the local workspace; global-store
         // memories are absent from the local connection and must stay skipped to
         // match `connection.get_memory(&memory_id)` semantics.
-        let preloaded = preloaded_memories.get(&memory_id).filter(|memory| {
+        let preloaded = preloaded_memories.get(memory_id).filter(|memory| {
             local_workspace_id
                 .as_deref()
                 .is_some_and(|workspace_id| memory.workspace_id == workspace_id)
         });
-        let fetched = if preloaded.is_some() {
-            None
+        let memory = if let Some(preloaded) = preloaded {
+            std::borrow::Cow::Borrowed(preloaded)
         } else {
-            match connection.get_memory(&memory_id) {
-                Ok(row) => row,
+            match connection.get_memory(memory_id) {
+                Ok(Some(memory)) => std::borrow::Cow::Owned(memory),
+                Ok(None) => continue,
                 Err(_) => {
-                    read_errors = read_errors.saturating_add(1);
+                    unavailable_memories.insert(memory_id.as_str());
                     continue;
                 }
             }
         };
-        let Some(memory) = preloaded.or(fetched.as_ref()) else {
+        let Some(workspace_id) = local_workspace_id.as_deref() else {
+            unavailable_memories.insert(memory_id.as_str());
             continue;
         };
-        match memory_drift_selection_hint_for_memory(connection, &git, memory) {
-            Ok(Some(hint)) => {
+        // Apply ownership after either source path: a shared database can
+        // return a foreign row even when it was absent from preloaded rows.
+        if memory.workspace_id != workspace_id {
+            continue;
+        }
+        memories.insert(memory_id.as_str(), memory);
+    }
+    let selected_memory_refs = memories.keys().copied().collect::<Vec<_>>();
+    // Query only selected source rows. The ordinary anchor-free pack needs one
+    // bounded read, while a damaged batch still uses isolated reads so healthy
+    // memories retain their hints and each unavailable item stays diagnostic.
+    let mut anchors = connection
+        .list_memory_anchors_batch(&selected_memory_refs)
+        .ok();
+    let mut code_sources = connection
+        .list_memory_code_anchor_sources_batch(&selected_memory_refs)
+        .ok();
+    // GH #49: share git facts and computed hints for duplicate selected items.
+    let git = GitDriftProbe::new(workspace_path);
+    let mut selected_hints = BTreeMap::new();
+    for (memory_id, memory) in &memories {
+        let hint = if let (Some(anchors), Some(code_sources)) =
+            (anchors.as_mut(), code_sources.as_mut())
+        {
+            Ok(memory_drift_selection_hint_for_memory_with_anchors(
+                &git,
+                memory,
+                anchors.remove(*memory_id).unwrap_or_default(),
+                &code_sources.remove(*memory_id).unwrap_or_default(),
+            ))
+        } else {
+            memory_drift_selection_hint_for_memory(connection, &git, memory)
+        };
+        selected_hints.insert(*memory_id, hint);
+    }
+    for item in &mut draft.items {
+        let memory_id = item.memory_id.to_string();
+        if unavailable_memories.contains(memory_id.as_str()) {
+            read_errors = read_errors.saturating_add(1);
+            continue;
+        }
+        match selected_hints.get(memory_id.as_str()) {
+            Some(Ok(Some(hint))) => {
                 item.freshness_facets
-                    .push(pack_freshness_facet_from_memory_drift_hint(&hint));
-                hints.push(hint);
+                    .push(pack_freshness_facet_from_memory_drift_hint(hint));
+                hints.push(hint.clone());
             }
-            Ok(None) => {}
-            Err(_) => read_errors = read_errors.saturating_add(1),
+            Some(Err(_)) => read_errors = read_errors.saturating_add(1),
+            Some(Ok(None)) | None => {}
         }
     }
 
@@ -5581,6 +5664,15 @@ fn push_selected_context_memory_drift_degradations(
                 "Context pack could not inspect provenance drift status for {read_errors} selected memor{suffix}.",
                 suffix = if read_errors == 1 { "y" } else { "ies" },
             ),
+            Some("ee doctor --json".to_owned()),
+        );
+    }
+    if snapshot.finish().is_err() {
+        push_degradation(
+            degraded,
+            "memory_drift_source_unverifiable",
+            ContextResponseSeverity::Medium,
+            "Context pack could not release its freshness source snapshot.".to_owned(),
             Some("ee doctor --json".to_owned()),
         );
     }
@@ -5646,6 +5738,7 @@ fn context_severity_for_memory_drift_hint(
 fn quality_scored_lexical_memory_fallback_hits(
     connection: &DbConnection,
     options: &SearchOptions,
+    reference_time: DateTime<Utc>,
     selection: FallbackMemorySelection<'_>,
     global_memories: Vec<StoredMemory>,
     global_feedback: Option<&crate::core::search::GlobalMemoryFeedbackSnapshot>,
@@ -5653,9 +5746,8 @@ fn quality_scored_lexical_memory_fallback_hits(
 ) -> Result<(Vec<SearchHit>, String), ContextPackError> {
     let config = crate::core::search::resolved_search_scoring_config(&options.workspace_path)
         .map_err(ContextPackError::Search)?;
-    let reference_time = global_feedback
-        .map(|feedback| feedback.reference_time)
-        .unwrap_or_else(|| options.as_of.unwrap_or_else(Utc::now));
+    // Keep the admission clock pinned while preserving explicit historical
+    // intent in options; a current fallback may consume present anchor state.
     let global_ids = global_memories
         .iter()
         .map(|memory| memory.id.clone())
@@ -5790,6 +5882,7 @@ fn lexical_memory_fallback_hits(
 /// hydration never looks for them in the workspace database.
 fn global_store_fallback_memories(
     search_options: &SearchOptions,
+    local_connection: &DbConnection,
     degraded: &mut Vec<ContextResponseDegradation>,
     preloaded: &mut BTreeMap<String, StoredMemory>,
 ) -> Result<
@@ -5800,9 +5893,12 @@ fn global_store_fallback_memories(
     ContextPackError,
 > {
     let mut search_degraded = Vec::new();
-    let (memories, feedback) =
-        crate::core::search::global_store_fallback_memories(search_options, &mut search_degraded)
-            .map_err(ContextPackError::Search)?;
+    let (memories, feedback) = crate::core::search::global_store_fallback_memories(
+        search_options,
+        local_connection,
+        &mut search_degraded,
+    )
+    .map_err(ContextPackError::Search)?;
     push_search_degradations(degraded, &search_degraded);
     for memory in &memories {
         preloaded
@@ -5842,11 +5938,9 @@ fn sort_scored_memory_score_tie_by_workspace_then_memory_id(scored: &mut [(Store
         {
             run_end += 1;
         }
-        let mut run_slice: Vec<(StoredMemory, f32)> = scored[run_start..run_end].to_vec();
-        sort_by_ulid_payload_or_lexical(&mut run_slice, |(memory, _): &(StoredMemory, f32)| {
+        sort_slice_by_ulid_payload_or_lexical(&mut scored[run_start..run_end], |(memory, _)| {
             memory.id.as_str()
         });
-        scored[run_start..run_end].clone_from_slice(&run_slice);
         run_start = run_end;
     }
 }
@@ -6659,46 +6753,37 @@ fn sort_context_candidates(candidates: &mut [PackCandidate]) {
     });
 }
 
-fn annotate_attempt_family_multiplicity(
+fn annotate_attempt_family_multiplicity_in_current_snapshot(
     connection: &DbConnection,
     candidates: &mut [PackCandidate],
 ) -> Result<(), ContextPackError> {
     if candidates.is_empty() {
         return Ok(());
     }
-    if let (Ok(families), Ok(members)) = (
-        connection.query("SELECT 1 FROM attempt_families LIMIT 1", &[]),
-        connection.query("SELECT 1 FROM attempt_family_members LIMIT 1", &[]),
-    ) && families.is_empty()
-        && members.is_empty()
-    {
+    // Ordinary imported corpora have no attempt families. Do not run the
+    // candidate join and its per-candidate revision subqueries merely to
+    // rediscover that absence on every pack (GH #87). Both authoritative
+    // membership sources must be empty in the same database view:
+    // declarations alone do not bind a memory, but legacy pointers do, even
+    // when there is no declaration or ledger row. The pointer probe can use
+    // V094's sparse idx_memories_attempt_family index and reads no bodies.
+    // One statement also keeps the absence proof coherent when a local pack
+    // explicitly disables request-wide snapshot pinning.
+    // An unavailable probe is not evidence of absence; retain the existing
+    // loader and its error behavior in that case.
+    let memberships_absent = connection
+        .query(
+            "SELECT 1 WHERE EXISTS (SELECT 1 FROM attempt_family_members LIMIT 1) \
+             OR EXISTS (SELECT 1 FROM memories WHERE attempt_family_id IS NOT NULL LIMIT 1)",
+            &[],
+        )
+        .is_ok_and(|rows| rows.is_empty());
+    if memberships_absent {
+        for candidate in candidates {
+            candidate.attempt_family_multiplicity = None;
+        }
         return Ok(());
     }
-    let memory_ids = candidates
-        .iter()
-        .map(|candidate| candidate.memory_id.to_string())
-        .collect::<Vec<_>>();
-    let batch = connection
-        .get_attempt_family_membership_snapshots_for_memory_ids(&memory_ids)
-        .map_err(|error| {
-            ContextPackError::Pack(format!(
-                "failed to batch-resolve authoritative attempt-family membership: {error}"
-            ))
-        })?;
-    for candidate in candidates {
-        let memory_id = candidate.memory_id.to_string();
-        candidate.attempt_family_multiplicity = batch
-            .by_memory_id
-            .get(&memory_id)
-            .and_then(pack_attempt_family_multiplicity_snapshot);
-    }
-    Ok(())
-}
-
-fn annotate_attempt_family_multiplicity_in_current_snapshot(
-    connection: &DbConnection,
-    candidates: &mut [PackCandidate],
-) -> Result<(), ContextPackError> {
     let memory_ids = candidates
         .iter()
         .map(|candidate| candidate.memory_id.to_string())
@@ -8414,6 +8499,25 @@ fn context_pack_l2_mutable_state_bypass_reason(
     None
 }
 
+fn context_pack_l2_requires_live_freshness(connection: &DbConnection) -> bool {
+    let external_freshness = connection.query(
+        "SELECT EXISTS(SELECT 1 FROM memories WHERE provenance_uri LIKE 'file:%'), \
+                EXISTS(SELECT 1 FROM memory_anchors), \
+                EXISTS(SELECT 1 FROM memory_code_anchor_sources)",
+        &[],
+    );
+    // Durable locators survive projection loss. Their unknown freshness must
+    // be observed on assembly too; a lost anchor row cannot authorize replay.
+    // Missing/older tables and unreadable state conservatively bypass L2.
+    !external_freshness.is_ok_and(|rows| {
+        rows.first().is_some_and(|row| {
+            row.get(0).and_then(SqlValue::as_i64) == Some(0)
+                && row.get(1).and_then(SqlValue::as_i64) == Some(0)
+                && row.get(2).and_then(SqlValue::as_i64) == Some(0)
+        })
+    })
+}
+
 fn context_pack_l2_prepare(
     options: &ContextPackOptions,
     connection: &DbConnection,
@@ -8441,17 +8545,7 @@ fn context_pack_l2_prepare(
     // File-backed evidence and live code anchors are checked during assembly,
     // independently of database generations. Do not replay their freshness
     // until those external inputs have a bounded cache identity as well.
-    let external_freshness = connection.query(
-        "SELECT EXISTS(SELECT 1 FROM memories WHERE provenance_uri LIKE 'file:%'), \
-                EXISTS(SELECT 1 FROM memory_anchors)",
-        &[],
-    );
-    if !external_freshness.is_ok_and(|rows| {
-        rows.first().is_some_and(|row| {
-            row.get(0).and_then(SqlValue::as_i64) == Some(0)
-                && row.get(1).and_then(SqlValue::as_i64) == Some(0)
-        })
-    }) {
+    if context_pack_l2_requires_live_freshness(connection) {
         tracing::debug!(target: "ee::pack_l2", event = "pack_l2_cache_bypassed", reason = "external_evidence_freshness");
         return None;
     }
@@ -9210,6 +9304,9 @@ fn context_pack_l2_feature_flags_hash(
     // Feedback can change ranking without changing the memory row. Bind the
     // actually scored candidate pool before reusing assembly.
     hash_pack_quality_candidates(&mut hasher, &search_report.results);
+    if options.no_global {
+        hash_labeled_bool(&mut hasher, "no_global", true);
+    }
     // Incident cards can be discovered only during assembly. Their feedback
     // can change without altering the retrieved hits or workspace generation.
     // Reuse the complete ledger proof already consumed by this retrieval.
@@ -10094,14 +10191,38 @@ fn finalize_context_response(
         task_lens,
     );
     log_pack_hash_components(&components);
-    let composite_hash = components.composite_hash;
+    let PackHashComponents {
+        digests,
+        composite_hash,
+        rendered_text: mut finalized_text,
+    } = components;
     response.data.pack.hash = Some(composite_hash.clone());
-    response.data.pack_hash_components = Some(components.digests);
-    let finalized_text = crate::output::render_context_markdown_for_finalization(
-        &crate::pack::ContextMarkdownInput::from(&*response),
-        output_options.include_non_affecting_degradations,
-        &composite_hash,
+    response.data.pack_hash_components = Some(digests);
+    let placeholder_footer = crate::pack::context_markdown_identity_footer(
+        response.schema,
+        crate::pack::PACK_HASH_TEXT_FOOTER_PLACEHOLDER,
     );
+    // Hashing has already rendered the complete canonical prompt. Replace only
+    // its typed terminal footer, preserving identical-looking source text and
+    // avoiding a second pass over every item, provenance entry and DNA block.
+    if let Some(body_len) = finalized_text
+        .strip_suffix(&placeholder_footer)
+        .map(str::len)
+    {
+        finalized_text.truncate(body_len);
+        finalized_text.push_str(&crate::pack::context_markdown_identity_footer(
+            response.schema,
+            &composite_hash,
+        ));
+    } else {
+        // Keep the established renderer as a correctness fallback if a future
+        // rendering attachment no longer preserves the terminal footer.
+        finalized_text = crate::output::render_context_markdown_for_finalization(
+            &crate::pack::ContextMarkdownInput::from(&*response),
+            output_options.include_non_affecting_degradations,
+            &composite_hash,
+        );
+    }
     response.data.finalized_text = Some(finalized_text);
     if let Some(profile) = response.data.agent_profile.as_mut() {
         set_agent_profile_base_pack_hash(profile, response.data.pack.hash.as_deref());
@@ -10112,6 +10233,7 @@ fn finalize_context_response(
 struct PackHashComponents {
     digests: crate::pack::PackHashComponentDigests,
     composite_hash: String,
+    rendered_text: String,
 }
 
 /// Default metadata for the public draft-hash builder. Production finalizes
@@ -10343,6 +10465,7 @@ fn compute_context_pack_hash_components(
     PackHashComponents {
         composite_hash: compute_pack_hash_composite(&digests, output_options.include_skipped),
         digests,
+        rendered_text,
     }
 }
 
@@ -10540,19 +10663,20 @@ fn context_global_store_scope(
     let Ok(policy) = crate::config::workspace_memory_policy(&options.workspace_path) else {
         return ("policy_unavailable", None);
     };
-    context_global_store_scope_for_paths(&paths, &policy)
+    context_global_store_scope_for_paths(&paths, &policy, options.no_global)
 }
 
 fn context_global_store_scope_for_paths(
     paths: &crate::core::global_store::GlobalStorePaths,
     policy: &crate::config::MemoryConfig,
+    no_global: bool,
 ) -> (&'static str, Option<ContextStoreScopeBinding>) {
     let inclusion = crate::core::global_store::resolve_global_inclusion(
         &crate::core::global_store::GlobalInclusionInput {
             store_present: paths.database_path.exists(),
             participating: policy.participate.unwrap_or(true),
             config_enabled: policy.include_global.unwrap_or(true),
-            no_global_flag: false,
+            no_global_flag: no_global,
         },
     );
     if !inclusion.included {
@@ -10703,6 +10827,7 @@ fn compute_pack_effective_config_digest(request: &ContextRequest) -> String {
 /// remains a degradation; it is never mistaken for a configuration value.
 #[derive(Clone, Debug)]
 struct ContextSelectionSettings {
+    mmr_relevance_weight: f32,
     memory_tier_admission: Result<bool, String>,
     ppr_enabled: Result<bool, String>,
     ppr_weight: f32,
@@ -10713,14 +10838,15 @@ struct ContextSelectionSettings {
 }
 
 impl ContextSelectionSettings {
-    fn resolve(options: &ContextPackOptions) -> Self {
+    fn resolve(options: &ContextPackOptions) -> Result<Self, ContextPackError> {
         let workspace = &options.workspace_path;
         let configured_ppr = if options.ppr_weight.is_some() {
             Ok(None)
         } else {
             configured_context_ppr_weight(workspace)
         };
-        Self {
+        Ok(Self {
+            mmr_relevance_weight: resolved_mmr_relevance_weight(options)?,
             memory_tier_admission: context_memory_tier_admission_enabled(workspace),
             ppr_enabled: context_ppr_feature_enabled(workspace),
             ppr_weight: effective_context_ppr_weight(
@@ -10738,7 +10864,7 @@ impl ContextSelectionSettings {
                     .flatten()
                     .or(crate::pack::PackAssemblyOptions::default().lod_budget_shares)
             },
-        }
+        })
     }
 }
 
@@ -10747,6 +10873,7 @@ impl ContextSelectionSettings {
 /// Changing an input that selected no different items still changes S6.
 fn context_effective_config_policy(
     options: &ContextPackOptions,
+    profile: ContextPackProfile,
     filters: &crate::models::QueryFilters,
     settings: &ContextSelectionSettings,
     search: &SearchReport,
@@ -10755,6 +10882,9 @@ fn context_effective_config_policy(
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     hash_labeled_bytes(&mut hasher, "schema", b"ee.pack.effective_config.v1");
+    if options.no_global {
+        hash_labeled_bool(&mut hasher, "no_global", true);
+    }
     let exec_domain = crate::pack::PackExecutionDomain::current().portable_domain_key();
     for (label, value) in [
         ("speed", options.speed.as_str()),
@@ -10839,6 +10969,20 @@ fn context_effective_config_policy(
             0.0
         },
     );
+    // The historical selector always used 0.75. Omit that default's marker
+    // so existing packs retain their identity; every effective override binds
+    // S6 and the L2 key even if it happens to select the same items. Facility
+    // location has its own objective and does not consume the MMR weight.
+    // `profile` is the resolved one: a configured default can be submodular.
+    if profile != ContextPackProfile::Submodular
+        && settings.mmr_relevance_weight != crate::pack::DEFAULT_MMR_RELEVANCE_WEIGHT
+    {
+        hash_policy_f32(
+            &mut hasher,
+            "pack.mmr_lambda",
+            settings.mmr_relevance_weight,
+        );
+    }
     if search.rerank_configured_mode == crate::config::SearchRerankMode::Auto {
         hash_labeled_count(&mut hasher, "rerank.top_k", search.rerank_configured_top_k);
     }
@@ -11703,10 +11847,19 @@ fn candidates_from_search_for_task_paths(
 
     // Phase 2: Batch load all memories and tags.
     let batch_load_start = Instant::now();
+    let preloaded_local_hit_ids = hit_resolutions.iter().filter_map(|(hit, resolution, _)| {
+        resolution
+            .as_ref()
+            .filter(|(_, artifact_id)| {
+                artifact_id.is_none() && !search_hit_is_global_store_lane(hit)
+            })
+            .map(|_| hit.doc_id.as_str())
+    });
     let (memories, tags_map, used_preloaded_memories) = load_candidate_batch_maps_with_preloaded(
         connection,
         &memory_ids_refs,
         preloaded_memories,
+        preloaded_local_hit_ids,
         degraded,
     );
     metrics.subspans.memory_tag_batch_load = batch_load_start.elapsed();
@@ -11747,7 +11900,29 @@ fn candidates_from_search_for_task_paths(
     }
     let mut candidates = Vec::new();
     let mut freshness_file_cache = crate::core::memory::EvidenceFreshnessFileCache::default();
-    let mut rule_source_seals = BTreeMap::new();
+    // Ordinary memory hits and shared rule parents need the same effective
+    // seal authority, including their revision roots. Batch it once; malformed
+    // rows fall back to isolated reads so one invalid lineage or sidecar cannot
+    // suppress unrelated eligible memories.
+    let mut candidate_seals = connection
+        .get_effective_memory_seals_batch(&memory_ids_refs)
+        .map(|seals| {
+            memory_ids
+                .iter()
+                .map(|id| {
+                    let admission = if seals
+                        .get(id)
+                        .is_some_and(crate::models::MemorySeal::is_sealed)
+                    {
+                        ContextMemorySealAdmission::Sealed
+                    } else {
+                        ContextMemorySealAdmission::Admit
+                    };
+                    (id.clone(), admission)
+                })
+                .collect::<BTreeMap<_, _>>()
+        })
+        .unwrap_or_default();
     for (idx, (hit, resolution, mesh_provenance)) in hit_resolutions.into_iter().enumerate() {
         match resolution {
             Some((memory_id, artifact_id)) => {
@@ -11809,7 +11984,7 @@ fn candidates_from_search_for_task_paths(
                         &memories,
                         &filters.temporal,
                         include_tombstoned,
-                        &mut rule_source_seals,
+                        &mut candidate_seals,
                         degraded,
                     ) else {
                         metrics.skipped_candidates = metrics.skipped_candidates.saturating_add(1);
@@ -11823,14 +11998,19 @@ fn candidates_from_search_for_task_paths(
                 if promoted_rule.is_none()
                     && let Some(memory) = memories.get(&memory_key)
                 {
-                    match context_memory_seal_admission(
-                        connection,
-                        memory,
-                        degraded,
-                        "context_candidate_memory_batch_unavailable",
-                        ContextResponseSeverity::Medium,
-                        "Search-hit candidate admission",
-                    ) {
+                    let seal = *candidate_seals
+                        .entry(memory_key.clone())
+                        .or_insert_with(|| {
+                            context_memory_seal_admission(
+                                connection,
+                                memory,
+                                degraded,
+                                "context_candidate_memory_batch_unavailable",
+                                ContextResponseSeverity::Medium,
+                                "Search-hit candidate admission",
+                            )
+                        });
+                    match seal {
                         ContextMemorySealAdmission::Admit => {}
                         ContextMemorySealAdmission::Sealed => {
                             metrics.skipped_candidates =
@@ -12297,39 +12477,59 @@ fn apply_personalized_pagerank_rerank(
         }
     }
 
+    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "PPR rerank")
+    else {
+        return PersonalizedPageRankRerankMetrics::default();
+    };
     let workspace_ids = graph_context_workspace_ids(connection, workspace_path, degraded);
     let Some(snapshot) = latest_valid_memory_links_snapshot(connection, &workspace_ids, degraded)
     else {
         return PersonalizedPageRankRerankMetrics::default();
     };
-    let current_generation = match current_memory_links_snapshot_generation(connection) {
-        Ok(generation) => generation,
-        Err(message) => {
+    // Validate the exact admitted source projection before consulting PPR's
+    // result cache. Equal link counts and a stored `valid` flag cannot detect
+    // a review hold, an endpoint edit, or an old snapshot with unknown filters.
+    let links = match crate::graph::inspect_memory_link_sources(
+        connection,
+        &snapshot.workspace_id,
+        Some(&snapshot),
+    ) {
+        Ok((inspection, links))
+            if inspection.source_selection_known && inspection.validation.is_usable() =>
+        {
+            links
+        }
+        Ok((inspection, _)) => {
+            let posture = if inspection.source_selection_known {
+                inspection.validation.result.as_str()
+            } else {
+                "source_selection_unknown"
+            };
+            push_degradation(
+                degraded,
+                GRAPH_PPR_SNAPSHOT_STALE_CODE,
+                ContextResponseSeverity::Medium,
+                format!(
+                    "PPR rerank skipped because graph snapshot {} is {posture}; its scores do not establish current admitted source links.",
+                    snapshot.id
+                ),
+                Some("ee graph snapshot refresh --workspace .".to_string()),
+            );
+            return PersonalizedPageRankRerankMetrics::default();
+        }
+        Err(error) => {
             push_degradation(
                 degraded,
                 "context_graph_snapshot_unavailable",
                 ContextResponseSeverity::Low,
                 format!(
-                    "PPR rerank skipped because graph source generation could not be checked: {message}"
+                    "PPR rerank skipped because graph source authority could not be checked: {error}"
                 ),
                 Some("ee graph centrality-refresh".to_string()),
             );
             return PersonalizedPageRankRerankMetrics::default();
         }
     };
-    if current_generation != snapshot.source_generation {
-        push_degradation(
-            degraded,
-            GRAPH_PPR_SNAPSHOT_STALE_CODE,
-            ContextResponseSeverity::Medium,
-            format!(
-                "PPR rerank skipped because graph snapshot {} is generation {} but memory_links is generation {}.",
-                snapshot.id, snapshot.source_generation, current_generation
-            ),
-            Some("ee graph snapshot refresh --workspace .".to_string()),
-        );
-        return PersonalizedPageRankRerankMetrics::default();
-    }
 
     let seed_map = personalized_pagerank_seed_map(search_report, candidates);
     if seed_map.is_empty() {
@@ -12346,128 +12546,148 @@ fn apply_personalized_pagerank_rerank(
         return PersonalizedPageRankRerankMetrics::default();
     }
 
-    // The pinned FrankenNetworkX release does not expose deterministic
-    // personalized PageRank. Production pack assembly must therefore preserve
-    // the textual ranking and report the missing graph sub-capability instead
-    // of executing ee's local reference implementation. Unit tests below keep
-    // exercising that reference implementation until the upstream API lands.
-    #[cfg(not(test))]
-    {
-        push_graph_ppr_upstream_unavailable_degradation(degraded);
+    // PPR is FrankenNetworkX's personalized_pagerank (graph::ppr), so the
+    // production pack runs it (bd-reality-core-convergence-1azkt.82).
+    let seed_weights = seed_map
+        .iter()
+        .map(|(memory_id, weight)| (memory_id.to_string(), *weight))
+        .collect::<BTreeMap<_, _>>();
+    let policy = crate::graph::ppr::PersonalizedPageRankPolicy::default();
+    let mut ppr_params =
+        crate::graph::ppr::personalized_pagerank_cache_params(policy, &seed_weights);
+    // Typed edges are derived from live memory fields. An edit can change
+    // the graph while leaving both explicit links and review holds unchanged.
+    let scope = BTreeSet::from([snapshot.workspace_id.clone()]);
+    let typed_edges = match crate::graph::typed_memory_graph_edges(connection, Some(&scope)) {
+        Ok(edges) => edges,
+        Err(error) => {
+            push_degradation(
+                degraded,
+                "context_graph_snapshot_unavailable",
+                ContextResponseSeverity::Low,
+                format!("PPR rerank skipped because typed graph edges could not be read: {error}"),
+                Some("ee doctor --json".to_owned()),
+            );
+            return PersonalizedPageRankRerankMetrics::default();
+        }
+    };
+    let mut digest = blake3::Hasher::new();
+    if let Err(error) = serde_json::to_writer(&mut digest, &typed_edges) {
+        push_degradation(
+            degraded,
+            "context_graph_snapshot_unavailable",
+            ContextResponseSeverity::Low,
+            format!(
+                "PPR rerank skipped because typed edge identity could not be computed: {error}"
+            ),
+            Some("ee doctor --json".to_owned()),
+        );
         return PersonalizedPageRankRerankMetrics::default();
     }
-
-    #[cfg(test)]
-    {
-        let seed_weights = seed_map
-            .iter()
-            .map(|(memory_id, weight)| (memory_id.to_string(), *weight))
-            .collect::<BTreeMap<_, _>>();
-        let policy = crate::graph::ppr::PersonalizedPageRankPolicy::default();
-        let ppr_params =
-            crate::graph::ppr::personalized_pagerank_cache_params(policy, &seed_weights);
-        let cache_spec = crate::graph::algorithms::AlgorithmResultCacheSpec {
-            conn: connection,
-            workspace_id: &snapshot.workspace_id,
-            snapshot_id: &snapshot.id,
-            snapshot_content_hash: &snapshot.content_hash,
-            algorithm: "personalized_pagerank",
-            params: &ppr_params,
-            ttl_seconds: 300,
-        };
-        let ppr_start = Instant::now();
-        let cache_run =
-            match crate::graph::ppr::compute_personalized_pagerank_result_cached_with_graph(
-                &cache_spec,
-                &seed_weights,
-                policy,
-                || {
-                    crate::graph::build_memory_graph(
-                        connection,
-                        &crate::graph::ProjectionOptions::default(),
-                    )
-                    .map(|projection| projection.graph)
-                },
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    push_degradation(
-                        degraded,
-                        "context_graph_snapshot_unavailable",
-                        ContextResponseSeverity::Low,
-                        format!(
-                            "Personalized PageRank rerank skipped because PPR computation failed: {error}"
-                        ),
-                        Some("ee graph centrality-refresh".to_string()),
-                    );
-                    return PersonalizedPageRankRerankMetrics::default();
-                }
-            };
-        let elapsed_ms = u64::try_from(ppr_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let result = cache_run.result;
-        if !cache_run.cache_hit {
-            match crate::graph::ppr::emit_personalized_pagerank_witness(
-                &crate::graph::ppr::PersonalizedPageRankWitnessSpec {
-                    conn: connection,
-                    workspace_id: &snapshot.workspace_id,
-                    snapshot_id: &snapshot.id,
-                    snapshot_version: u64::from(snapshot.snapshot_version),
-                    params: &ppr_params,
-                    elapsed_ms,
-                },
-                &result,
-            ) {
-                Ok(()) => {}
-                Err(error) => {
-                    tracing::debug!(
-                        algorithm = "personalized_pagerank",
-                        snapshot_id = %snapshot.id,
-                        error = %error,
-                        "context PPR witness emission failed"
-                    );
-                }
+    ppr_params["typedEdgesHash"] = serde_json::json!(digest.finalize().to_hex().as_str());
+    if !finish_context_graph_read_snapshot(source_snapshot, degraded, "PPR rerank") {
+        return PersonalizedPageRankRerankMetrics::default();
+    }
+    let cache_spec = crate::graph::algorithms::AlgorithmResultCacheSpec {
+        conn: connection,
+        workspace_id: &snapshot.workspace_id,
+        snapshot_id: &snapshot.id,
+        snapshot_content_hash: &snapshot.content_hash,
+        algorithm: "personalized_pagerank",
+        params: &ppr_params,
+        ttl_seconds: 300,
+    };
+    let ppr_start = Instant::now();
+    let cache_run = match crate::graph::ppr::compute_personalized_pagerank_result_cached_with_graph(
+        &cache_spec,
+        &seed_weights,
+        policy,
+        || {
+            crate::graph::build_memory_graph_from_links_and_typed_edges(&links, &typed_edges, 0)
+                .map(|projection| projection.graph)
+        },
+    ) {
+        Ok(result) => result,
+        Err(error) => {
+            push_degradation(
+                degraded,
+                "context_graph_snapshot_unavailable",
+                ContextResponseSeverity::Low,
+                format!(
+                    "Personalized PageRank rerank skipped because PPR computation failed: {error}"
+                ),
+                Some("ee graph centrality-refresh".to_string()),
+            );
+            return PersonalizedPageRankRerankMetrics::default();
+        }
+    };
+    let elapsed_ms = u64::try_from(ppr_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let result = cache_run.result;
+    // `ee context` is a read-only command (src/core/effect.rs), and on a
+    // read-only connection the witness write can only fail. The result cache
+    // keeps to the same rule (graph::algorithms::persistent_cache_is_writable).
+    if !cache_run.cache_hit && connection.mode() == crate::db::DatabaseOpenMode::ReadWrite {
+        match crate::graph::ppr::emit_personalized_pagerank_witness(
+            &crate::graph::ppr::PersonalizedPageRankWitnessSpec {
+                conn: connection,
+                workspace_id: &snapshot.workspace_id,
+                snapshot_id: &snapshot.id,
+                snapshot_version: u64::from(snapshot.snapshot_version),
+                params: &ppr_params,
+                elapsed_ms,
+            },
+            &result,
+        ) {
+            Ok(()) => {}
+            Err(error) => {
+                tracing::debug!(
+                    algorithm = "personalized_pagerank",
+                    snapshot_id = %snapshot.id,
+                    error = %error,
+                    "context PPR witness emission failed"
+                );
             }
         }
-        let scores = result
-            .scores
-            .iter()
-            .filter_map(|score| {
-                MemoryId::from_str(&score.node)
-                    .ok()
-                    .map(|memory_id| (memory_id, score.score))
-            })
-            .collect::<HashMap<_, _>>();
+    }
+    let scores = result
+        .scores
+        .iter()
+        .filter_map(|score| {
+            MemoryId::from_str(&score.node)
+                .ok()
+                .map(|memory_id| (memory_id, score.score))
+        })
+        .collect::<HashMap<_, _>>();
 
-        let mut reranked_candidates = 0_usize;
-        for candidate in candidates {
-            let base = candidate.relevance.into_inner();
-            let raw_ppr = scores.get(&candidate.memory_id).copied().unwrap_or(0.0);
-            let ppr_score = if raw_ppr.is_nan() {
-                0.0
-            } else {
-                raw_ppr.clamp(0.0, 1.0) as f32
-            };
-            let blended = (ppr_weight * ppr_score) + ((1.0 - ppr_weight) * base);
-            let Some(score) = unit_score(blended) else {
-                continue;
-            };
-            candidate.relevance = score;
-            candidate.score_breakdown =
-                Some(PackScoreBreakdown::ppr(base, ppr_score, score.into_inner()));
-            candidate.why = format!(
-                "{} Personalized PageRank rerank blended base={:.4}, ppr={:.4}, weight={:.2}, snapshot={}.",
-                candidate.why,
-                canonical_pack_explanation_score(base),
-                canonical_pack_explanation_score(ppr_score),
-                ppr_weight,
-                snapshot.id
-            );
-            reranked_candidates = reranked_candidates.saturating_add(1);
-        }
+    let mut reranked_candidates = 0_usize;
+    for candidate in candidates {
+        let base = candidate.relevance.into_inner();
+        let raw_ppr = scores.get(&candidate.memory_id).copied().unwrap_or(0.0);
+        let ppr_score = if raw_ppr.is_nan() {
+            0.0
+        } else {
+            raw_ppr.clamp(0.0, 1.0) as f32
+        };
+        let blended = (ppr_weight * ppr_score) + ((1.0 - ppr_weight) * base);
+        let Some(score) = unit_score(blended) else {
+            continue;
+        };
+        candidate.relevance = score;
+        candidate.score_breakdown =
+            Some(PackScoreBreakdown::ppr(base, ppr_score, score.into_inner()));
+        candidate.why = format!(
+            "{} Personalized PageRank rerank blended base={:.4}, ppr={:.4}, weight={:.2}, snapshot={}.",
+            candidate.why,
+            canonical_pack_explanation_score(base),
+            canonical_pack_explanation_score(ppr_score),
+            ppr_weight,
+            snapshot.id
+        );
+        reranked_candidates = reranked_candidates.saturating_add(1);
+    }
 
-        PersonalizedPageRankRerankMetrics {
-            reranked_candidates,
-        }
+    PersonalizedPageRankRerankMetrics {
+        reranked_candidates,
     }
 }
 
@@ -12531,11 +12751,10 @@ fn adaptive_budget_decision_for_context(
     if !config.pack.adaptive_budget.unwrap_or(false) {
         return Ok(None);
     }
-    let configured_max_tokens = config
-        .pack
-        .default_max_tokens
-        .and_then(|tokens| u32::try_from(tokens).ok())
-        .unwrap_or_else(|| request.budget.max_tokens());
+    // The request budget already holds `pack.default_max_tokens` merged across
+    // every layer. Re-reading the project file here ranked it above the
+    // environment and skipped the user layer.
+    let configured_max_tokens = request.budget.max_tokens();
     let (effective_max_tokens, _) = runtime_profile.cap_pack_max_tokens(configured_max_tokens);
     let retrieval_scores = search_report
         .results
@@ -12951,6 +13170,10 @@ fn apply_context_profile_hits_boost(
     // pushes a degradation on a miss, and its text and code both name the PPR
     // rerank. Borrowing it here would report a HITS skip as a PPR skip, which
     // sends a reader to the wrong subsystem. Same lookup, own attribution.
+    let Some(source_snapshot) = context_graph_read_snapshot(connection, degraded, "HITS boost")
+    else {
+        return ContextProfileHitsBoostMetrics::default();
+    };
     let workspace_ids = graph_context_workspace_ids(connection, workspace_path, degraded);
     let mut snapshot = None;
     for workspace_id in &workspace_ids {
@@ -13071,6 +13294,9 @@ fn apply_context_profile_hits_boost(
         })
         .collect::<HashMap<_, _>>();
 
+    if !finish_context_graph_read_snapshot(source_snapshot, degraded, "HITS boost") {
+        return ContextProfileHitsBoostMetrics::default();
+    }
     let base_weight = 1.0 - total_weight;
     let mut boosted_candidates = 0_usize;
     for candidate in candidates {
@@ -13670,14 +13896,18 @@ fn push_symbol_index_stale_degradation(
     }) {
         return;
     }
+    // ADR 0042 planned `ee symbol snapshot --refresh`, but no such command was
+    // built: the boost re-extracts symbols from sources on every pack.
     push_degradation(
         degraded,
         crate::models::symbol::SYMBOL_INDEX_STALE_CODE,
         ContextResponseSeverity::Low,
         message,
-        Some("ee symbol snapshot --workspace . --refresh".to_string()),
+        Some(SYMBOL_INDEX_STALE_REPAIR.to_string()),
     );
 }
+
+const SYMBOL_INDEX_STALE_REPAIR: &str = "Symbols are re-read from workspace sources on every pack, so there is no index to rebuild; check that `git status` runs in the workspace, that the memories carry file-span provenance whose spans still match a symbol, and that their Rust sources are readable and parse.";
 
 fn context_proximity_feature_enabled(workspace_path: &Path) -> Result<bool, String> {
     let config = context_workspace_config(workspace_path, "Proximity-to-seed scoring")?;
@@ -13717,14 +13947,11 @@ fn context_proximity_tree_with_cache(
     // Read visibility and graph inputs together before consulting the process-wide
     // cache. Row counts/timestamps miss in-place edits and collide across stores.
     // Building from this same projection also prevents a key/data read race.
-    let links = connection
-        .list_all_memory_links(None)
-        .map_err(|error| ContextProximityTreeError::Graph(error.to_string()))?
-        .into_iter()
-        .filter(|link| {
-            crate::graph::memory_link_mesh_metadata_visible(link.metadata_json.as_deref())
-        })
-        .collect::<Vec<_>>();
+    let links = crate::graph::graph_projection_links(
+        connection,
+        &crate::graph::ProjectionOptions::default(),
+    )
+    .map_err(|error| ContextProximityTreeError::Graph(error.to_string()))?;
     let projection_hash = context_proximity_graph_hash(&links);
     {
         let guard = cache
@@ -13889,19 +14116,6 @@ fn latest_valid_memory_links_snapshot(
     None
 }
 
-fn current_memory_links_snapshot_generation(connection: &DbConnection) -> Result<u32, String> {
-    let visible_count = connection
-        .list_all_memory_links(None)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter(|link| {
-            crate::graph::memory_link_mesh_metadata_visible(link.metadata_json.as_deref())
-        })
-        .count();
-    u32::try_from(visible_count)
-        .map_err(|_| format!("visible memory link count {visible_count} does not fit u32"))
-}
-
 fn personalized_pagerank_seed_map(
     search_report: &SearchReport,
     candidates: &[PackCandidate],
@@ -14054,16 +14268,13 @@ fn apply_graph_hints(
         if memory.tombstoned_at.is_some() && !include_tombstoned {
             continue;
         }
-        if !matches!(
-            context_memory_seal_admission(
-                connection,
-                memory,
-                degraded,
-                "context_candidate_memory_batch_unavailable",
-                ContextResponseSeverity::Medium,
-                "Graph candidate admission",
-            ),
-            ContextMemorySealAdmission::Admit
+        if !context_graph_memory_admitted(
+            connection,
+            memory,
+            degraded,
+            "context_candidate_memory_batch_unavailable",
+            ContextResponseSeverity::Medium,
+            "Graph candidate admission",
         ) {
             continue;
         }
@@ -14316,6 +14527,84 @@ fn graph_context_workspace_ids(
     workspace_ids
 }
 
+fn context_graph_read_snapshot<'a>(
+    connection: &'a DbConnection,
+    degraded: &mut Vec<ContextResponseDegradation>,
+    surface: &str,
+) -> Option<crate::graph::GraphReadSnapshot<'a>> {
+    match crate::graph::GraphReadSnapshot::begin_or_borrow(connection) {
+        Ok(snapshot) => Some(snapshot),
+        Err(_) => {
+            push_degradation(
+                degraded,
+                "context_graph_snapshot_unavailable",
+                ContextResponseSeverity::Low,
+                format!(
+                    "{surface} skipped because a consistent graph source view could not be opened."
+                ),
+                Some("ee doctor --json".to_owned()),
+            );
+            None
+        }
+    }
+}
+
+fn finish_context_graph_read_snapshot(
+    snapshot: crate::graph::GraphReadSnapshot<'_>,
+    degraded: &mut Vec<ContextResponseDegradation>,
+    surface: &str,
+) -> bool {
+    if snapshot.finish().is_ok() {
+        return true;
+    }
+    push_degradation(
+        degraded,
+        "context_graph_snapshot_unavailable",
+        ContextResponseSeverity::Low,
+        format!("{surface} skipped because its graph source view could not be released."),
+        Some("ee doctor --json".to_owned()),
+    );
+    false
+}
+
+fn context_graph_memory_admitted(
+    connection: &DbConnection,
+    memory: &StoredMemory,
+    degraded: &mut Vec<ContextResponseDegradation>,
+    lookup_degradation_code: &str,
+    lookup_degradation_severity: ContextResponseSeverity,
+    lookup_surface: &str,
+) -> bool {
+    if !matches!(
+        context_memory_seal_admission(
+            connection,
+            memory,
+            degraded,
+            lookup_degradation_code,
+            lookup_degradation_severity,
+            lookup_surface,
+        ),
+        ContextMemorySealAdmission::Admit
+    ) {
+        return false;
+    }
+    match connection.pending_memory_review_ids(&memory.workspace_id, &[memory.id.as_str()]) {
+        Ok(held) => !held.contains(&memory.id),
+        Err(_) => {
+            push_degradation(
+                degraded,
+                lookup_degradation_code,
+                lookup_degradation_severity,
+                format!(
+                    "{lookup_surface} could not verify pending memory review authority; the graph candidate was excluded."
+                ),
+                Some("ee outcome quarantine list --json".to_owned()),
+            );
+            false
+        }
+    }
+}
+
 fn graph_hint_nodes(
     connection: &DbConnection,
     graph: &crate::models::QueryGraphHints,
@@ -14323,6 +14612,11 @@ fn graph_hint_nodes(
     include_tombstoned: bool,
     degraded: &mut Vec<ContextResponseDegradation>,
 ) -> (BTreeMap<String, GraphHintEvidence>, usize, usize) {
+    let Some(source_snapshot) =
+        context_graph_read_snapshot(connection, degraded, "Graph traversal")
+    else {
+        return (BTreeMap::new(), 0, 0);
+    };
     let mut nodes = BTreeMap::new();
     let mut frontier = BTreeSet::new();
     let mut missing_seeds = 0_usize;
@@ -14376,16 +14670,13 @@ fn graph_hint_nodes(
         if seed_memory.tombstoned_at.is_some() && !include_tombstoned {
             continue;
         }
-        if !matches!(
-            context_memory_seal_admission(
-                connection,
-                seed_memory,
-                degraded,
-                "context_graph_neighborhood_unavailable",
-                ContextResponseSeverity::Low,
-                "Graph seed admission",
-            ),
-            ContextMemorySealAdmission::Admit
+        if !context_graph_memory_admitted(
+            connection,
+            seed_memory,
+            degraded,
+            "context_graph_neighborhood_unavailable",
+            ContextResponseSeverity::Low,
+            "Graph seed admission",
         ) {
             continue;
         }
@@ -14482,16 +14773,13 @@ fn graph_hint_nodes(
             if neighbor_memory.tombstoned_at.is_some() && !include_tombstoned {
                 continue;
             }
-            if !matches!(
-                context_memory_seal_admission(
-                    connection,
-                    neighbor_memory,
-                    degraded,
-                    "context_graph_neighborhood_unavailable",
-                    ContextResponseSeverity::Low,
-                    "Graph neighbor admission",
-                ),
-                ContextMemorySealAdmission::Admit
+            if !context_graph_memory_admitted(
+                connection,
+                neighbor_memory,
+                degraded,
+                "context_graph_neighborhood_unavailable",
+                ContextResponseSeverity::Low,
+                "Graph neighbor admission",
             ) {
                 continue;
             }
@@ -14515,6 +14803,9 @@ fn graph_hint_nodes(
         frontier = next_frontier;
     }
 
+    if !finish_context_graph_read_snapshot(source_snapshot, degraded, "Graph traversal") {
+        return (BTreeMap::new(), 0, missing_seeds);
+    }
     (nodes, traversed_edges, missing_seeds)
 }
 
@@ -15340,8 +15631,13 @@ fn load_candidate_batch_maps(
     BTreeMap<String, StoredMemory>,
     BTreeMap<String, Vec<String>>,
 ) {
-    let (memories, tags_map, _) =
-        load_candidate_batch_maps_with_preloaded(connection, memory_ids, None, degraded);
+    let (memories, tags_map, _) = load_candidate_batch_maps_with_preloaded(
+        connection,
+        memory_ids,
+        None,
+        std::iter::empty(),
+        degraded,
+    );
     (memories.into_owned(), tags_map)
 }
 
@@ -15352,12 +15648,12 @@ enum ContextMemorySealAdmission {
     LookupUnavailable,
 }
 
-/// Resolve placeholder-shaped content against durable seal-sidecar truth.
+/// Admit content only after checking durable seal authority in this snapshot.
 ///
-/// Ordinary candidates avoid the DB lookup entirely. Exact-placeholder
-/// candidates are admitted only when the sidecar query succeeds and proves
-/// that no seal row exists; lookup failure excludes fail closed and emits an
-/// existing context degradation selected by the caller.
+/// Body spelling cannot prove that a seal is open: damaged or stale rows may
+/// retain real text behind a closed seal, while revealed content may itself be
+/// the placeholder string. Closed inherited seals and unreadable lineage or
+/// sidecar state withhold the candidate.
 fn context_memory_seal_admission(
     connection: &DbConnection,
     memory: &StoredMemory,
@@ -15366,12 +15662,9 @@ fn context_memory_seal_admission(
     lookup_degradation_severity: ContextResponseSeverity,
     lookup_surface: &str,
 ) -> ContextMemorySealAdmission {
-    if memory.content != crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT {
-        return ContextMemorySealAdmission::Admit;
-    }
-    match connection.get_memory_seal(&memory.id) {
-        Ok(Some(_)) => ContextMemorySealAdmission::Sealed,
-        Ok(None) => ContextMemorySealAdmission::Admit,
+    match connection.get_effective_memory_seal(&memory.id) {
+        Ok(Some(seal)) if seal.is_sealed() => ContextMemorySealAdmission::Sealed,
+        Ok(_) => ContextMemorySealAdmission::Admit,
         Err(error) => {
             push_degradation(
                 degraded,
@@ -15391,6 +15684,11 @@ fn context_memory_seal_admission(
 enum CandidateMemoryBatch<'a> {
     Owned(BTreeMap<String, StoredMemory>),
     Borrowed(&'a BTreeMap<String, StoredMemory>),
+    Mixed {
+        preloaded: &'a BTreeMap<String, StoredMemory>,
+        reused_ids: BTreeSet<String>,
+        fetched: BTreeMap<String, StoredMemory>,
+    },
     Unavailable,
 }
 
@@ -15399,6 +15697,15 @@ impl CandidateMemoryBatch<'_> {
         match self {
             Self::Owned(memories) => memories.get(memory_id),
             Self::Borrowed(memories) => memories.get(memory_id),
+            Self::Mixed {
+                preloaded,
+                reused_ids,
+                fetched,
+            } => fetched.get(memory_id).or_else(|| {
+                preloaded
+                    .get(memory_id)
+                    .filter(|_| reused_ids.contains(memory_id))
+            }),
             Self::Unavailable => None,
         }
     }
@@ -15407,15 +15714,28 @@ impl CandidateMemoryBatch<'_> {
         match self {
             Self::Owned(memories) => memories,
             Self::Borrowed(memories) => memories.clone(),
+            Self::Mixed {
+                preloaded,
+                reused_ids,
+                fetched,
+            } => {
+                let mut memories = reused_ids
+                    .into_iter()
+                    .filter_map(|id| preloaded.get(&id).cloned().map(|memory| (id, memory)))
+                    .collect::<BTreeMap<_, _>>();
+                memories.extend(fetched);
+                memories
+            }
             Self::Unavailable => BTreeMap::new(),
         }
     }
 }
 
-fn load_candidate_batch_maps_with_preloaded<'a>(
+fn load_candidate_batch_maps_with_preloaded<'a, 'hit>(
     connection: &DbConnection,
     memory_ids: &[&str],
     preloaded_memories: Option<&'a BTreeMap<String, StoredMemory>>,
+    preloaded_local_hit_ids: impl Iterator<Item = &'hit str>,
     degraded: &mut Vec<ContextResponseDegradation>,
 ) -> (
     CandidateMemoryBatch<'a>,
@@ -15442,8 +15762,28 @@ fn load_candidate_batch_maps_with_preloaded<'a>(
     let memories = if let Some(preloaded) = preloaded_memories.filter(|_| preloaded_covers_all) {
         CandidateMemoryBatch::Borrowed(preloaded)
     } else {
-        match connection.get_memories_batch(memory_ids) {
-            Ok(memories) => CandidateMemoryBatch::Owned(memories),
+        // A partial search preload can retain global rows whose hits were
+        // filtered before local source admission. Reuse only returned local
+        // memory hits, whose body and local precedence have been checked in
+        // this snapshot. Every other required ID keeps the original local
+        // read, even when a global preload shares a native parent's ID.
+        let reused_ids = preloaded_local_hit_ids
+            .filter(|id| preloaded_memories.is_some_and(|preloaded| preloaded.contains_key(*id)))
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        let local_ids = unique_memory_ids
+            .into_iter()
+            .filter(|id| !reused_ids.contains(*id))
+            .collect::<Vec<_>>();
+        match connection.get_memories_batch(&local_ids) {
+            Ok(fetched) => match preloaded_memories {
+                Some(preloaded) => CandidateMemoryBatch::Mixed {
+                    preloaded,
+                    reused_ids,
+                    fetched,
+                },
+                None => CandidateMemoryBatch::Owned(fetched),
+            },
             Err(error) => {
                 push_degradation(
                     degraded,
@@ -18770,7 +19110,16 @@ fn apply_context_pack_contradiction_guard(connection: &DbConnection, draft: &mut
     if draft.items.len() < 2 {
         return;
     }
-    let gathered = crate::core::contradiction_detect::gather_explicit_conflict_edges(connection);
+    let memory_ids = draft
+        .items
+        .iter()
+        .map(|item| item.memory_id.to_string())
+        .collect::<Vec<_>>();
+    let selected_ids = memory_ids.iter().map(String::as_str).collect::<Vec<_>>();
+    let gathered = crate::core::contradiction_detect::gather_candidate_conflict_edges(
+        connection,
+        &selected_ids,
+    );
     if let Some(read_error) = gathered.read_error.as_deref() {
         tracing::warn!(
             target: "ee::pack::contradiction_guard",

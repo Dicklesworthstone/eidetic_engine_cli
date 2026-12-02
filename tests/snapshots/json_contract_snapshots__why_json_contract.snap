@@ -108,6 +108,39 @@ expression: canonical_json_text(value)
       "mean": 0.5,
       "schema": "ee.bayes.posterior.v1"
     },
+    "cards": [
+      {
+        "id": "card_selection_score",
+        "kind": "certificate",
+        "math": {
+          "substitutedValues": "selection_score = 0.5 * confidence(0.92) + 0.3 * utility(0.80) + 0.2 * importance(0.70) = 0.84",
+          "value": 0.84
+        },
+        "summary": "Intrinsic selection score 0.840",
+        "title": "Memory selection score"
+      },
+      {
+        "id": "card_pack_selection",
+        "kind": "audit",
+        "math": {
+          "unit": "recorded relevance",
+          "value": 0.91
+        },
+        "summary": "Rank 1 in the latest recorded pack",
+        "title": "Latest recorded pack selection"
+      },
+      {
+        "id": "card_posterior_mean",
+        "kind": "certificate",
+        "math": {
+          "formula": "mean = alpha / (alpha + beta)",
+          "substitutedValues": "alpha = 0.5, beta = 0.5",
+          "value": 0.5
+        },
+        "summary": "Estimated helpful rate 50.0%",
+        "title": "Estimated helpfulness"
+      }
+    ],
     "command": "why",
     "confidenceIntervals": {
       "alpha": 0.05,

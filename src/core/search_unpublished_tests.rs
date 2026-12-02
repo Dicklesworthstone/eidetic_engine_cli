@@ -6,6 +6,8 @@ use crate::db::{
     CreateWorkspaceInput, EvidenceProducerKind,
 };
 use crate::models::{EvidenceId, RuleId, SessionId};
+#[cfg(unix)]
+use crate::search::{Embedder, EmbedderStack};
 use sqlmodel_core::Value;
 
 const WORD: &str = "unpublishedquasar";
@@ -70,6 +72,7 @@ impl Fixture {
             source_mode: SearchSourceMode::LexicalOnly,
             strict_source_mode: false,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         }
     }
@@ -255,6 +258,7 @@ impl Fixture {
             relevance_floor: Some(0.0),
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -1260,9 +1264,9 @@ fn global_snapshot_overtaken_by_first_publication_keeps_fallback_policy_and_inte
     let before = index_file_hashes(&paths.root);
     for (label, options, captured) in captures {
         let result = retrieve_captured_global_search(&paths, &options, captured);
-        // The separate global lane is lexical for both native retrieval and
-        // source fallback, including a strict semantic workspace request.
-        if matches!(label, "current" | "new terms" | "strict semantic") {
+        // Only current lexical reads can recover the overtaken source from
+        // its pinned bodies. Strict vector reads require the matching index.
+        if matches!(label, "current" | "new terms") {
             assert!(
                 result
                     .degraded
@@ -1373,6 +1377,7 @@ fn retrieve_captured_global_search(
         let mut degraded = Vec::new();
         let mut memories = BTreeMap::new();
         let mut feedback = None;
+        let producer: Arc<dyn Embedder> = Arc::new(FirstPublicationEmbedder::new(false));
         let hits = global_store_snapshot_frankensearch_hits(
             &cx,
             options,
@@ -1383,10 +1388,15 @@ fn retrieve_captured_global_search(
             Some(&mut memories),
             &mut feedback,
             &mut SearchPerformanceTrace::default(),
-            false,
+            GlobalSearchExecution {
+                mode: options.execution_source_mode(),
+                producer: Some(&producer),
+                fusion_weights: SearchFusionWeights::default(),
+            },
             false,
         )
-        .await;
+        .await
+        .hits;
         CapturedGlobalSearchResult {
             hits,
             degraded,
@@ -1423,6 +1433,792 @@ fn queued_writes_are_searchable_before_publication_without_consuming_their_jobs(
     assert_eq!(report.results[0].doc_id, memory);
     assert_eq!(fixture.state(), before);
     assert!(!fixture.root.join(".ee/index").exists());
+}
+
+// Deterministic vectors exercise semantic dispatch and publication without a
+// model download. Cancellation belongs to the publishing child context, so a
+// later ordinary search can prove the durable job remains recoverable.
+#[cfg(unix)]
+struct FirstPublicationEmbedder {
+    hash: HashEmbedder,
+    calls: AtomicUsize,
+    cancel_next: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(unix)]
+impl FirstPublicationEmbedder {
+    fn new(cancel_next: bool) -> Self {
+        Self {
+            hash: HashEmbedder::default_256(),
+            calls: AtomicUsize::new(0),
+            cancel_next: std::sync::atomic::AtomicBool::new(cancel_next),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Embedder for FirstPublicationEmbedder {
+    fn embed<'a>(
+        &'a self,
+        cx: &'a asupersync::Cx,
+        text: &'a str,
+    ) -> frankensearch::SearchFuture<'a, Vec<f32>> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.cancel_next.swap(false, Ordering::Relaxed) {
+            cx.cancel_with(
+                asupersync::CancelKind::User,
+                Some("first-publication fixture cancellation"),
+            );
+        }
+        self.hash.embed(cx, text)
+    }
+
+    fn identity(
+        &self,
+    ) -> frankensearch::SearchResult<&frankensearch::core::generation::EmbeddingIdentityBundleV1>
+    {
+        self.hash.identity()
+    }
+
+    fn id(&self) -> &str {
+        self.hash.id()
+    }
+
+    fn model_name(&self) -> &str {
+        self.hash.model_name()
+    }
+
+    fn dimension(&self) -> usize {
+        self.hash.dimension()
+    }
+
+    fn is_semantic(&self) -> bool {
+        true
+    }
+
+    fn category(&self) -> frankensearch::core::traits::ModelCategory {
+        self.hash.category()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn embedding_search_publishes_first_generation_from_deferred_remember() {
+    with_test_search_timeouts(Duration::from_secs(300), || {
+        for (empty_directory, documents, mode) in [
+            (false, 1, SearchSourceMode::Hybrid),
+            (true, 1, SearchSourceMode::SemanticOnly),
+            (false, 64, SearchSourceMode::SemanticOnly),
+        ] {
+            let fixture = Fixture::new();
+            let index_dir = fixture.root.join(".ee/index");
+            if empty_directory {
+                std::fs::create_dir(&index_dir).unwrap();
+            }
+            for number in 1..documents {
+                fixture.memory(
+                    u128::from(number),
+                    &format!("Earlier deployment note {number}."),
+                );
+            }
+            let remembered = fixture.remember_deferred(BODY);
+            let embedder = Arc::new(FirstPublicationEmbedder::new(false));
+            let _selection = crate::core::index::install_test_workspace_embedder(
+                &fixture.workspace,
+                EmbedderStack::from_parts(embedder.clone(), None),
+            );
+            let mut options = fixture.options();
+            options.query = BODY.to_owned();
+            options.source_mode = mode;
+            options.strict_source_mode = true;
+
+            let run = run_search_with_performance(&options).unwrap();
+            assert_eq!(
+                run.report.results[0].doc_id,
+                remembered.memory_id.to_string()
+            );
+            assert!(run.report.results[0].fast_score.is_some());
+            assert_eq!(run.report.source_mode_applied, mode);
+            assert!(!run.report.source_mode_fallback);
+            assert!(run.report.index_freshness.is_none());
+            assert!(!run.report.degraded.iter().any(|entry| matches!(
+                entry.code.as_str(),
+                "index_missing" | "search_index_stale" | "search_live_snapshot_lexical"
+            )));
+            assert!(embedder.calls.load(Ordering::Relaxed) > 0);
+            let status = crate::core::index::get_index_status(&IndexStatusOptions {
+                workspace_path: fixture.root.clone(),
+                database_path: Some(fixture.root.join(".ee/ee.db")),
+                index_dir: Some(index_dir),
+            })
+            .unwrap();
+            assert_eq!(status.health, IndexHealth::Ready);
+            assert_eq!(status.index_generation, status.db_generation);
+            assert_eq!(status.index_document_count, Some(documents));
+            let jobs = fixture
+                .db
+                .list_search_index_jobs(&fixture.workspace, None)
+                .unwrap();
+            assert_eq!(jobs.len(), 1, "search must only consume the remembered job");
+            assert_eq!(Some(&jobs[0].id), remembered.index_job_id.as_ref());
+            assert_eq!(jobs[0].status, "completed");
+        }
+    });
+}
+
+/// Why the pre-read repair left a delta unpublished, as far as a test can see.
+///
+/// The repair can stop at several points, and it reports none of them to the
+/// caller, only to tracing, which is not captured here. So a red could not
+/// name its cause (bd-q1e4y: C75z5 at 3ed75b4a1 showed one embed call since
+/// the remember, the index one generation behind, and nothing else). That
+/// one call fits the query alone, so the delta may never have been embedded.
+/// This renders the job rows and re-evaluates each stage on the same store.
+/// Stages 1 to 3 only read, so the order they run in changes nothing. The
+/// processor can publish, so it runs last:
+/// 1. the source upper bound against the full-rebuild ceiling, where `Some(false)`
+///    selects the bounded path;
+/// 2. the bounded generation gap, where `Ok(None)` skips the repair;
+/// 3. the streamed publisher's metadata validation against the workspace's
+///    selected producer. Gate 2 performs only structural admission; the
+///    publisher also verifies native vector producer identities before reuse;
+/// 4. the bounded coalesced processor, with the same one-job limit, since both
+///    callers queue exactly one delta. A job reported skipped as "deferred"
+///    means the streamed delta was declined. The census beside it shows the
+///    index directory against that path's generation limits: 512 entries,
+///    64 MiB, depth 16, regular files only, and no symlinked component.
+///
+/// Call it only from a failing assertion's message. The processor can
+/// publish, and by then the observation it would change has been made.
+#[cfg(unix)]
+fn delta_publication_probe(
+    fixture: &Fixture,
+    options: &SearchOptions,
+    producer: &dyn Embedder,
+) -> String {
+    let jobs = fixture
+        .db
+        .list_search_index_jobs(&fixture.workspace, None)
+        .map(|jobs| {
+            jobs.iter()
+                .map(|job| format!("{}={}:{:?}", job.id, job.status, job.error_message))
+                .collect::<Vec<_>>()
+        });
+    let index_dir = options.resolve_index_dir();
+    let census = index_dir_census(&index_dir);
+    let symlink_free = crate::core::index::ensure_index_path_has_no_symlinks(
+        &index_dir,
+        "probe the index directory",
+    );
+    let delta_gate = match fixture.db.get_workspace_generation(&fixture.workspace) {
+        Ok(generation) => crate::core::index::delta_metadata_gate_for_test(
+            &index_dir,
+            generation.unwrap_or(0),
+            producer,
+        ),
+        Err(error) => format!("database generation unreadable: {error}"),
+    };
+    let status_options = IndexStatusOptions {
+        workspace_path: options.workspace_path.clone(),
+        database_path: options.database_path.clone(),
+        index_dir: Some(index_dir.clone()),
+    };
+    let upper_bound_fits = crate::core::index::index_source_upper_bound_fits(
+        &status_options,
+        u32::try_from(super::SEARCH_INDEX_AUTO_RECONCILE_MAX_DOCUMENTS).unwrap_or(u32::MAX),
+    );
+    let processing = crate::core::index::IndexProcessingOptions {
+        workspace_path: options.workspace_path.clone(),
+        database_path: options.database_path.clone(),
+        index_dir: Some(index_dir),
+        dry_run: false,
+        job_limit: Some(1),
+    };
+    let staged = crate::core::run_cli_with_cx(Duration::from_secs(300), |cx| async move {
+        let gap = crate::core::index::bounded_index_delta_generation_gap(
+            &cx,
+            &status_options,
+            super::SEARCH_INDEX_LARGE_GAP_THRESHOLD,
+        );
+        let processed = crate::core::index::process_index_jobs_coalesced_with_cx_bounded(
+            &cx,
+            &processing,
+            u32::try_from(super::SEARCH_INDEX_AUTO_RECONCILE_MAX_DOCUMENTS).unwrap_or(u32::MAX),
+        )
+        .await;
+        (gap, processed)
+    });
+    // Only building the runtime fails here, and that must not discard the
+    // stages already read outside it. A budget expiry is not this arm: it
+    // comes back inside `gap` or `processed` as their own error.
+    let (gap, processed) = match staged {
+        Ok((gap, processed)) => (
+            format!("{gap:?}"),
+            processed.map_err(|error| format!("error: {error:?}")),
+        ),
+        Err(error) => (
+            "not returned".to_owned(),
+            Err(format!("runtime error: {error:?}")),
+        ),
+    };
+    let processed = match processed {
+        Ok(report) => format!(
+            "status {} pending {} completed {} failed {} jobs {:?}",
+            report.status.as_str(),
+            report.pending_jobs,
+            report.completed_jobs,
+            report.failed_jobs,
+            report
+                .jobs
+                .iter()
+                .map(|job| {
+                    (
+                        job.outcome.as_str(),
+                        job.processing_mode.as_str(),
+                        job.fallback_to_full.as_deref(),
+                        job.error.as_deref(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        ),
+        Err(error) => error,
+    };
+    format!(
+        "jobs before probe {jobs:?}; 1. upper bound fits {upper_bound_fits:?}; \
+         2. bounded gap {gap}; 3. delta metadata gate {delta_gate}; \
+         4. processor {processed}; \
+         index dir {census}, symlink-free {symlink_free:?}"
+    )
+}
+
+/// The index directory as the streamed-delta path measures it: entries,
+/// regular-file bytes and depth below the root, plus anything that is neither
+/// a regular file nor a directory, which that path refuses outright.
+#[cfg(unix)]
+fn index_dir_census(index_dir: &std::path::Path) -> String {
+    let mut pending = vec![(index_dir.to_path_buf(), 0_usize)];
+    let (mut entries, mut bytes, mut depth_seen) = (0_usize, 0_u64, 0_usize);
+    let mut irregular = Vec::new();
+    while let Some((directory, depth)) = pending.pop() {
+        let listing = match std::fs::read_dir(&directory) {
+            Ok(listing) => listing,
+            Err(error) => return format!("unreadable at {}: {error}", directory.display()),
+        };
+        for entry in listing.flatten() {
+            entries += 1;
+            match std::fs::symlink_metadata(entry.path()) {
+                Ok(metadata) if metadata.is_dir() => {
+                    depth_seen = depth_seen.max(depth + 1);
+                    pending.push((entry.path(), depth + 1));
+                }
+                Ok(metadata) if metadata.is_file() => bytes += metadata.len(),
+                _ => irregular.push(entry.file_name()),
+            }
+        }
+    }
+    format!("{entries} entries, {bytes} bytes, depth {depth_seen}, irregular {irregular:?}")
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_semantic_search_publishes_a_small_delta_without_reembedding_a_larger_corpus() {
+    // A daemon may already have used its process default for another
+    // workspace. Isolate the OnceLock so this regression is deterministic.
+    const CHILD: &str = "EE_TEST_DELTA_WITH_FOREIGN_DEFAULT";
+    const SENTINEL: &str = "workspace delta published with a different process model";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "core::search::unpublished_tests::strict_semantic_search_publishes_a_small_delta_without_reembedding_a_larger_corpus",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("EE_EMBED_BACKEND", "local")
+            .env("EE_EMBED_DOWNLOAD", "off")
+            .output()
+            .expect("isolated delta publication test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(SENTINEL),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let foreign = FirstPublicationEmbedder {
+        hash: HashEmbedder::new(128, frankensearch::HashAlgorithm::JLProjection { seed: 71 }),
+        ..FirstPublicationEmbedder::new(false)
+    };
+    crate::core::index::install_test_process_embedder(EmbedderStack::from_parts(
+        Arc::new(foreign),
+        None,
+    ));
+    with_test_search_timeouts(Duration::from_secs(300), || {
+        const RETAINED_BODY: &str =
+            "The archivedcobalt upgrade requires an immutable rollback plan.";
+        let fixture = Fixture::new();
+        let retained_memory = fixture.memory(1, RETAINED_BODY);
+        for number in 2..=128_u128 {
+            fixture.memory(number, &format!("Earlier deployment note {number}."));
+        }
+        let embedder = Arc::new(FirstPublicationEmbedder::new(false));
+        let _selection = crate::core::index::install_test_workspace_embedder(
+            &fixture.workspace,
+            EmbedderStack::from_parts(embedder.clone(), None),
+        );
+        let index_dir = fixture.root.join(".ee/index");
+        let rebuilt = crate::core::index::rebuild_index(&crate::core::index::IndexRebuildOptions {
+            workspace_path: fixture.root.clone(),
+            database_path: Some(fixture.root.join(".ee/ee.db")),
+            index_dir: Some(index_dir.clone()),
+            dry_run: false,
+        })
+        .unwrap();
+        assert_eq!(
+            rebuilt.status,
+            crate::core::index::IndexRebuildStatus::Success
+        );
+        assert_eq!(rebuilt.documents_total, 128);
+        assert!(rebuilt.errors.is_empty());
+        assert!(
+            embedder.calls.load(Ordering::Relaxed) >= 128,
+            "the fixture counter must observe initial corpus embedding"
+        );
+        // Pin both sides: the pre-fix global check refuses this very index,
+        // while the producer that built it is admitted by the search reader.
+        let mismatch = crate::core::index::validate_index_corpus_compatibility(&index_dir)
+            .expect_err("the 128d process default must disagree with the stored 256d producer");
+        assert!(
+            mismatch.contains("embedding dimensions cannot be mixed"),
+            "{mismatch}"
+        );
+        crate::core::index::validate_index_corpus_compatibility_with_embedder(
+            &index_dir,
+            embedder.as_ref(),
+        )
+        .expect("workspace producer matches the published index");
+        let initial_generation = fixture
+            .db
+            .get_workspace_generation(&fixture.workspace)
+            .unwrap()
+            .expect("initial source generation");
+        assert_eq!(
+            crate::core::index::published_index_generation(&index_dir),
+            Some(initial_generation),
+            "daemon keys and prefetch retain a foreign-default workspace's watermark"
+        );
+
+        let remembered = fixture.remember_deferred(BODY);
+        let jobs_before = fixture
+            .db
+            .list_search_index_jobs(&fixture.workspace, None)
+            .unwrap();
+        assert_eq!(jobs_before.len(), 1);
+        assert_eq!(Some(&jobs_before[0].id), remembered.index_job_id.as_ref());
+        assert_eq!(jobs_before[0].status, "pending");
+        let calls_before = embedder.calls.load(Ordering::Relaxed);
+        let mut options = fixture.options();
+        options.query = BODY.to_owned();
+        options.source_mode = SearchSourceMode::SemanticOnly;
+        options.strict_source_mode = true;
+
+        // Exercise the ordinary pre-read reconciliation path, with the full
+        // rebuild ceiling exceeded and a single durable document change.
+        let run = run_search_with_performance(&options).unwrap();
+        // Reconciliation failures are only logged, so carry what the report
+        // says about freshness into the failure (bd-q1e4y: the first run
+        // ranked fixture memory 1 first, i.e. the delta was not scored).
+        assert_eq!(
+            run.report.results[0].doc_id,
+            remembered.memory_id.to_string(),
+            "delta not ranked first; embedder calls since remember: {}; index_freshness: {:?}; degraded: {:?}; {}",
+            embedder.calls.load(Ordering::Relaxed) - calls_before,
+            run.report.index_freshness,
+            run.report
+                .degraded
+                .iter()
+                .map(|entry| entry.code.as_str())
+                .collect::<Vec<_>>(),
+            delta_publication_probe(&fixture, &options, embedder.as_ref())
+        );
+        assert!(run.report.results[0].fast_score.is_some());
+        assert_eq!(
+            run.report.source_mode_applied,
+            SearchSourceMode::SemanticOnly
+        );
+        assert!(!run.report.source_mode_fallback);
+        assert!(run.report.index_freshness.is_none());
+        assert!(!run.report.degraded.iter().any(|entry| matches!(
+            entry.code.as_str(),
+            "index_missing" | "search_index_stale" | "search_live_snapshot_lexical"
+        )));
+        let delta_calls = embedder.calls.load(Ordering::Relaxed) - calls_before;
+        assert!(
+            (1..=8).contains(&delta_calls),
+            "one changed document plus query inference must not reembed 128 unchanged \
+             documents: observed {delta_calls} calls"
+        );
+        let jobs_after = fixture
+            .db
+            .list_search_index_jobs(&fixture.workspace, None)
+            .unwrap();
+        assert_eq!(jobs_after.len(), 1);
+        assert_eq!(jobs_after[0].id, jobs_before[0].id);
+        assert_eq!(jobs_after[0].status, "completed");
+        // Vacuum and crash recovery must preserve the displaced workspace
+        // generation even though the process-wide model cannot query it.
+        let retention = crate::core::index::retention_gc::plan(&index_dir, 2).unwrap();
+        let previous = retention
+            .kept()
+            .find(|entry| entry.generation == Some(initial_generation))
+            .expect("vacuum must retain the displaced workspace generation");
+        crate::core::index::validate_index_corpus_compatibility_with_embedder(
+            &previous.path,
+            embedder.as_ref(),
+        )
+        .expect("retained workspace snapshot is still queryable");
+        let status = crate::core::index::get_index_status(&IndexStatusOptions {
+            workspace_path: fixture.root.clone(),
+            database_path: Some(fixture.root.join(".ee/ee.db")),
+            index_dir: Some(index_dir.clone()),
+        })
+        .unwrap();
+        assert_eq!(status.health, IndexHealth::Ready);
+        assert_eq!(status.index_generation, status.db_generation);
+        assert_eq!(status.index_document_count, Some(129));
+        let published = crate::core::index::published_index_generation(&index_dir);
+        assert_eq!(published, status.index_generation);
+        assert_ne!(
+            published,
+            Some(initial_generation),
+            "foreign-default workspaces must not collapse distinct publications to None"
+        );
+
+        options.query = RETAINED_BODY.to_owned();
+        let retained = run_search_with_performance(&options).unwrap();
+        assert_eq!(retained.report.results[0].doc_id, retained_memory);
+        assert_eq!(
+            retained.report.source_mode_applied,
+            SearchSourceMode::SemanticOnly
+        );
+        assert!(!retained.report.source_mode_fallback);
+        assert!(retained.report.index_freshness.is_none());
+
+        // Removing process-model authority must not relax structural,
+        // security or source-watermark admission for any hint consumer.
+        let metadata_path = index_dir.join("meta.json");
+        let original_bytes = std::fs::read(&metadata_path).unwrap();
+        let original: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
+        for (field, value) in [
+            ("schema", serde_json::json!("unsupported-index-schema")),
+            ("corpusRevision", serde_json::json!("foreign-corpus")),
+            ("evidenceSecurityPolicyEpoch", serde_json::json!(u64::MAX)),
+            ("sourceGeneration", serde_json::json!(u64::MAX)),
+            ("documentCount", serde_json::json!(0)),
+        ] {
+            let mut invalid = original.clone();
+            invalid[field] = value;
+            std::fs::write(&metadata_path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert_eq!(
+                crate::core::index::published_index_generation(&index_dir),
+                None,
+                "published watermark must reject invalid {field}"
+            );
+        }
+        std::fs::write(&metadata_path, original_bytes).unwrap();
+        assert_eq!(
+            crate::core::index::published_index_generation(&index_dir),
+            published
+        );
+    });
+    println!("{SENTINEL}");
+}
+
+/// bd-q1e4y: the one red of the test above ranked fixture memory 1 first,
+/// meaning the delta was not scored. The pre-read reconciliation only logs a
+/// failure and promises "truthful stale-index reporting" instead. This pins
+/// that promise for an existing generation with one pending delta whose
+/// publication fails. The search must either refuse, or return results that
+/// say the generation is stale. Serving the older generation as current is
+/// the fail-open case.
+#[cfg(unix)]
+#[test]
+fn strict_semantic_search_reports_a_stale_generation_when_delta_publication_is_cancelled() {
+    with_test_search_timeouts(Duration::from_secs(300), || {
+        let fixture = Fixture::new();
+        fixture.memory(
+            1,
+            "The archivedcobalt upgrade requires an immutable rollback plan.",
+        );
+        for number in 2..=128_u128 {
+            fixture.memory(number, &format!("Earlier deployment note {number}."));
+        }
+        let embedder = Arc::new(FirstPublicationEmbedder::new(false));
+        let _selection = crate::core::index::install_test_workspace_embedder(
+            &fixture.workspace,
+            EmbedderStack::from_parts(embedder.clone(), None),
+        );
+        let rebuilt = crate::core::index::rebuild_index(&crate::core::index::IndexRebuildOptions {
+            workspace_path: fixture.root.clone(),
+            database_path: Some(fixture.root.join(".ee/ee.db")),
+            index_dir: Some(fixture.root.join(".ee/index")),
+            dry_run: false,
+        })
+        .unwrap();
+        assert_eq!(
+            rebuilt.status,
+            crate::core::index::IndexRebuildStatus::Success
+        );
+        let remembered = fixture.remember_deferred(BODY);
+        let mut options = fixture.options();
+        options.query = BODY.to_owned();
+        options.source_mode = SearchSourceMode::SemanticOnly;
+        options.strict_source_mode = true;
+
+        // Reconciliation runs before the query is embedded, so the first
+        // embedding after this point is the delta's publication.
+        embedder.cancel_next.store(true, Ordering::Relaxed);
+        let outcome = run_search_with_performance(&options);
+        assert!(
+            !embedder.cancel_next.load(Ordering::Relaxed),
+            "nothing was embedded after the cancel was armed"
+        );
+        let interrupted = fixture
+            .db
+            .list_search_index_jobs(&fixture.workspace, None)
+            .unwrap();
+        assert_eq!(interrupted.len(), 1);
+        assert!(
+            !matches!(interrupted[0].status.as_str(), "running" | "completed"),
+            "the cancel must interrupt the delta's publication, or this test observes \
+             nothing; job status {:?}",
+            interrupted[0].status
+        );
+        if let Ok(run) = &outcome {
+            let codes = run
+                .report
+                .degraded
+                .iter()
+                .map(|entry| entry.code.as_str())
+                .collect::<Vec<_>>();
+            let stale_reported = run
+                .report
+                .index_freshness
+                .as_ref()
+                .is_some_and(|freshness| freshness.stale)
+                || codes.contains(&"search_index_stale");
+            assert!(
+                stale_reported,
+                "an unpublished delta was served as current: top hit {:?}, index_freshness \
+                 {:?}, degraded {codes:?}, source mode {:?}, fallback {}",
+                run.report.results.first().map(|hit| hit.doc_id.as_str()),
+                run.report.index_freshness,
+                run.report.source_mode_applied,
+                run.report.source_mode_fallback
+            );
+        }
+
+        // The interrupted job is still there, so the next search publishes it.
+        let retried = run_search_with_performance(&options).unwrap();
+        assert_eq!(
+            retried.report.results[0].doc_id,
+            remembered.memory_id.to_string(),
+            "the retry did not publish the interrupted delta; index_freshness: {:?}; degraded: {:?}; {}",
+            retried.report.index_freshness,
+            retried
+                .report
+                .degraded
+                .iter()
+                .map(|entry| entry.code.as_str())
+                .collect::<Vec<_>>(),
+            delta_publication_probe(&fixture, &options, embedder.as_ref())
+        );
+        assert!(!retried.report.source_mode_fallback);
+        assert!(retried.report.index_freshness.is_none());
+        let completed = fixture
+            .db
+            .list_search_index_jobs(&fixture.workspace, None)
+            .unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].status, "completed");
+    });
+}
+
+#[test]
+fn first_publication_without_durable_jobs_keeps_the_source_only_fallback() {
+    let fixture = Fixture::new();
+    let memory = fixture.memory(850, BODY);
+    let _selection = crate::core::index::install_test_hash_workspace_embedder(&fixture.workspace);
+    let source_generation = fixture
+        .db
+        .get_workspace_generation(&fixture.workspace)
+        .unwrap();
+    let mut options = fixture.options();
+    options.source_mode = SearchSourceMode::Hybrid;
+    let run = run_search_with_performance(&options).unwrap();
+    complete_lexical(&run.report);
+    assert_eq!(run.report.results[0].doc_id, memory);
+    assert!(
+        fixture
+            .db
+            .list_search_index_jobs(&fixture.workspace, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .db
+            .get_workspace_generation(&fixture.workspace)
+            .unwrap(),
+        source_generation
+    );
+    assert!(!fixture.root.join(".ee/index").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn first_publication_refuses_a_corpus_above_the_interactive_limit() {
+    let fixture = Fixture::new();
+    for number in 1..=SEARCH_INDEX_AUTO_RECONCILE_MAX_DOCUMENTS {
+        fixture.memory(
+            u128::from(number),
+            &format!("Earlier deployment note {number}."),
+        );
+    }
+    let remembered = fixture.remember_deferred(BODY);
+    let jobs = fixture
+        .db
+        .list_search_index_jobs(&fixture.workspace, None)
+        .unwrap();
+    let embedder = Arc::new(FirstPublicationEmbedder::new(false));
+    let _selection = crate::core::index::install_test_workspace_embedder(
+        &fixture.workspace,
+        EmbedderStack::from_parts(embedder.clone(), None),
+    );
+    let mut options = fixture.options();
+    options.source_mode = SearchSourceMode::SemanticOnly;
+    options.strict_source_mode = true;
+    assert!(matches!(
+        run_search_with_performance(&options),
+        Err(SearchError::NoIndex)
+    ));
+    assert_eq!(
+        fixture
+            .db
+            .list_search_index_jobs(&fixture.workspace, None)
+            .unwrap(),
+        jobs
+    );
+    assert_eq!(Some(&jobs[0].id), remembered.index_job_id.as_ref());
+    assert_eq!(jobs[0].status, "pending");
+    assert_eq!(embedder.calls.load(Ordering::Relaxed), 0);
+    assert!(!fixture.root.join(".ee/index").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelled_first_publication_preserves_the_job_for_the_next_search() {
+    with_test_search_timeouts(Duration::from_secs(300), || {
+        let fixture = Fixture::new();
+        let remembered = fixture.remember_deferred(BODY);
+        let embedder = Arc::new(FirstPublicationEmbedder::new(true));
+        let _selection = crate::core::index::install_test_workspace_embedder(
+            &fixture.workspace,
+            EmbedderStack::from_parts(embedder.clone(), None),
+        );
+        let mut options = fixture.options();
+        options.query = BODY.to_owned();
+        options.source_mode = SearchSourceMode::SemanticOnly;
+        options.strict_source_mode = true;
+
+        assert!(matches!(
+            run_search_with_performance(&options),
+            Err(SearchError::NoIndex)
+        ));
+        assert!(
+            embedder.calls.load(Ordering::Relaxed) > 0,
+            "cancel inside actual publication"
+        );
+        let index_dir = fixture.root.join(".ee/index");
+        assert!(!index_dir.exists() || index_dir_is_plain_empty(&index_dir));
+        let interrupted = fixture
+            .db
+            .list_search_index_jobs(&fixture.workspace, None)
+            .unwrap();
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(Some(&interrupted[0].id), remembered.index_job_id.as_ref());
+        assert!(!matches!(
+            interrupted[0].status.as_str(),
+            "running" | "completed"
+        ));
+
+        let retried = run_search_with_performance(&options).unwrap();
+        assert_eq!(
+            retried.report.results[0].doc_id,
+            remembered.memory_id.to_string()
+        );
+        assert_eq!(
+            retried.report.source_mode_applied,
+            SearchSourceMode::SemanticOnly
+        );
+        assert!(!retried.report.source_mode_fallback);
+        assert!(retried.report.index_freshness.is_none());
+        let completed = fixture
+            .db
+            .list_search_index_jobs(&fixture.workspace, None)
+            .unwrap();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(Some(&completed[0].id), remembered.index_job_id.as_ref());
+        assert_eq!(completed[0].status, "completed");
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn first_publication_never_reclassifies_rejected_or_retained_index_bytes() {
+    for layout in ["orphaned", "corrupt", "nested", "retained"] {
+        let fixture = Fixture::new();
+        fixture.remember_deferred(BODY);
+        let _selection =
+            crate::core::index::install_test_hash_workspace_embedder(&fixture.workspace);
+        let index_dir = fixture.root.join(".ee/index");
+        let inspected = if layout == "retained" {
+            fixture.root.join(".ee/index.previous")
+        } else {
+            index_dir.clone()
+        };
+        std::fs::create_dir(&inspected).unwrap();
+        match layout {
+            "orphaned" => std::fs::write(inspected.join("fast.idx"), b"unadmitted-vector").unwrap(),
+            "nested" => {
+                std::fs::create_dir(inspected.join("lexical")).unwrap();
+                std::fs::write(inspected.join("lexical/fragment"), b"unadmitted-lexical").unwrap();
+            }
+            _ => std::fs::write(inspected.join("meta.json"), b"unadmitted-metadata").unwrap(),
+        }
+        let before = fixture.state();
+        let bytes = index_file_hashes(&inspected);
+        let mut options = fixture.options();
+        options.source_mode = SearchSourceMode::Hybrid;
+        crate::core::run_cli_with_cx(Duration::from_secs(60), |cx| async move {
+            reconcile_search_index_before_read_with_cx(&cx, &options, false).await;
+        })
+        .unwrap();
+        assert_eq!(
+            fixture.state(),
+            before,
+            "{layout} must preserve queued jobs and source state"
+        );
+        assert_eq!(
+            index_file_hashes(&inspected),
+            bytes,
+            "{layout} must preserve derived bytes"
+        );
+        if layout == "retained" {
+            assert!(!index_dir.exists());
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2163,6 +2959,114 @@ fn source_fallback_borrows_the_callers_snapshot_across_concurrent_writes() {
     reader.rollback_read_snapshot().unwrap();
     let next = run_search_with_read_connection(&fixture.options(), &reader).unwrap();
     assert_eq!(next.results[0].doc_id, fresh);
+    reader.begin_read_snapshot().unwrap();
+    reader.rollback_read_snapshot().unwrap();
+}
+
+#[test]
+fn calibration_review_authority_borrows_snapshots_without_losing_feedback() {
+    let fixture = Fixture::new();
+    let memory = fixture.memory(242, BODY);
+    for ordinal in 0..MIN_SEARCH_SCORE_CALIBRATION_SAMPLES {
+        fixture
+            .db
+            .insert_feedback_event(
+                &format!("fb_{:026}", ordinal + 600),
+                &crate::db::CreateFeedbackEventInput {
+                    workspace_id: fixture.workspace.clone(),
+                    target_type: "memory".to_owned(),
+                    target_id: memory.clone(),
+                    signal: "helpful".to_owned(),
+                    weight: 1.0,
+                    source_type: "outcome_observed".to_owned(),
+                    source_id: None,
+                    reason: None,
+                    evidence_json: Some(r#"{"score":0.8,"groundTruthRelevance":0.6}"#.to_owned()),
+                    session_id: None,
+                },
+            )
+            .unwrap();
+    }
+    let database = fixture.root.join(".ee/ee.db");
+    let reference_time = Utc::now() + chrono::Duration::hours(1);
+    let load = |connection: Option<&DbConnection>| {
+        search_score_calibration_for_workspace_cached(
+            &fixture.root,
+            Some(&database),
+            connection,
+            reference_time,
+        )
+    };
+    let reader = fixture.reader();
+    reader.begin_read_snapshot().unwrap();
+    let before = load(Some(&reader));
+    assert!(search_calibration_is_eligible_for_coverage(&before));
+    assert_eq!(
+        before.feedback_event_sample_count,
+        MIN_SEARCH_SCORE_CALIBRATION_SAMPLES
+    );
+    let before_identity = before.input_identity().expect("complete initial authority");
+    assert_eq!(load(None).input_identity().unwrap(), before_identity);
+    fixture
+        .db
+        .insert_feedback_quarantine(
+            "fq_00000000000000000000000600",
+            &crate::db::CreateFeedbackQuarantineInput {
+                workspace_id: fixture.workspace.clone(),
+                source_id: "test-review-source".to_owned(),
+                target_type: "memory".to_owned(),
+                target_id: memory,
+                signal: "harmful".to_owned(),
+                weight: 1.0,
+                source_type: "outcome_observed".to_owned(),
+                proposed_event_id: None,
+                recorded_at: "2026-01-01T00:00:00Z".to_owned(),
+                reason: "review snapshot fixture".to_owned(),
+                event_reason: None,
+                evidence_json: None,
+                session_id: None,
+                raw_event_hash: format!("blake3:{}", "a".repeat(64)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        load(Some(&reader)).input_identity().unwrap(),
+        before_identity,
+        "borrowed source view remains pinned before the hold"
+    );
+    let fresh = load(None);
+    assert_ne!(fresh.input_identity().unwrap(), before_identity);
+    assert_eq!(
+        fresh.data_json(),
+        before.data_json(),
+        "holds do not become calibration samples"
+    );
+    assert!(
+        reader.begin_read_snapshot().is_err(),
+        "caller still owns its snapshot"
+    );
+    reader.rollback_read_snapshot().unwrap();
+    assert_eq!(load(Some(&reader)).input_identity(), fresh.input_identity());
+
+    simulate_ddl(
+        &fixture.db,
+        "ALTER TABLE feedback_quarantine RENAME TO withheld_review_holds",
+        "rename feedback_quarantine away",
+    )
+    .unwrap();
+    for connection in [Some(&reader), None] {
+        let unavailable = load(connection);
+        assert!(
+            unavailable.input_identity().is_none(),
+            "unknown holds forbid reuse"
+        );
+        assert!(search_calibration_is_eligible_for_coverage(&unavailable));
+        assert_eq!(
+            unavailable.data_json(),
+            before.data_json(),
+            "unreadable hold metadata must not discard valid accepted feedback"
+        );
+    }
     reader.begin_read_snapshot().unwrap();
     reader.rollback_read_snapshot().unwrap();
 }

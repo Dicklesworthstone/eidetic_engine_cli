@@ -245,21 +245,25 @@ fn actual_daemon_search_result(query: &str) -> Result<Value, String> {
     );
     request.workspace_id = Some(workspace.display().to_string());
     let missing = dispatch(&request);
-    if missing.result.is_some()
-        || !missing.error.as_ref().is_some_and(|error| {
-            error.code == DAEMON_SEARCH_EXECUTION_FAILED_CODE
-                && error.message.contains("Search index not found")
-        })
+    // Since c8dfc4403 an absent workspace index is answered from the complete
+    // current source snapshot by in-memory lexical retrieval. Strict source
+    // mode permits that for lexical_only, as requested here, and refuses it
+    // for every other mode. Until then this request was an execution error.
+    if missing.error.is_some()
+        || missing.result.is_none()
+        || !missing
+            .degraded_codes
+            .iter()
+            .any(|code| code == "search_live_snapshot_lexical")
     {
         return Err(format!(
-            "missing index must return the canonical daemon search error: {:?}",
-            missing.error
+            "an absent index must be served from the live source snapshot: error {:?}, degraded {:?}",
+            missing.error, missing.degraded_codes
         ));
     }
 
-    // An absent index returns an execution error, not a search result with
-    // performance data. Build the real empty index for the positive response
-    // and exceed the profile's limit to exercise an actual redacted fallback.
+    // Build the real empty index for the positive response and exceed the
+    // profile's limit to exercise an actual redacted fallback.
     let rebuilt = rebuild_index(&IndexRebuildOptions {
         workspace_path: workspace.clone(),
         database_path: Some(database),
@@ -731,6 +735,13 @@ fn daemon_search_request_v2_schema_accepts_only_canonical_enum_values() -> TestR
             ));
         }
     }
+
+    // DaemonSearchParams serializes failIfWarming when true and the server
+    // accepts it under deny_unknown_fields, so the strict schema must too.
+    let mut fail_if_warming = base.clone();
+    fail_if_warming["failIfWarming"] = serde_json::json!(true);
+    validate_json_schema(&fail_if_warming, &schema, "$")
+        .map_err(|error| format!("request schema rejected failIfWarming: {error}"))?;
 
     let mut blank_query = base;
     blank_query["query"] = serde_json::json!("   \t");

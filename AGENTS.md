@@ -141,7 +141,7 @@ test. If you are about to paste diagnostic output into a bead, scan it first.
 
 **The default branch is `main`.** All work happens on `main` — commits, PRs, feature branches all merge to `main`. Never reference `master` in code or docs. If you see `master` anywhere, it's a bug that needs fixing.
 
-**Disposition note (RULE 1):** Legacy `master` and `origin/master` refs still exist on the remote/local repo at `4cda4cec1aab592aaab951e08375808f3a272c2f` (parity with `main` prior to subsequent `main` commits). Because **RULE 1** forbids deleting any branch without express written user permission, agents must **not** delete them automatically. Operators may verify parity non-destructively with `git rev-parse master origin/master main && git branch -a --contains master` and, once approved in writing, remove them with `git branch -d master && git push origin --delete master`.
+**Disposition note (RULE 1):** Legacy `master` and `origin/master` refs still exist on the remote/local repo. They are not frozen: something outside this repository fast-forwards them to `main` from time to time. No hook or git config here does it, and the local `master` reflog records each update with an empty message. On 2026-11-25 both sat at `1e9f7b82b`, an ancestor of `main` 7 commits behind it, so do not quote a fixed sha for them. Because **RULE 1** forbids deleting any branch without express written user permission, agents must **not** delete them automatically. Operators may verify parity non-destructively with `git rev-parse master origin/master main && git merge-base --is-ancestor master main && git branch -a --contains master`. Find the mirroring tool before removing them, because deleting refs it maintains will only be undone or break whatever relies on them. Once approved in writing, remove them with `git branch -d master && git push origin --delete master`.
 
 ---
 
@@ -321,6 +321,12 @@ Hard rules for agents working on this Mac:
    ~/.rustup/toolchains  ⇒  /Volumes/USBNVME16TB/rustup_toolchains   (symlink)
    ```
 
+   (Measured 2026-11-24, that is no longer the layout: `~/.rustup/toolchains`
+   is a real directory on the internal disk, so rustfmt runs without the drive
+   and only the other three items below still depend on it. Check with
+   `rustfmt --version` from the repo root, not `readlink`, which prints nothing
+   for a real directory. The rest of this item applies if the symlink returns.)
+
    With the drive unmounted that symlink dangles, so there is no toolchain at
    all. Measured when the drive dropped mid-session: `cargo fmt --check` — the
    ONE cargo subcommand the local tripwire permits — exits 1 having computed
@@ -341,8 +347,9 @@ Hard rules for agents working on this Mac:
    **Four things live on that one volume**, so losing it takes out every
    verification rail at once: the toolchain (above), `CARGO_TARGET_DIR`,
    the per-invocation `TMPDIR`, and the APFS sparse image that the pinned RCH
-   lane uses as its committed-tree export base (`/Volumes/EERCHExport`, created
-   on the USB — see CLAUDE.md). A dropped drive therefore also fails every
+   lane uses as its committed-tree export base (mounted at
+   `/Volumes/USBNVME16TB/temp_agent_space/eerchexport`, inside the only root the
+   installed 0.17.0 build-admission preflight accepts — see CLAUDE.md). A dropped drive therefore also fails every
    dispatch, with `bash: script file read error: Input/output error` and exit
    128 from `scripts/rch_verify.sh` re-execing itself.
 

@@ -320,3 +320,45 @@ evidence, fallback, storage failure, record reuse and a valid ledger with the
 wrong selection. These additions improve qualification evidence; native tests,
 the 10,000-memory gate and the contributor's larger workload still require
 actual execution before any acceleration or resolution claim.
+
+### Client-side attempt-family admission
+
+The public pack trace now separates `attemptFamilyAdmission` from candidate
+construction and final `packAssembly`. The elapsed SLO warning covers more than
+the final assembly span, so its duration alone cannot attribute a regression to
+token counting or selection.
+
+Ordinary imported corpora without attempt-family membership skip the candidate
+join and correlated revision queries. One read-only statement checks both the
+canonical membership ledger and legacy memory pointers, using `EXISTS` probes
+with `LIMIT 1`; the pointer predicate matches V094's partial index. An empty
+declaration is not membership, while any ledger member or pointer retains the
+full authoritative resolver. Probe errors also retain that resolver. The check
+shares the caller's source snapshot and remains one coherent read when local
+request-wide pinning is disabled. It is not cached across requests.
+
+This removes unnecessary admission work without changing the ranking policy,
+pack format, or persistence path. It is not a measured end-to-end speedup. The
+native regression suite and the paired 10,000-memory warm-pack gate above must
+still run before issue #87 or `bd-reality-core-convergence-1azkt.79` is closed.
+
+### Selected-memory drift and canonical rendering
+
+Final pack assembly deduplicates the selected local memories before checking
+provenance drift and shares the resulting hints across repeated IDs. It reuses
+the request's local memory rows and Git probe. One schema-validating read skips
+per-memory anchor lookups when the anchor table is empty. Populated stores keep
+the existing indexed equality reads and strict row decoder. An unavailable
+batch falls back to isolated reads so one damaged anchor cannot suppress
+another memory's freshness warning; error counts and emitted facets retain
+selected-item semantics. The `selectedMemoryDrift` phase measures this work
+inside `packAssembly`.
+
+Canonical Markdown is rendered once for its placeholder-footer text digest.
+Finalization reuses those exact bytes and substitutes only the terminal typed
+identity footer after the composite hash is known. A footer-shaped string in
+memory content or the query is ordinary content and is never replaced.
+
+These changes remove repeated work from the client side of warm packs. Source
+and SQL checks do not qualify the end-to-end performance gate; the current
+native suite and paired release-profile measurements remain required.

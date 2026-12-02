@@ -7,6 +7,8 @@
   },
   "surfaces": ["mesh audit", "support bundle"],
   "severity": "high",
+  "not_yet_emitted": true,
+  "not_yet_emitted_reason": "No production code references this code. There is no ee mesh audit command, and nothing reads the mesh audit ledger back or checks its hash chain; only compute_mesh_audit_event and append_mesh_audit_event are called.",
   "repair_present": true,
   "trigger": {
     "description": "A mesh command or support-bundle projection cannot find any mesh audit ledger rows for a workspace that has mesh export/import state.",

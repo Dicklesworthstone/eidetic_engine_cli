@@ -178,6 +178,57 @@ mod tests {
     }
 
     #[test]
+    fn versioned_source_extension_makes_empty_and_populated_backups_partial() -> TestResult {
+        let (_root, workspace, database) =
+            crate::core::backup::tests::fixture().map_err(error_text)?;
+        let db = DbConnection::open_file(&database).map_err(error_text)?;
+        // The underscore in SQLite's reserved prefix is literal. The catalog
+        // must include this application table before recovery can classify it.
+        db.execute_raw("CREATE TABLE sqlitenotes_v037 (id INTEGER PRIMARY KEY)")
+            .map_err(error_text)?;
+        db.close().map_err(error_text)?;
+        let options = BackupCreateOptions {
+            workspace_path: workspace,
+            database_path: Some(database.clone()),
+            output_dir: None,
+            label: None,
+            redaction_level: RedactionLevel::Standard,
+            include_derived: false,
+            include_graph_cache: false,
+            dry_run: false,
+        };
+        for expected_count in [0, 1] {
+            if expected_count == 1 {
+                let db = DbConnection::open_file(&database).map_err(error_text)?;
+                db.execute_raw("INSERT INTO sqlitenotes_v037 VALUES (1)")
+                    .map_err(error_text)?;
+                db.close().map_err(error_text)?;
+            }
+            let report = create_backup(&options).map_err(error_text)?;
+            assert_eq!(report.status, "partial");
+            assert_eq!(report.verification_status, "incomplete_source_coverage");
+            let inventory = &report.recovery_inventory;
+            assert_eq!(inventory.unclassified_table_count, 1);
+            assert!(!inventory.schema_coverage_complete);
+            let entry = inventory
+                .entries
+                .iter()
+                .find(|row| row.table == "sqlitenotes_v037")
+                .expect("extension has an explicit inventory row");
+            assert_eq!(entry.row_count, expected_count);
+            assert!(!entry.schema_covered);
+            assert_eq!(entry.snapshot_covered, expected_count == 0);
+            let verification = verify_backup(&BackupVerifyOptions {
+                workspace_path: options.workspace_path.clone(),
+                backup_path: PathBuf::from(report.backup_path),
+            })
+            .map_err(error_text)?;
+            assert_eq!(verification.status, "degraded");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn relational_check_does_not_release_its_callers_snapshot() -> TestResult {
         let (_root, _workspace, database) =
             crate::core::backup::tests::fixture().map_err(error_text)?;
@@ -211,8 +262,10 @@ mod tests {
             |_| Ok(()),
             |path| {
                 let db = DbConnection::open_file(path).map_err(storage_error)?;
-                db.execute_raw("CREATE TABLE private_recovery_schema_canary (id TEXT PRIMARY KEY)")
-                    .map_err(storage_error)?;
+                db.execute_raw(
+                    "CREATE TABLE v084_private_recovery_schema_canary (id TEXT PRIMARY KEY)",
+                )
+                .map_err(storage_error)?;
                 db.close().map_err(storage_error)
             },
         )

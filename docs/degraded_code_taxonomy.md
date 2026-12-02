@@ -508,7 +508,7 @@ evidence is classified under the `create_derived_replay_*` conflict codes above.
 | `ask_conflicting_evidence` | warning | bd-169v0.5 (QA) |
 | `ask_semantic_degraded` | info | bd-169v0.5 (QA) |
 | `cass_limited` | info | bd-1et0v.14 (doctor-health) |
-| `graph_ppr_upstream_unavailable` | medium | bd-reality-core-convergence-1azkt.15 (G) |
+| `graph_ppr_upstream_unavailable` | medium | bd-reality-core-convergence-1azkt.15 (G), retired by bd-reality-core-convergence-1azkt.82 — historical stand-down while pinned FrankenNetworkX had no personalized PageRank; fnx 0.4.1 provides it |
 | `graph_remote_projection_stale` | medium | bd-nnheo — emitted at src/graph/mod.rs:4493 when `stale_edge_count > 0`, and src/graph/mod.rs:9949 already asserts it reaches `remoteGraph.degradedCodes[0]`, so this is a live user-visible code rather than a declaration. Severity DERIVED, not invented, from two independent readings that agree: the closest functional analogue is `search_index_stale` (medium) — a query surface served from a stale index — and medium is also the mode of the classified `graph_*` family. |
 | `graph_witness_unparseable_recorded_at` | medium | bd-bife.25 (G) |
 | `import_index_publish_failed` | warning | bd-index-auto-freshness-m5kwf (I) |
@@ -533,6 +533,8 @@ evidence is classified under the `create_derived_replay_*` conflict codes above.
 | `search_index_degraded` | medium | bd-17c65.10.6 (J6) |
 | `search_live_snapshot_lexical` | warning | bd-l2271 — a stale persisted generation was replaced for this request by complete current-source lexical retrieval; no source/index writes or semantic credit |
 | `search_live_snapshot_unavailable` | warning | bd-l2271 — complete current-source retrieval exceeded its bound or could not run; newly committed content may be absent and persisted-index staleness remains explicit |
+| `search_tombstone_snapshot_lexical` | low | bd-reality-core-convergence-1azkt.92 — explicit historical retrieval supplements live matches with admitted tombstones scored by Frankensearch over the pinned workspace or user-global source archive; no source/index writes or semantic credit |
+| `search_tombstone_snapshot_unavailable` | warning | bd-reality-core-convergence-1azkt.92 — the complete historical supplement exceeded its bound or could not run; already admitted live matches remain available and missing historical coverage stays explicit |
 | `search_quality_signals_unavailable` | warning | bd-6oqlx — source quality observations could not be read; neutral multipliers are explicitly marked unobserved |
 | `search_quality_policy_changed` | warning | bd-6oqlx — cached candidates were withheld after the effective scoring policy changed or became unreadable |
 | `search_lexical_only` | medium | bd-status-search-lexical-honesty-ejdpo — a healthy index with a confirmed semantic embedder but zero embedded vectors over a non-empty corpus. Classified `response_time`: the emission depends on workspace vector coverage against an unchanged binary. Shared by index status, status, and doctor; status degrades the search row, index storage stays ready, and doctor keeps this advisory. Repair: `ee index rebuild`. Missing-model hash fallback uses `embed_model_unavailable` and requires restoring or fetching the model before rebuilding. Pending or unconfirmed probes do not establish either degradation. |
@@ -579,9 +581,9 @@ evidence is classified under the `create_derived_replay_*` conflict codes above.
 | `task_frame_intersect_empty` | info | bd-1idcb (G) |
 | `l2_pack_cache_corruption` | low | bd-ndzfg.4 |
 | `l2_pack_cache_unavailable` | low | bd-ndzfg.4 |
-| `source_unparsable` | medium | (TBD) |
-| `stale_line_span` | warning | (TBD) |
-| `symbol_index_stale` | warning | (TBD) |
+| `source_unparsable` | medium | bd-2xuu7.6 |
+| `stale_line_span` | warning | bd-2xuu7.6 |
+| `symbol_index_stale` | low | bd-2xuu7.6 |
 
 #### Hook readiness (3)
 | Code | Severity (canonical) | Bead |
@@ -710,7 +712,7 @@ that helper is the thing to change.
 | `snapshot_pin_expired` | medium | bd-2caru.6 |
 | `snapshot_pin_force_released` | medium | bd-2caru.6 |
 | `snapshot_release_failed` | medium | bd-2caru.6 |
-| `wal_holds_orphaned` | high | bd-17c65.12.6 (derived backup assets) |
+| `wal_holds_orphaned` | warning | bd-17c65.12.6 (derived backup assets) |
 | `cache_hotset_stale` | medium | (TBD) |
 | `hotset_prewarm_no_signals` | low | bd-1zb7k.10.3 (O3) |
 | `hotset_prewarm_apply_asset_missing` | low | bd-ty3pl.3 (hotset prewarm apply) |
@@ -788,7 +790,7 @@ that helper is the thing to change.
 | `cursor_stale` | low | bd-7lvbg.2 — ADR 0063 §5: cursor `dbGeneration` < current workspace generation; honest pagination requires partitioning one generation's result set; repair: re-run without `--cursor`. Wired (bd-7lvbg.3) on schema list, search, memory list, insights, curate candidates, pack, and audit timeline; a rejected cursor yields an empty page plus this entry, never a restarted page |
 | `cursor_invalid` | low | bd-7lvbg.2 — ADR 0063 §5: cursor MAC failure, `paramsHash` mismatch, future generation, dishonest `positionKey`/`droppedCount`, or legacy format (including pre-migration bespoke audit-timeline offset cursors); repair: re-run without `--cursor`. Wired (bd-7lvbg.3) on schema list, search, memory list, insights, curate candidates, pack, and audit timeline; a rejected cursor yields an empty page plus this entry, never a restarted page |
 
-#### Feedback (6)
+#### Feedback (7)
 | Code | Severity | Bead |
 |------|----------|------|
 | `anti_pattern_proposed` | info | bd-17c65.14.12 (N12) |
@@ -797,6 +799,7 @@ that helper is the thing to change.
 | `feedback_quarantine_unavailable` | medium | bd-17c65.10.6 (J6) |
 | `harmful_burst_quarantine` | warning | bd-3qs2i.3.1 (F3) |
 | `sprt_quarantine` | warning | bd-3qs2i.3.1 (F3) |
+| `write_immune_quarantined` | warning | bd-write-immune-inert-in-production-qnc87: a named agent's `ee remember` was held as part of a write flood (ADR 0059); the memory is stored and withheld until `ee outcome quarantine release` reviews it |
 
 #### Why / pack inspection and proof verification (7)
 | Code | Severity | Bead |
@@ -1053,7 +1056,7 @@ success artifact or lane grant. All three codes are `response_time`.
 | `graph_snapshot_topology_unavailable` | low | bd-17c65.5.3 (E3) |
 | `graph_snapshot_unusable` | high | bd-17c65.5.3 (E3) |
 
-#### Graph accretion sentinels (12 — response_time variants of graph_unavailable)
+#### Graph accretion sentinels (14 — response_time variants of graph_unavailable)
 | Code | Severity | Bead |
 |------|----------|------|
 | `graph_ppr_snapshot_stale` | medium | bd-bife.6 |
@@ -1067,6 +1070,8 @@ success artifact or lane grant. All three codes are `response_time`.
 | `graph_dominance_no_revision_chain` | info | bd-bife.6 |
 | `graph_skyline_degenerate_communities` | info | bd-bife.6 |
 | `graph_hits_convergence_failure` | warning | bd-bife.6 |
+| `graph_louvain_declined` | medium | bd-reality-core-convergence-1azkt.82 (G) — FrankenNetworkX declined Louvain because the total edge weight leaves modularity undefined (every link weighs 0); `ee graph louvain` reports singleton communities with status `declined` |
+| `graph_suggest_links_ppr_failed` | warning | bd-reality-core-convergence-1azkt.82 (G) — FrankenNetworkX personalized PageRank failed for some `ee graph suggest-links` seeds (budget exhaustion, cancellation); their candidate pairs score a PPR signal of 0 while the other link signals still rank them |
 | `graph_scale_gomory_hu_skipped` | low | bd-bife.17 / bd-reality-core-convergence-1azkt.83 — Gomory-Hu proximity tree construction is skipped above `GOMORY_HU_SKIP_THRESHOLD_NODES` in `ee insights` |
 
 #### Graph NUMA pinning (4 — response_time)
@@ -1169,7 +1174,7 @@ the closed daemon hot-mode surface.
 | `daemon_warming` | warning | bd-reality-core-convergence-1azkt.79 — `ee.daemon.search` / `ee.daemon.context` refused a `failIfWarming` request in 1 RTT while startup search warm-up is still in flight |
 | `daemon_write_params_invalid` | medium | bd-oja31 / bd-nnheo — `ee.daemon.write` parameters failed strict decoding |
 
-#### Integrity / schema (17)
+#### Integrity / schema (18)
 | Code | Severity | Bead |
 |------|----------|------|
 | `shard_fanout_apply_plan_blocked` | high | bd-nnheo (classified); src/db/migrate.rs refuses the shard fan-out migration when the planner reports blockers |
@@ -1186,6 +1191,7 @@ the closed daemon hot-mode surface.
 | `integrity_reference_issues` | medium | bd-17c65.12.2 (L1) |
 | `integrity_schema_check_unavailable` | medium | bd-17c65.12.2 (L1) |
 | `integrity_schema_migration_required` | high | bd-17c65.12.5 (L4) |
+| `integrity_workspace_unresolved` | medium | 96a385161 (no bead) — an explicit `--database` has no binding for the addressed workspace |
 | `stale_schema_version` | high | bd-17c65.12.5 (L4) |
 | `strict_mode_no_salt_file` | critical | bd-17c65.13.6 (M5) |
 | `tampered_hash` | critical | bd-17c65.13.6 (M5) |
@@ -1264,12 +1270,15 @@ the closed daemon hot-mode surface.
 | `clustering_no_candidates` | info | bd-17c65.7.5 (G5) |
 | `clustering_no_embeddings` | info | bd-17c65.7.5 (G5) |
 
-#### Miscellaneous (44)
+#### Miscellaneous (47)
 | Code | Severity | Bead |
 |------|----------|------|
 | `action_override_not_actionable` | low | (TBD) |
 | `advisory_memory` | info | (TBD) — advisory-memory presence marker |
+| `backup_code_anchor_freshness_unavailable` | warning | bd-reality-core-convergence-1azkt.88 — authenticated backup lacks canonical freshness history for explicit code anchors; restore retains locators with Suspect freshness |
 | `backup_evidence_admission_reduced` | warning | bd-reality-core-convergence-1azkt.13 — export privacy redaction reduces persisted evidence eligibility; measured source and artifact counts remain distinct |
+| `backup_memory_provenance_unavailable` | warning | bd-reality-core-convergence-1azkt.88 — legacy backup contains memories without authenticated provenance history; restore preserves missing commitments without generating or verifying replacements |
+| `backup_rule_redaction_review_required` | warning | bd-reality-core-convergence-1azkt.88 — redaction changes live native rule instructions or scope; authenticated recovery retains negative history and evidence while requiring fresh review without prior positive authority |
 | `backup_schema_coverage_incomplete` | warning | bd-reality-core-convergence-1azkt.13 — required table family has no portable typed coverage |
 | `backup_source_rows_not_covered` | high | bd-reality-core-convergence-1azkt.13 — the exported snapshot contains non-empty required rows that restore cannot rehydrate |
 | `backup_table_inventory_unclassified` | high | bd-reality-core-convergence-1azkt.13 — a migrated table has no explicit recovery disposition |
@@ -1310,7 +1319,7 @@ the closed daemon hot-mode surface.
 | `unix_xdg_data_unavailable` | medium | bd-nnheo — platform twin of `windows_appdata_unavailable`: both are the `code` field of the same `PlatformDataDirError` (src/config/path_resolver.rs), so the severity is inherited rather than invented. Kept adjacent deliberately, because classifying one platform and not the other is how this gap arose. |
 | `workspace_nested_markers` | warning | bd-17c65.12.2 (L1) |
 | `workspace_symlink_refused` | medium | bd-2bbtw |
-| `ambiguous_containing_symbols` | warning | (TBD) |
+| `ambiguous_containing_symbols` | warning | bd-2xuu7.6 |
 | `load_bearing_tombstone_requires_override` | medium | (TBD) |
 | `unattributed_compile_blocker` | low | (TBD) |
 

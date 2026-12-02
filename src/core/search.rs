@@ -28,9 +28,9 @@ use crate::models::degradation::{
 use crate::models::model_registry::{EmbedBackend, ModelPurpose, ModelRegistryStatus};
 use crate::models::query::{EqlQuery, EqlSpeedMode, EqlTagsMode};
 use crate::models::{
-    DomainError, EvidenceId, GLOBAL_MEMORY_SCOPE_TAG, MemoryAnchorSource, MemoryId, MemoryScope,
-    MemoryScopeStats, ProvenanceUri, TrustClass, UnitScore, degraded_recovery_actions,
-    extract_precision_memory_anchors,
+    DomainError, EvidenceId, GLOBAL_MEMORY_SCOPE_TAG, MemoryAnchorFreshnessState, MemoryAnchorKind,
+    MemoryAnchorSource, MemoryId, MemoryScope, MemoryScopeStats, ProvenanceUri, TrustClass,
+    UnitScore, degraded_recovery_actions, extract_precision_memory_anchors,
 };
 use crate::obs::audit_events::query_hash as audit_query_hash;
 use crate::pack::{
@@ -67,7 +67,7 @@ use crate::search::plan_cache::{
 use crate::search::scoring::{
     AnchorMatchCandidateSignals, RetrievalMaturity, SEARCH_SCORING_POLICY_V1,
     SearchScoreComponents, SearchScoringConfig, SearchScoringSignals, anchor_match_score,
-    recency_age_days, recency_unix_minute,
+    recency_age_days, recency_unix_minute, stale_anchor_floor,
 };
 use crate::search::{
     NativeReranker, Reranker, SpeedMode, TwoTierConfig, TwoTierIndex, TwoTierSearcher,
@@ -75,7 +75,7 @@ use crate::search::{
 // Test-only: used by the inline `#[cfg(test)]` suites further down.
 #[cfg(test)]
 use crate::search::HashEmbedder;
-use crate::util::radix_ulid_sort::sort_by_ulid_payload_or_lexical;
+use crate::util::radix_ulid_sort::sort_slice_by_ulid_payload_or_lexical;
 use frankensearch::LexicalRead;
 
 #[path = "search_global_handoff.rs"]
@@ -84,6 +84,8 @@ mod global_handoff;
 #[cfg(unix)]
 #[path = "search_index_cache.rs"]
 mod index_cache;
+#[cfg(unix)]
+pub(crate) use index_cache::coalescible_index_generation;
 #[cfg(unix)]
 #[path = "search_prefetch.rs"]
 mod prefetch;
@@ -128,7 +130,7 @@ const SEARCH_INDEX_AUTO_RECONCILE_MAX_DOCUMENTS: u64 = 64;
 const SEARCH_LIVE_SNAPSHOT_MAX_DOCUMENTS: u32 = 4096;
 #[cfg(feature = "lexical-bm25")]
 const SEARCH_LIVE_SNAPSHOT_MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
-/// Wall-clock budget for repairing a small stale corpus before retrieval.
+/// Cooperative deadline for publishing bounded queued work before retrieval.
 ///
 /// Reconciliation publishes complete vector and lexical tiers even for a
 /// one-generation gap. A 500 ms budget was shorter than a cold open plus
@@ -172,6 +174,38 @@ impl Drop for TestSearchIndexAutoReconcileTimeoutGuard {
             *slot.borrow_mut() = self.previous_request.take();
         });
     }
+}
+
+/// One DDL statement of a test's damage simulation, retried on the transient
+/// contention every product write retries (bd-obslc, bd-9zzf9).
+///
+/// Tests rename an authority table away and back to simulate it being
+/// unreadable. On some workers such a rename fails with `database is busy
+/// (snapshot conflict on pages: )`. At the pinned fsqlite (0.4.10) an empty
+/// page list is raised only for a commit refused because another commit
+/// landed after its snapshot or write-generation sample, and these renames
+/// meet it with no peer writer (bd-calibration-ddl-snapshot-flake-9zzf9).
+/// fsqlite expects callers to retry that, and ee classifies it as retryable
+/// (`sqlite_contention_message_is_retryable`). `execute_raw` is the one path
+/// that does not retry, because a batch could partially apply; a single DDL
+/// statement cannot. Each retry is printed, so a lane log shows whether a
+/// green needed one. The outcome tests' fault triggers use it too: on
+/// 2026-11-27 a fixture `CREATE TRIGGER` there failed with the same empty page
+/// list, on a connection that had already written.
+#[cfg(test)]
+pub(crate) fn simulate_ddl(db: &DbConnection, sql: &str, step: &str) -> Result<(), String> {
+    const ATTEMPTS: u64 = 5;
+    for attempt in 1..=ATTEMPTS {
+        match db.execute_raw(sql) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt < ATTEMPTS && error.to_string().contains("snapshot conflict") => {
+                eprintln!("fixture DDL {step}: attempt {attempt} refused, retrying: {error}");
+                std::thread::sleep(Duration::from_millis(20 * attempt));
+            }
+            Err(error) => return Err(format!("{step} (attempt {attempt}): {error}")),
+        }
+    }
+    Err(format!("{step}: no attempt ran"))
 }
 
 #[cfg(test)]
@@ -477,6 +511,8 @@ struct CachedLexicalRamTierSearchConfig {
 
 #[derive(Clone, Debug)]
 pub struct SearchOptions {
+    /// Exclude the separate user-global memory store for this request.
+    pub no_global: bool,
     pub workspace_path: PathBuf,
     pub database_path: Option<PathBuf>,
     pub index_dir: Option<PathBuf>,
@@ -1135,7 +1171,7 @@ impl SearchOptions {
             .unwrap_or_else(|| default_workspace_database_path(&self.workspace_path))
     }
 
-    fn resolve_index_dir(&self) -> PathBuf {
+    pub(crate) fn resolve_index_dir(&self) -> PathBuf {
         crate::config::workspace::resolve_store_index_dir(
             &self.workspace_path,
             self.database_path.as_deref(),
@@ -1898,6 +1934,34 @@ pub struct SearchPerformanceRun {
     scoring_reference_time: DateTime<Utc>,
 }
 
+impl SearchPerformanceRun {
+    /// Finish one daemon request whose run was shared through single-flight
+    /// (bd-d67os.9).
+    ///
+    /// The shared run was computed without its retrieval audit, so its trace
+    /// ends with the computing request's `search::requestTotal` and holds no
+    /// audit spans. This drops that span, records THIS request's audit and
+    /// closes a request span timed from `request_start`. N coalesced requests
+    /// therefore leave N audit rows, as N uncoalesced ones do, and each trace
+    /// has the spans of an uncoalesced request in the same order.
+    pub(crate) fn finish_coalesced_daemon_request(
+        &mut self,
+        options: &SearchOptions,
+        request_start: Instant,
+    ) {
+        self.performance
+            .timings
+            .retain(|timing| timing.name != "search::requestTotal");
+        finish_search_request(
+            self,
+            options,
+            &options.resolve_database_path(),
+            true,
+            request_start,
+        );
+    }
+}
+
 /// Retrieval-only handoff. It never owns a write connection: the caller may
 /// discard a timed-out result without any delayed pack or audit mutation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2090,8 +2154,15 @@ impl PackSearchHandoff {
             .iter()
             .filter_map(|id| memories.remove(id).map(|memory| (id.clone(), memory)))
             .collect::<BTreeMap<_, _>>();
+        // Author validity and revision supersession share the handoff's
+        // decision instant. Keep the original request for quality scoring:
+        // an explicit historical query has different native-rule inputs.
+        let admission_options = SearchOptions {
+            as_of: Some(self.snapshot.scoring_reference_time),
+            ..options.clone()
+        };
         let mut hits = apply_tombstone_visibility_with_connection(
-            options,
+            &admission_options,
             hits,
             &mut self.report.degraded,
             connection,
@@ -2106,8 +2177,12 @@ impl PackSearchHandoff {
             &mut self.report.degraded,
             Some(connection),
         );
-        self.report.results =
-            rule_admission::admit_hits(options, hits, &mut self.report.degraded, Some(connection));
+        self.report.results = rule_admission::admit_hits(
+            &admission_options,
+            hits,
+            &mut self.report.degraded,
+            Some(connection),
+        );
         if let Some(validated) = validated {
             // Native admission replaces every indexed metadata field. Restore
             // the calibration already validated against this source snapshot:
@@ -2215,6 +2290,10 @@ impl PackSearchHandoff {
                 |(fusion_weights, scoring_config)| {
                     fusion_weights == self.fusion_weights
                         && scoring_config.policy_hash() == self.quality_scoring_policy
+                        // Anchor transitions can reorder candidates omitted from this handoff.
+                        // The source generation does not attest the mutable anchor table.
+                        && (options.as_of.is_some()
+                            || stale_anchor_floor(scoring_config.stale_anchor_penalty) == 1.0)
                 },
             )
             && resolve_search_rerank_config(&options.workspace_path)
@@ -2918,41 +2997,32 @@ impl SearchMemoryFilters<'_> {
         *hits = filtered;
         Ok(())
     }
+}
 
-    fn retain_global_memories_with_local_authority(
-        self,
-        connection: &DbConnection,
-        memories: &mut Vec<StoredMemory>,
-    ) -> Result<(), SearchError> {
-        if self.is_empty() || memories.is_empty() {
-            return Ok(());
-        }
-
-        // Later hydration gives a local row precedence over a same-ID global
-        // row. Admit that authoritative row before the global candidate can
-        // occupy retrieval, dedupe, floor or query-assist slots. The global
-        // row has already passed its own filters in the global snapshot.
-        // Bound each IN query even when the optional global corpus is large.
-        let mut excluded = BTreeSet::new();
-        for batch in memories.chunks(256) {
-            let ids = batch
-                .iter()
-                .map(|memory| memory.id.as_str())
-                .collect::<Vec<_>>();
-            let local = connection.get_memories_batch(&ids).map_err(|error| {
-                SearchError::Index(format!(
-                    "Failed to resolve local ownership for typed search filters: {error}"
-                ))
-            })?;
-            for memory in local.values() {
-                if !typed_memory_matches(connection, memory, self.kind, self.fields)? {
-                    excluded.insert(memory.id.clone());
-                }
-            }
-        }
-        memories.retain(|memory| !excluded.contains(&memory.id));
-        Ok(())
+/// Local rows own ID collisions during lifecycle and scope admission. Resolve
+/// that ownership before global retrieval so a different global body cannot
+/// lend its relevance to the local row or occupy a global candidate slot.
+fn retain_global_memories_without_local_owners(
+    connection: &DbConnection,
+    memories: &mut Vec<StoredMemory>,
+) -> Result<(), SearchError> {
+    let mut excluded = BTreeSet::new();
+    for batch in memories.chunks(128) {
+        let ids = batch
+            .iter()
+            .map(|memory| memory.id.as_str())
+            .collect::<Vec<_>>();
+        // Bound body hydration and use primary-key probes. Multi-bind IN
+        // predicates can scan the entire local corpus in FrankenSQLite.
+        let local = connection.get_memories_by_id_seeks(&ids).map_err(|error| {
+            SearchError::Index(format!(
+                "Failed to resolve local ownership for global retrieval: {error}"
+            ))
+        })?;
+        excluded.extend(local.into_keys());
     }
+    memories.retain(|memory| !excluded.contains(&memory.id));
+    Ok(())
 }
 
 /// Authoritative admission for a bounded indexed search. Both lanes use the
@@ -5130,6 +5200,9 @@ enum SearchScoreCalibrationJsonlCacheFingerprint {
 struct SearchScoreCalibrationFeedbackEvents {
     events: Vec<StoredFeedbackEvent>,
     unavailable_reason: Option<String>,
+    /// Observed pending review holds from the same source snapshot as `events`.
+    /// An unreadable quarantine view cannot establish a reusable identity.
+    pending_quarantine_identity: Result<Option<String>, ()>,
 }
 
 /// Complete feedback rows borrowed by one pinned request. The connection and
@@ -5143,11 +5216,24 @@ pub(crate) struct SearchFeedbackSnapshot<'a> {
 /// Accepted harmful feedback projected while the owning global store's body,
 /// revision and seal snapshot is held. Neither indexed metadata nor a local
 /// workspace's ledger can establish this separate source's observations.
-#[derive(Debug)]
 pub(crate) struct GlobalMemoryFeedbackSnapshot {
     pub(crate) reference_time: DateTime<Utc>,
     workspace_id: String,
     harmful_counts: BTreeMap<String, u32>,
+    // Keep the same admitted source through candidate scoring; freshness must
+    // never be borrowed from a local collision or a later global transaction.
+    anchor_source: Option<super::global_store::GlobalStoreReadSnapshot>,
+}
+
+impl std::fmt::Debug for GlobalMemoryFeedbackSnapshot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("GlobalMemoryFeedbackSnapshot")
+            .field("reference_time", &self.reference_time)
+            .field("workspace_id", &self.workspace_id)
+            .field("harmful_counts", &self.harmful_counts)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GlobalMemoryFeedbackSnapshot {
@@ -5160,6 +5246,7 @@ impl GlobalMemoryFeedbackSnapshot {
             reference_time,
             workspace_id: String::new(),
             harmful_counts: BTreeMap::new(),
+            anchor_source: None,
         };
         if let Some(first) = memories.first() {
             snapshot.workspace_id = first.workspace_id.clone();
@@ -5247,10 +5334,14 @@ impl SearchFeedbackSnapshot<'_> {
 }
 
 impl SearchScoreCalibrationFeedbackEvents {
-    fn available(events: Vec<StoredFeedbackEvent>) -> Self {
+    fn available(
+        events: Vec<StoredFeedbackEvent>,
+        pending_quarantine_identity: Result<Option<String>, ()>,
+    ) -> Self {
         Self {
             events,
             unavailable_reason: None,
+            pending_quarantine_identity,
         }
     }
 
@@ -5258,6 +5349,7 @@ impl SearchScoreCalibrationFeedbackEvents {
         Self {
             events: Vec::new(),
             unavailable_reason: Some(reason.to_owned()),
+            pending_quarantine_identity: Err(()),
         }
     }
 }
@@ -5291,7 +5383,7 @@ struct SearchScoreCalibration {
     /// than the cap above could surface in the provenance summary.
     feedback_event_ids_truncated: bool,
     feedback_evidence_hash: String,
-    /// Full authoritative ledger, including neutral and non-calibrating rows.
+    /// Full authoritative ledger plus pending review-hold metadata.
     /// Kept internal; the handoff proves its identity without transporting it.
     feedback_content_hash: Option<String>,
 }
@@ -5337,6 +5429,26 @@ fn search_score_calibration_for_workspace_cached(
     .0
 }
 
+/// Bind duplicate daemon reads to the same calibration and complete feedback
+/// authority used by pack handoffs. The caller supplies its own pinned source
+/// snapshot and releases it before joining a potentially long-running leader.
+/// An unavailable witness never establishes equivalence between requests.
+#[cfg(unix)]
+pub(crate) fn search_calibration_input_identity(
+    workspace_path: &Path,
+    database_path: &Path,
+    connection: &DbConnection,
+    reference_time: DateTime<Utc>,
+) -> Option<String> {
+    search_score_calibration_for_workspace_cached(
+        workspace_path,
+        Some(database_path),
+        Some(connection),
+        reference_time,
+    )
+    .input_identity()
+}
+
 fn search_score_calibration_with_feedback<'a>(
     workspace_path: &Path,
     database_path: Option<&Path>,
@@ -5350,9 +5462,9 @@ fn search_score_calibration_with_feedback<'a>(
     // Read once and pass this same load into the calibration calculation.
     let jsonl_load =
         load_search_score_calibration_jsonl(&search_score_calibration_jsonl_path(workspace_path));
-    // Read the complete ledger once. The hash and calibration parser consume
-    // that same row vector, so even unpinned standalone callers cannot cache a
-    // newer row load under an older digest. Held request snapshots are borrowed.
+    // Read the complete ledger and pending review holds from one source view.
+    // The hash and calibration parser consume the same event vector; held
+    // request snapshots are borrowed and standalone readers pin both reads.
     let feedback_events = search_score_calibration_feedback_events_with_workspace_id(
         workspace_path,
         Some(resolved_database_path),
@@ -5365,6 +5477,25 @@ fn search_score_calibration_with_feedback<'a>(
             &feedback_events.events,
         )
         .ok()
+        .and_then(
+            |feedback_hash| match &feedback_events.pending_quarantine_identity {
+                // Preserve the identity when this source view observed no holds.
+                // Test-only empty-hold factories remain equivalent to live readers.
+                Ok(None) => Some(feedback_hash),
+                Ok(Some(quarantine_hash)) => {
+                    let mut hasher = blake3::Hasher::new();
+                    hasher.update(b"ee.search.feedback_authority.v1\0");
+                    for value in [feedback_hash.as_str(), quarantine_hash.as_str()] {
+                        hasher.update(&(value.len() as u64).to_be_bytes());
+                        hasher.update(value.as_bytes());
+                    }
+                    Some(format!("blake3:{}", hasher.finalize().to_hex()))
+                }
+                // Valid feedback can calibrate this request, but unreadable hold
+                // authority cannot admit cached or handed-off candidates.
+                Err(()) => None,
+            },
+        )
     } else {
         None
     };
@@ -5740,10 +5871,10 @@ impl SearchScoreCalibration {
         format!("blake3:{}", blake3::hash(material.as_bytes()).to_hex())
     }
 
-    /// Identity of the complete feedback ledger and exact calibration consumed
-    /// before floor filtering. It is returned even for an empty candidate set:
-    /// a client cannot infer freshness from only surviving hits. Unavailable
-    /// inputs do not establish equivalence and require canonical fallback.
+    /// Identity of the complete feedback ledger, pending review holds and exact
+    /// calibration consumed before floor filtering. It is returned even for an
+    /// empty candidate set: a client cannot infer freshness from only surviving
+    /// hits. Unavailable inputs require canonical fallback.
     fn input_identity(&self) -> Option<String> {
         if self.unreadable_reason.is_some()
             || self.feedback_event_unavailable_reason.is_some()
@@ -6250,19 +6381,35 @@ fn search_score_calibration_feedback_events_with_workspace_id(
     read_connection: Option<&DbConnection>,
     workspace_id: &str,
 ) -> SearchScoreCalibrationFeedbackEvents {
+    let read = |connection: &DbConnection| match connection.list_feedback_events(workspace_id) {
+        Ok(events) => SearchScoreCalibrationFeedbackEvents::available(
+            events,
+            connection
+                .pending_feedback_quarantine_fingerprint(None)
+                .map_err(|_| ()),
+        ),
+        Err(_error) => {
+            SearchScoreCalibrationFeedbackEvents::unavailable("feedback_events_read_failed")
+        }
+    };
     if let Some(connection) = read_connection {
-        return match connection.list_feedback_events(workspace_id) {
-            Ok(events) => SearchScoreCalibrationFeedbackEvents::available(events),
-            Err(_error) => {
-                SearchScoreCalibrationFeedbackEvents::unavailable("feedback_events_read_failed")
-            }
-        };
+        // The caller owns this source snapshot. Neither open another reader
+        // nor begin or release the caller's transaction.
+        return read(connection);
     }
 
     let default_database_path = default_workspace_database_path(workspace_path);
     let database_path = database_path.unwrap_or(&default_database_path);
-    if !database_path.exists() {
-        return SearchScoreCalibrationFeedbackEvents::available(Vec::new());
+    match database_path.try_exists() {
+        Ok(false) => {
+            return SearchScoreCalibrationFeedbackEvents::available(Vec::new(), Ok(None));
+        }
+        Ok(true) => {}
+        Err(_error) => {
+            return SearchScoreCalibrationFeedbackEvents::unavailable(
+                "feedback_events_open_failed",
+            );
+        }
     }
     let connection = match DbConnection::open_file_read_only(database_path) {
         Ok(connection) => connection,
@@ -6272,12 +6419,23 @@ fn search_score_calibration_feedback_events_with_workspace_id(
             );
         }
     };
-    match connection.list_feedback_events(workspace_id) {
-        Ok(events) => SearchScoreCalibrationFeedbackEvents::available(events),
+    // Standalone callers must observe the ledger and pending holds together.
+    // The guard also releases this snapshot on early returns.
+    let snapshot = match RevisionReadSnapshot::begin(&connection) {
+        Ok(snapshot) => snapshot,
         Err(_error) => {
-            SearchScoreCalibrationFeedbackEvents::unavailable("feedback_events_read_failed")
+            return SearchScoreCalibrationFeedbackEvents::unavailable(
+                "feedback_events_snapshot_failed",
+            );
         }
+    };
+    let feedback_events = read(&connection);
+    if snapshot.finish().is_err() {
+        return SearchScoreCalibrationFeedbackEvents::unavailable(
+            "feedback_events_snapshot_release_failed",
+        );
     }
+    feedback_events
 }
 
 pub fn recalibrate_search_score_calibration(
@@ -8068,7 +8226,18 @@ impl ScoreExplanation {
                     ),
                     ("graphCentrality", "1 when graph centrality is not observed"),
                     ("redundancy", "1 when redundancy is not observed"),
-                    ("freshnessDrift", "1 when anchor freshness is not observed"),
+                    (
+                        "freshnessDrift",
+                        if observed
+                            .and_then(|fields| fields.get("freshnessDrift"))
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true)
+                        {
+                            "worst persisted path/symbol anchor: current = 1, suspect = (1 + floor) / 2, stale = floor"
+                        } else {
+                            "1 when anchor freshness is not observed"
+                        },
+                    ),
                     (
                         "anchorMatch",
                         "min(0.04 * exact_matches, anchor_match_bias_cap, 0.08) from live memory content; 0 when unobserved",
@@ -8912,15 +9081,19 @@ pub fn run_search_with_performance_and_filters(
     kind_filter: Option<&str>,
     typed_field_filters: &[TypedMemoryFieldFilter],
 ) -> Result<SearchPerformanceRun, SearchError> {
-    run_search_for_daemon_with_runtime(options, kind_filter, typed_field_filters, None, None)
+    run_search_for_daemon_with_runtime(options, kind_filter, typed_field_filters, None, None, true)
 }
 
+/// `record_retrieval_audit` is false only for a run the daemon shares through
+/// single-flight, where each request records its own audit afterwards
+/// ([`SearchPerformanceRun::finish_coalesced_daemon_request`]).
 pub(crate) fn run_search_for_daemon_with_runtime(
     options: &SearchOptions,
     kind_filter: Option<&str>,
     typed_field_filters: &[TypedMemoryFieldFilter],
     runtime: Option<&asupersync::runtime::Runtime>,
     loaded: Option<crate::core::index::CachedLocalEmbedder>,
+    record_retrieval_audit: bool,
 ) -> Result<SearchPerformanceRun, SearchError> {
     let request_timeout = search_request_timeout();
     let reconcile_timeout = search_index_auto_reconcile_timeout();
@@ -8937,7 +9110,7 @@ pub(crate) fn run_search_for_daemon_with_runtime(
                     request_timeout,
                     embedder,
                     false,
-                    true,
+                    record_retrieval_audit,
                     false,
                 )
                 .await
@@ -8953,7 +9126,7 @@ pub(crate) fn run_search_for_daemon_with_runtime(
                 request_timeout,
                 embedder,
                 false,
-                true,
+                record_retrieval_audit,
                 false,
             )
             .await
@@ -9101,14 +9274,7 @@ async fn run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
         // unset would consult the process default, which can select another
         // producer or initialize a lazy downloader on this read-only path.
         && (retrieval_only
-            || (index_dir.exists()
-                // Validate corpus/security before model acquisition, without
-                // comparing against an unrelated warmed process default.
-                // The selected workspace producer is checked before retrieval.
-                && crate::core::index::validate_index_corpus_compatibility_for_lexical_search(
-                    &index_dir,
-                )
-                .is_ok()))
+            || index_admits_workspace_model(cx, options, &database_path, &index_dir).await?)
     {
         let preparation = if retrieval_only {
             crate::core::index::prepare_read_only_search_embedder_for_workspace(
@@ -9227,34 +9393,13 @@ async fn run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
         // excluded because it hands these same facts to the context writer, which
         // records them against its own write connection (context.rs:2975);
         // recording here too would double-count every packed hit.
-        //
-        // This runs AFTER `finish_search_snapshot` has released the read pin: the
-        // audit write takes the flock write gate, and taking it while still holding
-        // the read snapshot would serialize a read surface behind writers.
-        if record_retrieval_audit
-            && !retrieval_only
-            && let Some(facts) = &run.audit_facts
-        {
-            let audit_open_start = Instant::now();
-            let connection = DbConnection::open_file(&database_path);
-            run.performance
-                .record_elapsed("search::auditConnectionOpen", audit_open_start);
-            if let Ok(connection) = connection {
-                facts.record(
-                    options,
-                    &connection,
-                    &run.report.results,
-                    run.report.status,
-                    &mut SearchAuditIdSource::Ambient,
-                    &mut run.performance,
-                );
-            }
-        }
-        // The historical search::total is the inner retrieval span. Keep it
-        // compatible, and expose the full request including post-snapshot
-        // audit I/O so a warm daemon cannot hide setup behind that inner total.
-        run.performance
-            .record_elapsed("search::requestTotal", total_start);
+        finish_search_request(
+            &mut run,
+            options,
+            &database_path,
+            record_retrieval_audit && !retrieval_only,
+            total_start,
+        );
         return Ok(run);
     }
 
@@ -9298,6 +9443,43 @@ async fn run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
     Ok(run)
 }
 
+/// Record one request's retrieval audit, when it records one, and close its
+/// `search::requestTotal` span.
+///
+/// This runs AFTER `finish_search_snapshot` has released the read pin: the
+/// audit write takes the flock write gate, and taking it while still holding
+/// the read snapshot would serialize a read surface behind writers.
+///
+/// The historical `search::total` is the inner retrieval span. Keep it
+/// compatible, and expose the full request including post-snapshot audit I/O
+/// so a warm daemon cannot hide setup behind that inner total.
+fn finish_search_request(
+    run: &mut SearchPerformanceRun,
+    options: &SearchOptions,
+    database_path: &Path,
+    record_retrieval_audit: bool,
+    request_start: Instant,
+) {
+    if record_retrieval_audit && let Some(facts) = &run.audit_facts {
+        let audit_open_start = Instant::now();
+        let connection = DbConnection::open_file(database_path);
+        run.performance
+            .record_elapsed("search::auditConnectionOpen", audit_open_start);
+        if let Ok(connection) = connection {
+            facts.record(
+                options,
+                &connection,
+                &run.report.results,
+                run.report.status,
+                &mut SearchAuditIdSource::Ambient,
+                &mut run.performance,
+            );
+        }
+    }
+    run.performance
+        .record_elapsed("search::requestTotal", request_start);
+}
+
 fn finish_search_snapshot<T>(
     snapshot: crate::db::read_pool::SnapshotPin<'_>,
     result: Result<T, SearchError>,
@@ -9326,6 +9508,69 @@ fn finish_search_snapshot<T>(
             }
             Err(error)
         }
+    }
+}
+
+/// Check that model preparation has an admissible corpus to serve. In
+/// particular, a damaged or missing live directory can have a complete
+/// retained generation built by the workspace's selected producer. Release
+/// these inspection handles before model I/O. Retrieval repeats selection
+/// with its own source snapshot, lease and the actual query embedder.
+async fn index_admits_workspace_model(
+    cx: &asupersync::Cx,
+    options: &SearchOptions,
+    database_path: &Path,
+    index_dir: &Path,
+) -> Result<bool, SearchError> {
+    search_checkpoint(cx)?;
+    if index_dir.exists()
+        && crate::core::index::validate_index_corpus_compatibility_for_lexical_search(index_dir)
+            .is_ok()
+    {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        if !database_path.exists() {
+            return Ok(false);
+        }
+        let lease = match pin_search_generation(cx, index_dir).await {
+            Ok(lease) => lease,
+            Err(SearchError::NoIndex) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !lease
+            .has_retained_generation_directory(cx, index_dir)
+            .map_err(map_index_generation_error)?
+        {
+            return Ok(false);
+        }
+        let db = DbConnection::open_file_read_only(database_path)
+            .map_err(|error| SearchError::Index(error.to_string()))?;
+        let Some(workspace) = crate::core::workspace::addressed_workspace_row(
+            &db,
+            &options.workspace_path,
+            database_path,
+        )
+        .map_err(|error| SearchError::WorkspaceBinding(Box::new(error)))?
+        else {
+            return Ok(false);
+        };
+        let Some(generation) = db
+            .get_workspace_generation(&workspace.id)
+            .map_err(|error| SearchError::Index(error.to_string()))?
+        else {
+            return Ok(false);
+        };
+        lease
+            .index_for_snapshot_with_identity(cx, index_dir, generation, None)
+            .map_err(map_index_generation_error)?;
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (options, database_path);
+        Ok(false)
     }
 }
 
@@ -9547,15 +9792,17 @@ pub(crate) async fn prepare_empty_search_generation(
         {
             return Ok(None);
         }
-        // Reuse ordinary snapshot admission rather than treating a zero count
-        // as permission to open corrupt, incompatible or redirected assets.
-        let selected = match lease.index_for_snapshot(cx, &index_dir, source_generation) {
-            Ok(selected) => selected,
-            Err(crate::core::index::IndexRebuildError::Cancelled(reason)) => {
-                return Err(SearchError::Cancelled(reason));
-            }
-            Err(_) => return Ok(None),
-        };
+        // The status probe already checked this workspace's selected producer.
+        // Pin the complete empty snapshot without consulting another workspace's
+        // warmed process default; no query vectors are combined with this tier.
+        let selected =
+            match lease.index_for_snapshot_with_identity(cx, &index_dir, source_generation, None) {
+                Ok(selected) => selected,
+                Err(crate::core::index::IndexRebuildError::Cancelled(reason)) => {
+                    return Err(SearchError::Cancelled(reason));
+                }
+                Err(_) => return Ok(None),
+            };
         if selected != index_dir {
             return Ok(None);
         }
@@ -10184,6 +10431,7 @@ async fn run_similar_with_cx_and_posture(
         source_mode,
         strict_source_mode: false,
         memory_scope: options.memory_scope,
+        no_global: false,
         strict_scope: options.strict_scope,
     };
     let determinism = Deterministic::from_seed(0);
@@ -11734,6 +11982,13 @@ async fn run_search_inner_with_performance(
     let indexed_retrieval = producer_selection_error.is_none()
         && live_snapshot_retrieval.is_none()
         && !empty_generation;
+    // Keep the exact producer that the indexed workspace read is about to
+    // use. Seeded callers can reach this path without a prepared override.
+    // Empty and live-source executions preserve their model-free behavior.
+    let fast_embedder_override = fast_embedder_override.or_else(|| {
+        (indexed_retrieval && source_mode.applied.uses_embeddings())
+            .then(|| crate::core::index::default_search_embedder_stack().fast_arc())
+    });
     let search_result = if let Some(error) = producer_selection_error {
         Err(error)
     } else if let Some(retrieval) = live_snapshot_retrieval {
@@ -11772,7 +12027,7 @@ async fn run_search_inner_with_performance(
             rerank_seed,
             rerank_runtime,
             fusion_weights,
-            fast_embedder_override,
+            fast_embedder_override.clone(),
             read_connection.map(|connection| (options, connection)),
             candidate_filter,
             &mut trace,
@@ -11825,14 +12080,7 @@ async fn run_search_inner_with_performance(
             // assembly. Search needs the historical candidates before ranking
             // and truncation, beside the results from the live generation.
             let mut added_tombstones = false;
-            if !retrieval_only
-                && options.include_tombstoned
-                && match options.execution_source_mode() {
-                    SearchSourceMode::LexicalOnly => true,
-                    SearchSourceMode::Hybrid => !options.strict_source_mode,
-                    SearchSourceMode::SemanticOnly => false,
-                }
-            {
+            if !retrieval_only && tombstone_lexical_supplement_allowed(options) {
                 let historical_start = Instant::now();
                 let mut historical = tombstone_snapshot_hits(
                     cx,
@@ -11881,24 +12129,50 @@ async fn run_search_inner_with_performance(
             let mut global_source_memories = BTreeMap::new();
             let mut global_feedback_snapshot = None;
             let mut pack_global_snapshot = None;
-            let global_hits = global_store_frankensearch_hits(
+            let global_run = global_store_frankensearch_hits(
                 cx,
                 options,
                 memory_filters,
                 read_connection,
                 &global_memory_policy,
+                options.as_of.is_none()
+                    && stale_anchor_floor(scoring_config.stale_anchor_penalty) < 1.0,
                 scoring_candidate_limit,
                 &mut degraded,
                 Some(&mut global_source_memories),
                 &mut global_feedback_snapshot,
                 scoring_reference_time,
                 &mut trace,
-                !retrieval_only,
+                GlobalSearchExecution {
+                    mode: source_mode.applied,
+                    producer: fast_embedder_override.as_ref(),
+                    fusion_weights,
+                },
                 unpublished_source,
                 retrieval_only.then_some(&mut pack_global_snapshot),
             )
             .await;
             search_checkpoint(cx)?;
+            // The empty workspace executed no engine. In that case the
+            // global lane owns the actual response mode, including on a miss.
+            let source_mode = match global_run.applied {
+                Some(applied) if empty_generation => SourceModeResolution {
+                    applied,
+                    fallback_applied: applied != options.execution_source_mode(),
+                    unavailable_no_results: false,
+                },
+                _ => source_mode,
+            };
+            let embed_backend = if empty_generation
+                && global_run
+                    .applied
+                    .is_some_and(SearchSourceMode::uses_embeddings)
+            {
+                EmbedBackend::NeuralLocal
+            } else {
+                embed_backend
+            };
+            let global_hits = global_run.hits;
             let admitted_global_ids: BTreeSet<String> =
                 global_source_memories.keys().cloned().collect();
             if let Some(preloaded) = preloaded_memories.as_deref_mut() {
@@ -11930,8 +12204,15 @@ async fn run_search_inner_with_performance(
             let evidence_visibility_start = Instant::now();
             let raw_hits =
                 apply_live_evidence_visibility(options, raw_hits, &mut degraded, read_connection);
-            let raw_hits =
-                rule_admission::admit_hits(options, raw_hits, &mut degraded, read_connection);
+            let raw_hits = rule_admission::admit_hits(
+                &SearchOptions {
+                    as_of: Some(scoring_reference_time),
+                    ..options.clone()
+                },
+                raw_hits,
+                &mut degraded,
+                read_connection,
+            );
             trace.record_elapsed(
                 "search::evidenceLiveAdmissionVisibility",
                 evidence_visibility_start,
@@ -12035,6 +12316,7 @@ async fn run_search_inner_with_performance(
                 &mut degraded,
             );
             drop(feedback_snapshot);
+            drop(global_feedback_snapshot);
             trace.record_elapsed("search::qualityScoring", quality_start);
             let truncate_start = Instant::now();
             truncate_hits_to_limit(&mut above_floor, effective_limit);
@@ -12050,7 +12332,10 @@ async fn run_search_inner_with_performance(
             let kept = above_floor.len();
             let query_assist_visibility_start = Instant::now();
             let query_assist_candidates = query_assist_visible_candidates(
-                options,
+                &SearchOptions {
+                    as_of: Some(scoring_reference_time),
+                    ..options.clone()
+                },
                 &below_floor,
                 &mut degraded,
                 read_connection,
@@ -12152,8 +12437,7 @@ async fn run_search_inner_with_performance(
             // `never_retrieved` as the ABSENCE of search.returned_mem rows, so a
             // surface that never writes them makes actively-used memories read as
             // debt. Always retain them; the caller decides whether to record.
-            // `retrieval_only` is deliberately not reused as the switch --
-            // it also gates global-store index reconciliation.
+            // Pack retrieval and audit recording have independent lifecycles.
             let audit_facts = Some(SearchAuditFacts {
                 floor_counts,
                 kept,
@@ -12356,11 +12640,7 @@ pub async fn run_diag_search_with_cx(
         finish_search_snapshot(snapshot, Ok(()), &database_path)?;
     }
     let fast_embedder = if options.execution_source_mode().uses_embeddings()
-        && index_dir.exists()
-        // Producer admission follows workspace model selection. A warmed
-        // process default must not prevent selecting the workspace's model.
-        && crate::core::index::validate_index_corpus_compatibility_for_lexical_search(&index_dir)
-            .is_ok()
+        && index_admits_workspace_model(cx, options, &database_path, &index_dir).await?
     {
         Some(
             prepare_search_embedder_for_workspace(
@@ -13829,7 +14109,10 @@ async fn stale_index_live_snapshot_retrieval(
     }
 }
 
-/// Reconcile a small, known generation gap before opening a read snapshot.
+/// Reconcile bounded queued work before opening a read snapshot.
+///
+/// Small stores can publish their first generation; larger stores must fit
+/// the separate source, active-generation and changed-document delta bounds.
 ///
 /// The status read intentionally bypasses the one-second hot-path cache so a
 /// newly queued writer cannot inherit an earlier `Ready` observation. A failed
@@ -13948,21 +14231,48 @@ async fn reconcile_search_index_within_budget(
     // here adds failure/latency without protecting the publish decision.
     //
     // Ask the cheap question first: a store whose body-free row upper bound
-    // already exceeds the ceiling can never be repaired here, so it must not
-    // pay a full validated admission scan to find that out
+    // exceeds the full rebuild ceiling can only use a bounded delta, so it
+    // must not pay a full validated admission scan to determine eligibility
     // (bd-reality-core-convergence-1azkt.64).
     match crate::core::index::index_source_upper_bound_fits(
         &status_options,
         u32::try_from(SEARCH_INDEX_AUTO_RECONCILE_MAX_DOCUMENTS).unwrap_or(u32::MAX),
     ) {
         Ok(Some(false)) => {
+            // A large source cannot use the full rebuild path on an
+            // interactive read. Inspect only bounded generation metadata here;
+            // the publisher separately bounds the complete source scan,
+            // retained index assets and actual delta under its lease.
+            match crate::core::index::bounded_index_delta_generation_gap(
+                cx,
+                &status_options,
+                SEARCH_INDEX_LARGE_GAP_THRESHOLD,
+            ) {
+                Ok(Some(generation_gap)) => {
+                    reconcile_queued_search_index_within_budget(
+                        cx,
+                        options,
+                        &index_dir,
+                        Some(generation_gap),
+                        generation_gap,
+                    )
+                    .await;
+                    return;
+                }
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    target: "ee::search::index_freshness",
+                    error = %error,
+                    "could not inspect bounded search-index delta eligibility"
+                ),
+            }
             static LOGGED_BOUND_SKIP: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
             if !LOGGED_BOUND_SKIP.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::info!(
                     target: "ee::search::index_freshness",
                     corpus_document_limit = SEARCH_INDEX_AUTO_RECONCILE_MAX_DOCUMENTS,
-                    "skipped synchronous search-index repair because the corpus upper bound exceeds the interactive read bound"
+                    "skipped synchronous search-index repair because the source exceeds the full rebuild bound and has no eligible bounded delta"
                 );
             }
             return;
@@ -14013,9 +14323,9 @@ async fn reconcile_search_index_within_budget(
         }
         return;
     }
-    // A previous persisting pack can request repair even when no usable index
-    // generation exists. Only the pack caller authorizes this extra mutation;
-    // ordinary search, daemon retrieval and read-only packs leave it pending.
+    // A previous persisting pack can request a rebuild without queued source
+    // jobs. Only the pack caller authorizes consuming that request; ordinary
+    // search can drain existing jobs but must never manufacture repair work.
     if allow_requested_repair
         && (status.health != IndexHealth::Ready
             || status.last_check_error.is_some()
@@ -14060,16 +14370,38 @@ async fn reconcile_search_index_within_budget(
             ),
         }
     }
-    let Some((db_generation, index_generation)) = status.db_generation.zip(status.index_generation)
-    else {
-        return;
+    let generation_gap = status
+        .db_generation
+        .zip(status.index_generation)
+        .map(|(source, indexed)| source.saturating_sub(indexed));
+    let job_limit = match (status.health, status.db_generation, status.index_generation) {
+        (IndexHealth::Stale, Some(source), Some(indexed))
+            if search_index_gap_is_auto_reconcilable(source, indexed) =>
+        {
+            source.saturating_sub(indexed)
+        }
+        (IndexHealth::Missing, Some(_), None)
+            if status.last_check_error.is_none() && search_index_is_unpublished(cx, &index_dir) =>
+        {
+            // A deferred first write has no published watermark to subtract.
+            // The same complete-corpus ceiling bounds its publication, while
+            // the ordinary drain cap bounds queue intake. With no durable jobs
+            // the processor returns without creating an index or a rebuild job.
+            SEARCH_INDEX_LARGE_GAP_THRESHOLD
+        }
+        _ => return,
     };
-    let generation_gap = db_generation.saturating_sub(index_generation);
-    if status.health != IndexHealth::Stale
-        || !search_index_gap_is_auto_reconcilable(db_generation, index_generation)
-    {
-        return;
-    }
+    reconcile_queued_search_index_within_budget(cx, options, &index_dir, generation_gap, job_limit)
+        .await;
+}
+
+async fn reconcile_queued_search_index_within_budget(
+    cx: &asupersync::Cx,
+    options: &SearchOptions,
+    index_dir: &Path,
+    generation_gap: Option<u64>,
+    job_limit: u64,
+) {
     if cx.checkpoint().is_err() {
         return;
     }
@@ -14077,10 +14409,10 @@ async fn reconcile_search_index_within_budget(
     let processing_options = IndexProcessingOptions {
         workspace_path: options.workspace_path.clone(),
         database_path: options.database_path.clone(),
-        index_dir: Some(index_dir.clone()),
+        index_dir: Some(index_dir.to_path_buf()),
         dry_run: false,
         job_limit: Some(
-            u32::try_from(generation_gap)
+            u32::try_from(job_limit)
                 .unwrap_or(u32::MAX)
                 .min(u32::try_from(SEARCH_INDEX_LARGE_GAP_THRESHOLD).unwrap_or(u32::MAX)),
         ),
@@ -14100,7 +14432,7 @@ async fn reconcile_search_index_within_budget(
         {
             tracing::info!(
                 target: "ee::search::index_freshness",
-                generation_gap,
+                generation_gap = ?generation_gap,
                 completed_jobs = report.completed_jobs,
                 "reconciled queued search-index work before retrieval"
             );
@@ -14108,7 +14440,7 @@ async fn reconcile_search_index_within_budget(
         Ok(report) => {
             tracing::warn!(
                 target: "ee::search::index_freshness",
-                generation_gap,
+                generation_gap = ?generation_gap,
                 status = report.status.as_str(),
                 failed_jobs = report.failed_jobs,
                 "pre-retrieval search-index reconciliation did not converge"
@@ -14117,11 +14449,54 @@ async fn reconcile_search_index_within_budget(
         Err(error) => {
             tracing::warn!(
                 target: "ee::search::index_freshness",
-                generation_gap,
+                generation_gap = ?generation_gap,
                 error = %error,
                 "pre-retrieval search-index reconciliation failed; continuing with truthful stale-index reporting"
             );
         }
+    }
+}
+
+/// Missing metadata alone is not first publication: rejected bytes, retained
+/// generations and unreadable paths keep their normal admission/repair path.
+/// This is an eligibility hint; the publisher still fences and captures the
+/// authoritative source with the same document ceiling. Drop the shared lease
+/// before entering that publisher's exclusive generation fence.
+fn search_index_is_unpublished(cx: &asupersync::Cx, index_dir: &Path) -> bool {
+    if cx.checkpoint().is_err()
+        || crate::core::index::ensure_index_path_has_no_symlinks(
+            index_dir,
+            "inspect first search-index publication",
+        )
+        .is_err()
+    {
+        return false;
+    }
+    #[cfg(unix)]
+    let lease = match crate::core::index::IndexGenerationLease::try_read_for_inspection(index_dir) {
+        Ok(Some(lease)) => lease,
+        // Preserve the pinned observation: a missing parent cannot contain a
+        // retained generation. Do not inspect a later-created path unleased.
+        Ok(None) => return cx.checkpoint().is_ok(),
+        Err(_) => return false,
+    };
+    let empty = match std::fs::symlink_metadata(index_dir) {
+        Ok(metadata) => metadata.is_dir() && index_dir_is_plain_empty(index_dir),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !empty {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            lease.has_retained_generation_directory(cx, index_dir),
+            Ok(false)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        cx.checkpoint().is_ok()
     }
 }
 
@@ -14146,7 +14521,7 @@ mod unpublished_tests;
 #[path = "search_rule_admission.rs"]
 mod rule_admission;
 pub(crate) use rule_admission::load_pack_rule_projections;
-pub(crate) use rule_admission::memory_revisions::admit_local_memory_ids;
+pub(crate) use rule_admission::memory_revisions::{RevisionReadSnapshot, admit_local_memory_ids};
 
 struct DiagSearchSyncResult {
     // Kept private: raw arm JSON intentionally contains only IDs, ranks and scores.
@@ -14727,8 +15102,11 @@ fn resolved_search_configuration(
         crate::core::config_surface::merged_workspace_config(workspace_path).map_err(|error| {
             SearchError::Configuration(format!("Failed to load search configuration: {error}"))
         })?;
-    let scoring = SearchScoringConfig::from_config(&config.values.scoring)
+    let mut scoring = SearchScoringConfig::from_config(&config.values.scoring)
         .map_err(SearchError::Configuration)?;
+    if let Some(penalty) = config.values.retrieval.stale_anchor_penalty {
+        scoring.stale_anchor_penalty = penalty as f32;
+    }
     Ok((
         SearchFusionWeights::from_config(&config.values.search),
         scoring,
@@ -14787,6 +15165,36 @@ fn evidence_feedback_counts_for_scoring(
             .evidence_harmful_feedback_counts_at(workspace_id, &owned_refs, reference_time)
             .map_err(|_| ())
     }
+}
+
+// The candidate IDs have already passed the owning store's admission gates.
+fn candidate_code_anchor_freshness(
+    connection: Option<&DbConnection>,
+    ids: &[&str],
+) -> Result<BTreeMap<String, MemoryAnchorFreshnessState>, ()> {
+    if ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = connection
+        .ok_or(())?
+        .list_memory_anchors_batch(ids)
+        .map_err(|_| ())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, anchors)| {
+            let state = anchors
+                .into_iter()
+                .filter(|anchor| {
+                    matches!(
+                        anchor.anchor_kind,
+                        MemoryAnchorKind::Path | MemoryAnchorKind::Symbol
+                    )
+                })
+                .map(|anchor| anchor.freshness_state)
+                .max_by_key(|state| state.rank())?;
+            Some((id, state))
+        })
+        .collect())
 }
 
 /// Apply domain policy only after live source, seal, scope and mesh admission.
@@ -14913,6 +15321,38 @@ pub(crate) fn apply_quality_scoring_with_feedback(
             None
         }
     };
+    let mut anchor_freshness = BTreeMap::new();
+    let mut historical_anchor_freshness_unavailable = false;
+    if stale_anchor_floor(config.stale_anchor_penalty) < 1.0 {
+        let global_ids: Vec<&str> = memory_refs
+            .iter()
+            .copied()
+            .filter(|id| {
+                resolve_local_memory(id).is_none()
+                    && admitted_global_ids.is_some_and(|ids| ids.contains(*id))
+            })
+            .collect();
+        if options.as_of.is_some() {
+            // These rows describe the present projection. Replaced or deleted
+            // anchors cannot establish the full set at an earlier instant.
+            historical_anchor_freshness_unavailable =
+                !local_ids.is_empty() || !global_ids.is_empty();
+        } else {
+            let global_source = global_feedback_snapshot
+                .filter(|snapshot| snapshot.reference_time == reference_time)
+                .and_then(|snapshot| snapshot.anchor_source.as_ref())
+                .map(super::global_store::GlobalStoreReadSnapshot::connection);
+            for result in [
+                candidate_code_anchor_freshness(read_connection, &local_ids),
+                candidate_code_anchor_freshness(global_source, &global_ids),
+            ] {
+                match result {
+                    Ok(states) => anchor_freshness.extend(states),
+                    Err(()) => unavailable = true,
+                }
+            }
+        }
+    }
     let local_ids: BTreeSet<&str> = local_ids.into_iter().collect();
     let policy = config.policy_hash();
     let reference_unix_minute = recency_unix_minute(reference_time);
@@ -14946,6 +15386,7 @@ pub(crate) fn apply_quality_scoring_with_feedback(
         let mut harmful_count = None;
         let mut scope_match = None;
         let mut anchor_match = None;
+        let mut freshness_drift = None;
         let entity_type;
         if let Some(memory) = resolve_local_memory(&hit.doc_id)
             .or_else(|| preloaded_memories.and_then(|memories| memories.get(&hit.doc_id)))
@@ -14970,12 +15411,18 @@ pub(crate) fn apply_quality_scoring_with_feedback(
                     .as_ref()
                     .and_then(|counts| counts.get(&hit.doc_id).copied());
                 scope_match = Some(true);
+                freshness_drift = anchor_freshness.get(&hit.doc_id).copied();
             } else if resolve_local_memory(&hit.doc_id).is_none()
                 && admitted_global_ids.is_some_and(|ids| ids.contains(&hit.doc_id))
             {
                 harmful_count = global_feedback_snapshot
                     .and_then(|feedback| feedback.harmful_count(memory, reference_time));
                 unavailable |= harmful_count.is_none();
+                if global_feedback_snapshot
+                    .is_some_and(|snapshot| snapshot.workspace_id == memory.workspace_id)
+                {
+                    freshness_drift = anchor_freshness.get(&hit.doc_id).copied();
+                }
                 scope_match = Some(options.memory_scope == MemoryScope::Global);
             }
             let admitted_anchor_source = local_ids.contains(hit.doc_id.as_str())
@@ -15055,6 +15502,7 @@ pub(crate) fn apply_quality_scoring_with_feedback(
         signals.harmful_count = harmful_count.unwrap_or(0);
         signals.scope_match = scope_match.unwrap_or(false);
         signals.anchor_match = anchor_match.map(|score| score.value);
+        signals.freshness_drift = freshness_drift;
         let components = SearchScoreComponents::from_signals(signals, config);
         let scoring = serde_json::json!({
             "schema": SEARCH_SCORING_POLICY_V1,
@@ -15068,13 +15516,13 @@ pub(crate) fn apply_quality_scoring_with_feedback(
                 "recency": age_days.is_some(), "confidence": confidence.is_some(),
                 "utility": utility.is_some(), "maturity": maturity.is_some(),
                 "harmfulPenalty": harmful_count.is_some(), "scopeMatch": scope_match.is_some(),
-                "graphCentrality": false, "redundancy": false, "freshnessDrift": false,
+                "graphCentrality": false, "redundancy": false, "freshnessDrift": freshness_drift.is_some(),
                 "anchorMatch": anchor_match.is_some(), "beadAffinity": false
             },
             "inputs": {
                 "ageDays": age_days, "confidence": confidence, "utility": utility,
                 "maturity": maturity, "harmfulCount": harmful_count, "scopeMatch": scope_match,
-                "graphCentrality": null, "redundancy": null, "freshnessDrift": null,
+                "graphCentrality": null, "redundancy": null, "freshnessDrift": freshness_drift.map(|state| state.as_str()),
                 "anchorMatch": anchor_match.map(|score| score.value),
                 "anchorMatchExactMatches": anchor_match.map(|score| score.exact_matches),
                 "anchorMatchCapped": anchor_match.map(|score| score.capped),
@@ -15103,16 +15551,27 @@ pub(crate) fn apply_quality_scoring_with_feedback(
             hit.explanation = Some(explanation);
         }
     }
-    if unavailable
+    if (unavailable || historical_anchor_freshness_unavailable)
         && !degraded
             .iter()
             .any(|entry| entry.code == "search_quality_signals_unavailable")
     {
+        let mut message = if unavailable {
+            "Some authoritative quality signals could not be read; their ranking multipliers are neutral and marked unobserved.".to_owned()
+        } else {
+            String::new()
+        };
+        if historical_anchor_freshness_unavailable {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str("Historical code-anchor freshness is unavailable. Its ranking multiplier is neutral.");
+        }
         degraded.push(SearchDegradation {
             code: "search_quality_signals_unavailable".to_owned(),
             severity: "warning".to_owned(),
-            message: "Some authoritative quality signals could not be read; their ranking multipliers are neutral and marked unobserved.".to_owned(),
-            repair: Some("ee doctor --json".to_owned()),
+            message,
+            repair: unavailable.then(|| "ee doctor --json".to_owned()),
         });
     }
     sort_search_hits_by_score_order(hits);
@@ -15285,12 +15744,25 @@ pub(crate) fn sort_search_hits_by_score_order(hits: &mut [SearchHit]) {
     // fusion-only hits and amongst themselves by descending rerank score;
     // non-reranked hits use the cross-scale relevance projection and retain
     // native score ordering within one score kind.
-    hits.sort_by(rerank_aware_hit_order);
+    if hits.len() < 2 {
+        return;
+    }
+    // Choose the policy once for the whole pool. Switching comparators for
+    // each pair can form a cycle when only some hits carry quality metadata.
+    let compare: fn(&SearchHit, &SearchHit) -> std::cmp::Ordering = if hits
+        .iter()
+        .any(|hit| hit.ranking_components_json().is_some())
+    {
+        quality_scored_hit_order
+    } else {
+        rerank_aware_hit_order
+    };
+    hits.sort_by(compare);
     let mut run_start = 0_usize;
     while run_start < hits.len() {
         let mut run_end = run_start + 1;
         while run_end < hits.len()
-            && rerank_aware_hit_order(&hits[run_start], &hits[run_end]) == std::cmp::Ordering::Equal
+            && compare(&hits[run_start], &hits[run_end]) == std::cmp::Ordering::Equal
         {
             run_end += 1;
         }
@@ -15305,6 +15777,7 @@ pub(crate) fn sort_search_hits_by_score_order(hits: &mut [SearchHit]) {
 /// index selection and scoring, including during concurrent publication.
 struct GlobalStoreSearchSnapshot {
     source: super::global_store::GlobalStoreReadSnapshot,
+    retain_anchor_source: bool,
     generation: Option<u64>,
     memories: Vec<StoredMemory>,
     feedback: GlobalMemoryFeedbackSnapshot,
@@ -15343,7 +15816,7 @@ fn admitted_global_store_memories(
             store_present: paths.database_path.exists(),
             participating: memory_config.participate.unwrap_or(true),
             config_enabled: memory_config.include_global.unwrap_or(true),
-            no_global_flag: false,
+            no_global_flag: options.no_global,
         });
     if !inclusion.included {
         // Presence is the first inclusion gate. Every other exclusion means
@@ -15392,6 +15865,7 @@ fn read_global_search_memories(
         reference_time,
         workspace_id: String::new(),
         harmful_counts: BTreeMap::new(),
+        anchor_source: None,
     };
     let memories = source.read_memories_with_observer_at(
         options.include_tombstoned,
@@ -15426,10 +15900,30 @@ fn read_global_search_memories(
     )?;
     Ok(Some(GlobalStoreSearchSnapshot {
         source,
+        retain_anchor_source: false,
         generation,
         memories,
         feedback,
     }))
+}
+
+fn admit_global_memories_for_local_snapshot(
+    connection: Option<&DbConnection>,
+    memories: &mut Vec<StoredMemory>,
+    degraded: &mut Vec<SearchDegradation>,
+) -> bool {
+    if memories.is_empty() {
+        return false;
+    }
+    let verified = connection
+        .is_some_and(|db| retain_global_memories_without_local_owners(db, memories).is_ok());
+    if verified {
+        return !memories.is_empty();
+    }
+    degraded.push(SearchDegradation::scope_metadata_unavailable(
+        "Could not verify local memory ownership for global retrieval; the optional global lane was withheld",
+    ));
+    false
 }
 
 /// User-global rows for a context pack whose workspace retrieval could not
@@ -15440,6 +15934,7 @@ fn read_global_search_memories(
 /// untrustworthy one fails the request instead of enabling the lane.
 pub(crate) fn global_store_fallback_memories(
     options: &SearchOptions,
+    local_connection: &DbConnection,
     degraded: &mut Vec<SearchDegradation>,
 ) -> Result<(Vec<StoredMemory>, Option<GlobalMemoryFeedbackSnapshot>), SearchError> {
     if !global_store_participates_in_scope(options.memory_scope) || options.query.trim().is_empty()
@@ -15448,15 +15943,46 @@ pub(crate) fn global_store_fallback_memories(
     }
     let memory_config = crate::config::workspace_memory_policy(&options.workspace_path)
         .map_err(SearchError::Configuration)?;
-    Ok(admitted_global_store_memories(
+    let Some((_, mut snapshot)) = admitted_global_store_memories(
         options,
         &memory_config,
         SearchMemoryFilters::default(),
         options.as_of.unwrap_or_else(Utc::now),
         degraded,
-    )
-    .map(|(_, snapshot)| (snapshot.memories, Some(snapshot.feedback)))
-    .unwrap_or_default())
+    ) else {
+        return Ok((Vec::new(), None));
+    };
+    // Resolve ownership before the pack preloads bodies or attributes feedback.
+    // Even a retired or out-of-scope local row owns its ID in this snapshot.
+    if !admit_global_memories_for_local_snapshot(
+        Some(local_connection),
+        &mut snapshot.memories,
+        degraded,
+    ) {
+        return Ok((Vec::new(), None));
+    }
+    let scoring = resolved_search_scoring_config(&options.workspace_path)?;
+    if stale_anchor_floor(scoring.stale_anchor_penalty) < 1.0 {
+        snapshot.feedback.anchor_source = Some(snapshot.source);
+    }
+    Ok((snapshot.memories, Some(snapshot.feedback)))
+}
+
+/// Global retrieval can reuse the producer already admitted by this request if
+/// the independently published global vectors are in that same embedding space.
+#[derive(Clone, Copy)]
+struct GlobalSearchExecution<'a> {
+    mode: SearchSourceMode,
+    producer: Option<&'a Arc<dyn crate::search::Embedder>>,
+    fusion_weights: SearchFusionWeights,
+}
+
+/// A compatible semantic generation can legitimately return zero vector hits.
+/// Retain the actual execution mode independently of the result population.
+#[derive(Default)]
+struct GlobalSearchResult {
+    hits: Vec<SearchHit>,
+    applied: Option<SearchSourceMode>,
 }
 
 async fn global_store_frankensearch_hits(
@@ -15465,22 +15991,23 @@ async fn global_store_frankensearch_hits(
     memory_filters: SearchMemoryFilters<'_>,
     local_connection: Option<&DbConnection>,
     memory_config: &crate::config::MemoryConfig,
+    observe_anchor_drift: bool,
     effective_limit: u32,
     degraded: &mut Vec<SearchDegradation>,
     preloaded_memories: Option<&mut BTreeMap<String, StoredMemory>>,
     feedback_snapshot: &mut Option<GlobalMemoryFeedbackSnapshot>,
     reference_time: DateTime<Utc>,
     trace: &mut SearchPerformanceTrace,
-    reconcile: bool,
+    execution: GlobalSearchExecution<'_>,
     source_only: bool,
     pack_witness: Option<&mut Option<global_handoff::GlobalPackSearchWitness>>,
-) -> Vec<SearchHit> {
+) -> GlobalSearchResult {
     if !global_store_participates_in_scope(options.memory_scope) || options.query.trim().is_empty()
     {
         if let Some(pack_witness) = pack_witness {
             *pack_witness = global_handoff::capture(options, memory_config, None);
         }
-        return Vec::new();
+        return GlobalSearchResult::default();
     }
     let admitted = admitted_global_store_memories(
         options,
@@ -15489,7 +16016,16 @@ async fn global_store_frankensearch_hits(
         reference_time,
         degraded,
     );
-    if let Some(pack_witness) = pack_witness.filter(|_| memory_filters.is_empty()) {
+    // The source witness covers admitted global bodies and feedback. It
+    // cannot attest a separately rebuilt global semantic index at the same
+    // source watermark, so that result must be retrieved again by the client.
+    if let Some(pack_witness) = pack_witness.filter(|_| {
+        memory_filters.is_empty()
+            && (!execution.mode.uses_embeddings()
+                || admitted
+                    .as_ref()
+                    .is_none_or(|(_, snapshot)| snapshot.memories.is_empty()))
+    }) {
         *pack_witness = global_handoff::capture(
             options,
             memory_config,
@@ -15497,23 +16033,12 @@ async fn global_store_frankensearch_hits(
         );
     }
     let Some((paths, mut snapshot)) = admitted else {
-        return Vec::new();
+        return GlobalSearchResult::default();
     };
-    if !memory_filters.is_empty() && !snapshot.memories.is_empty() {
-        let admitted = local_connection.is_some_and(|connection| {
-            memory_filters
-                .retain_global_memories_with_local_authority(connection, &mut snapshot.memories)
-                .is_ok()
-        });
-        if !admitted {
-            degraded.push(SearchDegradation::scope_metadata_unavailable(
-                "Could not verify local memory ownership for filtered global retrieval; the optional global lane was withheld",
-            ));
-            return Vec::new();
-        }
-    }
-    if snapshot.memories.is_empty() {
-        return Vec::new();
+    snapshot.retain_anchor_source = observe_anchor_drift;
+    if !admit_global_memories_for_local_snapshot(local_connection, &mut snapshot.memories, degraded)
+    {
+        return GlobalSearchResult::default();
     }
     global_store_snapshot_frankensearch_hits(
         cx,
@@ -15525,7 +16050,7 @@ async fn global_store_frankensearch_hits(
         preloaded_memories,
         feedback_snapshot,
         trace,
-        reconcile,
+        execution,
         source_only,
     )
     .await
@@ -15541,20 +16066,44 @@ async fn global_store_snapshot_frankensearch_hits(
     preloaded_memories: Option<&mut BTreeMap<String, StoredMemory>>,
     feedback_snapshot: &mut Option<GlobalMemoryFeedbackSnapshot>,
     trace: &mut SearchPerformanceTrace,
-    reconcile: bool,
+    execution: GlobalSearchExecution<'_>,
     source_only: bool,
-) -> Vec<SearchHit> {
+) -> GlobalSearchResult {
     let GlobalStoreSearchSnapshot {
         source,
+        retain_anchor_source,
         generation,
         memories,
         feedback,
     } = snapshot;
     let Some(source_generation) = generation else {
-        return Vec::new();
+        return GlobalSearchResult::default();
     };
-    *feedback_snapshot = Some(feedback);
+    let feedback = feedback_snapshot.insert(feedback);
+    let source = if retain_anchor_source {
+        &*feedback.anchor_source.insert(source)
+    } else {
+        &source
+    };
 
+    if memories.is_empty() {
+        return GlobalSearchResult::default();
+    }
+    let best_effort_hybrid = execution.mode == SearchSourceMode::Hybrid
+        && options.execution_source_mode() == SearchSourceMode::Hybrid
+        && !options.strict_source_mode;
+    let producer = execution
+        .producer
+        .filter(|model| execution.mode.uses_embeddings() && model.is_semantic());
+    if execution.mode.uses_embeddings() && !best_effort_hybrid && producer.is_none() {
+        degraded.push(SearchDegradation::global_index_unavailable(
+            "the requested retrieval mode requires an admitted semantic producer",
+        ));
+        return GlobalSearchResult::default();
+    }
+    // Optional semantic scoring is chosen after source and tier admission.
+    // A compatible older retained index cannot displace a current lexical one.
+    let required_producer = producer.filter(|_| !best_effort_hybrid);
     let global_options = SearchOptions {
         workspace_path: paths.root.clone(),
         database_path: Some(paths.database_path.clone()),
@@ -15570,14 +16119,14 @@ async fn global_store_snapshot_frankensearch_hits(
         include_stale: options.include_stale,
         relevance_floor: options.relevance_floor,
         dedup_mode: SearchDedupMode::DocId,
-        source_mode: SearchSourceMode::LexicalOnly,
-        strict_source_mode: false,
-        memory_scope: MemoryScope::Global,
+        source_mode: execution.mode,
+        strict_source_mode: options.strict_source_mode,
+        // Membership was authorized above against the physical global store.
+        // Its native rows need no synthetic global tag for exclusion checks.
+        memory_scope: MemoryScope::Workspace,
+        no_global: false,
         strict_scope: options.strict_scope,
     };
-    if reconcile && !source_only {
-        reconcile_search_index_before_read_with_cx(cx, &global_options, false).await;
-    }
     #[cfg(not(unix))]
     if let Err(error) = crate::core::index::ensure_index_path_has_no_symlinks(
         &paths.index_dir,
@@ -15586,7 +16135,7 @@ async fn global_store_snapshot_frankensearch_hits(
         degraded.push(SearchDegradation::global_index_unavailable(
             &error.to_string(),
         ));
-        return Vec::new();
+        return GlobalSearchResult::default();
     }
     #[cfg(unix)]
     let generation_lease = match pin_search_generation(cx, &paths.index_dir).await {
@@ -15595,13 +16144,15 @@ async fn global_store_snapshot_frankensearch_hits(
             degraded.push(SearchDegradation::global_index_unavailable(
                 &error.to_string(),
             ));
-            return Vec::new();
+            return GlobalSearchResult::default();
         }
     };
     // This lane has its own publication lifecycle. A healthy workspace index
     // must not hide newly remembered global rows while their index is absent
     // or behind. Only a current request may replace the persisted view.
-    let current_source_request = options.as_of.is_none() && !options.include_tombstoned;
+    let current_source_request = (!execution.mode.uses_embeddings() || best_effort_hybrid)
+        && options.as_of.is_none()
+        && !options.include_tombstoned;
     let unpublished_index = !paths.index_dir.exists() || index_dir_is_plain_empty(&paths.index_dir);
     #[cfg(unix)]
     let unpublished_index = if unpublished_index {
@@ -15611,7 +16162,7 @@ async fn global_store_snapshot_frankensearch_hits(
                 degraded.push(SearchDegradation::global_index_unavailable(
                     &error.to_string(),
                 ));
-                return Vec::new();
+                return GlobalSearchResult::default();
             }
         }
     } else {
@@ -15632,12 +16183,31 @@ async fn global_store_snapshot_frankensearch_hits(
     // workspace snapshot. Never score its captured bodies with a newer live
     // index merely because a fresh DB connection would call that index Ready.
     #[cfg(unix)]
-    let index_dir = match generation_lease.index_for_snapshot_with_identity(
-        cx,
-        &paths.index_dir,
-        source_generation,
-        None,
-    ) {
+    let selected_index = if let Some(model) = required_producer {
+        match generation_lease.index_for_snapshot_with_embedder(
+            cx,
+            &paths.index_dir,
+            source_generation,
+            model.as_ref(),
+        ) {
+            Ok(selected) => Ok(selected),
+            Err(error) => {
+                degraded.push(SearchDegradation::global_index_unavailable(
+                    &map_index_generation_selection_error(error).to_string(),
+                ));
+                return GlobalSearchResult::default();
+            }
+        }
+    } else {
+        generation_lease.index_for_snapshot_with_identity(
+            cx,
+            &paths.index_dir,
+            source_generation,
+            None,
+        )
+    };
+    #[cfg(unix)]
+    let index_dir = match selected_index {
         Ok(selected) => selected,
         Err(error) => {
             // Selection deliberately skips a live generation newer than its
@@ -15658,7 +16228,7 @@ async fn global_store_snapshot_frankensearch_hits(
                     )
                 {
                     degraded.push(SearchDegradation::global_index_unavailable(&reason));
-                    return Vec::new();
+                    return GlobalSearchResult::default();
                 }
                 // Selection already proved the live watermark is newer; the
                 // same lease prevents publication between that observation
@@ -15676,7 +16246,7 @@ async fn global_store_snapshot_frankensearch_hits(
             degraded.push(SearchDegradation::global_index_unavailable(
                 &error.to_string(),
             ));
-            return Vec::new();
+            return GlobalSearchResult::default();
         }
     };
     #[cfg(not(unix))]
@@ -15684,15 +16254,25 @@ async fn global_store_snapshot_frankensearch_hits(
     // Do not use the cached/fresh-connection retry helper here. A later source
     // view is incapable of certifying the bodies, sidecars and feedback that
     // were admitted above. The guard owns this snapshot through collection.
-    let index_status = match crate::core::index::get_index_status_for_lexical_search(
-        &IndexStatusOptions {
-            workspace_path: paths.root.clone(),
-            database_path: Some(paths.database_path.clone()),
-            index_dir: Some(index_dir.clone()),
-        },
-        Some(source.connection()),
-        true,
-    ) {
+    let status_options = IndexStatusOptions {
+        workspace_path: paths.root.clone(),
+        database_path: Some(paths.database_path.clone()),
+        index_dir: Some(index_dir.clone()),
+    };
+    let status = match required_producer {
+        Some(model) => crate::core::index::get_index_status_with_embedder(
+            &status_options,
+            Some(source.connection()),
+            true,
+            model.as_ref(),
+        ),
+        None => crate::core::index::get_index_status_for_lexical_search(
+            &status_options,
+            Some(source.connection()),
+            true,
+        ),
+    };
+    let index_status = match status {
         Ok(report) => report,
         Err(IndexStatusError::SourceInspectionDeferred {
             db_generation,
@@ -15710,7 +16290,7 @@ async fn global_store_snapshot_frankensearch_hits(
                 )
             {
                 degraded.push(SearchDegradation::global_index_unavailable(&reason));
-                return Vec::new();
+                return GlobalSearchResult::default();
             }
             return retrieve_global_store_live_snapshot(
                 cx,
@@ -15726,14 +16306,14 @@ async fn global_store_snapshot_frankensearch_hits(
             degraded.push(SearchDegradation::global_index_unavailable(&format!(
                 "index status probe failed: {error}"
             )));
-            return Vec::new();
+            return GlobalSearchResult::default();
         }
     };
     if index_status.db_generation != Some(source_generation) {
         degraded.push(SearchDegradation::global_index_unavailable(
             "index status did not describe the admitted global source snapshot",
         ));
-        return Vec::new();
+        return GlobalSearchResult::default();
     }
     // Stale also describes incompatible metadata and incomplete persisted
     // tiers. Source fallback may cover generation lag, never conceal those
@@ -15773,15 +16353,38 @@ async fn global_store_snapshot_frankensearch_hits(
             IndexHealth::Ready => unreachable!("non-ready global index branch"),
         };
         degraded.push(SearchDegradation::global_index_unavailable(&reason));
-        return Vec::new();
+        return GlobalSearchResult::default();
     }
     if index_status.index_generation != Some(source_generation) {
         degraded.push(SearchDegradation::global_index_unavailable(
             "index generation did not match the admitted global source snapshot",
         ));
-        return Vec::new();
+        return GlobalSearchResult::default();
     }
 
+    let applied = if best_effort_hybrid {
+        let compatible = producer.map(|model| {
+            crate::core::index::admitted_index_matches_fast_embedder(&index_dir, model.as_ref())
+        });
+        match compatible {
+            Some(Ok(true)) => SearchSourceMode::Hybrid,
+            Some(Err(error)) => {
+                degraded.push(SearchDegradation::global_index_unavailable(&error));
+                return GlobalSearchResult::default();
+            }
+            Some(Ok(false)) | None => {
+                degraded.push(SearchDegradation::source_mode_fallback(
+                    SearchSourceMode::Hybrid,
+                    SearchSourceMode::LexicalOnly,
+                    "user-global retrieval has no matching admitted semantic producer",
+                ));
+                SearchSourceMode::LexicalOnly
+            }
+        }
+    } else {
+        execution.mode
+    };
+    let producer = producer.filter(|_| applied.uses_embeddings());
     let global_search_start = Instant::now();
     let mut global_trace = SearchPerformanceTrace::default();
     // Source admission can hide sealed, retired or held rows even without an
@@ -15797,12 +16400,16 @@ async fn global_store_snapshot_frankensearch_hits(
         &index_dir,
         &global_options,
         effective_limit,
-        SearchSourceMode::LexicalOnly,
-        Deterministic::from_seed(0).shared_child("search.global.lexical"),
+        applied,
+        Deterministic::from_seed(0).shared_child(if producer.is_some() {
+            "search.global.semantic"
+        } else {
+            "search.global.lexical"
+        }),
         SearchRerankRuntime::disabled(),
-        SearchFusionWeights::default(),
-        None,
-        None,
+        execution.fusion_weights,
+        producer.cloned(),
+        producer.map(|_| (&global_options, source.connection())),
         candidate_filter,
         &mut global_trace,
     )
@@ -15811,22 +16418,107 @@ async fn global_store_snapshot_frankensearch_hits(
     #[cfg(unix)]
     drop(generation_lease);
     let runtime_fallback::Retrieval {
-        hits: raw_hits,
+        hits: mut raw_hits,
         degraded: retrieval_degraded,
+        applied: global_applied,
         ..
     } = match search_result {
-        Ok(result) => result,
+        Ok(result) if result.applied == applied => result,
+        Ok(mut result) if best_effort_hybrid && result.applied == SearchSourceMode::LexicalOnly => {
+            // The shared engine recovers only inference failures. Producer
+            // rejection, cancellation and integrity errors remain refusals.
+            for entry in &mut result.degraded {
+                if entry.code == "source_mode_fallback" {
+                    entry.message = format!("User-global retrieval. {}", entry.message);
+                }
+            }
+            result
+        }
+        Ok(_) => {
+            degraded.push(SearchDegradation::global_index_unavailable(
+                "global inference fell back to a source mode outside this request",
+            ));
+            return GlobalSearchResult::default();
+        }
         Err(error) => {
             degraded.push(SearchDegradation::global_index_unavailable(
                 &error.to_string(),
             ));
-            return Vec::new();
+            return GlobalSearchResult::default();
         }
     };
     degraded.extend(retrieval_degraded);
-    drop(source);
+    // A healthy live generation deliberately excludes retired memories. The
+    // admitted global source snapshot still owns their bodies, seals, review
+    // holds and revisions, so an explicit historical request can supplement
+    // that generation without resurrecting its stale indexed projections.
+    // Keep this shared by ordinary search and the pack retrieval handoff.
+    let historical_start = Instant::now();
+    supplement_global_tombstone_hits(cx, options, &memories, &mut raw_hits, degraded).await;
+    trace.record_elapsed("search::globalTombstoneSnapshotRetrieve", historical_start);
+    GlobalSearchResult {
+        hits: admit_global_store_search_hits(options, memories, raw_hits, preloaded_memories),
+        applied: Some(global_applied),
+    }
+}
 
-    admit_global_store_search_hits(options, memories, raw_hits, preloaded_memories)
+fn tombstone_lexical_supplement_allowed(options: &SearchOptions) -> bool {
+    options.include_tombstoned
+        && match options.execution_source_mode() {
+            SearchSourceMode::LexicalOnly => true,
+            SearchSourceMode::Hybrid => !options.strict_source_mode,
+            SearchSourceMode::SemanticOnly => false,
+        }
+}
+
+async fn supplement_global_tombstone_hits(
+    cx: &asupersync::Cx,
+    options: &SearchOptions,
+    memories: &[StoredMemory],
+    hits: &mut Vec<SearchHit>,
+    degraded: &mut Vec<SearchDegradation>,
+) {
+    if !tombstone_lexical_supplement_allowed(options) {
+        return;
+    }
+    let indexed_ids = hits
+        .iter()
+        .map(|hit| hit.doc_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let retired = memories
+        .iter()
+        .filter(|memory| {
+            memory.tombstoned_at.is_some() && !indexed_ids.contains(memory.id.as_str())
+        })
+        .collect::<Vec<_>>();
+    if retired.is_empty() {
+        return;
+    }
+    match source_memory_lexical_hits(cx, options, &retired).await {
+        Ok(historical) if !historical.is_empty() => {
+            degraded.push(SearchDegradation {
+                code: "search_tombstone_snapshot_lexical".to_owned(),
+                severity: "low".to_owned(),
+                message: format!(
+                    "Scored {} supplemental tombstone candidates with Frankensearch lexical retrieval over the pinned user-global source archive.",
+                    historical.len()
+                ),
+                repair: None,
+            });
+            hits.extend(historical);
+            sort_search_hits_by_score_order(hits);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(target: "ee::search", error = %error, "global historical lexical execution failed");
+            degraded.push(SearchDegradation {
+                code: "search_tombstone_snapshot_unavailable".to_owned(),
+                severity: "warning".to_owned(),
+                message: "Supplemental historical lexical retrieval was unavailable: the user-global retired source rows exceeded the source retrieval limit or could not be searched; admitted live index matches remain available.".to_owned(),
+                repair: None,
+            });
+        }
+    }
 }
 
 async fn retrieve_global_store_live_snapshot(
@@ -15836,9 +16528,12 @@ async fn retrieve_global_store_live_snapshot(
     degraded: &mut Vec<SearchDegradation>,
     preloaded_memories: Option<&mut BTreeMap<String, StoredMemory>>,
     trace: &mut SearchPerformanceTrace,
-) -> Vec<SearchHit> {
+) -> GlobalSearchResult {
     let global_search_start = Instant::now();
-    let result = source_memory_lexical_hits(cx, options, &memories).await;
+    let result = {
+        let memory_refs = memories.iter().collect::<Vec<_>>();
+        source_memory_lexical_hits(cx, options, &memory_refs).await
+    };
     trace.record_elapsed("search::globalRetrieve", global_search_start);
     match result {
         Ok(hits) => {
@@ -15853,11 +16548,14 @@ async fn retrieve_global_store_live_snapshot(
                 ),
                 repair: None,
             });
-            admit_global_store_search_hits(options, memories, hits, preloaded_memories)
+            GlobalSearchResult {
+                hits: admit_global_store_search_hits(options, memories, hits, preloaded_memories),
+                applied: Some(SearchSourceMode::LexicalOnly),
+            }
         }
         Err(reason) => {
             degraded.push(SearchDegradation::global_index_unavailable(&reason));
-            Vec::new()
+            GlobalSearchResult::default()
         }
     }
 }
@@ -15927,7 +16625,8 @@ async fn tombstone_snapshot_hits(
         if memories.is_empty() {
             return Ok(Vec::new());
         }
-        let result = source_memory_lexical_hits(cx, options, &memories).await;
+        let memory_refs = memories.iter().collect::<Vec<_>>();
+        let result = source_memory_lexical_hits(cx, options, &memory_refs).await;
         search_checkpoint(cx)?;
         match result {
             Ok(hits) => Ok(hits),
@@ -15942,10 +16641,18 @@ async fn tombstone_snapshot_hits(
     }
 }
 
+/// Scores `memories` with an in-memory Frankensearch lexical index.
+///
+/// Keep `memories` a concrete slice. On 2026-11-24 this took
+/// `impl IntoIterator<Item = &'memory StoredMemory>`, and with a closure-filtered
+/// iterator as the argument rustc could no longer prove `Send` for any future
+/// that awaits it (rust-lang/rust#100013: the bound ties two lifetimes that the
+/// auto-trait check erases). The pack future is one of those, so the lib-test
+/// build failed E0275 at the LabRuntime task in `context_test_module.rs`.
 async fn source_memory_lexical_hits(
     cx: &asupersync::Cx,
     options: &SearchOptions,
-    memories: &[StoredMemory],
+    memories: &[&StoredMemory],
 ) -> Result<Vec<SearchHit>, String> {
     #[cfg(not(feature = "lexical-bm25"))]
     {
@@ -15956,18 +16663,19 @@ async fn source_memory_lexical_hits(
     {
         use crate::search::LexicalWrite;
         search_checkpoint(cx).map_err(|error| error.to_string())?;
-        let body_bytes = memories.iter().fold(0_u64, |total, memory| {
-            total.saturating_add(memory.content.len() as u64)
-        });
-        if memories.len() > SEARCH_LIVE_SNAPSHOT_MAX_DOCUMENTS as usize
-            || body_bytes > SEARCH_LIVE_SNAPSHOT_MAX_BODY_BYTES
-        {
-            return Err("the complete memory corpus exceeds the source retrieval limit".to_owned());
-        }
-        let mut documents = Vec::with_capacity(memories.len());
+        let mut documents = Vec::new();
+        let mut body_bytes = 0_u64;
         let mut projected_bytes = 0_u64;
-        for memory in memories {
+        for &memory in memories {
             search_checkpoint(cx).map_err(|error| error.to_string())?;
+            body_bytes = body_bytes.saturating_add(memory.content.len() as u64);
+            if documents.len() >= SEARCH_LIVE_SNAPSHOT_MAX_DOCUMENTS as usize
+                || body_bytes > SEARCH_LIVE_SNAPSHOT_MAX_BODY_BYTES
+            {
+                return Err(
+                    "the complete memory corpus exceeds the source retrieval limit".to_owned(),
+                );
+            }
             let document = crate::search::memory_to_document(memory).into_indexable();
             projected_bytes = projected_bytes
                 .saturating_add(document.content.len() as u64)
@@ -16039,7 +16747,7 @@ fn admit_global_store_search_hits(
     admitted
 }
 
-fn global_store_participates_in_scope(scope: MemoryScope) -> bool {
+pub(crate) fn global_store_participates_in_scope(scope: MemoryScope) -> bool {
     matches!(
         scope,
         MemoryScope::Swarm | MemoryScope::Workspace | MemoryScope::Global
@@ -16068,6 +16776,10 @@ pub(crate) fn global_store_search_metadata(
         "valid_from": &memory.valid_from,
         "valid_to": &memory.valid_to,
         "validity_status": search_validity_status_for_memory(memory, reference_time),
+        // The pinned source below supplies the entire body. Without this
+        // witness, lexical admission treats every global result as an unknown
+        // preview and cannot reject matches supported only by stopwords.
+        "content_truncated": false,
         "memory_scope": MemoryScope::Global.as_str(),
         "tags": [GLOBAL_MEMORY_SCOPE_TAG],
     });
@@ -16142,6 +16854,17 @@ fn preload_returned_search_memories(
     }
 }
 
+/// Apply the quality score, or its defined relevance fallback, to every hit
+/// in a quality-ranked pool. Equal scores retain the native scale tie-break.
+fn quality_scored_hit_order(left: &SearchHit, right: &SearchHit) -> std::cmp::Ordering {
+    right
+        .ranking_score()
+        .total_cmp(&left.ranking_score())
+        .then_with(|| right.relevance_score().total_cmp(&left.relevance_score()))
+        .then_with(|| left.score_kind().cmp(right.score_kind()))
+        .then_with(|| right.score.total_cmp(&left.score))
+}
+
 /// Ranking order for final search hits (bd-2vq2z.30). Reranked hits (those
 /// carrying a `rerank_score`) outrank fusion-only hits and order amongst
 /// themselves by descending rerank score, so a reranker's decision survives to
@@ -16150,14 +16873,6 @@ fn preload_returned_search_memories(
 /// native score breaks relevance ties within a score kind, preserving engine
 /// ordering where the projection clamps multiple values to the same endpoint.
 fn rerank_aware_hit_order(left: &SearchHit, right: &SearchHit) -> std::cmp::Ordering {
-    if left.ranking_components_json().is_some() || right.ranking_components_json().is_some() {
-        return right
-            .ranking_score()
-            .total_cmp(&left.ranking_score())
-            .then_with(|| right.relevance_score().total_cmp(&left.relevance_score()))
-            .then_with(|| left.score_kind().cmp(right.score_kind()))
-            .then_with(|| right.score.total_cmp(&left.score));
-    }
     match (left.rerank_score, right.rerank_score) {
         (Some(left_rerank), Some(right_rerank)) => right_rerank.total_cmp(&left_rerank),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -16187,9 +16902,7 @@ fn sort_search_hit_score_tie_by_doc_id(hits: &mut [SearchHit]) {
 
 fn sort_search_hit_score_tie_by_doc_id_within_workspace(hits: &mut [SearchHit]) {
     if hits.iter().all(|hit| hit.doc_id.starts_with("mem_")) {
-        let mut ordered = hits.to_vec();
-        sort_by_ulid_payload_or_lexical(&mut ordered, |hit| hit.doc_id.as_str());
-        hits.clone_from_slice(&ordered);
+        sort_slice_by_ulid_payload_or_lexical(hits, |hit| hit.doc_id.as_str());
     } else {
         hits.sort_by(|left, right| left.doc_id.cmp(&right.doc_id));
     }
@@ -17616,7 +18329,7 @@ fn apply_tombstone_visibility_with_connection(
     // Seal authority is hydrated beside source bodies in the caller's pinned
     // snapshot, not once per hit. A failed batch retains the point getter's
     // fail-closed semantics while isolating any single malformed sidecar.
-    let batch_seals = match connection.get_memory_seals_batch(&hit_doc_ids) {
+    let batch_seals = match connection.get_effective_memory_seals_batch(&hit_doc_ids) {
         Ok(seals) => Some(seals),
         Err(error) => {
             tracing::warn!(
@@ -17650,7 +18363,7 @@ fn apply_tombstone_visibility_with_connection(
                 // content was revealed; a failed lookup cannot grant access.
                 let seal = match batch_seals.as_ref() {
                     Some(seals) if memory.id == hit.doc_id => Ok(seals.get(&memory.id).cloned()),
-                    _ => connection.get_memory_seal(&memory.id),
+                    _ => connection.get_effective_memory_seal(&memory.id),
                 };
                 match seal {
                     Ok(Some(seal)) if seal.is_sealed() => {
@@ -19032,6 +19745,7 @@ mod tests {
                     source_mode: SearchSourceMode::SemanticOnly,
                     strict_source_mode: true,
                     memory_scope: MemoryScope::Workspace,
+                    no_global: false,
                     strict_scope: false,
                 };
                 Self {
@@ -19253,6 +19967,112 @@ mod tests {
                         .is_empty()
                 );
             }
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn empty_search_preparation_uses_workspace_producer_with_foreign_process_default() {
+            const CHILD: &str = "EE_TEST_EMPTY_SEARCH_WORKSPACE_PRODUCER";
+            const SENTINEL: &str = "empty workspace reads preserved their selected producer";
+            if std::env::var_os(CHILD).is_none() {
+                let isolated = tempfile::tempdir().expect("isolated configuration");
+                let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                    .args([
+                        "--exact",
+                        "core::search::tests::empty_generations::empty_search_preparation_uses_workspace_producer_with_foreign_process_default",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .env("EE_EMBED_BACKEND", "local")
+                    .env("EE_EMBED_DOWNLOAD", "off")
+                    .env_remove("EE_EMBED_MODEL_DIR")
+                    .env_remove("EE_EMBED_MODEL_PATH")
+                    .env("XDG_CONFIG_HOME", isolated.path().join("config"))
+                    .env("XDG_CACHE_HOME", isolated.path().join("cache"))
+                    .env("XDG_DATA_HOME", isolated.path().join("data"))
+                    .env("XDG_STATE_HOME", isolated.path().join("state"))
+                    .output()
+                    .expect("isolated empty-generation test");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains(SENTINEL),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+            let foreign = Arc::new(SemanticFixture::new(128, "other-workspace-producer"));
+            crate::core::index::install_test_process_embedder(EmbedderStack::from_parts(
+                foreign.clone(),
+                None,
+            ));
+            let fixture = Fixture::new();
+            let selected = Arc::new(SemanticFixture::new(512, "empty-workspace-producer"));
+            let _selection = crate::core::index::install_test_workspace_embedder(
+                &fixture.workspace_id,
+                EmbedderStack::from_parts(selected.clone(), None),
+            );
+            // An empty semantic generation may retain its declared model after
+            // the last source is withdrawn. Its identity agrees with this
+            // workspace, while the unrelated process default is incompatible.
+            VectorIndex::create(
+                &fixture.index().join("vector.fast.idx"),
+                selected.id(),
+                selected.dimension(),
+            )
+            .expect("workspace empty tier")
+            .finish()
+            .expect("finish workspace empty tier");
+            fixture.edit_metadata(|value| {
+                value["storedModelId"] = serde_json::json!(selected.id());
+                value["storedDimension"] = serde_json::json!(selected.dimension());
+            });
+            assert!(
+                crate::core::index::validate_index_corpus_compatibility(fixture.index())
+                    .expect_err("foreign process model must disagree")
+                    .contains("embedding dimensions cannot be mixed")
+            );
+            crate::core::index::validate_index_corpus_compatibility_with_embedder(
+                fixture.index(),
+                selected.as_ref(),
+            )
+            .expect("workspace model must agree");
+            assert!(empty_search_generation_hint(fixture.index()));
+            assert!(
+                admits_model_free_empty_search(&fixture),
+                "a foreign process model must not defeat workspace empty-generation admission"
+            );
+            let durable_snapshot = || {
+                let mut files = fixture.snapshot();
+                files.retain(|path, _| !path.to_string_lossy().ends_with("-shm"));
+                files
+            };
+            let before = durable_snapshot();
+            for mode in [
+                SearchSourceMode::SemanticOnly,
+                SearchSourceMode::Hybrid,
+                SearchSourceMode::LexicalOnly,
+            ] {
+                let mut options = fixture.options.clone();
+                options.source_mode = mode;
+                let handoff = run_pack_search(&options).expect("empty workspace pack read");
+                assert_eq!(handoff.report.status, SearchStatus::NoResults);
+                assert_eq!(handoff.report.source_mode_applied, mode);
+                assert!(!handoff.report.source_mode_fallback);
+                let diag = run_diag_search(&options).expect("empty workspace diagnostic read");
+                assert_eq!(diag.final_report.status, SearchStatus::NoResults);
+                assert_eq!(diag.final_report.source_mode_applied, mode);
+                assert!(diag.pre_fusion.semantic_fast.results.is_empty());
+            }
+            assert_eq!(selected.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(foreign.calls.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                durable_snapshot(),
+                before,
+                "empty reads mutated durable state"
+            );
+            println!("{SENTINEL}");
         }
 
         #[test]
@@ -19653,6 +20473,34 @@ mod tests {
                 before,
                 "producer recovery must remain read-only"
             );
+
+            // The ordinary search and diagnostic entry points used to prepare
+            // the workspace producer only if the live directory was readable.
+            // Force selection from the retained snapshot in both recovery states.
+            let live_index = fixture.index();
+            let saved_live = live_index.with_file_name("damaged-live-fixture");
+            std::fs::rename(live_index, &saved_live).expect("simulate interrupted publication");
+            for missing in [true, false] {
+                if !missing {
+                    std::fs::create_dir(live_index).expect("make incomplete live generation");
+                    std::fs::write(live_index.join("meta.json"), b"{")
+                        .expect("invalid live metadata");
+                }
+                let calls = selected.calls.load(Ordering::Relaxed);
+                let ordinary = run_search(&fixture.options).expect("retained workspace search");
+                assert_hybrid(&ordinary);
+                let diagnostic =
+                    run_diag_search(&fixture.options).expect("retained workspace diagnostics");
+                assert_hybrid(&diagnostic.final_report);
+                assert!(selected.calls.load(Ordering::Relaxed) >= calls + 2);
+                assert_eq!(foreign.calls.load(Ordering::Relaxed), foreign_calls);
+            }
+            std::fs::rename(
+                live_index,
+                live_index.with_file_name("incomplete-generation-fixture"),
+            )
+            .expect("save incomplete generation");
+            std::fs::rename(&saved_live, live_index).expect("restore live generation");
 
             let index = fixture.index();
             let producer = selected.clone();
@@ -21687,6 +22535,7 @@ mod tests {
             source_mode,
             strict_source_mode,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         }
     }
@@ -21828,6 +22677,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
         Ok((options, connection, selection))
@@ -24832,6 +25682,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -24968,6 +25819,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
         let mut degraded = Vec::new();
@@ -25827,10 +26679,11 @@ mod tests {
     }
 
     #[test]
-    fn memory_visibility_obeys_seal_authority_independent_of_body_spelling() -> TestResult {
+    fn memory_visibility_obeys_seal_authority_independent_of_body_and_revision() -> TestResult {
         const WORKSPACE: &str = "wsp_00000000000000000000000923";
         const SEALED: &str = "mem_00000000000000000000000923";
         const PLACEHOLDER: &str = "mem_00000000000000000000000924";
+        const REVISION: &str = "mem_00000000000000000000000925";
         const BODY: &str = "UNREVEALED-SOURCE-BODY-CANARY";
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
         let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
@@ -25852,6 +26705,15 @@ mod tests {
                 .insert_memory(id, &test_memory_input(WORKSPACE, content))
                 .map_err(|error| error.to_string())?;
         }
+        connection
+            .insert_memory_with_timestamps(
+                REVISION,
+                &test_memory_input(WORKSPACE, BODY),
+                "2026-01-02T00:00:00Z",
+                "2026-01-02T00:00:00Z",
+                SEALED,
+            )
+            .map_err(|error| error.to_string())?;
         let before = connection
             .list_memories(WORKSPACE, None, true)
             .map_err(|error| error.to_string())?;
@@ -25872,6 +26734,7 @@ mod tests {
         let hits = vec![
             memory_visibility_hit(SEALED, BODY),
             memory_visibility_hit(PLACEHOLDER, crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT),
+            memory_visibility_hit(REVISION, BODY),
         ];
         let mut degraded = Vec::new();
         let (visible, queries) = crate::db::capture_query_sql_for_test(|| {
@@ -25879,14 +26742,14 @@ mod tests {
         });
         let seal_reads: Vec<_> = queries
             .iter()
-            .filter(|sql| sql.contains("FROM memory_seals WHERE"))
+            .filter(|sql| sql.contains("LEFT JOIN memory_seals AS root_seal"))
             .collect();
         assert_eq!(
             seal_reads.len(),
             1,
             "seal checks must be batched across candidates"
         );
-        assert!(seal_reads[0].contains("WHERE memory_id IN ("));
+        assert!(seal_reads[0].contains("WHERE candidate.id IN ("));
         assert_eq!(visible.len(), 1);
         assert_eq!(
             visible[0].doc_id, PLACEHOLDER,
@@ -25901,7 +26764,7 @@ mod tests {
         assert_eq!(
             apply_tombstone_visibility(&options, hits.clone(), &mut Vec::new(), Some(&connection),)
                 .len(),
-            2
+            3
         );
 
         // A corrupt sidecar fails the batch, then the point-read fallback
@@ -25914,7 +26777,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert!(
             connection
-                .get_memory_seals_batch(&[SEALED, PLACEHOLDER])
+                .get_effective_memory_seals_batch(&[SEALED, PLACEHOLDER, REVISION])
                 .is_err()
         );
         let mut corrupt = Vec::new();
@@ -26044,6 +26907,7 @@ mod tests {
             source_mode: SearchSourceMode::LexicalOnly,
             strict_source_mode: true,
             memory_scope: MemoryScope::Global,
+            no_global: false,
             strict_scope: false,
         };
         let search = || {
@@ -26320,6 +27184,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -26473,6 +27338,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -26654,6 +27520,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -26771,6 +27638,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -27112,6 +27980,7 @@ mod tests {
             source_mode: SearchSourceMode::LexicalOnly,
             strict_source_mode: true,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         })
         .map_err(|error| error.to_string())?;
@@ -27439,6 +28308,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -27569,6 +28439,7 @@ mod tests {
             source_mode: SearchSourceMode::SemanticOnly,
             strict_source_mode: true,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         };
         let old = Arc::new(IdentityHashEmbedder::new(
@@ -27886,6 +28757,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -27922,6 +28794,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -28033,6 +28906,7 @@ mod tests {
             source_mode: SearchSourceMode::LexicalOnly,
             strict_source_mode: false,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -28119,6 +28993,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -28513,6 +29388,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         })
         .map_err(|error| format!("initial admitted-evidence search failed: {error}"))?;
@@ -28557,6 +29433,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -28772,6 +29649,7 @@ mod tests {
                 source_mode: SearchSourceMode::Hybrid,
                 strict_source_mode: false,
                 memory_scope: MemoryScope::Swarm,
+                no_global: false,
                 strict_scope: false,
             },
             Arc::clone(&hash_embedder),
@@ -28852,6 +29730,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         }
         .two_tier_config_for_limit(5);
@@ -28979,6 +29858,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -29062,6 +29942,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -29095,6 +29976,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
         let config = options.two_tier_config();
@@ -29138,6 +30020,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
 
@@ -30559,6 +31442,40 @@ mod tests {
     }
 
     #[test]
+    fn mixed_quality_and_rerank_hits_have_one_order_for_every_input_permutation() {
+        let mut reranked = synthetic_hit("reranked", 0.1);
+        reranked.rerank_score = Some(0.1);
+        let ordinary = synthetic_hit("ordinary", 0.9);
+        let mut quality = synthetic_hit("quality", 0.4);
+        quality.metadata = Some(serde_json::json!({
+            (super::SEARCH_QUALITY_SCORING_KEY): {
+                "schema": super::SEARCH_SCORING_POLICY_V1,
+                "components": { "finalScore": 0.5 }
+            }
+        }));
+        let original = [reranked, ordinary, quality];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut hits = order.map(|i| original[i].clone());
+            sort_search_hits_by_score_order(&mut hits);
+            assert_eq!(
+                hits.each_ref().map(|hit| hit.doc_id.as_str()),
+                ["ordinary", "quality", "reranked"],
+            );
+        }
+
+        let mut raw = [original[1].clone(), original[0].clone()];
+        sort_search_hits_by_score_order(&mut raw);
+        assert_eq!(raw[0].doc_id, "reranked");
+    }
+
+    #[test]
     fn search_hit_sort_compares_mixed_score_scales_by_relevance() {
         let lexical = SearchHit {
             doc_id: "mem_lexical".to_owned(),
@@ -31218,6 +32135,7 @@ mod tests {
             source_mode: SearchSourceMode::LexicalOnly,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         }
     }
@@ -32256,6 +33174,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
         })
         .map_err(|error| error.to_string())?;

@@ -24,9 +24,9 @@ use super::file::{
     JournalConfig, LearnConfig, LearnDecayConfig, MemoryConfig, MeshCommandMode, MeshConfig,
     OutputRedactionConfig, PackConfig, PackL2CacheConfig, PolicyConfig, PrimerConfig,
     PrimerKeywordGate, PrivacyConfig, ReadPoolConfig, RedactionConfig, RedactionDefaultsConfig,
-    RuntimeConfig, ScoringConfig, SearchConfig, SearchLexicalRamTierConfig, SearchRerankMode,
-    SearchSpeed, SecretDetectorConfig, StorageConfig, SwarmAdaptiveConfig, SwarmConfig,
-    TaskLensConfig, TrustConfig, WriteConfig,
+    RetrievalConfig, RuntimeConfig, ScoringConfig, SearchConfig, SearchLexicalRamTierConfig,
+    SearchRerankMode, SearchSpeed, SecretDetectorConfig, StorageConfig, SwarmAdaptiveConfig,
+    SwarmConfig, TaskLensConfig, TrustConfig, WriteConfig,
 };
 use super::parse_env_bool_flag;
 use super::path::{PathExpander, PathExpansionError};
@@ -59,6 +59,7 @@ pub const SEARCH_DEFAULT_SPEED_KEY: &str = "search.default_speed";
 pub const SEARCH_LEXICAL_WEIGHT_KEY: &str = "search.lexical_weight";
 pub const SEARCH_SEMANTIC_WEIGHT_KEY: &str = "search.semantic_weight";
 pub const SEARCH_GRAPH_WEIGHT_KEY: &str = "search.graph_weight";
+pub const RETRIEVAL_STALE_ANCHOR_PENALTY_KEY: &str = "retrieval.stale_anchor_penalty";
 pub const SCORING_RECENCY_TAU_DAYS_KEY: &str = "scoring.recency_tau_days";
 pub const SCORING_CONFIDENCE_FLOOR_KEY: &str = "scoring.confidence_floor";
 pub const SCORING_UTILITY_FLOOR_KEY: &str = "scoring.utility_floor";
@@ -81,6 +82,7 @@ pub const PACK_DEFAULT_FORMAT_KEY: &str = "pack.default_format";
 pub const PACK_DEFAULT_MAX_TOKENS_KEY: &str = "pack.default_max_tokens";
 pub const PACK_ADAPTIVE_BUDGET_KEY: &str = "pack.adaptive_budget";
 pub const PACK_MMR_LAMBDA_KEY: &str = "pack.mmr_lambda";
+pub const DEFAULT_PACK_MMR_LAMBDA: f32 = 0.75;
 pub const PACK_CANDIDATE_POOL_KEY: &str = "pack.candidate_pool";
 pub const PACK_MEMORY_TIER_ADMISSION_KEY: &str = "pack.memory_tier_admission";
 pub const PACK_LOD_FULL_BASIS_POINTS_KEY: &str = "pack.lod_full_basis_points";
@@ -163,6 +165,11 @@ pub const LEARN_DECAY_DEFAULT_HALF_LIFE_DAYS_KEY: &str = "learn.decay.default_ha
 pub const LEARN_CLUSTER_COHERENCE_THRESHOLD_KEY: &str = "learn.cluster_coherence_threshold";
 pub const FEEDBACK_HARMFUL_PER_SOURCE_PER_HOUR_KEY: &str = "feedback.harmful_per_source_per_hour";
 pub const FEEDBACK_HARMFUL_BURST_WINDOW_SECONDS_KEY: &str = "feedback.harmful_burst_window_seconds";
+pub const FEEDBACK_WRITE_IMMUNE_WRITES_PER_HOUR_KEY: &str = "feedback.write_immune_writes_per_hour";
+pub const FEEDBACK_WRITE_IMMUNE_NEAR_DUPLICATE_RATIO_KEY: &str =
+    "feedback.write_immune_near_duplicate_ratio";
+pub const FEEDBACK_WRITE_IMMUNE_SOURCE_WHITELIST_KEY: &str =
+    "feedback.write_immune_source_whitelist";
 pub const REDACTION_DEFAULT_EXPORT_KEY: &str = "redaction.defaults.export";
 pub const REDACTION_DEFAULT_HANDOFF_CREATE_KEY: &str = "redaction.defaults.handoff_create";
 pub const REDACTION_DEFAULT_CONTEXT_JSON_KEY: &str = "redaction.defaults.context_json";
@@ -462,6 +469,10 @@ impl MergedConfig {
         }
 
         for (key, value) in [
+            (
+                RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+                self.values.retrieval.stale_anchor_penalty,
+            ),
             (
                 SCORING_RECENCY_TAU_DAYS_KEY,
                 self.values.scoring.recency_tau_days,
@@ -1018,6 +1029,27 @@ impl MergedConfig {
                 self.source(FEEDBACK_HARMFUL_BURST_WINDOW_SECONDS_KEY),
             ));
         }
+        if let Some(writes) = self.values.feedback.write_immune_writes_per_hour {
+            entries.push(ConfigShowEntry::new(
+                FEEDBACK_WRITE_IMMUNE_WRITES_PER_HOUR_KEY,
+                writes.to_string(),
+                self.source(FEEDBACK_WRITE_IMMUNE_WRITES_PER_HOUR_KEY),
+            ));
+        }
+        if let Some(ratio) = self.values.feedback.write_immune_near_duplicate_ratio {
+            entries.push(ConfigShowEntry::new(
+                FEEDBACK_WRITE_IMMUNE_NEAR_DUPLICATE_RATIO_KEY,
+                ratio.to_string(),
+                self.source(FEEDBACK_WRITE_IMMUNE_NEAR_DUPLICATE_RATIO_KEY),
+            ));
+        }
+        if let Some(ref sources) = self.values.feedback.write_immune_source_whitelist {
+            entries.push(ConfigShowEntry::new(
+                FEEDBACK_WRITE_IMMUNE_SOURCE_WHITELIST_KEY,
+                sources.join(","),
+                self.source(FEEDBACK_WRITE_IMMUNE_SOURCE_WHITELIST_KEY),
+            ));
+        }
 
         // Redaction defaults section
         if let Some(level) = self.values.redaction.defaults.export {
@@ -1221,6 +1253,11 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
                 populate_on_open: Some(true),
             },
         },
+        retrieval: RetrievalConfig {
+            stale_anchor_penalty: Some(f64::from(
+                crate::search::scoring::DEFAULT_STALE_ANCHOR_PENALTY,
+            )),
+        },
         scoring: ScoringConfig {
             recency_tau_days: Some(30.0),
             confidence_floor: Some(0.1),
@@ -1237,7 +1274,7 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
             default_format: Some("markdown".to_string()),
             default_max_tokens: Some(4000),
             adaptive_budget: Some(false),
-            mmr_lambda: Some(0.7),
+            mmr_lambda: Some(f64::from(DEFAULT_PACK_MMR_LAMBDA)),
             candidate_pool: Some(100),
             memory_tier_admission: Some(false),
             // Unset: the pack falls back to the in-code 70/20/10 LOD default,
@@ -1356,9 +1393,14 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
                 default_half_life_days: Some(30.0),
             },
         },
+        // The write_immune_* defaults live with `ee remember` in
+        // core::write_owner; config does not depend on core.
         feedback: FeedbackConfig {
             harmful_per_source_per_hour: Some(5),
             harmful_burst_window_seconds: Some(3600),
+            write_immune_writes_per_hour: None,
+            write_immune_near_duplicate_ratio: None,
+            write_immune_source_whitelist: None,
         },
         redaction: RedactionConfig {
             defaults: RedactionDefaultsConfig {
@@ -1547,6 +1589,7 @@ pub fn config_from_env(
             baseline_ledger_max_rows: None,
         },
         task_lens: TaskLensConfig::default(),
+        retrieval: RetrievalConfig::default(),
         scoring: ScoringConfig::default(),
         curation: CurationConfig::default(),
         journal: JournalConfig {
@@ -1565,6 +1608,9 @@ pub fn config_from_env(
                 env,
                 EnvVar::HarmfulBurstWindowSeconds.name(),
             )?,
+            write_immune_writes_per_hour: None,
+            write_immune_near_duplicate_ratio: None,
+            write_immune_source_whitelist: None,
         },
         redaction: RedactionConfig::default(),
         policy: PolicyConfig::default(),
@@ -1932,6 +1978,17 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
                     &layers.defaults.search.lexical_ram_tier.populate_on_open,
                 ),
             },
+        },
+        retrieval: RetrievalConfig {
+            stale_anchor_penalty: pick_field(
+                &mut sources,
+                RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+                &layers.cli.retrieval.stale_anchor_penalty,
+                &layers.environment.retrieval.stale_anchor_penalty,
+                &layers.project.retrieval.stale_anchor_penalty,
+                &layers.user.retrieval.stale_anchor_penalty,
+                &layers.defaults.retrieval.stale_anchor_penalty,
+            ),
         },
         scoring: ScoringConfig {
             recency_tau_days: pick_field(
@@ -2765,6 +2822,36 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
                 &layers.project.feedback.harmful_burst_window_seconds,
                 &layers.user.feedback.harmful_burst_window_seconds,
                 &layers.defaults.feedback.harmful_burst_window_seconds,
+            ),
+            write_immune_writes_per_hour: pick_field(
+                &mut sources,
+                FEEDBACK_WRITE_IMMUNE_WRITES_PER_HOUR_KEY,
+                &layers.cli.feedback.write_immune_writes_per_hour,
+                &layers.environment.feedback.write_immune_writes_per_hour,
+                &layers.project.feedback.write_immune_writes_per_hour,
+                &layers.user.feedback.write_immune_writes_per_hour,
+                &layers.defaults.feedback.write_immune_writes_per_hour,
+            ),
+            write_immune_near_duplicate_ratio: pick_field(
+                &mut sources,
+                FEEDBACK_WRITE_IMMUNE_NEAR_DUPLICATE_RATIO_KEY,
+                &layers.cli.feedback.write_immune_near_duplicate_ratio,
+                &layers
+                    .environment
+                    .feedback
+                    .write_immune_near_duplicate_ratio,
+                &layers.project.feedback.write_immune_near_duplicate_ratio,
+                &layers.user.feedback.write_immune_near_duplicate_ratio,
+                &layers.defaults.feedback.write_immune_near_duplicate_ratio,
+            ),
+            write_immune_source_whitelist: pick_field(
+                &mut sources,
+                FEEDBACK_WRITE_IMMUNE_SOURCE_WHITELIST_KEY,
+                &layers.cli.feedback.write_immune_source_whitelist,
+                &layers.environment.feedback.write_immune_source_whitelist,
+                &layers.project.feedback.write_immune_source_whitelist,
+                &layers.user.feedback.write_immune_source_whitelist,
+                &layers.defaults.feedback.write_immune_source_whitelist,
             ),
         },
         redaction: RedactionConfig {
@@ -4711,6 +4798,41 @@ mod tests {
             }
         }
         ensure_equal(&report.entry_count, &report.entries.len(), "entry count")
+    }
+
+    #[test]
+    fn retrieval_penalty_is_flag_only_by_default_and_attributed_to_its_layer() -> TestResult {
+        let mut layers = ConfigLayers::with_defaults(built_in_config(&expander()));
+        layers.user.retrieval.stale_anchor_penalty = Some(0.6);
+        layers.project.retrieval.stale_anchor_penalty = Some(0.0);
+        let key = super::RETRIEVAL_STALE_ANCHOR_PENALTY_KEY;
+        for (expected, source) in [
+            (0.0, ConfigValueSource::Project),
+            (0.6, ConfigValueSource::User),
+            (0.0, ConfigValueSource::Default),
+        ] {
+            let merged = merge_config(&layers);
+            ensure_equal(
+                &merged.values.retrieval.stale_anchor_penalty,
+                &Some(expected),
+                key,
+            )?;
+            ensure_equal(&merged.source(key), &Some(source), key)?;
+            let shown = merged.to_show_report();
+            let entry = shown
+                .entries
+                .iter()
+                .find(|entry| entry.key == key)
+                .ok_or_else(|| format!("missing {key}"))?;
+            ensure_equal(&entry.value, &expected.to_string(), key)?;
+            ensure_equal(&entry.source, &source.as_str(), key)?;
+            match source {
+                ConfigValueSource::Project => layers.project.retrieval.stale_anchor_penalty = None,
+                ConfigValueSource::User => layers.user.retrieval.stale_anchor_penalty = None,
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     #[test]

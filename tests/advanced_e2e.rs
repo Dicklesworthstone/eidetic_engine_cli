@@ -10,26 +10,33 @@ use std::process::Output;
 
 type TestResult = Result<(), String>;
 
-const UNSATISFIED_DEGRADED_MODE_EXIT: i32 = 6;
-
 fn run_ee(args: &[&str]) -> Result<Output, String> {
-    let temp = tempfile::tempdir().map_err(|error| format!("isolated tempdir: {error}"))?;
-    let isolated_root = args
-        .windows(2)
-        .find_map(|window| {
-            (window[0] == "--workspace").then(|| {
-                let ws = Path::new(window[1]);
-                let name = ws.file_name().and_then(|n| n.to_str()).unwrap_or("ws");
-                ws.parent()
-                    .unwrap_or(ws)
-                    .join(format!(".ee-isolated-{name}"))
-            })
+    let named_root = args.windows(2).find_map(|window| {
+        (window[0] == "--workspace").then(|| {
+            let ws = Path::new(window[1]);
+            let name = ws.file_name().and_then(|n| n.to_str()).unwrap_or("ws");
+            ws.parent()
+                .unwrap_or(ws)
+                .join(format!(".ee-isolated-{name}"))
         })
-        .unwrap_or_else(|| temp.path().to_path_buf());
-    crate::isolated_ee::isolated_ee_command(&isolated_root)?
-        .args(args)
-        .output()
-        .map_err(|error| format!("failed to run ee {}: {error}", args.join(" ")))
+    });
+    let output = if let Some(isolated_root) = named_root {
+        crate::isolated_ee::isolated_ee_command(&isolated_root)?
+            .args(args)
+            .output()
+    } else {
+        // No workspace named, so run from a dir workspace discovery cannot
+        // climb out of (bd-uuaa3). Inheriting cargo's cwd resolved every such
+        // spawn to the checkout, so they shared its `.ee/`: the bare
+        // `preflight run` wrote the run store there that the bare
+        // `preflight close` and `preflight show` callers then read.
+        let temp = crate::isolated_ee::outside_workspace_tempdir()?;
+        crate::isolated_ee::isolated_ee_command(temp.path())?
+            .current_dir(temp.path())
+            .args(args)
+            .output()
+    };
+    output.map_err(|error| format!("failed to run ee {}: {error}", args.join(" ")))
 }
 
 fn ensure(condition: bool, message: impl Into<String>) -> TestResult {
@@ -428,7 +435,7 @@ fn recorder_import_dry_run_maps_cass_view_without_mutation() -> TestResult {
 }
 
 #[test]
-fn recorder_import_requires_dry_run_with_stable_error_code() -> TestResult {
+fn recorder_import_requires_source_input_before_opening_store() -> TestResult {
     let output = run_ee(&[
         "recorder",
         "import",
@@ -438,7 +445,11 @@ fn recorder_import_requires_dry_run_with_stable_error_code() -> TestResult {
         "/sessions/cass-a.jsonl",
         "--json",
     ])?;
-    ensure_equal(&output.status.code(), &Some(1), "exit code")?;
+    ensure_equal(
+        &output.status.code(),
+        &Some(5),
+        "missing source input exit code",
+    )?;
     ensure(output.stderr.is_empty(), "json error stderr empty")?;
     let value = stdout_json(&output)?;
     ensure_equal(
@@ -448,8 +459,157 @@ fn recorder_import_requires_dry_run_with_stable_error_code() -> TestResult {
     )?;
     ensure_equal(
         &value["error"]["code"],
-        &serde_json::json!("recorder_import_dry_run_required"),
+        &serde_json::json!("recorder_import_invalid_source_shape"),
         "stable error code",
+    )
+}
+
+#[test]
+fn recorder_import_persists_auditable_events_and_replays_without_duplicates() -> TestResult {
+    let (tempdir, workspace) = initialized_recorder_workspace()?;
+    let input_path = tempdir.path().join("cass-import.json");
+    fs::write(
+        &input_path,
+        serde_json::json!({
+            "lines": [
+                {"line": 1, "content": "password=recorder-import-private-fixture"},
+                {"line": 2, "content": "{\"type\":\"tool_use\",\"name\":\"shell\"}"},
+            ]
+        })
+        .to_string(),
+    )
+    .map_err(|error| error.to_string())?;
+    let input = input_path.to_string_lossy().into_owned();
+    let import_args = [
+        "--workspace",
+        workspace.as_str(),
+        "--json",
+        "recorder",
+        "import",
+        "--source-type",
+        "cass",
+        "--source-id",
+        "cass://persisted-import-fixture",
+        "--input",
+        input.as_str(),
+        "--agent-id",
+        "codex",
+        "--session-id",
+        "import-session",
+    ];
+    let first = run_ee(&import_args)?;
+    ensure_command_success(&first, "recorder import")?;
+    ensure(first.stderr.is_empty(), "import JSON stderr empty")?;
+    ensure(
+        !String::from_utf8_lossy(&first.stdout).contains("recorder-import-private-fixture"),
+        "import must not echo source content",
+    )?;
+    let first = stdout_json(&first)?;
+    ensure_equal(
+        &first["data"]["schema"],
+        &serde_json::json!("ee.recorder.import_result.v1"),
+        "result schema",
+    )?;
+    ensure_equal(
+        &first["data"]["eventsImported"],
+        &serde_json::json!(2),
+        "new event count",
+    )?;
+    ensure_equal(
+        &first["data"]["replayed"],
+        &serde_json::json!(false),
+        "first import is new",
+    )?;
+    let run_id = first["data"]["runId"]
+        .as_str()
+        .ok_or("import run ID")?
+        .to_owned();
+    let list = || {
+        run_ee(&[
+            "--workspace",
+            workspace.as_str(),
+            "--json",
+            "recorder",
+            "events",
+            "list",
+            "--run-id",
+            run_id.as_str(),
+        ])
+    };
+    let listed = list()?;
+    ensure_command_success(&listed, "fresh-process event list")?;
+    let listed = stdout_json(&listed)?;
+    ensure_equal(
+        &listed["data"]["count"],
+        &serde_json::json!(2),
+        "durable event count",
+    )?;
+    let events = listed["data"]["events"].as_array().ok_or("stored events")?;
+    let first_event = events
+        .iter()
+        .find(|event| event["sequence"].as_u64() == Some(1))
+        .ok_or("first stored event")?;
+    let second_event = events
+        .iter()
+        .find(|event| event["sequence"].as_u64() == Some(2))
+        .ok_or("second stored event")?;
+    ensure_equal(
+        &first_event["chainStatus"],
+        &serde_json::json!("root"),
+        "first chain link",
+    )?;
+    ensure_equal(
+        &second_event["chainStatus"],
+        &serde_json::json!("linked"),
+        "second chain link",
+    )?;
+
+    let replay = run_ee(&import_args)?;
+    ensure_command_success(&replay, "identical mapped-chain replay")?;
+    let replay = stdout_json(&replay)?;
+    ensure_equal(
+        &replay["data"]["replayed"],
+        &serde_json::json!(true),
+        "replay receipt",
+    )?;
+    ensure_equal(
+        &replay["data"]["eventsImported"],
+        &serde_json::json!(0),
+        "replay creates no events",
+    )?;
+    ensure_equal(
+        &replay["data"]["startedAt"],
+        &first["data"]["startedAt"],
+        "original start timestamp",
+    )?;
+    ensure_equal(
+        &replay["data"]["endedAt"],
+        &first["data"]["endedAt"],
+        "original end timestamp",
+    )?;
+
+    fs::write(
+        &input_path,
+        r#"{"lines":[{"line":1,"content":"changed source"}]}"#,
+    )
+    .map_err(|error| error.to_string())?;
+    let conflict = run_ee(&import_args)?;
+    ensure_equal(
+        &conflict.status.code(),
+        &Some(5),
+        "changed source refuses import",
+    )?;
+    ensure_equal(
+        &stdout_json(&conflict)?["error"]["code"],
+        &serde_json::json!("recorder_import_conflict"),
+        "changed source conflict",
+    )?;
+    let after = list()?;
+    ensure_command_success(&after, "event list after conflict")?;
+    ensure_equal(
+        &stdout_json(&after)?["data"]["events"],
+        &listed["data"]["events"],
+        "replay and refusal preserve accepted chain",
     )
 }
 
@@ -612,7 +772,7 @@ fn procedure_export_reports_not_found_for_missing_record() -> TestResult {
     assert_procedure_not_found(&output, procedure_id)
 }
 
-fn ensure_procedure_export_success(output: &Output, context: &str) -> TestResult {
+fn ensure_command_success(output: &Output, context: &str) -> TestResult {
     let stdout =
         ee::policy::redact_git_capture_text(&String::from_utf8_lossy(&output.stdout)).content;
     let stderr =
@@ -658,7 +818,7 @@ fn procedure_export_redacts_persisted_content_in_every_public_format() -> TestRe
             "--json",
         ])
         .map_err(|error| ee::policy::redact_git_capture_text(&error).content)?;
-        ensure_procedure_export_success(&proposed, "procedure proposal")?;
+        ensure_command_success(&proposed, "procedure proposal")?;
         let proposed_json = stdout_json(&proposed)?;
         let procedure_id = proposed_json["procedureId"]
             .as_str()
@@ -679,7 +839,7 @@ fn procedure_export_redacts_persisted_content_in_every_public_format() -> TestRe
                 &path_arg,
                 "--json",
             ])?;
-            ensure_procedure_export_success(&exported, "procedure export")?;
+            ensure_command_success(&exported, "procedure export")?;
             ensure(
                 exported.stderr.is_empty(),
                 "export JSON stderr must be empty",
@@ -785,40 +945,90 @@ fn procedure_promote_without_dry_run_reports_not_found_for_missing_record() -> T
 // Economy Tests (EE-431 - Degraded until DB-backed metrics exist)
 // ============================================================================
 
+/// An exit-code check whose failure carries the status and both streams.
+fn ensure_exit_code(output: &Output, expected: i32, context: &str) -> TestResult {
+    ensure(
+        output.status.code() == Some(expected),
+        format!(
+            "{context}: expected exit {expected}, got {} (code {:?})\nstdout={}\nstderr={}",
+            output.status,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+}
+
+/// The tripwire in a preflight `tripwires` array whose `source_id` matches.
+fn tripwire_by_source<'a>(
+    tripwires: &'a serde_json::Value,
+    source_id: &str,
+) -> Result<&'a serde_json::Value, String> {
+    tripwires
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["source_id"] == source_id))
+        .ok_or_else(|| format!("no tripwire with source_id {source_id} in {tripwires}"))
+}
+
+/// The economy payloads serialize `degraded` as aggregated entries with a `code`.
+fn ensure_economy_degraded_code(payload: &serde_json::Value, code: &str) -> TestResult {
+    let codes: Vec<&str> = payload["degraded"]
+        .as_array()
+        .ok_or_else(|| format!("economy payload has no degraded array: {payload}"))?
+        .iter()
+        .filter_map(|entry| entry["code"].as_str())
+        .collect();
+    ensure(
+        codes.contains(&code),
+        format!("economy degraded codes {codes:?} must include {code}"),
+    )
+}
+
+// The four economy rows below run against an initialised store holding no
+// memory rows. There the economy surfaces abstain: success, `status: abstain`,
+// nothing scored, and a payload degradation naming why. That is the contract
+// core::economy pins (economy_report_empty_db_abstains_without_seed_artifacts,
+// since 827b2db55). These rows asserted exit 6 instead. That code is reachable
+// only when the store cannot be opened or read, so they never passed: first
+// against a missing store (10 since 91cf7bcbd), then, from c51165089, against
+// this abstention (bd-23nel).
+
 #[test]
 fn economy_report_degrades_until_db_backed_metrics_exist() -> TestResult {
-    // Asserts exit 6 (unsatisfied_degraded_mode), which requires a STORE
-    // that has no db-backed metrics yet. Since 91cf7bcbd an uninitialised
-    // directory answers 10 (WorkspaceStoreMissing) instead, so the degraded
-    // machinery this test exists to check was never reached.
     let (_tempdir, workspace) = initialized_workspace()?;
     let output = run_ee(&["--workspace", &workspace, "economy", "report", "--json"])?;
-    ensure_equal(
-        &output.status.code(),
-        &Some(UNSATISFIED_DEGRADED_MODE_EXIT),
-        "exit code",
-    )?;
+    ensure_exit_code(&output, 0, "economy report on an empty store")?;
     ensure(stdout_is_json(&output), "stdout must be valid JSON")?;
     ensure(stdout_is_clean(&output), "stdout must be clean")?;
     let json = stdout_json(&output)?;
     ensure_equal(
         &json["schema"],
-        &serde_json::json!("ee.error.v2"),
+        &serde_json::json!("ee.response.v2"),
         "response schema",
     )?;
+    let report = &json["data"]["report"];
     ensure_equal(
-        &json["error"]["code"],
-        &serde_json::json!("unsatisfied_degraded_mode"),
-        "degraded code",
-    )
+        &report["status"],
+        &serde_json::json!("abstain"),
+        "report status",
+    )?;
+    ensure_equal(
+        &report["totalArtifacts"],
+        &serde_json::json!(0),
+        "total artifacts",
+    )?;
+    ensure_equal(
+        &report["scoredArtifactIds"],
+        &serde_json::json!([]),
+        "scored artifact ids",
+    )?;
+    ensure_economy_degraded_code(report, "economy_metrics_empty")
 }
 
 #[test]
 fn economy_score_degrades_instead_of_scoring_seed_artifacts() -> TestResult {
-    // Asserts exit 6 (unsatisfied_degraded_mode), which requires a STORE
-    // that has no db-backed metrics yet. Since 91cf7bcbd an uninitialised
-    // directory answers 10 (WorkspaceStoreMissing) instead, so the degraded
-    // machinery this test exists to check was never reached.
+    // With no memory rows there is nothing to score, so the id is not_found
+    // (exit 1) rather than scored from seed data.
     let (_tempdir, workspace) = initialized_workspace()?;
     let output = run_ee(&[
         "--workspace",
@@ -828,26 +1038,23 @@ fn economy_score_degrades_instead_of_scoring_seed_artifacts() -> TestResult {
         "mem_nonexistent",
         "--json",
     ])?;
-    ensure_equal(
-        &output.status.code(),
-        &Some(UNSATISFIED_DEGRADED_MODE_EXIT),
-        "exit code",
-    )?;
+    ensure_exit_code(&output, 1, "economy score of an unknown id")?;
     ensure(stdout_is_json(&output), "stdout must be valid JSON")?;
     let json = stdout_json(&output)?;
     ensure_equal(
+        &json["schema"],
+        &serde_json::json!("ee.error.v2"),
+        "error schema",
+    )?;
+    ensure_equal(
         &json["error"]["code"],
-        &serde_json::json!("unsatisfied_degraded_mode"),
-        "degraded code",
+        &serde_json::json!("not_found"),
+        "error code",
     )
 }
 
 #[test]
 fn economy_simulate_degrades_instead_of_ranking_seed_artifacts() -> TestResult {
-    // Asserts exit 6 (unsatisfied_degraded_mode), which requires a STORE
-    // that has no db-backed metrics yet. Since 91cf7bcbd an uninitialised
-    // directory answers 10 (WorkspaceStoreMissing) instead, so the degraded
-    // machinery this test exists to check was never reached.
     let (_tempdir, workspace) = initialized_workspace()?;
     let output = run_ee(&[
         "--workspace",
@@ -862,11 +1069,7 @@ fn economy_simulate_degrades_instead_of_ranking_seed_artifacts() -> TestResult {
         "8000",
         "--json",
     ])?;
-    ensure_equal(
-        &output.status.code(),
-        &Some(UNSATISFIED_DEGRADED_MODE_EXIT),
-        "exit code",
-    )?;
+    ensure_exit_code(&output, 0, "economy simulate on an empty store")?;
     ensure(stdout_is_json(&output), "stdout must be valid JSON")?;
     ensure(stdout_is_clean(&output), "stdout must be clean")?;
     ensure(
@@ -877,14 +1080,26 @@ fn economy_simulate_degrades_instead_of_ranking_seed_artifacts() -> TestResult {
     let json = stdout_json(&output)?;
     ensure_equal(
         &json["schema"],
-        &serde_json::json!("ee.error.v2"),
+        &serde_json::json!("ee.response.v2"),
         "response schema",
     )?;
+    let simulation = &json["data"]["simulation"];
     ensure_equal(
-        &json["error"]["code"],
-        &serde_json::json!("unsatisfied_degraded_mode"),
-        "degraded code",
-    )
+        &simulation["status"],
+        &serde_json::json!("abstain"),
+        "simulation status",
+    )?;
+    ensure_equal(
+        &simulation["scoredArtifactIds"],
+        &serde_json::json!([]),
+        "scored artifact ids",
+    )?;
+    ensure_equal(
+        &simulation["rankingStateUnchanged"],
+        &serde_json::json!(true),
+        "ranking state unchanged",
+    )?;
+    ensure_economy_degraded_code(simulation, "economy_metrics_empty")
 }
 
 #[test]
@@ -912,10 +1127,6 @@ fn economy_simulate_rejects_zero_budget() -> TestResult {
 
 #[test]
 fn economy_prune_plan_dry_run_degrades_until_db_backed_metrics_exist() -> TestResult {
-    // Asserts exit 6 (unsatisfied_degraded_mode), which requires a STORE
-    // that has no db-backed metrics yet. Since 91cf7bcbd an uninitialised
-    // directory answers 10 (WorkspaceStoreMissing) instead, so the degraded
-    // machinery this test exists to check was never reached.
     let (_tempdir, workspace) = initialized_workspace()?;
     let output = run_ee(&[
         "--workspace",
@@ -927,25 +1138,28 @@ fn economy_prune_plan_dry_run_degrades_until_db_backed_metrics_exist() -> TestRe
         "5",
         "--json",
     ])?;
-    ensure_equal(
-        &output.status.code(),
-        &Some(UNSATISFIED_DEGRADED_MODE_EXIT),
-        "exit code",
-    )?;
+    ensure_exit_code(&output, 0, "economy prune-plan on an empty store")?;
     ensure(stdout_is_json(&output), "stdout must be valid JSON")?;
     ensure(stdout_is_clean(&output), "stdout must be clean")?;
 
     let json = stdout_json(&output)?;
     ensure_equal(
         &json["schema"],
-        &serde_json::json!("ee.error.v2"),
+        &serde_json::json!("ee.response.v2"),
         "response schema",
     )?;
+    let plan = &json["data"]["prunePlan"];
     ensure_equal(
-        &json["error"]["code"],
-        &serde_json::json!("unsatisfied_degraded_mode"),
-        "degraded code",
-    )
+        &plan["status"],
+        &serde_json::json!("abstain"),
+        "plan status",
+    )?;
+    ensure_equal(
+        &plan["recommendations"],
+        &serde_json::json!([]),
+        "recommendations",
+    )?;
+    ensure_economy_degraded_code(plan, "economy_no_prune_candidates")
 }
 
 #[test]
@@ -1834,9 +2048,12 @@ fn release_brief_search_context_why_and_doctor_fix_plan_are_machine_clean() -> T
             .is_some_and(|pack_id| pack_id.starts_with("pack_")),
         "why latest pack selection must include a persisted pack id",
     )?;
+    // why redacts stored provenance URIs (ad157643a). The redactor reads
+    // `file://tests/...` as host `tests`, a UNC-style reference (1754c43a7),
+    // so the path is withheld and the line anchor survives.
     ensure_equal(
         &why_json["data"]["storage"]["provenanceUri"],
-        &serde_json::json!("file://tests/fixtures/eval/release_failure/source_memory.json#L1"),
+        &serde_json::json!("[REDACTED_PATH]#L1"),
         "why storage provenance",
     )?;
     ensure(
@@ -1985,14 +2202,33 @@ fn preflight_run_show_close_persists_guard_tripwire_lifecycle() -> TestResult {
         &serde_json::json!(true),
         "preflight run response success",
     )?;
+    // Command-risk memory is advisory only (AGENTS.md): stops_execution() is
+    // false even for a builtin Halt rule, so the match is High evidence, not
+    // Critical enforcement. The lib test
+    // preflight_run_guard_match_generates_evidence_tripwire pins the same.
     ensure_equal(
         &run_json["data"]["risk_level"],
-        &serde_json::json!("critical"),
+        &serde_json::json!("high"),
         "guard-backed run risk level",
     )?;
+    // `rm -rf /` matches two builtin rules: rm_rf_root and file_deletion, the
+    // RULE 1 matcher (3fd402e5d) that fires on any rm with a target. Both are
+    // advisory High at score 0.75, so generate_tripwires_from_sources breaks
+    // the tie on source_id and file_deletion sorts first. Look rm_rf_root up
+    // by source_id below rather than by position.
+    let expected_sources = serde_json::json!([
+        "preflight_guard:builtin:file_deletion",
+        "preflight_guard:builtin:rm_rf_root"
+    ]);
+    let source_ids = |tripwires: &serde_json::Value| -> serde_json::Value {
+        tripwires
+            .as_array()
+            .map(|items| items.iter().map(|item| item["source_id"].clone()).collect())
+            .unwrap_or_default()
+    };
     ensure_equal(
         &run_json["data"]["tripwires_set"],
-        &serde_json::json!(1),
+        &serde_json::json!(2),
         "guard-backed run tripwire count",
     )?;
     ensure_equal(
@@ -2001,19 +2237,23 @@ fn preflight_run_show_close_persists_guard_tripwire_lifecycle() -> TestResult {
         "guard-backed run must not report degraded mode",
     )?;
     ensure_equal(
-        &run_json["data"]["evidence_ids"][0],
-        &serde_json::json!("preflight_guard:builtin:rm_rf_root"),
-        "guard-backed run evidence id",
+        &run_json["data"]["evidence_ids"],
+        &expected_sources,
+        "guard-backed run evidence ids",
     )?;
     ensure_equal(
-        &run_json["data"]["tripwires"][0]["source_kind"],
+        &source_ids(&run_json["data"]["tripwires"]),
+        &expected_sources,
+        "guard-backed run tripwire provenance",
+    )?;
+    let rm_root_tripwire = tripwire_by_source(
+        &run_json["data"]["tripwires"],
+        "preflight_guard:builtin:rm_rf_root",
+    )?;
+    ensure_equal(
+        &rm_root_tripwire["source_kind"],
         &serde_json::json!("dependency_contract"),
         "guard-backed run tripwire source kind",
-    )?;
-    ensure_equal(
-        &run_json["data"]["tripwires"][0]["source_id"],
-        &serde_json::json!("preflight_guard:builtin:rm_rf_root"),
-        "guard-backed run tripwire provenance",
     )?;
     let run_id = run_json["data"]["run_id"]
         .as_str()
@@ -2022,19 +2262,21 @@ fn preflight_run_show_close_persists_guard_tripwire_lifecycle() -> TestResult {
         run_id.starts_with("pf_"),
         format!("preflight run_id should use pf_ prefix: {run_id}"),
     )?;
-    let expected_tripwire_provenance =
-        format!("preflight://{run_id}/tripwire-source/preflight_guard:builtin:rm_rf_root");
-    ensure(
-        run_json["data"]["tripwires"][0]["provenance"]
-            .as_array()
-            .is_some_and(|provenance| {
-                provenance.iter().any(|entry| {
-                    entry
-                        .as_str()
-                        .is_some_and(|value| value == expected_tripwire_provenance.as_str())
-                })
-            }),
-        "guard-backed run must expose dynamic tripwire provenance URI",
+    // build_generated_tripwire records three provenance facts, the format
+    // generate_tripwires_filters_orders_and_stabilizes_ids pins. An advisory
+    // guard match scores 0.75 (guard_rule_tripwire_source). This test used to
+    // expect a `preflight://{run_id}/tripwire-source/...` URI, which no
+    // version of the product has emitted: 281fcaacc added it with the test,
+    // unexecuted.
+    let expected_tripwire_provenance = serde_json::json!([
+        "source_kind=dependency_contract",
+        "source_id=preflight_guard:builtin:rm_rf_root",
+        "source_score=0.750"
+    ]);
+    ensure_equal(
+        &rm_root_tripwire["provenance"],
+        &expected_tripwire_provenance,
+        "guard-backed run tripwire provenance facts",
     )?;
 
     let store_path = Path::new(&workspace)
@@ -2062,8 +2304,8 @@ fn preflight_run_show_close_persists_guard_tripwire_lifecycle() -> TestResult {
         "preflight run store captures dynamic run id",
     )?;
     ensure_equal(
-        &store_json["runs"][0]["report"]["tripwires"][0]["source_id"],
-        &serde_json::json!("preflight_guard:builtin:rm_rf_root"),
+        &source_ids(&store_json["runs"][0]["report"]["tripwires"]),
+        &expected_sources,
         "preflight run store captures guard tripwire provenance",
     )?;
     ensure_equal(
@@ -2107,21 +2349,17 @@ fn preflight_run_show_close_persists_guard_tripwire_lifecycle() -> TestResult {
         "preflight show reads persisted run id",
     )?;
     ensure_equal(
-        &show_json["data"]["tripwires"][0]["source_id"],
-        &serde_json::json!("preflight_guard:builtin:rm_rf_root"),
+        &source_ids(&show_json["data"]["tripwires"]),
+        &expected_sources,
         "preflight show reads persisted tripwire provenance",
     )?;
-    ensure(
-        show_json["data"]["tripwires"][0]["provenance"]
-            .as_array()
-            .is_some_and(|provenance| {
-                provenance.iter().any(|entry| {
-                    entry
-                        .as_str()
-                        .is_some_and(|value| value == expected_tripwire_provenance.as_str())
-                })
-            }),
-        "preflight show reads persisted dynamic tripwire provenance URI",
+    ensure_equal(
+        &tripwire_by_source(
+            &show_json["data"]["tripwires"],
+            "preflight_guard:builtin:rm_rf_root",
+        )?["provenance"],
+        &expected_tripwire_provenance,
+        "preflight show reads persisted tripwire provenance facts",
     )?;
 
     let close = run_ee(&[
@@ -3286,13 +3524,15 @@ fn ee_impact_path_surface_returns_exact_anchor_hit_with_stable_json() -> TestRes
         "impact hit matchType",
     )?;
 
-    // Graph-neighbors tier degrades honestly (deferred to bd-1n0np.3.4).
+    // The graph-neighbors tier shipped with bd-1n0np.3.4. It gets
+    // `limit - exact hits`, here 0, and reports that before its feature gate,
+    // so the status is the same whether or not the graph feature is built.
     ensure_equal(
         &impact_json
             .pointer("/data/phases/graphNeighbors/status")
             .and_then(serde_json::Value::as_str),
-        &Some("not_available"),
-        "impact graphNeighbors honest degraded status",
+        &Some("skipped_limit_filled"),
+        "impact graphNeighbors status when exact anchors fill the limit",
     )?;
 
     // Determinism: a second identical query yields equal JSON once the

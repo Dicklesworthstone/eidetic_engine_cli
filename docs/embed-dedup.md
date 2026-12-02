@@ -153,6 +153,19 @@ Embed-dedup-specific fields should be emitted when available:
 `memory_id`, `candidate_memory_id`, `hamming_distance`, `cosine_similarity`,
 and `decision`.
 
+## Backup and restore
+
+A new backup records `dedup_indexed: true` on each previously fingerprinted
+memory whose body survives export unchanged. Verified restore regenerates the
+16-byte fingerprint from the disclosed body and checks it before publication.
+Historical revisions retain their fingerprints. Live candidate lookup still
+filters out tombstoned and superseded revisions.
+
+Sealed, metadata-only, and body-redacted records omit the marker. Entries from
+older archives with no marker and ordinary JSONL imports keep a null
+fingerprint. The receiving workspace's dedup setting continues to control
+candidate lookup on subsequent writes.
+
 ## Verification
 
 Current evidence is limited to build-independent static review,

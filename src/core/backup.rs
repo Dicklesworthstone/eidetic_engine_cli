@@ -38,6 +38,7 @@ use serde_json::{Value as JsonValue, json};
 
 use crate::config::{EnvVar, WORKSPACE_MARKER, read_env_var, read_env_var_os};
 use crate::core::degraded_aggregation::{DegradationAggregationInput, aggregate_degraded_entries};
+use crate::core::jsonl_import::recovery::BackupRecordsExpectation;
 use crate::core::jsonl_import::{
     IMPORT_ACTION, JsonlImportIssueSeverity, JsonlImportOptions, import_memory_id,
     import_verified_backup_jsonl_records,
@@ -47,17 +48,18 @@ use crate::db::shard::{
     resolve_shard_fanout_status, shard_fanout_enabled_from_env_value,
 };
 use crate::db::{
-    CreateGraphAlgorithmResultInput, CreateGraphAlgorithmWitnessInput, CreateGraphSnapshotInput,
-    CreateTaskEpisodeInput, CreateWorkspaceInput, DatabaseConfig, DbConnection, GraphSnapshotType,
-    MeshStorageStatus, StoredAgent, StoredAgentContextProfile, StoredArtifact, StoredArtifactLink,
-    StoredAuditEntry, StoredCausalEvidence, StoredCertificateRecord, StoredCurationCandidate,
-    StoredCurationTtlPolicy, StoredEpisodeAction, StoredErrorFingerprint, StoredErrorRepairLink,
-    StoredEvidenceSpan, StoredFeedbackEvent, StoredFeedbackQuarantine, StoredGraphAlgorithmResult,
-    StoredGraphAlgorithmWitness, StoredGraphSnapshot, StoredImportLedger, StoredJournalEntry,
-    StoredLearningObservation, StoredMaintenanceHistory, StoredMemory, StoredMemoryLink,
-    StoredOutcomeEvidence, StoredPackHistory, StoredProceduralRule, StoredProcedure,
-    StoredProcedureEvent, StoredRationaleTrace, StoredRationaleTraceLink, StoredRchVerifyRun,
-    StoredRecorderEvent, StoredRecorderRun, StoredSearchIndexJob, StoredSession, StoredTaskEpisode,
+    CASS_BACKUP_CHUNK_ROWS, CreateGraphAlgorithmResultInput, CreateGraphAlgorithmWitnessInput,
+    CreateGraphSnapshotInput, CreateTaskEpisodeInput, CreateWorkspaceInput, DatabaseConfig,
+    DbConnection, GraphSnapshotType, MeshStorageStatus, StoredAgent, StoredAgentContextProfile,
+    StoredArtifact, StoredArtifactLink, StoredAuditEntry, StoredCausalEvidence,
+    StoredCertificateRecord, StoredCurationCandidate, StoredCurationTtlPolicy, StoredEpisodeAction,
+    StoredErrorFingerprint, StoredErrorRepairLink, StoredEvidenceSpan, StoredFeedbackEvent,
+    StoredFeedbackQuarantine, StoredGraphAlgorithmResult, StoredGraphAlgorithmWitness,
+    StoredGraphSnapshot, StoredImportLedger, StoredJournalEntry, StoredLearningObservation,
+    StoredMaintenanceHistory, StoredMemory, StoredMemoryLink, StoredOutcomeEvidence,
+    StoredPackHistory, StoredProceduralRule, StoredProcedure, StoredProcedureEvent,
+    StoredRationaleTrace, StoredRationaleTraceLink, StoredRchVerifyRun, StoredRecorderEvent,
+    StoredRecorderLink, StoredRecorderRun, StoredSearchIndexJob, StoredSession, StoredTaskEpisode,
     StoredTrustQuarantine, audit_actions,
 };
 use crate::models::{
@@ -65,9 +67,9 @@ use crate::models::{
     BACKUP_MANIFEST_SCHEMA_V1, BACKUP_MANIFEST_SCHEMA_V2, BACKUP_RESTORE_SCHEMA_V1,
     BACKUP_VERIFY_SCHEMA_V1, BackupId, CreateMemorySentinelSpecInput, DomainError,
     ExportAuditRecord, ExportFooter, ExportHeader, ExportLinkRecord, ExportMemoryRecord,
-    ExportScope, ExportTagRecord, ExportWorkspaceRecord, ImportSource, MemorySeal,
-    MemorySentinelSpec, RedactionLevel, StoredMemorySentinelSpec, TrustLevel,
-    jsonl::ExportRecordBuildError,
+    ExportScope, ExportTagRecord, ExportWorkspaceRecord, ImportSource, MemoryAnchorFreshnessState,
+    MemoryAnchorSource, MemorySeal, MemorySentinelSpec, RedactionLevel, StoredMemoryAnchor,
+    StoredMemorySentinelSpec, TrustLevel, jsonl::ExportRecordBuildError,
 };
 use crate::output::jsonl_export::{
     ExportStats, JsonlExporter, redact_content, redact_memory_record, redact_provenance_uri,
@@ -85,7 +87,6 @@ const RECORDS_FILE: &str = "records.jsonl";
 const MANIFEST_FILE: &str = "manifest.json";
 const INIT_AND_MIGRATE_REPAIR_COMMAND: &str =
     "ee init --workspace . && ee migrate run --workspace . --json";
-const CASS_BACKUP_CHUNK_ROWS: usize = 128;
 const WORK_HISTORY_CHUNK_ROWS: usize = 128;
 const LEARNING_HISTORY_SCHEMA: &str = "ee.backup.learning_history.v2";
 const PACK_HISTORY_SCHEMA: &str = "ee.backup.pack_history.v1";
@@ -97,7 +98,13 @@ const RECORDED_HISTORY_SCHEMA: &str = "ee.backup.recorded_history.v1";
 const ERROR_RECALL_SCHEMA: &str = "ee.backup.error_recall.v1";
 const ARTIFACT_REGISTRY_SCHEMA: &str = "ee.backup.artifact_registry.v1";
 const REASONING_HISTORY_SCHEMA: &str = "ee.backup.reasoning_history.v1";
-const TRUST_HISTORY_SCHEMA: &str = "ee.backup.trust_history.v1";
+const TRUST_HISTORY_SCHEMA: &str = "ee.backup.trust_history.v3";
+const TRUST_HISTORY_SCHEMA_V2: &str = "ee.backup.trust_history.v2";
+const TRUST_HISTORY_SCHEMA_V1: &str = "ee.backup.trust_history.v1";
+pub const BACKUP_MEMORY_PROVENANCE_UNAVAILABLE_CODE: &str = "backup_memory_provenance_unavailable";
+pub const BACKUP_CODE_ANCHOR_FRESHNESS_UNAVAILABLE_CODE: &str =
+    "backup_code_anchor_freshness_unavailable";
+const BACKUP_RULE_REDACTION_REVIEW_REQUIRED_CODE: &str = "backup_rule_redaction_review_required";
 const MAINTENANCE_HISTORY_SCHEMA: &str = "ee.backup.maintenance_history.v1";
 const AUDIT_HISTORY_SCHEMA: &str = "ee.backup.audit_history.v1";
 const WORKSPACE_METADATA_SCHEMA: &str = "ee.backup.workspace.v1";
@@ -522,7 +529,7 @@ impl BackupMeshSummary {
                 "cachedBodies": "metadata_only_revalidate_after_restore",
             },
             "nextAction": if self.included {
-                "run ee mesh doctor --workspace <side-path> --json and re-pair peers before enabling mesh sync"
+                "run ee mesh status --workspace <side-path> --json and re-pair peers before enabling mesh sync"
             } else {
                 "none"
             },
@@ -978,6 +985,9 @@ impl BackupRestoreReport {
             self.restored_recorded_history.events,
             self.restored_recorded_history.verification
         ) + &format!(
+            "  restored recorder links: {}\n",
+            self.restored_recorded_history.links
+        ) + &format!(
             "  restored error fingerprints/repair links: {}/{}\n",
             self.restored_error_recall.fingerprints, self.restored_error_recall.links
         ) + &format!(
@@ -1244,6 +1254,7 @@ struct BackupExportData {
     workspace: ExportWorkspaceRecord,
     workspace_row: crate::db::StoredWorkspace,
     memories: Vec<StoredMemory>,
+    dedup_indexed: BTreeSet<String>,
     typed_fields_by_memory: BTreeMap<String, JsonValue>,
     code_anchors_by_memory: BTreeMap<String, Vec<crate::models::jsonl::ExportCodeAnchorRecord>>,
     logical_ids_by_memory: BTreeMap<String, String>,
@@ -1348,37 +1359,49 @@ struct BackupCassSessionRecord {
 }
 
 impl BackupCassSessionRecord {
+    fn restored_source_hashes(session: &StoredSession) -> Option<(String, Option<String>)> {
+        // Only side-path recovery replaces the native locator and removes the
+        // source path. Ordinary connector metadata is opaque, even if it uses
+        // the same schema name as an EE recovery record.
+        if session.source_path.is_some()
+            || session.cass_session_id != portable_cass_session_id(&session.id)
+        {
+            return None;
+        }
+        let metadata: JsonValue = serde_json::from_str(session.metadata_json.as_deref()?).ok()?;
+        if metadata["schema"].as_str() != Some(CASS_SESSION_RESTORE_METADATA_SCHEMA_V1)
+            || metadata["sourceLocatorPolicy"].as_str() != Some("omitted_host_local")
+        {
+            return None;
+        }
+        let locator = metadata["sourceLocatorHash"].as_str()?;
+        if !crate::db::is_canonical_blake3_hash(locator) {
+            return None;
+        }
+        let source_metadata = match metadata.get("sourceMetadataHash") {
+            None | Some(JsonValue::Null) => None,
+            Some(value) => {
+                let hash = value.as_str()?;
+                if !crate::db::is_canonical_blake3_hash(hash) {
+                    return None;
+                }
+                Some(hash.to_owned())
+            }
+        };
+        Some((locator.to_owned(), source_metadata))
+    }
+
     fn from_stored(session: &StoredSession) -> Self {
-        let restored_metadata = session
-            .metadata_json
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<JsonValue>(raw).ok())
-            .filter(|metadata| {
-                metadata.get("schema").and_then(JsonValue::as_str)
-                    == Some(CASS_SESSION_RESTORE_METADATA_SCHEMA_V1)
+        let (source_locator_hash, source_metadata_hash) = Self::restored_source_hashes(session)
+            .unwrap_or_else(|| {
+                (
+                    hash_bytes(session.cass_session_id.as_bytes()),
+                    session
+                        .metadata_json
+                        .as_deref()
+                        .map(|s| hash_bytes(s.as_bytes())),
+                )
             });
-        let source_locator_hash = restored_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.get("sourceLocatorHash"))
-            .and_then(JsonValue::as_str)
-            .map_or_else(
-                || hash_bytes(session.cass_session_id.as_bytes()),
-                str::to_owned,
-            );
-        let source_metadata_hash = restored_metadata.as_ref().map_or_else(
-            || {
-                session
-                    .metadata_json
-                    .as_deref()
-                    .map(|metadata| hash_bytes(metadata.as_bytes()))
-            },
-            |metadata| {
-                metadata
-                    .get("sourceMetadataHash")
-                    .and_then(JsonValue::as_str)
-                    .map(str::to_owned)
-            },
-        );
         Self {
             id: session.id.clone(),
             workspace_id: session.workspace_id.clone(),
@@ -1521,8 +1544,20 @@ impl BackupCassEvidenceRecord {
         }
     }
 
-    fn redact_for_export(&mut self, level: RedactionLevel, provenance_admitted: bool) {
-        evidence_export::redact_evidence(self, level, provenance_admitted);
+    fn for_export(
+        span: &StoredEvidenceSpan,
+        workspace_id: &str,
+        session: Option<&StoredSession>,
+        level: RedactionLevel,
+    ) -> Self {
+        let mut record = Self::from_stored(span);
+        if level != RedactionLevel::None {
+            let admitted = session.is_some_and(|session| {
+                span.is_derivation_admitted_for_session(workspace_id, session)
+            });
+            evidence_export::redact_evidence(&mut record, level, admitted);
+        }
+        record
     }
 }
 
@@ -1717,6 +1752,10 @@ struct BackupRecordedHistory {
     chunk_count: usize,
     runs: Vec<StoredRecorderRun>,
     events: Vec<StoredRecorderEvent>,
+    // Omit the additive field when empty so existing authenticated v1 chunks
+    // retain their exact canonical bytes when decoded and verified.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    links: Vec<StoredRecorderLink>,
     verification: Vec<BackupVerificationRun>,
     authentication: Option<AuthenticatedHeader>,
 }
@@ -1734,6 +1773,7 @@ struct BackupVerificationRun {
 pub struct BackupRecordedHistoryCounts {
     pub runs: u32,
     pub events: u32,
+    pub links: u32,
     pub verification: u32,
 }
 
@@ -1804,7 +1844,91 @@ struct BackupTrustHistory {
     quarantines: Vec<StoredTrustQuarantine>,
     certificates: Vec<StoredCertificateRecord>,
     agents: Vec<StoredAgent>,
+    // Absent fields must stay absent when reconstructing old MAC inputs.
+    // V2/v3 carry memory provenance; only v3 carries explicit anchor history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    memory_provenance: Option<Vec<BackupMemoryProvenance>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code_anchor_states: Option<Vec<BackupCodeAnchorState>>,
     authentication: Option<AuthenticatedHeader>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupMemoryProvenance {
+    memory_id: String,
+    provenance_chain_hash: Option<String>,
+    provenance_chain_hash_version: String,
+    provenance_verification_status: String,
+    provenance_verified_at: Option<String>,
+    provenance_verification_note: Option<String>,
+}
+
+impl From<&StoredMemory> for BackupMemoryProvenance {
+    fn from(memory: &StoredMemory) -> Self {
+        Self {
+            memory_id: memory.id.clone(),
+            provenance_chain_hash: memory.provenance_chain_hash.clone(),
+            provenance_chain_hash_version: memory.provenance_chain_hash_version.clone(),
+            provenance_verification_status: memory.provenance_verification_status.clone(),
+            provenance_verified_at: memory.provenance_verified_at.clone(),
+            provenance_verification_note: memory.provenance_verification_note.clone(),
+        }
+    }
+}
+
+type BackupCodeAnchorKey = (String, String, String);
+
+/// Only explicit code locators admitted by the primary records are covered.
+/// Extracted non-code anchors remain derived. Missing canonical state is
+/// represented explicitly, never taken from the source reader's defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupCodeAnchorState {
+    memory_id: String,
+    anchor_kind: String,
+    anchor_value_hash: String,
+    state: Option<BackupCodeAnchorSnapshot>,
+}
+
+impl BackupCodeAnchorState {
+    fn key(&self) -> BackupCodeAnchorKey {
+        (
+            self.memory_id.clone(),
+            self.anchor_kind.clone(),
+            self.anchor_value_hash.clone(),
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupCodeAnchorSnapshot {
+    redacted_anchor_value: String,
+    confidence: f32,
+    source: String,
+    provenance: String,
+    captured_span_hash: String,
+    freshness_state: String,
+    generation: i64,
+    created_at: String,
+    updated_at: String,
+}
+
+impl From<&StoredMemoryAnchor> for BackupCodeAnchorSnapshot {
+    fn from(anchor: &StoredMemoryAnchor) -> Self {
+        Self {
+            redacted_anchor_value: anchor.redacted_anchor_value.clone(),
+            confidence: anchor.confidence,
+            source: anchor.source.as_str().to_owned(),
+            provenance: anchor.provenance.clone(),
+            captured_span_hash: anchor.captured_span_hash.clone(),
+            freshness_state: anchor.freshness_state.as_str().to_owned(),
+            generation: anchor.generation,
+            created_at: anchor.created_at.clone(),
+            updated_at: anchor.updated_at.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -1941,18 +2065,27 @@ fn portable_cass_session_id(session_id: &str) -> String {
 }
 
 fn backup_table_policy(table: &str) -> BackupTablePolicy {
-    if legacy_migration_table(table) {
-        return BackupTablePolicy::new(
-            "maintain",
-            "intentionally_ephemeral",
-            "legacy_debris_not_replayed",
-        );
-    }
     if let Some(policy) = recovery::required_table_policy(table) {
         return policy;
     }
 
     match table {
+        // Historical inventory labels are part of the archive format. Only
+        // these migration-owned tables survive a successful migration with
+        // that disposition. A version in a name says nothing about ownership.
+        "audit_log_v038"
+        | "curation_candidates_v029"
+        | "curation_candidates_v033"
+        | "curation_candidates_v059"
+        | "curation_candidates_v060"
+        | "feedback_events_v037"
+        | "feedback_quarantine_v037"
+        | "graph_snapshots_v044"
+        | "memory_timestamp_spelling_repair_v124" => BackupTablePolicy::new(
+            "maintain",
+            "intentionally_ephemeral",
+            "legacy_debris_not_replayed",
+        ),
         "graph_snapshots" | "graph_algorithm_witnesses" | "graph_algorithm_results" => {
             BackupTablePolicy::new(
                 "retrieve",
@@ -1974,7 +2107,14 @@ fn backup_table_policy(table: &str) -> BackupTablePolicy {
         "model_registry" | "agent_installations" | "agent_history_sources" => {
             BackupTablePolicy::new("maintain", "derived_rebuildable", "rediscover_on_restore")
         }
-        "memory_anchors" | "memory_sentinel_results" => {
+        // Explicit code-anchor decisions travel in authenticated trust history;
+        // the remaining extracted anchors can be rebuilt from primary content.
+        "memory_anchors" => BackupTablePolicy::new(
+            "maintain",
+            "mixed_canonical_and_derived",
+            "explicit_code_trust_history_and_rebuild",
+        ),
+        "memory_sentinel_results" => {
             BackupTablePolicy::new("maintain", "derived_rebuildable", "rebuild_on_restore")
         }
 
@@ -2022,17 +2162,6 @@ fn backup_table_policy(table: &str) -> BackupTablePolicy {
         }
         _ => BackupTablePolicy::new("maintain", "unclassified", "unclassified"),
     }
-}
-
-fn legacy_migration_table(table: &str) -> bool {
-    let suffix_version = table.rsplit_once("_v").is_some_and(|(_, version)| {
-        !version.is_empty() && version.chars().all(|c| c.is_ascii_digit())
-    });
-    let prefix_version = table.strip_prefix('v').is_some_and(|rest| {
-        let digit_count = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-        digit_count > 0 && rest.as_bytes().get(digit_count) == Some(&b'_')
-    });
-    suffix_version || prefix_version
 }
 
 fn build_recovery_inventory(
@@ -2133,144 +2262,107 @@ fn recovery_inventory_degradations(inventory: &BackupRecoveryInventory) -> Vec<B
     degraded
 }
 
-fn reconcile_derived_recovery_inventory(
-    inventory: &mut BackupRecoveryInventory,
-    derived: &[BackupDerivedPayload],
-) {
-    let captured_task_episode_count = derived
-        .iter()
-        .filter(|asset| {
-            asset.report.kind == "lab_episode"
-                && asset.report.path.starts_with("derived/lab/episodes/")
-        })
-        .count() as u64;
-    let captured_session_count =
-        captured_derived_record_count(derived, "cass_sessions", "sessions");
-    let captured_evidence_count =
-        captured_derived_record_count(derived, "cass_evidence_spans", "evidenceSpans");
+// JSON pointers are relative to a single serialized asset. Several durable
+// tables share a carrier, so read all of its counts from the same parse.
+fn derived_array_fields(kind: &str) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        "cass_sessions" => &[("sessions", "/sessions")],
+        "cass_evidence_spans" => &[("evidence_spans", "/evidenceSpans")],
+        "audit_history" => &[("audit_log", "/rows")],
+        "maintenance_history" => &[
+            ("debt_snapshots", "/rows/debtSnapshots"),
+            ("memory_sentinel_specs", "/rows/sentinelSpecs"),
+            ("reflection_request_ledger", "/rows/reflectionRequests"),
+            ("situation_records", "/rows/situations"),
+            ("tripwires", "/rows/tripwires"),
+            ("tripwire_check_events", "/rows/tripwireChecks"),
+            ("plan_recipes", "/rows/recipes"),
+        ],
+        "trust_history" => &[
+            ("memory_seals", "/seals"),
+            ("trust_quarantine", "/quarantines"),
+            ("certificates", "/certificates"),
+            ("agents", "/agents"),
+        ],
+        "reasoning_history" => &[
+            ("rationale_traces", "/traces"),
+            ("rationale_trace_links", "/links"),
+            ("causal_evidence", "/causalEvidence"),
+        ],
+        "artifact_registry" => &[("artifacts", "/artifacts"), ("artifact_links", "/links")],
+        "error_recall" => &[
+            ("error_fingerprints", "/fingerprints"),
+            ("error_repair_links", "/links"),
+        ],
+        "recorded_history" => &[
+            ("recorder_runs", "/runs"),
+            ("recorder_events", "/events"),
+            ("recorder_links", "/links"),
+            ("rch_verify_runs", "/verification"),
+        ],
+        "learning_signals" => &[
+            ("learning_observations", "/observations"),
+            ("feedback_quarantine", "/quarantine"),
+            ("outcome_evidence_rows", "/outcomes"),
+        ],
+        "procedure_history" => &[
+            ("procedures", "/procedures"),
+            ("procedure_events", "/events"),
+        ],
+        "import_history" => &[("import_ledger", "/imports")],
+        "curation_history" => &[
+            ("curation_candidates", "/candidates"),
+            ("curation_ttl_policies", "/policies"),
+        ],
+        "work_history" => &[
+            ("journal_entries", "/journalEntries"),
+            ("search_index_jobs", "/searchIndexJobs"),
+        ],
+        "learning_history" => &[
+            ("procedural_rules", "/rules"),
+            ("rule_source_memories", "/sources"),
+            ("rule_tags", "/tags"),
+            ("feedback_events", "/feedback"),
+            ("agent_context_profiles", "/agentProfiles"),
+        ],
+        _ => &[],
+    }
+}
+
+fn captured_derived_counts(derived: &[BackupDerivedPayload]) -> BTreeMap<&'static str, u64> {
+    let mut counts = BTreeMap::<&str, u64>::new();
     let mut pack_counts = BackupPackHistoryCounts::default();
-    for asset in derived
-        .iter()
-        .filter(|asset| asset.report.kind == "pack_history")
-    {
-        if let Ok(chunk) = serde_json::from_slice::<BackupPackHistory>(&asset.bytes) {
-            pack_counts.include(&chunk.history);
+    let mut episodes = 0_u64;
+    for asset in derived {
+        match asset.report.kind.as_str() {
+            "lab_episode" => {
+                if asset.report.path.starts_with("derived/lab/episodes/") {
+                    episodes += 1;
+                }
+            }
+            "pack_history" => {
+                if let Ok(chunk) = serde_json::from_slice::<BackupPackHistory>(&asset.bytes) {
+                    pack_counts.include(&chunk.history);
+                }
+            }
+            kind => {
+                let fields = derived_array_fields(kind);
+                if fields.is_empty() {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<JsonValue>(&asset.bytes) else {
+                    continue;
+                };
+                for &(table, pointer) in fields {
+                    if let Some(records) = value.pointer(pointer).and_then(JsonValue::as_array) {
+                        let count = counts.entry(table).or_default();
+                        *count = count.saturating_add(records.len() as u64);
+                    }
+                }
+            }
         }
     }
-
-    for (table, captured_count) in [
-        (
-            "audit_log",
-            captured_derived_record_count(derived, "audit_history", "rows"),
-        ),
-        (
-            "debt_snapshots",
-            captured_derived_record_count(derived, "maintenance_history", "rows.debtSnapshots"),
-        ),
-        (
-            "memory_sentinel_specs",
-            captured_derived_record_count(derived, "maintenance_history", "rows.sentinelSpecs"),
-        ),
-        (
-            "reflection_request_ledger",
-            captured_derived_record_count(
-                derived,
-                "maintenance_history",
-                "rows.reflectionRequests",
-            ),
-        ),
-        (
-            "situation_records",
-            captured_derived_record_count(derived, "maintenance_history", "rows.situations"),
-        ),
-        (
-            "tripwires",
-            captured_derived_record_count(derived, "maintenance_history", "rows.tripwires"),
-        ),
-        (
-            "tripwire_check_events",
-            captured_derived_record_count(derived, "maintenance_history", "rows.tripwireChecks"),
-        ),
-        (
-            "plan_recipes",
-            captured_derived_record_count(derived, "maintenance_history", "rows.recipes"),
-        ),
-        (
-            "memory_seals",
-            captured_derived_record_count(derived, "trust_history", "seals"),
-        ),
-        (
-            "trust_quarantine",
-            captured_derived_record_count(derived, "trust_history", "quarantines"),
-        ),
-        (
-            "certificates",
-            captured_derived_record_count(derived, "trust_history", "certificates"),
-        ),
-        (
-            "agents",
-            captured_derived_record_count(derived, "trust_history", "agents"),
-        ),
-        (
-            "rationale_traces",
-            captured_derived_record_count(derived, "reasoning_history", "traces"),
-        ),
-        (
-            "rationale_trace_links",
-            captured_derived_record_count(derived, "reasoning_history", "links"),
-        ),
-        (
-            "causal_evidence",
-            captured_derived_record_count(derived, "reasoning_history", "causalEvidence"),
-        ),
-        (
-            "artifacts",
-            captured_derived_record_count(derived, "artifact_registry", "artifacts"),
-        ),
-        (
-            "artifact_links",
-            captured_derived_record_count(derived, "artifact_registry", "links"),
-        ),
-        (
-            "error_fingerprints",
-            captured_derived_record_count(derived, "error_recall", "fingerprints"),
-        ),
-        (
-            "error_repair_links",
-            captured_derived_record_count(derived, "error_recall", "links"),
-        ),
-        (
-            "recorder_runs",
-            captured_derived_record_count(derived, "recorded_history", "runs"),
-        ),
-        (
-            "recorder_events",
-            captured_derived_record_count(derived, "recorded_history", "events"),
-        ),
-        (
-            "rch_verify_runs",
-            captured_derived_record_count(derived, "recorded_history", "verification"),
-        ),
-        (
-            "learning_observations",
-            captured_derived_record_count(derived, "learning_signals", "observations"),
-        ),
-        (
-            "feedback_quarantine",
-            captured_derived_record_count(derived, "learning_signals", "quarantine"),
-        ),
-        (
-            "outcome_evidence_rows",
-            captured_derived_record_count(derived, "learning_signals", "outcomes"),
-        ),
-        (
-            "procedures",
-            captured_derived_record_count(derived, "procedure_history", "procedures"),
-        ),
-        (
-            "procedure_events",
-            captured_derived_record_count(derived, "procedure_history", "events"),
-        ),
+    counts.extend([
         ("pack_records", pack_counts.records),
         ("pack_items", pack_counts.items),
         ("pack_evidence_items", pack_counts.evidence_items),
@@ -2278,56 +2370,23 @@ fn reconcile_derived_recovery_inventory(
         ("pack_omissions", pack_counts.omissions),
         ("pack_candidate_impressions", pack_counts.impressions),
         ("pack_baselines", pack_counts.baselines),
-        ("task_episodes", captured_task_episode_count),
-        ("sessions", captured_session_count),
-        ("evidence_spans", captured_evidence_count),
-        (
-            "import_ledger",
-            captured_derived_record_count(derived, "import_history", "imports"),
-        ),
-        (
-            "curation_candidates",
-            captured_derived_record_count(derived, "curation_history", "candidates"),
-        ),
-        (
-            "curation_ttl_policies",
-            captured_derived_record_count(derived, "curation_history", "policies"),
-        ),
-        (
-            "journal_entries",
-            captured_derived_record_count(derived, "work_history", "journalEntries"),
-        ),
-        (
-            "search_index_jobs",
-            captured_derived_record_count(derived, "work_history", "searchIndexJobs"),
-        ),
-        (
-            "procedural_rules",
-            captured_derived_record_count(derived, "learning_history", "rules"),
-        ),
-        (
-            "rule_source_memories",
-            captured_derived_record_count(derived, "learning_history", "sources"),
-        ),
-        (
-            "rule_tags",
-            captured_derived_record_count(derived, "learning_history", "tags"),
-        ),
-        (
-            "feedback_events",
-            captured_derived_record_count(derived, "learning_history", "feedback"),
-        ),
-        (
-            "agent_context_profiles",
-            captured_derived_record_count(derived, "learning_history", "agentProfiles"),
-        ),
-    ] {
-        if let Some(entry) = inventory
-            .entries
-            .iter_mut()
-            .find(|entry| entry.table == table)
-        {
-            entry.snapshot_covered = captured_count == entry.row_count;
+        ("task_episodes", episodes),
+    ]);
+    counts
+}
+
+fn reconcile_derived_recovery_inventory(
+    inventory: &mut BackupRecoveryInventory,
+    derived: &[BackupDerivedPayload],
+) {
+    let counts = captured_derived_counts(derived);
+    for entry in &mut inventory.entries {
+        if entry.coverage == "derived_artifact_restore" {
+            let captured = counts
+                .get(entry.table.as_str())
+                .copied()
+                .unwrap_or_default();
+            entry.snapshot_covered = captured == entry.row_count;
         }
     }
 
@@ -2349,25 +2408,6 @@ fn reconcile_derived_recovery_inventory(
         inventory.uncovered_required_table_count == 0 && inventory.unclassified_table_count == 0;
     inventory.snapshot_coverage_complete =
         inventory.entries.iter().all(|entry| entry.snapshot_covered);
-}
-
-fn captured_derived_record_count(
-    derived: &[BackupDerivedPayload],
-    kind: &str,
-    records_field: &str,
-) -> u64 {
-    derived
-        .iter()
-        .filter(|asset| asset.report.kind == kind)
-        .filter_map(|asset| serde_json::from_slice::<JsonValue>(&asset.bytes).ok())
-        .filter_map(|value| {
-            records_field
-                .split('.')
-                .try_fold(&value, |node, key| node.get(key))
-                .and_then(JsonValue::as_array)
-                .map(|records| u64::try_from(records.len()).unwrap_or(u64::MAX))
-        })
-        .fold(0u64, u64::saturating_add)
 }
 
 /// Create a verified backup directory with redacted JSONL records and a manifest.
@@ -2402,6 +2442,7 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
     let created_at = Utc::now().to_rfc3339();
     let mut degraded = backup_degradations(
         &workspace_path,
+        &database_path,
         options.include_derived,
         options.include_graph_cache,
     );
@@ -2468,7 +2509,7 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
                 &memory_ids,
                 &mut payloads,
             )?;
-            collect_learning_history_payloads(
+            let rules_requiring_review = collect_learning_history_payloads(
                 &connection,
                 workspace_id,
                 &backup_id,
@@ -2477,6 +2518,15 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
                 &memory_ids,
                 &mut payloads,
             )?;
+            if rules_requiring_review > 0 {
+                degraded.push(BackupDegradation::warning(
+                    BACKUP_RULE_REDACTION_REVIEW_REQUIRED_CODE,
+                    format!(
+                        "export redaction changed {rules_requiring_review} active native rules; recovered rules require fresh review as unprotected drafts without prior positive validation authority"
+                    ),
+                    "Review changed rules with ee rule list --workspace <side-path> --maturity draft --json before proposing validation; for a private source-faithful recovery copy, run ee backup create --workspace . --redaction none --json.",
+                ));
+            }
             collect_procedure_history_payloads(
                 &connection,
                 workspace_id,
@@ -2533,7 +2583,7 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
             )?;
             collect_trust_history_payloads(
                 &connection,
-                workspace_id,
+                &export_data,
                 &backup_id,
                 &created_at,
                 options.redaction_level,
@@ -2599,6 +2649,24 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
     // A dry-run must not initialize the key store merely to preview an
     // artifact, so it only opens an already-existing root.
     let store_auth = load_store_auth_for_backup(&workspace_path, options.dry_run, &mut degraded);
+    if !options.dry_run && store_auth.is_none() {
+        // Preserve the emergency memory-only export when keys are damaged.
+        // Never publish an unauthenticated provenance carrier: it could make
+        // an ordinary import appear to have retained source-store authority.
+        // The existing auth-unavailable degradation marks this export partial.
+        // Actual trust decisions still require keys and are refused below.
+        derived_payloads.retain(|payload| {
+            payload.report.kind != "trust_history"
+                || !serde_json::from_slice::<BackupTrustHistory>(&payload.bytes).is_ok_and(
+                    |chunk| {
+                        chunk.seals.is_empty()
+                            && chunk.quarantines.is_empty()
+                            && chunk.certificates.is_empty()
+                            && chunk.agents.is_empty()
+                    },
+                )
+        });
+    }
     if !options.dry_run
         && store_auth.is_none()
         && derived_payloads.iter().any(|p| {
@@ -2667,13 +2735,17 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
         required: true,
     };
 
+    // Restore requires both a supported schema and complete row coverage.
+    // An unknown empty table has no missing rows but still fails admission.
+    let complete_recovery = recovery_inventory.schema_coverage_complete
+        && recovery_inventory.snapshot_coverage_complete;
     let mut report = BackupCreateReport {
         schema: BACKUP_CREATE_SCHEMA_V1,
         backup_id: backup_id.clone(),
         label: normalized_label(options.label.as_deref()),
         status: if options.dry_run {
             "dry_run".to_owned()
-        } else if recovery_inventory.snapshot_coverage_complete && store_auth.is_some() {
+        } else if complete_recovery && store_auth.is_some() {
             "completed".to_owned()
         } else {
             "partial".to_owned()
@@ -2697,7 +2769,7 @@ pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport
         link_count: stats.link_count,
         tag_count: stats.tag_count,
         audit_count: stats.audit_count,
-        verification_status: if !recovery_inventory.snapshot_coverage_complete {
+        verification_status: if !complete_recovery {
             "incomplete_source_coverage".to_owned()
         } else if options.dry_run {
             "not_checked".to_owned()
@@ -3236,6 +3308,7 @@ pub fn verify_backup(options: &BackupVerifyOptions) -> Result<BackupVerifyReport
         manifest_bytes.len() as u64,
         &inspect,
     )
+    .map(|(report, _)| report)
 }
 
 fn read_backup_workspace_metadata(
@@ -3303,11 +3376,15 @@ fn verify_backup_manifest(
     manifest: &JsonValue,
     manifest_size: u64,
     inspect: &BackupInspectReport,
-) -> Result<BackupVerifyReport, DomainError> {
+) -> Result<(BackupVerifyReport, Option<VerifiedMemoryRecords>), DomainError> {
     let mut issues = inspect.issues.clone();
-    if let Err(issue) = verify_backup_manifest_authentication(workspace_path, manifest) {
-        issues.push(issue);
-    }
+    let source_auth = match verify_backup_manifest_authentication(workspace_path, manifest) {
+        Ok(root) => Some(root),
+        Err(issue) => {
+            issues.push(issue);
+            None
+        }
+    };
     if let Err(error) = read_backup_workspace_metadata(manifest) {
         issues.push(BackupVerificationIssue::error(
             "manifest_workspace_invalid",
@@ -3404,17 +3481,20 @@ fn verify_backup_manifest(
     // In particular, an unreadable artifact must not mask the authentication
     // failure, and malformed producer output must fail before restore writes.
     if issues.iter().any(backup_verification_issue_is_blocking) {
-        return Ok(BackupVerifyReport {
-            schema: BACKUP_VERIFY_SCHEMA_V1,
-            backup_id: inspect.backup_id.clone(),
-            status: "failed".to_owned(),
-            backup_path: inspect.backup_path.clone(),
-            manifest_path: inspect.manifest_path.clone(),
-            manifest_hash: inspect.manifest_hash.clone(),
-            checked_artifacts: Vec::new(),
-            checked_derived: Vec::new(),
-            issues,
-        });
+        return Ok((
+            BackupVerifyReport {
+                schema: BACKUP_VERIFY_SCHEMA_V1,
+                backup_id: inspect.backup_id.clone(),
+                status: "failed".to_owned(),
+                backup_path: inspect.backup_path.clone(),
+                manifest_path: inspect.manifest_path.clone(),
+                manifest_hash: inspect.manifest_hash.clone(),
+                checked_artifacts: Vec::new(),
+                checked_derived: Vec::new(),
+                issues,
+            },
+            None,
+        ));
     }
     let mut checked_artifacts = Vec::new();
     let mut checked_derived = Vec::new();
@@ -3617,6 +3697,18 @@ fn verify_backup_manifest(
             ));
         }
     }
+    let mut verified_records = None;
+    if !issues.iter().any(backup_verification_issue_is_blocking)
+        && let Some(source_auth) = source_auth.as_ref()
+    {
+        match verify_backup_memory_provenance(backup_path, inspect, source_auth) {
+            Ok(records) => verified_records = records,
+            Err(error) => issues.push(BackupVerificationIssue::error(
+                "trust_history_invalid",
+                error.message(),
+            )),
+        }
+    }
     let status = if issues.iter().any(backup_verification_issue_is_blocking) {
         "failed"
     } else if issues.is_empty() {
@@ -3624,17 +3716,20 @@ fn verify_backup_manifest(
     } else {
         "degraded"
     };
-    Ok(BackupVerifyReport {
-        schema: BACKUP_VERIFY_SCHEMA_V1,
-        backup_id: inspect.backup_id.clone(),
-        status: status.to_owned(),
-        backup_path: inspect.backup_path.clone(),
-        manifest_path: inspect.manifest_path.clone(),
-        manifest_hash: inspect.manifest_hash.clone(),
-        checked_artifacts,
-        checked_derived,
-        issues,
-    })
+    Ok((
+        BackupVerifyReport {
+            schema: BACKUP_VERIFY_SCHEMA_V1,
+            backup_id: inspect.backup_id.clone(),
+            status: status.to_owned(),
+            backup_path: inspect.backup_path.clone(),
+            manifest_path: inspect.manifest_path.clone(),
+            manifest_hash: inspect.manifest_hash.clone(),
+            checked_artifacts,
+            checked_derived,
+            issues,
+        },
+        verified_records,
+    ))
 }
 
 /// Restore one verified backup into an isolated side path.
@@ -3675,7 +3770,7 @@ fn restore_backup_to_side_path_with_recovery_hooks(
         &hash_bytes(&manifest_bytes),
         &manifest,
     );
-    let verify = verify_backup_manifest(
+    let (verify, verified_records) = verify_backup_manifest(
         &workspace_path,
         &backup_path,
         &manifest,
@@ -3724,6 +3819,49 @@ fn restore_backup_to_side_path_with_recovery_hooks(
     // inventory checks above establish which artifact is being restored; a
     // dry run must not erase its evidence-loss or peer-repair requirements.
     let mut restore_degraded = restore_manifest_degradations(&manifest_bytes);
+    // Admit and freeze the primary projection before any destination work,
+    // including previews of legacy archives with no provenance carrier.
+    // Reuse preparation when its source key window is unchanged; rotation
+    // retains the previous fresh-root native trust cap through recapture.
+    let memory_provenance_available = verified_records.is_some();
+    let code_anchor_history_complete = verified_records
+        .as_ref()
+        .is_some_and(|records| records.code_anchor_history_complete);
+    let expected_records = match verified_records {
+        Some(records) if records.source_key_ids == source_auth.window_key_ids() => {
+            records.expectation
+        }
+        _ => BackupRecordsExpectation::capture(
+            &source_records_path,
+            &side_path,
+            &restored_workspace.id,
+            Some(&source_auth),
+        )?,
+    };
+    let records_artifact = inspect
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.path == RECORDS_FILE)
+        .ok_or_else(|| work_history_error("backup manifest has no records artifact"))?;
+    expected_records.verify_source_artifact(
+        records_artifact.hash.as_deref(),
+        records_artifact.size_bytes,
+    )?;
+    if inspect.counts.memory_count > 0 && !memory_provenance_available {
+        restore_degraded.push(BackupDegradation::warning(
+            BACKUP_MEMORY_PROVENANCE_UNAVAILABLE_CODE,
+            "Backup has no authenticated memory provenance history; recovered memories retain missing commitments and are not reverified.",
+            "Recreate a private backup from the original workspace with a current binary to preserve provenance history; review source provenance before treating recovered memories as verified.",
+        ));
+    }
+
+    if expected_records.code_anchors().next().is_some() && !code_anchor_history_complete {
+        restore_degraded.push(BackupDegradation::warning(
+            BACKUP_CODE_ANCHOR_FRESHNESS_UNAVAILABLE_CODE,
+            "Backup lacks authenticated freshness history for some explicit code anchors; their locators are retained with Suspect freshness.",
+            "Recreate a private backup from the original workspace with a current binary to preserve code-anchor history; run an explicit drift check before treating recovered anchors as current.",
+        ));
+    }
 
     // Preview the same destination constraints that a real restore enforces.
     ensure_side_path_is_isolated(&side_path)?;
@@ -3753,7 +3891,7 @@ fn restore_backup_to_side_path_with_recovery_hooks(
         .iter()
         .any(|entry| entry.code == "mesh_restore_requires_repair")
     {
-        next_actions.push(restore_mesh_doctor_next_action(&side_path));
+        next_actions.push(restore_mesh_status_next_action(&side_path));
     }
     if options.dry_run {
         return Ok(BackupRestoreReport {
@@ -3876,15 +4014,6 @@ fn restore_backup_to_side_path_with_recovery_hooks(
         &restored_derived,
     )?;
 
-    // Freeze the authenticated primary projection before importing it. Both
-    // recovery fences compare against this same object, never against a file
-    // that a recovery writer or index rebuild could have rewritten.
-    let expected_records = crate::core::jsonl_import::recovery::BackupRecordsExpectation::capture(
-        &restore_records_path,
-        &side_path,
-        &restored_workspace.id,
-        Some(&source_auth),
-    )?;
     let import_report = import_verified_backup_jsonl_records(
         &JsonlImportOptions {
             workspace_path: side_path.clone(),
@@ -4277,9 +4406,9 @@ fn restore_base_next_actions(backup_id: &str, side_path: &Path) -> Vec<String> {
     ]
 }
 
-fn restore_mesh_doctor_next_action(side_path: &Path) -> String {
+fn restore_mesh_status_next_action(side_path: &Path) -> String {
     format!(
-        "ee mesh doctor --workspace {} --json",
+        "ee mesh status --workspace {} --json",
         shell_quote_path_arg(side_path)
     )
 }
@@ -4327,6 +4456,7 @@ fn restore_manifest_degradations(manifest_bytes: &[u8]) -> Vec<BackupDegradation
                 "backup_source_rows_not_covered"
                     | "backup_table_inventory_unclassified"
                     | "backup_evidence_admission_reduced"
+                    | BACKUP_RULE_REDACTION_REVIEW_REQUIRED_CODE
             )
         })
         .collect::<Vec<_>>();
@@ -4358,7 +4488,7 @@ fn restore_manifest_degradations(manifest_bytes: &[u8]) -> Vec<BackupDegradation
         degraded.push(BackupDegradation::warning(
             "mesh_restore_requires_repair",
             "backup contains mesh coordination state; restored workspaces keep mesh sync disabled until peers are explicitly re-paired",
-            "run ee mesh doctor --workspace <side-path> --json and re-pair peers before enabling mesh sync",
+            "run ee mesh status --workspace <side-path> --json and re-pair peers before enabling mesh sync",
         ));
     }
     degraded
@@ -4753,23 +4883,52 @@ fn remap_restored_workspace_id(
     })
 }
 
+// Archive paths use a minimum of four decimal digits. In larger archives
+// lexical ordering alone would place chunk 10000 before chunk 1001.
+fn restored_cass_chunks<'a>(
+    assets: &'a [BackupRestoredDerivedAssetReport],
+    kind: &str,
+) -> Vec<&'a BackupRestoredDerivedAssetReport> {
+    fn ordinal(path: &str) -> Option<u32> {
+        path.strip_suffix(".json")?.rsplit_once('-')?.1.parse().ok()
+    }
+
+    let mut chunks: Vec<_> = assets.iter().filter(|asset| asset.kind == kind).collect();
+    chunks.sort_by(|left, right| {
+        ordinal(&left.path)
+            .cmp(&ordinal(&right.path))
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    chunks
+}
+
+struct CassRestoreError(DomainError);
+
+impl From<DomainError> for CassRestoreError {
+    fn from(error: DomainError) -> Self {
+        Self(error)
+    }
+}
+
+impl From<crate::db::DbError> for CassRestoreError {
+    fn from(error: crate::db::DbError) -> Self {
+        Self(restore_database_error(
+            &error,
+            format!("failed restoring portable CASS rows: {error}"),
+            "restore to a fresh --side-path and retry",
+        ))
+    }
+}
+
 fn restore_cass_assets(
     restored_database_path: &Path,
     restored_derived: &[BackupRestoredDerivedAssetReport],
 ) -> Result<(u32, u32), DomainError> {
-    let mut session_assets = restored_derived
-        .iter()
-        .filter(|asset| asset.kind == "cass_sessions")
-        .collect::<Vec<_>>();
-    let mut evidence_assets = restored_derived
-        .iter()
-        .filter(|asset| asset.kind == "cass_evidence_spans")
-        .collect::<Vec<_>>();
+    let session_assets = restored_cass_chunks(restored_derived, "cass_sessions");
+    let evidence_assets = restored_cass_chunks(restored_derived, "cass_evidence_spans");
     if session_assets.is_empty() && evidence_assets.is_empty() {
         return Ok((0, 0));
     }
-    session_assets.sort_by(|left, right| left.path.cmp(&right.path));
-    evidence_assets.sort_by(|left, right| left.path.cmp(&right.path));
 
     let connection = DbConnection::open(DatabaseConfig::file(restored_database_path.to_path_buf()))
         .map_err(|error| DomainError::Import {
@@ -4793,68 +4952,59 @@ fn restore_cass_assets(
             repair: Some("retry restore with a fresh --side-path".to_owned()),
         })?;
 
-    let mut sessions = Vec::new();
-    for (expected_index, asset) in session_assets.into_iter().enumerate() {
-        let value = read_restored_derived_json(asset)?;
-        let chunk = serde_json::from_value::<BackupCassSessionChunk>(value)
-            .map_err(|error| malformed_cass_recovery_asset(asset, error))?;
-        if chunk.schema != "ee.backup.derived.cass_sessions.v1"
-            || chunk.source_locator_policy != "omitted_host_local"
-            || chunk.chunk_index != u32::try_from(expected_index).unwrap_or(u32::MAX)
-        {
-            return Err(unsupported_cass_recovery_asset(asset));
-        }
-        for record in chunk.sessions {
-            let workspace_id = remap_restored_workspace_id(
-                &workspaces,
-                Some(&record.workspace_id),
-                "CASS session",
-            )?
-            .ok_or_else(|| unsupported_cass_recovery_asset(asset))?;
-            sessions.push(record.into_restored(workspace_id));
-        }
-    }
-
-    let mut evidence = Vec::new();
-    for (expected_index, asset) in evidence_assets.into_iter().enumerate() {
-        let value = read_restored_derived_json(asset)?;
-        let chunk = serde_json::from_value::<BackupCassEvidenceChunk>(value)
-            .map_err(|error| malformed_cass_recovery_asset(asset, error))?;
-        if chunk.schema != "ee.backup.derived.cass_evidence_spans.v1"
-            || chunk.chunk_index != u32::try_from(expected_index).unwrap_or(u32::MAX)
-        {
-            return Err(unsupported_cass_recovery_asset(asset));
-        }
-        for record in chunk.evidence_spans {
-            let workspace_id = remap_restored_workspace_id(
-                &workspaces,
-                Some(&record.workspace_id),
-                "CASS evidence span",
-            )?
-            .ok_or_else(|| unsupported_cass_recovery_asset(asset))?;
-            evidence.push(record.into_restored(workspace_id));
-        }
-    }
-
+    // Consume each authenticated chunk before opening the next one. Keep the
+    // writer fence across both families: a late bad file or row must also
+    // roll back sessions and evidence inserted from earlier chunks.
     connection
-        .with_transaction(|| {
-            for session in &sessions {
-                connection.insert_session_for_recovery(session)?;
+        .with_transaction_error(|| -> Result<_, CassRestoreError> {
+            let mut sessions = 0_u32;
+            for (index, asset) in session_assets.into_iter().enumerate() {
+                let chunk: BackupCassSessionChunk =
+                    serde_json::from_value(read_restored_derived_json(asset)?)
+                        .map_err(|error| malformed_cass_recovery_asset(asset, error))?;
+                if chunk.schema != "ee.backup.derived.cass_sessions.v1"
+                    || chunk.source_locator_policy != "omitted_host_local"
+                    || usize::try_from(chunk.chunk_index).ok() != Some(index)
+                {
+                    return Err(unsupported_cass_recovery_asset(asset).into());
+                }
+                for record in chunk.sessions {
+                    let workspace_id = remap_restored_workspace_id(
+                        &workspaces,
+                        Some(&record.workspace_id),
+                        "CASS session",
+                    )?
+                    .ok_or_else(|| unsupported_cass_recovery_asset(asset))?;
+                    connection.insert_session_for_recovery(&record.into_restored(workspace_id))?;
+                    sessions = sessions.saturating_add(1);
+                }
             }
-            for span in &evidence {
-                connection.insert_evidence_span_for_recovery(span)?;
-            }
-            Ok(())
-        })
-        .map_err(|error| DomainError::Import {
-            message: format!("failed restoring portable CASS rows: {error}"),
-            repair: Some("restore to a fresh --side-path and retry".to_owned()),
-        })?;
 
-    Ok((
-        u32::try_from(sessions.len()).unwrap_or(u32::MAX),
-        u32::try_from(evidence.len()).unwrap_or(u32::MAX),
-    ))
+            let mut evidence = 0_u32;
+            for (index, asset) in evidence_assets.into_iter().enumerate() {
+                let chunk: BackupCassEvidenceChunk =
+                    serde_json::from_value(read_restored_derived_json(asset)?)
+                        .map_err(|error| malformed_cass_recovery_asset(asset, error))?;
+                if chunk.schema != "ee.backup.derived.cass_evidence_spans.v1"
+                    || usize::try_from(chunk.chunk_index).ok() != Some(index)
+                {
+                    return Err(unsupported_cass_recovery_asset(asset).into());
+                }
+                for record in chunk.evidence_spans {
+                    let workspace_id = remap_restored_workspace_id(
+                        &workspaces,
+                        Some(&record.workspace_id),
+                        "CASS evidence span",
+                    )?
+                    .ok_or_else(|| unsupported_cass_recovery_asset(asset))?;
+                    connection
+                        .insert_evidence_span_for_recovery(&record.into_restored(workspace_id))?;
+                    evidence = evidence.saturating_add(1);
+                }
+            }
+            Ok((sessions, evidence))
+        })
+        .map_err(|error| error.0)
 }
 
 fn malformed_cass_recovery_asset(
@@ -5323,11 +5473,17 @@ fn inspect_manifest(
     }
     let workspace = manifest.get("workspace").unwrap_or(&JsonValue::Null);
     let verification = manifest.get("verification").unwrap_or(&JsonValue::Null);
-    let verification_status = json_string(verification, "status");
-    if verification_status.as_deref() == Some("incomplete_source_coverage") {
+    let mut verification_status = json_string(verification, "status");
+    if verification_status.as_deref() == Some("incomplete_source_coverage")
+        || (manifest.get("recoveryInventory").is_some()
+            && recovery::RestoreInventory::from_manifest(manifest).is_err())
+    {
+        if verification_status.as_deref() == Some("verified") {
+            verification_status = Some("incomplete_source_coverage".to_owned());
+        }
         issues.push(BackupVerificationIssue::warning(
             "backup_source_coverage_incomplete",
-            "backup integrity is verifiable, but the recovery inventory reports source-of-truth rows that are not represented in restore artifacts",
+            "backup integrity can be checked, but the inventory does not establish complete recovery of the source schema and rows",
         ));
     }
     let artifacts = artifact_reports(manifest, &mut issues);
@@ -5692,42 +5848,15 @@ fn load_export_data_in_current_snapshot(
             message: error.to_string(),
             repair: Some("ee db check --workspace .".to_owned()),
         })?;
+    // Preserve source participation without exporting any content fingerprint.
+    let dedup_indexed = connection
+        .workspace_memory_simhashes(&workspace.id, true)
+        .map_err(work_history_error)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
     let mut typed_fields_by_memory = BTreeMap::new();
     let mut code_anchors_by_memory = BTreeMap::new();
-    for memory in &memories {
-        let anchors = connection
-            .list_memory_code_anchor_sources(&memory.id)
-            .map_err(work_history_error)?;
-        if !anchors.is_empty() {
-            code_anchors_by_memory.insert(
-                memory.id.clone(),
-                anchors
-                    .into_iter()
-                    .map(|surface| crate::models::jsonl::ExportCodeAnchorRecord {
-                        kind: surface.anchor.anchor_kind.as_str().to_owned(),
-                        value: surface.normalized_value,
-                        source: surface.anchor.source.as_str().to_owned(),
-                        provenance: surface.anchor.provenance,
-                    })
-                    .collect(),
-            );
-        }
-        if let Some(raw) = connection
-            .get_memory_typed_fields_json(&memory.id)
-            .map_err(work_history_error)?
-        {
-            let kind = memory
-                .kind
-                .parse()
-                .map_err(|_| work_history_error("invalid typed memory kind"))?;
-            let canonical =
-                crate::models::memory::canonicalize_typed_memory_fields_json(&kind, &raw)
-                    .map_err(|_| work_history_error("invalid durable typed memory fields"))?;
-            let value = serde_json::from_str(&canonical)
-                .map_err(|_| work_history_error("invalid durable typed memory fields"))?;
-            typed_fields_by_memory.insert(memory.id.clone(), value);
-        }
-    }
     let memory_ids = memories
         .iter()
         .map(|memory| memory.id.clone())
@@ -5743,11 +5872,46 @@ fn load_export_data_in_current_snapshot(
         .iter()
         .map(|memory| (memory.id.clone(), Vec::new()))
         .collect::<BTreeMap<_, _>>();
-    for memory_chunk in memories.chunks(128) {
+    for memory_chunk in memories.chunks(crate::db::MEMORY_INDEX_METADATA_BATCH_SIZE) {
         let ids = memory_chunk
             .iter()
             .map(|memory| memory.id.as_str())
             .collect::<Vec<_>>();
+
+        let anchors_by_id = connection
+            .list_memory_code_anchor_sources_batch(&ids)
+            .map_err(work_history_error)?;
+        for (memory_id, anchors) in anchors_by_id {
+            code_anchors_by_memory.insert(
+                memory_id,
+                anchors
+                    .into_iter()
+                    .map(|surface| crate::models::jsonl::ExportCodeAnchorRecord {
+                        kind: surface.anchor.anchor_kind.as_str().to_owned(),
+                        value: surface.normalized_value,
+                        source: surface.anchor.source.as_str().to_owned(),
+                        provenance: surface.anchor.provenance,
+                    })
+                    .collect(),
+            );
+        }
+        let typed = connection
+            .memory_typed_fields_for_export(&workspace.id, &ids)
+            .map_err(work_history_error)?;
+        for memory in memory_chunk {
+            if let Some(raw) = typed.get(&memory.id) {
+                let kind = memory
+                    .kind
+                    .parse()
+                    .map_err(|_| work_history_error("invalid typed memory kind"))?;
+                let canonical =
+                    crate::models::memory::canonicalize_typed_memory_fields_json(&kind, raw)
+                        .map_err(|_| work_history_error("invalid durable typed memory fields"))?;
+                let value = serde_json::from_str(&canonical)
+                    .map_err(|_| work_history_error("invalid durable typed memory fields"))?;
+                typed_fields_by_memory.insert(memory.id.clone(), value);
+            }
+        }
         let tags =
             connection
                 .get_memory_tags_batch(&ids)
@@ -5757,22 +5921,15 @@ fn load_export_data_in_current_snapshot(
                 })?;
         tags_by_memory.extend(tags);
     }
-    // The ledger is keyed by revision-stable logical identity. Carry its
-    // declaration and slot exactly once, on the terminal revision, including
-    // a tombstoned terminal. Retrieval's current-head filter excludes those
-    // rows, but their family evidence is still durable recovery state.
-    // `superseded_at` alone establishes revision history (bd-tmv70); author
-    // expiry and tombstones must not discard the only carrier for a family.
+    // Each revision owns its family pointer, even when its successor has no
+    // pointer or points elsewhere. Shared slots are keyed by logical identity;
+    // the importer reuses the slot when restoring another revision's pointer.
     let superseded_at_by_memory = connection
         .list_memory_supersession_markers(&workspace.id)
         .map_err(work_history_error)?;
-    let terminal_memory_ids = memories
-        .iter()
-        .filter(|memory| !superseded_at_by_memory.contains_key(&memory.id))
-        .map(|memory| memory.id.clone())
-        .collect::<Vec<_>>();
+    let revision_ids = memory_ids.iter().cloned().collect::<Vec<_>>();
     let attempt_family_batch = connection
-        .get_memory_attempt_family_details_batch_in_current_snapshot(&terminal_memory_ids)
+        .get_memory_attempt_family_details_batch_in_current_snapshot(&revision_ids)
         .map_err(|error| DomainError::Storage {
             message: error.to_string(),
             repair: Some("ee db check --workspace .".to_owned()),
@@ -5835,6 +5992,7 @@ fn load_export_data_in_current_snapshot(
             .build()
             .map_err(export_build_error("build backup workspace record"))?,
         memories,
+        dedup_indexed,
         typed_fields_by_memory,
         code_anchors_by_memory,
         logical_ids_by_memory,
@@ -5888,6 +6046,7 @@ fn render_records(
                 data.attempt_families_by_memory.get(&memory.id),
             )
             .map_err(export_build_error("build backup memory record"))?;
+            record.dedup_indexed = data.dedup_indexed.contains(&memory.id).then_some(true);
             record.typed_fields = data.typed_fields_by_memory.get(&memory.id).cloned();
             record.code_anchors = data
                 .code_anchors_by_memory
@@ -6493,7 +6652,13 @@ fn collect_derived_payloads(
     degraded: &mut Vec<BackupDegradation>,
 ) -> Vec<BackupDerivedPayload> {
     let mut payloads = Vec::new();
-    collect_index_manifest_payloads(workspace_path, captured_at, degraded, &mut payloads);
+    collect_index_manifest_payloads(
+        workspace_path,
+        Path::new(connection.path()),
+        captured_at,
+        degraded,
+        &mut payloads,
+    );
     collect_shard_fanout_payloads(
         workspace_path,
         workspace_id,
@@ -6532,21 +6697,22 @@ fn collect_graph_cache_payloads(
 
 fn collect_index_manifest_payloads(
     workspace_path: &Path,
+    database_path: &Path,
     captured_at: &str,
     degraded: &mut Vec<BackupDegradation>,
     payloads: &mut Vec<BackupDerivedPayload>,
 ) {
+    let index_dir = crate::config::workspace::resolve_store_index_dir(
+        workspace_path,
+        Some(database_path),
+        None,
+    );
+    let store_dir = crate::config::workspace::standard_store_dir(database_path)
+        .map_or_else(|| workspace_path.join(WORKSPACE_MARKER), Path::to_path_buf);
     let candidates = [
-        workspace_path
-            .join(WORKSPACE_MARKER)
-            .join("index")
-            .join("ee.index_manifest.json"),
-        workspace_path
-            .join(WORKSPACE_MARKER)
-            .join("index")
-            .join("meta.json"),
-        workspace_path
-            .join(WORKSPACE_MARKER)
+        index_dir.join("ee.index_manifest.json"),
+        index_dir.join("meta.json"),
+        store_dir
             .join("indexes")
             .join("combined")
             .join("manifest.json"),
@@ -7511,16 +7677,33 @@ fn collect_curation_history_payloads(
                         referenced_memories.insert(id.to_owned());
                     }
                 }
-                if source["kind"] == "evidence_span" {
+                if source["kind"] == "evidence_span"
+                    && redaction != RedactionLevel::None
+                    && !requires_fresh_review
+                {
                     let span_id = source["id"].as_str().ok_or_else(|| {
                         work_history_error("invalid curation source ref identity or hash")
                     })?;
                     let span = connection
                         .get_evidence_span(span_id)
                         .map_err(work_history_error)?;
-                    requires_fresh_review |= span.is_some_and(|span| {
-                        redact_content(&span.excerpt, redaction) != span.excerpt
-                    });
+                    // A clean excerpt can still be withheld because of its
+                    // metadata or source admission. Check the same projection
+                    // that will reach the archive against the reviewed hash.
+                    requires_fresh_review = if let Some(span) = span {
+                        let session = connection
+                            .get_session(&span.session_id)
+                            .map_err(work_history_error)?;
+                        let exported = BackupCassEvidenceRecord::for_export(
+                            &span,
+                            workspace_id,
+                            session.as_ref(),
+                            redaction,
+                        );
+                        exported.canonical_excerpt_hash.as_deref() != source["contentHash"].as_str()
+                    } else {
+                        true
+                    };
                 }
             }
         }
@@ -8802,6 +8985,58 @@ fn recovery_rule_tag_identities(
     identities
 }
 
+/// A changed instruction or scope has not earned the original rule's authority.
+/// Prepare the authenticated recovery row without changing the source database.
+/// Retired rows remain history; changed live rows stay searchable for review but
+/// cannot enter a context pack until explicitly proposed for validation again.
+fn prepare_recovery_rule(
+    source: &StoredProceduralRule,
+    redaction: RedactionLevel,
+) -> Result<(StoredProceduralRule, bool), DomainError> {
+    use crate::models::{RuleMaturity, TrustClass};
+
+    let mut recovered = source.clone();
+    recovered.content = redact_content(&source.content, redaction);
+    recovered.scope_pattern = source
+        .scope_pattern
+        .as_deref()
+        .map(|pattern| redact_content(pattern, redaction));
+    let semantics_changed =
+        recovered.content != source.content || recovered.scope_pattern != source.scope_pattern;
+    if !semantics_changed || source.tombstoned_at.is_some() || source.superseded_by.is_some() {
+        return Ok((recovered, false));
+    }
+    let maturity = source
+        .maturity
+        .parse::<RuleMaturity>()
+        .map_err(|_| work_history_error("rule has invalid maturity during recovery"))?;
+    if !maturity.is_active() {
+        return Ok((recovered, false));
+    }
+    let trust = source
+        .trust_class
+        .parse::<TrustClass>()
+        .map_err(|_| work_history_error("rule has invalid trust class during recovery"))?;
+    let recovered_trust = match trust {
+        TrustClass::HumanExplicit | TrustClass::PeerHumanAttested | TrustClass::AgentValidated => {
+            TrustClass::AgentAssertion
+        }
+        TrustClass::AgentAssertion | TrustClass::CassEvidence | TrustClass::LegacyImport => trust,
+    };
+    recovered.maturity = RuleMaturity::Draft.as_str().to_owned();
+    recovered.protected = false;
+    recovered.trust_class = recovered_trust.as_str().to_owned();
+    recovered.confidence = source.confidence.min(recovered_trust.initial_confidence());
+    recovered.positive_feedback_count = 0;
+    recovered.validation_passes = 0;
+    recovered.last_applied_at = None;
+    recovered.last_validated_at = None;
+    // Keep harmful feedback, contradictions, and the complete event ledger.
+    // Prior successful observations remain auditable without endorsing the
+    // redacted instructions, and applied event markers prevent replay.
+    Ok((recovered, true))
+}
+
 fn collect_learning_history_payloads(
     connection: &DbConnection,
     workspace_id: &str,
@@ -8810,18 +9045,18 @@ fn collect_learning_history_payloads(
     redaction: RedactionLevel,
     memory_ids: &BTreeMap<String, String>,
     payloads: &mut Vec<BackupDerivedPayload>,
-) -> Result<(), DomainError> {
-    let mut rules = connection
+) -> Result<usize, DomainError> {
+    let source_rules = connection
         .list_procedural_rules(workspace_id, None, None, true)
         .map_err(work_history_error)?;
-    rules.sort_by(|a, b| a.id.cmp(&b.id));
-    for rule in &mut rules {
-        rule.content = redact_content(&rule.content, redaction);
-        rule.scope_pattern = rule
-            .scope_pattern
-            .as_deref()
-            .map(|s| redact_content(s, redaction));
+    let mut rules = Vec::with_capacity(source_rules.len());
+    let mut rules_requiring_review = 0;
+    for source in &source_rules {
+        let (recovered, requires_review) = prepare_recovery_rule(source, redaction)?;
+        rules.push(recovered);
+        rules_requiring_review += usize::from(requires_review);
     }
+    rules.sort_by(|a, b| a.id.cmp(&b.id));
     let mut sources = Vec::new();
     for (rule_id, ids) in connection
         .list_rule_source_memory_ids_for_workspace(workspace_id)
@@ -8946,7 +9181,7 @@ fn collect_learning_history_payloads(
             serialized_payload_bytes(&chunk).map_err(work_history_error)?,
         ));
     }
-    Ok(())
+    Ok(rules_requiring_review)
 }
 
 /// Preserve only references resolved against this snapshot. Arbitrary evidence
@@ -9008,10 +9243,10 @@ fn collect_procedure_history_payloads(
         .map(|row| row.id)
         .chain(
             connection
-                .list_evidence_spans_for_workspace(workspace_id)
+                .list_evidence_keys_for_backup(workspace_id)
                 .map_err(work_history_error)?
                 .into_iter()
-                .map(|row| row.id),
+                .map(|key| key.id),
         )
         .collect();
     let redact_uri = |uri: &str| redact_procedure_uri(uri, redaction, memory_ids, &provenance_ids);
@@ -9489,10 +9724,13 @@ fn collect_recorded_history_payloads(
     let mut runs = connection
         .list_recorder_runs_for_recovery(workspace_id)
         .map_err(work_history_error)?;
+    let mut links = connection
+        .list_recorder_links_for_recovery(workspace_id)
+        .map_err(work_history_error)?;
     let mut verification = connection
         .query_rch_verify_runs(workspace_id, None, None, captured_at)
         .map_err(work_history_error)?;
-    if runs.is_empty() && verification.is_empty() {
+    if runs.is_empty() && links.is_empty() && verification.is_empty() {
         return Ok(());
     }
     let references = connection
@@ -9515,6 +9753,19 @@ fn collect_recorded_history_payloads(
         // This reference is outside the event-chain commitment. All committed
         // fields and even broken chains remain exact historical evidence.
         event.source_span_id = event.source_span_id.as_deref().map(reference);
+    }
+    let run_ids: BTreeSet<_> = runs.iter().map(|run| run.run_id.as_str()).collect();
+    for link in &mut links {
+        if !run_ids.contains(link.run_id.as_str()) {
+            return Err(work_history_error(
+                "recorder link has a missing or foreign source run",
+            ));
+        }
+        link.metadata = link
+            .metadata
+            .as_deref()
+            .map(|value| redact_work_history_json(value, redaction))
+            .transpose()?;
     }
     verification.sort_by(|a, b| a.id.cmp(&b.id));
     // Machine labels drive blocker classification and bead filters. Full
@@ -9561,6 +9812,7 @@ fn collect_recorded_history_payloads(
     let count = runs
         .len()
         .max(events.len())
+        .max(links.len())
         .max(verification.len())
         .div_ceil(WORK_HISTORY_CHUNK_ROWS);
     for index in 0..count {
@@ -9574,6 +9826,7 @@ fn collect_recorded_history_payloads(
             chunk_count: count,
             runs: runs[start.min(runs.len())..end.min(runs.len())].to_vec(),
             events: events[start.min(events.len())..end.min(events.len())].to_vec(),
+            links: links[start.min(links.len())..end.min(links.len())].to_vec(),
             verification: verification[start.min(verification.len())..end.min(verification.len())]
                 .to_vec(),
             authentication: None,
@@ -10268,13 +10521,64 @@ fn restore_maintenance_history(
 
 fn collect_trust_history_payloads(
     connection: &DbConnection,
-    workspace_id: &str,
+    export_data: &BackupExportData,
     backup_id: &str,
     captured_at: &str,
     redaction: RedactionLevel,
     memory_ids: &BTreeMap<String, String>,
     payloads: &mut Vec<BackupDerivedPayload>,
 ) -> Result<(), DomainError> {
+    let workspace_id = &export_data.workspace.workspace_id;
+    let mut memory_provenance = Vec::with_capacity(export_data.memories.len());
+    let mut code_anchor_states = Vec::new();
+    for memory in &export_data.memories {
+        let restored_id = memory_ids.get(&memory.id).ok_or_else(|| {
+            work_history_error("provenance memory is missing from the backup projection")
+        })?;
+        memory_provenance.push(backup_memory_provenance(memory, restored_id, redaction)?);
+        if let Some(locators) = export_data.code_anchors_by_memory.get(&memory.id) {
+            let canonical = connection
+                .list_memory_anchors(&memory.id)
+                .map_err(work_history_error)?;
+            for locator in locators {
+                let surface = locator.to_surface(restored_id).ok_or_else(|| {
+                    work_history_error("invalid code anchor in backup projection")
+                })?;
+                let original = canonical.iter().find(|anchor| {
+                    anchor.anchor_kind == surface.anchor.anchor_kind
+                        && anchor.anchor_value_hash == surface.anchor.anchor_value_hash
+                });
+                let state = original.map(|anchor| {
+                    let mut state = BackupCodeAnchorSnapshot::from(anchor);
+                    state.redacted_anchor_value =
+                        redact_content(&state.redacted_anchor_value, redaction);
+                    state.provenance = redact_provenance_uri(&state.provenance, redaction);
+                    // A commitment to withheld span content cannot travel in a
+                    // redacted export. Bind the available public locator and
+                    // retain negative freshness instead of manufacturing proof.
+                    if redaction != RedactionLevel::None
+                        && state.captured_span_hash != surface.anchor.captured_span_hash
+                    {
+                        state
+                            .captured_span_hash
+                            .clone_from(&surface.anchor.captured_span_hash);
+                        if state.freshness_state == "current" {
+                            state.freshness_state = "suspect".to_owned();
+                        }
+                    }
+                    state
+                });
+                let row = BackupCodeAnchorState {
+                    memory_id: restored_id.clone(),
+                    anchor_kind: surface.anchor.anchor_kind.as_str().to_owned(),
+                    anchor_value_hash: surface.anchor.anchor_value_hash,
+                    state,
+                };
+                validate_code_anchor_state(&row)?;
+                code_anchor_states.push(row);
+            }
+        }
+    }
     let mut seals = connection
         .list_memory_seals_for_recovery(workspace_id)
         .map_err(work_history_error)?;
@@ -10292,6 +10596,8 @@ fn collect_trust_history_payloads(
         .max(quarantines.len())
         .max(certificates.len())
         .max(agents.len())
+        .max(memory_provenance.len())
+        .max(code_anchor_states.len())
         .div_ceil(WORK_HISTORY_CHUNK_ROWS);
     if count == 0 {
         return Ok(());
@@ -10375,6 +10681,16 @@ fn collect_trust_history_payloads(
             certificates: certificates[start.min(certificates.len())..end.min(certificates.len())]
                 .to_vec(),
             agents: agents[start.min(agents.len())..end.min(agents.len())].to_vec(),
+            memory_provenance: Some(
+                memory_provenance
+                    [start.min(memory_provenance.len())..end.min(memory_provenance.len())]
+                    .to_vec(),
+            ),
+            code_anchor_states: Some(
+                code_anchor_states
+                    [start.min(code_anchor_states.len())..end.min(code_anchor_states.len())]
+                    .to_vec(),
+            ),
             authentication: None,
         };
         payloads.push(derived_payload(
@@ -10388,9 +10704,489 @@ fn collect_trust_history_payloads(
     Ok(())
 }
 
-fn trust_history_auth_context(workspace_id: &str) -> ArtifactContext<'_> {
+fn backup_memory_provenance(
+    memory: &StoredMemory,
+    restored_id: &str,
+    redaction: RedactionLevel,
+) -> Result<BackupMemoryProvenance, DomainError> {
+    let mut row = BackupMemoryProvenance::from(memory);
+    row.memory_id = restored_id.to_owned();
+    row.provenance_verification_note = row
+        .provenance_verification_note
+        .as_deref()
+        .map(|note| redact_content(note, redaction));
+    // Valid historical times are structural metadata, as in the other backup
+    // families. The DB also accepts arbitrary nonempty text, which must not
+    // create a new secret-bearing bypass around export redaction.
+    if let Some(time) = row.provenance_verified_at.as_deref()
+        && chrono::DateTime::parse_from_rfc3339(time).is_err()
+    {
+        row.provenance_verified_at = Some(redact_content(time, redaction));
+    }
+    if redaction != RedactionLevel::None {
+        let record = redact_memory_record(
+            memory_record(memory, None, None, None)
+                .map_err(export_build_error("build backup provenance projection"))?,
+            redaction,
+        );
+        // A digest of withheld fields lets recipients test guesses about them.
+        // Preserve only a commitment entirely derivable from disclosed fields;
+        // an old/malformed digest could describe already-withheld content too.
+        // The other v1 chain inputs are unchanged by redact_memory_record.
+        let disclosed = row.provenance_chain_hash.as_deref()
+            == Some(crate::db::compute_memory_provenance_chain_hash(memory).as_str())
+            && restored_id == memory.id
+            && record.memory_id == memory.id
+            && record.workspace_id == memory.workspace_id
+            && record.content == memory.content
+            && record.provenance_uri == memory.provenance_uri;
+        if !disclosed {
+            row.provenance_chain_hash = None;
+            if matches!(
+                row.provenance_verification_status.as_str(),
+                crate::db::PROVENANCE_STATUS_VERIFIED | crate::db::PROVENANCE_STATUS_UNVERIFIED
+            ) {
+                row.provenance_verification_status =
+                    crate::db::PROVENANCE_STATUS_MISSING.to_owned();
+                row.provenance_verified_at = None;
+                row.provenance_verification_note = Some(
+                    "Backup redaction withheld the original provenance commitment; recovery must not generate a replacement commitment."
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    validate_memory_provenance(&row)?;
+    Ok(row)
+}
+
+struct VerifiedMemoryRecords {
+    expectation: BackupRecordsExpectation,
+    source_key_ids: Vec<crate::policy::store_auth::KeyId>,
+    code_anchor_history_complete: bool,
+}
+
+/// Admit trust-history authentication and provenance coverage before public
+/// verification succeeds or restore creates any destination files. Legacy
+/// carriers remain recoverable; v2/v3 cover the exact prepared memory IDs and
+/// v3 also covers every explicit code binding, including unavailable state.
+/// Return the frozen primary projection for reuse by the publication fences.
+fn verify_backup_memory_provenance(
+    backup_path: &Path,
+    inspect: &BackupInspectReport,
+    source_auth: &StoreAuthRoot,
+) -> Result<Option<VerifiedMemoryRecords>, DomainError> {
+    let assets = inspect
+        .derived
+        .iter()
+        .filter(|asset| asset.kind == "trust_history")
+        .collect::<Vec<_>>();
+    let mut schema: Option<String> = None;
+    let mut slots = BTreeSet::new();
+    let mut memory_ids = BTreeSet::new();
+    let mut code_anchor_states = BTreeMap::new();
+    for asset in &assets {
+        let bytes = read_manifest_bound_backup_asset(
+            backup_path,
+            &asset.path,
+            asset.hash.as_deref(),
+            asset.byte_size,
+            MAX_DERIVED_ASSET_BYTES,
+        )?;
+        let mut chunk: BackupTrustHistory = serde_json::from_slice(&bytes)
+            .map_err(|_| work_history_error("invalid trust-history asset encoding"))?;
+        if !valid_trust_history_schema(&chunk)
+            || schema
+                .as_ref()
+                .is_some_and(|expected| *expected != chunk.schema)
+            || chunk.backup_id != inspect.backup_id
+            || Some(chunk.workspace_id.as_str()) != inspect.workspace_id.as_deref()
+            || chunk.chunk_count != assets.len()
+            || chunk.chunk_index >= assets.len()
+            || !slots.insert(chunk.chunk_index)
+            || [
+                chunk.seals.len(),
+                chunk.quarantines.len(),
+                chunk.certificates.len(),
+                chunk.agents.len(),
+                chunk.memory_provenance.as_ref().map_or(0, Vec::len),
+                chunk.code_anchor_states.as_ref().map_or(0, Vec::len),
+            ]
+            .into_iter()
+            .any(|count| count > WORK_HISTORY_CHUNK_ROWS)
+        {
+            return Err(work_history_error(
+                "unsupported, incomplete, duplicate, or substituted trust-history chunks",
+            ));
+        }
+        let authentication = chunk.authentication.take().ok_or_else(|| {
+            work_history_error("trust history requires source-store authentication")
+        })?;
+        let canonical = serde_json::to_vec(&chunk)
+            .map_err(|_| work_history_error("invalid trust-history canonical encoding"))?;
+        if !verify_artifact(
+            source_auth,
+            MacDomain::NativeImportRecordsRoot,
+            &trust_history_auth_context(&chunk.schema, &chunk.workspace_id),
+            &authentication,
+            &canonical_record_hash(&canonical),
+            1,
+        )
+        .map_err(|_| work_history_error("trust-history authentication failed"))?
+        .is_authenticated()
+        {
+            return Err(work_history_error("trust-history authentication failed"));
+        }
+        for row in chunk.memory_provenance.into_iter().flatten() {
+            validate_memory_provenance(&row)?;
+            if !memory_ids.insert(row.memory_id) {
+                return Err(work_history_error(
+                    "duplicate memory identity in authenticated provenance history",
+                ));
+            }
+        }
+        for row in chunk.code_anchor_states.into_iter().flatten() {
+            validate_code_anchor_state(&row)?;
+            if code_anchor_states.insert(row.key(), row).is_some() {
+                return Err(work_history_error(
+                    "duplicate identity in authenticated code-anchor history",
+                ));
+            }
+        }
+        schema = Some(chunk.schema);
+    }
+    if !matches!(
+        schema.as_deref(),
+        Some(TRUST_HISTORY_SCHEMA | TRUST_HISTORY_SCHEMA_V2)
+    ) {
+        return Ok(None);
+    }
+
+    let records = inspect
+        .artifacts
+        .iter()
+        .find(|artifact| artifact.path == RECORDS_FILE && artifact.kind == "jsonl_export")
+        .ok_or_else(|| work_history_error("backup manifest has no primary records artifact"))?;
+    let bytes = read_manifest_bound_backup_asset(
+        backup_path,
+        &records.path,
+        records.hash.as_deref(),
+        records.size_bytes,
+        crate::core::jsonl_import::JSONL_IMPORT_MAX_INPUT_BYTES,
+    )?;
+    let source = std::str::from_utf8(&bytes)
+        .map_err(|_| work_history_error("backup primary records are not valid UTF-8"))?;
+    let workspace_id = inspect
+        .workspace_id
+        .as_deref()
+        .ok_or_else(|| work_history_error("backup manifest has no workspace identity"))?;
+    let expected =
+        BackupRecordsExpectation::from_manifest_bound_source(source, workspace_id, source_auth)
+            .map_err(|_| work_history_error("backup primary records failed recovery admission"))?;
+    {
+        let expected_ids = expected.memory_ids().collect::<BTreeSet<_>>();
+        let archived_ids = memory_ids
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        if expected_ids.len() != expected.memory_ids().len()
+            || expected_ids.len() as u64 != inspect.counts.memory_count
+            || expected_ids != archived_ids
+        {
+            return Err(work_history_error(
+                "authenticated memory provenance does not cover the exact primary memory identities",
+            ));
+        }
+    }
+    let has_code_anchor_history = schema.as_deref() == Some(TRUST_HISTORY_SCHEMA);
+    if has_code_anchor_history {
+        let expected_keys = expected
+            .code_anchors()
+            .map(|(memory_id, surface)| {
+                (
+                    memory_id.to_owned(),
+                    surface.anchor.anchor_kind.as_str().to_owned(),
+                    surface.anchor.anchor_value_hash.clone(),
+                )
+            })
+            .collect::<BTreeSet<_>>();
+        if expected_keys.len() != expected.code_anchors().count()
+            || expected_keys != code_anchor_states.keys().cloned().collect()
+        {
+            return Err(work_history_error(
+                "authenticated code-anchor history does not cover the exact primary bindings",
+            ));
+        }
+    }
+    Ok(Some(VerifiedMemoryRecords {
+        expectation: expected,
+        source_key_ids: source_auth.window_key_ids(),
+        code_anchor_history_complete: has_code_anchor_history
+            && code_anchor_states.values().all(|row| row.state.is_some()),
+    }))
+}
+
+/// Read and authenticate the same bounded buffer that the caller will parse.
+/// Reopening a path after a separate hash pass can admit a substituted stream.
+fn read_manifest_bound_backup_asset(
+    backup_path: &Path,
+    relative_path: &str,
+    expected_hash: Option<&str>,
+    expected_size: Option<u64>,
+    max_bytes: u64,
+) -> Result<Vec<u8>, DomainError> {
+    let path = safe_artifact_path(backup_path, relative_path, &mut Vec::new())
+        .ok_or_else(|| work_history_error("invalid authenticated backup asset path"))?;
+    let file = open_backup_artifact_for_read(&path)
+        .map_err(|_| work_history_error("authenticated backup asset cannot be opened"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| work_history_error("authenticated backup asset cannot be inspected"))?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        return Err(work_history_error(
+            "invalid authenticated backup asset size",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| work_history_error("authenticated backup asset cannot be read"))?;
+    if bytes.len() as u64 > max_bytes
+        || expected_size != Some(bytes.len() as u64)
+        || expected_hash != Some(hash_bytes(&bytes).as_str())
+    {
+        return Err(work_history_error(
+            "backup asset differs from the authenticated manifest",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn valid_trust_history_schema(chunk: &BackupTrustHistory) -> bool {
+    match chunk.schema.as_str() {
+        TRUST_HISTORY_SCHEMA => {
+            chunk.memory_provenance.is_some() && chunk.code_anchor_states.is_some()
+        }
+        TRUST_HISTORY_SCHEMA_V2 => {
+            chunk.memory_provenance.is_some() && chunk.code_anchor_states.is_none()
+        }
+        TRUST_HISTORY_SCHEMA_V1 => {
+            chunk.memory_provenance.is_none() && chunk.code_anchor_states.is_none()
+        }
+        _ => false,
+    }
+}
+
+fn validate_code_anchor_state(row: &BackupCodeAnchorState) -> Result<(), DomainError> {
+    let digest = |value: &str| {
+        value.strip_prefix("blake3:").is_some_and(|hash| {
+            hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    };
+    if row.memory_id.trim().is_empty()
+        || !matches!(row.anchor_kind.as_str(), "path" | "symbol")
+        || !digest(&row.anchor_value_hash)
+        || row.state.as_ref().is_some_and(|state| {
+            !state.confidence.is_finite()
+                || !(0.0..=1.0).contains(&state.confidence)
+                || state.generation < 0
+                || MemoryAnchorSource::parse(&state.source).is_none()
+                || MemoryAnchorFreshnessState::parse(&state.freshness_state).is_none()
+                || !digest(&state.captured_span_hash)
+                || state.redacted_anchor_value.trim().is_empty()
+                || state.provenance.trim().is_empty()
+                || chrono::DateTime::parse_from_rfc3339(&state.created_at).is_err()
+                || chrono::DateTime::parse_from_rfc3339(&state.updated_at).is_err()
+        })
+    {
+        return Err(work_history_error("invalid recovered code-anchor state"));
+    }
+    Ok(())
+}
+
+/// Resolve only bindings already admitted from primary JSONL. An absent source
+/// snapshot retains the locator but cannot make an importer default Current.
+/// This projection is used only by authenticated recovery, never JSONL import.
+fn restored_code_anchors(
+    db: &DbConnection,
+    memory_id: &str,
+    archived: Option<&BTreeMap<BackupCodeAnchorKey, BackupCodeAnchorState>>,
+) -> Result<Vec<StoredMemoryAnchor>, DomainError> {
+    let canonical = db
+        .list_memory_anchors(memory_id)
+        .map_err(work_history_error)?;
+    let mut restored = Vec::new();
+    for surface in db
+        .list_memory_code_anchor_sources(memory_id)
+        .map_err(work_history_error)?
+    {
+        let mut anchor = canonical
+            .iter()
+            .find(|anchor| {
+                anchor.anchor_kind == surface.anchor.anchor_kind
+                    && anchor.anchor_value_hash == surface.anchor.anchor_value_hash
+            })
+            .cloned()
+            .ok_or_else(|| {
+                work_history_error("restored code-anchor binding has no canonical row")
+            })?;
+        let key = (
+            memory_id.to_owned(),
+            anchor.anchor_kind.as_str().to_owned(),
+            anchor.anchor_value_hash.clone(),
+        );
+        let snapshot = match archived {
+            Some(rows) => rows
+                .get(&key)
+                .ok_or_else(|| work_history_error("incomplete recovered code-anchor history"))?
+                .state
+                .as_ref(),
+            None => None,
+        };
+        if let Some(state) = snapshot {
+            anchor
+                .redacted_anchor_value
+                .clone_from(&state.redacted_anchor_value);
+            anchor.confidence = state.confidence;
+            anchor.source = MemoryAnchorSource::parse(&state.source)
+                .ok_or_else(|| work_history_error("invalid recovered code-anchor source"))?;
+            anchor.provenance.clone_from(&state.provenance);
+            anchor
+                .captured_span_hash
+                .clone_from(&state.captured_span_hash);
+            anchor.freshness_state = MemoryAnchorFreshnessState::parse(&state.freshness_state)
+                .ok_or_else(|| work_history_error("invalid recovered code-anchor freshness"))?;
+            anchor.generation = state.generation;
+            anchor.created_at.clone_from(&state.created_at);
+            anchor.updated_at.clone_from(&state.updated_at);
+        } else {
+            // These are import clocks, not a recovered source observation.
+            anchor.freshness_state = MemoryAnchorFreshnessState::Suspect;
+        }
+        restored.push(anchor);
+    }
+    Ok(restored)
+}
+
+fn write_restored_code_anchors(
+    db: &DbConnection,
+    anchors: &[StoredMemoryAnchor],
+) -> crate::db::Result<()> {
+    for anchor in anchors {
+        if !db.restore_code_anchor_state_for_recovery(anchor)? {
+            return Err(crate::db::DbError::MalformedRow {
+                operation: crate::db::DbOperation::Execute,
+                message: "recovered code-anchor binding disappeared before writing".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_memory_provenance(row: &BackupMemoryProvenance) -> Result<(), DomainError> {
+    if row.memory_id.trim().is_empty()
+        || row.provenance_chain_hash_version != crate::db::PROVENANCE_CHAIN_HASH_VERSION
+        || !matches!(
+            row.provenance_verification_status.as_str(),
+            crate::db::PROVENANCE_STATUS_UNVERIFIED
+                | crate::db::PROVENANCE_STATUS_VERIFIED
+                | crate::db::PROVENANCE_STATUS_MISSING
+                | crate::db::PROVENANCE_STATUS_MISMATCH
+                | crate::db::PROVENANCE_STATUS_SKIPPED
+        )
+        // Match the durable column's constraint, not a new digest validator.
+        // A damaged original commitment must remain recoverable as evidence.
+        || row
+            .provenance_chain_hash
+            .as_deref()
+            .is_some_and(|hash| !hash.starts_with("blake3:"))
+        || [
+            row.provenance_verified_at.as_deref(),
+            row.provenance_verification_note.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value.trim().is_empty())
+    {
+        return Err(work_history_error("invalid recovered memory provenance"));
+    }
+    Ok(())
+}
+
+/// Project authenticated history onto the independently admitted primary row.
+/// Recovery can retain or lower verification, but never creates a commitment
+/// or upgrades a source's negative/unverified posture. Both publication fences
+/// recompute this from their frozen carrier, not the recovery writer's output.
+fn restored_memory_provenance(
+    memory: &StoredMemory,
+    archived: Option<&BackupMemoryProvenance>,
+) -> BackupMemoryProvenance {
+    let Some(archived) = archived else {
+        return BackupMemoryProvenance {
+            memory_id: memory.id.clone(),
+            provenance_chain_hash: None,
+            provenance_chain_hash_version: crate::db::PROVENANCE_CHAIN_HASH_VERSION.to_owned(),
+            provenance_verification_status: crate::db::PROVENANCE_STATUS_MISSING.to_owned(),
+            provenance_verified_at: None,
+            provenance_verification_note: Some(
+                "Backup has no authenticated memory provenance history; recovery did not generate a replacement commitment."
+                    .to_owned(),
+            ),
+        };
+    };
+    let mut recovered = archived.clone();
+    if matches!(
+        archived.provenance_verification_status.as_str(),
+        crate::db::PROVENANCE_STATUS_VERIFIED | crate::db::PROVENANCE_STATUS_UNVERIFIED
+    ) {
+        let downgrade = match archived.provenance_chain_hash.as_deref() {
+            None => Some((
+                crate::db::PROVENANCE_STATUS_MISSING,
+                "Archived memory has no provenance commitment; recovery did not generate a replacement commitment.",
+            )),
+            Some(hash) if hash != crate::db::compute_memory_provenance_chain_hash(memory) => {
+                Some((
+                    crate::db::PROVENANCE_STATUS_MISMATCH,
+                    "Restored memory differs from its archived provenance commitment; recovery did not rebind or verify it.",
+                ))
+            }
+            Some(_) => None,
+        };
+        if let Some((status, note)) = downgrade {
+            recovered.provenance_verification_status = status.to_owned();
+            recovered.provenance_verified_at = None;
+            recovered.provenance_verification_note = Some(note.to_owned());
+        }
+    }
+    recovered
+}
+
+fn write_restored_memory_provenance(
+    db: &DbConnection,
+    row: &BackupMemoryProvenance,
+) -> crate::db::Result<()> {
+    let written = db.restore_memory_provenance(
+        &row.memory_id,
+        &crate::db::RestoreMemoryProvenanceInput {
+            provenance_chain_hash: row.provenance_chain_hash.as_deref(),
+            provenance_chain_hash_version: &row.provenance_chain_hash_version,
+            provenance_verification_status: &row.provenance_verification_status,
+            provenance_verified_at: row.provenance_verified_at.as_deref(),
+            provenance_verification_note: row.provenance_verification_note.as_deref(),
+        },
+    )?;
+    if !written {
+        return Err(crate::db::DbError::MalformedRow {
+            operation: crate::db::DbOperation::Execute,
+            message: "recovered provenance memory disappeared before writing".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn trust_history_auth_context<'a>(schema: &'a str, workspace_id: &'a str) -> ArtifactContext<'a> {
     ArtifactContext {
-        artifact_family: TRUST_HISTORY_SCHEMA,
+        artifact_family: schema,
         record_encoding_version: "json.v1",
         source_key_namespace: STORE_KEY_NAMESPACE_V1,
         workspace_scope: workspace_id,
@@ -10407,6 +11203,9 @@ fn authenticate_trust_history_payloads(
     {
         let mut chunk: BackupTrustHistory =
             serde_json::from_slice(&payload.bytes).map_err(work_history_error)?;
+        if !valid_trust_history_schema(&chunk) {
+            return Err(work_history_error("unsupported trust-history schema"));
+        }
         chunk.authentication = None;
         if let Some(root) = root {
             let hash =
@@ -10415,7 +11214,7 @@ fn authenticate_trust_history_payloads(
                 authenticate_artifact(
                     root,
                     MacDomain::NativeImportRecordsRoot,
-                    &trust_history_auth_context(&chunk.workspace_id),
+                    &trust_history_auth_context(&chunk.schema, &chunk.workspace_id),
                     &hash,
                     1,
                 )
@@ -10449,15 +11248,49 @@ fn restore_trust_history(
         })
         .collect::<Result<Vec<_>, _>>()?;
     if chunks.is_empty() {
+        // Older memory-only archives have no trust-history asset. Undo the
+        // ordinary importer's freshly generated chain rather than certifying
+        // it as if it were evidence recovered from the original store.
+        let db = DbConnection::open_file(database).map_err(work_history_error)?;
+        let workspaces = db.list_workspaces().map_err(work_history_error)?;
+        let mut code_anchors = Vec::new();
+        for workspace in &workspaces {
+            for memory in db
+                .list_memories(&workspace.id, None, true)
+                .map_err(work_history_error)?
+            {
+                code_anchors.extend(restored_code_anchors(&db, &memory.id, None)?);
+            }
+        }
+        db.with_transaction(|| {
+            write_restored_code_anchors(&db, &code_anchors)?;
+            for workspace in &workspaces {
+                for memory in db.list_memories(&workspace.id, None, true)? {
+                    write_restored_memory_provenance(
+                        &db,
+                        &restored_memory_provenance(&memory, None),
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .map_err(work_history_error)?;
         return Ok(BackupTrustHistoryCounts::default());
     }
     let root =
         StoreAuthRoot::open(workspace_keys_dir(source_workspace)).map_err(work_history_error)?;
     chunks.sort_by_key(|c| c.chunk_index);
     let source_id = chunks[0].workspace_id.clone();
+    let schema = chunks[0].schema.clone();
+    let has_memory_provenance = matches!(
+        schema.as_str(),
+        TRUST_HISTORY_SCHEMA | TRUST_HISTORY_SCHEMA_V2
+    );
+    let has_code_anchor_history = schema == TRUST_HISTORY_SCHEMA;
     let count = chunks.len();
     for (index, chunk) in chunks.iter_mut().enumerate() {
-        if chunk.schema != TRUST_HISTORY_SCHEMA
+        if !valid_trust_history_schema(chunk)
+            || chunk.schema != schema
             || chunk.backup_id != backup_id
             || chunk.workspace_id != source_id
             || chunk.chunk_index != index
@@ -10467,6 +11300,8 @@ fn restore_trust_history(
                 chunk.quarantines.len(),
                 chunk.certificates.len(),
                 chunk.agents.len(),
+                chunk.memory_provenance.as_ref().map_or(0, Vec::len),
+                chunk.code_anchor_states.as_ref().map_or(0, Vec::len),
             ]
             .into_iter()
             .any(|n| n > WORK_HISTORY_CHUNK_ROWS)
@@ -10482,7 +11317,7 @@ fn restore_trust_history(
         if !verify_artifact(
             &root,
             MacDomain::NativeImportRecordsRoot,
-            &trust_history_auth_context(&source_id),
+            &trust_history_auth_context(&chunk.schema, &source_id),
             &header,
             &hash,
             1,
@@ -10508,11 +11343,49 @@ fn restore_trust_history(
         .collect::<BTreeMap<_, _>>();
     let (mut seals, mut quarantines, mut certificates, mut agents) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut memory_provenance = BTreeMap::new();
+    let mut code_anchor_states = BTreeMap::new();
     for chunk in chunks {
+        for row in chunk.code_anchor_states.into_iter().flatten() {
+            validate_code_anchor_state(&row)?;
+            if !memories.contains_key(&row.memory_id)
+                || code_anchor_states.insert(row.key(), row).is_some()
+            {
+                return Err(work_history_error(
+                    "orphan or duplicate recovered code-anchor state",
+                ));
+            }
+        }
         seals.extend(chunk.seals);
         quarantines.extend(chunk.quarantines);
         certificates.extend(chunk.certificates);
         agents.extend(chunk.agents);
+        for row in chunk.memory_provenance.into_iter().flatten() {
+            validate_memory_provenance(&row)?;
+            if !memories.contains_key(&row.memory_id)
+                || memory_provenance
+                    .insert(row.memory_id.clone(), row)
+                    .is_some()
+            {
+                return Err(work_history_error(
+                    "orphan or duplicate recovered memory provenance",
+                ));
+            }
+        }
+    }
+    if has_memory_provenance && memory_provenance.len() != memories.len() {
+        return Err(work_history_error("incomplete recovered memory provenance"));
+    }
+    let mut code_anchors = Vec::new();
+    for memory_id in memories.keys() {
+        code_anchors.extend(restored_code_anchors(
+            &db,
+            memory_id,
+            has_code_anchor_history.then_some(&code_anchor_states),
+        )?);
+    }
+    if has_code_anchor_history && code_anchors.len() != code_anchor_states.len() {
+        return Err(work_history_error("orphan recovered code-anchor state"));
     }
     let mut ids = BTreeSet::new();
     for seal in &seals {
@@ -10561,16 +11434,25 @@ fn restore_trust_history(
         row.workspace_id.clone_from(&workspace_id);
     }
     db.with_transaction(|| {
+        write_restored_code_anchors(&db, &code_anchors)?;
         for seal in &seals { db.insert_memory_seal_for_recovery(seal)?; }
         for row in &quarantines { db.insert_trust_quarantine_for_recovery(row)?; }
         for row in &certificates { db.insert_certificate_for_recovery(row)?; }
         for row in &agents { db.insert_agent_for_recovery(row)?; }
+        for memory in memories.values() {
+            write_restored_memory_provenance(
+                &db,
+                &restored_memory_provenance(memory, memory_provenance.get(&memory.id)),
+            )?;
+        }
         db.insert_audit(&crate::models::AuditId::now().to_string(), &crate::db::CreateAuditInput {
             workspace_id: Some(workspace_id.clone()), actor: Some("ee backup restore".to_owned()),
             action: "backup.trust_history_restored".to_owned(), target_type: Some("backup".to_owned()),
             target_id: Some(backup_id.to_owned()), details: Some(json!({"sourceWorkspaceId": source_id,
                 "seals": seals.len(), "quarantines": quarantines.len(), "certificates": certificates.len(), "agents": agents.len(),
-                "reason": "Recovered historical seal, quarantine, certificate, and agent records. Recovery neither reveals memory content nor verifies certificate payloads or signatures."}).to_string()),
+                "memoryProvenance": memory_provenance.len(), "memoryProvenanceAvailable": has_memory_provenance,
+                "codeAnchorStates": code_anchors.len(), "codeAnchorHistoryAvailable": has_code_anchor_history,
+                "reason": "Recovered historical trust and explicit code-anchor decisions. Recovery neither reveals memory content, generates provenance commitments, nor verifies certificate payloads or code freshness."}).to_string()),
         })?;
         Ok(())
     }).map_err(work_history_error)?;
@@ -11461,6 +12343,7 @@ fn restore_recorded_history(
             || chunk.chunk_count != count
             || chunk.runs.len() > WORK_HISTORY_CHUNK_ROWS
             || chunk.events.len() > WORK_HISTORY_CHUNK_ROWS
+            || chunk.links.len() > WORK_HISTORY_CHUNK_ROWS
             || chunk.verification.len() > WORK_HISTORY_CHUNK_ROWS
         {
             return Err(work_history_error(
@@ -11494,10 +12377,12 @@ fn restore_recorded_history(
     .ok_or_else(|| work_history_error("missing recorded-history workspace"))?;
     let mut runs = Vec::new();
     let mut events = Vec::new();
+    let mut links = Vec::new();
     let mut verification = Vec::new();
     for chunk in chunks {
         runs.extend(chunk.runs);
         events.extend(chunk.events);
+        links.extend(chunk.links);
         verification.extend(chunk.verification);
     }
     let mut ids = BTreeSet::new();
@@ -11533,6 +12418,24 @@ fn restore_recorded_history(
             ));
         }
     }
+    let mut link_ids = BTreeSet::new();
+    let mut associations = BTreeSet::new();
+    for link in &mut links {
+        if link.workspace_id != source_id
+            || !ids.contains(&link.run_id)
+            || !link_ids.insert(link.link_id.clone())
+            || !associations.insert((
+                link.run_id.clone(),
+                link.link_type.clone(),
+                link.artifact_id.clone(),
+            ))
+        {
+            return Err(work_history_error(
+                "foreign, orphan, or duplicate recovered recorder link",
+            ));
+        }
+        link.workspace_id.clone_from(&workspace_id);
+    }
     let mut ids = BTreeSet::new();
     for entry in &mut verification {
         if entry.row.workspace_id != source_id || !ids.insert(entry.row.id.clone()) {
@@ -11545,12 +12448,14 @@ fn restore_recorded_history(
     db.with_transaction(|| {
         for run in &runs { db.insert_recorder_run_for_recovery(run)?; }
         for event in &events { db.insert_recorder_event_for_recovery(event)?; }
+        for link in &links { db.insert_recorder_link_for_recovery(link)?; }
         for entry in &verification { db.insert_rch_verify_run_for_recovery(&entry.row)?; }
         db.insert_audit(&crate::models::AuditId::now().to_string(), &crate::db::CreateAuditInput {
             workspace_id: Some(workspace_id.clone()), actor: Some("ee backup restore".to_owned()),
             action: "backup.recorded_history_restored".to_owned(), target_type: Some("backup".to_owned()),
             target_id: Some(backup_id.to_owned()), details: Some(json!({
                 "sourceWorkspaceId": source_id, "abandonedRunIds": abandoned,
+                "recorderLinks": links.len(),
                 "redactedVerificationIds": verification.iter().filter(|e| e.redacted).map(|e| &e.row.id).collect::<Vec<_>>(),
                 "reason": "Historical event chains and verification hashes identify original evidence. Redacted text is a display copy. Recording processes are not restored; no verification or event replay was executed."
             }).to_string()),
@@ -11560,6 +12465,7 @@ fn restore_recorded_history(
     Ok(BackupRecordedHistoryCounts {
         runs: u32::try_from(runs.len()).unwrap_or(u32::MAX),
         events: u32::try_from(events.len()).unwrap_or(u32::MAX),
+        links: u32::try_from(links.len()).unwrap_or(u32::MAX),
         verification: u32::try_from(verification.len()).unwrap_or(u32::MAX),
     })
 }
@@ -12155,8 +13061,8 @@ fn collect_cass_payloads(
         }
     }
 
-    let evidence = match connection.list_evidence_spans_for_workspace(workspace_id) {
-        Ok(evidence) => evidence,
+    let keys = match connection.list_evidence_keys_for_backup(workspace_id) {
+        Ok(keys) => keys,
         Err(error) => {
             degraded.push(required_backup_rows_unreadable("evidence_spans", error));
             return None;
@@ -12167,23 +13073,32 @@ fn collect_cass_payloads(
         .map(|session| (session.id.as_str(), session))
         .collect::<BTreeMap<_, _>>();
     let mut admission = BackupEvidenceAdmissionSummary::default();
-    for (index, chunk) in evidence.chunks(CASS_BACKUP_CHUNK_ROWS).enumerate() {
-        let mut evidence_spans = Vec::with_capacity(chunk.len());
-        for span in chunk {
-            let mut record = BackupCassEvidenceRecord::from_stored(span);
+    // Keep only the sorted keys and the current chunk of export records.
+    // The source snapshot encloses both discovery and the rowid range reads.
+    // Publish the evidence family only after its final source row is readable.
+    let mut evidence_payloads = Vec::new();
+    for (index, chunk) in keys.chunks(CASS_BACKUP_CHUNK_ROWS).enumerate() {
+        let spans = match connection.read_evidence_chunk_for_backup(workspace_id, chunk) {
+            Ok(spans) => spans,
+            Err(error) => {
+                degraded.push(required_backup_rows_unreadable("evidence_spans", error));
+                return None;
+            }
+        };
+        let mut evidence_spans = Vec::with_capacity(spans.len());
+        for span in spans {
+            let mut record = BackupCassEvidenceRecord::for_export(
+                &span,
+                workspace_id,
+                sessions_by_id.get(span.session_id.as_str()).copied(),
+                redaction_level,
+            );
             if let Some(id) = record.memory_id.as_mut()
                 && let Some(restored_id) = memory_ids.get(id)
             {
                 id.clone_from(restored_id);
             }
-            let provenance_admitted =
-                sessions_by_id
-                    .get(span.session_id.as_str())
-                    .is_some_and(|session| {
-                        span.is_derivation_admitted_for_session(workspace_id, session)
-                    });
-            record.redact_for_export(redaction_level, provenance_admitted);
-            if let Err(error) = admission.observe(span, &record) {
+            if let Err(error) = admission.observe(&span, &record) {
                 degraded.push(required_backup_rows_unreadable("evidence_spans", error));
                 return None;
             }
@@ -12196,7 +13111,7 @@ fn collect_cass_payloads(
             evidence_spans,
         };
         match serialized_payload_bytes(&chunk) {
-            Ok(bytes) => payloads.push(derived_payload(
+            Ok(bytes) => evidence_payloads.push(derived_payload(
                 format!("derived/cass/evidence-spans-{index:04}.json"),
                 "cass_evidence_spans",
                 captured_at,
@@ -12209,6 +13124,7 @@ fn collect_cass_payloads(
             }
         }
     }
+    payloads.extend(evidence_payloads);
     Some(admission)
 }
 
@@ -12511,14 +13427,17 @@ fn safe_file_stem(value: &str) -> String {
 
 fn backup_degradations(
     workspace_path: &Path,
+    database_path: &Path,
     include_derived: bool,
     include_graph_cache: bool,
 ) -> Vec<BackupDegradation> {
     let mut degraded = Vec::new();
-    let index_manifest = workspace_path
-        .join(WORKSPACE_MARKER)
-        .join(crate::core::index::DEFAULT_INDEX_SUBDIR)
-        .join("meta.json");
+    let index_manifest = crate::config::workspace::resolve_store_index_dir(
+        workspace_path,
+        Some(database_path),
+        None,
+    )
+    .join("meta.json");
     if !include_derived && !index_manifest.is_file() {
         degraded.push(BackupDegradation::warning(
             "index_manifest_missing",
@@ -13388,6 +14307,13 @@ mod tests {
     fn fixture_with_memory_content(
         content: &str,
     ) -> Result<(TempDir, PathBuf, PathBuf), DomainError> {
+        fixture_with_memory_content_in_store(content, WORKSPACE_MARKER)
+    }
+
+    fn fixture_with_memory_content_in_store(
+        content: &str,
+        store_dir: &str,
+    ) -> Result<(TempDir, PathBuf, PathBuf), DomainError> {
         let tempdir = tempfile::tempdir().map_err(|error| DomainError::Storage {
             message: error.to_string(),
             repair: None,
@@ -13399,7 +14325,12 @@ mod tests {
                 repair: None,
             }
         })?;
-        let database = workspace.join(WORKSPACE_MARKER).join(DEFAULT_DB_FILE);
+        let store = workspace.join(store_dir);
+        fs::create_dir_all(&store).map_err(|error| DomainError::Storage {
+            message: error.to_string(),
+            repair: None,
+        })?;
+        let database = store.join(DEFAULT_DB_FILE);
         let connection =
             DbConnection::open_file(&database).map_err(|error| DomainError::Storage {
                 message: error.to_string(),
@@ -14084,6 +15015,40 @@ mod tests {
     }
 
     #[test]
+    fn derived_coverage_counts_all_tables_in_each_chunk_and_ignores_unrelated_fields() {
+        let asset = |kind: &str, bytes: &[u8]| {
+            derived_payload(
+                "derived/history.json",
+                kind,
+                "2026-11-30T00:00:00Z",
+                None,
+                bytes.to_vec(),
+            )
+        };
+        let payloads = [
+            asset(
+                "maintenance_history",
+                br#"{"rows":{"debtSnapshots":[{},{}],"tripwires":[{}]},"recipes":[{}]}"#,
+            ),
+            asset(
+                "maintenance_history",
+                br#"{"rows":{"debtSnapshots":[{}],"tripwires":[{},{}],"recipes":"unavailable"}}"#,
+            ),
+            asset("artifact_registry", br#"{"artifacts":[{}],"links":[{}]}"#),
+            asset("error_recall", br#"{"links":[{},{}]}"#),
+            asset("maintenance_history", b"invalid json"),
+            asset("other", br#"{"rows":{"debtSnapshots":[{}]},"links":[{}]}"#),
+        ];
+        let counts = captured_derived_counts(&payloads);
+        assert_eq!(counts.get("debt_snapshots"), Some(&3));
+        assert_eq!(counts.get("tripwires"), Some(&3));
+        assert_eq!(counts.get("plan_recipes").copied().unwrap_or_default(), 0);
+        assert_eq!(counts.get("artifacts"), Some(&1));
+        assert_eq!(counts.get("artifact_links"), Some(&1));
+        assert_eq!(counts.get("error_repair_links"), Some(&2));
+    }
+
+    #[test]
     fn cass_recovery_coverage_requires_exact_aggregate_counts() -> TestResult {
         let mut inventory = BackupRecoveryInventory {
             evidence_admission: None,
@@ -14190,6 +15155,72 @@ mod tests {
             record,
             "portable CASS session remains stable across a second backup",
         )
+    }
+
+    #[test]
+    fn cass_backup_hashes_native_or_malformed_locator_metadata() -> TestResult {
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(3)).to_string();
+        let mut record = backup_cass_session_fixture(
+            &SessionId::from_uuid(Uuid::from_u128(4)).to_string(),
+            &workspace_id,
+        );
+        record.source_metadata_hash = Some(hash_bytes(b"original session metadata"));
+        let portable = record.clone().into_restored(workspace_id);
+        ensure_equal(
+            BackupCassSessionRecord::from_stored(&portable),
+            record,
+            "a genuine portable session preserves both digests",
+        )?;
+        let original: JsonValue = serde_json::from_str(
+            portable
+                .metadata_json
+                .as_deref()
+                .ok_or("recovery metadata")?,
+        )
+        .map_err(|e| e.to_string())?;
+        let local_id = portable.cass_session_id.as_str();
+        for (locator, source_path, field, value) in [
+            (
+                "native-cass-locator",
+                None,
+                "sourceLocatorPolicy",
+                "omitted_host_local",
+            ),
+            (
+                local_id,
+                Some("/private/source"),
+                "sourceLocatorPolicy",
+                "omitted_host_local",
+            ),
+            (local_id, None, "sourceLocatorPolicy", "other"),
+            (local_id, None, "sourceLocatorHash", "/private/canary"),
+            (
+                local_id,
+                None,
+                "sourceMetadataHash",
+                "blake3:private-canary",
+            ),
+        ] {
+            let mut row = portable.clone();
+            row.cass_session_id = locator.to_owned();
+            row.source_path = source_path.map(str::to_owned);
+            let mut metadata = original.clone();
+            metadata[field] = json!(value);
+            let raw = metadata.to_string();
+            row.metadata_json = Some(raw.clone());
+            let exported = BackupCassSessionRecord::from_stored(&row);
+            ensure_equal(
+                exported.source_locator_hash,
+                hash_bytes(locator.as_bytes()),
+                "native locator commitment",
+            )?;
+            ensure_equal(
+                exported.source_metadata_hash,
+                Some(hash_bytes(raw.as_bytes())),
+                "opaque metadata commitment",
+            )?;
+        }
+        Ok(())
     }
 
     /// bd-reality-core-convergence-1azkt.13, plan section C negative matrix:
@@ -15244,6 +16275,86 @@ mod tests {
     }
 
     #[test]
+    fn cass_chunk_order_crosses_the_four_digit_boundary() {
+        let assets = ["10000", "1001", "0000", "9999"].map(|index| {
+            restored_cass_asset(
+                Path::new(&format!("sessions-{index}.json")),
+                "cass_sessions",
+            )
+        });
+        let paths: Vec<_> = restored_cass_chunks(&assets, "cass_sessions")
+            .into_iter()
+            .map(|asset| asset.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "sessions-0000.json",
+                "sessions-1001.json",
+                "sessions-9999.json",
+                "sessions-10000.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn cass_recovery_consumes_chunks_in_order_and_rolls_back_a_late_read_error() -> TestResult {
+        let (tempdir, _workspace, database) = fixture().map_err(|error| error.message())?;
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(3)).to_string();
+        let ids = [4, 5].map(|n| SessionId::from_uuid(Uuid::from_u128(n)).to_string());
+        let paths = ["sessions-0000.json", "sessions-0001.json"].map(|p| tempdir.path().join(p));
+        let assets = [
+            restored_cass_asset(&paths[1], "cass_sessions"),
+            restored_cass_asset(&paths[0], "cass_sessions"),
+        ];
+        let write_chunk = |index: usize, ids: &[String]| -> TestResult {
+            let chunk = cass_session_chunk_with(
+                "ee.backup.derived.cass_sessions.v1",
+                "omitted_host_local",
+                u32::try_from(index).map_err(|e| e.to_string())?,
+                ids.iter()
+                    .map(|id| backup_cass_session_fixture(id, &workspace_id))
+                    .collect(),
+            );
+            let bytes = serde_json::to_vec(&chunk).map_err(|e| e.to_string())?;
+            fs::write(&paths[index], bytes).map_err(|e| e.to_string())
+        };
+
+        // The second file is absent. A duplicate in the first must reach
+        // storage before any attempt to open the second file.
+        write_chunk(0, &[ids[0].clone(), ids[0].clone()])?;
+        let error = restore_cass_assets(&database, &assets).expect_err("duplicate session");
+        ensure(
+            error
+                .message()
+                .contains("failed restoring portable CASS rows"),
+            format!("later file was read before the first chunk was written: {error}"),
+        )?;
+        write_chunk(0, &ids[..1])?;
+        let error = restore_cass_assets(&database, &assets).expect_err("missing second chunk");
+        ensure(
+            error
+                .message()
+                .contains("failed reading restored derived asset"),
+            format!("unexpected late read error: {error}"),
+        )?;
+        let db = DbConnection::open_file(&database).map_err(|e| e.to_string())?;
+        ensure_equal(
+            db.get_session(&ids[0]).map_err(|e| e.to_string())?,
+            None,
+            "late chunk failure rolls back the earlier session",
+        )?;
+        db.close().map_err(|e| e.to_string())?;
+
+        write_chunk(1, &ids[1..])?;
+        ensure_equal(
+            restore_cass_assets(&database, &assets).map_err(|error| error.message())?,
+            (2, 0),
+            "repairing the later chunk permits a complete retry",
+        )
+    }
+
+    #[test]
     fn cass_recovery_rolls_back_sessions_when_evidence_reference_is_missing() -> TestResult {
         let (tempdir, _workspace, database) = fixture().map_err(|error| error.message())?;
         let source_workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(3)).to_string();
@@ -15883,7 +16994,7 @@ mod tests {
     }
 
     #[test]
-    fn revised_family_memory_exports_one_ledger_slot_on_current_head() -> TestResult {
+    fn revised_family_memory_restores_both_pointers_to_one_ledger_slot() -> TestResult {
         let (_tempdir, workspace, database) = fixture().map_err(|error| error.message())?;
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
         let workspace_record =
@@ -15931,14 +17042,15 @@ mod tests {
 
         let export =
             load_export_data(&connection, workspace_record).map_err(|error| error.message())?;
-        ensure(
-            !export.attempt_families_by_memory.contains_key(&original_id),
-            "superseded revision must not duplicate the logical family's ledger slot",
-        )?;
         let current = export
             .attempt_families_by_memory
             .get(&revised_id)
             .ok_or_else(|| "current revision omitted family export block".to_owned())?;
+        ensure_equal(
+            export.attempt_families_by_memory.get(&original_id),
+            Some(current),
+            "both revisions retain the shared logical slot",
+        )?;
         ensure_equal(
             current.attempt_index,
             Some(1),
@@ -16192,6 +17304,12 @@ mod tests {
     #[test]
     fn backup_create_degrades_when_the_key_store_is_symlinked() -> TestResult {
         let (_tempdir, workspace, database) = fixture().map_err(|error| error.message())?;
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(1)).to_string();
+        let source = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let original_memories = source
+            .list_memories(&workspace_id, None, true)
+            .map_err(|error| error.to_string())?;
+        source.close().map_err(|error| error.to_string())?;
         let keys_target = workspace.join("keys-elsewhere");
         fs::create_dir_all(&keys_target).map_err(|error| error.to_string())?;
         std::os::unix::fs::symlink(&keys_target, workspace_keys_dir(&workspace))
@@ -16200,7 +17318,7 @@ mod tests {
         let out = workspace.join("degraded-backups");
         let report = create_backup(&BackupCreateOptions {
             workspace_path: workspace.clone(),
-            database_path: Some(database),
+            database_path: Some(database.clone()),
             output_dir: Some(out),
             label: None,
             redaction_level: RedactionLevel::Standard,
@@ -16219,6 +17337,14 @@ mod tests {
             .ok_or_else(|| "symlinked key store must degrade the backup".to_owned())?;
         ensure_equal(entry.severity.as_str(), "high", "degraded severity")?;
         ensure_equal(report.status.as_str(), "partial", "unsigned backup status")?;
+        ensure(
+            report.memory_count > 0
+                && report
+                    .derived
+                    .iter()
+                    .all(|asset| asset.kind != "trust_history"),
+            "emergency memory export omits unauthenticated provenance-only trust carriers",
+        )?;
         ensure_equal(
             report.verification_status.as_str(),
             "unauthenticated",
@@ -16249,6 +17375,46 @@ mod tests {
         ensure(
             footer.authentication.is_none(),
             "an unauthenticated backup must not carry an authentication block",
+        )?;
+        let source = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        ensure_equal(
+            source
+                .list_memories(&workspace_id, None, true)
+                .map_err(|error| error.to_string())?,
+            original_memories,
+            "emergency export leaves source provenance untouched",
+        )?;
+
+        // Omitting the new provenance-only carrier must not silently discard
+        // existing durable trust records when the key store is unavailable.
+        let memory_id = MemoryId::from_uuid(Uuid::from_u128(2)).to_string();
+        let history = recovery_trust_history(&workspace_id, &memory_id);
+        source
+            .insert_agent_for_recovery(&history.agents[0])
+            .map_err(|error| error.to_string())?;
+        source.close().map_err(|error| error.to_string())?;
+        let refused_output = workspace.join("unsigned-trust-backups");
+        let error = create_backup(&BackupCreateOptions {
+            workspace_path: workspace,
+            database_path: Some(database),
+            output_dir: Some(refused_output.clone()),
+            label: None,
+            redaction_level: RedactionLevel::Standard,
+            include_derived: false,
+            include_graph_cache: false,
+            dry_run: false,
+        })
+        .err()
+        .ok_or_else(|| "published unauthenticated agent history".to_owned())?;
+        ensure(
+            error
+                .message()
+                .contains("require source-store authentication"),
+            "durable trust history still requires keys",
+        )?;
+        ensure(
+            !refused_output.exists(),
+            "rejected unsigned trust history leaves no published backup",
         )
     }
 
@@ -16641,8 +17807,8 @@ mod tests {
             restored
                 .next_actions
                 .iter()
-                .any(|action| action.contains("ee mesh doctor")),
-            "mesh restore next actions include mesh doctor",
+                .any(|action| action.contains("ee mesh status")),
+            "mesh restore next actions include mesh status",
         )
     }
 
@@ -16660,9 +17826,9 @@ mod tests {
             "restore base next actions quote shell-unsafe side paths",
         )?;
         ensure_equal(
-            restore_mesh_doctor_next_action(side_path),
-            "ee mesh doctor --workspace '/tmp/restore dir/it'\\'' ll' --json".to_owned(),
-            "restore mesh doctor next action quotes shell-unsafe side path",
+            restore_mesh_status_next_action(side_path),
+            "ee mesh status --workspace '/tmp/restore dir/it'\\'' ll' --json".to_owned(),
+            "restore mesh status next action quotes shell-unsafe side path",
         )
     }
 
@@ -17563,7 +18729,7 @@ mod tests {
         let mut reformatted = manifest_bytes.clone();
         reformatted.extend_from_slice(b"\n\n\n");
         fs::write(&created.manifest_path, reformatted).map_err(|e| e.to_string())?;
-        let verified = verify_backup_manifest(
+        let (verified, _) = verify_backup_manifest(
             Path::new(&created.workspace_path),
             backup_path,
             &manifest,
@@ -17694,6 +18860,111 @@ mod tests {
                 .any(|derived| derived.kind == "wal_holds"),
             "verify checks WAL hold derived asset",
         )
+    }
+
+    #[test]
+    fn include_derived_backs_up_only_the_addressed_store_index_manifests() -> TestResult {
+        for store_dir in [WORKSPACE_MARKER, ".ee-campaign", "alternate/.ee"] {
+            let (tempdir, workspace, database) =
+                fixture_with_memory_content_in_store("Selected store backup memory", store_dir)
+                    .map_err(|error| error.message())?;
+            let store = workspace.join(store_dir);
+            let manifests = [
+                "index/meta.json",
+                "index/ee.index_manifest.json",
+                "indexes/combined/manifest.json",
+            ];
+            for relative in manifests {
+                let selected = store.join(relative);
+                fs::create_dir_all(selected.parent().ok_or("manifest parent")?)
+                    .map_err(|error| error.to_string())?;
+                fs::write(&selected, br#"{"store":"selected"}"#)
+                    .map_err(|error| error.to_string())?;
+                if store_dir != WORKSPACE_MARKER {
+                    let unrelated = workspace.join(WORKSPACE_MARKER).join(relative);
+                    fs::create_dir_all(unrelated.parent().ok_or("unrelated manifest parent")?)
+                        .map_err(|error| error.to_string())?;
+                    fs::write(unrelated, br#"{"store":"unrelated"}"#)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+
+            let created = create_backup(&BackupCreateOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(database),
+                output_dir: Some(tempdir.path().join("backups")),
+                label: Some("selected-index".to_owned()),
+                redaction_level: RedactionLevel::Standard,
+                include_derived: true,
+                include_graph_cache: false,
+                dry_run: false,
+            })
+            .map_err(|error| error.message())?;
+            let index_manifests: Vec<_> = created
+                .derived
+                .iter()
+                .filter(|asset| asset.kind == "index_manifest")
+                .collect();
+            assert_eq!(index_manifests.len(), manifests.len(), "{store_dir}");
+            for asset in index_manifests {
+                let bytes = fs::read(Path::new(&created.backup_path).join(&asset.path))
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(bytes, br#"{"store":"selected"}"#, "{}", asset.path);
+            }
+            let verified = verify_backup(&BackupVerifyOptions {
+                workspace_path: workspace.clone(),
+                backup_path: PathBuf::from(&created.backup_path),
+            })
+            .map_err(|error| error.message())?;
+            assert_eq!(verified.status.as_str(), "verified");
+            if store_dir != WORKSPACE_MARKER {
+                for relative in manifests {
+                    let bytes = fs::read(workspace.join(WORKSPACE_MARKER).join(relative))
+                        .map_err(|error| error.to_string())?;
+                    assert_eq!(bytes, br#"{"store":"unrelated"}"#);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_reports_missing_selected_index_without_borrowing_default_manifests() -> TestResult {
+        let (tempdir, workspace, database) =
+            fixture_with_memory_content_in_store("Campaign backup memory", ".ee-campaign")
+                .map_err(|error| error.message())?;
+        let default_index = workspace.join(".ee/index");
+        fs::create_dir_all(&default_index).map_err(|error| error.to_string())?;
+        fs::write(default_index.join("meta.json"), br#"{"store":"unrelated"}"#)
+            .map_err(|error| error.to_string())?;
+        for include_derived in [false, true] {
+            let created = create_backup(&BackupCreateOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(database.clone()),
+                output_dir: Some(tempdir.path().join("backups")),
+                label: Some("missing-selected-index".to_owned()),
+                redaction_level: RedactionLevel::Standard,
+                include_derived,
+                include_graph_cache: false,
+                dry_run: false,
+            })
+            .map_err(|error| error.message())?;
+            assert!(
+                created
+                    .derived
+                    .iter()
+                    .all(|asset| asset.kind != "index_manifest")
+            );
+            assert!(
+                created
+                    .degraded
+                    .iter()
+                    .any(|entry| entry.code == "index_manifest_missing"),
+                "the addressed index is missing even when another store has a manifest"
+            );
+        }
+        assert!(!workspace.join(".ee-campaign/index").exists());
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -20440,6 +21711,79 @@ mod tests {
                 json!([{"kind":"memory", "id":source_memory.id, "contentHash":hash}]).to_string(),
             );
             derived.derivation_metadata_json = Some(json!({"memorySpec":{"level":"semantic", "kind":"fact", "trustClass":"agent_assertion"},"producer":{"producer":"reflection"}}).to_string());
+            let session_id = SessionId::from_uuid(Uuid::from_u128(30)).to_string();
+            let session = backup_cass_session_fixture(&session_id, &workspace_id)
+                .into_restored(workspace_id.clone());
+            db.insert_session_for_recovery(&session)
+                .map_err(|e| e.to_string())?;
+            let evidence_id = EvidenceId::from_uuid(Uuid::from_u128(31)).to_string();
+            let excerpt = "The checksum matched the release manifest.";
+            let evidence_hash = hash_bytes(excerpt.as_bytes());
+            db.insert_evidence_span(
+                &evidence_id,
+                &CreateEvidenceSpanInput {
+                    workspace_id: workspace_id.clone(),
+                    session_id,
+                    memory_id: None,
+                    producer_kind: EvidenceProducerKind::CassImport,
+                    cass_span_id: "cass://release/1".to_owned(),
+                    span_kind: "message".to_owned(),
+                    start_line: 1,
+                    end_line: 1,
+                    start_byte: None,
+                    end_byte: None,
+                    role: Some("assistant".to_owned()),
+                    excerpt: excerpt.to_owned(),
+                    content_hash: evidence_hash.clone(),
+                    metadata_json: None,
+                    inherited_redaction_classes: Vec::new(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            // The live parser sees the final, canonical value. The exporter
+            // must also screen earlier duplicate values in the original bytes.
+            let evidence = db
+                .get_evidence_span(&evidence_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("source span")?;
+            let metadata = evidence
+                .metadata_json
+                .ok_or("canonical metadata")?
+                .replacen(
+                    '{',
+                    r#"{"secretRedactionStatus":"api_key=curation-metadata-canary","#,
+                    1,
+                );
+            db.execute(
+                "UPDATE evidence_spans SET metadata_json = ?1 WHERE id = ?2",
+                &[
+                    sqlmodel_core::Value::Text(metadata),
+                    sqlmodel_core::Value::Text(evidence_id.clone()),
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+            let evidence = db
+                .get_evidence_span(&evidence_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("metadata fixture")?;
+            ensure(
+                evidence.is_derivation_admitted_for_session(&workspace_id, &session),
+                "the source citation is admitted before export",
+            )?;
+            ensure_equal(
+                redact_content(excerpt, RedactionLevel::Standard),
+                excerpt.to_owned(),
+                "the excerpt alone would retain the approval",
+            )?;
+            let mut transcript = derived.clone();
+            transcript.id = recovery_candidate(&workspace_id, 15).id;
+            transcript.source_id = Some(evidence_id.clone());
+            transcript.derivation_source_refs_json = Some(
+                json!([
+                    {"kind":"evidence_span", "id":evidence_id, "contentHash":evidence_hash}
+                ])
+                .to_string(),
+            );
             let mut secret = recovery_candidate(&workspace_id, 8);
             secret.proposed_content = Some("api_key=curation-proposal-canary".to_owned());
             secret.reason = "api_key=curation-reason-canary".to_owned();
@@ -20460,7 +21804,7 @@ mod tests {
             rejected.ttl_policy_id = Some("api_key=curation-policy-canary-two".to_owned());
             db.with_transaction(|| {
                 db.restore_curation_ttl_policies(&policies)?;
-                for row in [&derived, &secret, &rejected] {
+                for row in [&derived, &transcript, &secret, &rejected] {
                     db.insert_curation_candidate_for_recovery(row)?;
                 }
                 Ok(())
@@ -20546,6 +21890,38 @@ mod tests {
                 redaction != RedactionLevel::Full,
                 "source redaction is observable",
             )?;
+            let citation = db
+                .get_evidence_span(&evidence_id)
+                .map_err(|e| e.to_string())?
+                .ok_or("restored citation")?;
+            let proposal = db
+                .get_curation_candidate(&destination, &transcript.id)
+                .map_err(|e| e.to_string())?
+                .ok_or("restored transcript proposal")?;
+            if redaction == RedactionLevel::None {
+                ensure_equal(
+                    citation.canonical_excerpt_hash.as_deref(),
+                    Some(evidence_hash.as_str()),
+                    "original evidence commitment",
+                )?;
+                ensure_equal(proposal.status.as_str(), "approved", "unchanged approval")?;
+            } else {
+                ensure(
+                    citation.canonical_excerpt_hash.is_none(),
+                    "export withheld the citation",
+                )?;
+                ensure_equal(
+                    proposal.status.as_str(),
+                    "pending",
+                    "withheld citation revokes approval",
+                )?;
+                ensure_equal(
+                    proposal.review_state.as_str(),
+                    "needs_evidence",
+                    "fresh evidence required",
+                )?;
+                ensure(proposal.ttl_policy_id.is_none(), "no automatic promotion")?;
+            }
             let actual_secret = db
                 .get_curation_candidate(&destination, &secret.id)
                 .map_err(|e| e.to_string())?
@@ -22053,6 +23429,29 @@ mod tests {
         }
     }
 
+    fn recovery_recorded_link(
+        workspace_id: &str,
+        run: &StoredRecorderRun,
+        n: usize,
+    ) -> StoredRecorderLink {
+        StoredRecorderLink {
+            link_id: format!("rlink_recovery_{n:04}"),
+            workspace_id: workspace_id.to_owned(),
+            run_id: run.run_id.clone(),
+            link_type: [
+                "context_pack",
+                "preflight_run",
+                "outcome",
+                "tripwire",
+                "task_episode",
+            ][n % 5]
+                .to_owned(),
+            artifact_id: format!("artifact_recovery_{n:04}"),
+            metadata: Some(json!({"note": "api_key=recorder-link-canary", "count": n}).to_string()),
+            created_at: "2026-09-01T00:02:00Z".to_owned(),
+        }
+    }
+
     fn recovery_verification(workspace_id: &str, n: usize) -> StoredRchVerifyRun {
         let command = format!("cargo test case_{n} api_key=verification-command-canary");
         let command_hash = blake3::hash(command.as_bytes()).to_hex().to_string();
@@ -22123,7 +23522,10 @@ mod tests {
         let verification = db
             .query_rch_verify_runs(workspace_id, None, None, "1970-01-01T00:00:00Z")
             .map_err(work_history_error)?;
-        Ok(json!({"runs": runs, "events": events, "verification": verification}))
+        let links = db
+            .list_recorder_links_for_recovery(workspace_id)
+            .map_err(work_history_error)?;
+        Ok(json!({"runs": runs, "events": events, "links": links, "verification": verification}))
     }
 
     fn seed_recorded_recovery_state(database: &Path, workspace_id: &str) -> TestResult {
@@ -22144,6 +23546,12 @@ mod tests {
             db.insert_recorder_run_for_recovery(&active)?;
             db.insert_recorder_event_for_recovery(&recovery_recorded_event(&run, 0))?;
             db.insert_recorder_event_for_recovery(&broken)?;
+            db.insert_recorder_link_for_recovery(&recovery_recorded_link(workspace_id, &run, 0))?;
+            db.insert_recorder_link_for_recovery(&recovery_recorded_link(
+                workspace_id,
+                &active,
+                1,
+            ))?;
             db.insert_rch_verify_run_for_recovery(&recovery_verification(workspace_id, 0))?;
             db.insert_rch_verify_run_for_recovery(&recovery_verification(workspace_id, 1))?;
             Ok(())
@@ -22299,6 +23707,21 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_reparented_or_rewritten_recorder_links() -> TestResult {
+        for sql in [
+            "UPDATE recorder_links SET run_id = 'run_recovery_0001'",
+            "UPDATE recorder_links SET artifact_id = 'changed-target'",
+            "UPDATE recorder_links SET metadata = '{\"note\":\"changed\"}'",
+            "UPDATE recorder_links SET link_type = 'outcome'",
+        ] {
+            for late in [false, true] {
+                assert_recorded_change_refused("recorder_links", sql, late)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recovery_rejects_fabricated_verification_success_or_provenance() -> TestResult {
         for sql in [
             "UPDATE rch_verify_runs SET status = 'passed', exit_code = 0",
@@ -22407,6 +23830,11 @@ mod tests {
             active.payload_bytes = 0;
             active.chain_complete = true;
             let events: Vec<_> = (0..129).map(|n| recovery_recorded_event(&run, n)).collect();
+            let links: Vec<_> = (0..129)
+                .map(|n| {
+                    recovery_recorded_link(&workspace_id, if n == 128 { &active } else { &run }, n)
+                })
+                .collect();
             let mut verification: Vec<_> = (0..129)
                 .map(|n| recovery_verification(&workspace_id, n))
                 .collect();
@@ -22427,6 +23855,9 @@ mod tests {
                 db.insert_recorder_run_for_recovery(&active)?;
                 for row in &events {
                     db.insert_recorder_event_for_recovery(row)?;
+                }
+                for row in &links {
+                    db.insert_recorder_link_for_recovery(row)?;
                 }
                 for row in &verification {
                     db.insert_rch_verify_run_for_recovery(row)?;
@@ -22451,6 +23882,7 @@ mod tests {
             for (table, count) in [
                 ("recorder_runs", 2),
                 ("recorder_events", 129),
+                ("recorder_links", 129),
                 ("rch_verify_runs", 129),
             ] {
                 let entry = backup
@@ -22473,6 +23905,7 @@ mod tests {
                 "events and verification cross chunk boundary",
             )?;
             let mut expected_runs = Vec::new();
+            let mut expected_links = Vec::new();
             let mut expected_verification = Vec::new();
             for asset in assets {
                 let bytes = fs::read(Path::new(&backup.backup_path).join(&asset.path))
@@ -22520,6 +23953,7 @@ mod tests {
                     )?;
                 }
                 expected_runs.extend(chunk.runs);
+                expected_links.extend(chunk.links);
                 expected_verification.extend(chunk.verification);
             }
             let restored = restore_backup_to_side_path(&BackupRestoreOptions {
@@ -22537,6 +23971,7 @@ mod tests {
                 &BackupRecordedHistoryCounts {
                     runs: 2,
                     events: 129,
+                    links: 129,
                     verification: 129,
                 },
                 "restored recorded counts",
@@ -22580,6 +24015,15 @@ mod tests {
                     .map_err(|e| e.to_string())?,
                 events.clone(),
                 "exact event hashes, broken chain and timestamps",
+            )?;
+            for expected in &mut expected_links {
+                expected.workspace_id.clone_from(&restored_id);
+            }
+            ensure_equal(
+                db.list_recorder_links_for_recovery(&restored_id)
+                    .map_err(|e| e.to_string())?,
+                expected_links,
+                "typed links and redacted metadata survive with exact run and artifact identities",
             )?;
             let listed = crate::core::recorder::list_recorder_events(
                 &db,
@@ -22723,9 +24167,67 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             source_rows.sort_by(|a, b| a.id.cmp(&b.id));
             ensure_equal(source_rows, verification, "source verification untouched")?;
+            ensure_equal(
+                source
+                    .list_recorder_links_for_recovery(&workspace_id)
+                    .map_err(|e| e.to_string())?,
+                links,
+                "source link metadata untouched",
+            )?;
             source.close().map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn recorded_history_legacy_chunks_keep_authenticated_encoding() -> TestResult {
+        let (tempdir, workspace, database) = fixture().map_err(|e| e.message())?;
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(1)).to_string();
+        // This is the pre-links v1 field order and spelling. Its authentication
+        // must remain valid without rewriting an old archive or source key.
+        let legacy = format!(
+            "{{\"schema\":\"ee.backup.recorded_history.v1\",\"backupId\":\"backup-legacy\",\"workspaceId\":\"{workspace_id}\",\"chunkIndex\":0,\"chunkCount\":1,\"runs\":[],\"events\":[],\"verification\":[],\"authentication\":null}}"
+        );
+        let mut chunk: BackupRecordedHistory =
+            serde_json::from_str(&legacy).map_err(|e| e.to_string())?;
+        ensure(
+            chunk.links.is_empty(),
+            "legacy carrier has no fabricated links",
+        )?;
+        ensure_equal(
+            serde_json::to_string(&chunk).map_err(|e| e.to_string())?,
+            legacy.clone(),
+            "legacy authenticated bytes unchanged",
+        )?;
+        let root = StoreAuthRoot::open_or_create(workspace_keys_dir(&workspace))
+            .map_err(|e| e.to_string())?;
+        chunk.authentication = Some(
+            authenticate_artifact(
+                &root,
+                MacDomain::NativeImportRecordsRoot,
+                &recorded_history_auth_context(&workspace_id),
+                &canonical_record_hash(legacy.as_bytes()),
+                1,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let path = tempdir.path().join("legacy-recorded-history.json");
+        fs::write(
+            &path,
+            serialized_payload_bytes(&chunk).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        ensure_equal(
+            restore_recorded_history(
+                &database,
+                &workspace,
+                "backup-legacy",
+                &[restored_cass_asset(&path, "recorded_history")],
+            )
+            .map_err(|e| e.message())?,
+            BackupRecordedHistoryCounts::default(),
+            "legacy signature is accepted by production restore",
+        )
     }
 
     #[test]
@@ -22742,6 +24244,13 @@ mod tests {
             "orphan_event",
             "duplicate_event",
             "duplicate_sequence",
+            "foreign_link",
+            "orphan_link",
+            "duplicate_link",
+            "duplicate_association",
+            "oversized_links",
+            "invalid_link_type",
+            "invalid_link_metadata",
             "foreign_verification",
             "duplicate_verification",
             "late_constraint",
@@ -22765,6 +24274,7 @@ mod tests {
                 chunk_index: 0,
                 chunk_count: 1,
                 events: vec![recovery_recorded_event(&run, 0)],
+                links: vec![recovery_recorded_link(&workspace_id, &run, 0)],
                 runs: vec![run],
                 verification: vec![BackupVerificationRun {
                     row: recovery_verification(&workspace_id, 0),
@@ -22790,6 +24300,19 @@ mod tests {
                     let mut row = chunk.events[0].clone();
                     row.event_id = "evt_another".to_owned();
                     chunk.events.push(row);
+                }
+                "foreign_link" => chunk.links[0].workspace_id = "foreign".to_owned(),
+                "orphan_link" => chunk.links[0].run_id = "run_missing".to_owned(),
+                "duplicate_link" => chunk.links.push(chunk.links[0].clone()),
+                "duplicate_association" => {
+                    let mut row = chunk.links[0].clone();
+                    row.link_id = "rlink_another".to_owned();
+                    chunk.links.push(row);
+                }
+                "oversized_links" => chunk.links = vec![chunk.links[0].clone(); 129],
+                "invalid_link_type" => chunk.links[0].link_type = "unknown".to_owned(),
+                "invalid_link_metadata" => {
+                    chunk.links[0].metadata = Some("invalid-json".to_owned())
                 }
                 "foreign_verification" => {
                     chunk.verification[0].row.workspace_id = "foreign".to_owned()
@@ -22852,6 +24375,12 @@ mod tests {
                     .map_err(|e| e.to_string())?
                     .is_empty(),
                 "failure leaves no partial events",
+            )?;
+            ensure(
+                db.list_recorder_links_for_recovery(&workspace_id)
+                    .map_err(|e| e.to_string())?
+                    .is_empty(),
+                "failure leaves no partial links",
             )?;
             ensure_equal(
                 db.query_rch_verify_runs(&workspace_id, None, None, "2026-09-02T00:00:00Z")
@@ -23226,6 +24755,7 @@ mod tests {
                 source_mode: SearchSourceMode::LexicalOnly,
                 strict_source_mode: true,
                 memory_scope: crate::models::MemoryScope::Swarm,
+                no_global: false,
                 strict_scope: false,
             })
             .map_err(|e| e.to_string())?;
@@ -25419,6 +26949,7 @@ mod tests {
                     relevance_floor: Some(0.0),
                     redaction_level: RedactionLevel::Standard,
                     memory_scope: crate::models::MemoryScope::Workspace,
+                    no_global: false,
                     strict_scope: false,
                     ppr_weight: Some(0.0),
                     changed_symbols: vec![],
@@ -25777,7 +27308,7 @@ mod tests {
     fn recovery_trust_history(workspace_id: &str, memory_id: &str) -> BackupTrustHistory {
         let timestamp = "2026-09-01T00:00:00Z";
         BackupTrustHistory {
-            schema: TRUST_HISTORY_SCHEMA.to_owned(),
+            schema: TRUST_HISTORY_SCHEMA_V1.to_owned(),
             backup_id: "backup-trust".to_owned(),
             workspace_id: workspace_id.to_owned(),
             chunk_index: 0,
@@ -25831,8 +27362,275 @@ mod tests {
                 created_at: timestamp.to_owned(),
                 last_seen_at: "2026-09-04T00:00:00Z".to_owned(),
             }],
+            memory_provenance: None,
+            code_anchor_states: None,
             authentication: None,
         }
+    }
+
+    #[test]
+    fn legacy_v1_trust_history_keeps_its_authenticated_wire_shape() -> TestResult {
+        // This is the shipped v1 wire contract, deliberately independent of
+        // BackupTrustHistory so added optional fields cannot change its MAC.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct LegacyTrustHistoryV1 {
+            schema: String,
+            backup_id: String,
+            workspace_id: String,
+            chunk_index: usize,
+            chunk_count: usize,
+            seals: Vec<MemorySeal>,
+            quarantines: Vec<StoredTrustQuarantine>,
+            certificates: Vec<StoredCertificateRecord>,
+            agents: Vec<StoredAgent>,
+            authentication: Option<AuthenticatedHeader>,
+        }
+
+        let (tempdir, workspace, database) =
+            fixture_with_memory_content(crate::models::MEMORY_SEAL_PLACEHOLDER_CONTENT)
+                .map_err(|error| error.message())?;
+        let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(1)).to_string();
+        let memory_id = MemoryId::from_uuid(Uuid::from_u128(2)).to_string();
+        let history = recovery_trust_history(&workspace_id, &memory_id);
+        let mut legacy = LegacyTrustHistoryV1 {
+            schema: "ee.backup.trust_history.v1".to_owned(),
+            backup_id: "backup-trust".to_owned(),
+            workspace_id: workspace_id.clone(),
+            chunk_index: 0,
+            chunk_count: 1,
+            seals: history.seals,
+            quarantines: history.quarantines,
+            certificates: history.certificates,
+            agents: history.agents,
+            authentication: None,
+        };
+        let unsigned = serde_json::to_vec(&legacy).map_err(|error| error.to_string())?;
+        let decoded: BackupTrustHistory =
+            serde_json::from_slice(&unsigned).map_err(|error| error.to_string())?;
+        ensure_equal(
+            serde_json::to_vec(&decoded).map_err(|error| error.to_string())?,
+            unsigned.clone(),
+            "legacy v1 MAC input is byte-identical after current decoding",
+        )?;
+        let root = StoreAuthRoot::create(workspace_keys_dir(&workspace))
+            .map_err(|error| error.to_string())?;
+        legacy.authentication = Some(
+            authenticate_artifact(
+                &root,
+                MacDomain::NativeImportRecordsRoot,
+                &ArtifactContext {
+                    artifact_family: "ee.backup.trust_history.v1",
+                    record_encoding_version: "json.v1",
+                    source_key_namespace: STORE_KEY_NAMESPACE_V1,
+                    workspace_scope: &workspace_id,
+                },
+                &canonical_record_hash(&unsigned),
+                1,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let signed = serde_json::to_vec(&legacy).map_err(|error| error.to_string())?;
+        let wire: JsonValue = serde_json::from_slice(&signed).map_err(|error| error.to_string())?;
+        ensure(
+            wire.get("memoryProvenance").is_none(),
+            "legacy fixture carries no v2 memory provenance field",
+        )?;
+        let path = tempdir.path().join("legacy-trust-history.json");
+        fs::write(&path, signed).map_err(|error| error.to_string())?;
+        let counts = restore_trust_history(
+            &database,
+            &workspace,
+            "backup-trust",
+            &[restored_cass_asset(&path, "trust_history")],
+        )
+        .map_err(|error| error.message())?;
+        ensure_equal(
+            (
+                counts.seals,
+                counts.quarantines,
+                counts.certificates,
+                counts.agents,
+            ),
+            (1, 1, 1, 1),
+            "legacy authenticated trust rows remain recoverable",
+        )?;
+        let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        ensure_equal(
+            db.list_memory_seals_for_recovery(&workspace_id)
+                .map_err(|error| error.to_string())?,
+            legacy.seals,
+            "legacy seal history",
+        )?;
+        ensure_equal(
+            db.list_trust_quarantine(&workspace_id, false)
+                .map_err(|error| error.to_string())?,
+            legacy.quarantines,
+            "legacy quarantine history",
+        )?;
+        ensure_equal(
+            db.list_certificates_for_recovery(&workspace_id)
+                .map_err(|error| error.to_string())?,
+            legacy.certificates,
+            "legacy certificate history",
+        )?;
+        ensure_equal(
+            db.list_agents_for_recovery(&workspace_id)
+                .map_err(|error| error.to_string())?,
+            legacy.agents,
+            "legacy agent history",
+        )?;
+        let memory = db
+            .get_memory(&memory_id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "legacy restore lost its memory".to_owned())?;
+        ensure(
+            memory.provenance_chain_hash.is_none()
+                && memory.provenance_verification_status == "missing"
+                && memory.provenance_verified_at.is_none()
+                && memory.provenance_verification_note.is_some(),
+            "legacy recovery does not manufacture a verified provenance commitment",
+        )?;
+        let reverified = db
+            .verify_sampled_memory_provenance(&workspace_id, 100)
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            (
+                reverified.checked_count,
+                reverified.missing_count,
+                reverified.verified_count,
+            ),
+            (1, 1, 0),
+            "explicit reverification cannot certify a missing legacy commitment",
+        )
+    }
+
+    #[test]
+    fn legacy_backup_restore_reports_missing_memory_provenance() -> TestResult {
+        for legacy_kind in ["absent", "v1"] {
+            let (tempdir, workspace, database) = fixture().map_err(|error| error.message())?;
+            let workspace_id = WorkspaceId::from_uuid(Uuid::from_u128(1)).to_string();
+            let source = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let original = source
+                .list_memories(&workspace_id, None, true)
+                .map_err(|error| error.to_string())?;
+            source.close().map_err(|error| error.to_string())?;
+            let created = create_backup(&BackupCreateOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(database.clone()),
+                output_dir: None,
+                label: None,
+                redaction_level: RedactionLevel::None,
+                include_derived: false,
+                include_graph_cache: false,
+                dry_run: false,
+            })
+            .map_err(|error| error.message())?;
+            let mut manifest: JsonValue = serde_json::from_slice(
+                &fs::read(&created.manifest_path).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            let root = StoreAuthRoot::open(workspace_keys_dir(&workspace))
+                .map_err(|error| error.to_string())?;
+            let assets = manifest["derived"]
+                .as_array_mut()
+                .ok_or_else(|| "backup has no derived inventory".to_owned())?;
+            if legacy_kind == "absent" {
+                assets.retain(|asset| {
+                    asset.get("kind").and_then(JsonValue::as_str) != Some("trust_history")
+                });
+            } else {
+                for asset in assets.iter_mut().filter(|asset| {
+                    asset.get("kind").and_then(JsonValue::as_str) == Some("trust_history")
+                }) {
+                    let relative = asset["path"]
+                        .as_str()
+                        .ok_or_else(|| "trust-history asset has no path".to_owned())?
+                        .to_owned();
+                    let path = Path::new(&created.backup_path).join(&relative);
+                    let mut chunk: BackupTrustHistory = serde_json::from_slice(
+                        &fs::read(&path).map_err(|error| error.to_string())?,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    chunk.schema = "ee.backup.trust_history.v1".to_owned();
+                    chunk.memory_provenance = None;
+                    chunk.code_anchor_states = None;
+                    let mut payloads = vec![derived_payload(
+                        relative,
+                        "trust_history",
+                        "2026-09-01T00:00:00Z",
+                        None,
+                        serialized_payload_bytes(&chunk).map_err(|error| error.to_string())?,
+                    )];
+                    authenticate_trust_history_payloads(&mut payloads, Some(&root))
+                        .map_err(|error| error.message())?;
+                    fs::write(&path, &payloads[0].bytes).map_err(|error| error.to_string())?;
+                    asset["hash"] = json!(hash_bytes(&payloads[0].bytes));
+                    asset["byte_size"] = json!(payloads[0].bytes.len());
+                }
+            }
+            authenticate_backup_manifest(&mut manifest, &root).map_err(|error| error.message())?;
+            fs::write(
+                &created.manifest_path,
+                serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            let side_path = tempdir.path().join(format!("legacy-{legacy_kind}"));
+            let mut options = BackupRestoreOptions {
+                workspace_path: workspace.clone(),
+                backup_path: PathBuf::from(&created.backup_path),
+                side_path: side_path.clone(),
+                restore_graph_cache: false,
+                dry_run: true,
+            };
+            for dry_run in [true, false] {
+                options.dry_run = dry_run;
+                let restored =
+                    restore_backup_to_side_path(&options).map_err(|error| error.message())?;
+                let warning = restored
+                    .degraded
+                    .iter()
+                    .find(|entry| entry.code == BACKUP_MEMORY_PROVENANCE_UNAVAILABLE_CODE)
+                    .ok_or_else(|| format!("{legacy_kind} recovery omitted provenance warning"))?;
+                ensure_equal(
+                    warning.severity.as_str(),
+                    "warning",
+                    "legacy provenance severity",
+                )?;
+                ensure(
+                    warning.message.contains("missing commitments")
+                        && warning.message.contains("not reverified")
+                        && warning.next_action.contains("original workspace"),
+                    "legacy recovery explains missing authority and its repair",
+                )?;
+                if dry_run {
+                    ensure(!side_path.exists(), "legacy preview is read-only")?;
+                } else {
+                    ensure_equal(restored.imported_memory_count, 1, "legacy memory count")?;
+                    let db = DbConnection::open_file(Path::new(&restored.restored_database_path))
+                        .map_err(|error| error.to_string())?;
+                    let memories = db
+                        .list_memories(&workspace_id, None, true)
+                        .map_err(|error| error.to_string())?;
+                    ensure(
+                        memories.len() == 1
+                            && memories[0].provenance_chain_hash.is_none()
+                            && memories[0].provenance_verification_status == "missing"
+                            && memories[0].provenance_verified_at.is_none(),
+                        "legacy backup restores content without inventing provenance evidence",
+                    )?;
+                }
+            }
+            let source = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            ensure_equal(
+                source
+                    .list_memories(&workspace_id, None, true)
+                    .map_err(|error| error.to_string())?,
+                original,
+                "legacy restoration leaves source provenance unchanged",
+            )?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -26138,6 +27936,7 @@ mod tests {
                 source_mode: SearchSourceMode::LexicalOnly,
                 strict_source_mode: true,
                 memory_scope: crate::models::MemoryScope::Workspace,
+                no_global: false,
                 strict_scope: false,
             })
             .map_err(|e| e.to_string())?;
@@ -26170,6 +27969,7 @@ mod tests {
                     relevance_floor: Some(0.0),
                     redaction_level: RedactionLevel::Standard,
                     memory_scope: crate::models::MemoryScope::Workspace,
+                    no_global: false,
                     strict_scope: false,
                     ppr_weight: Some(0.0),
                     changed_symbols: Vec::new(),
@@ -26266,7 +28066,6 @@ mod tests {
                 .map_err(|e| e.to_string())?;
             db.close().map_err(|e| e.to_string())?;
             match defect {
-                "schema" => chunk.schema = "ee.backup.trust_history.v999".to_owned(),
                 "backup" => chunk.backup_id = "other-backup".to_owned(),
                 "missing_chunk" => chunk.chunk_count = 2,
                 "oversize" => chunk.agents.resize(129, chunk.agents[0].clone()),
@@ -26300,6 +28099,9 @@ mod tests {
             }
             if defect == "unsigned" {
                 signed.authentication = None;
+            }
+            if defect == "schema" {
+                signed.schema = "ee.backup.trust_history.v999".to_owned();
             }
             let path = tempdir.path().join("trust-history.json");
             fs::write(
@@ -27350,6 +29152,7 @@ mod tests {
                         relevance_floor: None,
                         redaction_level: RedactionLevel::Standard,
                         memory_scope: crate::models::MemoryScope::Swarm,
+                        no_global: false,
                         strict_scope: false,
                         ppr_weight: Some(0.0),
                         changed_symbols: Vec::new(),
@@ -28836,7 +30639,7 @@ mod tests {
             .canonicalize()
             .map_err(|error| error.to_string())?
             .join("backups");
-        let created = create_backup(&BackupCreateOptions {
+        let options = BackupCreateOptions {
             workspace_path: workspace.clone(),
             database_path: Some(database),
             output_dir: Some(out),
@@ -28849,8 +30652,23 @@ mod tests {
             include_derived,
             include_graph_cache: include_derived,
             dry_run: false,
-        })
-        .map_err(|error| error.message())?;
+        };
+        let (created, queries) = crate::db::capture_query_sql_for_test(|| create_backup(&options));
+        let created = created.map_err(|error| error.message())?;
+        let ordered_reads: Vec<_> = queries
+            .iter()
+            .filter(|sql| {
+                sql.contains("FROM evidence_spans WHERE workspace_id = ?1 ORDER BY session_id")
+            })
+            .map(String::as_str)
+            .collect();
+        ensure(
+            !ordered_reads.is_empty()
+                && ordered_reads
+                    .iter()
+                    .all(|sql| sql.starts_with("SELECT id, rowid FROM evidence_spans ")),
+            "archive capture must not order or retain a full workspace of transcript bodies",
+        )?;
         let session_asset = created
             .derived
             .iter()

@@ -144,7 +144,7 @@ fn streams(query: &RecallQuery) -> Vec<Stream> {
         }
     }
     for path in &query.diff_paths {
-        path_selectors.insert((normalize_recall_path_selector(path), false));
+        path_selectors.insert((super::diff_path_identity(path).to_owned(), false));
     }
     let mut streams = Vec::new();
     if !path_selectors.is_empty() {
@@ -162,6 +162,49 @@ fn streams(query: &RecallQuery) -> Vec<Stream> {
         ));
     }
     streams
+}
+
+fn load_seal_admissions(
+    db: &DbConnection,
+    ids: &[&str],
+    cache: &mut BTreeMap<String, Option<&'static str>>,
+) -> crate::db::Result<()> {
+    let pending = ids
+        .iter()
+        .copied()
+        .filter(|id| !cache.contains_key(*id))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    match db.get_effective_memory_seals_batch(&pending) {
+        Ok(seals) => {
+            for id in pending {
+                let denial = seals
+                    .get(id)
+                    .is_some_and(crate::models::MemorySeal::is_sealed)
+                    .then_some("sealed");
+                cache.insert(id.to_owned(), denial);
+            }
+        }
+        Err(DbError::MalformedRow { .. }) => {
+            // Preserve isolated malformed-source filtering. A damaged root
+            // must not suppress unrelated candidates or consume their slots.
+            for id in pending {
+                let denial = match db.get_effective_memory_seal(id) {
+                    Ok(Some(seal)) if seal.is_sealed() => Some("sealed"),
+                    Ok(_) => None,
+                    Err(DbError::MalformedRow { .. }) => Some("malformed"),
+                    Err(_) => return Err(error()),
+                };
+                cache.insert(id.to_owned(), denial);
+            }
+        }
+        Err(_) => return Err(error()),
+    }
+    Ok(())
 }
 
 pub(super) fn load(
@@ -196,7 +239,7 @@ fn load_bounded(
     let diffs = query
         .diff_paths
         .iter()
-        .map(|p| normalize_recall_path_selector(p))
+        .map(|path| super::diff_path_identity(path))
         .collect::<BTreeSet<_>>();
     let symbols = query
         .symbols
@@ -207,6 +250,7 @@ fn load_bounded(
     let mut scanned = 0;
     let mut best = BTreeMap::<String, RecallCandidateRow>::new();
     let mut denied = BTreeMap::<String, &'static str>::new();
+    let mut seal_admissions = BTreeMap::new();
     let mut surface_matches = BTreeSet::new();
     let mut invalid_anchors = 0;
     while scanned < max_rows && streams.iter().any(|stream| !stream.done) {
@@ -224,15 +268,17 @@ fn load_bounded(
             // review. Resolve the page's native memory holds in this same
             // snapshot before scoring, candidate caps, body hydration or hints.
             // The shared reader deduplicates IDs and never reads feedback text.
-            let held = crate::core::memory_lifecycle::pending_memory_review_ids(
-                db,
-                workspace,
-                &page
-                    .iter()
-                    .filter_map(|row| row.get(0).and_then(Value::as_str))
-                    .collect::<Vec<_>>(),
-            )
-            .map_err(|_| error())?;
+            let page_ids = page
+                .iter()
+                .filter_map(|row| row.get(0).and_then(Value::as_str))
+                .collect::<Vec<_>>();
+            let held =
+                crate::core::memory_lifecycle::pending_memory_review_ids(db, workspace, &page_ids)
+                    .map_err(|_| error())?;
+            // The inline projection validates the leaf sidecar. Resolve any
+            // inherited authority before ranking; cache across anchor streams
+            // so path/symbol duplicates do not cause per-anchor seal queries.
+            load_seal_admissions(db, &page_ids, &mut seal_admissions)?;
             for row in page {
                 let key = (
                     text(&row, 10)?.to_owned(),
@@ -263,6 +309,10 @@ fn load_bounded(
                 }
                 if let Some(reason) = super::admission::denial(&row, &key.0, workspace, at) {
                     denied.insert(key.0, reason);
+                    continue;
+                }
+                if let Some(reason) = seal_admissions.get(&key.0).ok_or_else(error)? {
+                    denied.insert(key.0, *reason);
                     continue;
                 }
                 if held.contains(&key.0) {
@@ -327,9 +377,7 @@ fn load_bounded(
                     provenance: Vec::new(),
                 };
                 surface_matches.insert(key.0.clone());
-                if !query.kinds.is_empty() && !query.kinds.contains(&candidate.kind)
-                    || !query.levels.is_empty() && !query.levels.contains(&candidate.level)
-                {
+                if !super::matches_recall_filters(query, &candidate) {
                     continue;
                 }
                 best.entry(key.0)
@@ -352,9 +400,6 @@ fn load_bounded(
     }
     let mut ranked = best
         .into_values()
-        .filter(|row| {
-            !query.stale_only || row.freshness_state != MemoryAnchorFreshnessState::Current
-        })
         .map(|row| (score_row(&row, query.stale_anchor_penalty).score, row))
         .collect::<Vec<_>>();
     ranked.sort_by(|(a_score, a), (b_score, b)| {
@@ -485,6 +530,53 @@ mod tests {
         .unwrap();
         snapshot.finish_db().unwrap();
         scan
+    }
+
+    #[test]
+    fn stale_recall_finds_a_drifted_symbol_even_with_a_current_path_on_the_same_memory() {
+        let db = fixture();
+        let id = seed(
+            &db,
+            1,
+            "Review the entry point. anchor:path:src/worker.rs anchor:symbol:Worker::start",
+            0.9,
+        );
+        db.execute_raw(
+            "UPDATE memory_anchors SET freshness_state = 'stale' WHERE anchor_kind = 'symbol'",
+        )
+        .unwrap();
+        let mut query = RecallQuery {
+            paths: vec!["src/worker.rs".to_owned()],
+            symbols: vec!["Worker::start".to_owned()],
+            ..RecallQuery::default()
+        };
+        let ordinary = super::super::run_recall(&db, WORKSPACE, &query).unwrap();
+        assert_eq!(ordinary.items.len(), 1);
+        assert_eq!(
+            ordinary.items[0].anchor.path.as_deref(),
+            Some("src/worker.rs")
+        );
+
+        query.stale_only = true;
+        let drift = super::super::run_recall(&db, WORKSPACE, &query).unwrap();
+        assert_eq!(drift.total_matched, 1);
+        assert_eq!(drift.items[0].memory_id, id);
+        assert_eq!(
+            drift.items[0].anchor.symbol.as_deref(),
+            Some("Worker::start")
+        );
+        assert_eq!(drift.items[0].freshness_state, "stale");
+        assert!(drift.items[0].repair.is_some());
+
+        query.symbols.clear();
+        let current_only = super::super::run_recall(&db, WORKSPACE, &query).unwrap();
+        assert!(current_only.items.is_empty());
+        assert!(
+            current_only
+                .degraded
+                .iter()
+                .any(|entry| entry.code == super::super::RECALL_FILTERED_EMPTY_CODE)
+        );
     }
 
     #[test]

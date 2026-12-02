@@ -105,6 +105,11 @@
       "finding": "state_directory_permission_drift",
       "op_kind": "chmod",
       "effect": "repair"
+    },
+    {
+      "finding": "policy_safety_inconsistent",
+      "op_kind": "manual",
+      "effect": "guidance"
     }
   ],
   "exit_codes": [

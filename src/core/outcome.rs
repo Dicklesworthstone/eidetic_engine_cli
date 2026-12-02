@@ -24,12 +24,12 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use asupersync::Outcome;
 use asupersync::types::{CancelKind, CancelReason, PanicPayload};
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::core::bayes::{
@@ -45,8 +45,8 @@ use crate::db::{
     CreateAuditInput, CreateCurationCandidateInput, CreateFeedbackEventInput,
     CreateFeedbackQuarantineInput, CreateOutcomeEvidenceInput, DbConnection, FeedbackCounts,
     OutcomeEvidenceSource, StoredFeedbackEvent, StoredFeedbackQuarantine,
-    UpsertAgentContextProfileInput, audit_actions, feedback_scoring, generate_audit_id,
-    generate_audit_id_seeded,
+    UpsertAgentContextProfileInput, WRITE_IMMUNE_QUARANTINE_HASH_PREFIX, audit_actions,
+    feedback_scoring, generate_audit_id, generate_audit_id_seeded,
 };
 use crate::models::degradation::{HARMFUL_BURST_QUARANTINE_CODE, SPRT_QUARANTINE_CODE};
 use crate::models::{
@@ -675,6 +675,8 @@ pub struct OutcomeQuarantineReviewReport {
     pub dry_run: bool,
     pub feedback_event_id: Option<String>,
     pub audit_id: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<OutcomeDegradation>,
 }
 
 impl OutcomeQuarantineReviewReport {
@@ -690,13 +692,17 @@ impl OutcomeQuarantineReviewReport {
 
     #[must_use]
     pub fn human_summary(&self) -> String {
-        format!(
+        let mut message = format!(
             "Feedback quarantine {}\n  ID: {}\n  Changed: {}\n  Audit: {}\n",
             self.action,
             self.quarantine_id,
             self.changed,
             self.audit_id.as_deref().unwrap_or("none")
-        )
+        );
+        for entry in &self.degraded {
+            message.push_str(&format!("  {}: {}\n", entry.code, entry.message));
+        }
+        message
     }
 }
 
@@ -742,7 +748,7 @@ pub struct OutcomeRecordReport {
 /// `details` payload for structured per-code metadata. Lives next to
 /// `OutcomeRecordReport` rather than at the model layer because the only
 /// emitter today is the outcome write path.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct OutcomeDegradation {
     pub code: String,
     pub severity: String,
@@ -1061,10 +1067,11 @@ fn record_outcome_inner(
 
     let record = || {
         let target = if require_learning_observation && target_type == "candidate" {
-            // Typed learn observe/close envelopes use external experiment IDs,
-            // not curation candidate IDs. Only the private learning entrypoint
-            // can select this lane; its mandatory sidecar is validated below.
-            resolve_external_outcome_workspace(&connection, options.workspace_id.as_deref())?
+            resolve_learning_experiment_workspace(
+                &connection,
+                &target_id,
+                options.workspace_id.as_deref(),
+            )?
         } else {
             resolve_target_workspace(
                 &connection,
@@ -1072,6 +1079,11 @@ fn record_outcome_inner(
                 &target_id,
                 options.workspace_id.as_deref(),
                 options.prompt_injection_guard,
+                if options.dry_run {
+                    OutcomeTargetAdmission::Live
+                } else {
+                    OutcomeTargetAdmission::OwnershipOnly
+                },
             )?
         };
 
@@ -1098,30 +1110,154 @@ fn record_outcome_inner(
                 .is_some_and(|reason| !reason.trim().is_empty());
 
         if options.dry_run {
-            let feedback = current_feedback_summary(&connection, &target_type, &target_id)?;
-            trace_sprt_quarantine("dependency_check", 0, &[]);
-            let sprt = sprt_quarantine_decision_preview(
+            // A preview still requires a live target, even for a durable receipt.
+            require_current_memory_outcome_revision(&connection, &target_type, &target_id)?;
+        }
+        let learning_observation = if require_learning_observation
+            && let Some(id) = event_id.as_deref()
+        {
+            Some(
+                crate::core::learn::learning_observation_for_feedback(&feedback_input, id)
+                    .map_err(|error| DomainError::Usage {
+                        message: format!("Invalid learning feedback evidence: {error}"),
+                        repair: Some("Review the learn observe or learn close payload.".to_owned()),
+                    })?
+                    .ok_or_else(|| DomainError::Usage {
+                        message: "Learning feedback requires a matching typed experiment observation or outcome.".to_owned(),
+                        repair: Some("Use ee learn observe or ee learn close.".to_owned()),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let existing = match event_id.as_deref() {
+            Some(id) => existing_feedback_outcome(&connection, id, &feedback_input)?,
+            None => None,
+        };
+        #[cfg(test)]
+        if !options.dry_run {
+            observe_outcome_admission_for_test(
+                OutcomeAdmissionTestStage::AfterEventLookup,
+                &connection,
+            );
+        }
+        if let Some(existing) = existing {
+            let (status, quarantine) = match existing {
+                ExistingFeedbackOutcome::Recorded => (OutcomeRecordStatus::AlreadyRecorded, None),
+                ExistingFeedbackOutcome::Quarantined(summary) => {
+                    (OutcomeRecordStatus::Quarantined, Some(summary))
+                }
+            };
+            if !options.dry_run
+                && status == OutcomeRecordStatus::AlreadyRecorded
+                && let Some((observation_id, observation)) = learning_observation.as_ref()
+            {
+                // Exact feedback equality was proved above under the owner
+                // fence. Repair a legacy partial write without learning twice.
+                let write_operation = crate::core::write_owner::WriteOperation::OutcomeRecord {
+                    workspace_id: target.workspace_id.clone(),
+                    memory_id: target_id.clone(),
+                    outcome_type: signal.clone(),
+                    details: feedback_input.reason.clone(),
+                };
+                crate::core::write_owner::run_one_shot_write_intake(
+                    outcome_write_intake_workspace_path(options.database_path),
+                    &write_operation,
+                    || {
+                        connection
+                            .with_transaction(|| {
+                                connection.insert_learning_observation_exact(observation_id, observation)
+                            })
+                            .map_err(|error| DomainError::Storage {
+                                message: format!("Failed to restore learning observation: {error}"),
+                                repair: Some("Inspect ee learn summary --json before retrying the exact observation.".to_owned()),
+                            })
+                    },
+                )?;
+            }
+            let feedback = current_feedback_summary(
                 &connection,
                 &target.workspace_id,
-                &signal,
-                source_id.as_deref(),
+                &target_type,
+                &target_id,
             )?;
-            let burst_quarantine = harmful_quarantine_preview(
+            trace_sprt_quarantine("response", 0, &[]);
+            return Ok(OutcomeRecordReport {
+                version: env!("CARGO_PKG_VERSION"),
+                status,
+                dry_run: options.dry_run,
+                event_id,
+                audit_id: None,
+                target_type,
+                target_id,
+                workspace_id: target.workspace_id,
+                target_verified: target.verified,
+                signal,
+                weight,
+                source_type,
+                source_id,
+                reason_present: feedback_input.reason.is_some(),
+                evidence_json_present: evidence_json.is_some(),
+                session_id,
+                quarantine,
+                feedback,
+                degraded: Vec::new(),
+                confidence_before: None,
+                confidence_after: None,
+            });
+        }
+
+        // Exact receipts above retain their identity after later retirement
+        // or evidence withdrawal. A new observation still needs current live
+        // admission, under the same writer fence as its ownership and commit.
+        if !options.dry_run && matches!(target_type.as_str(), "rule" | "evidence") {
+            resolve_target_workspace(
                 &connection,
-                &target.workspace_id,
-                &signal,
-                source_id.as_deref(),
+                &target_type,
+                &target_id,
+                Some(&target.workspace_id),
+                options.prompt_injection_guard,
+                OutcomeTargetAdmission::Live,
+            )?;
+        }
+        // A retry belongs to its already-recorded observation, even if the
+        // target was revised later. Only new observations require the current
+        // revision; do not redirect feedback to a different memory implicitly.
+        if !options.dry_run {
+            require_current_memory_outcome_revision(&connection, &target_type, &target_id)?;
+        }
+        trace_sprt_quarantine("dependency_check", 0, &[]);
+        let sprt = sprt_quarantine_decision_preview(
+            &connection,
+            &target.workspace_id,
+            &signal,
+            weight,
+            source_id.as_deref(),
+        )?;
+        let burst_quarantine = harmful_quarantine_preview(
+            &connection,
+            &target.workspace_id,
+            &signal,
+            weight,
+            source_id.as_deref(),
+            options.harmful_per_source_per_hour,
+            options.harmful_burst_window_seconds,
+        )?;
+        let sprt_quarantine = sprt.as_ref().and_then(|decision| {
+            sprt_quarantine_summary(
+                decision,
                 options.harmful_per_source_per_hour,
                 options.harmful_burst_window_seconds,
+            )
+        });
+        let quarantine = outcome_quarantine_with_cause(burst_quarantine, sprt_quarantine);
+        if options.dry_run {
+            let feedback = current_feedback_summary(
+                &connection,
+                &target.workspace_id,
+                &target_type,
+                &target_id,
             )?;
-            let sprt_quarantine = sprt.as_ref().and_then(|decision| {
-                sprt_quarantine_summary(
-                    decision,
-                    options.harmful_per_source_per_hour,
-                    options.harmful_burst_window_seconds,
-                )
-            });
-            let quarantine = outcome_quarantine_with_cause(burst_quarantine, sprt_quarantine);
             trace_sprt_quarantine("response", 0, &[]);
             // Dry-run preview surfaces the same degraded code as the persisted
             // path, but without persisted quarantine candidate IDs.
@@ -1161,117 +1297,12 @@ fn record_outcome_inner(
                 repair: Some("ee outcome <target-id> --signal helpful".to_string()),
             });
         };
-        let learning_observation = if require_learning_observation {
-            Some(
-                crate::core::learn::learning_observation_for_feedback(&feedback_input, &event_id)
-                    .map_err(|error| DomainError::Usage {
-                        message: format!("Invalid learning feedback evidence: {error}"),
-                        repair: Some("Review the learn observe or learn close payload.".to_owned()),
-                    })?
-                    .ok_or_else(|| DomainError::Usage {
-                        message: "Learning feedback requires a matching typed experiment observation or outcome.".to_owned(),
-                        repair: Some("Use ee learn observe or ee learn close.".to_owned()),
-                    })?,
-            )
-        } else {
-            None
-        };
-        let existing = existing_feedback_outcome(&connection, &event_id, &feedback_input)?;
-        #[cfg(test)]
-        observe_outcome_admission_for_test(
-            OutcomeAdmissionTestStage::AfterEventLookup,
-            &connection,
-        );
-        if let Some(existing) = existing {
-            let (status, quarantine) = match existing {
-                ExistingFeedbackOutcome::Recorded => (OutcomeRecordStatus::AlreadyRecorded, None),
-                ExistingFeedbackOutcome::Quarantined(summary) => {
-                    (OutcomeRecordStatus::Quarantined, Some(summary))
-                }
-            };
-            if status == OutcomeRecordStatus::AlreadyRecorded
-                && let Some((observation_id, observation)) = learning_observation.as_ref()
-            {
-                // Exact feedback equality was proved above under the owner
-                // fence. Repair a legacy partial write without learning twice.
-                let write_operation = crate::core::write_owner::WriteOperation::OutcomeRecord {
-                    workspace_id: target.workspace_id.clone(),
-                    memory_id: target_id.clone(),
-                    outcome_type: signal.clone(),
-                    details: feedback_input.reason.clone(),
-                };
-                crate::core::write_owner::run_one_shot_write_intake(
-                    outcome_write_intake_workspace_path(options.database_path),
-                    &write_operation,
-                    || {
-                        connection
-                            .with_transaction(|| {
-                                connection.insert_learning_observation_exact(observation_id, observation)
-                            })
-                            .map_err(|error| DomainError::Storage {
-                                message: format!("Failed to restore learning observation: {error}"),
-                                repair: Some("Inspect ee learn summary --json before retrying the exact observation.".to_owned()),
-                            })
-                    },
-                )?;
-            }
-            let feedback = current_feedback_summary(&connection, &target_type, &target_id)?;
-            trace_sprt_quarantine("response", 0, &[]);
-            return Ok(OutcomeRecordReport {
-                version: env!("CARGO_PKG_VERSION"),
-                status,
-                dry_run: false,
-                event_id: Some(event_id),
-                audit_id: None,
-                target_type,
-                target_id,
-                workspace_id: target.workspace_id,
-                target_verified: target.verified,
-                signal,
-                weight,
-                source_type,
-                source_id,
-                reason_present: feedback_input.reason.is_some(),
-                evidence_json_present: evidence_json.is_some(),
-                session_id,
-                quarantine,
-                feedback,
-                degraded: Vec::new(),
-                confidence_before: None,
-                confidence_after: None,
-            });
-        }
-
-        trace_sprt_quarantine("dependency_check", 0, &[]);
-        let sprt = sprt_quarantine_decision_preview(
-            &connection,
-            &target.workspace_id,
-            &signal,
-            source_id.as_deref(),
-        )?;
-        let burst_quarantine = harmful_quarantine_preview(
-            &connection,
-            &target.workspace_id,
-            &signal,
-            source_id.as_deref(),
-            options.harmful_per_source_per_hour,
-            options.harmful_burst_window_seconds,
-        )?;
-        let sprt_quarantine = sprt.as_ref().and_then(|decision| {
-            sprt_quarantine_summary(
-                decision,
-                options.harmful_per_source_per_hour,
-                options.harmful_burst_window_seconds,
-            )
-        });
         #[cfg(test)]
         observe_outcome_admission_for_test(
             OutcomeAdmissionTestStage::AfterAdmissionRead,
             &connection,
         );
-        if let Some((quarantine_cause, quarantine)) =
-            outcome_quarantine_with_cause(burst_quarantine, sprt_quarantine)
-        {
+        if let Some((quarantine_cause, quarantine)) = quarantine {
             let quarantine_id = id_source.next_feedback_quarantine_id();
             let raw_event_hash = raw_feedback_event_hash(&event_id, &feedback_input)?;
             let reason = quarantine.reason.clone();
@@ -1329,7 +1360,12 @@ fn record_outcome_inner(
                         })
                 },
             )?;
-            let feedback = current_feedback_summary(&connection, &target_type, &target_id)?;
+            let feedback = current_feedback_summary(
+                &connection,
+                &target.workspace_id,
+                &target_type,
+                &target_id,
+            )?;
             trace_sprt_quarantine("response", 0, &[]);
             let final_quarantine = OutcomeQuarantineSummary {
                 id: Some(quarantine_id.clone()),
@@ -1479,7 +1515,8 @@ fn record_outcome_inner(
         let (confidence_before, confidence_after) =
             confidence.map_or((None, None), |(before, after)| (Some(before), Some(after)));
 
-        let feedback = current_feedback_summary(&connection, &target_type, &target_id)?;
+        let feedback =
+            current_feedback_summary(&connection, &target.workspace_id, &target_type, &target_id)?;
 
         trace_sprt_quarantine("response", 0, &[]);
         Ok(OutcomeRecordReport {
@@ -1529,10 +1566,12 @@ fn record_outcome_inner(
 
     // Candidate proposals are optional postcommit work. They must not extend
     // the owner interval needed for mandatory admission and learning.
-    if matches!(
-        report.status,
-        OutcomeRecordStatus::Recorded | OutcomeRecordStatus::AlreadyRecorded
-    ) && report.target_type == "memory"
+    if !report.dry_run
+        && matches!(
+            report.status,
+            OutcomeRecordStatus::Recorded | OutcomeRecordStatus::AlreadyRecorded
+        )
+        && report.target_type == "memory"
         && is_harmful_signal(&report.signal)
         && report.weight > 0.0
         && let Some(event_id) = report.event_id.as_deref()
@@ -1546,7 +1585,7 @@ fn record_outcome_inner(
             &connection,
             &report.workspace_id,
             &report.target_id,
-            event_id,
+            Some(event_id),
             options.actor.as_deref(),
             id_source,
         ) {
@@ -1768,6 +1807,12 @@ fn apply_memory_outcome_in_txn(
             memory.workspace_id == feedback.workspace_id && memory.tombstoned_at.is_none()
         })
         .ok_or_else(missing_target)?;
+    if connection
+        .get_memory_superseded_at(&feedback.target_id)?
+        .is_some()
+    {
+        return Err(missing_target());
+    }
     let (current_alpha, current_beta) = connection
         .get_memory_bayes_posterior(&feedback.target_id)?
         .ok_or_else(missing_target)?;
@@ -2278,6 +2323,13 @@ pub(crate) fn validate_anti_pattern_candidate_feedback(
             memory.workspace_id == stored.workspace_id && memory.tombstoned_at.is_none()
         })
         .ok_or_else(invalid)?;
+    if connection
+        .get_memory_superseded_at(target_id)
+        .map_err(anti_pattern_feedback_storage_error)?
+        .is_some()
+    {
+        return Err(invalid());
+    }
     if stored.proposed_content.as_deref()
         != Some(anti_pattern_candidate_content(&memory.content, unique_ids.len()).as_str())
     {
@@ -2297,7 +2349,7 @@ fn maybe_propose_anti_pattern_candidate(
     connection: &DbConnection,
     workspace_id: &str,
     target_id: &str,
-    event_id: &str,
+    trigger_event_id: Option<&str>,
     actor: Option<&str>,
     id_source: &mut OutcomeIdSource<'_>,
 ) -> Result<Option<OutcomeDegradation>, DomainError> {
@@ -2309,7 +2361,7 @@ fn maybe_propose_anti_pattern_candidate(
             connection,
             workspace_id,
             target_id,
-            event_id,
+            trigger_event_id,
             actor,
             id_source,
         )
@@ -2330,7 +2382,7 @@ fn propose_anti_pattern_candidate_in_transaction(
     connection: &DbConnection,
     workspace_id: &str,
     target_id: &str,
-    event_id: &str,
+    trigger_event_id: Option<&str>,
     actor: Option<&str>,
     id_source: &mut OutcomeIdSource<'_>,
 ) -> Result<Option<OutcomeDegradation>, DomainError> {
@@ -2347,6 +2399,17 @@ fn propose_anti_pattern_candidate_in_transaction(
         return Ok(None);
     }
 
+    // A hold can clear without supplying a feedback event. Choose its trigger
+    // from the accepted evidence in the same snapshot as the candidate audit.
+    let Some(event_id) = trigger_event_id.or_else(|| {
+        evidence
+            .harmful_events
+            .last()
+            .map(|event| event.id.as_str())
+    }) else {
+        return Ok(None);
+    };
+
     let Some(memory) = connection
         .get_memory(target_id)
         .map_err(|error| DomainError::Storage {
@@ -2357,6 +2420,28 @@ fn propose_anti_pattern_candidate_in_transaction(
     else {
         return Ok(None);
     };
+    if connection
+        .get_memory_superseded_at(target_id)
+        .map_err(anti_pattern_feedback_storage_error)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+
+    // Another source's pending review still holds this memory, even if the
+    // just-released observation itself helped establish a valid quorum.
+    let pending = connection
+        .query(
+            "SELECT 1 FROM feedback_quarantine WHERE workspace_id = ?1 AND target_type = 'memory' AND target_id = ?2 AND status = 'pending' LIMIT 1",
+            &[
+                sqlmodel_core::Value::Text(workspace_id.to_owned()),
+                sqlmodel_core::Value::Text(target_id.to_owned()),
+            ],
+        )
+        .map_err(anti_pattern_feedback_storage_error)?;
+    if !pending.is_empty() {
+        return Ok(None);
+    }
 
     let candidate_id = anti_pattern_candidate_id(workspace_id, target_id);
     if connection
@@ -2658,7 +2743,9 @@ fn harmful_burst_quarantine_recovery_actions() -> Vec<serde_json::Value> {
             "priority": 2,
             "kind": RecoveryKind::Config.as_str(),
             "configPath": ".ee/config.toml",
-            "configKey": "outcome.harmful_per_source_per_hour",
+            // The key the config loader reads (`[feedback]`); the hint used to name an
+            // `outcome.` key that nothing reads.
+            "configKey": crate::config::merge::FEEDBACK_HARMFUL_PER_SOURCE_PER_HOUR_KEY,
             "valueHint": "<higher integer if a burst is expected>",
             "rationale": "Raise the cap persistently if your domain legitimately produces high-rate harmful signals.",
         }),
@@ -2742,7 +2829,7 @@ pub fn review_feedback_quarantine(
 
     let action = if options.reject { "reject" } else { "release" };
     if row.status != "pending" {
-        return Ok(outcome_quarantine_review_report(
+        let mut report = outcome_quarantine_review_report(
             &prepared,
             &quarantine_id,
             QuarantineReviewSummary {
@@ -2750,12 +2837,35 @@ pub fn review_feedback_quarantine(
                 status: "already_reviewed",
                 changed: false,
                 dry_run: options.dry_run,
-                feedback_event_id: row.released_feedback_event_id,
+                feedback_event_id: row.released_feedback_event_id.clone(),
                 audit_id: None,
             },
-        ));
+        );
+        if row.status == "released" && !options.reject && !options.dry_run {
+            complete_released_feedback_proposal(&connection, &row, options.actor, &mut report);
+        }
+        if row.status == "rejected"
+            && options.reject
+            && !options.dry_run
+            && !row.is_write_immune_hold()
+        {
+            complete_deferred_feedback_proposal(&connection, &row, options.actor, &mut report);
+        }
+        return Ok(report);
+    }
+    if row.is_write_immune_hold() {
+        let summary = review_write_immune_quarantine(&connection, &row, options)?;
+        let mut report = outcome_quarantine_review_report(&prepared, &quarantine_id, summary);
+        if report.status == "released" {
+            complete_deferred_feedback_proposal(&connection, &row, options.actor, &mut report);
+        }
+        return Ok(report);
     }
     if options.dry_run {
+        if !options.reject {
+            let (event_id, feedback_input) = quarantined_feedback_event(&row, None)?;
+            validate_quarantined_feedback_target(&connection, &feedback_input, &event_id)?;
+        }
         return Ok(outcome_quarantine_review_report(
             &prepared,
             &quarantine_id,
@@ -2772,35 +2882,14 @@ pub fn review_feedback_quarantine(
 
     if options.reject {
         let summary = reject_feedback_quarantine_audited(&connection, &row, options.actor)?;
-        return Ok(outcome_quarantine_review_report(
-            &prepared,
-            &quarantine_id,
-            summary,
-        ));
+        let mut report = outcome_quarantine_review_report(&prepared, &quarantine_id, summary);
+        if report.status == "rejected" {
+            complete_deferred_feedback_proposal(&connection, &row, options.actor, &mut report);
+        }
+        return Ok(report);
     }
 
-    let event_id = row
-        .proposed_event_id
-        .clone()
-        .unwrap_or_else(generate_feedback_event_id);
-    let feedback_input = CreateFeedbackEventInput {
-        workspace_id: row.workspace_id.clone(),
-        target_type: row.target_type.clone(),
-        target_id: row.target_id.clone(),
-        signal: row.signal.clone(),
-        weight: row.weight,
-        source_type: row.source_type.clone(),
-        source_id: Some(row.source_id.clone()),
-        reason: row.event_reason.clone(),
-        evidence_json: row.evidence_json.clone(),
-        session_id: row.session_id.clone(),
-    };
-    if !quarantined_feedback_hash_matches(&event_id, &feedback_input, &row.raw_event_hash)? {
-        return Err(DomainError::PolicyDenied {
-            message: format!("quarantined feedback payload hash mismatch for {}", row.id),
-            repair: Some(format!("ee outcome quarantine release {} --reject", row.id)),
-        });
-    }
+    let (event_id, feedback_input) = quarantined_feedback_event(&row, None)?;
     let summary = release_feedback_quarantine_audited(
         &connection,
         &row,
@@ -2808,11 +2897,333 @@ pub fn review_feedback_quarantine(
         &feedback_input,
         options.actor,
     )?;
-    Ok(outcome_quarantine_review_report(
-        &prepared,
-        &quarantine_id,
-        summary,
-    ))
+    let mut report = outcome_quarantine_review_report(&prepared, &quarantine_id, summary);
+    complete_released_feedback_proposal(&connection, &row, options.actor, &mut report);
+    Ok(report)
+}
+
+// A release commits the original observation and its learning first. Its
+// optional proposal can then fail independently and be repaired on exact
+// review replay, just as it can for an ordinary feedback receipt.
+fn complete_released_feedback_proposal(
+    connection: &DbConnection,
+    row: &StoredFeedbackQuarantine,
+    actor: Option<&str>,
+    report: &mut OutcomeQuarantineReviewReport,
+) {
+    if row.target_type != "memory" {
+        return;
+    }
+    if row.is_write_immune_hold() {
+        complete_deferred_feedback_proposal(connection, row, actor, report);
+        return;
+    }
+    let Some(event_id) = report.feedback_event_id.as_deref() else {
+        return;
+    };
+    let proposed = (|| {
+        let (held_event_id, input) = quarantined_feedback_event(row, Some(event_id))?;
+        if held_event_id != event_id
+            || !matches!(
+                existing_feedback_outcome(connection, event_id, &input)?,
+                Some(ExistingFeedbackOutcome::Recorded)
+            )
+        {
+            return Err(DomainError::Storage {
+                message: "Quarantine release lacks a matching accepted feedback receipt."
+                    .to_owned(),
+                repair: Some("ee doctor".to_owned()),
+            });
+        }
+        maybe_propose_anti_pattern_candidate(
+            connection,
+            &row.workspace_id,
+            &row.target_id,
+            (is_harmful_signal(&row.signal) && row.weight > 0.0).then_some(event_id),
+            actor,
+            &mut OutcomeIdSource::Ambient,
+        )
+    })();
+    match proposed {
+        Ok(Some(entry)) => report.degraded.push(entry),
+        Ok(None) => {}
+        Err(error) => report
+            .degraded
+            .push(anti_pattern_proposal_failed_degradation(&error)),
+    }
+}
+
+// Rejection and write-immune approval clear a hold without accepting an
+// observation. Other accepted feedback may already have reached quorum.
+fn complete_deferred_feedback_proposal(
+    connection: &DbConnection,
+    row: &StoredFeedbackQuarantine,
+    actor: Option<&str>,
+    report: &mut OutcomeQuarantineReviewReport,
+) {
+    if row.target_type != "memory" {
+        return;
+    }
+    let proposed = maybe_propose_anti_pattern_candidate(
+        connection,
+        &row.workspace_id,
+        &row.target_id,
+        None,
+        actor,
+        &mut OutcomeIdSource::Ambient,
+    );
+    match proposed {
+        Ok(Some(entry)) => report.degraded.push(entry),
+        Ok(None) => {}
+        Err(error) => report
+            .degraded
+            .push(anti_pattern_proposal_failed_degradation(&error)),
+    }
+}
+
+/// Bind a memory hold to its complete immutable payload. The tagged hash keeps
+/// a damaged hold from being mistaken for an observed harmful feedback event.
+pub(crate) fn write_immune_quarantine_hash(input: &CreateFeedbackQuarantineInput) -> String {
+    let payload = serde_json::json!({
+        "schema": "ee.write_immune.quarantine_payload.v1",
+        "workspaceId": input.workspace_id,
+        "sourceId": input.source_id,
+        "targetType": input.target_type,
+        "targetId": input.target_id,
+        "signal": input.signal,
+        "weight": score_json_value(input.weight),
+        "sourceType": input.source_type,
+        "proposedEventId": input.proposed_event_id,
+        "recordedAt": input.recorded_at,
+        "reason": input.reason,
+        "eventReason": input.event_reason,
+        "evidenceJson": input.evidence_json,
+        "sessionId": input.session_id,
+    });
+    format!(
+        "{WRITE_IMMUNE_QUARANTINE_HASH_PREFIX}{}",
+        blake3::hash(payload.to_string().as_bytes()).to_hex()
+    )
+}
+
+fn validate_write_immune_quarantine(row: &StoredFeedbackQuarantine) -> Result<(), DomainError> {
+    let invalid = || DomainError::PolicyDenied {
+        message: format!(
+            "Write-immune quarantine payload is invalid or changed for {}.",
+            row.id
+        ),
+        repair: Some(
+            "Inspect the quarantine evidence and restore its original payload before review."
+                .to_owned(),
+        ),
+    };
+    let evidence = row
+        .evidence_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .ok_or_else(invalid)?;
+    if row.target_type != super::write_owner::WRITE_IMMUNE_QUARANTINE_TARGET_TYPE
+        || row.signal != super::write_owner::WRITE_IMMUNE_QUARANTINE_SIGNAL
+        || row.source_type != super::write_owner::WRITE_IMMUNE_QUARANTINE_SOURCE_TYPE
+        || row.weight != super::write_owner::WRITE_IMMUNE_QUARANTINE_WEIGHT
+        || row.proposed_event_id.is_some()
+        || row.event_reason.is_some()
+        || row.released_feedback_event_id.is_some()
+        || !row.reason.starts_with("write-immune advisory quarantine:")
+        || evidence.get("schema").and_then(serde_json::Value::as_str)
+            != Some(super::write_owner::WRITE_IMMUNE_QUARANTINE_DECISION_SCHEMA_V1)
+        || evidence.get("action").and_then(serde_json::Value::as_str) != Some("quarantine")
+        || evidence.get("sourceId").and_then(serde_json::Value::as_str)
+            != Some(row.source_id.as_str())
+        || evidence
+            .get("whitelisted")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+        || !evidence
+            .get("reasons")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|reasons| !reasons.is_empty())
+    {
+        return Err(invalid());
+    }
+    let input = CreateFeedbackQuarantineInput {
+        workspace_id: row.workspace_id.clone(),
+        source_id: row.source_id.clone(),
+        target_type: row.target_type.clone(),
+        target_id: row.target_id.clone(),
+        signal: row.signal.clone(),
+        weight: row.weight,
+        source_type: row.source_type.clone(),
+        proposed_event_id: row.proposed_event_id.clone(),
+        recorded_at: row.recorded_at.clone(),
+        reason: row.reason.clone(),
+        event_reason: row.event_reason.clone(),
+        evidence_json: row.evidence_json.clone(),
+        session_id: row.session_id.clone(),
+        raw_event_hash: String::new(),
+    };
+    if row.raw_event_hash != write_immune_quarantine_hash(&input) {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_write_immune_quarantine_target(
+    connection: &DbConnection,
+    row: &StoredFeedbackQuarantine,
+) -> crate::db::Result<()> {
+    let memory = connection.get_memory(&row.target_id)?;
+    if !memory.is_some_and(|memory| memory.workspace_id == row.workspace_id) {
+        return Err(crate::db::DbError::MalformedRow {
+            operation: crate::db::DbOperation::Query,
+            message: "Write-immune quarantine memory is no longer owned by its original workspace."
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn review_write_immune_quarantine(
+    connection: &DbConnection,
+    row: &StoredFeedbackQuarantine,
+    options: &OutcomeQuarantineReviewOptions<'_>,
+) -> Result<QuarantineReviewSummary<'static>, DomainError> {
+    validate_write_immune_quarantine(row)?;
+    let storage_error = |error| DomainError::Storage {
+        message: format!("Failed to review write-immune quarantine: {error}"),
+        repair: Some("ee doctor".to_owned()),
+    };
+    let action = if options.reject { "reject" } else { "release" };
+    if options.dry_run {
+        validate_write_immune_quarantine_target(connection, row).map_err(storage_error)?;
+        return Ok(QuarantineReviewSummary {
+            action,
+            status: "dry_run",
+            changed: true,
+            dry_run: true,
+            feedback_event_id: None,
+            audit_id: None,
+        });
+    }
+    let status = if options.reject {
+        "rejected"
+    } else {
+        "released"
+    };
+    let audit_id = generate_audit_id();
+    connection
+        .with_transaction(|| {
+            let Some(reviewed_at) = connection.claim_feedback_quarantine_review(
+                &row.id,
+                status,
+                options.actor,
+                None,
+            )?
+            else {
+                return already_reviewed_feedback_quarantine_summary(connection, row, action);
+            };
+            // The review claim may run triggers and follows an earlier read.
+            // Recheck both the held bytes and current ownership under the writer
+            // transaction before granting admission or changing the memory.
+            let current = connection
+                .get_feedback_quarantine(&row.id)?
+                .ok_or_else(|| crate::db::DbError::MalformedRow {
+                    operation: crate::db::DbOperation::Query,
+                    message: "Write-immune quarantine disappeared during review.".to_owned(),
+                })?;
+            validate_write_immune_quarantine(&current).map_err(|error| {
+                crate::db::DbError::MalformedRow {
+                    operation: crate::db::DbOperation::Query,
+                    message: error.message(),
+                }
+            })?;
+            if current.raw_event_hash != row.raw_event_hash || current.status != status {
+                return Err(crate::db::DbError::MalformedRow {
+                    operation: crate::db::DbOperation::Query,
+                    message: "Write-immune quarantine changed before review could commit."
+                        .to_owned(),
+                });
+            }
+            validate_write_immune_quarantine_target(connection, &current)?;
+            // A hold is not an outcome observation. Approval only releases it;
+            // rejection uses the reversible memory lifecycle so clearing the
+            // pending hold cannot silently return rejected content to packs.
+            let tombstone_audit_id = if options.reject {
+                let tombstone_audit_id = connection
+                    .tombstone_memory_audited_in_current_transaction(
+                        &current.target_id,
+                        &current.workspace_id,
+                        options.actor,
+                        Some(&format!("Rejected write-immune quarantine {}", current.id)),
+                    )?;
+                if tombstone_audit_id.is_some() {
+                    connection
+                        .enqueue_memory_reindex_job(&current.workspace_id, &current.target_id)?;
+                }
+                tombstone_audit_id
+            } else {
+                // An index built while the hold was pending may have omitted
+                // this memory. Approval owns the durable freshness repair too.
+                connection.enqueue_memory_reindex_job(&current.workspace_id, &current.target_id)?;
+                None
+            };
+            let details = serde_json::json!({
+                "feedbackQuarantineId": current.id,
+                "quarantineKind": "write_immune_memory_hold",
+                "status": status,
+                "targetType": current.target_type,
+                "targetId": current.target_id,
+                "sourceId": redact_outcome_public_source_ref(&current.source_id),
+                "rawEventHash": current.raw_event_hash,
+                "releasedFeedbackEventId": serde_json::Value::Null,
+                "tombstoneAuditId": tombstone_audit_id,
+            })
+            .to_string();
+            connection.insert_audit(
+                &audit_id,
+                &CreateAuditInput {
+                    workspace_id: Some(row.workspace_id.clone()),
+                    actor: options
+                        .actor
+                        .map(str::to_owned)
+                        .or_else(|| Some("ee outcome quarantine".to_owned())),
+                    action: if options.reject {
+                        audit_actions::FEEDBACK_QUARANTINE_REJECT
+                    } else {
+                        audit_actions::FEEDBACK_QUARANTINE_RELEASE
+                    }
+                    .to_owned(),
+                    target_type: Some("feedback_quarantine".to_owned()),
+                    target_id: Some(row.id.clone()),
+                    details: Some(details),
+                },
+            )?;
+            validate_completed_quarantine_review(
+                connection,
+                row,
+                status,
+                &reviewed_at,
+                options.actor,
+                None,
+            )?;
+            Ok(QuarantineReviewSummary {
+                action,
+                status,
+                changed: true,
+                dry_run: false,
+                feedback_event_id: None,
+                audit_id: Some(audit_id.clone()),
+            })
+        })
+        .map_err(storage_error)
+}
+
+/// Receipt lookup verifies the target's durable identity and current owner.
+/// Only a new observation (or quarantine release) needs live admission.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutcomeTargetAdmission {
+    OwnershipOnly,
+    Live,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2966,6 +3377,7 @@ fn outcome_quarantine_review_report(
         dry_run: summary.dry_run,
         feedback_event_id: summary.feedback_event_id,
         audit_id: summary.audit_id,
+        degraded: Vec::new(),
     }
 }
 
@@ -3030,6 +3442,38 @@ fn already_reviewed_feedback_quarantine_summary(
     })
 }
 
+// Both the review UI and the transaction may observe a row with the same ID.
+// Commit only if the reviewed payload, owner and resulting receipt still match
+// after every learning, publication and audit write in this transaction.
+fn validate_completed_quarantine_review(
+    connection: &DbConnection,
+    pending: &StoredFeedbackQuarantine,
+    status: &str,
+    reviewed_at: &str,
+    actor: Option<&str>,
+    event_id: Option<&str>,
+) -> crate::db::Result<()> {
+    let changed = || crate::db::DbError::MalformedRow {
+        operation: crate::db::DbOperation::Query,
+        message: "Quarantine review no longer matches the observed evidence or review receipt."
+            .to_owned(),
+    };
+    let current = connection
+        .get_feedback_quarantine(&pending.id)?
+        .ok_or_else(changed)?;
+    let expected = StoredFeedbackQuarantine {
+        status: status.to_owned(),
+        reviewed_at: Some(reviewed_at.to_owned()),
+        reviewed_by: actor.map(str::to_owned),
+        released_feedback_event_id: event_id.map(str::to_owned),
+        ..pending.clone()
+    };
+    if current != expected {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 fn reject_feedback_quarantine_audited(
     connection: &DbConnection,
     row: &StoredFeedbackQuarantine,
@@ -3039,9 +3483,11 @@ fn reject_feedback_quarantine_audited(
     let details = feedback_quarantine_review_audit_details(row, "rejected", None);
     connection
         .with_transaction(|| {
-            if !connection.update_feedback_quarantine_status(&row.id, "rejected", actor, None)? {
+            let Some(reviewed_at) =
+                connection.claim_feedback_quarantine_review(&row.id, "rejected", actor, None)?
+            else {
                 return already_reviewed_feedback_quarantine_summary(connection, row, "reject");
-            }
+            };
             connection.insert_audit(
                 &audit_id,
                 &CreateAuditInput {
@@ -3054,6 +3500,14 @@ fn reject_feedback_quarantine_audited(
                     target_id: Some(row.id.clone()),
                     details: Some(details.clone()),
                 },
+            )?;
+            validate_completed_quarantine_review(
+                connection,
+                row,
+                "rejected",
+                &reviewed_at,
+                actor,
+                None,
             )?;
             Ok(QuarantineReviewSummary {
                 action: "reject",
@@ -3070,15 +3524,53 @@ fn reject_feedback_quarantine_audited(
         })
 }
 
-fn release_feedback_quarantine_audited(
-    connection: &DbConnection,
+fn quarantined_feedback_event(
     row: &StoredFeedbackQuarantine,
-    event_id: &str,
+    accepted_event_id: Option<&str>,
+) -> Result<(String, CreateFeedbackEventInput), DomainError> {
+    // The v1 payload hash commits to eventId. Only a stored proposal or an
+    // accepted release receipt can supply the original identity.
+    let event_id = row
+        .proposed_event_id
+        .as_deref()
+        .or(row.released_feedback_event_id.as_deref())
+        .or(accepted_event_id)
+        .ok_or_else(|| DomainError::PolicyDenied {
+            message: format!(
+                "Quarantined feedback {} lacks the event ID needed to verify its payload.",
+                row.id
+            ),
+            repair: Some(format!("ee outcome quarantine release {} --reject", row.id)),
+        })?
+        .to_owned();
+    let feedback_input = CreateFeedbackEventInput {
+        workspace_id: row.workspace_id.clone(),
+        target_type: row.target_type.clone(),
+        target_id: row.target_id.clone(),
+        signal: row.signal.clone(),
+        weight: row.weight,
+        source_type: row.source_type.clone(),
+        source_id: Some(row.source_id.clone()),
+        reason: row.event_reason.clone(),
+        evidence_json: row.evidence_json.clone(),
+        session_id: row.session_id.clone(),
+    };
+    if !quarantined_feedback_hash_matches(&event_id, &feedback_input, &row.raw_event_hash)? {
+        return Err(DomainError::PolicyDenied {
+            message: format!("quarantined feedback payload hash mismatch for {}", row.id),
+            repair: Some(format!("ee outcome quarantine release {} --reject", row.id)),
+        });
+    }
+    Ok((event_id, feedback_input))
+}
+
+/// Review releases the held observation, not its historical authorization.
+/// Callers publishing feedback must hold the same transaction as these reads.
+fn validate_quarantined_feedback_target(
+    connection: &DbConnection,
     feedback_input: &CreateFeedbackEventInput,
-    actor: Option<&str>,
-) -> Result<QuarantineReviewSummary<'static>, DomainError> {
-    let audit_id = generate_audit_id();
-    let details = feedback_quarantine_review_audit_details(row, "released", Some(event_id));
+    event_id: &str,
+) -> Result<Option<(String, crate::db::CreateLearningObservationInput)>, DomainError> {
     let learning_observation = crate::core::learn::learning_observation_for_feedback(
         feedback_input,
         event_id,
@@ -3089,14 +3581,69 @@ fn release_feedback_quarantine_audited(
             "Inspect the preserved evidence before releasing this quarantine row.".to_owned(),
         ),
     })?;
+    if feedback_input.target_type == "candidate" && learning_observation.is_some() {
+        resolve_learning_experiment_workspace(
+            connection,
+            &feedback_input.target_id,
+            Some(&feedback_input.workspace_id),
+        )?;
+    } else {
+        resolve_target_workspace(
+            connection,
+            &feedback_input.target_type,
+            &feedback_input.target_id,
+            Some(&feedback_input.workspace_id),
+            false,
+            OutcomeTargetAdmission::Live,
+        )?;
+    }
+    require_current_memory_outcome_revision(
+        connection,
+        &feedback_input.target_type,
+        &feedback_input.target_id,
+    )?;
+    Ok(learning_observation)
+}
+
+/// Keep policy denials and their repair commands distinct from transaction
+/// failures while rolling back the same pending-row claim in both cases.
+struct QuarantineReleaseError(DomainError);
+
+impl From<crate::db::DbError> for QuarantineReleaseError {
+    fn from(error: crate::db::DbError) -> Self {
+        Self(DomainError::Storage {
+            message: format!("Failed to release feedback quarantine: {error}"),
+            repair: Some("ee doctor".to_owned()),
+        })
+    }
+}
+
+fn release_feedback_quarantine_audited(
+    connection: &DbConnection,
+    row: &StoredFeedbackQuarantine,
+    event_id: &str,
+    feedback_input: &CreateFeedbackEventInput,
+    actor: Option<&str>,
+) -> Result<QuarantineReviewSummary<'static>, DomainError> {
+    let audit_id = generate_audit_id();
+    let details = feedback_quarantine_review_audit_details(row, "released", Some(event_id));
     connection
-        .with_transaction(|| {
+        .with_transaction_error(|| {
             // The caller's pending row may predate a competing review. Claim
             // the transition before feedback, rule updates or audit work. The
             // event FK is attached after insertion, within this transaction.
-            if !connection.update_feedback_quarantine_status(&row.id, "released", actor, None)? {
-                return already_reviewed_feedback_quarantine_summary(connection, row, "release");
-            }
+            let Some(reviewed_at) =
+                connection.claim_feedback_quarantine_review(&row.id, "released", actor, None)?
+            else {
+                return already_reviewed_feedback_quarantine_summary(connection, row, "release")
+                    .map_err(QuarantineReleaseError::from);
+            };
+            // Evidence admission and native target ownership can change while
+            // feedback is held. Recheck authoritative rows after writer
+            // acquisition; failure must also roll back the review claim.
+            let learning_observation =
+                validate_quarantined_feedback_target(connection, feedback_input, event_id)
+                    .map_err(QuarantineReleaseError)?;
             connection.insert_feedback_event(event_id, feedback_input)?;
             apply_native_rule_outcome_in_txn(connection, feedback_input, event_id, actor)?;
             // Admission releases the original observation; it does not grant
@@ -3127,6 +3674,14 @@ fn release_feedback_quarantine_audited(
                     details: Some(details.clone()),
                 },
             )?;
+            validate_completed_quarantine_review(
+                connection,
+                row,
+                "released",
+                &reviewed_at,
+                actor,
+                Some(event_id),
+            )?;
             Ok(QuarantineReviewSummary {
                 action: "release",
                 status: "released",
@@ -3136,10 +3691,7 @@ fn release_feedback_quarantine_audited(
                 audit_id: Some(audit_id),
             })
         })
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to release feedback quarantine: {error}"),
-            repair: Some("ee doctor".to_owned()),
-        })
+        .map_err(|error: QuarantineReleaseError| error.0)
 }
 
 fn feedback_quarantine_review_audit_details(
@@ -3186,12 +3738,35 @@ fn require_outcome_target_workspace(
     Ok(())
 }
 
+fn require_current_memory_outcome_revision(
+    connection: &DbConnection,
+    target_type: &str,
+    target_id: &str,
+) -> Result<(), DomainError> {
+    if target_type == "memory"
+        && connection
+            .get_memory_superseded_at(target_id)
+            .map_err(|error| DomainError::Storage {
+                message: format!("Failed to check outcome memory revision: {error}"),
+                repair: Some("ee doctor --json".to_owned()),
+            })?
+            .is_some()
+    {
+        return Err(DomainError::PolicyDenied {
+            message: "New outcome feedback requires the current memory revision; the requested revision is superseded.".to_owned(),
+            repair: Some(format!("ee memory history {target_id} --json")),
+        });
+    }
+    Ok(())
+}
+
 fn resolve_target_workspace(
     connection: &DbConnection,
     target_type: &str,
     target_id: &str,
     workspace_id: Option<&str>,
     prompt_injection_guard: bool,
+    admission: OutcomeTargetAdmission,
 ) -> Result<TargetResolution, DomainError> {
     if target_type == "rule" {
         crate::models::RuleId::from_str(target_id).map_err(|error| DomainError::Usage {
@@ -3210,10 +3785,11 @@ fn resolve_target_workspace(
                 repair: Some("ee rule list --json".to_owned()),
             })?;
         require_outcome_target_workspace(target_type, &rule.workspace_id, workspace_id)?;
-        if rule.tombstoned_at.is_some()
-            || rule.superseded_by.is_some()
-            || !crate::models::RuleMaturity::from_str(&rule.maturity)
-                .is_ok_and(|maturity| maturity.is_active())
+        if admission == OutcomeTargetAdmission::Live
+            && (rule.tombstoned_at.is_some()
+                || rule.superseded_by.is_some()
+                || !crate::models::RuleMaturity::from_str(&rule.maturity)
+                    .is_ok_and(|maturity| maturity.is_active()))
         {
             return Err(DomainError::PolicyDenied {
                 message: "Outcome feedback requires an active native rule.".to_owned(),
@@ -3291,24 +3867,26 @@ fn resolve_target_workspace(
                 id: target_id.to_owned(),
                 repair: Some("ee search --help".to_owned()),
             })?;
-        let session = connection
-            .get_session(&span.session_id)
-            .map_err(|error| DomainError::Storage {
-                message: format!("Failed to query evidence provenance: {error}"),
-                repair: Some("ee doctor".to_owned()),
-            })?
-            .ok_or_else(|| DomainError::NotFound {
-                resource: "evidence".to_owned(),
-                id: target_id.to_owned(),
-                repair: Some("ee import cass --help".to_owned()),
-            })?;
-        if !span.is_direct_pack_admitted_for_session(&span.workspace_id, &session) {
-            return Err(DomainError::PolicyDenied {
-                message: "Evidence target no longer has live pack admission.".to_owned(),
-                repair: Some("ee import status --json".to_owned()),
-            });
-        }
         require_outcome_target_workspace(target_type, &span.workspace_id, workspace_id)?;
+        if admission == OutcomeTargetAdmission::Live {
+            let session = connection
+                .get_session(&span.session_id)
+                .map_err(|error| DomainError::Storage {
+                    message: format!("Failed to query evidence provenance: {error}"),
+                    repair: Some("ee doctor".to_owned()),
+                })?
+                .ok_or_else(|| DomainError::NotFound {
+                    resource: "evidence".to_owned(),
+                    id: target_id.to_owned(),
+                    repair: Some("ee import cass --help".to_owned()),
+                })?;
+            if !span.is_direct_pack_admitted_for_session(&span.workspace_id, &session) {
+                return Err(DomainError::PolicyDenied {
+                    message: "Evidence target no longer has live pack admission.".to_owned(),
+                    repair: Some(format!("ee why {target_id} --json")),
+                });
+            }
+        }
         return Ok(TargetResolution {
             workspace_id: span.workspace_id,
             verified: true,
@@ -3341,6 +3919,31 @@ fn resolve_target_workspace(
     }
 
     resolve_external_outcome_workspace(connection, workspace_id)
+}
+
+/// Experiment IDs are caller-supplied. If one names a native candidate, its
+/// durable owner also governs typed learn writes and quarantine reviews.
+fn resolve_learning_experiment_workspace(
+    connection: &DbConnection,
+    experiment_id: &str,
+    requested_workspace: Option<&str>,
+) -> Result<TargetResolution, DomainError> {
+    let owner = connection
+        .get_curation_candidate_workspace_id(experiment_id)
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to query candidate target: {error}"),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+    match owner {
+        Some(workspace_id) => {
+            require_outcome_target_workspace("candidate", &workspace_id, requested_workspace)?;
+            Ok(TargetResolution {
+                workspace_id,
+                verified: true,
+            })
+        }
+        None => resolve_external_outcome_workspace(connection, requested_workspace),
+    }
 }
 
 fn resolve_external_outcome_workspace(
@@ -3418,11 +4021,12 @@ fn outcome_instruction_policy_denied_error(
 
 fn current_feedback_summary(
     connection: &DbConnection,
+    workspace_id: &str,
     target_type: &str,
     target_id: &str,
 ) -> Result<OutcomeFeedbackSummary, DomainError> {
     connection
-        .count_feedback_by_signal(target_type, target_id)
+        .count_feedback_by_signal_in_scope(target_type, target_id, Some(workspace_id))
         .map(|counts| OutcomeFeedbackSummary::from_counts(&counts))
         .map_err(|error| DomainError::Storage {
             message: format!("Failed to summarize feedback: {error}"),
@@ -3659,11 +4263,12 @@ fn harmful_quarantine_preview(
     connection: &DbConnection,
     workspace_id: &str,
     signal: &str,
+    weight: f32,
     source_id: Option<&str>,
     limit: u32,
     window_seconds: u32,
 ) -> Result<Option<OutcomeQuarantineSummary>, DomainError> {
-    if !is_harmful_signal(signal) {
+    if weight <= 0.0 || !is_harmful_signal(signal) {
         return Ok(None);
     }
     let Some(source_id) = source_id else {
@@ -3711,12 +4316,19 @@ struct OutcomeSprtDecision {
     evaluation: SprtEvaluation,
 }
 
+/// Like learning and the anti-pattern quorum, the source test counts only
+/// nonzero observations. A zero-weight event stays in the ledger and its
+/// audit, but it is no evidence against its source, now or in a later stream.
 fn sprt_quarantine_decision_preview(
     connection: &DbConnection,
     workspace_id: &str,
     signal: &str,
+    weight: f32,
     source_id: Option<&str>,
 ) -> Result<Option<OutcomeSprtDecision>, DomainError> {
+    if weight <= 0.0 {
+        return Ok(None);
+    }
     let Some(current_observation) = sprt_observation_for_signal(signal) else {
         return Ok(None);
     };
@@ -3724,38 +4336,17 @@ fn sprt_quarantine_decision_preview(
         return Ok(None);
     };
 
-    let mut stream = Vec::new();
-    for row in connection
-        .list_feedback_events(workspace_id)
+    let signals = connection
+        .list_sprt_source_signals(workspace_id, source_id)
         .map_err(|error| DomainError::Storage {
-            message: format!("Failed to inspect feedback stream for SPRT quarantine: {error}"),
+            message: format!(
+                "Failed to inspect source feedback history for SPRT quarantine: {error}"
+            ),
             repair: Some("ee doctor".to_owned()),
-        })?
-    {
-        if row.source_id.as_deref() == Some(source_id)
-            && let Some(observation) = sprt_observation_for_signal(&row.signal)
-        {
-            stream.push((row.created_at, row.id, observation));
-        }
-    }
-    for row in connection
-        .list_feedback_quarantine(workspace_id, Some("pending"))
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to inspect quarantine stream for SPRT quarantine: {error}"),
-            repair: Some("ee doctor".to_owned()),
-        })?
-    {
-        if row.source_id == source_id
-            && let Some(observation) = sprt_observation_for_signal(&row.signal)
-        {
-            stream.push((row.recorded_at, row.id, observation));
-        }
-    }
-    stream.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
-
-    let observations = stream
-        .into_iter()
-        .map(|(_, _, observation)| observation)
+        })?;
+    let observations = signals
+        .iter()
+        .filter_map(|signal| sprt_observation_for_signal(signal))
         .chain(std::iter::once(current_observation));
 
     Ok(Some(OutcomeSprtDecision {
@@ -3838,6 +4429,18 @@ fn record_outcome_in_txn(
     connection: &DbConnection,
     write: OutcomeRecordInTxn<'_>,
 ) -> crate::db::Result<String> {
+    let (target_type, target_id) = match &write {
+        OutcomeRecordInTxn::Feedback { input, .. } => {
+            (&input.event.target_type, &input.event.target_id)
+        }
+        OutcomeRecordInTxn::Quarantine { input, .. } => (&input.target_type, &input.target_id),
+    };
+    if target_type == "memory" && connection.get_memory_superseded_at(target_id)?.is_some() {
+        return Err(crate::db::DbError::MalformedRow {
+            operation: crate::db::DbOperation::Execute,
+            message: "Outcome memory was superseded before feedback could commit".to_owned(),
+        });
+    }
     match write {
         OutcomeRecordInTxn::Feedback {
             event_id,
@@ -3933,7 +4536,7 @@ fn insert_feedback_event_audited_with_id_in_txn(
     Ok(audit_id)
 }
 
-fn insert_feedback_quarantine_audited_with_id_in_txn(
+pub(crate) fn insert_feedback_quarantine_audited_with_id_in_txn(
     connection: &DbConnection,
     quarantine_id: &str,
     input: &CreateFeedbackQuarantineInput,
@@ -4117,7 +4720,7 @@ fn generate_feedback_event_id_seeded(determinism: &mut Deterministic<Seed>) -> S
     format!("fb_{payload}")
 }
 
-fn generate_feedback_quarantine_id() -> String {
+pub(crate) fn generate_feedback_quarantine_id() -> String {
     let mut payload = uuid::Uuid::now_v7().simple().to_string();
     payload.truncate(26);
     format!("fq_{payload}")
@@ -4830,8 +5433,7 @@ pub fn compute_calibration(observations: &[(f64, bool)], bucket_count: u32) -> C
     }
 }
 
-/// Schema id for the calibration-honesty report (bd-1n0np.13.3).
-pub const CALIBRATION_HONESTY_SCHEMA_V1: &str = "ee.calibration_honesty.v1";
+pub use crate::models::{CALIBRATION_HONESTY_SCHEMA_V1, OUTCOME_CALIBRATION_SCHEMA_V1};
 
 /// Minimum per-class sample count below which the calibration-honesty report
 /// abstains loudly instead of asserting a hit rate.
@@ -4939,6 +5541,926 @@ pub fn calibration_honesty_report(
         sample_count: observations.len() as u32,
         classes,
         table_hash,
+    }
+}
+
+/// Default feedback candidate budget for the historical calibration report.
+pub const DEFAULT_OUTCOME_CALIBRATION_EVENT_LIMIT: u32 = 10_000;
+/// Maximum feedback candidate budget. Audit reads have a separate fourfold cap.
+pub const MAX_OUTCOME_CALIBRATION_EVENT_LIMIT: u32 = 100_000;
+/// Bounds the cross product of caller-supplied classes and confidence buckets.
+pub const MAX_OUTCOME_CALIBRATION_CLASSES: usize = 256;
+
+/// A deterministic, read-only comparison of historical predictions and outcomes.
+#[derive(Clone, Debug)]
+pub struct OutcomeCalibrationOptions {
+    pub workspace_path: PathBuf,
+    pub database_path: Option<PathBuf>,
+    /// Inclusive RFC3339 observation time, with an explicit offset.
+    pub since: String,
+    /// Exclusive RFC3339 observation time, with an explicit offset.
+    pub until: String,
+    pub bucket_count: u32,
+    /// Bounds candidate rows, including the calendar-date offset guard.
+    pub event_limit: u32,
+    pub honesty: bool,
+}
+
+/// The feedback population and the measurements derived from that exact set.
+/// No current memory score, current class, or wall-clock time enters this report.
+#[derive(Clone, Debug)]
+pub struct OutcomeCalibrationReport {
+    pub workspace_id: String,
+    pub since: String,
+    pub until: String,
+    pub event_limit: u32,
+    pub scanned_events: u32,
+    pub outside_window_count: u32,
+    pub invalid_timestamp_count: u32,
+    pub events_in_window: u32,
+    pub audit_limit: u32,
+    pub scanned_audit_rows: u32,
+    pub exclusions: BTreeMap<String, u32>,
+    pub source_counts: BTreeMap<String, u32>,
+    pub calibration: CalibrationReport,
+    pub classes: BTreeMap<String, CalibrationReport>,
+    pub honesty: CalibrationHonestyReport,
+    pub honesty_mode: bool,
+    /// Binds the admitted observations, including their historical audit IDs.
+    pub table_hash: String,
+}
+
+impl OutcomeCalibrationReport {
+    #[must_use]
+    pub fn data_json(&self) -> serde_json::Value {
+        use serde_json::json;
+
+        let mut data = json!({
+            "schema": if self.honesty_mode { CALIBRATION_HONESTY_SCHEMA_V1 } else { OUTCOME_CALIBRATION_SCHEMA_V1 },
+            "command": "outcome calibration",
+            "workspaceId": self.workspace_id,
+            "since": self.since,
+            "until": self.until,
+            "readOnly": true,
+            "predictionBasis": "historical_pre_outcome_audit",
+            "situationClassBasis": "recorded_evidence_situation_class",
+            "eventLimit": self.event_limit,
+            "classLimit": MAX_OUTCOME_CALIBRATION_CLASSES,
+            "scannedEvents": self.scanned_events,
+            "outsideWindowCount": self.outside_window_count,
+            "invalidTimestampCount": self.invalid_timestamp_count,
+            "eventsInWindow": self.events_in_window,
+            "auditLimit": self.audit_limit,
+            "scannedAuditRows": self.scanned_audit_rows,
+            "sampleCount": self.calibration.sample_count,
+            "excludedCount": self.exclusions.values().sum::<u32>(),
+            "exclusions": self.exclusions.iter().map(|(reason, count)| json!({"reason": reason, "count": count})).collect::<Vec<_>>(),
+            "sourceCounts": self.source_counts.iter().map(|(source, count)| json!({"sourceType": source, "count": count})).collect::<Vec<_>>(),
+            "tableHash": self.table_hash,
+            "degraded": [],
+        });
+        if self.honesty_mode {
+            data["minSamples"] = json!(self.honesty.min_samples);
+            data["classes"] = json!(
+                self.honesty
+                    .classes
+                    .iter()
+                    .map(|class| json!({
+                        "situationClass": class.situation_class,
+                        "sampleCount": class.sample_count,
+                        "empiricalHitRate": class.empirical_hit_rate,
+                        "intervalLower": class.interval_lower,
+                        "intervalUpper": class.interval_upper,
+                        "abstained": class.abstained,
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        } else {
+            if let (Some(object), Some(metrics)) = (
+                data.as_object_mut(),
+                outcome_calibration_metrics_json(&self.calibration).as_object(),
+            ) {
+                object.extend(metrics.clone());
+            }
+            data["classes"] = json!(
+                self.classes
+                    .iter()
+                    .map(|(class, report)| {
+                        let mut row = outcome_calibration_metrics_json(report);
+                        row["situationClass"] = json!(class);
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        data
+    }
+
+    #[must_use]
+    pub fn human_summary(&self) -> String {
+        let score = self.calibration.brier_score.map_or_else(
+            || "insufficient data".to_owned(),
+            |score| format!("Brier score {score:.6}"),
+        );
+        let mut summary = format!(
+            "Outcome calibration: {} admitted observations, {} excluded, {score}.\nWindow: [{}, {}). Historical pre-outcome predictions only; no scores changed.\n",
+            self.calibration.sample_count,
+            self.exclusions.values().sum::<u32>(),
+            self.since,
+            self.until,
+        );
+        if self.honesty_mode {
+            for class in &self.honesty.classes {
+                summary.push_str(&format!(
+                    "  {}: {} observations, hit rate {:.3}, interval [{:.3}, {:.3}]{}.\n",
+                    class.situation_class,
+                    class.sample_count,
+                    class.empirical_hit_rate,
+                    class.interval_lower,
+                    class.interval_upper,
+                    if class.abstained {
+                        "; insufficient samples"
+                    } else {
+                        ""
+                    },
+                ));
+            }
+        } else {
+            for (class, report) in &self.classes {
+                summary.push_str(&format!(
+                    "  {class}: {} observations in {} confidence buckets; mean prediction {:.3}, observed helpful rate {:.3}; {}.\n",
+                    report.sample_count,
+                    report.bucket_count,
+                    report.mean_predicted,
+                    report.observed_positive_rate,
+                    report.recalibration.as_str(),
+                ));
+            }
+        }
+        summary
+    }
+}
+
+fn outcome_calibration_metrics_json(report: &CalibrationReport) -> serde_json::Value {
+    serde_json::json!({
+        "sampleCount": report.sample_count,
+        "assessment": if report.sample_count == 0 { "insufficient_data" } else { "observed" },
+        "bucketCount": report.bucket_count,
+        "brierScore": report.brier_score,
+        "meanPredicted": report.mean_predicted,
+        "observedPositiveRate": report.observed_positive_rate,
+        "calibrationGap": report.calibration_gap,
+        "recalibration": (report.sample_count > 0).then(|| report.recalibration.as_str()),
+        "buckets": report.buckets.iter().map(|bucket| serde_json::json!({
+            "lower": bucket.lower,
+            "upper": bucket.upper,
+            "count": bucket.count,
+            "meanPredicted": bucket.mean_predicted,
+            "observedPositiveRate": bucket.observed_positive_rate,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn outcome_calibration_usage(message: impl Into<String>) -> DomainError {
+    DomainError::Usage {
+        message: message.into(),
+        repair: Some(
+            "ee outcome calibration --since <RFC3339> --until <RFC3339> --help".to_owned(),
+        ),
+    }
+}
+
+fn outcome_calibration_storage(operation: &str) -> DomainError {
+    DomainError::Storage {
+        message: format!(
+            "Could not {operation} for outcome calibration; no partial report was returned."
+        ),
+        repair: Some("Inspect the workspace database with ee doctor --json and retry.".to_owned()),
+    }
+}
+
+fn outcome_calibration_instant(raw: &str, flag: &str) -> Result<DateTime<Utc>, DomainError> {
+    let instant = DateTime::parse_from_rfc3339(raw)
+        .map(|instant| instant.with_timezone(&Utc))
+        .map_err(|_| {
+            outcome_calibration_usage(format!("{flag} must be an explicit RFC3339 instant"))
+        })?;
+    if !(0..=9999).contains(&instant.year()) {
+        return Err(outcome_calibration_usage(format!(
+            "{flag} must resolve to a four-digit UTC year"
+        )));
+    }
+    Ok(instant)
+}
+
+fn outcome_calibration_timestamp(instant: DateTime<Utc>) -> String {
+    instant.to_rfc3339_opts(SecondsFormat::AutoSi, true)
+}
+
+/// Compare accepted observations with their recorded pre-outcome prediction.
+///
+/// The report admits positive-weight human, agent, and observed feedback for
+/// memories and native rules. Weight is eligibility, never a fabricated count
+/// of independent trials. Derived signals, unapplied events, and missing,
+/// invalid, or ambiguous historical predictions are counted as exclusions.
+/// Both report modes use precisely the same population and population hash.
+pub fn run_outcome_calibration(
+    options: &OutcomeCalibrationOptions,
+) -> Result<OutcomeCalibrationReport, DomainError> {
+    let since = outcome_calibration_instant(&options.since, "since")?;
+    let until = outcome_calibration_instant(&options.until, "until")?;
+    if since >= until {
+        return Err(outcome_calibration_usage(
+            "since must be strictly earlier than until",
+        ));
+    }
+    if !(1..=100).contains(&options.bucket_count) {
+        return Err(outcome_calibration_usage(
+            "buckets must be between 1 and 100",
+        ));
+    }
+    if !(1..=MAX_OUTCOME_CALIBRATION_EVENT_LIMIT).contains(&options.event_limit) {
+        return Err(outcome_calibration_usage(
+            "event-limit must be between 1 and 100000",
+        ));
+    }
+    let workspace = options
+        .workspace_path
+        .canonicalize()
+        .map_err(|_| outcome_calibration_usage("workspace must exist"))?;
+    let database = options
+        .database_path
+        .clone()
+        .unwrap_or_else(|| workspace.join(".ee/ee.db"));
+    if !database.exists() {
+        return Err(crate::core::storeless_workspace_error(&database));
+    }
+    let connection = DbConnection::open_file_read_only(&database)
+        .map_err(|_| outcome_calibration_storage("open the existing database"))?;
+    if connection
+        .needs_migration()
+        .map_err(|_| outcome_calibration_storage("inspect the schema"))?
+    {
+        return Err(DomainError::MigrationRequired {
+            message: "Outcome calibration requires the current workspace schema.".to_owned(),
+            repair: Some("ee migrate run --workspace . --json".to_owned()),
+        });
+    }
+    crate::core::curate::source_admission::with_snapshot(&connection, || {
+        let workspace_id =
+            crate::core::workspace::addressed_workspace_row(&connection, &workspace, &database)?
+                .ok_or_else(|| {
+                    outcome_calibration_usage("workspace is not registered in this database")
+                })?
+                .id;
+        collect_outcome_calibration(&connection, &workspace_id, options, since, until)
+    })
+}
+
+fn outcome_calibration_eligibility(event: &StoredFeedbackEvent) -> Option<&'static str> {
+    if !matches!(event.target_type.as_str(), "memory" | "rule") {
+        return Some("unsupported_target");
+    }
+    if !matches!(
+        event.source_type.as_str(),
+        "human_explicit" | "agent_inference" | "outcome_observed"
+    ) {
+        return Some("non_observational_source");
+    }
+    if !event.weight.is_finite() || event.weight <= 0.0 {
+        return Some("non_positive_or_invalid_weight");
+    }
+    if !HELPFUL_SIGNALS.contains(&event.signal.as_str())
+        && !HARMFUL_SIGNALS.contains(&event.signal.as_str())
+    {
+        return Some("non_binary_signal");
+    }
+    match event.applied_at.as_deref() {
+        None => Some("unapplied_event"),
+        Some(applied) if DateTime::parse_from_rfc3339(applied).is_err() => {
+            Some("invalid_application_timestamp")
+        }
+        Some(_) => None,
+    }
+}
+
+fn outcome_calibration_class(event: &StoredFeedbackEvent) -> String {
+    let label = event
+        .evidence_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| {
+            value
+                .get("situationClass")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        });
+    label
+        .filter(|label| {
+            !label.is_empty()
+                && label.len() <= 64
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+                && redact_outcome_public_source_ref(label) == label.as_str()
+        })
+        .unwrap_or_else(|| "unclassified".to_owned())
+}
+
+fn collect_outcome_calibration(
+    connection: &DbConnection,
+    workspace_id: &str,
+    options: &OutcomeCalibrationOptions,
+    since: DateTime<Utc>,
+    until: DateTime<Utc>,
+) -> Result<OutcomeCalibrationReport, DomainError> {
+    // A legal RFC3339 offset can move the stored calendar date by one day.
+    // Keep both neighboring dates, then compare full instants in Rust so
+    // nanosecond boundaries and equivalent offsets retain their exact meaning.
+    let earliest = since - Duration::days(1);
+    let latest = until + Duration::days(2);
+    let earliest_date = if earliest.year() < 0 {
+        String::new()
+    } else {
+        earliest.format("%Y-%m-%d").to_string()
+    };
+    let latest_date = if latest.year() > 9999 {
+        "9999-12-32".to_owned()
+    } else {
+        latest.format("%Y-%m-%d").to_string()
+    };
+    let candidates = connection
+        .list_feedback_calibration_candidates(
+            workspace_id,
+            &earliest_date,
+            &latest_date,
+            options.event_limit + 1,
+        )
+        .map_err(|_| outcome_calibration_storage("read bounded feedback candidates"))?;
+    if candidates.len() > options.event_limit as usize {
+        return Err(DomainError::Usage {
+            message: format!(
+                "Outcome calibration candidate scan exceeds event-limit {} (including neighboring dates required for RFC3339 offsets); no partial report was returned.",
+                options.event_limit
+            ),
+            repair: Some(
+                "Rerun with a narrower window or a higher limit (maximum 100000): ee outcome calibration --since <RFC3339> --until <RFC3339> --event-limit 100000 --json"
+                    .to_owned(),
+            ),
+        });
+    }
+    let scanned_events = candidates.len() as u32;
+    let mut outside_window_count = 0;
+    let mut invalid_timestamp_count = 0;
+    let mut events = Vec::new();
+    for event in candidates {
+        let Ok(created) = DateTime::parse_from_rfc3339(&event.created_at) else {
+            invalid_timestamp_count += 1;
+            continue;
+        };
+        let created = created.with_timezone(&Utc);
+        if created < since || created >= until {
+            outside_window_count += 1;
+            continue;
+        }
+        events.push((created, event));
+    }
+    events.sort_by(|(left_time, left), (right_time, right)| {
+        left_time
+            .cmp(right_time)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    let events_in_window = events.len() as u32;
+    let mut exclusions = BTreeMap::<String, u32>::new();
+    let mut eligible = Vec::new();
+    for (created, event) in events {
+        if let Some(reason) = outcome_calibration_eligibility(&event) {
+            *exclusions.entry(reason.to_owned()).or_default() += 1;
+        } else {
+            eligible.push((created, event));
+        }
+    }
+
+    let audit_limit = options.event_limit * 4;
+    let mut scanned_audit_rows = 0;
+    let mut prediction_audits =
+        BTreeMap::<(String, String, String), Vec<(String, Option<f64>)>>::new();
+    for target_type in ["memory", "rule"] {
+        let target_ids = eligible
+            .iter()
+            .filter(|(_, event)| event.target_type == target_type)
+            .map(|(_, event)| event.target_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        for batch in target_ids.chunks(128) {
+            let remaining = audit_limit - scanned_audit_rows;
+            let audits = connection
+                .list_feedback_calibration_audits(workspace_id, target_type, batch, remaining + 1)
+                .map_err(|_| {
+                    outcome_calibration_storage("read bounded historical prediction audits")
+                })?;
+            if audits.len() > remaining as usize {
+                return Err(DomainError::Usage {
+                    message: format!("Outcome calibration historical-audit scan exceeds its {audit_limit}-row budget (four times event-limit); no partial report was returned."),
+                    repair: Some("Rerun with a higher limit (maximum 100000), or a window that includes fewer distinct targets; a target's lifetime prediction history is scanned regardless of the window: ee outcome calibration --since <RFC3339> --until <RFC3339> --event-limit 100000 --json".to_owned()),
+                });
+            }
+            scanned_audit_rows += audits.len() as u32;
+            for audit in audits {
+                let expected_action = if target_type == "memory" {
+                    audit_actions::OUTCOME_BAYES_UPDATE
+                } else {
+                    audit_actions::RULE_MARK
+                };
+                if audit.workspace_id.as_deref() != Some(workspace_id)
+                    || audit.target_type.as_deref() != Some(target_type)
+                    || audit.action != expected_action
+                {
+                    continue;
+                }
+                let Some(target_id) = audit.target_id else {
+                    continue;
+                };
+                let Some(details) = audit
+                    .details
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                else {
+                    continue;
+                };
+                let Some(event_id) = details
+                    .get("feedbackEventId")
+                    .and_then(serde_json::Value::as_str)
+                else {
+                    continue;
+                };
+                let field = if target_type == "memory" {
+                    "priorMean"
+                } else {
+                    "confidenceBefore"
+                };
+                let prediction = details
+                    .get(field)
+                    .and_then(serde_json::Value::as_f64)
+                    .filter(|value| value.is_finite() && (0.0..=1.0).contains(value));
+                prediction_audits
+                    .entry((target_type.to_owned(), target_id, event_id.to_owned()))
+                    .or_default()
+                    .push((audit.id, prediction));
+            }
+        }
+    }
+
+    let mut observations = Vec::new();
+    let mut class_observations = BTreeMap::<String, Vec<(f64, bool)>>::new();
+    let mut honesty_observations = Vec::new();
+    let mut source_counts = BTreeMap::<String, u32>::new();
+    let mut table_hasher = blake3::Hasher::new();
+    table_hasher.update(b"ee.outcome.calibration.population.v1\0");
+    for field in [
+        workspace_id.to_owned(),
+        outcome_calibration_timestamp(since),
+        outcome_calibration_timestamp(until),
+    ] {
+        table_hasher.update(&(field.len() as u64).to_be_bytes());
+        table_hasher.update(field.as_bytes());
+    }
+    for (created, event) in eligible {
+        let key = (
+            event.target_type.clone(),
+            event.target_id.clone(),
+            event.id.clone(),
+        );
+        let matched = prediction_audits
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (audit_id, prediction) = match matched {
+            [] => {
+                *exclusions
+                    .entry("missing_prediction_audit".to_owned())
+                    .or_default() += 1;
+                continue;
+            }
+            [(audit_id, Some(prediction))] => (audit_id, *prediction),
+            [(_, None)] => {
+                *exclusions
+                    .entry("invalid_prediction_audit".to_owned())
+                    .or_default() += 1;
+                continue;
+            }
+            _ => {
+                *exclusions
+                    .entry("ambiguous_prediction_audit".to_owned())
+                    .or_default() += 1;
+                continue;
+            }
+        };
+        let helpful = HELPFUL_SIGNALS.contains(&event.signal.as_str());
+        let class = outcome_calibration_class(&event);
+        if !class_observations.contains_key(&class)
+            && class_observations.len() >= MAX_OUTCOME_CALIBRATION_CLASSES
+        {
+            return Err(DomainError::Usage {
+                message: format!(
+                    "Outcome calibration exceeds its {MAX_OUTCOME_CALIBRATION_CLASSES}-class report budget; no partial report was returned."
+                ),
+                repair: Some(
+                    "Rerun with a window that includes fewer distinct recorded situation classes: ee outcome calibration --since <RFC3339> --until <RFC3339> --json"
+                        .to_owned(),
+                ),
+            });
+        }
+        observations.push((prediction, helpful));
+        class_observations
+            .entry(class.clone())
+            .or_default()
+            .push((prediction, helpful));
+        honesty_observations.push((class.clone(), helpful));
+        *source_counts.entry(event.source_type.clone()).or_default() += 1;
+        let canonical = serde_json::json!({
+            "workspaceId": workspace_id,
+            "eventId": event.id,
+            "targetType": event.target_type,
+            "targetId": event.target_id,
+            "sourceType": event.source_type,
+            "recordedAt": outcome_calibration_timestamp(created),
+            "auditId": audit_id,
+            "predicted": prediction,
+            "helpful": helpful,
+            "situationClass": class,
+        })
+        .to_string();
+        table_hasher.update(&(canonical.len() as u64).to_be_bytes());
+        table_hasher.update(canonical.as_bytes());
+    }
+    let calibration = compute_calibration(&observations, options.bucket_count);
+    let classes = class_observations
+        .into_iter()
+        .map(|(class, observations)| {
+            (
+                class,
+                compute_calibration(&observations, options.bucket_count),
+            )
+        })
+        .collect();
+    Ok(OutcomeCalibrationReport {
+        workspace_id: crate::models::public_workspace_id(workspace_id),
+        since: outcome_calibration_timestamp(since),
+        until: outcome_calibration_timestamp(until),
+        event_limit: options.event_limit,
+        scanned_events,
+        outside_window_count,
+        invalid_timestamp_count,
+        events_in_window,
+        audit_limit,
+        scanned_audit_rows,
+        exclusions,
+        source_counts,
+        calibration,
+        classes,
+        honesty: calibration_honesty_report(&honesty_observations, CALIBRATION_HONESTY_MIN_SAMPLES),
+        honesty_mode: options.honesty,
+        table_hash: format!("blake3:{}", table_hasher.finalize().to_hex()),
+    })
+}
+
+#[cfg(test)]
+mod outcome_calibration_tests {
+    use super::*;
+    use serde_json::json;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+    const WORKSPACE: &str = "wsp_00000000000000000000000001";
+    const OTHER_WORKSPACE: &str = "wsp_00000000000000000000000002";
+    const SINCE: &str = "2026-01-01T00:00:00.000000001Z";
+    const UNTIL: &str = "2026-01-02T00:00:00.000000001Z";
+
+    fn fixture() -> crate::db::Result<DbConnection> {
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        for (id, path) in [
+            (WORKSPACE, "/calibration"),
+            (OTHER_WORKSPACE, "/other-calibration"),
+        ] {
+            connection.insert_workspace(
+                id,
+                &crate::db::CreateWorkspaceInput {
+                    path: path.to_owned(),
+                    name: Some("calibration".to_owned()),
+                },
+            )?;
+        }
+        Ok(connection)
+    }
+
+    fn options() -> OutcomeCalibrationOptions {
+        OutcomeCalibrationOptions {
+            workspace_path: PathBuf::from("/calibration"),
+            database_path: None,
+            since: SINCE.to_owned(),
+            until: UNTIL.to_owned(),
+            bucket_count: 5,
+            event_limit: 1000,
+            honesty: false,
+        }
+    }
+
+    fn event(number: u32) -> StoredFeedbackEvent {
+        StoredFeedbackEvent {
+            id: format!("fb_{number:026}"),
+            workspace_id: WORKSPACE.to_owned(),
+            target_type: "memory".to_owned(),
+            target_id: format!("mem_{number:026}"),
+            signal: "helpful".to_owned(),
+            weight: 1.0,
+            source_type: "outcome_observed".to_owned(),
+            source_id: None,
+            reason: None,
+            evidence_json: Some(json!({"situationClass": "release"}).to_string()),
+            session_id: None,
+            applied_at: Some("2026-01-03T00:00:00Z".to_owned()),
+            created_at: "2026-01-01T12:00:00Z".to_owned(),
+        }
+    }
+
+    fn prediction(
+        connection: &DbConnection,
+        event: &StoredFeedbackEvent,
+        number: u32,
+        value: serde_json::Value,
+    ) -> crate::db::Result<()> {
+        let (action, field) = if event.target_type == "memory" {
+            (audit_actions::OUTCOME_BAYES_UPDATE, "priorMean")
+        } else {
+            (audit_actions::RULE_MARK, "confidenceBefore")
+        };
+        connection.insert_audit(
+            &format!("audit_{number:026}"),
+            &CreateAuditInput {
+                workspace_id: Some(event.workspace_id.clone()),
+                actor: None,
+                action: action.to_owned(),
+                target_type: Some(event.target_type.clone()),
+                target_id: Some(event.target_id.clone()),
+                details: Some(json!({"feedbackEventId": event.id, (field): value}).to_string()),
+            },
+        )
+    }
+
+    fn collect(
+        connection: &DbConnection,
+        options: &OutcomeCalibrationOptions,
+    ) -> Result<OutcomeCalibrationReport, DomainError> {
+        collect_outcome_calibration(
+            connection,
+            WORKSPACE,
+            options,
+            outcome_calibration_instant(&options.since, "since")?,
+            outcome_calibration_instant(&options.until, "until")?,
+        )
+    }
+
+    #[test]
+    fn calibration_joins_historical_memory_and_rule_predictions_in_exact_offset_window()
+    -> TestResult {
+        let connection = fixture()?;
+        let mut first = event(1);
+        first.created_at = "2025-12-31T19:00:00.000000001-05:00".to_owned();
+        first.weight = 10.0;
+        first.source_type = "human_explicit".to_owned();
+        let mut second = event(2);
+        second.target_type = "rule".to_owned();
+        second.target_id = "rule_00000000000000000000000002".to_owned();
+        second.created_at = "2026-01-01T14:00:00.000000002+14:00".to_owned();
+        second.signal = "harmful".to_owned();
+        second.source_type = "agent_inference".to_owned();
+        second.evidence_json = Some(json!({"situationClass": "testing"}).to_string());
+        let mut before = event(3);
+        before.created_at = "2026-01-01T00:00:00Z".to_owned();
+        let mut at_until = event(4);
+        at_until.created_at = "2026-01-01T19:00:00.000000001-05:00".to_owned();
+        let mut other = event(5);
+        other.workspace_id = OTHER_WORKSPACE.to_owned();
+        for row in [&at_until, &second, &before, &first, &other] {
+            connection.insert_feedback_event_for_recovery(row)?;
+        }
+        // These audits are recorded after the observation window. Predictions
+        // remain usable even without a current live memory/rule row.
+        prediction(&connection, &first, 1, json!(0.8))?;
+        prediction(&connection, &second, 2, json!(0.4))?;
+        let options = options();
+        let report = collect(&connection, &options)?;
+        assert_eq!(report.scanned_events, 4);
+        assert_eq!(report.outside_window_count, 2);
+        assert_eq!(report.events_in_window, 2);
+        assert_eq!(
+            report.calibration.sample_count, 2,
+            "weight is not trial multiplicity"
+        );
+        assert!(
+            (report
+                .calibration
+                .brier_score
+                .ok_or("missing Brier score")?
+                - 0.1)
+                .abs()
+                < 1e-12
+        );
+        assert_eq!(report.classes.len(), 2);
+        assert_eq!(report.source_counts["human_explicit"], 1);
+        assert_eq!(report.source_counts["agent_inference"], 1);
+        assert_eq!(
+            report.data_json(),
+            collect(&connection, &options)?.data_json()
+        );
+        let honesty = collect(
+            &connection,
+            &OutcomeCalibrationOptions {
+                honesty: true,
+                ..options
+            },
+        )?;
+        assert_eq!(
+            report.table_hash, honesty.table_hash,
+            "both modes use the same population"
+        );
+        assert!(honesty.honesty.classes.iter().all(|class| class.abstained));
+        assert_eq!(connection.list_feedback_events(WORKSPACE)?.len(), 4);
+        assert_eq!(
+            connection.list_audit_entries(Some(WORKSPACE), None)?.len(),
+            2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn calibration_accounts_for_ineligible_and_unproved_events_without_current_score_fallback()
+    -> TestResult {
+        let connection = fixture()?;
+        let mut rows = (1..=15).map(event).collect::<Vec<_>>();
+        rows[4].weight = 0.0;
+        rows[5].signal = "neutral".to_owned();
+        rows[6].source_type = "automated_check".to_owned();
+        rows[7].applied_at = None;
+        rows[8].target_type = "pack".to_owned();
+        rows[9].applied_at = Some("invalid".to_owned());
+        rows[13].created_at = "2026-01-01Tinvalid".to_owned();
+        rows[14].created_at = "2026-01-01T00:00:00Z".to_owned();
+        for row in &rows {
+            connection.insert_feedback_event_for_recovery(row)?;
+        }
+        prediction(&connection, &rows[0], 1, json!(0.2))?;
+        prediction(&connection, &rows[2], 2, json!(0.5))?;
+        prediction(&connection, &rows[2], 3, json!(0.5))?;
+        prediction(&connection, &rows[3], 4, json!(1.1))?;
+        let mut foreign = rows[10].clone();
+        foreign.workspace_id = OTHER_WORKSPACE.to_owned();
+        prediction(&connection, &foreign, 5, json!(0.9))?;
+        let mut wrong_type = rows[11].clone();
+        wrong_type.target_type = "rule".to_owned();
+        prediction(&connection, &wrong_type, 6, json!(0.9))?;
+        let mut wrong_target = rows[12].clone();
+        wrong_target.target_id = "mem_00000000000000000000000999".to_owned();
+        prediction(&connection, &wrong_target, 7, json!(0.9))?;
+        let report = collect(&connection, &options())?;
+        assert_eq!(report.scanned_events, 15);
+        assert_eq!(report.events_in_window, 13);
+        assert_eq!(report.invalid_timestamp_count, 1);
+        assert_eq!(report.outside_window_count, 1);
+        assert_eq!(report.calibration.sample_count, 1);
+        assert_eq!(report.exclusions.values().sum::<u32>(), 12);
+        for (reason, count) in [
+            ("missing_prediction_audit", 4),
+            ("ambiguous_prediction_audit", 1),
+            ("invalid_prediction_audit", 1),
+            ("non_positive_or_invalid_weight", 1),
+            ("non_binary_signal", 1),
+            ("non_observational_source", 1),
+            ("unapplied_event", 1),
+            ("unsupported_target", 1),
+            ("invalid_application_timestamp", 1),
+        ] {
+            assert_eq!(report.exclusions.get(reason), Some(&count), "{reason}");
+        }
+        assert_eq!(
+            report.events_in_window,
+            report.calibration.sample_count + report.exclusions.values().sum::<u32>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn calibration_refuses_candidate_and_lifetime_audit_overflow() -> TestResult {
+        let connection = fixture()?;
+        let first = event(1);
+        connection.insert_feedback_event_for_recovery(&first)?;
+        connection.insert_feedback_event_for_recovery(&event(2))?;
+        let mut options = options();
+        options.event_limit = 1;
+        let error = collect(&connection, &options)
+            .expect_err("candidate overflow must not yield partial calibration");
+        assert!(
+            error
+                .to_string()
+                .contains("candidate scan exceeds event-limit 1")
+        );
+        options.event_limit = 2;
+        for number in 1..=9 {
+            prediction(&connection, &first, number, json!(0.5))?;
+        }
+        let error =
+            collect(&connection, &options).expect_err("lifetime audit overflow must be explicit");
+        assert!(
+            error
+                .to_string()
+                .contains("historical-audit scan exceeds its 8-row budget")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn calibration_classes_withhold_secret_shaped_labels_without_discarding_the_observation()
+    -> TestResult {
+        let connection = fixture()?;
+        let secret_shape = format!("ghp_{}", "Q".repeat(36));
+        let labels = [
+            "rust_ci.v2".to_owned(),
+            "path/to/private".to_owned(),
+            secret_shape.clone(),
+            "x".repeat(65),
+            String::new(),
+        ];
+        for (index, label) in labels.iter().enumerate() {
+            let number = index as u32 + 1;
+            let mut row = event(number);
+            row.evidence_json = Some(json!({"situationClass": label}).to_string());
+            connection.insert_feedback_event_for_recovery(&row)?;
+            prediction(&connection, &row, number, json!(0.5))?;
+        }
+        let report = collect(&connection, &options())?;
+        assert_eq!(report.calibration.sample_count, 5);
+        assert_eq!(report.classes["rust_ci.v2"].sample_count, 1);
+        assert_eq!(report.classes["unclassified"].sample_count, 4);
+        let output = report.data_json().to_string();
+        assert!(!output.contains(&secret_shape));
+        assert!(!report.human_summary().contains(&secret_shape));
+        Ok(())
+    }
+
+    #[test]
+    fn calibration_refuses_class_bucket_cross_product_overflow() -> TestResult {
+        let connection = fixture()?;
+        for number in 0..=MAX_OUTCOME_CALIBRATION_CLASSES as u32 {
+            let mut row = event(number);
+            row.evidence_json =
+                Some(json!({"situationClass": format!("class_{number}")}).to_string());
+            connection.insert_feedback_event_for_recovery(&row)?;
+            prediction(&connection, &row, number, json!(0.5))?;
+        }
+        for honesty in [false, true] {
+            let error = collect(
+                &connection,
+                &OutcomeCalibrationOptions {
+                    honesty,
+                    ..options()
+                },
+            )
+            .expect_err("both modes must refuse too many admitted classes");
+            assert!(error.to_string().contains("256-class report budget"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_calibration_abstains_and_binds_its_workspace_and_window() -> TestResult {
+        let connection = fixture()?;
+        let options = options();
+        let first = collect(&connection, &options)?;
+        let output = first.data_json();
+        assert_eq!(output["assessment"], "insufficient_data");
+        assert!(output["brierScore"].is_null());
+        assert!(output["recalibration"].is_null());
+        assert_eq!(output["sampleCount"], 0);
+        assert!(first.classes.is_empty());
+        let changed_window = collect(
+            &connection,
+            &OutcomeCalibrationOptions {
+                since: "2026-01-01T01:00:00Z".to_owned(),
+                ..options.clone()
+            },
+        )?;
+        assert_ne!(first.table_hash, changed_window.table_hash);
+        let other = collect_outcome_calibration(
+            &connection,
+            OTHER_WORKSPACE,
+            &options,
+            outcome_calibration_instant(SINCE, "since")?,
+            outcome_calibration_instant(UNTIL, "until")?,
+        )?;
+        assert_ne!(first.table_hash, other.table_hash);
+        Ok(())
     }
 }
 
@@ -5109,11 +6631,13 @@ pub fn detect_regime_shift(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
+    use std::path::Path;
 
     use asupersync::Outcome;
     use asupersync::types::{CancelKind, CancelReason, PanicPayload, RegionId, Time};
 
     use crate::core::bayes::{TrustClassTransition, TrustClassTransitionDirection};
+    use crate::core::search::simulate_ddl;
     use crate::db::{
         CreateFeedbackEventInput, CreateFeedbackQuarantineInput, CreateMemoryInput,
         CreateSessionInput, CreateWorkspaceInput, DbConnection, StoredFeedbackQuarantine,
@@ -5125,13 +6649,14 @@ mod tests {
         CliOutcomeClass, CliOutcomeSummary, DEFAULT_HARMFUL_BURST_WINDOW_SECONDS,
         DEFAULT_HARMFUL_PER_SOURCE_PER_HOUR, EXIT_CANCELLED, EXIT_PANICKED,
         HARMFUL_BURST_QUARANTINE_CODE, OUTCOME_QUARANTINE_LIST_SCHEMA_V1, OutcomeFeedbackSummary,
-        OutcomeQuarantineListReport, OutcomeQuarantineRecord, OutcomeQuarantineSummary,
-        OutcomeRecordOptions, OutcomeRecordReport, OutcomeRecordStatus, SPRT_QUARANTINE_CODE,
-        cancel_kind_from_backend_reason, default_feedback_weight,
+        OutcomeQuarantineListReport, OutcomeQuarantineRecord, OutcomeQuarantineReviewOptions,
+        OutcomeQuarantineSummary, OutcomeRecordOptions, OutcomeRecordReport, OutcomeRecordStatus,
+        SPRT_QUARANTINE_CODE, cancel_kind_from_backend_reason, default_feedback_weight,
         feedback_quarantine_audit_details, feedback_quarantine_review_audit_details,
         generate_feedback_event_id, harmful_burst_quarantine_degradation, outcome_audit_details,
         outcome_class, outcome_exit_code, record_outcome, record_outcome_seeded,
-        render_memory_trust_class_promotion_blocked_audit_details, validate_feedback_event_id,
+        render_memory_trust_class_promotion_blocked_audit_details, review_feedback_quarantine,
+        validate_feedback_event_id,
     };
     use crate::models::{AttemptFamilyMultiplicity, DomainError, ProcessExitCode, TrustClass};
     use crate::runtime::determinism::Deterministic;
@@ -6516,6 +8041,107 @@ mod tests {
     }
 
     #[test]
+    fn learning_experiment_feedback_honors_native_candidate_ownership() -> TestResult {
+        let (dir, database) = seed_outcome_database("ee-learning-candidate-owner")?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        seed_persisted_outcome_targets(&connection)?;
+        connection
+            .insert_workspace(
+                OUTCOME_OTHER_WORKSPACE_ID,
+                &CreateWorkspaceInput {
+                    path: dir.path().join("other").to_string_lossy().into_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+
+        let mut options =
+            native_rule_outcome_options(&database, "confirmation", "fb_00000000000000000000000721");
+        options.target_type = "candidate".to_owned();
+        options.target_id = OUTCOME_OWNERSHIP_CANDIDATE_ID.to_owned();
+        options.source_type = "outcome_observed".to_owned();
+        options.source_id = Some("acceptance-run".to_owned());
+        options.evidence_json = Some(
+            serde_json::json!({
+                "schema": crate::models::EXPERIMENT_OUTCOME_SCHEMA_V1,
+                "experimentId": options.target_id,
+                "outcomeId": "acceptance-run",
+                "closedAt": "2026-09-20T00:00:00Z",
+                "status": "confirmed",
+            })
+            .to_string(),
+        );
+        options.workspace_id = Some(OUTCOME_OTHER_WORKSPACE_ID.to_owned());
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        assert!(matches!(
+            super::record_learning_outcome(&options),
+            Err(DomainError::PolicyDenied { .. })
+        ));
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+
+        options.workspace_id = Some(OUTCOME_TEST_WORKSPACE_ID.to_owned());
+        let accepted = super::record_learning_outcome(&options).map_err(|error| error.message())?;
+        assert_eq!(accepted.status, OutcomeRecordStatus::Recorded);
+        assert!(accepted.target_verified);
+        assert_eq!(accepted.workspace_id, OUTCOME_TEST_WORKSPACE_ID);
+        connection.close().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn external_target_feedback_summary_is_workspace_scoped_on_every_receipt() -> TestResult {
+        let (dir, database) = seed_outcome_database("ee-outcome-summary-scope")?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection
+            .insert_workspace(
+                OUTCOME_OTHER_WORKSPACE_ID,
+                &CreateWorkspaceInput {
+                    path: dir.path().join("other").to_string_lossy().into_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+
+        let mut options =
+            native_rule_outcome_options(&database, "helpful", "fb_00000000000000000000000722");
+        options.target_type = "source".to_owned();
+        options.target_id = "shared-build-runner".to_owned();
+        options.workspace_id = Some(OUTCOME_TEST_WORKSPACE_ID.to_owned());
+        let first = record_outcome(&options).map_err(|error| error.message())?;
+        assert_eq!(first.feedback.positive_count, 1);
+
+        options.workspace_id = Some(OUTCOME_OTHER_WORKSPACE_ID.to_owned());
+        options.event_id = Some("fb_00000000000000000000000723".to_owned());
+        options.signal = "harmful".to_owned();
+        options.harmful_per_source_per_hour = 1;
+        options.dry_run = true;
+        let preview = record_outcome(&options).map_err(|error| error.message())?;
+        assert_eq!(preview.feedback.total_count, 0);
+
+        options.dry_run = false;
+        let recorded = record_outcome(&options).map_err(|error| error.message())?;
+        assert_eq!(recorded.status, OutcomeRecordStatus::Recorded);
+        assert_eq!(recorded.feedback.total_count, 1);
+        assert_eq!(recorded.feedback.negative_count, 1);
+        let replay = record_outcome(&options).map_err(|error| error.message())?;
+        assert_eq!(replay.status, OutcomeRecordStatus::AlreadyRecorded);
+        assert_eq!(replay.feedback, recorded.feedback);
+
+        options.event_id = Some("fb_00000000000000000000000724".to_owned());
+        let held = record_outcome(&options).map_err(|error| error.message())?;
+        assert_eq!(held.status, OutcomeRecordStatus::Quarantined);
+        assert_eq!(held.feedback, recorded.feedback);
+        Ok(())
+    }
+
+    #[test]
     fn native_pack_feedback_does_not_propagate_to_selected_memories() -> TestResult {
         let (_dir, database) = seed_outcome_database("ee-outcome-pack-target")?;
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
@@ -7341,8 +8967,8 @@ mod tests {
         )?;
         ensure_equal(
             &recovery[1]["configKey"],
-            &serde_json::json!("outcome.harmful_per_source_per_hour"),
-            "config recovery identifies the harmful cap key",
+            &serde_json::json!("feedback.harmful_per_source_per_hour"),
+            "config recovery names the key the config loader reads",
         )?;
         ensure_equal(
             &recovery[2]["priority"],
@@ -7636,6 +9262,156 @@ mod tests {
         Ok(())
     }
 
+    fn assert_historical_outcome_receipt_is_replayable(
+        connection: &DbConnection,
+        options: &OutcomeRecordOptions<'_>,
+        expected: OutcomeRecordStatus,
+    ) -> TestResult {
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let replay = record_outcome(options).map_err(|error| error.message())?;
+        assert_eq!(replay.status, expected);
+        assert_eq!(replay.event_id, options.event_id);
+        assert!(replay.audit_id.is_none());
+        if expected == OutcomeRecordStatus::Quarantined {
+            assert!(replay.quarantine.is_some_and(|summary| summary.replayed));
+        }
+
+        let mut conflict = options.clone();
+        conflict.weight = Some(options.weight.unwrap_or(1.0) + 0.5);
+        assert!(matches!(
+            record_outcome(&conflict),
+            Err(DomainError::Usage { .. })
+        ));
+        let mut foreign = options.clone();
+        foreign.workspace_id = Some(OUTCOME_OTHER_WORKSPACE_ID.to_owned());
+        assert!(matches!(
+            record_outcome(&foreign),
+            Err(DomainError::PolicyDenied { .. })
+        ));
+        let mut fresh = options.clone();
+        fresh.event_id = Some("fb_00000000000000000000000990".to_owned());
+        assert!(matches!(
+            record_outcome(&fresh),
+            Err(DomainError::PolicyDenied { .. })
+        ));
+        let mut preview = options.clone();
+        preview.dry_run = true;
+        assert!(matches!(
+            record_outcome(&preview),
+            Err(DomainError::PolicyDenied { .. })
+        ));
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before,
+            "receipt replay and refused observations cannot change learning, publication, audits or quarantine"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_rule_receipts_survive_retirement_without_readmitting_feedback() -> TestResult {
+        for retirement in [
+            "UPDATE procedural_rules SET maturity = 'deprecated'",
+            "UPDATE procedural_rules SET maturity = 'superseded'",
+            "UPDATE procedural_rules SET superseded_by = id",
+            "UPDATE procedural_rules SET tombstoned_at = '2026-09-25T00:00:00Z'",
+        ] {
+            let (_dir, database) = seed_outcome_database("ee-retired-rule-receipt")?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            seed_native_outcome_rule(&connection, OUTCOME_TEST_WORKSPACE_ID)?;
+            let options =
+                native_rule_outcome_options(&database, "helpful", "fb_00000000000000000000000670");
+            assert_eq!(
+                record_outcome(&options)
+                    .map_err(|error| error.message())?
+                    .status,
+                OutcomeRecordStatus::Recorded
+            );
+            connection
+                .execute_raw(retirement)
+                .map_err(|error| error.to_string())?;
+            assert_historical_outcome_receipt_is_replayable(
+                &connection,
+                &options,
+                OutcomeRecordStatus::AlreadyRecorded,
+            )?;
+            connection.close().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_receipts_survive_withdrawal_without_readmitting_feedback() -> TestResult {
+        for receipt in ["recorded", "pending", "released"] {
+            let (dir, database) = seed_outcome_database("ee-withdrawn-evidence-receipt")?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let evidence_id = seed_quarantine_evidence(&connection)?;
+            let mut options =
+                native_rule_outcome_options(&database, "helpful", "fb_00000000000000000000000671");
+            options.target_type = "evidence".to_owned();
+            options.target_id = evidence_id.clone();
+            let expected = if receipt == "recorded" {
+                assert_eq!(
+                    record_outcome(&options)
+                        .map_err(|error| error.message())?
+                        .status,
+                    OutcomeRecordStatus::Recorded
+                );
+                OutcomeRecordStatus::AlreadyRecorded
+            } else {
+                let held =
+                    queue_native_feedback_quarantine(&database, "evidence", &evidence_id, None)?;
+                options.signal = held.signal.clone();
+                options.weight = Some(held.weight);
+                options.source_type = held.source_type.clone();
+                options.source_id = Some(held.source_id.clone());
+                options.reason = held.event_reason.clone();
+                options.evidence_json = held.evidence_json.clone();
+                options.session_id = held.session_id.clone();
+                options.event_id = held.proposed_event_id.clone();
+                if receipt == "released" {
+                    let review = OutcomeQuarantineReviewOptions {
+                        workspace_path: dir.path(),
+                        database_path: Some(&database),
+                        quarantine_id: &held.id,
+                        reject: false,
+                        actor: Some("receipt-reviewer"),
+                        dry_run: false,
+                    };
+                    assert_eq!(
+                        review_feedback_quarantine(&review)
+                            .map_err(|error| error.message())?
+                            .status,
+                        "released"
+                    );
+                    OutcomeRecordStatus::AlreadyRecorded
+                } else {
+                    OutcomeRecordStatus::Quarantined
+                }
+            };
+            connection
+                .with_transaction_error(|| {
+                    connection.withdraw_cass_evidence_in_current_snapshot(
+                        OUTCOME_TEST_WORKSPACE_ID,
+                        &evidence_id,
+                        "Withdraw source admission after recording feedback.",
+                        Some("receipt-reviewer"),
+                        false,
+                    )
+                })
+                .map_err(|error| format!("{error:?}"))?;
+            assert_historical_outcome_receipt_is_replayable(&connection, &options, expected)?;
+            connection.close().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_rule_outcome_aliases_update_only_the_native_rule() -> TestResult {
         for (signal, helpful) in [
@@ -7779,11 +9555,17 @@ mod tests {
                 DbConnection::open_file(&database).map_err(|error| error.to_string())?;
             seed_native_outcome_rule(&connection, OUTCOME_TEST_WORKSPACE_ID)?;
             match failure {
-                Some("audit") => connection.execute_raw("CREATE TRIGGER fail_native_rule_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'rule.mark' BEGIN SELECT RAISE(ABORT, 'native rule audit blocked'); END")
-                    .map_err(|error| error.to_string())?,
-                Some("index") => connection.execute_raw("CREATE TRIGGER fail_native_rule_index BEFORE INSERT ON search_index_jobs WHEN NEW.document_source = 'rule' BEGIN SELECT RAISE(ABORT, 'native rule index blocked'); END")
-                    .map_err(|error| error.to_string())?,
-                None => {},
+                Some("audit") => simulate_ddl(
+                    &connection,
+                    "CREATE TRIGGER fail_native_rule_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'rule.mark' BEGIN SELECT RAISE(ABORT, 'native rule audit blocked'); END",
+                    "create the native rule audit trigger",
+                )?,
+                Some("index") => simulate_ddl(
+                    &connection,
+                    "CREATE TRIGGER fail_native_rule_index BEFORE INSERT ON search_index_jobs WHEN NEW.document_source = 'rule' BEGIN SELECT RAISE(ABORT, 'native rule index blocked'); END",
+                    "create the native rule index trigger",
+                )?,
+                None => {}
                 _ => return Err("unknown native-rule failure fixture".to_owned()),
             }
             let before = native_rule_feedback_state(&database)?;
@@ -8554,7 +10336,7 @@ mod tests {
 
     #[test]
     fn anti_pattern_quarantined_feedback_cannot_complete_a_proposal() -> TestResult {
-        let (_dir, database) = seed_outcome_database("ee-anti-pattern-quarantine")?;
+        let (dir, database) = seed_outcome_database("ee-anti-pattern-quarantine")?;
         for (index, source) in [(811, "source-a"), (812, "source-b")] {
             record_outcome(&anti_pattern_outcome_options(&database, index, source))
                 .map_err(|error| error.message())?;
@@ -8563,22 +10345,57 @@ mod tests {
         refused.harmful_per_source_per_hour = 1;
         let report = record_outcome(&refused).map_err(|error| error.message())?;
         assert_eq!(report.status, OutcomeRecordStatus::Quarantined);
+        let quarantine_id = report
+            .quarantine
+            .and_then(|summary| summary.id)
+            .ok_or("quarantine id")?;
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
         let id =
             super::anti_pattern_candidate_id(OUTCOME_TEST_WORKSPACE_ID, OUTCOME_TEST_MEMORY_ID);
-        assert!(
-            connection
+        let candidate_exists = || -> Result<bool, String> {
+            Ok(connection
                 .get_curation_candidate(OUTCOME_TEST_WORKSPACE_ID, &id)
                 .map_err(|error| error.to_string())?
-                .is_none()
-        );
+                .is_some())
+        };
+        assert!(!candidate_exists()?);
+        // Since 0a41622a9 a pending review holds the memory: accepted feedback
+        // that reaches quorum without the held event still waits for it.
         let report = record_outcome(&anti_pattern_outcome_options(&database, 814, "source-c"))
             .map_err(|error| error.message())?;
         assert!(
             report
                 .degraded
                 .iter()
+                .all(|entry| entry.code != ANTI_PATTERN_PROPOSED_CODE)
+        );
+        assert!(!candidate_exists()?);
+        // Rejecting the hold discards the held event. The accepted events
+        // already reach quorum without it, so the review itself completes the
+        // deferred proposal rather than leaving it for the next harmful event.
+        let review = review_feedback_quarantine(&OutcomeQuarantineReviewOptions {
+            workspace_path: dir.path(),
+            database_path: Some(&database),
+            quarantine_id: &quarantine_id,
+            reject: true,
+            actor: Some("anti-pattern-reviewer"),
+            dry_run: false,
+        })
+        .map_err(|error| error.message())?;
+        assert!(
+            review
+                .degraded
+                .iter()
                 .any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE)
+        );
+        // A later independent event finds the proposal already made.
+        let report = record_outcome(&anti_pattern_outcome_options(&database, 815, "source-d"))
+            .map_err(|error| error.message())?;
+        assert!(
+            report
+                .degraded
+                .iter()
+                .all(|entry| entry.code != ANTI_PATTERN_PROPOSED_CODE)
         );
         let candidate = connection
             .get_curation_candidate(OUTCOME_TEST_WORKSPACE_ID, &id)
@@ -8620,9 +10437,11 @@ mod tests {
         let events = connection
             .list_feedback_events_for_target("memory", OUTCOME_TEST_MEMORY_ID)
             .map_err(|error| error.to_string())?;
-        connection
-            .execute_raw("DROP TRIGGER fail_anti_pattern_proposal")
-            .map_err(|error| error.to_string())?;
+        simulate_ddl(
+            &connection,
+            "DROP TRIGGER fail_anti_pattern_proposal",
+            "drop the anti-pattern proposal trigger",
+        )?;
         let repaired = record_outcome(&options).map_err(|error| error.message())?;
         assert_eq!(repaired.status, OutcomeRecordStatus::AlreadyRecorded);
         assert!(
@@ -9108,6 +10927,59 @@ mod tests {
     }
 
     #[test]
+    fn outcome_preview_checks_live_and_pending_receipts_before_predicting_admission() -> TestResult
+    {
+        let (_dir, database) = seed_outcome_database("ee-outcome-preview-receipts")?;
+        let mut first = anti_pattern_outcome_options(&database, 881, "preview-source");
+        first.harmful_per_source_per_hour = 1;
+        let mut second = first.clone();
+        second.event_id = Some("fb_00000000000000000000000882".to_owned());
+        let live = record_outcome(&first).map_err(|error| error.message())?;
+        let held = record_outcome(&second).map_err(|error| error.message())?;
+        assert_eq!(live.status, OutcomeRecordStatus::Recorded);
+        assert_eq!(held.status, OutcomeRecordStatus::Quarantined);
+        let held_id = held.quarantine.and_then(|summary| summary.id);
+        assert!(held_id.is_some());
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        for (mut options, status) in [
+            (first, OutcomeRecordStatus::AlreadyRecorded),
+            (second, OutcomeRecordStatus::Quarantined),
+        ] {
+            // Changing the source limit cannot change the observed receipt.
+            options.harmful_per_source_per_hour = 10;
+            options.dry_run = true;
+            let preview = record_outcome(&options).map_err(|error| error.message())?;
+            assert!(preview.dry_run);
+            assert_eq!(preview.status, status);
+            assert_eq!(preview.event_id, options.event_id);
+            assert!(preview.audit_id.is_none());
+            assert!(preview.degraded.is_empty());
+            if status == OutcomeRecordStatus::Quarantined {
+                let summary = preview.quarantine.ok_or("missing held receipt")?;
+                assert!(summary.replayed);
+                assert_eq!(summary.id, held_id);
+            } else {
+                assert!(preview.quarantine.is_none());
+            }
+            options.reason = Some("Changed payload under the reserved ID".to_owned());
+            assert!(matches!(
+                record_outcome(&options),
+                Err(DomainError::Usage { .. })
+            ));
+        }
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        Ok(())
+    }
+
+    #[test]
     fn harmful_feedback_over_source_rate_limit_is_quarantined() -> TestResult {
         let (_dir, database) = seed_outcome_database("ee-outcome-rate-limit")?;
         for index in 0..DEFAULT_HARMFUL_PER_SOURCE_PER_HOUR {
@@ -9377,6 +11249,154 @@ mod tests {
     }
 
     #[test]
+    fn sprt_ignores_zero_weight_harmful_events_from_a_source() -> TestResult {
+        // The stream of sprt_quarantine_triggers_before_burst_limit_and_audits_decision,
+        // whose fourth harmful event is quarantined, except that the first
+        // three carry zero weight. They are recorded and audited, but they are
+        // no evidence against their source, so the fourth starts its stream.
+        let (_dir, database) = seed_outcome_database("ee-outcome-sprt-zero-weight")?;
+        let options = |index: u32, weight: f32| OutcomeRecordOptions {
+            database_path: &database,
+            target_type: "memory".to_string(),
+            target_id: OUTCOME_TEST_MEMORY_ID.to_string(),
+            workspace_id: None,
+            signal: "harmful".to_string(),
+            weight: Some(weight),
+            source_type: "outcome_observed".to_string(),
+            source_id: Some("sprt-source".to_string()),
+            reason: Some("Zero-weight harmful event before a weighted one.".to_string()),
+            evidence_json: None,
+            session_id: None,
+            event_id: Some(format!("fb_{:026}", 5_200 + index)),
+            actor: Some("test".to_string()),
+            agent_name: None,
+            dry_run: false,
+            harmful_per_source_per_hour: 100,
+            harmful_burst_window_seconds: DEFAULT_HARMFUL_BURST_WINDOW_SECONDS,
+            prompt_injection_guard: true,
+        };
+        for index in 0..3_u32 {
+            let report = record_outcome(&options(index, 0.0)).map_err(|error| error.message())?;
+            ensure_equal(
+                &report.status,
+                &OutcomeRecordStatus::Recorded,
+                "zero-weight harmful event records",
+            )?;
+        }
+        let fourth = record_outcome(&options(3, 1.0)).map_err(|error| error.message())?;
+        ensure_equal(
+            &fourth.status,
+            &OutcomeRecordStatus::Recorded,
+            "zero-weight events do not count toward SPRT quarantine",
+        )?;
+
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let decisions = connection
+            .list_audit_by_action("quarantine.sprt.decision", None)
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &decisions.len(),
+            &1_usize,
+            "only the weighted event gets an SPRT decision",
+        )?;
+        let decision = decisions.first().ok_or("SPRT decision audit missing")?;
+        let weighted_event = format!("fb_{:026}", 5_203);
+        ensure_equal(
+            &decision.target_id.as_deref(),
+            &Some(weighted_event.as_str()),
+            "the SPRT decision belongs to the weighted event",
+        )
+    }
+
+    #[test]
+    fn harmful_burst_ignores_zero_weight_observations_before_and_after_limit() -> TestResult {
+        for signal in ["harmful", "negative", "contradiction", "inaccurate"] {
+            let (_dir, database) = seed_outcome_database("ee-outcome-burst-zero-weight")?;
+            let options = |index: u32, weight: f32| OutcomeRecordOptions {
+                database_path: &database,
+                target_type: "session".to_owned(),
+                target_id: OUTCOME_TEST_SESSION_ID.to_owned(),
+                workspace_id: None,
+                signal: signal.to_owned(),
+                weight: Some(weight),
+                source_type: "outcome_observed".to_owned(),
+                source_id: Some("burst-source".to_owned()),
+                reason: Some(
+                    "Audit-only observations carry no harmful learning weight.".to_owned(),
+                ),
+                evidence_json: None,
+                session_id: None,
+                event_id: Some(format!("fb_{:026}", 5_300 + index)),
+                actor: Some("test".to_owned()),
+                agent_name: None,
+                dry_run: false,
+                harmful_per_source_per_hour: 1,
+                harmful_burst_window_seconds: DEFAULT_HARMFUL_BURST_WINDOW_SECONDS,
+                prompt_injection_guard: true,
+            };
+            // Zero-weight ledger entries cannot spend the source's first
+            // learning observation, nor can they themselves be held once the
+            // genuine harmful budget is exhausted.
+            for (index, weight) in [(0, 0.0), (1, -0.0), (2, 1.0), (3, 0.0), (4, -0.0)] {
+                let report =
+                    record_outcome(&options(index, weight)).map_err(|error| error.message())?;
+                assert_eq!(
+                    report.status,
+                    OutcomeRecordStatus::Recorded,
+                    "{signal} #{index}"
+                );
+                assert!(report.quarantine.is_none());
+            }
+            let mut preview = options(5, 0.0);
+            preview.dry_run = true;
+            assert!(
+                record_outcome(&preview)
+                    .map_err(|error| error.message())?
+                    .quarantine
+                    .is_none()
+            );
+            let held = record_outcome(&options(5, 1.0)).map_err(|error| error.message())?;
+            assert_eq!(held.status, OutcomeRecordStatus::Quarantined);
+            assert_eq!(
+                held.quarantine.as_ref().and_then(|row| row.observed_count),
+                Some(2)
+            );
+            assert!(
+                held.degraded
+                    .iter()
+                    .any(|entry| entry.code == HARMFUL_BURST_QUARANTINE_CODE)
+            );
+            let replay = record_outcome(&options(3, 0.0)).map_err(|error| error.message())?;
+            assert_eq!(replay.status, OutcomeRecordStatus::AlreadyRecorded);
+
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let events = connection
+                .list_feedback_events(OUTCOME_TEST_WORKSPACE_ID)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                events.len(),
+                5,
+                "audit-only observations remain in the ledger"
+            );
+            assert_eq!(events.iter().filter(|event| event.weight == 0.0).count(), 4);
+            let source_counts = connection
+                .list_harmful_feedback_source_counts_since(
+                    OUTCOME_TEST_WORKSPACE_ID,
+                    "2000-01-01T00:00:00Z",
+                )
+                .map_err(|error| error.to_string())?;
+            assert_eq!(source_counts.len(), 1);
+            assert_eq!(source_counts[0].source_id, "burst-source");
+            assert_eq!(
+                source_counts[0].harmful_count, 1,
+                "source health matches admission"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn harmful_burst_quarantine_row_preserves_observed_payload() -> TestResult {
         let (_dir, database) = seed_outcome_database("ee-outcome-quarantine-payload")?;
         let first = record_outcome(&OutcomeRecordOptions {
@@ -9587,6 +11607,33 @@ mod tests {
             "dry-run event id is reported",
         )?;
 
+        let existing_line = serde_json::json!({
+            "target": OUTCOME_TEST_MEMORY_ID,
+            "signal": "harmful",
+            "sourceType": "automated_check",
+            "sourceId": "batch-dry-run-source",
+            "reason": "First event establishes the source bucket.",
+            "eventId": "fb_00000000000000000000000883",
+        });
+        let mut changed_line = existing_line.clone();
+        changed_line["reason"] = serde_json::json!("different observation");
+        let receipts = super::record_outcome_batch_stdin(
+            &super::OutcomeBatchOptions {
+                database_path: &database,
+                actor: Some("test".to_owned()),
+                agent_name: None,
+                dry_run: true,
+                harmful_per_source_per_hour: 1,
+                harmful_burst_window_seconds: DEFAULT_HARMFUL_BURST_WINDOW_SECONDS,
+                prompt_injection_guard: true,
+            },
+            &format!("{existing_line}\n{changed_line}"),
+        )
+        .map_err(|error| error.message())?;
+        assert_eq!(receipts.results[0].status, "already_recorded");
+        assert_eq!(receipts.results[1].status, "failed");
+        assert_eq!(receipts.failed_count, 1);
+
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
         let live_events = connection
             .list_feedback_events_for_target("memory", OUTCOME_TEST_MEMORY_ID)
@@ -9740,6 +11787,380 @@ mod tests {
             &1_usize,
             "only the second source-A event is quarantined",
         )
+    }
+
+    fn seed_quarantine_evidence(connection: &DbConnection) -> Result<String, String> {
+        let id = crate::models::EvidenceId::from_uuid(uuid::Uuid::from_u128(997)).to_string();
+        let body = "The build failed because a required fixture was absent.";
+        connection
+            .insert_evidence_span(
+                &id,
+                &crate::db::CreateEvidenceSpanInput {
+                    workspace_id: OUTCOME_TEST_WORKSPACE_ID.to_owned(),
+                    session_id: OUTCOME_TEST_SESSION_ID.to_owned(),
+                    memory_id: None,
+                    producer_kind: crate::db::EvidenceProducerKind::CassImport,
+                    cass_span_id: "quarantine-evidence-source".to_owned(),
+                    span_kind: "message".to_owned(),
+                    start_line: 1,
+                    end_line: 1,
+                    start_byte: None,
+                    end_byte: None,
+                    role: Some("assistant".to_owned()),
+                    excerpt: body.to_owned(),
+                    content_hash: format!("blake3:{}", blake3::hash(body.as_bytes()).to_hex()),
+                    metadata_json: None,
+                    inherited_redaction_classes: Vec::new(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let span = connection
+            .get_evidence_span(&id)
+            .map_err(|error| error.to_string())?
+            .ok_or("evidence fixture")?;
+        let session = connection
+            .get_session(OUTCOME_TEST_SESSION_ID)
+            .map_err(|error| error.to_string())?
+            .ok_or("evidence session fixture")?;
+        assert!(span.is_direct_pack_admitted_for_session(OUTCOME_TEST_WORKSPACE_ID, &session));
+        Ok(id)
+    }
+
+    fn queue_native_feedback_quarantine(
+        database: &Path,
+        target_type: &str,
+        target_id: &str,
+        evidence_json: Option<String>,
+    ) -> Result<StoredFeedbackQuarantine, String> {
+        let mut options =
+            native_rule_outcome_options(database, "harmful", "fb_00000000000000000000000620");
+        options.target_type = target_type.to_owned();
+        options.target_id = target_id.to_owned();
+        options.workspace_id = Some(OUTCOME_TEST_WORKSPACE_ID.to_owned());
+        options.harmful_per_source_per_hour = 1;
+        options.reason = Some("private-feedback-detail".to_owned());
+        options.evidence_json = evidence_json;
+        assert_eq!(
+            record_outcome(&options)
+                .map_err(|error| error.message())?
+                .status,
+            OutcomeRecordStatus::Recorded
+        );
+        options.event_id = Some("fb_00000000000000000000000621".to_owned());
+        let held = record_outcome(&options).map_err(|error| error.message())?;
+        assert_eq!(held.status, OutcomeRecordStatus::Quarantined);
+        let quarantine_id = held
+            .quarantine
+            .and_then(|summary| summary.id)
+            .ok_or("quarantine id")?;
+        let connection = DbConnection::open_file(database).map_err(|error| error.to_string())?;
+        let row = connection
+            .get_feedback_quarantine(&quarantine_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("pending quarantine")?;
+        connection.close().map_err(|error| error.to_string())?;
+        Ok(row)
+    }
+
+    #[test]
+    fn quarantine_release_rechecks_evidence_admission_and_provenance() -> TestResult {
+        for invalidation in ["withdrawn", "session_scope", "content_drift"] {
+            let (dir, database) = seed_outcome_database("ee-quarantine-evidence-admission")?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let evidence_id = seed_quarantine_evidence(&connection)?;
+            let held = queue_native_feedback_quarantine(
+                &database,
+                "evidence",
+                &evidence_id,
+                Some(r#"{"privateFeedback":"preserved-evidence"}"#.to_owned()),
+            )?;
+            let mut review = OutcomeQuarantineReviewOptions {
+                workspace_path: dir.path(),
+                database_path: Some(&database),
+                quarantine_id: &held.id,
+                reject: false,
+                actor: Some("evidence-reviewer"),
+                dry_run: true,
+            };
+            let before_preview = connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                review_feedback_quarantine(&review)
+                    .map_err(|error| error.message())?
+                    .status,
+                "dry_run"
+            );
+            assert_eq!(
+                connection
+                    .logical_table_digests()
+                    .map_err(|error| error.to_string())?,
+                before_preview
+            );
+
+            match invalidation {
+                "withdrawn" => {
+                    connection
+                        .with_transaction_error(|| {
+                            connection.withdraw_cass_evidence_in_current_snapshot(
+                                OUTCOME_TEST_WORKSPACE_ID,
+                                &evidence_id,
+                                "Withdraw obsolete transcript evidence.",
+                                Some("evidence-reviewer"),
+                                false,
+                            )
+                        })
+                        .map_err(|error| format!("{error:?}"))?;
+                }
+                "session_scope" => {
+                    connection
+                        .insert_workspace(
+                            OUTCOME_OTHER_WORKSPACE_ID,
+                            &CreateWorkspaceInput {
+                                path: dir.path().join("other").to_string_lossy().into_owned(),
+                                name: None,
+                            },
+                        )
+                        .map_err(|error| error.to_string())?;
+                    connection
+                        .execute_raw(&format!(
+                            "UPDATE sessions SET workspace_id = '{OUTCOME_OTHER_WORKSPACE_ID}' WHERE id = '{OUTCOME_TEST_SESSION_ID}'"
+                        ))
+                        .map_err(|error| error.to_string())?;
+                }
+                _ => {
+                    connection
+                        .execute_raw(&format!(
+                            "UPDATE evidence_spans SET excerpt = 'private-stale-evidence' WHERE id = '{evidence_id}'"
+                        ))
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            let before = connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?;
+            for dry_run in [true, false] {
+                review.dry_run = dry_run;
+                let error = review_feedback_quarantine(&review)
+                    .err()
+                    .ok_or("historical admission cannot authorize a release")?;
+                assert!(!error.message().contains("private-stale-evidence"));
+                assert!(!error.message().contains("private-feedback-detail"));
+                assert!(!error.message().contains("preserved-evidence"));
+                assert_eq!(
+                    connection
+                        .logical_table_digests()
+                        .map_err(|error| error.to_string())?,
+                    before,
+                    "{invalidation} must retain the pending row and all evidence without learning"
+                );
+            }
+            assert_eq!(
+                connection
+                    .get_feedback_quarantine(&held.id)
+                    .map_err(|error| error.to_string())?,
+                Some(held.clone())
+            );
+            review.reject = true;
+            assert_eq!(
+                review_feedback_quarantine(&review)
+                    .map_err(|error| error.message())?
+                    .status,
+                "rejected",
+                "withheld evidence must remain reviewable for rejection"
+            );
+            assert!(
+                connection
+                    .get_feedback_event(held.proposed_event_id.as_deref().ok_or("held event")?)
+                    .map_err(|error| error.to_string())?
+                    .is_none()
+            );
+            connection.close().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quarantine_release_rechecks_native_ownership_even_with_a_learning_envelope() -> TestResult {
+        for (target_type, target_id, table, learning_envelope) in [
+            ("session", OUTCOME_TEST_SESSION_ID, "sessions", false),
+            ("pack", OUTCOME_OWNERSHIP_PACK_ID, "pack_records", false),
+            (
+                "candidate",
+                OUTCOME_OWNERSHIP_CANDIDATE_ID,
+                "curation_candidates",
+                false,
+            ),
+            (
+                "candidate",
+                OUTCOME_OWNERSHIP_CANDIDATE_ID,
+                "curation_candidates",
+                true,
+            ),
+        ] {
+            let (dir, database) = seed_outcome_database("ee-quarantine-current-ownership")?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            seed_persisted_outcome_targets(&connection)?;
+            connection
+                .insert_workspace(
+                    OUTCOME_OTHER_WORKSPACE_ID,
+                    &CreateWorkspaceInput {
+                        path: dir.path().join("other").to_string_lossy().into_owned(),
+                        name: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            let evidence = learning_envelope.then(|| {
+                serde_json::json!({
+                    "schema": crate::models::EXPERIMENT_OUTCOME_SCHEMA_V1,
+                    "experimentId": target_id,
+                    "outcomeId": "native-rule-feedback",
+                    "closedAt": "2026-09-20T00:00:00Z",
+                    "status": "unsafe",
+                })
+                .to_string()
+            });
+            let held =
+                queue_native_feedback_quarantine(&database, target_type, target_id, evidence)?;
+            let moved = connection.execute_raw(&format!(
+                "UPDATE {table} SET workspace_id = '{OUTCOME_OTHER_WORKSPACE_ID}' WHERE id = '{target_id}'"
+            ));
+            // insert_pack_record writes one candidate impression per packed
+            // item, and trigger pack_records_native_workspace_update refuses
+            // to move a pack that has any. So a moved pack is unreachable:
+            // pin that refusal, then check only that the pack stays releasable.
+            let moved = if target_type == "pack" {
+                match moved {
+                    Err(error) if error.to_string().contains("pack workspace is bound") => false,
+                    other => {
+                        return Err(format!(
+                            "the schema must refuse moving a pack with impressions: {other:?}"
+                        ));
+                    }
+                }
+            } else {
+                moved.map_err(|error| error.to_string())?;
+                true
+            };
+            let mut review = OutcomeQuarantineReviewOptions {
+                workspace_path: dir.path(),
+                database_path: Some(&database),
+                quarantine_id: &held.id,
+                reject: false,
+                actor: Some("ownership-reviewer"),
+                dry_run: true,
+            };
+            if moved {
+                let before = connection
+                    .logical_table_digests()
+                    .map_err(|error| error.to_string())?;
+                for dry_run in [true, false] {
+                    review.dry_run = dry_run;
+                    assert!(review_feedback_quarantine(&review).is_err());
+                    assert_eq!(
+                        connection
+                            .logical_table_digests()
+                            .map_err(|error| error.to_string())?,
+                        before,
+                        "{target_type} ownership must be checked against the live native row"
+                    );
+                }
+                connection
+                    .execute_raw(&format!(
+                        "UPDATE {table} SET workspace_id = '{OUTCOME_TEST_WORKSPACE_ID}' WHERE id = '{target_id}'"
+                    ))
+                    .map_err(|error| error.to_string())?;
+            }
+            review.dry_run = false;
+            assert_eq!(
+                review_feedback_quarantine(&review)
+                    .map_err(|error| error.message())?
+                    .status,
+                "released",
+                "current native targets remain releasable"
+            );
+            let accepted = connection
+                .get_feedback_event(held.proposed_event_id.as_deref().ok_or("held event")?)
+                .map_err(|error| error.to_string())?
+                .ok_or("released feedback")?;
+            assert_eq!(accepted.workspace_id, OUTCOME_TEST_WORKSPACE_ID);
+            assert_eq!(accepted.target_id, target_id);
+            assert_eq!(accepted.evidence_json, held.evidence_json);
+            connection.close().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn quarantine_release_rechecks_after_claim_and_preserves_completed_receipts() -> TestResult {
+        let (dir, database) = seed_outcome_database("ee-quarantine-admission-transaction")?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let evidence_id = seed_quarantine_evidence(&connection)?;
+        let held = queue_native_feedback_quarantine(&database, "evidence", &evidence_id, None)?;
+        // Revoke admission at the claim boundary. Only an authoritative read
+        // inside that transaction can see it, and refusal must undo both writes.
+        simulate_ddl(
+            &connection,
+            &format!(
+                "CREATE TRIGGER withdraw_evidence_on_review AFTER UPDATE OF status ON feedback_quarantine WHEN NEW.id = '{}' AND NEW.status = 'released' BEGIN UPDATE evidence_spans SET pack_eligibility = 'denied' WHERE id = '{evidence_id}'; END",
+                held.id
+            ),
+            "create the evidence withdrawal trigger",
+        )?;
+        let review = OutcomeQuarantineReviewOptions {
+            workspace_path: dir.path(),
+            database_path: Some(&database),
+            quarantine_id: &held.id,
+            reject: false,
+            actor: Some("atomic-reviewer"),
+            dry_run: false,
+        };
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        assert!(review_feedback_quarantine(&review).is_err());
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before,
+            "a failed admission check rolls back the claim, feedback and source change"
+        );
+        simulate_ddl(
+            &connection,
+            "DROP TRIGGER withdraw_evidence_on_review",
+            "drop the evidence withdrawal trigger",
+        )?;
+        let released = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+        assert_eq!(released.status, "released");
+        assert!(released.changed);
+        connection
+            .with_transaction_error(|| {
+                connection.withdraw_cass_evidence_in_current_snapshot(
+                    OUTCOME_TEST_WORKSPACE_ID,
+                    &evidence_id,
+                    "Retain the accepted receipt after later source withdrawal.",
+                    Some("atomic-reviewer"),
+                    false,
+                )
+            })
+            .map_err(|error| format!("{error:?}"))?;
+        let accepted = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let replay = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+        assert_eq!(replay.status, "already_reviewed");
+        assert!(!replay.changed);
+        assert_eq!(replay.feedback_event_id, released.feedback_event_id);
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            accepted
+        );
+        connection.close().map_err(|error| error.to_string())
     }
 
     #[test]
@@ -9897,8 +12318,11 @@ mod tests {
             .get_feedback_quarantine(&quarantine_id)
             .map_err(|error| error.to_string())?
             .ok_or("pending native feedback")?;
-        connection.execute_raw("CREATE TRIGGER fail_native_rule_release BEFORE INSERT ON search_index_jobs WHEN NEW.document_source = 'rule' BEGIN SELECT RAISE(ABORT, 'native rule release blocked'); END")
-            .map_err(|error| error.to_string())?;
+        simulate_ddl(
+            &connection,
+            "CREATE TRIGGER fail_native_rule_release BEFORE INSERT ON search_index_jobs WHEN NEW.document_source = 'rule' BEGIN SELECT RAISE(ABORT, 'native rule release blocked'); END",
+            "create the native rule release trigger",
+        )?;
         connection.close().map_err(|error| error.to_string())?;
         review.dry_run = false;
         let error = super::review_feedback_quarantine(&review)
@@ -9924,9 +12348,11 @@ mod tests {
             pending, pending_before,
             "failed release must roll back its initial review claim"
         );
-        connection
-            .execute_raw("DROP TRIGGER fail_native_rule_release")
-            .map_err(|error| error.to_string())?;
+        simulate_ddl(
+            &connection,
+            "DROP TRIGGER fail_native_rule_release",
+            "drop the native rule release trigger",
+        )?;
         connection.close().map_err(|error| error.to_string())?;
 
         let released =
@@ -9949,6 +12375,541 @@ mod tests {
         assert_eq!(repeated.status, "already_reviewed");
         assert!(!repeated.changed);
         assert_eq!(native_rule_feedback_state(&database)?, after);
+        Ok(())
+    }
+
+    fn queue_write_immune_memory_hold(database: &Path) -> Result<StoredFeedbackQuarantine, String> {
+        use crate::core::write_owner::{
+            WRITE_IMMUNE_QUARANTINE_DECISION_SCHEMA_V1, WriteImmuneQuarantineDecision,
+            WriteImmuneQuarantineReason, build_write_immune_quarantine_input,
+        };
+
+        let connection = DbConnection::open_file(database).map_err(|error| error.to_string())?;
+        let memory = connection
+            .get_memory(OUTCOME_TEST_MEMORY_ID)
+            .map_err(|error| error.to_string())?
+            .ok_or("write-immune fixture memory")?;
+        let decision = WriteImmuneQuarantineDecision {
+            schema: WRITE_IMMUNE_QUARANTINE_DECISION_SCHEMA_V1,
+            source_id: "looping-agent".to_owned(),
+            action: "quarantine",
+            whitelisted: false,
+            reasons: vec![WriteImmuneQuarantineReason {
+                code: "writes_per_window_exceeded",
+                observed: 121.0,
+                limit: 120.0,
+            }],
+            write_count: 121,
+            near_duplicate_ratio: 0.0,
+            missing_evidence_ratio: 0.0,
+            high_trust_missing_evidence_ratio: 0.0,
+        };
+        let mut input = build_write_immune_quarantine_input(
+            &decision,
+            &memory.workspace_id,
+            &memory.id,
+            "2026-11-27T01:00:00Z",
+            "blake3:pending",
+            Some(OUTCOME_TEST_SESSION_ID),
+        )
+        .ok_or("write-immune fixture decision")?;
+        input.raw_event_hash = super::write_immune_quarantine_hash(&input);
+        let id = "fq_00000000000000000000000800";
+        connection
+            .insert_feedback_quarantine(id, &input)
+            .map_err(|error| error.to_string())?;
+        connection
+            .get_feedback_quarantine(id)
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "write-immune fixture hold".to_owned())
+    }
+
+    #[test]
+    fn write_immune_memory_holds_do_not_quarantine_real_source_outcomes() -> TestResult {
+        for limit in [1, 100] {
+            let (_dir, database) = seed_outcome_database("ee-write-immune-source-admission")?;
+            let held = queue_write_immune_memory_hold(&database)?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            // Retain each recognition path, including a damaged hold whose
+            // hash or reason no longer identifies its kind. The review path
+            // refuses those payloads; admission must not call them outcomes.
+            for variant in 0..3 {
+                let mut row = held.clone();
+                row.id = format!("fq_{:026}", 810 + variant);
+                match variant {
+                    0 => {
+                        row.reason = "damaged reason".to_owned();
+                        row.evidence_json = None;
+                    }
+                    1 => {
+                        row.raw_event_hash = "blake3:damaged".to_owned();
+                        row.evidence_json = None;
+                    }
+                    _ => {
+                        row.raw_event_hash = "blake3:damaged".to_owned();
+                        row.reason = "damaged reason".to_owned();
+                    }
+                }
+                assert!(row.is_write_immune_hold());
+                connection
+                    .insert_feedback_quarantine_for_recovery(&row)
+                    .map_err(|error| error.to_string())?;
+            }
+            let pending_before = connection
+                .list_feedback_quarantine(OUTCOME_TEST_WORKSPACE_ID, Some("pending"))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(pending_before.len(), 4);
+            assert!(
+                connection
+                    .list_sprt_source_signals(OUTCOME_TEST_WORKSPACE_ID, "looping-agent")
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            );
+            assert_eq!(
+                connection
+                    .count_pending_quarantine_for_source_since(
+                        OUTCOME_TEST_WORKSPACE_ID,
+                        "looping-agent",
+                        "2000-01-01T00:00:00Z"
+                    )
+                    .map_err(|error| error.to_string())?,
+                0
+            );
+            let options = |index: u32| OutcomeRecordOptions {
+                database_path: &database,
+                target_type: "session".to_owned(),
+                target_id: OUTCOME_TEST_SESSION_ID.to_owned(),
+                workspace_id: None,
+                signal: "harmful".to_owned(),
+                weight: Some(1.0),
+                source_type: "outcome_observed".to_owned(),
+                source_id: Some("looping-agent".to_owned()),
+                reason: Some(
+                    "An explicit outcome is separate from memory-write review.".to_owned(),
+                ),
+                evidence_json: None,
+                session_id: None,
+                event_id: Some(format!("fb_{:026}", 5_400 + index)),
+                actor: Some("test".to_owned()),
+                agent_name: None,
+                dry_run: false,
+                harmful_per_source_per_hour: limit,
+                // Include the fixture's explicit historic timestamp in the
+                // burst check, so the rate arm would also see all four holds.
+                harmful_burst_window_seconds: u32::MAX,
+                prompt_injection_guard: true,
+            };
+            let accepted = if limit == 1 { 1 } else { 3 };
+            for index in 0..accepted {
+                assert_eq!(
+                    record_outcome(&options(index))
+                        .map_err(|error| error.message())?
+                        .status,
+                    OutcomeRecordStatus::Recorded
+                );
+            }
+            let quarantined =
+                record_outcome(&options(accepted)).map_err(|error| error.message())?;
+            assert_eq!(quarantined.status, OutcomeRecordStatus::Quarantined);
+            let expected_code = if limit == 1 {
+                HARMFUL_BURST_QUARANTINE_CODE
+            } else {
+                SPRT_QUARANTINE_CODE
+            };
+            assert!(
+                quarantined
+                    .degraded
+                    .iter()
+                    .any(|entry| entry.code == expected_code)
+            );
+            assert_eq!(
+                connection
+                    .count_pending_quarantine_for_source_since(
+                        OUTCOME_TEST_WORKSPACE_ID,
+                        "looping-agent",
+                        "2000-01-01T00:00:00Z"
+                    )
+                    .map_err(|error| error.to_string())?,
+                1,
+                "only real held outcomes consume source admission"
+            );
+            for row in pending_before {
+                assert_eq!(
+                    connection
+                        .get_feedback_quarantine(&row.id)
+                        .map_err(|error| error.to_string())?,
+                    Some(row)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_immune_quarantine_release_approves_memory_without_harmful_feedback() -> TestResult {
+        let (dir, database) = seed_outcome_database("ee-write-immune-release")?;
+        let held = queue_write_immune_memory_hold(&database)?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let memory = connection
+            .get_memory(OUTCOME_TEST_MEMORY_ID)
+            .map_err(|error| error.to_string())?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let mut review = OutcomeQuarantineReviewOptions {
+            workspace_path: dir.path(),
+            database_path: Some(&database),
+            quarantine_id: &held.id,
+            reject: false,
+            actor: Some("hold-reviewer"),
+            dry_run: true,
+        };
+        let preview = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+        assert_eq!(preview.status, "dry_run");
+        assert!(preview.feedback_event_id.is_none());
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        review.dry_run = false;
+        let released = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+        assert_eq!(released.status, "released");
+        assert!(released.changed);
+        assert!(released.feedback_event_id.is_none());
+        assert!(released.audit_id.is_some());
+        assert_eq!(
+            connection
+                .get_memory(OUTCOME_TEST_MEMORY_ID)
+                .map_err(|error| error.to_string())?,
+            memory,
+            "approval must not reduce confidence or alter memory content/trust"
+        );
+        assert!(
+            connection
+                .list_feedback_events_for_target("memory", OUTCOME_TEST_MEMORY_ID)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        assert!(
+            connection
+                .pending_feedback_quarantine_fingerprint(Some(OUTCOME_TEST_WORKSPACE_ID))
+                .map_err(|error| error.to_string())?
+                .is_none(),
+            "approval clears the admission hold and changes its cache witness"
+        );
+        let stored = connection
+            .get_feedback_quarantine(&held.id)
+            .map_err(|error| error.to_string())?
+            .ok_or("released memory hold")?;
+        assert_eq!(stored.status, "released");
+        assert_eq!(stored.evidence_json, held.evidence_json);
+        assert!(stored.released_feedback_event_id.is_none());
+        let jobs = connection
+            .list_search_index_jobs(OUTCOME_TEST_WORKSPACE_ID, None)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].document_source.as_deref(), Some("memory"));
+        assert_eq!(jobs[0].document_id.as_deref(), Some(OUTCOME_TEST_MEMORY_ID));
+        let after = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let replay = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+        assert_eq!(replay.status, "already_reviewed");
+        assert!(!replay.changed);
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            after,
+            "review replay cannot add a second audit or feedback event"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approving_a_write_hold_completes_only_independently_accepted_harmful_feedback() -> TestResult
+    {
+        for fail_proposal in [false, true] {
+            let (dir, database) = seed_outcome_database("ee-write-hold-deferred-quorum")?;
+            let held = queue_write_immune_memory_hold(&database)?;
+            let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            let candidate_id =
+                super::anti_pattern_candidate_id(OUTCOME_TEST_WORKSPACE_ID, OUTCOME_TEST_MEMORY_ID);
+            for (index, source) in [(851, "source-a"), (852, "source-b"), (853, "source-c")] {
+                let recorded =
+                    record_outcome(&anti_pattern_outcome_options(&database, index, source))
+                        .map_err(|error| error.message())?;
+                assert_eq!(recorded.status, OutcomeRecordStatus::Recorded);
+            }
+            let candidate = || {
+                db.get_curation_candidate(OUTCOME_TEST_WORKSPACE_ID, &candidate_id)
+                    .map_err(|error| error.to_string())
+            };
+            assert!(candidate()?.is_none());
+            let feedback = || {
+                db.list_feedback_events_for_target("memory", OUTCOME_TEST_MEMORY_ID)
+                    .map_err(|error| error.to_string())
+            };
+            let accepted = feedback()?;
+            assert_eq!(accepted.len(), 3);
+            let mut review = OutcomeQuarantineReviewOptions {
+                workspace_path: dir.path(),
+                database_path: Some(&database),
+                quarantine_id: &held.id,
+                reject: false,
+                actor: Some("write-reviewer"),
+                dry_run: true,
+            };
+            let preview = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+            assert_eq!(preview.status, "dry_run");
+            assert!(candidate()?.is_none());
+            if fail_proposal {
+                simulate_ddl(
+                    &db,
+                    "CREATE TRIGGER defer_candidate BEFORE INSERT ON curation_candidates BEGIN SELECT RAISE(ABORT, 'candidate insert unavailable'); END",
+                    "create proposal failure trigger",
+                )?;
+            }
+            review.dry_run = false;
+            let released = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+            assert_eq!(released.status, "released");
+            assert!(released.feedback_event_id.is_none());
+            let proposed = if fail_proposal {
+                assert!(
+                    released
+                        .degraded
+                        .iter()
+                        .any(|entry| entry.code == "anti_pattern_proposal_failed")
+                );
+                assert!(candidate()?.is_none());
+                simulate_ddl(
+                    &db,
+                    "DROP TRIGGER defer_candidate",
+                    "restore candidate writes",
+                )?;
+                let repaired =
+                    review_feedback_quarantine(&review).map_err(|error| error.message())?;
+                assert_eq!(repaired.status, "already_reviewed");
+                assert!(!repaired.changed);
+                repaired
+            } else {
+                released
+            };
+            assert!(
+                proposed
+                    .degraded
+                    .iter()
+                    .any(|entry| entry.code == ANTI_PATTERN_PROPOSED_CODE)
+            );
+            let stored = candidate()?.ok_or("missing deferred proposal")?;
+            let evidence = accepted
+                .iter()
+                .map(|event| event.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(stored.source_id.as_deref(), Some(evidence.as_str()));
+            let complete = db
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?;
+            let replay = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+            assert!(replay.degraded.is_empty());
+            assert_eq!(feedback()?, accepted);
+            assert_eq!(
+                db.logical_table_digests()
+                    .map_err(|error| error.to_string())?,
+                complete
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_immune_quarantine_rejection_tombstones_memory_and_queues_publication() -> TestResult {
+        let (dir, database) = seed_outcome_database("ee-write-immune-reject")?;
+        let held = queue_write_immune_memory_hold(&database)?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let memory = connection
+            .get_memory(OUTCOME_TEST_MEMORY_ID)
+            .map_err(|error| error.to_string())?
+            .ok_or("memory before rejection")?;
+        let before = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        let mut review = OutcomeQuarantineReviewOptions {
+            workspace_path: dir.path(),
+            database_path: Some(&database),
+            quarantine_id: &held.id,
+            reject: true,
+            actor: Some("hold-reviewer"),
+            dry_run: true,
+        };
+        assert_eq!(
+            review_feedback_quarantine(&review)
+                .map_err(|error| error.message())?
+                .status,
+            "dry_run"
+        );
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            before
+        );
+        review.dry_run = false;
+        let rejected = review_feedback_quarantine(&review).map_err(|error| error.message())?;
+        assert_eq!(rejected.status, "rejected");
+        assert!(rejected.feedback_event_id.is_none());
+        let withdrawn = connection
+            .get_memory(OUTCOME_TEST_MEMORY_ID)
+            .map_err(|error| error.to_string())?
+            .ok_or("rejection must retain the memory")?;
+        assert!(withdrawn.tombstoned_at.is_some());
+        assert_eq!(withdrawn.content, memory.content);
+        assert_eq!(withdrawn.confidence, memory.confidence);
+        assert_eq!(withdrawn.trust_class, memory.trust_class);
+        assert!(
+            connection
+                .list_feedback_events_for_target("memory", OUTCOME_TEST_MEMORY_ID)
+                .map_err(|error| error.to_string())?
+                .is_empty()
+        );
+        let jobs = connection
+            .list_search_index_jobs(OUTCOME_TEST_WORKSPACE_ID, None)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].document_source.as_deref(), Some("memory"));
+        assert_eq!(jobs[0].document_id.as_deref(), Some(OUTCOME_TEST_MEMORY_ID));
+        assert!(
+            connection
+                .list_audit_by_target("memory", OUTCOME_TEST_MEMORY_ID, None)
+                .map_err(|error| error.to_string())?
+                .iter()
+                .any(|audit| audit.action == crate::db::audit_actions::MEMORY_TOMBSTONE)
+        );
+        let stored = connection
+            .get_feedback_quarantine(&held.id)
+            .map_err(|error| error.to_string())?
+            .ok_or("rejected memory hold")?;
+        assert_eq!(stored.status, "rejected");
+        assert_eq!(stored.evidence_json, held.evidence_json);
+        let after = connection
+            .logical_table_digests()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(
+            review_feedback_quarantine(&review)
+                .map_err(|error| error.message())?
+                .status,
+            "already_reviewed"
+        );
+        assert_eq!(
+            connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?,
+            after
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn write_immune_quarantine_review_rolls_back_claim_audit_and_tombstone_on_failure() -> TestResult
+    {
+        for (reject, trigger) in [
+            (
+                false,
+                "CREATE TRIGGER fail_write_immune_review BEFORE INSERT ON audit_log WHEN NEW.action = 'feedback.quarantine.release' BEGIN SELECT RAISE(ABORT, 'write immune review blocked'); END",
+            ),
+            (
+                true,
+                "CREATE TRIGGER fail_write_immune_review BEFORE INSERT ON search_index_jobs BEGIN SELECT RAISE(ABORT, 'write immune index blocked'); END",
+            ),
+            (
+                false,
+                "CREATE TRIGGER fail_write_immune_review AFTER INSERT ON audit_log WHEN NEW.action = 'feedback.quarantine.release' BEGIN UPDATE feedback_quarantine SET reviewed_at = '2000-01-01T00:00:00Z' WHERE id = NEW.target_id; END",
+            ),
+            (
+                true,
+                "CREATE TRIGGER fail_write_immune_review AFTER INSERT ON audit_log WHEN NEW.action = 'feedback.quarantine.reject' BEGIN UPDATE feedback_quarantine SET reviewed_by = 'other-reviewer' WHERE id = NEW.target_id; END",
+            ),
+            (
+                false,
+                "CREATE TRIGGER fail_write_immune_review AFTER UPDATE OF status ON feedback_quarantine BEGIN UPDATE feedback_quarantine SET evidence_json = '{}' WHERE id = NEW.id; END",
+            ),
+        ] {
+            let (dir, database) = seed_outcome_database("ee-write-immune-atomic-review")?;
+            let held = queue_write_immune_memory_hold(&database)?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            connection
+                .execute_raw(trigger)
+                .map_err(|error| error.to_string())?;
+            let before = connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?;
+            let review = OutcomeQuarantineReviewOptions {
+                workspace_path: dir.path(),
+                database_path: Some(&database),
+                quarantine_id: &held.id,
+                reject,
+                actor: Some("hold-reviewer"),
+                dry_run: false,
+            };
+            assert!(review_feedback_quarantine(&review).is_err());
+            assert_eq!(
+                connection
+                    .logical_table_digests()
+                    .map_err(|error| error.to_string())?,
+                before,
+                "review failure must preserve the pending hold, memory, audit and publication queue"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn write_immune_quarantine_review_refuses_changed_payload_without_harmful_fallback()
+    -> TestResult {
+        for mutation in [
+            "UPDATE feedback_quarantine SET raw_event_hash = 'blake3:changed'",
+            "UPDATE feedback_quarantine SET evidence_json = '{}'",
+            "UPDATE feedback_quarantine SET evidence_json = NULL, reason = 'changed hold'",
+            "UPDATE feedback_quarantine SET source_id = 'another-agent'",
+            "UPDATE feedback_quarantine SET target_id = 'mem_00000000000000000000009999'",
+            "UPDATE feedback_quarantine SET proposed_event_id = 'fb_00000000000000000000000800'",
+        ] {
+            let (dir, database) = seed_outcome_database("ee-write-immune-invalid-review")?;
+            let held = queue_write_immune_memory_hold(&database)?;
+            let connection =
+                DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            connection
+                .execute_raw(mutation)
+                .map_err(|error| error.to_string())?;
+            let before = connection
+                .logical_table_digests()
+                .map_err(|error| error.to_string())?;
+            for (reject, dry_run) in [(false, true), (false, false), (true, true), (true, false)] {
+                let review = OutcomeQuarantineReviewOptions {
+                    workspace_path: dir.path(),
+                    database_path: Some(&database),
+                    quarantine_id: &held.id,
+                    reject,
+                    actor: Some("hold-reviewer"),
+                    dry_run,
+                };
+                assert!(matches!(
+                    review_feedback_quarantine(&review),
+                    Err(DomainError::PolicyDenied { .. })
+                ));
+                assert_eq!(
+                    connection
+                        .logical_table_digests()
+                        .map_err(|error| error.to_string())?,
+                    before
+                );
+            }
+        }
         Ok(())
     }
 
@@ -10528,14 +13489,13 @@ fn record_outcome_batch_stdin_inner(
                 }
                 results.push(OutcomeBatchLineResult {
                     line: line_number,
-                    status: if options.dry_run && quarantined {
-                        "would_quarantine"
-                    } else if options.dry_run {
-                        "would_record"
-                    } else if quarantined {
-                        "quarantined"
-                    } else {
-                        "recorded"
+                    status: match (options.dry_run, report.status, quarantined) {
+                        (true, OutcomeRecordStatus::AlreadyRecorded, _) => "already_recorded",
+                        (true, OutcomeRecordStatus::Quarantined, _) => "already_quarantined",
+                        (true, _, true) => "would_quarantine",
+                        (true, _, false) => "would_record",
+                        (false, _, true) => "quarantined",
+                        (false, _, false) => "recorded",
                     },
                     event_id: report.event_id.clone(),
                     target_id: Some(draft.target),
@@ -10592,7 +13552,7 @@ pub struct OutcomeTraceEvent {
     pub source_type: String,
     pub recorded_at: String,
     pub reason_present: bool,
-    /// True when a feedback_quarantine row references this event.
+    /// True when an accepted event was released from feedback quarantine.
     pub quarantined: bool,
     /// Posterior means from the matching outcome.bayes_update audit row.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10602,6 +13562,19 @@ pub struct OutcomeTraceEvent {
     /// trust_class.transition triggered by this event, when one fired.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_transition: Option<String>,
+}
+
+/// Redacted queue receipt. Pending and rejected observations have no accepted
+/// feedback event, so these records are separate from the chronological events.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutcomeTraceQuarantine {
+    pub quarantine_id: String,
+    pub status: String,
+    pub proposed_event_id: Option<String>,
+    pub released_feedback_event_id: Option<String>,
+    pub recorded_at: String,
+    pub reviewed_at: Option<String>,
 }
 
 /// Read-only trace report for one memory's feedback history.
@@ -10616,6 +13589,7 @@ pub struct OutcomeTraceReport {
     pub bayes_updates_applied: usize,
     pub trust_transitions: usize,
     pub events: Vec<OutcomeTraceEvent>,
+    pub quarantine: Vec<OutcomeTraceQuarantine>,
 }
 
 /// Build the read-only outcome trace for one memory. Joins
@@ -10627,38 +13601,83 @@ pub fn build_outcome_trace(
     database_path: &Path,
     memory_id: &str,
 ) -> Result<OutcomeTraceReport, DomainError> {
-    let connection =
-        DbConnection::open_file(database_path).map_err(|error| DomainError::Storage {
-            message: format!("Failed to open database for outcome trace: {error}"),
-            repair: Some("ee doctor --json".to_owned()),
-        })?;
-    let events = connection
-        .list_feedback_events_for_target("memory", memory_id)
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to list feedback events: {error}"),
-            repair: Some("ee doctor --json".to_owned()),
-        })?;
-    let audits = connection
-        .list_audit_by_target("memory", memory_id, None)
-        .map_err(|error| DomainError::Storage {
-            message: format!("Failed to list audit rows: {error}"),
-            repair: Some("ee doctor --json".to_owned()),
-        })?;
-    // Quarantine rows are workspace-scoped; resolve the workspace from the
-    // events themselves (no events means nothing can be quarantined for
-    // this target either).
-    let quarantines = match events.first().map(|event| event.workspace_id.clone()) {
-        Some(workspace_id) => connection
-            .list_feedback_quarantine(&workspace_id, None)
+    read_outcome_trace(database_path, memory_id, None)
+}
+
+/// Resolve the memory and its learning history in the workspace addressed by
+/// the CLI, including when several workspaces share a custom database.
+pub(crate) fn build_workspace_outcome_trace(
+    workspace_path: &Path,
+    database_path: &Path,
+    memory_id: &str,
+) -> Result<OutcomeTraceReport, DomainError> {
+    read_outcome_trace(database_path, memory_id, Some(workspace_path))
+}
+
+fn read_outcome_trace(
+    database_path: &Path,
+    memory_id: &str,
+    workspace_path: Option<&Path>,
+) -> Result<OutcomeTraceReport, DomainError> {
+    let connection = open_existing_database(database_path, true)?;
+    crate::core::curate::source_admission::with_snapshot(&connection, || {
+        let owner = connection
+            .get_memory(memory_id)
             .map_err(|error| DomainError::Storage {
-                message: format!("Failed to list feedback quarantine rows: {error}"),
+                message: format!("Failed to read outcome trace target: {error}"),
                 repair: Some("ee doctor --json".to_owned()),
             })?
-            .into_iter()
-            .filter(|row| row.target_type == "memory" && row.target_id == memory_id)
-            .collect(),
-        None => Vec::new(),
-    };
+            .map(|memory| memory.workspace_id);
+        if let Some(workspace_path) = workspace_path {
+            let not_found = || DomainError::NotFound {
+                resource: "memory".to_owned(),
+                id: memory_id.to_owned(),
+                repair: Some("ee memory list --workspace . --json".to_owned()),
+            };
+            let addressed = crate::core::workspace::addressed_workspace_row(
+                &connection,
+                workspace_path,
+                database_path,
+            )?
+            .ok_or_else(not_found)?;
+            if owner.as_deref() != Some(addressed.id.as_str()) {
+                return Err(not_found());
+            }
+        }
+        // An explicit workspace always has a confirmed native owner here.
+        // Database-level callers without a memory row may still inspect the
+        // retained historical ledger by ID, as in the original API.
+        let rows = connection
+            .memory_outcome_trace_rows(owner.as_deref(), memory_id)
+            .map_err(|error| DomainError::Storage {
+                message: format!("Failed to read outcome trace history: {error}"),
+                repair: Some("ee doctor --json".to_owned()),
+            })?;
+        Ok(assemble_outcome_trace(memory_id, rows))
+    })
+}
+
+fn assemble_outcome_trace(
+    memory_id: &str,
+    rows: crate::db::MemoryOutcomeTraceRows,
+) -> OutcomeTraceReport {
+    let crate::db::MemoryOutcomeTraceRows {
+        events,
+        audits,
+        quarantine,
+    } = rows;
+    let quarantine: Vec<_> = quarantine
+        .into_iter()
+        .filter(|row| !row.is_write_immune_hold())
+        .map(|row| OutcomeTraceQuarantine {
+            quarantine_id: row.id,
+            status: row.status,
+            proposed_event_id: row.proposed_event_id,
+            released_feedback_event_id: row.released_feedback_event_id,
+            recorded_at: row.recorded_at,
+            reviewed_at: row.reviewed_at,
+        })
+        .collect();
 
     // Index audit details by feedbackEventId for the join.
     let mut bayes_by_event: std::collections::BTreeMap<String, (Option<f64>, Option<f64>)> =
@@ -10704,9 +13723,14 @@ pub fn build_outcome_trace(
             transition_by_event.insert(event_id.to_owned(), transition);
         }
     }
-    let quarantined_event_ids: std::collections::BTreeSet<&str> = quarantines
+    let quarantined_event_ids: BTreeSet<&str> = quarantine
         .iter()
-        .filter_map(|row| row.proposed_event_id.as_deref())
+        .filter(|row| row.status == "released")
+        .filter_map(|row| {
+            row.released_feedback_event_id
+                .as_deref()
+                .or(row.proposed_event_id.as_deref())
+        })
         .collect();
 
     let mut traced = Vec::with_capacity(events.len());
@@ -10743,7 +13767,7 @@ pub fn build_outcome_trace(
         });
     }
 
-    Ok(OutcomeTraceReport {
+    OutcomeTraceReport {
         schema: OUTCOME_TRACE_SCHEMA_V1,
         version: env!("CARGO_PKG_VERSION"),
         memory_id: memory_id.to_owned(),
@@ -10752,7 +13776,8 @@ pub fn build_outcome_trace(
         bayes_updates_applied,
         trust_transitions,
         events: traced,
-    })
+        quarantine,
+    }
 }
 
 #[cfg(test)]

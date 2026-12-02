@@ -198,8 +198,8 @@ use crate::core::memory::{
     RememberGitCaptureOptions, RememberMemoryOptions, RememberMemoryReport, RememberOutcome,
     RememberSealInput, RememberWriteControls, ReviseMemoryOptions, ReviseReason,
     UnchangedRevisionPolicy, WorkflowCloseOptions, WorkflowCloseReport, WorkflowCreateOptions,
-    build_memory_timeline, close_workflow, create_workflow, expire_memory, get_memory_details,
-    list_memories, remember_git_capture_candidate_from_repo,
+    build_memory_timeline, close_workflow, create_workflow, expire_memory,
+    get_memory_details_with_workspace, list_memories, remember_git_capture_candidate_from_repo,
     remember_global_memory_with_creation_companions, remember_memory_batch_stdin,
     remember_memory_with_creation_companions, revise_memory, revise_memory_with_transaction_hook,
     update_memory_level, update_memory_link, update_memory_tags,
@@ -210,10 +210,10 @@ use crate::core::orient::{
     orient_primer_value,
 };
 use crate::core::outcome::{
-    CliCancelReason, DEFAULT_HARMFUL_BURST_WINDOW_SECONDS, DEFAULT_HARMFUL_PER_SOURCE_PER_HOUR,
-    OutcomeQuarantineListOptions, OutcomeQuarantineListReport, OutcomeQuarantineReviewOptions,
-    OutcomeQuarantineReviewReport, OutcomeRecordOptions, cancel_kind_code, cancel_message,
-    list_feedback_quarantine, record_outcome, review_feedback_quarantine,
+    CliCancelReason, OutcomeQuarantineListOptions, OutcomeQuarantineListReport,
+    OutcomeQuarantineReviewOptions, OutcomeQuarantineReviewReport, OutcomeRecordOptions,
+    cancel_kind_code, cancel_message, list_feedback_quarantine, record_outcome,
+    review_feedback_quarantine,
 };
 use crate::core::perf_forensics::{
     BUDGET_CHECK_SCHEMA_V1, BudgetCheckReport, COMPARE_RESULT_SCHEMA_V1, CompareReport,
@@ -478,7 +478,7 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "TOKENS")]
     pub max_output_tokens: Option<u64>,
 
-    /// Control cards output verbosity (none/summary/math/full).
+    /// Explanation card detail for structured why output and batch JSON or TOON from pack and context (none/summary/math/full).
     #[arg(long, global = true, value_enum, default_value_t = CardsLevel::Math)]
     pub cards: CardsLevel,
 
@@ -510,7 +510,9 @@ pub struct Cli {
     #[arg(long, global = true, action = ArgAction::SetTrue)]
     pub meta: bool,
 
-    /// Shadow mode for decision plane tracking (off/compare/record).
+    /// Reserved shadow mode for decision plane tracking (off/compare/record).
+    /// No command reads it yet; `ee shadow run --policy <id>` is the
+    /// comparison loop that runs.
     #[arg(long, global = true, value_enum, default_value_t = ShadowMode::Off)]
     pub shadow: ShadowMode,
 
@@ -3106,6 +3108,10 @@ pub struct JobRunArgs {
     /// Override per-job item budget.
     #[arg(long, value_name = "N")]
     pub item_limit: Option<u64>,
+
+    /// Resume freshness_sweep after this memory ID (from nextAfter).
+    #[arg(long, value_name = "MEMORY_ID")]
+    pub after_memory: Option<String>,
 }
 
 /// Arguments for `ee job list`.
@@ -3181,6 +3187,10 @@ pub struct MaintenanceRunArgs {
     /// Override per-job item budget.
     #[arg(long, value_name = "N")]
     pub item_limit: Option<u64>,
+
+    /// Resume freshness_sweep after this memory ID (from nextAfter).
+    #[arg(long, value_name = "MEMORY_ID")]
+    pub after_memory: Option<String>,
 }
 
 /// Arguments for `ee maintenance graph-snapshot-prune`.
@@ -3316,6 +3326,10 @@ pub struct ContextShowArgs {
 /// Arguments for `ee context`.
 #[derive(Clone, Debug, Parser, PartialEq)]
 pub struct ContextArgs {
+    /// Exclude the separate user-global memory store when building this pack.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub no_global: bool,
+
     /// Literal workspace-relative task path for scoped procedural rules; repeat for multiple files.
     #[arg(long = "task-path", value_name = "PATH", action = ArgAction::Append)]
     pub task_paths: Vec<String>,
@@ -3356,8 +3370,9 @@ pub struct ContextArgs {
     pub strict_source_mode: bool,
 
     /// Context profile: compact, balanced, grounding, orientation, thorough, or submodular.
-    #[arg(long, short = 'p', default_value = "balanced")]
-    pub profile: String,
+    /// Omitted, it follows `pack.default_profile` (balanced unless configured).
+    #[arg(long, short = 'p')]
+    pub profile: Option<String>,
 
     /// Personalized PageRank blend weight for context ranking, from 0.0 to 1.0.
     #[arg(long = "ppr-weight", value_name = "WEIGHT", value_parser = parse_ppr_weight_arg)]
@@ -3686,9 +3701,13 @@ impl From<CompletionShell> for Shell {
 #[derive(Clone, Debug, Parser, PartialEq)]
 #[command(
     args_conflicts_with_subcommands = true,
-    after_help = "With --json, selected memories live at data.pack.items; omitted memories live at data.pack.omitted."
+    after_help = "With --json, selected memories live at data.pack.items; omitted memories live at data.pack.skipped (at most 50, listed with a reason each) and data.pack.skippedTotal counts all of them. --no-skipped and the lean profile drop data.pack.skipped; data.pack.skippedTotal stays."
 )]
 pub struct PackArgs {
+    /// Exclude the separate user-global memory store when building this pack.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub no_global: bool,
+
     /// Literal workspace-relative task path for scoped procedural rules; repeat for multiple files.
     #[arg(long = "task-path", value_name = "PATH", action = ArgAction::Append)]
     pub task_paths: Vec<String>,
@@ -3755,6 +3774,15 @@ pub struct PackArgs {
     /// Context profile: compact, balanced, grounding, orientation, thorough, or submodular.
     #[arg(long, short = 'p')]
     pub profile: Option<String>,
+
+    /// Boost memories linked to this changed symbol; repeat for multiple selectors.
+    /// Needs a QUERY: the --query-file path has no changed-symbol input.
+    #[arg(long = "changed-symbol", value_name = "SYMBOL", action = ArgAction::Append, requires = "query")]
+    pub changed_symbols: Vec<String>,
+
+    /// Derive changed-symbol boosts from the current git workspace diff. Needs a QUERY.
+    #[arg(long = "changed-symbols-from-git", action = ArgAction::SetTrue, requires = "query")]
+    pub changed_symbols_from_git: bool,
 
     /// Pack output profile: lean, standard, or verbose.
     #[arg(long = "pack-profile", value_enum)]
@@ -3940,6 +3968,10 @@ pub enum PackCommand {
 /// Arguments for `ee pack build`.
 #[derive(Clone, Debug, Parser, PartialEq)]
 pub struct PackBuildArgs {
+    /// Exclude the separate user-global memory store when building this pack.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub no_global: bool,
+
     /// Literal workspace-relative task path for scoped procedural rules; repeat for multiple files.
     #[arg(long = "task-path", value_name = "PATH", action = ArgAction::Append)]
     pub task_paths: Vec<String>,
@@ -4157,6 +4189,7 @@ impl PackArgs {
             source_mode: self.source_mode,
             strict_source_mode: self.strict_source_mode,
             memory_scope: self.memory_scope,
+            no_global: self.no_global,
             strict_scope: self.strict_scope,
             read_fence: self.read_fence,
             strict_read_fence: self.strict_read_fence,
@@ -6042,15 +6075,18 @@ pub struct GraphFeatureEnrichmentArgs {
     #[arg(long, action = ArgAction::SetTrue)]
     pub dry_run: bool,
 
-    /// Minimum link weight to include (0.0 - 1.0).
+    /// Not applied here: enrichment reads the persisted snapshot. Accepted for parity with the
+    /// other graph commands; set it on `ee graph centrality-refresh` or `ee graph snapshot refresh`.
     #[arg(long, value_name = "WEIGHT")]
     pub min_weight: Option<f32>,
 
-    /// Minimum link confidence to include (0.0 - 1.0).
+    /// Not applied here: enrichment reads the persisted snapshot. Accepted for parity with the
+    /// other graph commands; set it on `ee graph centrality-refresh` or `ee graph snapshot refresh`.
     #[arg(long, value_name = "CONFIDENCE")]
     pub min_confidence: Option<f32>,
 
-    /// Maximum number of links to process for centrality.
+    /// Not applied here: enrichment reads the persisted snapshot. Accepted for parity with the
+    /// other graph commands; set it on `ee graph centrality-refresh` or `ee graph snapshot refresh`.
     #[arg(long, value_name = "COUNT")]
     pub link_limit: Option<u32>,
 
@@ -6742,6 +6778,10 @@ pub enum JournalCommand {
 /// Arguments for `ee primer` (ADR 0065 / bd-39tzu.3).
 #[derive(Clone, Debug, Parser, PartialEq)]
 pub struct PrimerArgs {
+    /// Exclude memories from the separate user-global store for this primer.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub no_global: bool,
+
     /// Token budget for the assembled primer (default: [primer] default_tokens, 600).
     #[arg(long, value_name = "N")]
     pub tokens: Option<u32>,
@@ -8373,8 +8413,14 @@ pub struct PlanGoalArgs {
     #[arg(long, value_name = "TEXT")]
     pub goal: String,
 
-    /// Output profile (compact, full, safe).
-    #[arg(long, value_name = "PROFILE", default_value = "full")]
+    /// Plan profile: `full` (default), `compact` (omits rejected alternatives), or
+    /// `safe` (sets dryRunRecommended).
+    #[arg(
+        long,
+        value_name = "PROFILE",
+        default_value = "full",
+        value_parser = ["compact", "full", "safe"]
+    )]
     pub profile: String,
 }
 
@@ -8601,11 +8647,11 @@ pub enum PerfBudgetCommand {
 /// Arguments for `ee perf compare`.
 #[derive(Clone, Debug, Eq, Parser, PartialEq)]
 pub struct PerfCompareArgs {
-    /// Baseline normalized artifact summary JSON.
+    /// Baseline normalized artifact summary JSON, or a support bundle directory.
     #[arg(long, value_name = "PATH")]
     pub baseline: PathBuf,
 
-    /// Candidate normalized artifact summary JSON.
+    /// Candidate normalized artifact summary JSON, or a support bundle directory.
     #[arg(long, value_name = "PATH")]
     pub candidate: PathBuf,
 }
@@ -8677,7 +8723,7 @@ pub struct PerfBudgetCheckArgs {
     #[arg(long, value_name = "PROFILE")]
     pub profile: String,
 
-    /// Normalized performance artifact summary JSON.
+    /// Normalized performance artifact summary JSON, or a support bundle directory.
     #[arg(long, value_name = "PATH")]
     pub report: PathBuf,
 }
@@ -9013,11 +9059,82 @@ pub enum RecorderCommand {
     /// Append or replay redacted agent workload flight-recorder traces.
     #[command(subcommand)]
     Flight(FlightRecorderCommand),
-    /// Plan a read-only recorder import from connector output.
+    /// Import a CASS event snapshot, or preview connector mapping with --dry-run.
     Import(RecorderImportArgs),
     /// Query recorded events from the event store.
     #[command(subcommand)]
     Events(RecorderEventsCommand),
+    /// Attach persisted artifacts to a recorder run with an audited receipt.
+    #[command(subcommand)]
+    Link(RecorderLinkCommand),
+    /// Inspect persisted recorder-to-artifact associations.
+    #[command(subcommand)]
+    Links(RecorderLinksCommand),
+}
+
+/// Subcommands for `ee recorder link`.
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum RecorderLinkCommand {
+    /// Add an immutable association, or replay its original receipt.
+    Add(RecorderLinkAddArgs),
+}
+
+/// Subcommands for `ee recorder links`.
+#[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
+pub enum RecorderLinksCommand {
+    /// List associations within the selected workspace.
+    List(RecorderLinksListArgs),
+}
+
+/// Arguments for `ee recorder link add`.
+#[derive(Clone, Debug, Eq, Parser, PartialEq)]
+pub struct RecorderLinkAddArgs {
+    /// Existing recorder run ID.
+    pub run_id: String,
+
+    /// Artifact type: context_pack, preflight_run, outcome, tripwire, task_episode.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub link_type: String,
+
+    /// Existing artifact ID (an outcome uses its accepted fb_ feedback ID).
+    #[arg(long, value_name = "ID")]
+    pub artifact_id: String,
+
+    /// Optional JSON metadata, redacted and canonicalized before storage.
+    #[arg(long, value_name = "JSON")]
+    pub metadata: Option<String>,
+
+    /// Preview without opening a store or validating target existence.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Optional explicit database path.
+    #[arg(long)]
+    pub database: Option<PathBuf>,
+}
+
+/// Arguments for `ee recorder links list`.
+#[derive(Clone, Debug, Eq, Parser, PartialEq)]
+pub struct RecorderLinksListArgs {
+    /// Filter by recorder run ID.
+    #[arg(long, value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
+    /// Filter by artifact type.
+    #[arg(long = "type", value_name = "TYPE")]
+    pub link_type: Option<String>,
+
+    /// Filter by artifact ID.
+    #[arg(long, value_name = "ID")]
+    pub artifact_id: Option<String>,
+
+    /// Maximum returned associations; totalCount includes all matching rows.
+    #[arg(long, default_value_t = 100)]
+    pub limit: u32,
+
+    /// Optional explicit database path.
+    #[arg(long)]
+    pub database: Option<PathBuf>,
 }
 
 /// Subcommands for `ee recorder flight`.
@@ -9415,7 +9532,7 @@ pub struct RecorderFollowArgs {
 /// Arguments for `ee recorder import`.
 #[derive(Clone, Debug, Eq, Parser, PartialEq)]
 pub struct RecorderImportArgs {
-    /// Import source type: cass, eidetic_legacy, recorder, manual.
+    /// Source connector: cass; other kinds support empty --dry-run plans only.
     #[arg(long, default_value = "cass", value_name = "TYPE")]
     pub source_type: String,
 
@@ -9427,7 +9544,7 @@ pub struct RecorderImportArgs {
     #[arg(long, value_name = "PATH")]
     pub input: Option<PathBuf>,
 
-    /// Agent ID to attach to the planned imported recorder run.
+    /// Agent ID to attach to the imported recorder run.
     #[arg(long, value_name = "AGENT_ID")]
     pub agent_id: Option<String>,
 
@@ -9439,7 +9556,7 @@ pub struct RecorderImportArgs {
     #[arg(long, value_name = "WORKSPACE_ID")]
     pub workspace_id: Option<String>,
 
-    /// Maximum source events to map into the dry-run plan.
+    /// Maximum source events to map into the import.
     #[arg(long, default_value_t = crate::core::recorder::DEFAULT_RECORDER_IMPORT_LIMIT)]
     pub max_events: usize,
 
@@ -9451,7 +9568,7 @@ pub struct RecorderImportArgs {
     #[arg(long, action = ArgAction::SetTrue)]
     pub redact: bool,
 
-    /// Required: render the import plan without writing recorder storage.
+    /// Render the import plan without opening or writing recorder storage.
     #[arg(long, action = ArgAction::SetTrue)]
     pub dry_run: bool,
 }
@@ -9610,6 +9727,10 @@ pub struct RehearsePromotePlanArgs {
     after_help = "With --json, search documents live at data.results; result count lives at data.resultCount."
 )]
 pub struct SearchArgs {
+    /// Exclude the separate user-global memory store for this search.
+    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "family")]
+    pub no_global: bool,
+
     /// Query string to search for. Omit it when retrieving an attempt family.
     #[arg(
         value_name = "QUERY",
@@ -10381,9 +10502,9 @@ pub struct RememberArgs {
     /// Attach a deterministic sentinel predicate (`kind:target`); repeatable.
     /// Kinds: `path_exists`, `file_hash_or_marker`,
     /// `json_schema_contains_field`, `config_key_exists`, `env_var_registered`,
-    /// `degraded_code_fixture_exists`, `dependency_capability_present`, and
-    /// `command_help_contains_flag`. Unknown kinds are rejected. Run
-    /// `ee sentinel explain` for target syntax.
+    /// `degraded_code_fixture_exists`, `dependency_capability_present`,
+    /// `command_help_contains_flag`, and `json_value_compare`. Unknown kinds
+    /// are rejected. Run `ee sentinel explain` for target syntax.
     #[arg(long = "sentinel", value_name = "KIND:TARGET", action = ArgAction::Append)]
     pub sentinels: Vec<String>,
 
@@ -10430,6 +10551,17 @@ pub struct RememberArgs {
     /// returns the original memory id with status=already_recorded.
     #[arg(long = "idempotency-key", value_name = "KEY")]
     pub idempotency_key: Option<String>,
+
+    /// Store through the workspace daemon and reuse its warm indexing models.
+    /// Requires an idempotency key so the identical command can be retried
+    /// safely after a lost acknowledgement. This route never falls back to
+    /// another local write; unsupported remember companions are rejected.
+    #[arg(long, action = ArgAction::SetTrue, requires = "idempotency_key")]
+    pub use_daemon: bool,
+
+    /// Workspace daemon socket for --use-daemon.
+    #[arg(long, value_name = "PATH", requires = "use_daemon")]
+    pub daemon_socket: Option<PathBuf>,
 
     /// Build memory content from one git commit and dry-run unless --apply is supplied.
     #[arg(long = "from-commit", value_name = "REF")]
@@ -10490,7 +10622,7 @@ pub enum SentinelCommand {
 /// Arguments for `ee sentinel check`.
 #[derive(Clone, Debug, Parser, PartialEq)]
 pub struct SentinelCheckArgs {
-    /// Optional memory ID. Omit to check every stored sentinel spec.
+    /// Optional memory ID. Omit to check all sentinel specs in the addressed workspace.
     #[arg(value_name = "MEMORY_ID")]
     pub memory_id: Option<String>,
 
@@ -11482,12 +11614,14 @@ pub struct OutcomeArgs {
     pub dry_run: bool,
 
     /// Maximum harmful events from one source in the burst window before quarantine.
-    #[arg(long, default_value_t = DEFAULT_HARMFUL_PER_SOURCE_PER_HOUR)]
-    pub harmful_per_source_per_hour: u32,
+    /// Omitted, it follows `feedback.harmful_per_source_per_hour` (5 unless configured).
+    #[arg(long)]
+    pub harmful_per_source_per_hour: Option<u32>,
 
     /// Burst window for harmful feedback rate limiting.
-    #[arg(long, default_value_t = DEFAULT_HARMFUL_BURST_WINDOW_SECONDS)]
-    pub harmful_burst_window_seconds: u32,
+    /// Omitted, it follows `feedback.harmful_burst_window_seconds` (3600 unless configured).
+    #[arg(long)]
+    pub harmful_burst_window_seconds: Option<u32>,
 
     /// Database path. Defaults to <workspace>/.ee/ee.db.
     #[arg(long, value_name = "PATH")]
@@ -11497,13 +11631,42 @@ pub struct OutcomeArgs {
 /// Subcommands of `ee outcome`.
 #[derive(Clone, Debug, Subcommand, PartialEq)]
 pub enum OutcomeCommand {
-    /// Read-only report joining one memory's feedback events with the
-    /// bayes posterior updates and trust transitions they triggered.
+    /// Show one memory's accepted feedback, learning updates, and quarantine review receipts.
     Trace(OutcomeTraceArgs),
+    /// Compare historical confidence with observed outcomes in an explicit time window.
+    Calibration(OutcomeCalibrationArgs),
     /// Preview promotion candidates from authoritative verification tied directly to packs.
     /// Defaults to dry-run; --apply saves pending candidates for review and
     /// does not promote memories. Only eligible episodic native memories qualify.
     Harvest(OutcomeHarvestArgs),
+}
+
+/// Arguments for the read-only historical calibration report.
+#[derive(Clone, Debug, Parser, PartialEq)]
+pub struct OutcomeCalibrationArgs {
+    /// Inclusive start of the observation window, as RFC3339 with an explicit offset.
+    #[arg(long, value_name = "RFC3339")]
+    pub since: String,
+
+    /// Exclusive end of the observation window, as RFC3339 with an explicit offset.
+    #[arg(long, value_name = "RFC3339")]
+    pub until: String,
+
+    /// Number of confidence buckets (1..=100).
+    #[arg(long, default_value_t = crate::core::outcome::DEFAULT_CALIBRATION_BUCKET_COUNT)]
+    pub buckets: u32,
+
+    /// Maximum candidate events scanned, including neighboring dates (1..=100000).
+    #[arg(long, default_value_t = crate::core::outcome::DEFAULT_OUTCOME_CALIBRATION_EVENT_LIMIT)]
+    pub event_limit: u32,
+
+    /// Report per-class hit rates, Wilson intervals, and abstention for sparse classes.
+    #[arg(long)]
+    pub honesty: bool,
+
+    /// Database path. Defaults to <workspace>/.ee/ee.db.
+    #[arg(long, value_name = "PATH")]
+    pub database: Option<PathBuf>,
 }
 
 /// Arguments for `ee outcome harvest`.
@@ -11724,7 +11887,9 @@ pub struct WhyNotArgs {
     #[arg(long, value_name = "N")]
     pub max_results: Option<u32>,
 
-    /// Mesh command mode: off, cache, revisable, or blocking.
+    /// Mesh command mode: off, cache, revisable, or blocking. Accepted for parity with
+    /// `ee pack` and not read here: mesh mode changes how a pack is served and annotated,
+    /// not which candidates it selects, so the verdict is the same in every mode.
     #[arg(long = "mesh", value_parser = parse_mesh_command_mode_arg, default_value = "off")]
     pub mesh_mode: MeshCommandMode,
 }
@@ -12663,7 +12828,7 @@ pub struct ReviewWorkspaceArgs {
 
 #[derive(Clone, Debug, PartialEq, Subcommand)]
 pub enum MemoryCommand {
-    /// List or attach path/symbol anchors without revising the memory.
+    /// List or attach code anchors, or revalidate existing path anchors at a reviewed commit.
     Anchors(MemoryAnchorsArgs),
     /// Expire a memory by writing an audited tombstone.
     Expire(MemoryExpireArgs),
@@ -12701,7 +12866,7 @@ pub struct MemoryAnchorsArgs {
     #[arg(value_name = "MEMORY_ID")]
     pub memory_id: String,
 
-    /// Attach a workspace-relative code path. Repeat to attach multiple paths.
+    /// Workspace-relative path to attach or revalidate. Repeat for multiple paths.
     #[arg(long, value_name = "PATH", action = ArgAction::Append)]
     pub path: Vec<String>,
 
@@ -12709,7 +12874,16 @@ pub struct MemoryAnchorsArgs {
     #[arg(long, value_name = "SYMBOL", action = ArgAction::Append)]
     pub symbol: Vec<String>,
 
-    /// Validate and preview the attachment without changing durable state.
+    /// Revalidate the selected existing path anchors against this full workspace HEAD commit ID.
+    #[arg(
+        long,
+        value_name = "FULL_GIT_SHA",
+        requires = "path",
+        conflicts_with = "symbol"
+    )]
+    pub revalidate_at: Option<String>,
+
+    /// Preview the attachment or revalidation without writing.
     #[arg(long, action = ArgAction::SetTrue)]
     pub dry_run: bool,
 
@@ -13107,11 +13281,13 @@ pub struct MemoryLinkArgs {
     #[arg(long, value_name = "SOURCE", default_value = "human")]
     pub source: String,
 
-    /// Link weight from 0.0 to 1.0.
+    /// Link weight from 0.0 to 1.0. Louvain, Gomory-Hu and personalized
+    /// PageRank scale the link by it, so at 0 it is kept but carries no weight.
     #[arg(long, default_value = "1.0")]
     pub weight: String,
 
-    /// Link confidence from 0.0 to 1.0.
+    /// Link confidence from 0.0 to 1.0. Personalized PageRank also scales the
+    /// link by it, so at 0 the link carries no rank there.
     #[arg(long, default_value = "1.0")]
     pub confidence: String,
 
@@ -13989,13 +14165,181 @@ impl CliProcess {
         W: Write,
         E: Write,
     {
+        let args: Vec<OsString> = args.into_iter().collect();
+        let recorded_args = crate::core::status::flight_recorder_enabled().then(|| args.clone());
+        let started = Instant::now();
+        let mut counted_stdout = ByteCountingWriter {
+            inner: stdout,
+            bytes: 0,
+        };
         let advisory_checkpoint = self.search_advisory_session.clone();
-        let exit = run_in_process(self, args, stdout, stderr);
+        let exit = run_in_process(self, args, &mut counted_stdout, stderr);
         if exit != ProcessExitCode::Success {
             self.search_advisory_session = advisory_checkpoint;
         }
+        if let Some(args) = recorded_args {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            record_invocation_workload(&args, exit, elapsed_ms, counted_stdout.bytes);
+        }
         exit
     }
+}
+
+/// Stdout wrapper that counts what a command wrote, for the flight recorder's
+/// `responseByteCount`.
+struct ByteCountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for ByteCountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The shape of one invocation: the subcommand chain, the long names of the
+/// flags given on the command line, and how many positional values there
+/// were. Never a value, so no task or query text can reach a trace row.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct InvocationShape {
+    verbs: Vec<String>,
+    flag_names: Vec<String>,
+    positional_arity: u32,
+}
+
+impl InvocationShape {
+    /// `command` must be the command `matches` was parsed with, after the
+    /// parse built it, so its subcommands carry the propagated global flags.
+    fn from_matches(command: &clap::Command, matches: &clap::ArgMatches) -> Self {
+        let mut shape = Self::default();
+        shape.collect(command, matches);
+        shape
+    }
+
+    fn collect(&mut self, command: &clap::Command, matches: &clap::ArgMatches) {
+        for arg in command.get_arguments() {
+            let id = arg.get_id().as_str();
+            if matches.value_source(id) != Some(clap::parser::ValueSource::CommandLine) {
+                continue;
+            }
+            if arg.is_positional() {
+                let values = matches.get_raw(id).map_or(0, Iterator::count);
+                self.positional_arity = self
+                    .positional_arity
+                    .saturating_add(u32::try_from(values).unwrap_or(u32::MAX));
+            } else if let Some(long) = arg.get_long() {
+                self.flag_names.push(format!("--{long}"));
+            }
+        }
+        if let Some((name, sub_matches)) = matches.subcommand()
+            && let Some(subcommand) = command.find_subcommand(name)
+        {
+            self.verbs.push(name.to_owned());
+            self.collect(subcommand, sub_matches);
+        }
+    }
+}
+
+/// Append one shape-only `ee.agent_workload_trace.v1` row for an invocation
+/// made while `EE_FLIGHT_RECORDER` is on (bd-1zb7k.19.1). Best effort: an
+/// unparseable invocation, a posture `ee status` would not call writing, or a
+/// failed append records nothing and leaves the command's output and exit
+/// code alone. `ee status` and `ee doctor` report the posture.
+fn record_invocation_workload(
+    args: &[OsString],
+    exit: ProcessExitCode,
+    elapsed_ms: u64,
+    response_bytes: u64,
+) {
+    let args = normalize_outcome_quarantine_args(args.to_vec());
+    let mut command = Cli::command();
+    let Ok(matches) = command.try_get_matches_from_mut(&args) else {
+        return;
+    };
+    let Ok(mut cli) = Cli::from_arg_matches(&matches) else {
+        return;
+    };
+    cli.format_explicit = args_contain_format_flag(&args);
+    let shape = InvocationShape::from_matches(&command, &matches);
+    // `ee recorder flight` appends its own row or reads the log being written.
+    if shape.verbs.first().is_some_and(|verb| verb == "recorder")
+        && shape.verbs.get(1).is_some_and(|verb| verb == "flight")
+    {
+        return;
+    }
+    resolve_workspace_inputs_global(&mut cli);
+    let workspace = cli.resolve_workspace();
+    let status = crate::core::status::gather_flight_recorder_status(Some(workspace.as_path()));
+    if !status.writing {
+        return;
+    }
+    let storage = crate::obs::flight_recorder::FlightRecorderStorageOptions {
+        directory: status.directory,
+        retention_days: status.retention_days,
+        max_bytes: status.max_bytes,
+    };
+    // `ee context` renders through context_renderer(), which defaults to Markdown.
+    let renderer = if shape.verbs.first().is_some_and(|verb| verb == "context") {
+        cli.context_renderer()
+    } else {
+        cli.renderer()
+    };
+    let recorded_at = chrono::Utc::now().to_rfc3339();
+    let _ = append_invocation_trace(
+        &storage,
+        &shape,
+        renderer,
+        exit,
+        elapsed_ms,
+        response_bytes,
+        &recorded_at,
+    );
+}
+
+fn append_invocation_trace(
+    storage: &crate::obs::flight_recorder::FlightRecorderStorageOptions,
+    shape: &InvocationShape,
+    renderer: output::Renderer,
+    exit: ProcessExitCode,
+    elapsed_ms: u64,
+    response_bytes: u64,
+    recorded_at: &str,
+) -> Result<
+    crate::obs::flight_recorder::FlightRecorderAppendReport,
+    crate::obs::flight_recorder::FlightRecorderError,
+> {
+    use crate::obs::flight_recorder as recorder;
+    let verbs: Vec<&str> = shape.verbs.iter().map(String::as_str).collect();
+    let flag_names: Vec<&str> = shape.flag_names.iter().map(String::as_str).collect();
+    let trace = recorder::record_workload(&recorder::FlightRecorderInputs {
+        redaction_level: recorder::RedactionLevel::Strict,
+        recorded_at_rfc3339: recorded_at,
+        command: recorder::CommandShapeInput {
+            verbs: &verbs,
+            positional_arity: shape.positional_arity,
+            flag_names: &flag_names,
+            output_format: Some(renderer.as_str()),
+        },
+        exit_code: exit as u8,
+        elapsed_ms,
+        response_byte_count: response_bytes,
+        response_token_estimate: Some(response_bytes / 4),
+        token_estimator_id: Some(recorder::TokenEstimatorId::BytesDiv4),
+        harness_program: recorder::HarnessProgram::Unknown,
+        harness_model_family: None,
+        memory_hashes: &[],
+        degraded_codes: &[],
+    })?;
+    recorder::append_workload_trace(storage, &trace)
 }
 
 pub fn run<I, W, E>(args: I, stdout: &mut W, stderr: &mut E) -> ProcessExitCode
@@ -15542,6 +15886,12 @@ where
         Some(Command::Recorder(RecorderCommand::Events(RecorderEventsCommand::List(ref args)))) => {
             handle_recorder_events_list(&cli, args, stdout, stderr)
         }
+        Some(Command::Recorder(RecorderCommand::Link(RecorderLinkCommand::Add(ref args)))) => {
+            handle_recorder_link_add(&cli, args, stdout, stderr)
+        }
+        Some(Command::Recorder(RecorderCommand::Links(RecorderLinksCommand::List(ref args)))) => {
+            handle_recorder_links_list(&cli, args, stdout, stderr)
+        }
         Some(Command::Rationale(RationaleCommand::Attach(ref args))) => {
             handle_rationale_attach(&cli, args, stdout, stderr)
         }
@@ -16254,6 +16604,7 @@ fn hook_status_degraded_json(report: &crate::hooks::HarnessHookInstallReport) ->
                     serde_json::json!({
                         "event": event,
                         "harness": &report.harness,
+                        "hookCounts": &finding.hook_counts,
                     }),
                 );
             }
@@ -16360,6 +16711,17 @@ fn render_hook_status_human(report: &crate::hooks::HarnessHookInstallReport) -> 
         report.install_audit.hook_stale_count,
         report.install_audit.hook_missing_count
     ));
+    match (
+        report.install_audit.duplicate_event_count,
+        report.install_audit.duplicate_hook_count,
+    ) {
+        (Some(events), Some(hooks)) => {
+            out.push_str(&format!(
+                "  duplicates: events={events} extraHooks={hooks}\n"
+            ));
+        }
+        _ => out.push_str("  duplicates: unavailable (settings were not inspected)\n"),
+    }
     out.push_str(&render_ambient_context_summary(report));
     for invocation in &report.last_invocations {
         out.push_str(&format!(
@@ -17928,6 +18290,7 @@ fn pack_quality_actuals_for_cases(
             relevance_floor: None,
             redaction_level: crate::models::RedactionLevel::Minimal,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -18529,6 +18892,7 @@ fn run_eval_retrieval_queries(
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
         let report = crate::core::search::run_search_with_embedder(
@@ -19714,9 +20078,10 @@ where
             Ok((name, surface)) if human => {
                 write_stdout(stdout, &sandbox::render_diff_human(&name, &surface))
             }
-            Ok((name, surface)) => {
-                write_stdout(stdout, &(sandbox::render_diff_json(&name, &surface) + "\n"))
-            }
+            Ok((name, surface)) => write_stdout(
+                stdout,
+                &(sandbox::render_diff_json(&name, args.query.as_deref(), &surface) + "\n"),
+            ),
             Err(error) => write_domain_error(&error, cli.renderer(), stdout, stderr),
         },
         sandbox::SandboxCommand::Apply(args) => match sandbox::apply_session(&workspace, args) {
@@ -25254,11 +25619,13 @@ fn cass_import_response_v2(
     review: Option<&CassImportReviewReport>,
 ) -> serde_json::Value {
     let history = report.history_degradation();
+    let recall = report.recall_degradation();
     let review_degradations = review
         .map(CassImportReviewReport::degradations)
         .unwrap_or_default();
     let degraded = history
         .iter()
+        .chain(&recall)
         .chain(degradation)
         .chain(&review_degradations)
         .map(CassImportDegradation::data_json)
@@ -25338,7 +25705,11 @@ async fn publish_cass_import_index(
         .map(PathBuf::from)
         .ok_or_else(|| "committed CASS import report omitted its database path".to_owned())?;
     let workspace_path = PathBuf::from(&report.workspace_path);
-    let index_dir = workspace_path.join(".ee").join(DEFAULT_INDEX_SUBDIR);
+    let index_dir = crate::config::workspace::resolve_store_index_dir(
+        &workspace_path,
+        Some(&database_path),
+        None,
+    );
     let connection = DbConnection::open_file(&database_path)
         .map_err(|error| format!("failed to reopen the committed import database: {error}"))?;
     let workspace_id = resolve_database_workspace_id(&connection, &workspace_path)
@@ -28145,20 +28516,80 @@ where
     W: Write,
     E: Write,
 {
-    use crate::core::plan::{PlanRecommendOptions, recommend_recipes};
+    use crate::core::plan::{GOAL_PLAN_SCHEMA_V1, PlanGoalOptions, PlanProfile, generate_plan};
 
-    let (workspace_path, _) = resolve_local_workspace_for_cli(cli, None);
-    let options = PlanRecommendOptions {
-        task: args.goal.clone(),
-        limit: 5,
-        min_score: 0.3,
-        workspace_path,
-        database_path: None,
+    // `plan goal` returns an ordered plan for one recipe and honours
+    // --profile; ranked recipe lists are `plan recommend`'s job (bd-2iqsl).
+    // clap already restricts the value, so this refusal is defensive.
+    let Some(profile) = PlanProfile::from_str(&args.profile) else {
+        let error = DomainError::Usage {
+            message: format!(
+                "Unknown plan profile `{}`; use compact, full or safe.",
+                args.profile
+            ),
+            repair: Some("ee plan goal --help".to_owned()),
+        };
+        return write_domain_error(&error, cli.renderer(), stdout, stderr);
     };
-    match recommend_recipes(&options) {
-        Ok(report) => write_plan_recommend_report(cli, &report, stdout),
-        Err(error) => write_domain_error(&error, cli.renderer(), stdout, stderr),
+    let (workspace_path, _) = resolve_local_workspace_for_cli(cli, None);
+    let plan = generate_plan(&PlanGoalOptions {
+        goal: args.goal.clone(),
+        workspace: Some(workspace_path.to_string_lossy().into_owned()),
+        profile,
+        task_frame_id: None,
+    });
+    // compact leaves out the rejected alternatives; full and safe keep them.
+    let mut data = plan.data_json(profile != PlanProfile::Compact);
+    if let Some(fields) = data.as_object_mut() {
+        fields.insert("command".to_owned(), serde_json::json!("plan goal"));
     }
+    let json = serde_json::json!({
+        "schema": GOAL_PLAN_SCHEMA_V1,
+        "success": true,
+        "data": data,
+    });
+    match cli.renderer() {
+        output::Renderer::Human | output::Renderer::Markdown => {
+            write_stdout(stdout, &render_goal_plan_human(&json["data"]))
+        }
+        output::Renderer::Toon => write_stdout(
+            stdout,
+            &(output::render_toon_from_json(&json.to_string()) + "\n"),
+        ),
+        output::Renderer::Json
+        | output::Renderer::Jsonl
+        | output::Renderer::Compact
+        | output::Renderer::Hook => write_stdout(stdout, &(json.to_string() + "\n")),
+    }
+}
+
+fn render_goal_plan_human(data: &serde_json::Value) -> String {
+    use std::fmt::Write as _;
+
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Plan {} for goal: {}\nRecipe: {} (profile {})",
+        text(&data["planId"]),
+        text(&data["goalInput"]),
+        text(&data["recipeId"]),
+        text(&data["profile"])
+    );
+    for step in data["steps"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            out,
+            "  {}. {} [{}]\n     {}",
+            step["order"],
+            text(&step["command"]),
+            text(&step["effectClass"]),
+            text(&step["description"])
+        );
+    }
+    if data["dryRunRecommended"].as_bool() == Some(true) {
+        out.push_str("Dry run recommended: use each step's --dry-run first.\n");
+    }
+    out
 }
 
 fn handle_plan_recipe_save<W: Write, E: Write>(
@@ -29471,6 +29902,20 @@ fn task_lens_catalog_for_workspace(workspace_root: &Path) -> Result<TaskLensCata
             repair: Some("Fix [task_lens.overrides] in .ee/config.toml.".to_owned()),
         }
     })
+}
+
+/// `ee outcome`'s harmful-feedback limits: each flag wins, otherwise the
+/// merged `[feedback]` config, so `EE_HARMFUL_*` and the config keys take effect.
+fn outcome_harmful_feedback_limits(
+    workspace_root: &Path,
+    args: &OutcomeArgs,
+) -> Result<(u32, u32), DomainError> {
+    crate::core::config_surface::resolve_harmful_feedback_limits(
+        workspace_root,
+        args.harmful_per_source_per_hour,
+        args.harmful_burst_window_seconds,
+    )
+    .map_err(config_surface_error_to_domain)
 }
 
 /// GH #49: the CLI resolves the pool through the same core resolver the
@@ -30887,8 +31332,11 @@ where
     E: Write,
 {
     let status = match args.status.parse::<crate::models::RecorderRunStatus>() {
-        Ok(s) => s,
-        Err(_) => {
+        Ok(
+            status @ (crate::models::RecorderRunStatus::Completed
+            | crate::models::RecorderRunStatus::Abandoned),
+        ) => status,
+        Ok(_) | Err(_) => {
             let error = DomainError::Usage {
                 message: format!("Invalid recorder finish status '{}'.", args.status),
                 repair: Some("Use one of: completed, abandoned.".to_owned()),
@@ -30963,6 +31411,17 @@ where
                 ),
             };
             write_domain_error(&domain_error, mode, stdout, stderr)
+        }
+        crate::core::recorder::RecordPersistedEventError::RunNotActive { run_id, status } => {
+            write_recorder_event_usage_error(
+                mode,
+                stdout,
+                stderr,
+                "recorder_run_not_active",
+                error.to_string(),
+                "Start a new run with `ee recorder start --json`; finished runs cannot accept new events.",
+                serde_json::json!({"runId": run_id, "status": status}),
+            )
         }
         crate::core::recorder::RecordPersistedEventError::Storage { message } => {
             let domain_error = DomainError::Storage {
@@ -31496,18 +31955,6 @@ where
     W: Write,
     E: Write,
 {
-    if !args.dry_run {
-        let error = crate::core::recorder::RecorderImportError {
-            code: crate::core::recorder::RecorderImportErrorCode::DryRunRequired,
-            message: "Recorder import requires --dry-run until the CLI wires non-dry-run imports to the persisted recorder store.".to_owned(),
-            repair: "Use ee recorder import --source-id <source> --dry-run --json.".to_owned(),
-            details: Box::new(serde_json::json!({
-                "dryRun": false,
-            })),
-        };
-        return write_recorder_import_error(cli.renderer(), stdout, stderr, &error);
-    }
-
     let source_type = match args.source_type.parse::<crate::models::ImportSourceType>() {
         Ok(source_type) => source_type,
         Err(_) => {
@@ -31565,23 +32012,44 @@ where
         dry_run: args.dry_run,
     };
 
-    let report = match crate::core::recorder::plan_recorder_import(&options) {
+    if !args.dry_run
+        && let Err(error) = crate::core::recorder::validate_recorder_import_execution(&options)
+    {
+        return write_recorder_import_error(cli.renderer(), stdout, stderr, &error);
+    }
+    // Validate the complete source before opening a write connection. Preview
+    // remains usable in an uninitialized workspace and never migrates a store.
+    let plan = match crate::core::recorder::plan_recorder_import(&options) {
         Ok(report) => report,
         Err(error) => {
             return write_recorder_import_error(cli.renderer(), stdout, stderr, &error);
         }
     };
+    let (data, human_summary) = if args.dry_run {
+        (plan.data_json(), plan.human_summary())
+    } else {
+        let connection = match open_recorder_database_for_write(cli) {
+            Ok(connection) => connection,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+        let report = match crate::core::recorder::execute_recorder_import(&options, &connection) {
+            Ok(report) => report,
+            Err(error) => {
+                return write_recorder_import_error(cli.renderer(), stdout, stderr, &error);
+            }
+        };
+        (report.data_json(), report.human_summary())
+    };
 
     match cli.renderer() {
         output::Renderer::Human | output::Renderer::Markdown => {
-            write_stdout(stdout, &report.human_summary())
+            write_stdout(stdout, &human_summary)
         }
-        output::Renderer::Toon => write_stdout(stdout, &(report.human_summary() + "\n")),
+        output::Renderer::Toon => write_stdout(stdout, &(human_summary + "\n")),
         output::Renderer::Json
         | output::Renderer::Jsonl
         | output::Renderer::Compact
         | output::Renderer::Hook => {
-            let data = report.data_json();
             let json = serde_json::json!({
                 "schema": crate::models::RESPONSE_SCHEMA_V2,
                 "success": true,
@@ -31589,6 +32057,100 @@ where
                 "degraded": top_level_degraded_from_data(&data),
             });
             write_stdout(stdout, &(json.to_string() + "\n"))
+        }
+    }
+}
+
+fn handle_recorder_link_add<W: Write, E: Write>(
+    cli: &Cli,
+    args: &RecorderLinkAddArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode {
+    let link_type = match args.link_type.parse() {
+        Ok(link_type) => link_type,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let options = crate::core::recorder::RecorderLinkAddOptions {
+        run_id: args.run_id.clone(),
+        link_type,
+        artifact_id: args.artifact_id.clone(),
+        metadata: args.metadata.clone(),
+        dry_run: args.dry_run,
+    };
+    // Validation precedes opening a writer; dry-run stays usable without init.
+    let plan = match crate::core::recorder::plan_recorder_link(&options) {
+        Ok(plan) => plan,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let report = if args.dry_run {
+        plan
+    } else {
+        let (connection, workspace_id, _) =
+            match open_workspace_database_for_write(cli, args.database.as_deref()) {
+                Ok(opened) => opened,
+                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+            };
+        match crate::core::recorder::add_link(&connection, &workspace_id, &options) {
+            Ok(report) => report,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        }
+    };
+    write_recorder_links_response(cli, &report.data_json(), &report.human_summary(), stdout)
+}
+
+fn handle_recorder_links_list<W: Write, E: Write>(
+    cli: &Cli,
+    args: &RecorderLinksListArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode {
+    let link_type = match args.link_type.as_deref().map(str::parse).transpose() {
+        Ok(link_type) => link_type,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let connection = match open_recorder_database(cli, args.database.as_deref()) {
+        Ok(connection) => connection,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let workspace_id = match bound_cli_workspace_id(&connection, &cli.resolve_workspace()) {
+        Ok(workspace_id) => workspace_id,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let options = crate::core::recorder::RecorderLinksListOptions {
+        run_id: args.run_id.clone(),
+        link_type,
+        artifact_id: args.artifact_id.clone(),
+        limit: args.limit,
+    };
+    let report = match crate::core::recorder::list_links(&connection, &workspace_id, &options) {
+        Ok(report) => report,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    write_recorder_links_response(cli, &report.data_json(), &report.human_summary(), stdout)
+}
+
+fn write_recorder_links_response<W: Write>(
+    cli: &Cli,
+    data: &serde_json::Value,
+    human_summary: &str,
+    stdout: &mut W,
+) -> ProcessExitCode {
+    match cli.renderer() {
+        output::Renderer::Human | output::Renderer::Markdown => write_stdout(stdout, human_summary),
+        renderer => {
+            let response = serde_json::json!({
+                "schema": crate::models::RESPONSE_SCHEMA_V2,
+                "success": true,
+                "data": data,
+                "degraded": [],
+            })
+            .to_string();
+            if renderer == output::Renderer::Toon {
+                write_stdout(stdout, &(output::render_toon_from_json(&response) + "\n"))
+            } else {
+                write_stdout(stdout, &(response + "\n"))
+            }
         }
     }
 }
@@ -32586,21 +33148,21 @@ fn diag_resource_admission_next_command_shape(command: &str) -> (&'static str, &
             "route_remote",
             "Route Rust verification through the remote verifier instead of local Cargo.",
         ),
-        "ee pack <task> --resource-profile constrained --json" => (
+        crate::shadow::RESOURCE_ADMISSION_LEAN_PACK_COMMAND => (
             "rerun_with_profile",
-            "Use the constrained resource profile for the requested work.",
+            "Rerun the pack with the lean resource profile.",
         ),
-        "ee lab swarm replay --split-workload --dry-run --json" => (
+        crate::shadow::RESOURCE_ADMISSION_SPLIT_RECHECK_COMMAND => (
             "split_workload",
-            "Inspect a split-workload plan before running a swarm-heavy workload.",
+            "Split the swarm-heavy workload into narrower units, then re-check one unit with the same posture flags at the standard cost class.",
         ),
         "ee swarm brief --json" => (
             "refresh_evidence",
             "Refresh swarm lane pressure before starting queued work.",
         ),
-        "ee support bundle --include resource-admission --json" => (
+        crate::shadow::RESOURCE_ADMISSION_EVIDENCE_COMMAND => (
             "inspect_support_bundle",
-            "Collect bounded support evidence because required admission signals are unsafe.",
+            "Write a redacted support bundle; its profile_evidence.json re-evaluates admission from the live host calibration.",
         ),
         _ => (
             "refresh_evidence",
@@ -32699,38 +33261,29 @@ fn diag_resource_admission_degraded(
 ) -> Vec<serde_json::Value> {
     let mut degraded = Vec::new();
     for reason in &report.abstention_reasons {
-        let (severity, message, repair) = match reason.as_str() {
-            "missing_required_signal" => (
-                "high",
-                "Resource-admission input evidence is missing.",
-                "ee support bundle --include resource-admission --json",
-            ),
-            "stale_source_authority" => (
-                "warning",
-                "Resource-admission source authority is stale.",
-                "ee support bundle --include resource-admission --json",
-            ),
+        let (severity, message) = match reason.as_str() {
+            "missing_required_signal" => ("high", "Resource-admission input evidence is missing."),
+            "stale_source_authority" => {
+                ("warning", "Resource-admission source authority is stale.")
+            }
             "contradictory_evidence" => (
                 "high",
                 "Resource-admission source evidence is contradictory.",
-                "ee support bundle --include resource-admission --json",
             ),
             "redaction_posture_unknown" => (
                 "medium",
                 "Resource-admission redaction posture is not verified.",
-                "ee support bundle --include resource-admission --json",
             ),
             _ => (
                 "warning",
                 "Resource-admission evidence degraded the advisory decision.",
-                "ee support bundle --include resource-admission --json",
             ),
         };
         degraded.push(serde_json::json!({
             "code": reason,
             "severity": severity,
             "message": message,
-            "repair": repair,
+            "repair": crate::shadow::RESOURCE_ADMISSION_EVIDENCE_COMMAND,
         }));
     }
 
@@ -33946,7 +34499,9 @@ where
                 out.push_str(&format!(
                     "\nDegraded: {}\nNext: {}\n",
                     entry["message"].as_str().unwrap_or("write owner degraded"),
-                    entry["repair"].as_str().unwrap_or("ee diag locks --json")
+                    entry["repair"]
+                        .as_str()
+                        .unwrap_or(crate::core::write_owner::WRITE_OWNER_CONTENTION_REPAIR)
                 ));
             }
             write_stdout(stdout, &out)
@@ -34150,7 +34705,7 @@ where
     let report = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
         workspace_path,
         database_path: args.database.clone(),
-        workspace_id: "default".to_string(),
+        workspace_id: String::new(),
         sample_size: args.sample_size,
         create_canary: args.create_canary,
         dry_run: args.dry_run,
@@ -36733,6 +37288,7 @@ where
         source_mode: SearchSourceMode::Hybrid,
         strict_source_mode: false,
         memory_scope: args.memory_scope,
+        no_global: false,
         strict_scope: args.strict_scope,
     };
 
@@ -37231,15 +37787,22 @@ where
     {
         match graph_algorithm_input(cli, GraphReadOptions::from(args)) {
             Ok(input) => {
-                let communities = fnx_algorithms::louvain_communities(
+                let partition = crate::graph::health::louvain_partition(
                     &input.undirected,
                     args.resolution,
-                    "weight",
                     args.threshold,
                     args.max_level,
                     args.seed,
                 );
-                let data = graph_communities_data("graph louvain", &input, communities, args.limit);
+                let mut data = graph_communities_data(
+                    "graph louvain",
+                    &input,
+                    partition.communities,
+                    args.limit,
+                );
+                if partition.declined {
+                    mark_graph_louvain_declined(&mut data);
+                }
                 write_graph_surface_data(cli, stdout, data)
             }
             Err(error) => write_domain_error(&error, cli.renderer(), stdout, stderr),
@@ -37830,7 +38393,7 @@ where
                                 error.column(),
                             ),
                             repair: Some(
-                                "ee steward run retrieval_affinity_refresh --workspace . --json"
+                                "ee job run retrieval_affinity_refresh --workspace . --json"
                                     .to_owned(),
                             ),
                         };
@@ -37918,12 +38481,68 @@ where
         };
         let candidates = generate_candidate_pairs(&prepared);
 
-        // bd-reality-core-convergence-1azkt.15 / .4: pinned FrankenNetworkX
-        // does not expose deterministic personalized PageRank. Production
-        // link suggestions must not run the local ACL-push kernel; prepared.ppr
-        // remains empty (signals.ppr = 0.0) and the missing upstream signal is
-        // reported in degraded[].
-        let ppr_upstream_unavailable = !candidates.is_empty();
+        // PPR is FrankenNetworkX's (bd-reality-core-convergence-1azkt.82). Each
+        // candidate endpoint, up to the seed cap, seeds its own run, and a
+        // pair's signal is the rank each endpoint gives the other. A seed whose
+        // run fails is counted and reported, not dropped.
+        const PPR_SEED_CAP: usize = 64;
+        let mut seeds: BTreeSet<String> = BTreeSet::new();
+        for (left, right) in &candidates {
+            if seeds.len() >= PPR_SEED_CAP {
+                break;
+            }
+            seeds.insert(left.clone());
+            if seeds.len() < PPR_SEED_CAP {
+                seeds.insert(right.clone());
+            }
+        }
+        let mut ppr_scores: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+        let mut ppr_failed_seeds = 0_usize;
+        let mut first_ppr_error: Option<String> = None;
+        for seed in &seeds {
+            let run = seed
+                .parse::<crate::models::MemoryId>()
+                .map_err(|error| format!("seed {seed} is not a memory ID: {error}"))
+                .and_then(|seed_id| {
+                    crate::graph::ppr::compute_personalized_pagerank(
+                        &input.directed,
+                        &BTreeMap::from([(seed_id, 1.0)]),
+                    )
+                    .map_err(|error| error.to_string())
+                });
+            match run {
+                Ok(scores) => {
+                    ppr_scores.insert(
+                        seed.clone(),
+                        scores
+                            .into_iter()
+                            .map(|(memory_id, score)| (memory_id.to_string(), score))
+                            .collect(),
+                    );
+                }
+                Err(error) => {
+                    ppr_failed_seeds = ppr_failed_seeds.saturating_add(1);
+                    first_ppr_error.get_or_insert(error);
+                }
+            }
+        }
+        for (left, right) in &candidates {
+            let forward = ppr_scores
+                .get(left)
+                .and_then(|scores| scores.get(right))
+                .copied()
+                .unwrap_or(0.0);
+            let backward = ppr_scores
+                .get(right)
+                .and_then(|scores| scores.get(left))
+                .copied()
+                .unwrap_or(0.0);
+            if forward + backward > 0.0 {
+                prepared
+                    .ppr
+                    .insert((left.clone(), right.clone()), forward + backward);
+            }
+        }
 
         // Content for typed relations, bounded to candidate endpoints.
         const CONTENT_FETCH_CAP: usize = 512;
@@ -37957,12 +38576,14 @@ where
         let report = suggest_links(&prepared);
 
         let mut degraded: Vec<serde_json::Value> = Vec::new();
-        if ppr_upstream_unavailable {
+        if let Some(error) = first_ppr_error {
             degraded.push(serde_json::json!({
-                "code": "graph_ppr_upstream_unavailable",
-                "severity": "info",
-                "message": "Personalized PageRank link-suggestion signal is disabled because pinned FrankenNetworkX does not expose deterministic personalized PageRank; suggestions use Adamic-Adar, tag overlap, retrieval affinity, and preferential attachment.",
-                "repair": "Upgrade FrankenNetworkX when deterministic personalized PageRank is available.",
+                "code": crate::models::degradation::GRAPH_SUGGEST_LINKS_PPR_FAILED_CODE,
+                "severity": "warning",
+                "message": format!(
+                    "Personalized PageRank failed for {ppr_failed_seeds} of {} seed memories, so their candidate pairs carry no PPR signal; Adamic-Adar, tag overlap, retrieval affinity and preferential attachment still rank them. First error: {error}",
+                    seeds.len()
+                ),
             }));
         }
         if report.affinity_cold {
@@ -37970,7 +38591,7 @@ where
                 "code": crate::core::retrieval_affinity::RETRIEVAL_AFFINITY_COLD_CODE,
                 "severity": "info",
                 "message": "Retrieval-affinity snapshot absent (cold); the blend proceeded without that signal.",
-                "repair": "ee steward run retrieval_affinity_refresh --workspace . --json  # after some real search/pack traffic",
+                "repair": "ee job run retrieval_affinity_refresh --workspace . --json  # after some real search/pack traffic",
             }));
         }
         if report.candidate_count == 0 {
@@ -38493,6 +39114,30 @@ fn graph_communities_data(
                 .collect::<Vec<_>>(),
         }),
     )
+}
+
+#[cfg(feature = "graph")]
+const GRAPH_LOUVAIN_DECLINED_REPAIR: &str = "ee graph communities --workspace . --json";
+
+/// FrankenNetworkX declined the partition, so the singleton communities are
+/// reported as declined, not computed (bd-reality-core-convergence-1azkt.82).
+#[cfg(feature = "graph")]
+fn mark_graph_louvain_declined(data: &mut serde_json::Value) {
+    if let Some(object) = data.as_object_mut() {
+        object.insert("status".to_owned(), serde_json::json!("declined"));
+        object.insert(
+            "degraded".to_owned(),
+            serde_json::Value::Array(aggregate_cli_degraded_json([
+                DegradationAggregationInput::new(
+                    "louvain",
+                    crate::models::degradation::GRAPH_LOUVAIN_DECLINED_CODE,
+                    "medium",
+                    "FrankenNetworkX declined Louvain because the graph's total edge weight leaves modularity undefined, as when every link weighs 0; each memory is reported as its own community. Label propagation does not use weights.",
+                    GRAPH_LOUVAIN_DECLINED_REPAIR,
+                ),
+            ])),
+        );
+    }
 }
 
 #[cfg(feature = "graph")]
@@ -39357,10 +40002,17 @@ fn build_graph_centrality_read_report(
                 "Graph centrality algorithm `{}` has no computed scores in the latest memory-link snapshot.",
                 args.algorithm
             ),
-            repair: format!(
-                "ee graph centrality-refresh --algorithm {}",
-                args.algorithm
-            ),
+            // The snapshot only ever holds PageRank and betweenness, and
+            // centrality-refresh takes no --algorithm, so refreshing cannot
+            // produce these scores. HITS is computed on demand by `ee graph hits`.
+            repair: match algorithm {
+                GraphCentralityReadAlgorithm::Authority
+                | GraphCentralityReadAlgorithm::HitsHubs
+                | GraphCentralityReadAlgorithm::HitsAuthorities => {
+                    "ee graph hits --workspace . --json".to_string()
+                }
+                _ => "ee graph centrality --algorithm pagerank --workspace . --json".to_string(),
+            },
         });
         return Ok(GraphCentralityReadReport {
             command: "graph centrality",
@@ -40954,7 +41606,7 @@ where
     }
 
     let MemoryStoreTarget {
-        workspace: _,
+        workspace,
         database_path,
     } = match resolve_memory_store_target(cli, args.global, args.database.as_ref()) {
         Ok(target) => target,
@@ -40969,7 +41621,7 @@ where
         include_tombstoned: true,
     };
 
-    let report = get_memory_details(&options);
+    let report = get_memory_details_with_workspace(&options, Some(&workspace));
 
     if let Some(error) = report.error.as_ref() {
         let domain_error = DomainError::Storage {
@@ -41086,7 +41738,7 @@ where
     W: Write,
     E: Write,
 {
-    use crate::core::anchors::{AttachAnchorsOptions, attach_anchors};
+    use crate::core::anchors::{AttachAnchorsOptions, attach_anchors, revalidate_anchor_paths};
 
     let MemoryStoreTarget {
         workspace,
@@ -41095,7 +41747,7 @@ where
         Ok(target) => target,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
-    let report = match attach_anchors(&AttachAnchorsOptions {
+    let options = AttachAnchorsOptions {
         workspace_path: &workspace,
         database_path: &database_path,
         memory_id: &args.memory_id,
@@ -41103,7 +41755,12 @@ where
         symbols: &args.symbol,
         dry_run: args.dry_run,
         actor: args.actor.as_deref(),
-    }) {
+    };
+    let result = match args.revalidate_at.as_deref() {
+        Some(commit) => revalidate_anchor_paths(&options, commit),
+        None => attach_anchors(&options),
+    };
+    let report = match result {
         Ok(report) => report,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
@@ -41111,29 +41768,62 @@ where
     match cli.renderer() {
         output::Renderer::Human | output::Renderer::Markdown => {
             let mut text = format!(
-                "memory anchors: {}\nmemory: {}\nnew anchors: {}\n",
-                report.status, report.memory_id, report.added_anchor_count,
+                "memory anchors: {}\nmemory: {}\n",
+                report.status, report.memory_id
             );
-            for anchor in &report.anchors {
-                text.push_str(&format!(
-                    "  {} {} ({})\n",
-                    anchor.anchor_kind,
-                    anchor
-                        .locator
-                        .as_deref()
-                        .unwrap_or(&anchor.redacted_anchor_value),
-                    anchor.source,
-                ));
+            if let Some(review) = &report.revalidation {
+                text.push_str(&format!("reviewed commit: {}\n", review.reviewed_commit));
+                for (anchor, path) in report.anchors.iter().zip(&review.paths) {
+                    let action = match (path.changed, report.persisted) {
+                        (false, _) => "already current",
+                        (true, true) => "revalidated",
+                        (true, false) => "would revalidate",
+                    };
+                    text.push_str(&format!(
+                        "  {}: {action} (previous state: {}, previous commit: {})\n",
+                        anchor
+                            .locator
+                            .as_deref()
+                            .unwrap_or(&anchor.redacted_anchor_value),
+                        path.previous_state,
+                        path.previous_commit.as_deref().unwrap_or("unavailable"),
+                    ));
+                }
+            } else {
+                text.push_str(&format!("new anchors: {}\n", report.added_anchor_count));
+                for anchor in &report.anchors {
+                    text.push_str(&format!(
+                        "  {} {} ({})\n",
+                        anchor.anchor_kind,
+                        anchor
+                            .locator
+                            .as_deref()
+                            .unwrap_or(&anchor.redacted_anchor_value),
+                        anchor.source,
+                    ));
+                }
             }
             write_stdout(stdout, &text)
         }
-        output::Renderer::Toon => write_stdout(
-            stdout,
-            &format!(
+        output::Renderer::Toon => {
+            let mut text = format!(
                 "MEMORY_ANCHORS|{}|{}|{}|{}\n",
                 report.memory_id, report.status, report.dry_run, report.added_anchor_count,
-            ),
-        ),
+            );
+            if let Some(review) = &report.revalidation {
+                text.push_str(&format!("REVALIDATION|{}\n", review.reviewed_commit));
+                for path in &review.paths {
+                    text.push_str(&format!(
+                        "REVALIDATION_PATH|{}|{}|{}|{}\n",
+                        path.anchor_value_hash,
+                        path.previous_state,
+                        path.previous_commit.as_deref().unwrap_or_default(),
+                        path.changed,
+                    ));
+                }
+            }
+            write_stdout(stdout, &text)
+        }
         output::Renderer::Json
         | output::Renderer::Jsonl
         | output::Renderer::Compact
@@ -42400,7 +43090,7 @@ mod memory_link_arg_shape_tests {
     use clap::Parser;
 
     use super::{
-        DomainError, MEMORY_SUBCOMMANDS, MemoryLinkArgs, MemoryLinkMode, memory_link_mode_from_args,
+        DomainError, MemoryLinkArgs, MemoryLinkMode, did_you_mean, memory_link_mode_from_args,
     };
 
     fn args_from(argv: &[&str]) -> MemoryLinkArgs {
@@ -42503,7 +43193,8 @@ mod memory_link_arg_shape_tests {
     }
 
     /// did-you-mean can only guide `ee memory <typo>` if every real
-    /// subcommand is listed; `link` was missing.
+    /// subcommand is a candidate; `link` was once missing from a hand-kept
+    /// list, which the parser's own tree has since replaced.
     #[test]
     fn memory_subcommands_list_covers_link_and_siblings() {
         for expected in [
@@ -42521,9 +43212,10 @@ mod memory_link_arg_shape_tests {
             "demote-global",
             "outcome-global",
         ] {
-            assert!(
-                MEMORY_SUBCOMMANDS.contains(&expected),
-                "MEMORY_SUBCOMMANDS is missing {expected}"
+            assert_eq!(
+                did_you_mean(expected, Some("memory")).as_deref(),
+                Some(expected),
+                "did-you-mean under `memory` cannot reach {expected}"
             );
         }
     }
@@ -42774,7 +43466,8 @@ fn parse_rfc3339_arg(value: &str) -> Result<chrono::DateTime<chrono::Utc>, Strin
         .map_err(|error| format!("Expected RFC3339 timestamp, got {value:?}: {error}"))
 }
 
-struct ContextSearchAdvisoryDelivery<'a> {
+struct ContextPackDelivery<'a> {
+    cards: output::CardsProfile,
     snapshot: &'a ContextSearchAdvisorySnapshot,
     session: &'a mut SearchAdvisorySession,
     workspace_id: &'a str,
@@ -42783,15 +43476,20 @@ struct ContextSearchAdvisoryDelivery<'a> {
 fn render_context_json_for_delivery(
     response: &ContextResponse,
     render_options: output::ContextJsonRenderOptions,
-    advisory_delivery: Option<ContextSearchAdvisoryDelivery<'_>>,
+    delivery: ContextPackDelivery<'_>,
 ) -> Result<String, String> {
     let rendered = output::render_context_response_json_with_options(response, render_options);
-    let Some(delivery) = advisory_delivery else {
-        return Ok(rendered);
-    };
     let mut payload: serde_json::Value = serde_json::from_str(&rendered).map_err(|error| {
         format!("Failed to decode the canonical context JSON renderer: {error}")
     })?;
+    if delivery.cards.include_cards()
+        && let Some(pack) = payload.pointer("/data/pack")
+        && let Some(card) = output::context_budget_card(pack)
+    {
+        let cards = output::render_cards_json(&[card], delivery.cards);
+        payload["data"]["cards"] = serde_json::from_str(&cards)
+            .map_err(|error| format!("Failed to decode the pack budget card: {error}"))?;
+    }
     let mut reservation = delivery.session.reserve_delivery(delivery.workspace_id);
     attach_context_cached_search_advisories_for_delivery(
         &mut payload,
@@ -42830,7 +43528,7 @@ fn write_context_response<W, E>(
     render_options: output::ContextJsonRenderOptions,
     result_path_hint: Option<&'static str>,
     output_path: Option<&Path>,
-    advisory_delivery: Option<ContextSearchAdvisoryDelivery<'_>>,
+    delivery: ContextPackDelivery<'_>,
     stdout: &mut W,
     stderr: &mut E,
 ) -> ProcessExitCode
@@ -42855,22 +43553,20 @@ where
     let rendered = match renderer {
         output::Renderer::Human => output::render_context_response_human(response),
         output::Renderer::Toon => {
-            let json =
-                match render_context_json_for_delivery(response, render_options, advisory_delivery)
-                {
-                    Ok(json) => json,
-                    Err(message) => {
-                        return write_domain_error(
-                            &DomainError::Storage {
-                                message,
-                                repair: Some("Retry the context request.".to_owned()),
-                            },
-                            renderer,
-                            stdout,
-                            stderr,
-                        );
-                    }
-                };
+            let json = match render_context_json_for_delivery(response, render_options, delivery) {
+                Ok(json) => json,
+                Err(message) => {
+                    return write_domain_error(
+                        &DomainError::Storage {
+                            message,
+                            repair: Some("Retry the context request.".to_owned()),
+                        },
+                        renderer,
+                        stdout,
+                        stderr,
+                    );
+                }
+            };
             let json = match redaction {
                 Some(redaction) => {
                     let (fields, patterns) = context_redaction_fields_and_patterns(response);
@@ -42881,22 +43577,20 @@ where
             output::render_toon_from_json(&json) + "\n"
         }
         output::Renderer::Json => {
-            let json =
-                match render_context_json_for_delivery(response, render_options, advisory_delivery)
-                {
-                    Ok(json) => json,
-                    Err(message) => {
-                        return write_domain_error(
-                            &DomainError::Storage {
-                                message,
-                                repair: Some("Retry the context request.".to_owned()),
-                            },
-                            renderer,
-                            stdout,
-                            stderr,
-                        );
-                    }
-                };
+            let json = match render_context_json_for_delivery(response, render_options, delivery) {
+                Ok(json) => json,
+                Err(message) => {
+                    return write_domain_error(
+                        &DomainError::Storage {
+                            message,
+                            repair: Some("Retry the context request.".to_owned()),
+                        },
+                        renderer,
+                        stdout,
+                        stderr,
+                    );
+                }
+            };
             let json = json_with_data_result_path(json, result_path_hint);
             let json = match redaction {
                 Some(redaction) => {
@@ -43035,8 +43729,19 @@ fn context_stream_pack_id(
     );
     let digest = blake3::hash(source.as_bytes()).to_hex().to_string();
     let bound = crate::core::context::task_paths_query_hash(&digest, &request.task_paths);
+    let bound = pack_query_hash_with_global_policy(bound, pack_options.no_global);
     let digest = bound.strip_prefix("blake3:").unwrap_or(&bound);
     format!("pack_stream_{}", &digest[..26])
+}
+
+fn pack_query_hash_with_global_policy(hash: String, no_global: bool) -> String {
+    if !no_global {
+        return hash;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ee.pack.query.no_global.v1\0");
+    hasher.update(hash.as_bytes());
+    format!("blake3:{}", hasher.finalize().to_hex())
 }
 
 fn context_stream_header_frame(
@@ -43656,6 +44361,7 @@ where
             relevance_floor: None,
             redaction_level: BackupRedaction::Minimal.to_model(),
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -44500,7 +45206,13 @@ where
             stderr,
         );
     }
-    let profile = match parse_context_profile(&args.profile) {
+    // An omitted profile stays `None`, so the pack follows `pack.default_profile`.
+    let profile = match args
+        .profile
+        .as_deref()
+        .map(parse_context_profile)
+        .transpose()
+    {
         Ok(profile) => profile,
         Err(message) => {
             let domain_error = DomainError::Usage {
@@ -44556,7 +45268,7 @@ where
         speed: args.speed,
         source_mode: args.source_mode,
         strict_source_mode: args.strict_source_mode,
-        profile: Some(profile),
+        profile,
         max_tokens: args.max_tokens,
         candidate_pool: Some(candidate_pool),
         max_results: args.max_results,
@@ -44568,6 +45280,7 @@ where
         relevance_floor: args.relevance_floor,
         redaction_level: redaction.level,
         memory_scope: args.memory_scope,
+        no_global: args.no_global,
         strict_scope: args.strict_scope,
         ppr_weight: args.ppr_weight,
         changed_symbols: args.changed_symbols.clone(),
@@ -44770,11 +45483,12 @@ where
                 render_options,
                 args.explain.then_some("data.pack.items"),
                 args.output.as_deref(),
-                Some(ContextSearchAdvisoryDelivery {
+                ContextPackDelivery {
+                    cards: cli.cards_level().to_cards_profile(),
                     snapshot: &search_advisory_snapshot,
                     session: &mut process.search_advisory_session,
                     workspace_id: &advisory_workspace_id,
-                }),
+                },
                 stdout,
                 stderr,
             )
@@ -46189,10 +46903,24 @@ where
         .database
         .clone()
         .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
-    let index_dir = args
-        .index_dir
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("index"));
+    let index_dir = crate::config::workspace::resolve_store_index_dir(
+        &workspace_path,
+        Some(&database_path),
+        args.index_dir.as_deref(),
+    );
+    let rebuild_command = if args.database.is_some() || args.index_dir.is_some() {
+        format!(
+            "ee index rebuild --workspace {} --database {} --index-dir {} --json",
+            shell_quote_cli_arg(&workspace_path.display().to_string()),
+            shell_quote_cli_arg(&database_path.display().to_string()),
+            shell_quote_cli_arg(&index_dir.display().to_string()),
+        )
+    } else {
+        format!(
+            "ee index rebuild --workspace {} --json",
+            shell_quote_cli_arg(&workspace_path.display().to_string()),
+        )
+    };
 
     let mut report = DbReindexReport {
         database_path: database_path.display().to_string(),
@@ -46231,7 +46959,7 @@ where
             if report.needs_rebuild {
                 report
                     .pending_actions
-                    .push(db_reindex_pending_action(status.health));
+                    .push(db_reindex_pending_action(status.health, &rebuild_command));
             }
         }
         Err(error) => {
@@ -46249,6 +46977,7 @@ where
         report.needs_rebuild = true;
         report.pending_actions.push(db_reindex_pending_action(
             crate::core::index::IndexHealth::Ready,
+            &rebuild_command,
         ));
     }
     report.pending_action_count = report.pending_actions.len();
@@ -46256,7 +46985,10 @@ where
     write_db_reindex_output(cli, &report, stdout)
 }
 
-fn db_reindex_pending_action(health: crate::core::index::IndexHealth) -> DbReindexPendingAction {
+fn db_reindex_pending_action(
+    health: crate::core::index::IndexHealth,
+    rebuild_command: &str,
+) -> DbReindexPendingAction {
     DbReindexPendingAction {
         kind: "full_rebuild".to_string(),
         reason: match health {
@@ -46273,7 +47005,7 @@ fn db_reindex_pending_action(health: crate::core::index::IndexHealth) -> DbReind
                 "derived search index metadata is corrupt".to_string()
             }
         },
-        command: "ee index rebuild --workspace . --json".to_string(),
+        command: rebuild_command.to_owned(),
         mutation_allowed: false,
         writes_derived_assets: true,
         index_families: vec![
@@ -47982,16 +48714,12 @@ where
                     .and_then(|overlay| overlay.strict_source_mode)
                     .unwrap_or(false),
             stream: args.stream,
-            profile: args
-                .profile
-                .clone()
-                .or_else(|| {
-                    lens_overlay.and_then(|overlay| overlay.context_profile.as_ref().cloned())
-                })
-                .unwrap_or_else(|| "balanced".to_string()),
+            profile: args.profile.clone().or_else(|| {
+                lens_overlay.and_then(|overlay| overlay.context_profile.as_ref().cloned())
+            }),
             ppr_weight: None,
-            changed_symbols: Vec::new(),
-            changed_symbols_from_git: false,
+            changed_symbols: args.changed_symbols.clone(),
+            changed_symbols_from_git: args.changed_symbols_from_git,
             pack_profile: args.pack_profile.or(lens_pack_profile).unwrap_or_default(),
             // bd-pack-compact-mode-ibksx: `ee pack --compact` parses into
             // PackArgs; this is the bridge onto the shared ContextArgs path,
@@ -48032,6 +48760,7 @@ where
                 .memory_scope
                 .or(lens_memory_scope)
                 .unwrap_or(MemoryScope::Swarm),
+            no_global: args.no_global,
             strict_scope: args.strict_scope,
             coordination_snapshot: args.coordination_snapshot.clone(),
             coordination_stale_after_ms: args.coordination_stale_after_ms,
@@ -48056,8 +48785,20 @@ where
     }
 
     match &args.command {
+        Some(PackCommand::Build(build_args)) if args.no_global => {
+            let mut build_args = build_args.clone();
+            build_args.no_global = true;
+            handle_pack(process, cli, &build_args, stdout, stderr)
+        }
         Some(PackCommand::Build(build_args)) => {
             handle_pack(process, cli, build_args, stdout, stderr)
+        }
+        Some(PackCommand::Replay(_) | PackCommand::Diff(_)) if args.no_global => {
+            let error = DomainError::Usage {
+                message: "--no-global selects input stores when building a new pack.".to_owned(),
+                repair: Some("Use ee pack <task> --no-global for a fresh selection.".to_owned()),
+            };
+            write_domain_error(&error, cli.renderer(), stdout, stderr)
         }
         Some(PackCommand::Replay(replay_args)) => {
             handle_pack_replay(cli, replay_args, stdout, stderr)
@@ -48199,6 +48940,7 @@ where
         };
         let query_hash = crate::models::compute_query_shape_hash(&request.query, &request.filters);
         let query_hash = crate::core::context::task_paths_query_hash(&query_hash, &task_paths);
+        let query_hash = pack_query_hash_with_global_policy(query_hash, args.no_global);
         let offset = match &request.pagination.cursor {
             Some(cursor_token) => match crate::models::PaginationCursor::decode(cursor_token) {
                 Ok(cursor) => {
@@ -48286,6 +49028,7 @@ where
             .memory_scope
             .or(lens_memory_scope)
             .unwrap_or(MemoryScope::Swarm),
+        no_global: args.no_global,
         strict_scope: args.strict_scope,
         ppr_weight: None,
         changed_symbols: Vec::new(),
@@ -48354,11 +49097,12 @@ where
                 output::ContextJsonRenderOptions::from(output_options),
                 args.explain.then_some("data.pack.items"),
                 args.output.as_deref(),
-                Some(ContextSearchAdvisoryDelivery {
+                ContextPackDelivery {
+                    cards: cli.cards_level().to_cards_profile(),
                     snapshot: &search_advisory_snapshot,
                     session: &mut process.search_advisory_session,
                     workspace_id: &advisory_workspace_id,
-                }),
+                },
                 stdout,
                 stderr,
             )
@@ -51149,6 +51893,10 @@ fn daemon_search_fallback_degradation(reason: DaemonSearchFallbackReason) -> Sea
 fn daemon_search_unsupported_reason(args: &SearchArgs) -> Option<DaemonSearchFallbackReason> {
     [
         (
+            args.no_global,
+            DaemonSearchFallbackReason::UnsupportedCliOption("--no-global remains in-process"),
+        ),
+        (
             matches!(args.memory_scope, MemoryScope::SelfOnly | MemoryScope::Team),
             // Scope admission still resolves EE_AGENT_NAME in the executing
             // process. The request's agent_id is an attribution field, not a
@@ -51491,7 +52239,11 @@ fn run_context_pack_with_daemon_retrieval(
     }
     let serving = std::sync::Mutex::new(None);
     let provider = |search_options: &SearchOptions, require_cached_local: bool| {
-        let result = if !options.filters.filters.is_empty() {
+        let result = if options.no_global {
+            Err(DaemonSearchFallbackReason::UnsupportedCliOption(
+                "--no-global remains in-process",
+            ))
+        } else if !options.filters.filters.is_empty() {
             Err(DaemonSearchFallbackReason::UnsupportedCliOption(
                 "metadata field filters remain in-process",
             ))
@@ -51943,6 +52695,7 @@ fn all_workspaces_search_options(
         source_mode: args.source_mode,
         strict_source_mode: args.strict_source_mode,
         memory_scope: args.memory_scope,
+        no_global: args.no_global,
         strict_scope: args.strict_scope,
     }
 }
@@ -52337,6 +53090,7 @@ where
         source_mode: args.source_mode,
         strict_source_mode: args.strict_source_mode,
         memory_scope: args.memory_scope,
+        no_global: args.no_global,
         strict_scope: args.strict_scope,
     };
     command_timings.push(cli_performance_timing_json(
@@ -53116,6 +53870,7 @@ fn resolve_outcome_pack_item_target(
 /// introspection report.
 fn handle_outcome_trace<W, E>(
     cli: &Cli,
+    parent: &OutcomeArgs,
     args: &OutcomeTraceArgs,
     stdout: &mut W,
     stderr: &mut E,
@@ -53124,16 +53879,33 @@ where
     W: Write,
     E: Write,
 {
+    if outcome_has_record_flags(parent) || parent.actor.is_some() {
+        return write_domain_error(
+            &DomainError::Usage {
+                message: "trace cannot be combined with single-target or batch outcome flags"
+                    .to_owned(),
+                repair: Some("ee outcome trace --help".to_owned()),
+            },
+            cli.renderer(),
+            stdout,
+            stderr,
+        );
+    }
     let workspace_path = cli.resolve_workspace();
     let database_path = args
         .database
         .clone()
+        .or_else(|| parent.database.clone())
         .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
-    match crate::core::outcome::build_outcome_trace(&database_path, &args.memory_id) {
+    match crate::core::outcome::build_workspace_outcome_trace(
+        &workspace_path,
+        &database_path,
+        &args.memory_id,
+    ) {
         Ok(report) => {
             let data = serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}));
-            let human = format!(
-                "Outcome trace for {}: {} event(s), {} quarantined, {} bayes update(s), {} \
+            let mut human = format!(
+                "Outcome trace for {}: {} accepted event(s), {} released from quarantine, {} bayes update(s), {} \
                  trust transition(s)\n",
                 report.memory_id,
                 report.event_count,
@@ -53141,6 +53913,12 @@ where
                 report.bayes_updates_applied,
                 report.trust_transitions
             );
+            for receipt in &report.quarantine {
+                human.push_str(&format!(
+                    "  Quarantine {}: {}\n",
+                    receipt.quarantine_id, receipt.status
+                ));
+            }
             write_remember_data_payload(cli, &data, &human, stdout)
         }
         Err(error) => write_domain_error(&error, cli.renderer(), stdout, stderr),
@@ -53204,13 +53982,18 @@ where
         .database
         .clone()
         .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let (harmful_per_source_per_hour, harmful_burst_window_seconds) =
+        match outcome_harmful_feedback_limits(&workspace_path, args) {
+            Ok(limits) => limits,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
     let options = crate::core::outcome::OutcomeBatchOptions {
         database_path: &database_path,
         actor: args.actor.clone(),
         agent_name: crate::core::memory_scope::current_agent_name(),
         dry_run: args.dry_run,
-        harmful_per_source_per_hour: args.harmful_per_source_per_hour,
-        harmful_burst_window_seconds: args.harmful_burst_window_seconds,
+        harmful_per_source_per_hour,
+        harmful_burst_window_seconds,
         prompt_injection_guard: crate::core::config_surface::get_config(
             &crate::core::config_surface::ConfigSurfaceOptions {
                 workspace_root: workspace_path.clone(),
@@ -53269,7 +54052,10 @@ where
     if let Some(command) = &args.command {
         return match command {
             OutcomeCommand::Trace(trace_args) => {
-                handle_outcome_trace(cli, trace_args, stdout, stderr)
+                handle_outcome_trace(cli, args, trace_args, stdout, stderr)
+            }
+            OutcomeCommand::Calibration(calibration) => {
+                handle_outcome_calibration(cli, args, calibration, stdout, stderr)
             }
             OutcomeCommand::Harvest(harvest_args) => {
                 handle_outcome_harvest(cli, args, harvest_args, stdout, stderr)
@@ -53360,6 +54146,11 @@ where
             Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
         }
     }
+    let (harmful_per_source_per_hour, harmful_burst_window_seconds) =
+        match outcome_harmful_feedback_limits(&workspace_path, args) {
+            Ok(limits) => limits,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
     let options = OutcomeRecordOptions {
         database_path: &database_path,
         target_type,
@@ -53376,8 +54167,8 @@ where
         actor: args.actor.clone(),
         agent_name: crate::core::memory_scope::current_agent_name(),
         dry_run: args.dry_run,
-        harmful_per_source_per_hour: args.harmful_per_source_per_hour,
-        harmful_burst_window_seconds: args.harmful_burst_window_seconds,
+        harmful_per_source_per_hour,
+        harmful_burst_window_seconds,
         prompt_injection_guard: crate::core::config_surface::get_config(
             &crate::core::config_surface::ConfigSurfaceOptions {
                 workspace_root: workspace_path.clone(),
@@ -53426,6 +54217,62 @@ where
     }
 }
 
+fn outcome_has_record_flags(parent: &OutcomeArgs) -> bool {
+    parent.target_id.is_some()
+        || parent.batch
+        || parent.stdin
+        || parent.pack.is_some()
+        || parent.item.is_some()
+        || parent.signal.is_some()
+        || parent.weight.is_some()
+        || parent.workspace_id.is_some()
+        || parent.source_id.is_some()
+        || parent.reason.is_some()
+        || parent.evidence_json.is_some()
+        || parent.session_id.is_some()
+        || parent.event_id.is_some()
+        || parent.target_type != "memory"
+        || parent.source_type != "outcome_observed"
+        || parent.harmful_per_source_per_hour.is_some()
+        || parent.harmful_burst_window_seconds.is_some()
+}
+
+fn handle_outcome_calibration<W: Write, E: Write>(
+    cli: &Cli,
+    parent: &OutcomeArgs,
+    args: &OutcomeCalibrationArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode {
+    if outcome_has_record_flags(parent) || parent.actor.is_some() {
+        return write_domain_error(
+            &DomainError::Usage {
+                message: "calibration cannot be combined with single-target or batch outcome flags"
+                    .to_owned(),
+                repair: Some("ee outcome calibration --help".to_owned()),
+            },
+            cli.renderer(),
+            stdout,
+            stderr,
+        );
+    }
+    let options = crate::core::outcome::OutcomeCalibrationOptions {
+        workspace_path: cli.resolve_workspace(),
+        database_path: args.database.clone().or_else(|| parent.database.clone()),
+        since: args.since.clone(),
+        until: args.until.clone(),
+        bucket_count: args.buckets,
+        event_limit: args.event_limit,
+        honesty: args.honesty,
+    };
+    match crate::core::outcome::run_outcome_calibration(&options) {
+        Ok(report) => {
+            write_remember_data_payload(cli, &report.data_json(), &report.human_summary(), stdout)
+        }
+        Err(error) => write_domain_error(&error, cli.renderer(), stdout, stderr),
+    }
+}
+
 fn handle_outcome_harvest<W, E>(
     cli: &Cli,
     parent: &OutcomeArgs,
@@ -53451,24 +54298,7 @@ where
             stderr,
         );
     }
-    if parent.target_id.is_some()
-        || parent.batch
-        || parent.stdin
-        || parent.pack.is_some()
-        || parent.item.is_some()
-        || parent.signal.is_some()
-        || parent.weight.is_some()
-        || parent.workspace_id.is_some()
-        || parent.source_id.is_some()
-        || parent.reason.is_some()
-        || parent.evidence_json.is_some()
-        || parent.session_id.is_some()
-        || parent.event_id.is_some()
-        || parent.target_type != "memory"
-        || parent.source_type != "outcome_observed"
-        || parent.harmful_per_source_per_hour != DEFAULT_HARMFUL_PER_SOURCE_PER_HOUR
-        || parent.harmful_burst_window_seconds != DEFAULT_HARMFUL_BURST_WINDOW_SECONDS
-    {
+    if outcome_has_record_flags(parent) {
         return write_domain_error(
             &usage("harvest cannot be combined with single-target or batch outcome flags"),
             cli.renderer(),
@@ -53735,8 +54565,9 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
 
-    let settings =
+    let mut settings =
         crate::core::primer::primer_settings_from_workspace(&workspace_path, format, args.tokens);
+    settings.global_lane_enabled &= !args.no_global;
     let report = match crate::core::primer::run_primer_with_persistence(
         &connection,
         &workspace_id,
@@ -57207,8 +58038,9 @@ where
                 write_stdout(stdout, &output)
             }
             output::Renderer::Toon => {
-                let output = output::render_toon_from_json(&format_why_json_with_sentinel(
+                let output = output::render_toon_from_json(&output::render_why_json_with_options(
                     &report,
+                    cli.cards_level().to_cards_profile(),
                     sentinel_data.as_ref(),
                 ));
                 write_stdout(stdout, &(output + "\n"))
@@ -57217,7 +58049,11 @@ where
             | output::Renderer::Jsonl
             | output::Renderer::Compact
             | output::Renderer::Hook => {
-                let json = format_why_json_with_sentinel(&report, sentinel_data.as_ref());
+                let json = output::render_why_json_with_options(
+                    &report,
+                    cli.cards_level().to_cards_profile(),
+                    sentinel_data.as_ref(),
+                );
                 write_stdout(stdout, &(json + "\n"))
             }
         }
@@ -57445,6 +58281,7 @@ where
         relevance_floor: None,
         redaction_level: BackupRedaction::Minimal.to_model(),
         memory_scope: MemoryScope::Swarm,
+        no_global: false,
         strict_scope: false,
         ppr_weight: None,
         changed_symbols: Vec::new(),
@@ -57839,9 +58676,19 @@ fn why_causal_explanation_json(
         .degraded
         .iter()
         .map(|degradation| {
+            // No public command records causal evidence (only the fixture-seeding
+            // `ee diag causal-edge` writes rows), so these entries carry no repair.
+            let message = match degradation.code.as_str() {
+                crate::models::degradation::GRAPH_CAUSAL_NO_EVIDENCE_CODE => {
+                    "No causal evidence rows link this memory to a candidate cause."
+                }
+                "graph.causal_cycle" => "Causal evidence rows form a cycle through this memory.",
+                _ => "Causal ancestry was degraded.",
+            };
             serde_json::json!({
                 "code": &degradation.code,
                 "severity": &degradation.severity,
+                "message": message,
                 "cycleMembers": &degradation.cycle_members,
             })
         })
@@ -57855,7 +58702,8 @@ fn why_causal_explanation_json(
                     "code": "graph_causal_explanation_unavailable",
                     "severity": "low",
                     "message": "No terminal causal path was available for this memory.",
-                    "repair": "record causal evidence with `ee causal trace --workspace . --json`",
+                    // `ee causal trace` is read-only: it shows persisted chains, it records none.
+                    "repair": "inspect the persisted causal chains with `ee causal trace --workspace . --json`",
                 }));
             }
             Vec::new()
@@ -58428,24 +59276,7 @@ fn render_why_sentinel_human(sentinel: &serde_json::Value) -> String {
     output
 }
 
-fn format_why_json_with_sentinel(
-    report: &crate::core::why::WhyReport,
-    sentinel: Option<&serde_json::Value>,
-) -> String {
-    let Some(sentinel) = sentinel else {
-        return format_why_json(report);
-    };
-    let mut value = serde_json::from_str::<serde_json::Value>(&format_why_json(report))
-        .unwrap_or_else(|_| serde_json::json!({}));
-    if let Some(data) = value
-        .get_mut("data")
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        data.insert("sentinel".to_string(), sentinel.clone());
-    }
-    value.to_string()
-}
-
+#[cfg(test)]
 fn format_why_json(report: &crate::core::why::WhyReport) -> String {
     // One renderer, not two. This was a 484-line duplicate of
     // crate::output::render_why_json (the serve adapter's renderer), measured
@@ -58464,7 +59295,7 @@ fn format_why_json(report: &crate::core::why::WhyReport) -> String {
     // intended CLI contract addition, stated rather than absorbed into a
     // refactor; both are conditional on the report carrying the data and no
     // fixture under tests/ populates either, so no golden output moves. The
-    // sentinel stays CLI-only in format_why_json_with_sentinel. bd-wn3oy.
+    // sentinel is supplied only by the CLI. bd-wn3oy.
     crate::output::render_why_json(report)
 }
 
@@ -59443,6 +60274,13 @@ impl RememberMemoryReport {
             line.push_str(")\n");
             output.push_str(&line);
         }
+        if let Some(hold) = &self.write_immune_hold {
+            output.push_str(&format!(
+                "  Held for review ({}): run `ee outcome quarantine release {}` to keep it or add `--reject` to tombstone it\n",
+                hold.reason_codes.join(", "),
+                hold.quarantine_id
+            ));
+        }
         if !self.dry_run && !self.auto_links.is_empty() {
             output.push_str(&format!("  Auto links: {}\n", self.auto_links.len()));
         }
@@ -59644,8 +60482,12 @@ impl RememberMemoryReport {
             .field_raw("near_duplicates", &near_duplicates_json)
             .field_str("redaction_status", &self.redaction_status)
             .field_bool("policy_bypass_used", self.policy_bypass.is_some())
-            .field_raw("policy_bypass", &policy_bypass_json)
-            .field_raw("degraded", &degraded_json);
+            .field_raw("policy_bypass", &policy_bypass_json);
+        // Present only on a held write, so every other remember is unchanged.
+        if let Some(hold) = &self.write_immune_hold {
+            data.field_raw("write_immune_hold", &Self::write_immune_hold_json(hold));
+        }
+        data.field_raw("degraded", &degraded_json);
 
         let mut envelope = crate::output::JsonBuilder::new();
         envelope
@@ -59877,26 +60719,49 @@ impl RememberMemoryReport {
     }
 
     fn remember_degraded_json(&self) -> String {
-        self.policy_bypass.as_ref().map_or_else(
-            || "[]".to_owned(),
-            |bypass| format!("[{}]", self.policy_bypass_json_for_degraded(bypass)),
-        )
+        let mut entries = Vec::new();
+        if let Some(bypass) = &self.policy_bypass {
+            entries.push(self.policy_bypass_json_for_degraded(bypass));
+        }
+        if let Some(hold) = &self.write_immune_hold {
+            entries.push(write_immune_hold_degraded_json(hold));
+        }
+        format!("[{}]", entries.join(","))
     }
 
     fn remember_response_degraded_json(&self) -> String {
-        self.policy_bypass.as_ref().map_or_else(
-            || "[]".to_owned(),
-            |bypass| {
-                use crate::output::escape_json_string;
+        use crate::output::escape_json_string;
 
-                format!(
-                    r#"[{{"code":"{}","severity":"{}","message":"{}","repair":"{}"}}]"#,
-                    escape_json_string(&bypass.code),
-                    escape_json_string(&bypass.severity),
-                    escape_json_string(&bypass.message),
-                    escape_json_string(&bypass.repair),
-                )
-            },
+        let mut entries = Vec::new();
+        if let Some(bypass) = &self.policy_bypass {
+            entries.push(format!(
+                r#"{{"code":"{}","severity":"{}","message":"{}","repair":"{}"}}"#,
+                escape_json_string(&bypass.code),
+                escape_json_string(&bypass.severity),
+                escape_json_string(&bypass.message),
+                escape_json_string(&bypass.repair),
+            ));
+        }
+        if let Some(hold) = &self.write_immune_hold {
+            entries.push(write_immune_hold_degraded_json(hold));
+        }
+        format!("[{}]", entries.join(","))
+    }
+
+    fn write_immune_hold_json(hold: &crate::core::memory::RememberWriteImmuneHold) -> String {
+        use crate::output::escape_json_string;
+
+        let reason_codes = hold
+            .reason_codes
+            .iter()
+            .map(|code| format!("\"{}\"", escape_json_string(code)))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"quarantine_id":"{}","source_id":"{}","reason_codes":[{}]}}"#,
+            escape_json_string(&hold.quarantine_id),
+            escape_json_string(&hold.source_id),
+            reason_codes
         )
     }
 
@@ -59915,6 +60780,18 @@ impl RememberMemoryReport {
             escape_json_string(&bypass.kind)
         )
     }
+}
+
+fn write_immune_hold_degraded_json(hold: &crate::core::memory::RememberWriteImmuneHold) -> String {
+    use crate::output::escape_json_string;
+
+    format!(
+        r#"{{"code":"{}","severity":"{}","message":"{}","repair":"{}"}}"#,
+        crate::core::memory::REMEMBER_WRITE_IMMUNE_HELD_CODE,
+        crate::core::memory::RememberWriteImmuneHold::SEVERITY,
+        escape_json_string(&hold.degraded_message()),
+        escape_json_string(&hold.degraded_repair()),
+    )
 }
 
 impl WorkflowCloseReport {
@@ -60080,6 +60957,8 @@ fn note_to_remember_args(args: &NoteArgs) -> RememberArgs {
         stdin: false,
         reinforce: false,
         idempotency_key: None,
+        use_daemon: false,
+        daemon_socket: None,
         from_commit: None,
         from_diff: None,
         from_worktree: false,
@@ -60177,19 +61056,35 @@ fn sentinel_check_data(
             ),
             repair: Some("ee doctor --workspace . --json".to_string()),
         })?;
-    let stored_specs = match args.memory_id.as_deref() {
-        Some(memory_id) => connection.list_memory_sentinel_specs(memory_id),
-        None => connection.list_all_memory_sentinel_specs(),
+    let check_root = workspace_core::canonical_or_lexical(&workspace_path)?;
+    let workspace =
+        workspace_core::addressed_workspace_row(&connection, &workspace_path, &database_path)?;
+    if let Some(owner) = &workspace
+        && workspace_core::canonical_or_lexical(Path::new(&owner.path))? != check_root
+    {
+        return Err(DomainError::PolicyDenied {
+            message: "The stored memory workspace is bound to a different directory.".to_owned(),
+            repair: Some(
+                "Run ee sentinel check with --workspace set to the owning directory.".to_owned(),
+            ),
+        });
     }
-    .map_err(|error| DomainError::Storage {
-        message: format!("Failed to load memory sentinel specs: {error}"),
-        repair: Some("ee migrate status --workspace . --json".to_string()),
-    })?;
+    let memory_id = args.memory_id.as_deref();
+    let stored_specs = workspace
+        .as_ref()
+        .map(|workspace| connection.workspace_sentinel_check_specs(workspace, memory_id))
+        .transpose()
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to load workspace sentinel specs: {error}"),
+            repair: Some("ee migrate status --workspace . --json".to_owned()),
+        })?
+        .unwrap_or_default();
 
     let checked_at = chrono::Utc::now().to_rfc3339();
-    let ctx = SentinelCheckContext::new(&workspace_path);
+    let ctx = SentinelCheckContext::new(&check_root);
     let mut totals = SentinelCheckCounts::default();
     let mut by_polarity = [SentinelCheckCounts::default(); 2];
+    let mut checked = Vec::with_capacity(stored_specs.len());
     let mut result_rows = Vec::with_capacity(stored_specs.len());
     for stored in &stored_specs {
         let spec = sentinel_spec_from_stored(stored)?;
@@ -60205,12 +61100,6 @@ fn sentinel_check_data(
             stale_threshold_seconds: stored.stale_threshold_seconds,
         })
         .map_err(memory_sentinel_validation_to_domain)?;
-        connection
-            .insert_memory_sentinel_result(&result)
-            .map_err(|error| DomainError::Storage {
-                message: format!("Failed to persist memory sentinel result: {error}"),
-                repair: Some("ee doctor --workspace . --json".to_string()),
-            })?;
         result_rows.push(serde_json::json!({
             "schema": result.schema,
             "memoryId": stored.memory_id,
@@ -60226,6 +61115,30 @@ fn sentinel_check_data(
             "evidenceSummary": result.evidence_summary,
             "staleThresholdSeconds": result.stale_threshold_seconds,
         }));
+        checked.push(result);
+    }
+
+    // Filesystem and command-help probes run outside the writer. Publish the
+    // sweep together only if its owning memories and predicates still match.
+    if let Some(workspace) = workspace.as_ref().filter(|_| !checked.is_empty()) {
+        connection
+            .with_transaction(|| {
+                if connection.workspace_sentinel_check_specs(workspace, memory_id)? != stored_specs
+                {
+                    return Err(crate::db::DbError::MalformedRow {
+                        operation: crate::db::DbOperation::Execute,
+                        message: "Workspace sentinel specs changed during the check".to_owned(),
+                    });
+                }
+                for result in &checked {
+                    connection.insert_memory_sentinel_result(result)?;
+                }
+                Ok(())
+            })
+            .map_err(|error| DomainError::Storage {
+                message: format!("Failed to persist workspace sentinel check: {error}"),
+                repair: Some("Rerun ee sentinel check in the owning workspace.".to_owned()),
+            })?;
     }
 
     Ok(serde_json::json!({
@@ -60277,6 +61190,9 @@ fn sentinel_target_syntax(kind: MemorySentinelKind) -> &'static str {
         MemorySentinelKind::DegradedCodeFixtureExists => "degraded_code_fixture_id",
         MemorySentinelKind::DependencyCapabilityPresent => "capability:token",
         MemorySentinelKind::CommandHelpContainsFlag => "ee <subcommand> --flag",
+        MemorySentinelKind::JsonValueCompare => {
+            "relative/file.json#dotted.field<op><json_scalar> (op: == != <= >= < >)"
+        }
     }
 }
 
@@ -60920,8 +61836,462 @@ where
     }
 }
 
-/// `ee remember` entry point: routes between the single-memory path and the
-/// `--batch --stdin` JSONL surface (bd-1pi9m.4).
+/// Validate the daemon's supported write shape before touching its socket.
+/// Keep this separate from Clap so programmatic callers cannot drop a
+/// requested creation companion while routing through the daemon.
+fn validate_remember_daemon_args(args: &RememberArgs) -> Result<&str, DomainError> {
+    let usage = |message: String| DomainError::Usage {
+        message,
+        repair: Some("ee remember --help".to_owned()),
+    };
+    let key = args
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| {
+            usage("--use-daemon requires a nonempty --idempotency-key for safe retries".to_owned())
+        })?;
+    let unsupported = [
+        (args.database.is_some(), "--database"),
+        (args.global, "--global"),
+        (args.batch, "--batch"),
+        (args.stdin, "--stdin"),
+        (args.reinforce, "--reinforce"),
+        (!args.typed_field_assignments.is_empty(), "--field"),
+        (!args.sentinels.is_empty(), "--sentinel"),
+        (!args.revive_when.is_empty(), "--revive-when"),
+        (
+            args.sentinel_stale_threshold_seconds.is_some(),
+            "--sentinel-stale-threshold-seconds",
+        ),
+        (args.seal, "--seal"),
+        (args.attempt_family.is_some(), "--family"),
+        (args.attempt_family_of_n.is_some(), "--of-n"),
+        (args.attempt_index.is_some(), "--attempt"),
+        (args.attempt_outcome.is_some(), "--attempt-outcome"),
+        (args.from_commit.is_some(), "--from-commit"),
+        (args.from_diff.is_some(), "--from-diff"),
+        (args.from_worktree, "--from-worktree"),
+        (args.apply, "--apply"),
+        (args.defer_index, "--defer-index"),
+        (args.allow_secret_mention, "--allow-secret-mention"),
+    ]
+    .into_iter()
+    .find_map(|(present, flag)| present.then_some(flag));
+    if let Some(flag) = unsupported {
+        return Err(usage(format!(
+            "--use-daemon does not support {flag}; omit --use-daemon to retain that remember option"
+        )));
+    }
+    if args
+        .content
+        .as_deref()
+        .is_none_or(|content| content.trim().is_empty())
+    {
+        return Err(usage(
+            "daemon remember requires nonempty positional CONTENT".to_owned(),
+        ));
+    }
+    Ok(key)
+}
+
+fn remember_daemon_unavailable(message: impl std::fmt::Display) -> DomainError {
+    DomainError::UnsatisfiedDegradedModeCode {
+        code: "daemon_remember_unavailable",
+        message: format!("Daemon remember unavailable before sending the write: {message}"),
+        repair: Some(
+            "Start or upgrade `ee daemon start --workspace <path>`, check --daemon-socket, then retry the identical command with the same --idempotency-key."
+                .to_owned(),
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn remember_daemon_outcome_unknown(message: impl std::fmt::Display) -> DomainError {
+    DomainError::UnsatisfiedDegradedModeCode {
+        code: "daemon_remember_outcome_unknown",
+        message: format!(
+            "The daemon remember acknowledgement could not be confirmed: {message}. The write may already be stored. No local write was attempted."
+        ),
+        repair: Some(
+            "Retry the identical remember command with the same --idempotency-key and workspace; keep the key unchanged to recover the original write."
+                .to_owned(),
+        ),
+    }
+}
+
+fn handle_remember_via_daemon<W: Write, E: Write>(
+    cli: &Cli,
+    args: &RememberArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode {
+    let key = match validate_remember_daemon_args(args) {
+        Ok(key) => key,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    #[cfg(unix)]
+    let result = fs::canonicalize(cli.resolve_workspace())
+        .map_err(remember_daemon_unavailable)
+        .and_then(|workspace| {
+            if !workspace.is_dir() {
+                return Err(remember_daemon_unavailable("workspace is not a directory"));
+            }
+            remember_via_daemon_before(
+                args,
+                &workspace,
+                key,
+                Instant::now() + crate::daemon::DAEMON_DEFAULT_RPC_TIMEOUT,
+            )
+        });
+    #[cfg(not(unix))]
+    let result: Result<(serde_json::Value, String), DomainError> = {
+        let _ = key;
+        Err(remember_daemon_unavailable(
+            "Unix domain sockets are not supported on this platform",
+        ))
+    };
+    match result {
+        Ok((response, human)) => write_daemon_search_renderings(cli, &response, &human, stdout),
+        Err(error) => write_domain_error(&error, cli.renderer(), stdout, stderr),
+    }
+}
+
+#[cfg(unix)]
+fn validate_remember_daemon_capabilities(
+    capabilities: &serde_json::Value,
+    workspace: &Path,
+) -> Result<(), String> {
+    use crate::daemon::server::{DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1, METHOD_WRITE};
+    let advertises = |field: &str, value: &str| {
+        capabilities[field]
+            .as_array()
+            .is_some_and(|values| values.iter().any(|item| item.as_str() == Some(value)))
+    };
+    if capabilities["protocol"].as_str() != Some("ee.daemon")
+        || !advertises("request_schemas", crate::daemon::DAEMON_REQUEST_SCHEMA_V1)
+        || !advertises("response_schemas", crate::daemon::DAEMON_RESPONSE_SCHEMA_V1)
+        || !advertises("methods", METHOD_WRITE)
+        || capabilities["authorization"][METHOD_WRITE].as_str() != Some("same_uid_workspace")
+        || capabilities["method_schemas"][METHOD_WRITE]["idempotency"].as_str()
+            != Some(DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1)
+    {
+        return Err("endpoint does not advertise durable keyed remember writes".to_owned());
+    }
+    if !capabilities["workspace_path"]
+        .as_str()
+        .is_some_and(|path| remember_daemon_path_matches(path, workspace))
+    {
+        return Err("endpoint is not bound to the requested workspace".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remember_via_daemon_before(
+    args: &RememberArgs,
+    workspace: &Path,
+    key: &str,
+    deadline: Instant,
+) -> Result<(serde_json::Value, String), DomainError> {
+    use crate::daemon::protocol::DaemonRequest;
+    use crate::daemon::server::{METHOD_CAPABILITIES, METHOD_WRITE, client_round_trip_before};
+    let socket = args
+        .daemon_socket
+        .clone()
+        .unwrap_or_else(|| crate::daemon::workspace_daemon_socket_path(workspace));
+    let agent_name = crate::core::memory_scope::current_agent_name();
+    let agent_id = agent_name.as_deref().unwrap_or("ee-cli-remember");
+    let request_id = uuid::Uuid::now_v7().simple().to_string();
+    let mut capability_request = DaemonRequest::new(
+        format!("remember-capabilities-{request_id}"),
+        agent_id,
+        METHOD_CAPABILITIES,
+        serde_json::json!({}),
+    );
+    capability_request.workspace_id = Some(workspace.display().to_string());
+    let capabilities = client_round_trip_before(&socket, &capability_request, deadline)
+        .map_err(remember_daemon_unavailable)?;
+    if let Some(error) = capabilities.error {
+        return Err(remember_daemon_unavailable(format!(
+            "capability negotiation failed ({})",
+            error.code
+        )));
+    }
+    validate_remember_daemon_capabilities(
+        &capabilities.result.unwrap_or(serde_json::Value::Null),
+        workspace,
+    )
+    .map_err(remember_daemon_unavailable)?;
+    let params = serde_json::json!({
+        "workspacePath": workspace,
+        "content": args.content,
+        "level": args.level,
+        "kind": args.kind,
+        "tags": args.tags,
+        "confidence": args.confidence,
+        "source": args.source,
+        "workflowId": args.workflow,
+        "agentName": agent_name,
+        "validFrom": args.valid_from,
+        "validTo": args.valid_to,
+        "dryRun": args.dry_run,
+        "autoLink": !args.no_auto_link,
+        "proposeCandidates": !args.no_propose_candidates,
+        "idempotencyKey": key,
+    });
+    let mut request = DaemonRequest::new(
+        format!("remember-{request_id}"),
+        agent_id,
+        METHOD_WRITE,
+        params,
+    );
+    request.workspace_id = Some(workspace.display().to_string());
+    let encoded = serde_json::to_vec(&request).map_err(remember_daemon_unavailable)?;
+    if encoded.len() > crate::daemon::DAEMON_REQUEST_MAX_BYTES {
+        return Err(remember_daemon_unavailable(
+            "request exceeds the daemon frame limit",
+        ));
+    }
+    // Once this call starts, a timeout or invalid reply may follow COMMIT.
+    // Never turn any such error into a second in-process mutation. The durable
+    // key is the only supported retry identity, including after daemon restart.
+    let response = client_round_trip_before(&socket, &request, deadline)
+        .map_err(remember_daemon_outcome_unknown)?;
+    if let Some(error) = response.error {
+        return Err(remember_daemon_outcome_unknown(format!(
+            "daemon rejected the request ({}): {}",
+            error.code, error.message
+        )));
+    }
+    let result = response
+        .result
+        .ok_or_else(|| remember_daemon_outcome_unknown("missing result"))?;
+    if result["schema"].as_str() != Some("ee.daemon.write.v1") {
+        return Err(remember_daemon_outcome_unknown("unexpected result schema"));
+    }
+    if result["success"].as_bool() == Some(false) {
+        return Err(remember_daemon_write_error(&result["error"]));
+    }
+    remember_daemon_renderings(result, workspace, key, args.dry_run)
+        .map_err(remember_daemon_outcome_unknown)
+}
+
+#[cfg(unix)]
+fn remember_daemon_write_error(error: &serde_json::Value) -> DomainError {
+    let code = error["code"].as_str().unwrap_or("unknown");
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("daemon write failed")
+        .to_owned();
+    let repair = Some(
+        "Inspect the reported error, then retry the original request with the same --idempotency-key and workspace."
+            .to_owned(),
+    );
+    match code {
+        crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE => DomainError::UsageCodeWithDetails {
+            code: crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE,
+            message,
+            repair: Some("Replay the original request for this key; use a new key only for an intentional separate write.".to_owned()),
+            details_json: "{}".to_owned(),
+        },
+        "usage" => DomainError::Usage { message, repair },
+        "configuration" => DomainError::Configuration { message, repair },
+        "policy_denied" => DomainError::PolicyDenied { message, repair },
+        "storage" => DomainError::Storage { message, repair },
+        _ => remember_daemon_outcome_unknown(format!("{code}: {message}")),
+    }
+}
+
+#[cfg(unix)]
+fn remember_daemon_path_matches(actual: &str, expected: &Path) -> bool {
+    let actual = Path::new(actual);
+    actual.is_absolute()
+        && fs::canonicalize(actual).unwrap_or_else(|_| actual.to_path_buf())
+            == fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf())
+}
+
+#[cfg(unix)]
+fn remember_daemon_renderings(
+    result: serde_json::Value,
+    workspace: &Path,
+    key: &str,
+    dry_run: bool,
+) -> Result<(serde_json::Value, String), String> {
+    use crate::daemon::server::DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1;
+    let string = |field: &str| {
+        result[field]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("missing or invalid daemon remember field {field}"))
+    };
+    if string("schema")? != "ee.daemon.write.v1"
+        || result["success"].as_bool() != Some(true)
+        || string("idempotencySchema")? != DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1
+        || string("idempotencyKey")? != key
+        || result["dryRun"].as_bool() != Some(dry_run)
+        || !remember_daemon_path_matches(string("workspacePath")?, workspace)
+    {
+        return Err("daemon remember acknowledgement does not match the request".to_owned());
+    }
+    let outcome = string("outcome")?;
+    let memory_id = string("entityId")?;
+    let workspace_id = string("workspaceId")?;
+    let index_status = string("indexStatus")?;
+    let report_status = string("reportStatus")?;
+    let created = match outcome {
+        "created" => true,
+        "already_recorded" => false,
+        _ => return Err("unknown daemon remember outcome".to_owned()),
+    };
+    if result["persisted"].as_bool() != Some(created && !dry_run)
+        || crate::models::MemoryId::from_str(memory_id).is_err()
+        || (if dry_run {
+            index_status
+                != if created {
+                    "dry_run_not_queued"
+                } else {
+                    "not_applicable"
+                }
+        } else {
+            !matches!(index_status, "indexed" | "queued" | "failed")
+        })
+    {
+        return Err("daemon remember persistence or index status is inconsistent".to_owned());
+    }
+    let index_job = result
+        .get("indexJobId")
+        .ok_or_else(|| "daemon remember omitted indexJobId".to_owned())?;
+    if created && !dry_run {
+        if index_job.as_str().is_none_or(str::is_empty) {
+            return Err("committed memory acknowledgement has no index job".to_owned());
+        }
+    } else if !index_job.is_null() {
+        return Err("preview or replay acknowledgement invented an index job".to_owned());
+    }
+    let outer_degraded = result["degraded"]
+        .as_array()
+        .ok_or_else(|| "daemon remember degradations are missing".to_owned())?;
+    let mut response = match report_status {
+        "complete" => {
+            let report = result["remember"].clone();
+            let data = &report["data"];
+            if report["schema"].as_str() != Some(crate::models::RESPONSE_SCHEMA_V2)
+                || report["success"].as_bool() != Some(true)
+                || data["command"].as_str() != Some("remember")
+                || data["memoryId"].as_str() != Some(memory_id)
+                || data["persisted"].as_bool() != Some(created && !dry_run)
+                || !report["degraded"].is_array()
+            {
+                return Err("canonical remember report disagrees with acknowledgement".to_owned());
+            }
+            let (workspace_field, database_field, dry_field, index_field) = if created {
+                if data["memory_id"].as_str() != Some(memory_id)
+                    || data["index_job_id"] != *index_job
+                    || data["indexJobId"] != *index_job
+                    || data["indexStatus"].as_str() != Some(index_status)
+                {
+                    return Err(
+                        "created remember report disagrees with committed identity".to_owned()
+                    );
+                }
+                ("workspace_id", "database_path", "dry_run", "index_status")
+            } else {
+                if data["status"].as_str() != Some("already_recorded")
+                    || data["idempotencyKey"].as_str() != Some(key)
+                {
+                    return Err("replay report disagrees with idempotency receipt".to_owned());
+                }
+                ("workspaceId", "databasePath", "dryRun", "indexStatus")
+            };
+            if data[workspace_field].as_str() != Some(workspace_id)
+                || data[dry_field].as_bool() != Some(dry_run)
+                || data[index_field].as_str() != Some(index_status)
+                || !data[database_field].as_str().is_some_and(|path| {
+                    remember_daemon_path_matches(path, &workspace.join(".ee").join("ee.db"))
+                })
+            {
+                return Err(
+                    "canonical remember report has a different workspace or index state".to_owned(),
+                );
+            }
+            report
+        }
+        "unavailable" if result["remember"].is_null() => serde_json::json!({
+            "schema": crate::models::RESPONSE_SCHEMA_V2,
+            "success": true,
+            "data": {
+                "command": "remember",
+                "memoryId": memory_id,
+                "workspaceId": workspace_id,
+                "workspacePath": workspace,
+                "persisted": created && !dry_run,
+                "dryRun": dry_run,
+                "indexJobId": index_job,
+                "indexStatus": index_status,
+            },
+            "degraded": [],
+        }),
+        _ => return Err("invalid daemon remember report availability".to_owned()),
+    };
+    let degraded = response["degraded"]
+        .as_array_mut()
+        .ok_or_else(|| "invalid canonical remember degradations".to_owned())?;
+    for entry in outer_degraded {
+        if !entry.is_object()
+            || entry["code"].as_str().is_none()
+            || entry["message"].as_str().is_none()
+        {
+            return Err("invalid daemon remember degradation".to_owned());
+        }
+        if !degraded.contains(entry) {
+            degraded.push(entry.clone());
+        }
+    }
+    response["data"]["servingPath"] = serde_json::json!("daemon");
+    response["data"]["idempotencyKey"] = serde_json::json!(key);
+    response["data"]["outcome"] = serde_json::json!(outcome);
+    response["data"]["reportStatus"] = serde_json::json!(report_status);
+    if !created {
+        response["data"]["status"] = serde_json::json!("already_recorded");
+    }
+    let mut human = result["rememberHuman"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "{}: {memory_id}\n",
+                if dry_run {
+                    "DRY RUN"
+                } else if created {
+                    "Stored memory"
+                } else {
+                    "Already recorded"
+                }
+            )
+        });
+    if !human.ends_with('\n') {
+        human.push('\n');
+    }
+    human.push_str(&format!("  Index: {index_status}\n"));
+    if report_status == "unavailable" {
+        human.push_str("  Full report unavailable; the acknowledged identity is retained.\n");
+    }
+    for entry in outer_degraded {
+        if let Some(message) = entry["message"].as_str() {
+            human.push_str(&format!(
+                "  {}: {message}\n",
+                entry["code"].as_str().unwrap_or("degraded")
+            ));
+        }
+    }
+    Ok((response, human))
+}
+
+/// `ee remember` entry point: routes between the single-memory path, explicit
+/// warm daemon writes, and the `--batch --stdin` JSONL surface (bd-1pi9m.4).
 fn handle_remember_command<W, E>(
     cli: &Cli,
     args: &RememberArgs,
@@ -60932,6 +62302,9 @@ where
     W: Write,
     E: Write,
 {
+    if args.use_daemon {
+        return handle_remember_via_daemon(cli, args, stdout, stderr);
+    }
     if args.batch || args.stdin {
         if args.global {
             let error = DomainError::Usage {
@@ -62917,7 +64290,11 @@ where
 
     let all_sources = default_probe_paths_tilde();
     let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let home: Option<PathBuf> = std::env::var_os(home_var).map(PathBuf::from);
+    // `--root` stands in for the home directory that the `~/` probe paths expand against.
+    let home: Option<PathBuf> = args
+        .root
+        .clone()
+        .or_else(|| std::env::var_os(home_var).map(PathBuf::from));
 
     let only_slugs: Option<Vec<String>> = args.only.as_ref().map(|s| {
         s.split(',')
@@ -67606,6 +68983,7 @@ where
             as_of: None,
             time_limit_ms: args.time_limit_ms,
             item_limit: args.item_limit,
+            after_memory: args.after_memory.as_deref(),
         },
         stdout,
     )
@@ -67632,6 +69010,7 @@ where
             as_of: args.as_of.as_deref(),
             time_limit_ms: args.time_limit_ms,
             item_limit: args.item_limit,
+            after_memory: args.after_memory.as_deref(),
         },
         stdout,
     )
@@ -67658,6 +69037,7 @@ where
             as_of: None,
             time_limit_ms: args.time_limit_ms,
             item_limit: args.item_limit,
+            after_memory: None,
         },
         stdout,
     )
@@ -68164,6 +69544,7 @@ struct MaintenanceJobRunRequest<'a> {
     as_of: Option<&'a str>,
     time_limit_ms: Option<u64>,
     item_limit: Option<u64>,
+    after_memory: Option<&'a str>,
 }
 
 fn run_maintenance_job<W>(
@@ -68174,6 +69555,20 @@ fn run_maintenance_job<W>(
 where
     W: Write,
 {
+    if request.after_memory.is_some()
+        && (request.job_type != JobType::FreshnessSweep
+            || request
+                .after_memory
+                .is_some_and(|id| id.parse::<crate::models::MemoryId>().is_err()))
+    {
+        let error = DomainError::Usage {
+            message:
+                "--after-memory requires freshness_sweep and a complete memory ID from nextAfter."
+                    .to_owned(),
+            repair: Some("ee job run freshness_sweep --help".to_owned()),
+        };
+        return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
+    }
     let (workspace_path, workspace_source) = cli.resolve_workspace_with_source();
     let selected_workspace = selected_maintenance_workspace_path(
         workspace_path,
@@ -68184,6 +69579,42 @@ where
         .database
         .map(PathBuf::as_path)
         .map(absolute_path_or_lexical);
+    // Admission must precede the maintenance lock and history writer: both
+    // may create .ee, which would conceal an invalid CASS import target.
+    if request.job_type == crate::steward::JobType::CassImport {
+        let admission = selected_workspace.as_deref().map_or_else(
+            || Err("CASS import requires a workspace path; pass --workspace <path>.".to_owned()),
+            |workspace_path| {
+                crate::steward::validate_cass_import_store(
+                    workspace_path,
+                    explicit_database.as_deref(),
+                )
+            },
+        );
+        if let Err(message) = admission {
+            let data = serde_json::json!({
+                "schema": MAINTENANCE_RUN_SCHEMA_V1,
+                "command": request.command,
+                "requestedJob": request.job_type.as_str(),
+                "workspace": selected_workspace.as_deref().map(|path| path.display().to_string()),
+                "dryRun": request.dry_run,
+                "includeDecay": request.include_decay,
+                "asOf": request.as_of,
+                "durableMutation": false,
+                "summary": {"total": 1, "succeeded": 0, "skipped": 0, "failed": 1},
+                "job": null,
+                "history": {"persisted": false, "path": null},
+                "results": [],
+                "degraded": [{
+                    "code": "cass_import_store_unavailable",
+                    "severity": "medium",
+                    "message": message,
+                    "repair": "Address an initialized workspace and its database, then retry the same CASS import job.",
+                }],
+            });
+            return write_maintenance_response(cli, stdout, false, data);
+        }
+    }
     let history_path = selected_workspace.as_deref().map(|workspace_path| {
         maintenance_job_history_path(workspace_path, explicit_database.as_deref())
     });
@@ -68284,6 +69715,9 @@ where
     if let Some(item_limit) = request.item_limit {
         runner_options = runner_options.with_item_limit(item_limit);
     }
+    if let Some(after_memory) = request.after_memory {
+        runner_options = runner_options.with_after_memory(after_memory);
+    }
 
     let mut runner = crate::steward::ManualRunner::new(runner_options);
     let mut degraded = Vec::new();
@@ -68370,7 +69804,8 @@ where
     }
 
     let success = degraded.is_empty();
-    let durable_mutation = row["durableMutation"].as_bool().unwrap_or(false);
+    let durable_mutation = row["durableMutation"].clone();
+    let mutation_may_have_occurred = row["mutationMayHaveOccurred"].as_bool().unwrap_or(false);
     let succeeded = u8::from(result_json["outcome"].as_str() == Some("success"));
     let skipped = u8::from(result_json["outcome"].as_str() == Some("skipped"));
     let failed = u8::from(matches!(
@@ -68388,6 +69823,7 @@ where
         "includeDecay": request.include_decay,
         "asOf": request.as_of,
         "durableMutation": durable_mutation,
+        "mutationMayHaveOccurred": mutation_may_have_occurred,
         "summary": {
             "total": 1,
             "succeeded": succeeded,
@@ -68856,6 +70292,12 @@ fn maintenance_job_history_row(
 ) -> serde_json::Value {
     let result_json = result.data_json();
     let now = chrono::Utc::now().to_rfc3339();
+    // Explicit null means an admitted job could not establish its retained
+    // progress. Only an absent field permits the historical no-mutation default.
+    let durable_mutation = result_json["details"]
+        .get("durableMutation")
+        .cloned()
+        .unwrap_or(serde_json::Value::Bool(false));
     serde_json::json!({
         "schema": MAINTENANCE_JOB_ROW_SCHEMA_V1,
         "id": result.job_id.as_str(),
@@ -68873,7 +70315,8 @@ fn maintenance_job_history_row(
         "itemsProcessed": result.items_processed,
         "durationMs": result.duration_ms,
         "dryRun": result.dry_run,
-        "durableMutation": result_json["details"]["durableMutation"].as_bool().unwrap_or(false),
+        "durableMutation": durable_mutation,
+        "mutationMayHaveOccurred": result_json["details"]["mutationMayHaveOccurred"].as_bool().unwrap_or(false),
         "error": result.error.as_deref(),
         "details": result_json["details"].clone(),
         "budgetUsed": result_json["budgetUsed"].clone(),
@@ -71311,6 +72754,20 @@ fn swarm_brief_summary_json(report: &SwarmBriefReport) -> Result<serde_json::Val
             })?;
         object.insert("compileBlockerAttribution".to_string(), attr_value);
     }
+    // bd-1n0np.6.4 attached knowledge gaps to the report, but only the
+    // standard and full profiles serialize the report; this hand-built
+    // projection, which is the default for `--json`, never carried them.
+    // Like dirtyFileOwnership, the key appears only when there is something
+    // to report, so briefs without repeated misses keep their shape. Gaps
+    // arrive sorted by miss count, so the cap keeps the most-missed.
+    if !report.knowledge_gaps.is_empty()
+        && let Some(object) = summary.as_object_mut()
+    {
+        object.insert(
+            "knowledgeGaps".to_string(),
+            swarm_brief_summary_array(&report.knowledge_gaps, 5, "knowledgeGaps")?,
+        );
+    }
     Ok(summary)
 }
 
@@ -71763,261 +73220,6 @@ fn render_economy_prune_plan_human(report: &crate::core::economy::EconomyPrunePl
 // EE-040: Read-only Invocation Normalization and Did-You-Mean Errors
 // ============================================================================
 
-/// Canonical command names for did-you-mean suggestions.
-const COMMAND_NAMES: &[&str] = &[
-    "agent",
-    "agent-docs",
-    "analyze",
-    "artifact",
-    "audit",
-    "backup",
-    "bootstrap",
-    "capabilities",
-    "cache",
-    "causal",
-    "certificate",
-    "check",
-    "claim",
-    "config",
-    "coordination",
-    "context",
-    "curate",
-    "daemon",
-    "diag",
-    "doctor",
-    "demo",
-    "economy",
-    "eval",
-    "export",
-    "focus",
-    "graph",
-    "handoff",
-    "health",
-    "help",
-    "init",
-    "import",
-    "index",
-    "install",
-    "introspect",
-    "lab",
-    "learn",
-    "lens",
-    "maintenance",
-    "memory",
-    "migrate",
-    "mesh",
-    "mcp",
-    "model",
-    "outcome",
-    "outcome-quarantine",
-    "orient",
-    "pack",
-    "perf",
-    "plan",
-    "playbook",
-    "preflight",
-    "proof",
-    "proximity",
-    "profile",
-    "procedure",
-    "recorder",
-    "reflect",
-    "remember",
-    "resume",
-    "rehearse",
-    "review",
-    "rule",
-    "schema",
-    "search",
-    "share",
-    "situation",
-    "status",
-    "support",
-    "swarm",
-    "timeline",
-    "tripwire",
-    "update",
-    "verification",
-    "verify",
-    "version",
-    "workspace",
-    "why",
-];
-
-/// Subcommand names for nested commands.
-const AGENT_SUBCOMMANDS: &[&str] = &["detect", "status", "sources", "scan"];
-const ANALYZE_SUBCOMMANDS: &[&str] = &["science-status", "drift", "clustering"];
-const ARTIFACT_SUBCOMMANDS: &[&str] = &["register", "inspect", "list"];
-const AUDIT_SUBCOMMANDS: &[&str] = &["timeline", "show", "diff", "verify"];
-const BACKUP_SUBCOMMANDS: &[&str] = &["create", "list", "inspect", "restore", "verify"];
-const BOOTSTRAP_SUBCOMMANDS: &[&str] = &["docs", "apply"];
-const CACHE_SUBCOMMANDS: &[&str] = &["hotset-manifest", "prewarm"];
-const CAUSAL_SUBCOMMANDS: &[&str] = &["trace", "compare", "estimate", "promote-plan"];
-const CERTIFICATE_SUBCOMMANDS: &[&str] = &["list", "show", "verify"];
-const CLAIM_SUBCOMMANDS: &[&str] = &["list", "show", "verify"];
-const CONFIG_SUBCOMMANDS: &[&str] = &["show", "get", "set"];
-const COORDINATION_SUBCOMMANDS: &[&str] = &["evidence"];
-const COORDINATION_EVIDENCE_SUBCOMMANDS: &[&str] = &["ingest"];
-const CURATE_SUBCOMMANDS: &[&str] = &[
-    "candidates",
-    "show",
-    "validate",
-    "apply",
-    "accept",
-    "reject",
-    "snooze",
-    "merge",
-    "disposition",
-    "retire",
-    "tombstone",
-    "untombstone",
-    "propose-derived",
-];
-const DEMO_SUBCOMMANDS: &[&str] = &["list", "run", "verify"];
-const DIAG_SUBCOMMANDS: &[&str] = &[
-    "advisory-lock",
-    "causal-edge",
-    "claims",
-    "curation-candidate",
-    "database-skew",
-    "dependencies",
-    "graph",
-    "graph-snapshot",
-    "integrity",
-    "memory-validity",
-    "model-registry",
-    "pack-latest",
-    "pack-record",
-    "quarantine",
-    "search",
-    "streams",
-    "tripwire",
-    "write-owner",
-    "write-spool",
-];
-const ECONOMY_SUBCOMMANDS: &[&str] = &["report", "score", "simulate", "prune-plan"];
-const EVAL_SUBCOMMANDS: &[&str] = &["run", "list"];
-const FOCUS_SUBCOMMANDS: &[&str] = &["show", "set", "add", "remove", "clear", "explain"];
-const GRAPH_SUBCOMMANDS: &[&str] = &[
-    "pagerank",
-    "betweenness",
-    "hits",
-    "louvain",
-    "communities",
-    "k-core",
-    "articulation",
-    "path",
-    "explain-link",
-    "export",
-    "centrality-refresh",
-    "feature-enrichment",
-    "neighborhood",
-];
-const HANDOFF_SUBCOMMANDS: &[&str] = &[
-    "completion-audit",
-    "preview",
-    "create",
-    "inspect",
-    "resume",
-    "rotate-key",
-];
-const IMPORT_SUBCOMMANDS: &[&str] = &["cass", "jsonl", "eidetic-legacy"];
-const INDEX_SUBCOMMANDS: &[&str] = &[
-    "rebuild",
-    "reembed",
-    "status",
-    "vacuum",
-    "backfill-tags",
-    "backfill-anchors",
-];
-const INSTALL_SUBCOMMANDS: &[&str] = &["check", "plan"];
-const LAB_SUBCOMMANDS: &[&str] = &["capture", "replay", "counterfactual"];
-const LEARN_SUBCOMMANDS: &[&str] = &[
-    "agenda",
-    "uncertainty",
-    "cluster",
-    "experiment",
-    "observe",
-    "close",
-    "summary",
-];
-const LEARN_EXPERIMENT_SUBCOMMANDS: &[&str] = &["propose", "run"];
-const LENS_SUBCOMMANDS: &[&str] = &["list", "explain"];
-const MAINTENANCE_SUBCOMMANDS: &[&str] = &[
-    "run",
-    "graph-snapshot-prune",
-    "graph-witnesses-prune",
-    "status",
-];
-// Mirrors every `MemoryCommand` variant so did-you-mean can guide a typo to
-// any real subcommand. `link` in particular was missing, which made
-// `ee memory link list <id>` doubly opaque: the word `list` was swallowed as
-// a positional MEMORY_ID and did-you-mean had nothing to suggest.
-const MEMORY_SUBCOMMANDS: &[&str] = &[
-    "anchors",
-    "expire",
-    "drift",
-    "level",
-    "link",
-    "list",
-    "show",
-    "history",
-    "revise",
-    "reveal",
-    "tags",
-    "promote-global",
-    "demote-global",
-    "outcome-global",
-];
-const MIGRATE_SUBCOMMANDS: &[&str] = &["status", "run"];
-const MESH_SUBCOMMANDS: &[&str] = &[
-    "init", "peers", "peer", "status", "export", "import", "sync",
-];
-const MESH_PEER_SUBCOMMANDS: &[&str] =
-    &["add", "list", "show", "rotate", "revoke", "unknown-attempt"];
-const MCP_SUBCOMMANDS: &[&str] = &["manifest", "serve-stdio", "validate"];
-const MODEL_SUBCOMMANDS: &[&str] = &["status", "list"];
-const OUTCOME_SUBCOMMANDS: &[&str] = &["trace", "harvest"];
-const OUTCOME_QUARANTINE_SUBCOMMANDS: &[&str] = &["list", "release"];
-const PERF_SUBCOMMANDS: &[&str] = &["compare", "budget"];
-const PERF_BUDGET_SUBCOMMANDS: &[&str] = &["check"];
-const PLAN_SUBCOMMANDS: &[&str] = &["goal", "recipe", "explain"];
-const PLAN_RECIPE_SUBCOMMANDS: &[&str] = &["list", "save", "show"];
-const PLAYBOOK_SUBCOMMANDS: &[&str] = &["extract", "list", "export", "import"];
-const PREFLIGHT_SUBCOMMANDS: &[&str] = &["run", "show", "close", "check", "guard"];
-const PROOF_SUBCOMMANDS: &[&str] = &["admit", "status"];
-const PROFILE_SUBCOMMANDS: &[&str] = &["config"];
-const PROFILE_CONFIG_SUBCOMMANDS: &[&str] = &["plan", "apply"];
-const PROCEDURE_SUBCOMMANDS: &[&str] = &[
-    "propose", "show", "list", "export", "promote", "verify", "drift",
-];
-const RECORDER_SUBCOMMANDS: &[&str] = &["start", "event", "finish", "tail", "import"];
-const REFLECT_SUBCOMMANDS: &[&str] = &["propose", "ingest", "request-ledger"];
-const REFLECT_REQUEST_LEDGER_SUBCOMMANDS: &[&str] = &["diagnostics"];
-const REHEARSE_SUBCOMMANDS: &[&str] = &["plan", "run", "inspect", "promote-plan"];
-const REVIEW_SUBCOMMANDS: &[&str] = &["session"];
-const RULE_SUBCOMMANDS: &[&str] = &["add", "list", "show", "mark", "protect", "update"];
-const SCHEMA_SUBCOMMANDS: &[&str] = &["list", "export"];
-const SHARE_SUBCOMMANDS: &[&str] = &["preview"];
-const SITUATION_SUBCOMMANDS: &[&str] = &["classify", "compare", "link", "show", "explain"];
-const SUPPORT_SUBCOMMANDS: &[&str] = &["bundle", "inspect"];
-const SESSION_BUDGET_SUBCOMMANDS: &[&str] = &["plan"];
-const SWARM_SUBCOMMANDS: &[&str] = &["brief", "next-action", "repair-plan", "work-packet"];
-const TASK_FRAME_SUBCOMMANDS: &[&str] = &["create", "show", "update", "close", "subgoal"];
-const TASK_FRAME_SUBGOAL_SUBCOMMANDS: &[&str] = &["add"];
-const TRIPWIRE_SUBCOMMANDS: &[&str] = &["list", "check"];
-const VERIFICATION_SUBCOMMANDS: &[&str] = &[
-    "ingest",
-    "record",
-    "proofs",
-    "broker",
-    "rch",
-    "closeout",
-    "closure-guidance",
-];
-const VERIFICATION_RCH_SUBCOMMANDS: &[&str] = &["ingest", "blockers", "runs"];
-const WORKSPACE_SUBCOMMANDS: &[&str] = &["resolve", "list", "alias", "rebind", "hygiene"];
-
 /// Read-only normalized representation of a CLI invocation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NormalizedInvocation {
@@ -72443,11 +73645,13 @@ impl NormalizedInvocation {
                     ModelCommand::Fetch(_) => "model fetch".to_string(),
                 },
                 Command::Outcome(args) => match &args.command {
+                    Some(OutcomeCommand::Calibration(_)) => "outcome calibration".to_string(),
                     Some(OutcomeCommand::Harvest(harvest)) if harvest.apply => {
                         "outcome harvest --apply".to_string()
                     }
                     Some(OutcomeCommand::Harvest(_)) => "outcome harvest".to_string(),
-                    Some(OutcomeCommand::Trace(_)) | None => "outcome".to_string(),
+                    Some(OutcomeCommand::Trace(_)) => "outcome trace".to_string(),
+                    None => "outcome".to_string(),
                 },
                 Command::Orient(_) => "orient".to_string(),
                 Command::OutcomeQuarantine(command) => match command {
@@ -72542,6 +73746,12 @@ impl NormalizedInvocation {
                     RecorderCommand::Events(ev) => match ev {
                         RecorderEventsCommand::List(_) => "recorder events list".to_string(),
                     },
+                    RecorderCommand::Link(RecorderLinkCommand::Add(_)) => {
+                        "recorder link add".to_string()
+                    }
+                    RecorderCommand::Links(RecorderLinksCommand::List(_)) => {
+                        "recorder links list".to_string()
+                    }
                 },
                 Command::Rationale(rat) => match rat {
                     RationaleCommand::Attach(_) => "rationale attach".to_string(),
@@ -72889,17 +74099,28 @@ fn levenshtein_distance(a: &str, b: &str) -> usize {
 }
 
 /// Suggest similar commands for a typo.
+///
+/// Candidates are the visible subcommands of `parent_command` (the top level
+/// when `None`), read from the parser itself. Hand-kept name tables used to
+/// stand in for it and drifted: by 2026-11-28 they lacked 36 top-level
+/// commands and children of 27 groups.
 #[must_use]
 pub fn did_you_mean(input: &str, parent_command: Option<&str>) -> Option<String> {
-    let candidates = parent_command
-        .and_then(subcommands_for_path)
-        .unwrap_or(COMMAND_NAMES);
+    let root = Cli::command();
+    let parent = match parent_command {
+        Some(path) => cli_subcommand_at(&root, path)?,
+        None => &root,
+    };
 
     let input_lower = input.to_lowercase();
     let threshold = (input.len() / 2).clamp(2, 3);
 
     let mut best: Option<(&str, usize)> = None;
-    for &candidate in candidates {
+    for candidate in parent
+        .get_subcommands()
+        .filter(|command| !command.is_hide_set())
+        .map(clap::Command::get_name)
+    {
         let distance = levenshtein_distance(&input_lower, candidate);
         if distance <= threshold {
             match best {
@@ -72915,80 +74136,28 @@ pub fn did_you_mean(input: &str, parent_command: Option<&str>) -> Option<String>
     best.map(|(name, _)| name.to_string())
 }
 
-fn subcommands_for_path(command_path: &str) -> Option<&'static [&'static str]> {
-    match command_path {
-        "agent" => Some(AGENT_SUBCOMMANDS),
-        "analyze" => Some(ANALYZE_SUBCOMMANDS),
-        "artifact" => Some(ARTIFACT_SUBCOMMANDS),
-        "audit" => Some(AUDIT_SUBCOMMANDS),
-        "backup" => Some(BACKUP_SUBCOMMANDS),
-        "bootstrap" => Some(BOOTSTRAP_SUBCOMMANDS),
-        "cache" => Some(CACHE_SUBCOMMANDS),
-        "causal" => Some(CAUSAL_SUBCOMMANDS),
-        "certificate" => Some(CERTIFICATE_SUBCOMMANDS),
-        "claim" => Some(CLAIM_SUBCOMMANDS),
-        "config" => Some(CONFIG_SUBCOMMANDS),
-        "coordination" => Some(COORDINATION_SUBCOMMANDS),
-        "coordination evidence" => Some(COORDINATION_EVIDENCE_SUBCOMMANDS),
-        "curate" => Some(CURATE_SUBCOMMANDS),
-        "demo" => Some(DEMO_SUBCOMMANDS),
-        "diag" => Some(DIAG_SUBCOMMANDS),
-        "economy" => Some(ECONOMY_SUBCOMMANDS),
-        "eval" => Some(EVAL_SUBCOMMANDS),
-        "focus" => Some(FOCUS_SUBCOMMANDS),
-        "graph" => Some(GRAPH_SUBCOMMANDS),
-        "handoff" => Some(HANDOFF_SUBCOMMANDS),
-        "import" => Some(IMPORT_SUBCOMMANDS),
-        "index" => Some(INDEX_SUBCOMMANDS),
-        "install" => Some(INSTALL_SUBCOMMANDS),
-        "lab" => Some(LAB_SUBCOMMANDS),
-        "learn" => Some(LEARN_SUBCOMMANDS),
-        "learn experiment" => Some(LEARN_EXPERIMENT_SUBCOMMANDS),
-        "lens" => Some(LENS_SUBCOMMANDS),
-        "maintenance" => Some(MAINTENANCE_SUBCOMMANDS),
-        "memory" => Some(MEMORY_SUBCOMMANDS),
-        "migrate" => Some(MIGRATE_SUBCOMMANDS),
-        "mesh" => Some(MESH_SUBCOMMANDS),
-        "mesh peer" => Some(MESH_PEER_SUBCOMMANDS),
-        "mcp" => Some(MCP_SUBCOMMANDS),
-        "model" => Some(MODEL_SUBCOMMANDS),
-        "outcome" => Some(OUTCOME_SUBCOMMANDS),
-        "outcome-quarantine" => Some(OUTCOME_QUARANTINE_SUBCOMMANDS),
-        "perf" => Some(PERF_SUBCOMMANDS),
-        "perf budget" => Some(PERF_BUDGET_SUBCOMMANDS),
-        "plan" => Some(PLAN_SUBCOMMANDS),
-        "plan recipe" => Some(PLAN_RECIPE_SUBCOMMANDS),
-        "playbook" => Some(PLAYBOOK_SUBCOMMANDS),
-        "preflight" => Some(PREFLIGHT_SUBCOMMANDS),
-        "proof" => Some(PROOF_SUBCOMMANDS),
-        "profile" => Some(PROFILE_SUBCOMMANDS),
-        "profile config" => Some(PROFILE_CONFIG_SUBCOMMANDS),
-        "procedure" => Some(PROCEDURE_SUBCOMMANDS),
-        "recorder" => Some(RECORDER_SUBCOMMANDS),
-        "reflect" => Some(REFLECT_SUBCOMMANDS),
-        "reflect request-ledger" => Some(REFLECT_REQUEST_LEDGER_SUBCOMMANDS),
-        "rehearse" => Some(REHEARSE_SUBCOMMANDS),
-        "review" => Some(REVIEW_SUBCOMMANDS),
-        "rule" => Some(RULE_SUBCOMMANDS),
-        "schema" => Some(SCHEMA_SUBCOMMANDS),
-        "session-budget" => Some(SESSION_BUDGET_SUBCOMMANDS),
-        "share" => Some(SHARE_SUBCOMMANDS),
-        "situation" => Some(SITUATION_SUBCOMMANDS),
-        "support" => Some(SUPPORT_SUBCOMMANDS),
-        "swarm" => Some(SWARM_SUBCOMMANDS),
-        "task-frame" => Some(TASK_FRAME_SUBCOMMANDS),
-        "task-frame subgoal" => Some(TASK_FRAME_SUBGOAL_SUBCOMMANDS),
-        "tripwire" => Some(TRIPWIRE_SUBCOMMANDS),
-        "verification" | "verify" => Some(VERIFICATION_SUBCOMMANDS),
-        "verification rch" | "verify rch" => Some(VERIFICATION_RCH_SUBCOMMANDS),
-        "workspace" => Some(WORKSPACE_SUBCOMMANDS),
-        _ => None,
-    }
+/// Resolve a space-separated command path such as `"plan recipe"` in the
+/// parser's tree. Aliases and hidden commands resolve too.
+fn cli_subcommand_at<'a>(root: &'a clap::Command, command_path: &str) -> Option<&'a clap::Command> {
+    command_path
+        .split(' ')
+        .try_fold(root, |command, segment| command.find_subcommand(segment))
 }
 
 /// Extract a likely invalid subcommand from args for suggestion lookup.
+///
+/// Walks the parser's own tree, so a valid command is never reported as the
+/// invalid token. The returned parent is the canonical command path.
 fn extract_invalid_subcommand(args: &[OsString]) -> Option<(String, Option<String>)> {
+    extract_invalid_subcommand_in(&Cli::command(), args)
+}
+
+fn extract_invalid_subcommand_in(
+    root: &clap::Command,
+    args: &[OsString],
+) -> Option<(String, Option<String>)> {
     let args_str: Vec<&str> = args.iter().filter_map(|s| s.to_str()).collect();
+    let mut command = root;
     let mut parent_path: Option<String> = None;
     let mut skip_next_format_value = false;
 
@@ -73007,29 +74176,23 @@ fn extract_invalid_subcommand(args: &[OsString]) -> Option<(String, Option<Strin
         if arg.starts_with("--format=") || arg.starts_with('-') {
             continue;
         }
-
-        if let Some(parent) = parent_path.as_deref() {
-            if let Some(subcommands) = subcommands_for_path(parent) {
-                if !subcommands.contains(&arg) {
-                    return Some((arg.to_string(), Some(parent.to_string())));
-                }
-
-                let nested_path = format!("{parent} {arg}");
-                if subcommands_for_path(&nested_path).is_some() {
-                    parent_path = Some(nested_path);
-                    continue;
-                }
+        if !command.has_subcommands() {
+            break;
+        }
+        let Some(subcommand) = command.find_subcommand(arg) else {
+            // A group that also takes a positional (`ee outcome <target>`)
+            // may be reading a value here rather than a mistyped subcommand.
+            if parent_path.is_some() && command.get_positionals().next().is_some() {
                 break;
             }
-        } else if COMMAND_NAMES.contains(&arg) {
-            if subcommands_for_path(arg).is_some() {
-                parent_path = Some(arg.to_string());
-                continue;
-            }
-            break;
-        } else {
-            return Some((arg.to_string(), None));
-        }
+            return Some((arg.to_string(), parent_path));
+        };
+        let name = subcommand.get_name();
+        parent_path = Some(match parent_path {
+            Some(parent) => format!("{parent} {name}"),
+            None => name.to_owned(),
+        });
+        command = subcommand;
     }
     None
 }
@@ -73060,8 +74223,14 @@ fn enhance_error_with_suggestion(error: &clap::Error, args: &[OsString]) -> Opti
 
     let (invalid, parent) = extract_invalid_subcommand(args)?;
     let suggestion = did_you_mean(&invalid, parent.as_deref())?;
+    // write_parse_error turns this text into the repair `ee <command>`, so a
+    // nested suggestion must carry its parent path.
+    let command = match parent {
+        Some(parent) => format!("{parent} {suggestion}"),
+        None => suggestion,
+    };
 
-    Some(format!("did you mean `{suggestion}`?"))
+    Some(format!("did you mean `{command}`?"))
 }
 
 /// Detect unknown long-form flags that are near-misses for a known global
@@ -73257,6 +74426,7 @@ impl InvocationHints {
         let mut hints = Self::default();
         let args_str: Vec<&str> = args.iter().filter_map(|s| s.to_str()).collect();
 
+        let root = Cli::command();
         let mut seen_command = false;
 
         for arg in &args_str {
@@ -73288,7 +74458,7 @@ impl InvocationHints {
                 }
             }
 
-            if !arg.starts_with('-') && COMMAND_NAMES.contains(arg) {
+            if !seen_command && !arg.starts_with('-') && root.find_subcommand(arg).is_some() {
                 seen_command = true;
                 hints.detected_command = Some((*arg).to_string());
             }
@@ -75032,6 +76202,7 @@ mod tests {
             relevance_floor: None,
             redaction_level: RedactionLevel::Minimal,
             memory_scope: MemoryScope::Workspace,
+            no_global: false,
             strict_scope: true,
             ppr_weight: None,
             changed_symbols: Vec::new(),
@@ -75405,6 +76576,7 @@ mod tests {
             curation_candidate_status: "sentinel-curation-candidate-status".to_owned(),
             curation_candidate_degradations: Vec::new(),
             near_duplicates: Vec::new(),
+            write_immune_hold: None,
         };
 
         let rendered = report.json_output();
@@ -75603,6 +76775,7 @@ mod tests {
                 source: format!("dupsource {nasty}"),
                 next_actions: vec![format!("action {nasty}")],
             }],
+            write_immune_hold: None,
         };
 
         let rendered = report.json_output();
@@ -75720,6 +76893,7 @@ mod tests {
             curation_candidate_status: "not_requested".to_owned(),
             curation_candidate_degradations: Vec::new(),
             near_duplicates: Vec::new(),
+            write_immune_hold: None,
         };
 
         let rendered = report.json_output();
@@ -75860,6 +77034,7 @@ mod tests {
                     "link_or_keep_both".to_owned(),
                 ],
             }],
+            write_immune_hold: None,
         };
 
         let human = report.human_output();
@@ -76626,6 +77801,96 @@ mod tests {
     }
 
     #[test]
+    fn recorder_link_add_dry_run_uses_dispatcher_without_creating_a_store() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = temp.path().to_string_lossy().into_owned();
+        let (exit, stdout, stderr) = invoke(&[
+            "ee",
+            "--workspace",
+            &workspace,
+            "recorder",
+            "link",
+            "add",
+            "run_fixture",
+            "--type",
+            "context_pack",
+            "--artifact-id",
+            "pack_fixture",
+            "--dry-run",
+            "--json",
+        ]);
+        ensure_equal(
+            &exit,
+            &ProcessExitCode::Success,
+            "recorder link preview exit",
+        )?;
+        ensure(
+            stderr.is_empty(),
+            "recorder link preview stderr stays empty",
+        )?;
+        let value: serde_json::Value =
+            serde_json::from_str(&stdout).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &value["schema"],
+            &serde_json::json!(crate::models::RESPONSE_SCHEMA_V2),
+            "recorder link preview response schema",
+        )?;
+        ensure_equal(
+            &value["data"]["schema"],
+            &serde_json::json!(crate::models::RECORDER_LINKS_SCHEMA_V2),
+            "recorder link preview data schema",
+        )?;
+        ensure_equal(
+            &value["data"]["dryRun"],
+            &serde_json::json!(true),
+            "preview mode",
+        )?;
+        ensure_equal(
+            &value["data"]["replayed"],
+            &serde_json::json!(false),
+            "preview is not a replay",
+        )?;
+        ensure(
+            !temp.path().join(".ee").exists(),
+            "recorder link dry-run must not initialize a database or writer-fence directory",
+        )
+    }
+
+    #[test]
+    fn recorder_finish_rejects_active_and_imported_status_in_dry_run() -> TestResult {
+        for status in ["active", "imported"] {
+            let (exit, stdout, stderr) = invoke(&[
+                "ee",
+                "--json",
+                "recorder",
+                "finish",
+                "run_finish_validation",
+                "--status",
+                status,
+                "--dry-run",
+            ]);
+            ensure_equal(&exit, &ProcessExitCode::Usage, "invalid finish status exit")?;
+            ensure(
+                stderr.is_empty(),
+                "finish status error keeps JSON on stdout",
+            )?;
+            let value: serde_json::Value =
+                serde_json::from_str(&stdout).map_err(|error| error.to_string())?;
+            ensure_equal(
+                &value["schema"],
+                &serde_json::json!("ee.error.v2"),
+                "finish status error schema",
+            )?;
+            ensure_contains(
+                value["error"]["message"].as_str().unwrap_or_default(),
+                "Invalid recorder finish status",
+                "finish rejects non-live terminal states before dry-run planning",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recorder_events_list_json_uses_response_envelope() -> TestResult {
         let workspace = init_cli_workspace("recorder-events-envelope")?;
         let (exit, stdout, stderr) = invoke(&[
@@ -77019,6 +78284,52 @@ mod tests {
             "stderr output exceeded",
             "oversized stderr error",
         )
+    }
+
+    #[test]
+    fn memory_anchor_revalidation_requires_paths_and_excludes_symbols() -> TestResult {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let base = ["ee", "memory", "anchors", "mem_00000000000000000000000041"];
+        let parse = |extra: &[&str]| Cli::try_parse_from(base.iter().chain(extra).copied());
+        let cli = parse(&[
+            "--path",
+            "src/db.rs",
+            "--path",
+            "src/lib.rs",
+            "--revalidate-at",
+            commit,
+            "--dry-run",
+            "--actor",
+            "reviewer",
+        ])
+        .map_err(|error| error.to_string())?;
+        let Some(super::Command::Memory(super::MemoryCommand::Anchors(args))) = cli.command else {
+            return Err("expected memory anchors".to_owned());
+        };
+        assert_eq!(args.path, ["src/db.rs", "src/lib.rs"]);
+        assert_eq!(args.revalidate_at.as_deref(), Some(commit));
+        assert!(args.dry_run);
+        assert_eq!(args.actor.as_deref(), Some("reviewer"));
+        assert_eq!(
+            parse(&["--revalidate-at", commit])
+                .expect_err("path required")
+                .kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+        );
+        assert_eq!(
+            parse(&[
+                "--path",
+                "src/db.rs",
+                "--symbol",
+                "open",
+                "--revalidate-at",
+                commit,
+            ])
+            .expect_err("symbols cannot be revalidated")
+            .kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+        );
+        Ok(())
     }
 
     #[test]
@@ -83870,19 +85181,26 @@ mod tests {
                 &serde_json::json!(if cold { 0.0 } else { 2.5 }),
                 "stored affinity weight",
             )?;
-            ensure_equal(
-                &suggestions[0]["signals"]["ppr"],
-                &serde_json::json!(0.0),
-                "local PPR disabled in suggest-links while upstream fnx PPR is unavailable",
+            // bd-reality-core-convergence-1azkt.82: fnx PPR walks m0 -> m2 -> m1
+            // over the two `related` links, so the pair carries a PPR signal.
+            // The .15 stand-down pinned exactly 0.0 here.
+            ensure(
+                suggestions[0]["signals"]["ppr"]
+                    .as_f64()
+                    .is_some_and(|ppr| ppr.is_finite() && ppr > 0.0),
+                format!(
+                    "fnx PPR supplies the pair's ppr signal: {}",
+                    suggestions[0]["signals"]
+                ),
             )?;
             let degraded = response["degraded"]
                 .as_array()
                 .ok_or("missing degraded array")?;
             ensure(
-                degraded
-                    .iter()
-                    .any(|entry| entry["code"] == "graph_ppr_upstream_unavailable"),
-                "suggest-links reports graph_ppr_upstream_unavailable in degraded",
+                !degraded.iter().any(|entry| {
+                    entry["code"] == crate::models::degradation::GRAPH_SUGGEST_LINKS_PPR_FAILED_CODE
+                }),
+                format!("suggest-links PPR ran without a degradation: {degraded:?}"),
             )?;
             ensure_equal(
                 &degraded
@@ -84509,6 +85827,49 @@ mod tests {
             }
             other => Err(format!("expected graph k-core command, got {other:?}")),
         }
+    }
+
+    /// bd-reality-core-convergence-1azkt.82: a declined Louvain response says
+    /// so in `status` and `degraded`, and the envelope lifts the code to its
+    /// top-level `degraded`.
+    #[cfg(feature = "graph")]
+    #[test]
+    fn graph_louvain_decline_is_reported_in_status_and_degraded() -> TestResult {
+        let mut data = serde_json::json!({
+            "command": "graph louvain",
+            "status": "computed",
+            "communityCount": 2,
+        });
+        super::mark_graph_louvain_declined(&mut data);
+
+        ensure_equal(&data["status"], &serde_json::json!("declined"), "status")?;
+        ensure_equal(&data["communityCount"], &serde_json::json!(2), "data kept")?;
+        let lifted = super::top_level_degraded_from_data(&data);
+        let entries = lifted
+            .as_array()
+            .ok_or("top-level degraded must be an array")?;
+        ensure_equal(&entries.len(), &1, "one degraded entry")?;
+        ensure_equal(
+            &entries[0]["code"],
+            &serde_json::json!(crate::models::degradation::GRAPH_LOUVAIN_DECLINED_CODE),
+            "code",
+        )?;
+        ensure_equal(
+            &entries[0]["severity"],
+            &serde_json::json!("medium"),
+            "severity",
+        )?;
+        ensure_equal(
+            &entries[0]["repair"],
+            &serde_json::json!(super::GRAPH_LOUVAIN_DECLINED_REPAIR),
+            "repair",
+        )?;
+        ensure(
+            entries[0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Louvain") && message.contains("declined")),
+            "message names the decline",
+        )
     }
 
     #[test]
@@ -85803,6 +87164,93 @@ mod tests {
             ))),
             "maintenance wal-checkpoint command",
         )
+    }
+
+    #[test]
+    fn freshness_sweep_cursor_is_available_through_both_maintenance_commands() -> TestResult {
+        let cursor = crate::testing::mem("freshness_cursor");
+        for arguments in [
+            vec![
+                "ee",
+                "job",
+                "run",
+                "freshness_sweep",
+                "--after-memory",
+                cursor.as_str(),
+                "--dry-run",
+            ],
+            vec![
+                "ee",
+                "maintenance",
+                "run",
+                "--job",
+                "freshness_sweep",
+                "--after-memory",
+                cursor.as_str(),
+                "--dry-run",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(arguments).map_err(|error| error.to_string())?;
+            let (kind, after, dry_run) = match parsed.command {
+                Some(Command::Job(JobCommand::Run(args))) => {
+                    (args.kind, args.after_memory, args.dry_run)
+                }
+                Some(Command::Maintenance(MaintenanceCommand::Run(args))) => {
+                    (args.job, args.after_memory, args.dry_run)
+                }
+                _ => return Err("expected a maintenance command".to_owned()),
+            };
+            ensure_equal(&kind, &JobType::FreshnessSweep, "freshness handler")?;
+            ensure_equal(
+                &after,
+                &Some(cursor.clone()),
+                "resume cursor survives parsing",
+            )?;
+            ensure(dry_run, "preview survives parsing")?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_freshness_cursor_is_rejected_before_creating_maintenance_history() -> TestResult {
+        let valid_cursor = crate::testing::mem("freshness_cursor");
+        for (kind, cursor) in [
+            (JobType::FreshnessSweep, "not-a-memory-id"),
+            (JobType::DecaySweep, valid_cursor.as_str()),
+        ] {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = directory.path().to_string_lossy().into_owned();
+            let cli = Cli::try_parse_from(["ee", "--workspace", &workspace, "--json"])
+                .map_err(|error| error.to_string())?;
+            let mut stdout = Vec::new();
+            let exit = super::run_maintenance_job(
+                &cli,
+                super::MaintenanceJobRunRequest {
+                    command: "job run",
+                    job_type: kind,
+                    database: None,
+                    index_dir: None,
+                    dry_run: false,
+                    include_decay: false,
+                    structural_decay: true,
+                    as_of: None,
+                    time_limit_ms: None,
+                    item_limit: None,
+                    after_memory: Some(cursor),
+                },
+                &mut stdout,
+            );
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::Usage,
+                "invalid resume fails admission",
+            )?;
+            ensure(
+                !directory.path().join(".ee").exists(),
+                "invalid cursor must not create locks, a store, or history",
+            )?;
+        }
+        Ok(())
     }
 
     /// A store's job history takes rows from runs in other workspaces
@@ -93389,6 +94837,31 @@ mod tests {
             &degraded[0]["repairCommand"],
             &serde_json::json!("ee hook claude-code --install --workspace . --json"),
             "degraded repairCommand",
+        )?;
+        ensure_equal(
+            &degraded[0]["details"]["event"],
+            &serde_json::json!("PreToolUse"),
+            "duplicate event",
+        )?;
+        ensure_equal(
+            &degraded[0]["details"]["hookCounts"],
+            &serde_json::json!({
+                "managedCount": 1,
+                "legacyUnmanagedCount": 1,
+                "eeHookCount": 2,
+                "duplicateCount": 1,
+            }),
+            "structured duplicate command counts",
+        )?;
+        ensure_equal(
+            &response["data"]["installAudit"]["duplicateEventCount"],
+            &serde_json::json!(1),
+            "duplicate event count",
+        )?;
+        ensure_equal(
+            &response["data"]["installAudit"]["duplicateHookCount"],
+            &serde_json::json!(1),
+            "extra duplicate command count",
         )
     }
 
@@ -96742,6 +98215,61 @@ mod tests {
     }
 
     #[test]
+    fn swarm_brief_summary_carries_knowledge_gaps_only_when_present() -> TestResult {
+        let mut report = crate::core::swarm_brief::SwarmBriefReport::empty(Path::new("."));
+        let render = |report: &crate::core::swarm_brief::SwarmBriefReport| -> Result<serde_json::Value, String> {
+            let rendered = super::render_swarm_brief_json(report, output::FieldProfile::Summary)
+                .map_err(|error| error.message())?;
+            serde_json::from_str::<serde_json::Value>(&rendered).map_err(|error| error.to_string())
+        };
+
+        let empty = render(&report)?;
+        ensure(
+            empty["data"].get("knowledgeGaps").is_none(),
+            "summary omits knowledgeGaps when there are none, keeping its shape",
+        )?;
+
+        report.knowledge_gaps = (0..7_u32)
+            .map(|index| crate::core::swarm_brief::SwarmBriefKnowledgeGap {
+                query_hash: format!("hash{index}"),
+                miss_count: 9 - index,
+                reasons: vec!["no_relevant_results".to_string()],
+            })
+            .collect();
+        let value = render(&report)?;
+        let gaps = value["data"]["knowledgeGaps"]
+            .as_array()
+            .ok_or_else(|| format!("summary must carry a knowledgeGaps array: {value}"))?;
+        ensure_equal(&gaps.len(), &5, "summary caps knowledgeGaps at five")?;
+        ensure_equal(
+            &gaps[0],
+            &serde_json::json!({
+                "queryHash": "hash0",
+                "missCount": 9,
+                "reasons": ["no_relevant_results"],
+            }),
+            "summary keeps the most-missed gap first, in the schema's camelCase",
+        )?;
+
+        // An explicit `--fields summary` re-projects through the preset list,
+        // which must name the key or it strips what the renderer emitted.
+        let rendered = super::render_swarm_brief_json(&report, output::FieldProfile::Summary)
+            .map_err(|error| error.message())?;
+        let selected = output::apply_field_selector_to_json(
+            &rendered,
+            &output::FieldSelector::parse("summary"),
+        )
+        .map_err(|error| error.message())?;
+        let selected: serde_json::Value =
+            serde_json::from_str(&selected).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &selected["data"]["knowledgeGaps"].as_array().map(Vec::len),
+            &Some(5),
+            "explicit --fields summary keeps knowledgeGaps",
+        )
+    }
+
+    #[test]
     fn db_status_degraded_entries_are_aggregated() -> TestResult {
         let report = super::DbStatusReport {
             database_path: ".ee/ee.db".to_string(),
@@ -97544,6 +99072,134 @@ mod tests {
         Ok(())
     }
 
+    // `ee pack` built its ContextArgs with an empty changed-symbol list, so the
+    // canonical surface could not reach the boost that docs/agent-ux/symbol-graph.md
+    // documents on it. The memory below carries no file-span provenance, so a
+    // pack that reaches the boost reports symbol_index_stale, and one that does
+    // not reach it cannot.
+    #[test]
+    fn pack_changed_symbol_flags_reach_the_context_boost() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let initialized = crate::core::init::init_workspace(&crate::core::init::InitOptions {
+            workspace_path: workspace.clone(),
+            dry_run: false,
+            repair_plan: false,
+            force: false,
+            allow_symlink: false,
+            skip_boilerplate: true,
+        });
+        ensure(
+            !matches!(initialized.status, crate::core::init::InitStatus::Failed),
+            format!("initialize symbol fixture: {:?}", initialized.action_errors),
+        )?;
+        let database = workspace.join(".ee/ee.db");
+        let connection =
+            crate::db::DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let workspace_id = connection
+            .get_workspace_by_path(&workspace.to_string_lossy())
+            .map_err(|error| error.to_string())?
+            .ok_or("initialized symbol fixture workspace missing")?
+            .id;
+        let _embedder = crate::core::index::install_test_hash_workspace_embedder(&workspace_id);
+        let memory_id = crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(0x5e1b01));
+        connection
+            .insert_memory(
+                &memory_id.to_string(),
+                &crate::db::CreateMemoryInput {
+                    workspace_id,
+                    level: "semantic".to_owned(),
+                    kind: "fact".to_owned(),
+                    content: "Emberstone release renders the changed symbol boost.".to_owned(),
+                    workflow_id: None,
+                    confidence: 0.8,
+                    utility: 0.5,
+                    importance: 0.5,
+                    provenance_uri: Some("manual://symbol-cli-fixture".to_owned()),
+                    trust_class: "human_explicit".to_owned(),
+                    trust_subclass: None,
+                    tags: vec!["symbols".to_owned()],
+                    valid_from: None,
+                    valid_to: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let indexed = crate::core::index::rebuild_index(&crate::core::index::IndexRebuildOptions {
+            workspace_path: workspace.clone(),
+            database_path: Some(database),
+            index_dir: None,
+            dry_run: false,
+        })
+        .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &indexed.status,
+            &crate::core::index::IndexRebuildStatus::Success,
+            "symbol fixture index built",
+        )?;
+        let workspace_arg = workspace.to_str().ok_or("UTF-8 fixture workspace")?;
+        let reports_stale_symbols = |command: &str, flags: &[&str]| -> Result<bool, String> {
+            let mut args = vec![
+                "ee",
+                "--json",
+                "--workspace",
+                workspace_arg,
+                command,
+                "emberstone release",
+                "--source-mode",
+                "lexical-only",
+                "--speed",
+                "instant",
+                "--read-only",
+            ];
+            args.extend_from_slice(flags);
+            let (exit, stdout, stderr) = invoke(&args);
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::Success,
+                &format!("{command} {flags:?}: {stdout} {stderr}"),
+            )?;
+            let response: serde_json::Value = serde_json::from_str(&stdout)
+                .map_err(|error| format!("{command} {flags:?}: response must parse: {error}"))?;
+            let degraded = response
+                .pointer("/data/degraded")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| format!("{command} {flags:?}: data.degraded[] missing"))?;
+            Ok(degraded
+                .iter()
+                .any(|entry| entry["code"] == serde_json::json!("symbol_index_stale")))
+        };
+
+        for command in ["pack", "context"] {
+            ensure(
+                reports_stale_symbols(command, &["--changed-symbol", "render_boost"])?,
+                format!("`ee {command} --changed-symbol` must reach the changed-symbol boost"),
+            )?;
+            ensure(
+                !reports_stale_symbols(command, &[])?,
+                format!("`ee {command}` without a selector must not run the boost"),
+            )?;
+        }
+
+        // The --query-file path has no changed-symbol input, so a selector there
+        // is refused rather than dropped.
+        for flags in [
+            &["--changed-symbol", "render_boost"][..],
+            &["--changed-symbols-from-git"][..],
+        ] {
+            let mut args = vec!["ee", "pack", "--query-file", "task.eeq.json"];
+            args.extend_from_slice(flags);
+            ensure(
+                Cli::try_parse_from(args).is_err(),
+                format!("`ee pack --query-file` must refuse {flags:?}"),
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn context_json_rejects_invalid_profile() -> TestResult {
         let (exit, stdout, stderr) = invoke(&["ee", "pack", "test", "--profile", "wide", "--json"]);
@@ -97690,6 +99346,7 @@ mod tests {
                 source_mode: SearchSourceMode::Hybrid,
                 strict_source_mode: false,
                 memory_scope: args.memory_scope,
+                no_global: args.no_global,
                 strict_scope: false,
             };
             let reason = search_via_daemon(&args, &options, None)
@@ -98723,6 +100380,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
         ensure_equal(
@@ -98875,6 +100533,7 @@ mod tests {
                     source_mode,
                     strict_source_mode: false,
                     memory_scope: MemoryScope::Swarm,
+                    no_global: false,
                     strict_scope: false,
                 };
                 let result = super::search_daemon_response_before(
@@ -98984,6 +100643,7 @@ mod tests {
                 source_mode: SearchSourceMode::Hybrid,
                 strict_source_mode: false,
                 memory_scope: MemoryScope::Swarm,
+                no_global: false,
                 strict_scope: false,
             };
             let result = super::search_daemon_response_before(
@@ -99134,6 +100794,7 @@ mod tests {
             source_mode: SearchSourceMode::Hybrid,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
+            no_global: false,
             strict_scope: false,
         };
         let started = std::time::Instant::now();
@@ -101848,6 +103509,885 @@ demos:
     }
 
     #[test]
+    fn cass_import_maintenance_admission_does_not_create_missing_store() -> TestResult {
+        for command in ["job run", "maintenance run"] {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = directory.path().to_string_lossy().into_owned();
+            let cli = Cli::try_parse_from(["ee", "--workspace", &workspace, "--json"])
+                .map_err(|error| error.to_string())?;
+            for dry_run in [true, false] {
+                let mut stdout = Vec::new();
+                let exit = super::run_maintenance_job(
+                    &cli,
+                    super::MaintenanceJobRunRequest {
+                        command,
+                        job_type: crate::steward::JobType::CassImport,
+                        database: None,
+                        index_dir: None,
+                        dry_run,
+                        include_decay: false,
+                        structural_decay: true,
+                        as_of: None,
+                        time_limit_ms: None,
+                        item_limit: None,
+                        after_memory: None,
+                    },
+                    &mut stdout,
+                );
+                ensure_equal(
+                    &exit,
+                    &ProcessExitCode::UnsatisfiedDegradedMode,
+                    "CASS import refuses a missing store before maintenance admission",
+                )?;
+                let response: serde_json::Value =
+                    serde_json::from_slice(&stdout).map_err(|error| error.to_string())?;
+                ensure_equal(&response["success"], &serde_json::json!(false), "failure")?;
+                ensure_equal(
+                    &response["data"]["durableMutation"],
+                    &serde_json::json!(false),
+                    "no mutation on refused admission",
+                )?;
+                ensure_equal(
+                    &response["data"]["history"]["persisted"],
+                    &serde_json::json!(false),
+                    "no history is written for an invalid target",
+                )?;
+                ensure(
+                    !directory.path().join(".ee").exists(),
+                    "neither lock nor history may create .ee before CASS target validation",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remember_daemon_route_requires_explicit_retry_identity() -> TestResult {
+        for argv in [
+            vec!["ee", "remember", "A fact", "--use-daemon"],
+            vec!["ee", "remember", "A fact", "--daemon-socket", "daemon.sock"],
+        ] {
+            let error = Cli::try_parse_from(argv).expect_err("daemon routing dependencies");
+            ensure_equal(
+                &error.kind(),
+                &clap::error::ErrorKind::MissingRequiredArgument,
+                "daemon remember cannot silently omit retry identity or opt-in",
+            )?;
+        }
+        let cli = Cli::try_parse_from([
+            "ee",
+            "remember",
+            "A fact",
+            "--use-daemon",
+            "--idempotency-key",
+            "capture-7",
+            "--daemon-socket",
+            "daemon.sock",
+        ])
+        .map_err(|error| error.to_string())?;
+        let Some(Command::Remember(args)) = cli.command else {
+            return Err("expected Remember command".to_owned());
+        };
+        ensure(args.use_daemon, "daemon route is explicit")?;
+        ensure_equal(
+            &args.idempotency_key.as_deref(),
+            &Some("capture-7"),
+            "retry key",
+        )?;
+        ensure_equal(
+            &args.daemon_socket.as_deref(),
+            &Some(Path::new("daemon.sock")),
+            "selected daemon socket",
+        )?;
+        let local = Cli::try_parse_from(["ee", "remember", "A local fact"])
+            .map_err(|error| error.to_string())?;
+        let Some(Command::Remember(args)) = local.command else {
+            return Err("expected local Remember command".to_owned());
+        };
+        ensure(!args.use_daemon, "default remember remains in process")
+    }
+
+    #[test]
+    fn maintenance_history_preserves_unknown_import_mutation() -> TestResult {
+        for (details, mutation, possible) in [
+            (None, serde_json::json!(false), false),
+            (
+                Some(serde_json::json!({"durableMutation": false})),
+                serde_json::json!(false),
+                false,
+            ),
+            (
+                Some(serde_json::json!({"durableMutation": true})),
+                serde_json::json!(true),
+                false,
+            ),
+            (
+                Some(serde_json::json!({"durableMutation": null, "mutationMayHaveOccurred": true})),
+                serde_json::Value::Null,
+                true,
+            ),
+        ] {
+            let result = crate::steward::JobRunResult {
+                job_id: "job-import-progress".to_owned(),
+                job_type: crate::steward::JobType::CassImport,
+                outcome: crate::steward::RunOutcome::Failed,
+                duration_ms: 1,
+                items_processed: None,
+                error: Some("import did not finish".to_owned()),
+                budget_summary: None,
+                details,
+                dry_run: false,
+            };
+            let row = super::maintenance_job_history_row(
+                "job run",
+                crate::steward::JobType::CassImport,
+                None,
+                None,
+                &result,
+            );
+            ensure_equal(
+                &row["durableMutation"],
+                &mutation,
+                "retained mutation knowledge",
+            )?;
+            ensure_equal(
+                &row["mutationMayHaveOccurred"],
+                &serde_json::json!(possible),
+                "history preserves import uncertainty",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remember_daemon_rejects_unsupported_companions_before_transport() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory.path().to_string_lossy().into_owned();
+        let cli = Cli::try_parse_from([
+            "ee",
+            "--json",
+            "--workspace",
+            &workspace,
+            "remember",
+            "A fact with explicit creation controls",
+            "--use-daemon",
+            "--idempotency-key",
+            "capture-controls",
+        ])
+        .map_err(|error| error.to_string())?;
+        let Some(Command::Remember(ref base)) = cli.command else {
+            return Err("expected Remember command".to_owned());
+        };
+        let cases: [(&str, fn(&mut super::RememberArgs)); 20] = [
+            ("--database", |args| {
+                args.database = Some(PathBuf::from("other.db"))
+            }),
+            ("--global", |args| args.global = true),
+            ("--batch", |args| args.batch = true),
+            ("--stdin", |args| args.stdin = true),
+            ("--reinforce", |args| args.reinforce = true),
+            ("--field", |args| {
+                args.typed_field_assignments
+                    .push("category=release".to_owned())
+            }),
+            ("--sentinel", |args| {
+                args.sentinels.push("path_exists:src/lib.rs".to_owned())
+            }),
+            ("--revive-when", |args| {
+                args.revive_when.push("path_exists:src/lib.rs".to_owned())
+            }),
+            ("--sentinel-stale-threshold-seconds", |args| {
+                args.sentinel_stale_threshold_seconds = Some(60)
+            }),
+            ("--seal", |args| args.seal = true),
+            ("--family", |args| {
+                args.attempt_family = Some("family".to_owned())
+            }),
+            ("--of-n", |args| args.attempt_family_of_n = Some(2)),
+            ("--attempt", |args| args.attempt_index = Some(1)),
+            ("--attempt-outcome", |args| {
+                args.attempt_outcome = Some("selected".to_owned())
+            }),
+            ("--from-commit", |args| {
+                args.from_commit = Some("HEAD".to_owned())
+            }),
+            ("--from-diff", |args| {
+                args.from_diff = Some("HEAD".to_owned())
+            }),
+            ("--from-worktree", |args| args.from_worktree = true),
+            ("--apply", |args| args.apply = true),
+            ("--defer-index", |args| args.defer_index = true),
+            ("--allow-secret-mention", |args| {
+                args.allow_secret_mention = true
+            }),
+        ];
+        for (flag, mutate) in cases {
+            let mut args = base.clone();
+            mutate(&mut args);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let exit = super::handle_remember_command(&cli, &args, &mut stdout, &mut stderr);
+            ensure_equal(&exit, &ProcessExitCode::Usage, flag)?;
+            let output = String::from_utf8(stdout).map_err(|error| error.to_string())?;
+            ensure_contains(&output, flag, "unsupported option is named")?;
+            ensure(
+                !directory.path().join(".ee").exists(),
+                "unsupported daemon options cannot create a local store",
+            )?;
+        }
+        for key in [None, Some(String::new()), Some(" \t ".to_owned())] {
+            let mut args = base.clone();
+            args.idempotency_key = key;
+            let error = super::validate_remember_daemon_args(&args)
+                .expect_err("programmatic callers must also supply a retry key");
+            ensure_equal(&error.code(), &"usage", "missing key refusal")?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn daemon_remember_capabilities_fixture(workspace: &Path) -> serde_json::Value {
+        serde_json::json!({
+            "protocol": "ee.daemon",
+            "workspace_path": workspace,
+            "request_schemas": [crate::daemon::DAEMON_REQUEST_SCHEMA_V1],
+            "response_schemas": [crate::daemon::DAEMON_RESPONSE_SCHEMA_V1],
+            "methods": [crate::daemon::server::METHOD_WRITE],
+            "authorization": {"ee.daemon.write": "same_uid_workspace"},
+            "method_schemas": {
+                "ee.daemon.write": {
+                    "idempotency": crate::daemon::server::DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1
+                }
+            },
+        })
+    }
+
+    #[cfg(unix)]
+    fn daemon_remember_result_fixture(
+        workspace: &Path,
+        created: bool,
+        dry_run: bool,
+        index_status: &str,
+        complete: bool,
+    ) -> serde_json::Value {
+        let memory_id = "mem_00000000000000000000000001";
+        // A relocated store retains its registered ID. It need not be the
+        // hash the current canonical path would generate for a new store.
+        let workspace_id = "wsp_registered_before_relocation";
+        let index_job = (created && !dry_run).then_some("sidx_00000000000000000000000001");
+        let canonical_warning = serde_json::json!({
+            "code": "remember_fixture_detail",
+            "severity": "low",
+            "message": "Canonical report detail is retained.",
+        });
+        let data = if created {
+            serde_json::json!({
+                "command": "remember",
+                "memoryId": memory_id,
+                "memory_id": memory_id,
+                "workspace_id": workspace_id,
+                "database_path": workspace.join(".ee/ee.db"),
+                "dry_run": dry_run,
+                "persisted": !dry_run,
+                "index_job_id": index_job,
+                "indexJobId": index_job,
+                "index_status": index_status,
+                "indexStatus": index_status,
+                "content": "Canonical content survives daemon rendering.",
+                "tags": ["release", "checksums"],
+                "producer": {"fixture": "caller identity retained"},
+            })
+        } else {
+            serde_json::json!({
+                "command": "remember",
+                "memoryId": memory_id,
+                "workspaceId": workspace_id,
+                "databasePath": workspace.join(".ee/ee.db"),
+                "dryRun": dry_run,
+                "persisted": false,
+                "indexStatus": index_status,
+                "idempotencyKey": "capture-7",
+                "status": "already_recorded",
+                "mode": "idempotent_replay",
+                "reinforced": false,
+            })
+        };
+        serde_json::json!({
+            "schema": "ee.daemon.write.v1",
+            "success": true,
+            "idempotencySchema": crate::daemon::server::DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1,
+            "idempotencyKey": "capture-7",
+            "outcome": if created { "created" } else { "already_recorded" },
+            "dryRun": dry_run,
+            "entityId": memory_id,
+            "workspacePath": workspace,
+            "workspaceId": workspace_id,
+            "persisted": created && !dry_run,
+            "indexJobId": index_job,
+            "indexStatus": index_status,
+            "reportStatus": if complete { "complete" } else { "unavailable" },
+            "remember": complete.then(|| serde_json::json!({
+                "schema": crate::models::RESPONSE_SCHEMA_V2,
+                "success": true,
+                "data": data,
+                "degraded": [canonical_warning.clone()],
+            })),
+            "rememberHuman": complete.then_some("Canonical remember rendering\n"),
+            "degraded": [
+                canonical_warning,
+                {
+                    "code": "daemon_write_followup_failed",
+                    "severity": "medium",
+                    "message": "Optional follow-up needs inspection; retain the acknowledged identity.",
+                },
+            ],
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remember_daemon_preserves_full_and_compact_acknowledgements() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        for (created, dry_run, index_status) in [
+            (true, false, "indexed"),
+            (true, false, "queued"),
+            (true, false, "failed"),
+            (false, false, "indexed"),
+            (false, false, "queued"),
+            (false, false, "failed"),
+            (true, true, "dry_run_not_queued"),
+            (false, true, "not_applicable"),
+        ] {
+            for complete in [true, false] {
+                let result = daemon_remember_result_fixture(
+                    &workspace,
+                    created,
+                    dry_run,
+                    index_status,
+                    complete,
+                );
+                let (response, human) =
+                    super::remember_daemon_renderings(result, &workspace, "capture-7", dry_run)?;
+                ensure_equal(
+                    &response["success"],
+                    &serde_json::json!(true),
+                    "acknowledgement",
+                )?;
+                ensure_equal(
+                    &response["data"]["persisted"],
+                    &serde_json::json!(created && !dry_run),
+                    "replay and preview do not claim another persisted row",
+                )?;
+                ensure_equal(
+                    &response["data"]["indexStatus"],
+                    &serde_json::json!(index_status),
+                    "queued or failed publication does not revoke source acknowledgement",
+                )?;
+                ensure_equal(
+                    &response["data"]["servingPath"],
+                    &serde_json::json!("daemon"),
+                    "actual write route",
+                )?;
+                ensure_equal(
+                    &response["degraded"].as_array().map(Vec::len),
+                    &Some(2),
+                    "canonical and outer degradations retained without duplicate objects",
+                )?;
+                ensure_contains(&human, index_status, "human index state")?;
+                ensure_contains(
+                    &human,
+                    "Optional follow-up",
+                    "human post-commit degradation",
+                )?;
+                if complete && created {
+                    ensure_equal(
+                        &response["data"]["producer"],
+                        &serde_json::json!({"fixture": "caller identity retained"}),
+                        "canonical producer report is preserved",
+                    )?;
+                    ensure_contains(
+                        &human,
+                        "Canonical remember rendering",
+                        "canonical human output",
+                    )?;
+                }
+                if !created {
+                    ensure_equal(
+                        &response["data"]["status"],
+                        &serde_json::json!("already_recorded"),
+                        "replay outcome",
+                    )?;
+                }
+                if !complete {
+                    ensure_equal(
+                        &response["data"]["reportStatus"],
+                        &serde_json::json!("unavailable"),
+                        "compact acknowledgement remains explicit",
+                    )?;
+                    ensure_contains(&human, "Full report unavailable", "compact rendering")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remember_daemon_rejects_mismatched_receipts_and_nested_reports() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let original = daemon_remember_result_fixture(&workspace, true, false, "indexed", true);
+        for (pointer, replacement) in [
+            ("/schema", serde_json::json!("ee.daemon.write.future")),
+            ("/idempotencySchema", serde_json::json!("unknown")),
+            ("/idempotencyKey", serde_json::json!("another-key")),
+            ("/outcome", serde_json::json!("reinforced")),
+            (
+                "/entityId",
+                serde_json::json!("mem_00000000000000000000000002"),
+            ),
+            (
+                "/workspacePath",
+                serde_json::json!(workspace.join("different-workspace")),
+            ),
+            ("/workspaceId", serde_json::json!("another-workspace-id")),
+            ("/dryRun", serde_json::json!(true)),
+            ("/persisted", serde_json::json!(false)),
+            ("/indexStatus", serde_json::json!("unknown")),
+            ("/indexJobId", serde_json::Value::Null),
+            ("/remember", serde_json::Value::Null),
+            (
+                "/remember/data/memoryId",
+                serde_json::json!("mem_00000000000000000000000002"),
+            ),
+            (
+                "/remember/data/database_path",
+                serde_json::json!(workspace.join("other.db")),
+            ),
+            ("/remember/data/index_status", serde_json::json!("queued")),
+            (
+                "/remember/data/indexJobId",
+                serde_json::json!("another-job"),
+            ),
+            ("/remember/success", serde_json::json!(false)),
+            ("/degraded", serde_json::Value::Null),
+        ] {
+            let mut changed = original.clone();
+            *changed
+                .pointer_mut(pointer)
+                .ok_or("fixture field missing")? = replacement;
+            ensure(
+                super::remember_daemon_renderings(changed, &workspace, "capture-7", false).is_err(),
+                &format!("reject mismatched acknowledgement at {pointer}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn spawn_daemon_remember_test_peer<F>(
+        listener: std::os::unix::net::UnixListener,
+        exchanges: usize,
+        mut respond: F,
+    ) -> Result<
+        std::thread::JoinHandle<Result<Vec<crate::daemon::protocol::DaemonRequest>, String>>,
+        String,
+    >
+    where
+        F: FnMut(
+                &crate::daemon::protocol::DaemonRequest,
+            ) -> Result<Option<crate::daemon::protocol::DaemonResponse>, String>
+            + Send
+            + 'static,
+    {
+        use std::io::Read;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        Ok(std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..exchanges {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= deadline {
+                                return Err(
+                                    "timed out waiting for expected daemon request".to_owned()
+                                );
+                            }
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    }
+                };
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|error| error.to_string())?;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|error| error.to_string())?;
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|error| error.to_string())?;
+                let mut prefix = [0_u8; 4];
+                stream
+                    .read_exact(&mut prefix)
+                    .map_err(|error| error.to_string())?;
+                let length = usize::try_from(u32::from_be_bytes(prefix))
+                    .map_err(|error| error.to_string())?;
+                if length > crate::daemon::DAEMON_REQUEST_MAX_BYTES {
+                    return Err("oversized fixture request".to_owned());
+                }
+                let mut bytes = vec![0; length];
+                stream
+                    .read_exact(&mut bytes)
+                    .map_err(|error| error.to_string())?;
+                let request: crate::daemon::protocol::DaemonRequest =
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                let response = respond(&request)?;
+                requests.push(request);
+                if let Some(response) = response {
+                    let bytes = serde_json::to_vec(&response).map_err(|error| error.to_string())?;
+                    let length = u32::try_from(bytes.len()).map_err(|error| error.to_string())?;
+                    stream
+                        .write_all(&length.to_be_bytes())
+                        .map_err(|error| error.to_string())?;
+                    stream
+                        .write_all(&bytes)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+            Ok(requests)
+        }))
+    }
+
+    #[cfg(unix)]
+    fn daemon_remember_test_cli(
+        workspace: &Path,
+        socket: &Path,
+        content: &str,
+    ) -> Result<Cli, String> {
+        let workspace = workspace.to_string_lossy();
+        let socket = socket.to_string_lossy();
+        Cli::try_parse_from([
+            "ee",
+            "--workspace",
+            workspace.as_ref(),
+            "--json",
+            "remember",
+            content,
+            "--source",
+            "manual://daemon-cli-retry",
+            "--no-auto-link",
+            "--no-propose-candidates",
+            "--use-daemon",
+            "--daemon-socket",
+            socket.as_ref(),
+            "--idempotency-key",
+            "capture-7",
+        ])
+        .map_err(|error| error.to_string())
+    }
+
+    #[cfg(unix)]
+    fn run_daemon_remember_test_cli(
+        cli: &Cli,
+    ) -> Result<(ProcessExitCode, serde_json::Value), String> {
+        let Some(Command::Remember(ref args)) = cli.command else {
+            return Err("expected Remember command".to_owned());
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = super::handle_remember_command(cli, args, &mut stdout, &mut stderr);
+        ensure(stderr.is_empty(), "JSON daemon write has no human stderr")?;
+        let response = serde_json::from_slice(&stdout).map_err(|error| error.to_string())?;
+        Ok((exit, response))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remember_daemon_negotiates_retry_contract_and_workspace_before_writing() -> TestResult {
+        use crate::daemon::protocol::DaemonResponse;
+        for foreign_workspace in [false, true] {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = directory
+                .path()
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            let socket = workspace.join("remember.sock");
+            let listener = std::os::unix::net::UnixListener::bind(&socket)
+                .map_err(|error| error.to_string())?;
+            let mut capabilities = daemon_remember_capabilities_fixture(&workspace);
+            if foreign_workspace {
+                capabilities["workspace_path"] = serde_json::json!(workspace.join("foreign"));
+            } else {
+                capabilities["method_schemas"]["ee.daemon.write"]["idempotency"] =
+                    serde_json::Value::Null;
+            }
+            let peer = spawn_daemon_remember_test_peer(listener, 1, move |request| {
+                Ok(Some(DaemonResponse::ok(
+                    request.request_id.clone(),
+                    request.agent_id.clone(),
+                    request.workspace_id.clone(),
+                    capabilities.clone(),
+                )))
+            })?;
+            let cli = daemon_remember_test_cli(&workspace, &socket, "Never send this write")?;
+            let outcome = run_daemon_remember_test_cli(&cli);
+            let requests = peer
+                .join()
+                .map_err(|_| "daemon fixture panicked".to_owned())??;
+            let (exit, response) = outcome?;
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::UnsatisfiedDegradedMode,
+                "incompatible daemon cannot accept a write",
+            )?;
+            ensure_equal(
+                &response["error"]["code"],
+                &serde_json::json!("daemon_remember_unavailable"),
+                "failure is before mutation",
+            )?;
+            ensure_equal(&requests.len(), &1, "only capability negotiation occurred")?;
+            ensure_equal(
+                &requests[0].method.as_str(),
+                &crate::daemon::server::METHOD_CAPABILITIES,
+                "no write request was sent",
+            )?;
+            ensure(
+                !workspace.join(".ee").exists(),
+                "no automatic local fallback write",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(unix, feature = "lexical-bm25"))]
+    #[test]
+    fn remember_daemon_lost_ack_retries_original_identity_and_preserves_search_visibility()
+    -> TestResult {
+        use crate::daemon::protocol::DaemonResponse;
+        use crate::daemon::server::{METHOD_CAPABILITIES, METHOD_WRITE};
+        use crate::db::{CreateWorkspaceInput, DbConnection};
+
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let database = workspace.join(".ee/ee.db");
+        fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let workspace_id = crate::models::WorkspaceId::from_uuid(uuid::Uuid::now_v7()).to_string();
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &CreateWorkspaceInput {
+                    path: workspace.display().to_string(),
+                    name: Some("daemon CLI retry fixture".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let _embedder_guard =
+            crate::core::index::install_test_hash_workspace_embedder(&workspace_id);
+        let socket = workspace.join("remember.sock");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket).map_err(|error| error.to_string())?;
+        let capabilities = daemon_remember_capabilities_fixture(&workspace);
+        let mut writes = 0;
+        let peer = spawn_daemon_remember_test_peer(listener, 6, move |request| {
+            if request.method == METHOD_CAPABILITIES {
+                return Ok(Some(DaemonResponse::ok(
+                    request.request_id.clone(),
+                    request.agent_id.clone(),
+                    request.workspace_id.clone(),
+                    capabilities.clone(),
+                )));
+            }
+            if request.method != METHOD_WRITE {
+                return Err("unexpected fixture method".to_owned());
+            }
+            writes += 1;
+            // This is the real keyed daemon dispatcher and core receipt path.
+            // Only delivery is simulated: the first committed ACK is lost.
+            let response = crate::daemon::server::dispatch(request);
+            if writes == 1 {
+                if response
+                    .result
+                    .as_ref()
+                    .and_then(|value| value["persisted"].as_bool())
+                    != Some(true)
+                {
+                    return Err(format!("first fixture write did not commit: {response:?}"));
+                }
+                Ok(None)
+            } else {
+                Ok(Some(response))
+            }
+        })?;
+
+        let content = "Quasar release verification requires signed artifact checksums.";
+        let cli = daemon_remember_test_cli(&workspace, &socket, content)?;
+        let outcome = (|| -> TestResult {
+            let (first_exit, first) = run_daemon_remember_test_cli(&cli)?;
+            ensure_equal(
+                &first_exit,
+                &ProcessExitCode::UnsatisfiedDegradedMode,
+                "lost ACK is an unknown outcome, not permission for a second write",
+            )?;
+            ensure_equal(
+                &first["error"]["code"],
+                &serde_json::json!("daemon_remember_outcome_unknown"),
+                "retryable unknown outcome",
+            )?;
+            let connection =
+                DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
+            ensure_equal(
+                &connection
+                    .count_table_rows("memories")
+                    .map_err(|error| error.to_string())?,
+                &1,
+                "the daemon committed exactly one row before ACK loss",
+            )?;
+            drop(connection);
+
+            let (retry_exit, retried) = run_daemon_remember_test_cli(&cli)?;
+            ensure_equal(
+                &retry_exit,
+                &ProcessExitCode::Success,
+                "same-key recovery succeeds",
+            )?;
+            ensure_equal(
+                &retried["data"]["status"],
+                &serde_json::json!("already_recorded"),
+                "retry acknowledges the original receipt",
+            )?;
+            ensure_equal(
+                &retried["data"]["persisted"],
+                &serde_json::json!(false),
+                "retry does not claim another source write",
+            )?;
+            ensure_equal(
+                &retried["data"]["servingPath"],
+                &serde_json::json!("daemon"),
+                "retry really used the daemon",
+            )?;
+            ensure_equal(
+                &retried["data"]["indexStatus"],
+                &serde_json::json!("indexed"),
+                "publication remains complete after idempotent retry",
+            )?;
+            let memory_id = retried["data"]["memoryId"]
+                .as_str()
+                .ok_or("replayed memory ID")?;
+
+            let changed =
+                daemon_remember_test_cli(&workspace, &socket, "Different content under same key")?;
+            let (conflict_exit, conflict) = run_daemon_remember_test_cli(&changed)?;
+            ensure_equal(
+                &conflict_exit,
+                &ProcessExitCode::Usage,
+                "changed request conflicts",
+            )?;
+            ensure_equal(
+                &conflict["error"]["code"],
+                &serde_json::json!(crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE),
+                "core replay conflict identity survives CLI transport",
+            )?;
+            let connection =
+                DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
+            ensure_equal(
+                &connection
+                    .count_table_rows("memories")
+                    .map_err(|error| error.to_string())?,
+                &1,
+                "retry and conflict never duplicate the source",
+            )?;
+            let memory = connection
+                .get_memory(memory_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("original memory remains")?;
+            ensure_equal(
+                &memory.content.as_str(),
+                &content,
+                "original content is unchanged",
+            )?;
+            drop(connection);
+
+            let workspace_arg = workspace.to_string_lossy();
+            let (search_exit, search_json, search_stderr) = invoke(&[
+                "ee",
+                "--workspace",
+                workspace_arg.as_ref(),
+                "--json",
+                "search",
+                "quasar",
+                "--source-mode",
+                "lexical-only",
+            ]);
+            ensure_equal(
+                &search_exit,
+                &ProcessExitCode::Success,
+                "immediate search succeeds",
+            )?;
+            ensure(search_stderr.is_empty(), "search JSON stderr")?;
+            let search: serde_json::Value =
+                serde_json::from_str(&search_json).map_err(|error| error.to_string())?;
+            ensure(
+                search["data"]["results"].as_array().is_some_and(|results| {
+                    results.iter().any(|row| {
+                        row["docId"]
+                            .as_str()
+                            .is_some_and(|id| id.ends_with(memory_id))
+                    })
+                }),
+                "the acknowledged memory is immediately searchable",
+            )?;
+            Ok(())
+        })();
+        let requests = peer
+            .join()
+            .map_err(|_| "daemon fixture panicked".to_owned())?;
+        outcome?;
+        let requests = requests?;
+        ensure_equal(
+            &requests
+                .iter()
+                .filter(|request| request.method == METHOD_WRITE)
+                .count(),
+            &3,
+            "one wire write per invocation; no invisible fallback or transport retry",
+        )?;
+        for request in requests
+            .iter()
+            .filter(|request| request.method == METHOD_WRITE)
+        {
+            ensure_equal(
+                &request.params["idempotencyKey"],
+                &serde_json::json!("capture-7"),
+                "all retries preserve the explicit key",
+            )?;
+            ensure_equal(
+                &request.workspace_id.as_deref(),
+                &workspace.to_str(),
+                "transport identity is the canonical workspace path",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn remember_database_target_parses_for_all_modes_and_conflicts_with_global() -> TestResult {
         let database = "selected campaign/.ee-campaign/ee.db";
         for mode in [
@@ -104224,6 +106764,108 @@ demos:
         )
     }
 
+    fn parsed_invocation_shape(args: &[&str]) -> Result<super::InvocationShape, String> {
+        let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+        let mut command = Cli::command();
+        let matches = command
+            .try_get_matches_from_mut(&args)
+            .map_err(|error| error.to_string())?;
+        Ok(super::InvocationShape::from_matches(&command, &matches))
+    }
+
+    /// bd-1zb7k.19.1: the recorder sees which flags were set and how many
+    /// positionals there were, never what any of them said.
+    #[test]
+    fn invocation_shape_carries_verbs_flags_and_arity_but_no_values() -> TestResult {
+        let shape = parsed_invocation_shape(&[
+            "ee",
+            "--json",
+            "context",
+            "fix the flaky retry sk-proj-canary",
+            "--max-tokens",
+            "500",
+        ])?;
+        ensure_equal(&shape.verbs, &vec!["context".to_owned()], "verb chain")?;
+        ensure_equal(&shape.positional_arity, &1, "one positional query")?;
+        for flag in ["--json", "--max-tokens"] {
+            ensure(
+                shape.flag_names.iter().any(|name| name == flag),
+                format!("{flag} must be recorded: {:?}", shape.flag_names),
+            )?;
+        }
+        let rendered = format!("{shape:?}");
+        ensure(
+            !rendered.contains("flaky")
+                && !rendered.contains("canary")
+                && !rendered.contains("500"),
+            format!("the shape must carry no values: {rendered}"),
+        )
+    }
+
+    #[test]
+    fn invocation_trace_appends_one_shape_only_row() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let storage = crate::obs::flight_recorder::FlightRecorderStorageOptions {
+            directory: directory.path().join("flight_recorder"),
+            retention_days: 7,
+            max_bytes: 1_048_576,
+        };
+        let shape =
+            parsed_invocation_shape(&["ee", "memory", "show", "mem_canary_value", "--json"])?;
+        let report = super::append_invocation_trace(
+            &storage,
+            &shape,
+            crate::output::Renderer::Json,
+            crate::models::ProcessExitCode::Success,
+            12,
+            400,
+            "2026-11-28T00:00:00Z",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let text = fs::read_to_string(storage.trace_path()).map_err(|error| error.to_string())?;
+        ensure(
+            !text.contains("mem_canary_value"),
+            "the positional value must not reach the trace",
+        )?;
+        let rows: Vec<&str> = text.lines().collect();
+        ensure_equal(&rows.len(), &1, "one row per invocation")?;
+        let row: serde_json::Value = serde_json::from_str(rows.first().copied().unwrap_or(""))
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &row["command"]["verbs"],
+            &serde_json::json!(["memory", "show"]),
+            "verbs",
+        )?;
+        ensure_equal(
+            &row["command"]["flagNames"],
+            &serde_json::json!(["--json"]),
+            "deduplicated flag names",
+        )?;
+        ensure_equal(
+            &row["command"]["positionalArity"],
+            &serde_json::json!(1),
+            "arity",
+        )?;
+        ensure_equal(
+            &row["command"]["outputFormat"],
+            &serde_json::json!("json"),
+            "format",
+        )?;
+        ensure_equal(&row["exitCode"], &serde_json::json!(0), "exit code")?;
+        ensure_equal(&row["responseByteCount"], &serde_json::json!(400), "bytes")?;
+        ensure_equal(
+            &row["responseTokenEstimate"],
+            &serde_json::json!(100),
+            "tokens",
+        )?;
+        ensure_equal(
+            &row["traceId"],
+            &serde_json::json!(report.trace_id),
+            "the report names the row it wrote",
+        )
+    }
+
     #[test]
     fn did_you_mean_covers_expanded_nested_subcommands() -> TestResult {
         ensure_equal(
@@ -104834,7 +107476,17 @@ demos:
         let (exit, stdout, stderr) = invoke(&["ee", "backup", "restor", "--json"]);
         ensure_equal(&exit, &ProcessExitCode::Usage, "backup typo exit")?;
         ensure_contains(&stdout, "ee.error.v2", "error schema")?;
-        ensure_contains(&stdout, "did you mean `restore`", "backup restore hint")?;
+        ensure_contains(
+            &stdout,
+            "did you mean `backup restore`",
+            "backup restore hint",
+        )?;
+        // The repair is built from the hint, so it must name the whole path.
+        ensure_contains(
+            &stdout,
+            "\"repair\":\"ee backup restore\"",
+            "backup restore repair",
+        )?;
         ensure(stderr.is_empty(), "json error stderr must be empty")
     }
 
@@ -104843,8 +107495,75 @@ demos:
         let (exit, stdout, stderr) = invoke(&["ee", "learn", "experiment", "rn", "--json"]);
         ensure_equal(&exit, &ProcessExitCode::Usage, "learn experiment typo exit")?;
         ensure_contains(&stdout, "ee.error.v2", "error schema")?;
-        ensure_contains(&stdout, "did you mean `run`", "learn experiment run hint")?;
+        ensure_contains(
+            &stdout,
+            "did you mean `learn experiment run`",
+            "learn experiment run hint",
+        )?;
+        ensure_contains(
+            &stdout,
+            "\"repair\":\"ee learn experiment run\"",
+            "learn experiment run repair",
+        )?;
         ensure(stderr.is_empty(), "json error stderr must be empty")
+    }
+
+    #[test]
+    fn valid_command_with_unknown_flag_is_not_redirected_to_another_command() -> TestResult {
+        // The hand-kept name tables lacked `ask`, so its first word was read
+        // as the typo and `ee ask --bogus` was told "did you mean `pack`?",
+        // with `ee pack` as the repair.
+        let (exit, stdout, stderr) = invoke(&["ee", "ask", "--bogus", "--json"]);
+        ensure_equal(&exit, &ProcessExitCode::Usage, "unknown flag exit")?;
+        ensure_contains(&stdout, "ee.error.v2", "error schema")?;
+        ensure(
+            !stdout.contains("did you mean"),
+            format!("a valid command must not get a subcommand hint: {stdout}"),
+        )?;
+        ensure(stderr.is_empty(), "json error stderr must be empty")
+    }
+
+    #[test]
+    fn extract_invalid_subcommand_never_flags_a_valid_command() -> TestResult {
+        // Measured against the old tables: 210 of 565 public commands given
+        // one bad flag were reported as an invalid subcommand, 32 of them
+        // with a hint naming a different command.
+        let root = Cli::command();
+        let entries = super::public_cli_command_entries();
+        ensure(
+            entries.len() > 500,
+            format!("public command inventory: {}", entries.len()),
+        )?;
+        for entry in entries {
+            let mut args = vec![OsString::from("ee")];
+            args.extend(entry.name.split(' ').map(OsString::from));
+            args.push(OsString::from("--bogus"));
+            ensure_equal(
+                &super::extract_invalid_subcommand_in(&root, &args),
+                &None,
+                &format!("ee {} --bogus", entry.name),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn group_positional_is_not_read_as_a_mistyped_subcommand() -> TestResult {
+        // `ee outcome <target>` takes a value where its subcommands go.
+        let args: Vec<OsString> = ["ee", "outcome", "mem_123", "--bogus"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        ensure_equal(
+            &super::extract_invalid_subcommand(&args),
+            &None,
+            "outcome target is a value",
+        )?;
+        ensure_equal(
+            &super::did_you_mean("calibraton", Some("outcome")),
+            &Some("calibration".to_string()),
+            "outcome calibraton -> calibration",
+        )
     }
 
     #[test]

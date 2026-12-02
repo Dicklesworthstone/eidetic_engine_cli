@@ -138,10 +138,9 @@ retention_days = 14
 
 `EE_JOURNAL_ENABLED` and `EE_JOURNAL_RETENTION_DAYS` override those keys.
 Disabling capture makes journal surfaces report `journal_disabled` rather than
-silently writing. Retention is enforced only by the explicit
-`journal-retention` steward job. That job tombstones or prunes according to the
-configured window with audit rows; routine command execution never deletes
-journal evidence in the background.
+silently writing. `retention_days` is parsed but not yet enforced: no steward
+job prunes the journal, and routine command execution never deletes journal
+evidence in the background.
 
 ## CASS Transcript Reader Projection
 
@@ -245,7 +244,7 @@ typed native omission contract remains separate work.
 - [Mechanical Boundary Command Inventory](./mechanical-boundary-command-inventory.md) — full command matrix
 - [Command Classification](./command_classification.md) — disposition categories
 - [Boundary Migration E2E Logging](./boundary-migration-e2e-logging.md) — test coverage
-- [ADR 0011](./adr/0011-mechanical-cli-boundary.md) — architectural decision record
+- [ADR 0011](./adr/0011-mechanical-boundary.md) — architectural decision record
 - [Project-local Skills](../skills/README.md) — skill directory and standards
 
 ---
@@ -866,8 +865,8 @@ peer liveness or staleness. The v1 schema file remains in the repository as a
 historical artifact but is no longer registered or emitted.
 
 Each schema has a JSON Schema file at `docs/schemas/<name>.json` and is
-covered by the J6 drift gate (`tests/contracts/swarm_schema_lifecycle.rs`
-or the equivalent for non-swarm schemas). Adding a new schema without
+covered by the J6 drift gate (`tests/swarm_schema_lifecycle.rs`, run in
+the `integration_s_z` suite, or the equivalent for non-swarm schemas). Adding a new schema without
 the corresponding fixture and drift entry will fail CI.
 
 The ADR also names the future audit back-fill payload
@@ -943,7 +942,7 @@ New columns added to existing tables (additive only):
 
 Rollback: `ee mesh disable --workspace .` removes the peer-group +
 trust + workspace-binding rows transactionally. Per-peer revocation
-is via `ee mesh revoke <node-key>`.
+is via `ee mesh peer revoke <peer-id>`.
 
 ### Backward compatibility
 

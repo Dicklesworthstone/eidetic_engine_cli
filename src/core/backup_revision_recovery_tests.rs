@@ -125,8 +125,7 @@ fn attempt_family_backup_round_trip(redaction: RedactionLevel, tombstoned: bool)
         disposition: None,
     };
     let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
-    // A revision carries the pointer, while the ledger keeps the original
-    // logical identity. Only the terminal revision may export its slot.
+    // Both revisions carry pointers to a single logical ledger slot.
     assert!(
         db.set_memory_attempt_family(&prior, &selected_family)
             .map_err(|error| error.to_string())?
@@ -255,8 +254,8 @@ fn attempt_family_backup_round_trip(redaction: RedactionLevel, tombstoned: bool)
             .values()
             .filter(|record| record.attempt_family.is_some())
             .count(),
-        3,
-        "three terminal pointers carry only two ledger slots"
+        4,
+        "all four pointers survive while sharing just two ledger slots"
     );
     let mut restored_ids = BTreeMap::new();
     for source in &source_memories {
@@ -269,7 +268,7 @@ fn attempt_family_backup_round_trip(redaction: RedactionLevel, tombstoned: bool)
                 record.superseded_at.as_ref().and_then(Option::as_deref),
                 Some("2026-06-01T00:00:00Z")
             );
-            None
+            Some(&selected_family)
         } else {
             assert_eq!(record.superseded_at, Some(None));
             Some(if source.id == head {
@@ -303,7 +302,7 @@ fn attempt_family_backup_round_trip(redaction: RedactionLevel, tombstoned: bool)
             }
             _ => {
                 return Err(
-                    "terminal family evidence did not round-trip into the archive".to_owned(),
+                    "revision family evidence did not round-trip into the archive".to_owned(),
                 );
             }
         }
@@ -456,7 +455,7 @@ fn backup_tombstoned_attempt_families_round_trip_without_resurrection() -> TestR
 }
 
 #[test]
-fn backup_attempt_family_without_terminal_carrier_remains_incomplete() -> TestResult {
+fn backup_attempt_family_without_any_revision_pointer_remains_incomplete() -> TestResult {
     let (root, workspace, database, _, _, head) = source()?;
     let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
     assert!(
@@ -471,7 +470,9 @@ fn backup_attempt_family_without_terminal_carrier_remains_incomplete() -> TestRe
         )
         .map_err(|error| error.to_string())?
     );
-    db.mark_memory_superseded(&head, "2026-06-02T00:00:00Z")
+    // A superseded revision remains a valid carrier. Remove the only pointer
+    // while leaving both durable ledger rows so coverage must remain partial.
+    db.execute_raw("UPDATE memories SET attempt_family_id = NULL, attempt_family_size = NULL")
         .map_err(|error| error.to_string())?;
     db.close().map_err(|error| error.to_string())?;
     let created = create_backup(&BackupCreateOptions {
@@ -1314,6 +1315,7 @@ fn backup_revision_recovery_preserves_history_expiry_and_published_index() -> Te
                     source_mode: crate::core::search::SearchSourceMode::LexicalOnly,
                     strict_source_mode: true,
                     memory_scope: crate::models::MemoryScope::Workspace,
+                    no_global: false,
                     strict_scope: false,
                 })
                 .map_err(|e| e.to_string())?;
@@ -1408,5 +1410,111 @@ fn backup_revision_recovery_blocks_same_count_corruption_before_publication() ->
     })
     .map_err(|e| e.to_string())?;
     assert_eq!(verified.status, "verified");
+    Ok(())
+}
+
+#[test]
+fn verified_backup_restores_live_and_retired_dedup_participation() -> TestResult {
+    let (root, workspace, database, workspace_id, _, _) = source()?;
+    let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+    let live = MemoryId::from_uuid(Uuid::from_u128(71)).to_string();
+    let retired = MemoryId::from_uuid(Uuid::from_u128(72)).to_string();
+    for (id, content) in [
+        (&live, "Keep the verified build manifest with the release."),
+        (&retired, "Previous build manifests use the retired key."),
+    ] {
+        let fingerprint = crate::search::simhash::simhash_128(content).to_be_bytes();
+        db.insert_memory_with_content_simhash(
+            id,
+            &CreateMemoryInput {
+                workspace_id: workspace_id.clone(),
+                level: "semantic".to_owned(),
+                kind: "fact".to_owned(),
+                content: content.to_owned(),
+                workflow_id: None,
+                confidence: 0.8,
+                utility: 0.5,
+                importance: 0.5,
+                provenance_uri: None,
+                trust_class: "agent_assertion".to_owned(),
+                trust_subclass: None,
+                tags: Vec::new(),
+                valid_from: None,
+                valid_to: None,
+            },
+            fingerprint,
+        )
+        .map_err(|error| error.to_string())?;
+    }
+    assert!(
+        db.tombstone_memory(&retired)
+            .map_err(|error| error.to_string())?
+    );
+    let live_candidates = db
+        .list_workspace_memory_simhashes(&workspace_id)
+        .map_err(|e| e.to_string())?;
+    let all = db
+        .workspace_memory_simhashes(&workspace_id, true)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(live_candidates.len(), 1);
+    assert_eq!(live_candidates[0].0, live);
+    assert_eq!(all.len(), 2);
+    db.close().map_err(|error| error.to_string())?;
+
+    let backup = create_backup(&BackupCreateOptions {
+        workspace_path: workspace.clone(),
+        database_path: Some(database),
+        output_dir: None,
+        label: None,
+        redaction_level: RedactionLevel::None,
+        include_derived: false,
+        include_graph_cache: false,
+        dry_run: false,
+    })
+    .map_err(|error| error.to_string())?;
+    let mut restore = BackupRestoreOptions {
+        workspace_path: workspace,
+        backup_path: PathBuf::from(backup.backup_path),
+        side_path: root.path().join("restored-dedup"),
+        restore_graph_cache: false,
+        dry_run: false,
+    };
+    let report = restore_backup_to_side_path(&restore).map_err(|error| error.to_string())?;
+    let restored = DbConnection::open_file(Path::new(&report.restored_database_path))
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        restored
+            .list_workspace_memory_simhashes(&workspace_id)
+            .map_err(|e| e.to_string())?,
+        live_candidates
+    );
+    assert_eq!(
+        restored
+            .workspace_memory_simhashes(&workspace_id, true)
+            .map_err(|e| e.to_string())?,
+        all
+    );
+    restored.close().map_err(|error| error.to_string())?;
+
+    restore.side_path = root.path().join("corrupt-dedup");
+    let failure = restore_backup_to_side_path_with_recovery_hooks(
+        &restore,
+        |_| Ok(()),
+        |staged| {
+            let db = DbConnection::open_file(staged).map_err(work_history_error)?;
+            db.execute_raw(
+                "UPDATE memories SET content_simhash = NULL WHERE tombstoned_at IS NOT NULL",
+            )
+            .map_err(work_history_error)?;
+            db.close().map_err(work_history_error)
+        },
+    )
+    .expect_err("post-rebuild loss of a retired fingerprint must prevent publication");
+    assert!(
+        failure
+            .message()
+            .contains("memory dedup fingerprint differs")
+    );
+    assert!(!restore.side_path.join(WORKSPACE_MARKER).exists());
     Ok(())
 }

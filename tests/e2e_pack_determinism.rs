@@ -425,6 +425,77 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
 }
 
 #[test]
+fn pack_card_profiles_explain_the_same_pack_budget() -> TestResult {
+    let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = tempdir.path().to_string_lossy();
+    let init = run_ee(&["--workspace", &workspace, "init", "--json"])?;
+    ensure_command_success(&init, "init")?;
+    let memory = run_ee(&[
+        "--workspace",
+        &workspace,
+        "remember",
+        "Cobalt deployments require rollback notes.",
+        "--json",
+    ])?;
+    ensure_command_success(&memory, "remember")?;
+
+    let as_of = chrono::Utc::now().to_rfc3339();
+    let mut hashes = Vec::new();
+    for level in ["none", "summary", "math", "full"] {
+        let output = run_ee(&[
+            "--workspace",
+            &workspace,
+            "pack",
+            "Cobalt deployments",
+            "--source-mode",
+            "lexical_only",
+            "--as-of",
+            &as_of,
+            "--json",
+            "--cards",
+            level,
+        ])?;
+        ensure_command_success(&output, level)?;
+        let json = stdout_json(&output)?;
+        hashes.push(extract_pack_hash(&json).ok_or("missing pack hash")?);
+        let data = &json["data"];
+        if level == "none" {
+            ensure(data.get("cards").is_none(), "none must omit cards")?;
+            continue;
+        }
+        let card = &data["cards"][0];
+        ensure(card["id"] == "card_pack_budget", "missing pack budget card")?;
+        let budget = &data["pack"]["budget"];
+        let used = budget["usedTokens"].as_u64().ok_or("missing usedTokens")?;
+        let max = budget["maxTokens"].as_u64().ok_or("missing maxTokens")?;
+        ensure(used > 0 && max > 0, "expected a non-empty pack")?;
+        ensure(
+            card["summary"]
+                .as_str()
+                .is_some_and(|summary| summary.contains(&format!("{used}/{max}"))),
+            "summary must report the delivered budget",
+        )?;
+        if level == "summary" {
+            ensure(card.get("math").is_none(), "summary must omit math")?;
+        } else {
+            let percent = card["math"]["value"].as_f64().ok_or("missing percentage")?;
+            ensure(
+                (percent - 100.0 * used as f64 / max as f64).abs() < 1e-6,
+                "budget percentage must agree with the delivered pack",
+            )?;
+        }
+        ensure(
+            card.get("provenance").is_some() == (level == "full"),
+            "only full cards include provenance",
+        )?;
+    }
+    ensure(
+        hashes.windows(2).all(|pair| pair[0] == pair[1]),
+        "card detail changed pack hash",
+    )
+}
+
+#[test]
 fn pack_item_ordering_is_deterministic() -> TestResult {
     let tempdir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let workspace = tempdir.path().to_string_lossy().to_string();
@@ -585,11 +656,21 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
 
     let query_file = tempdir.path().join("pack-replay-query.json");
     let query_text = "pack replay release";
+    // Both packs score recency against this one instant. Without it each pack
+    // reads the wall clock, and recency is bucketed by UTC minute
+    // (search::scoring::recency_unix_minute), so two packs either side of a
+    // minute boundary score every item differently while their content hash
+    // still matches. That reads as nondeterminism: red at 73e80cc9a, green at
+    // d01adf122, with no pack code changed between the two runs. It is set
+    // after the memories exist so the validity window still admits them.
+    let as_of = (chrono::Utc::now() + chrono::Duration::minutes(5))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     fs::write(
         &query_file,
         format!(
             r#"{{
   "version": "ee.query.v1",
+  "asOf": "{as_of}",
   "query": {{"text": "{query_text}"}},
   "budget": {{"maxTokens": 2000, "candidatePool": 20}},
   "output": {{"profile": "compact"}}
@@ -766,7 +847,14 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     )?;
     ensure(
         diff_json.pointer("/data/diff/summary/changedCount") == Some(&serde_json::json!(0)),
-        "pack diff should report no changed items for repeated input",
+        // Name the fields that moved: identical hashes with a changed item mean a score, why,
+        // trust, section, revision or redaction differs between two runs of the same input.
+        format!(
+            "pack diff should report no changed items for repeated input; changed={}",
+            diff_json
+                .pointer("/data/diff/changed")
+                .unwrap_or(&serde_json::Value::Null)
+        ),
     )?;
     ensure(
         diff_json.pointer("/data/diff/likelyCauses") == Some(&serde_json::json!(["no_change"])),
