@@ -6968,12 +6968,11 @@ impl DaemonContextParams {
         let query = required_string_any(object, &["task", "query"])?;
         let workspace_path =
             required_path_any(object, &["workspacePath", "workspace_path", "workspace"])?;
-        let profile = Some(
-            optional_string_any(object, &["profile"])?
-                .map(|value| parse_daemon_context_profile(&value))
-                .transpose()?
-                .unwrap_or(ContextPackProfile::Balanced),
-        );
+        // Preserve omission so canonical pack execution can resolve the
+        // environment, workspace, and user defaults before its built-in profile.
+        let profile = optional_string_any(object, &["profile"])?
+            .map(|value| parse_daemon_context_profile(&value))
+            .transpose()?;
         let speed = optional_string_any(object, &["speed"])?
             .map(|value| parse_daemon_speed_mode(&value))
             .transpose()?
@@ -14452,6 +14451,10 @@ mod tests {
             "task": "Optional context strings use the same decoder.",
         });
         let expected = DaemonContextParams::from_value(&base).expect("minimal context params");
+        assert!(
+            expected.profile.is_none(),
+            "omission must preserve configured defaults"
+        );
         for field in [
             "profile",
             "speed",
@@ -14475,6 +14478,134 @@ mod tests {
                 "null must match omission for {field}"
             );
         }
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn daemon_context_resolves_configured_profile_and_budget_with_explicit_overrides() {
+        const CHILD_MARKER: &str = "EIDETIC_TEST_DAEMON_CONTEXT_PACK_DEFAULTS";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let user_root = private_tempdir();
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("current test executable"),
+            )
+            .arg("--exact")
+            .arg("daemon::server::tests::daemon_context_resolves_configured_profile_and_budget_with_explicit_overrides")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("XDG_CONFIG_HOME", user_root.path())
+            .env("XDG_DATA_HOME", user_root.path())
+            .env_remove(EnvVar::Profile.name())
+            .env_remove(EnvVar::MaxTokens.name())
+            .output()
+            .expect("isolated pack-defaults test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"));
+            return;
+        }
+
+        let fixture = DaemonRememberReportFixture::new();
+        let workspace_id = fixture.workspace_path.display().to_string();
+        let policy = DaemonDispatchPolicy::for_workspace(workspace_id.clone());
+        let shutdown = AtomicBool::new(false);
+        let dispatch_pack = |overrides: serde_json::Value| {
+            let mut params = serde_json::json!({
+                "workspacePath": fixture.workspace_path,
+                "task": "Use the configured pack policy.",
+                "sourceMode": "lexical_only",
+                "speed": "instant",
+                "readOnly": true,
+            });
+            params
+                .as_object_mut()
+                .expect("pack params")
+                .extend(overrides.as_object().expect("pack overrides").clone());
+            let mut request = DaemonRequest::new(
+                "req-context-pack-defaults",
+                TEST_AGENT_ID,
+                METHOD_CONTEXT,
+                params,
+            );
+            request.workspace_id = Some(workspace_id.clone());
+            dispatch_with_echo_policy_and_workspace_inner(
+                &request, false, &policy, &shutdown, false, None,
+            )
+        };
+        let assert_request = |response: DaemonResponse,
+                              profile: &str,
+                              max_tokens: u32,
+                              candidate_pool: u32| {
+            assert!(response.error.is_none(), "{response:?}");
+            let result = response.result.expect("canonical pack response");
+            assert_eq!(result["success"], true, "{result}");
+            assert_eq!(result["data"]["request"]["profile"], profile);
+            assert_eq!(result["data"]["request"]["maxTokens"], max_tokens);
+            assert_eq!(result["data"]["request"]["candidatePool"], candidate_pool);
+        };
+
+        // Explicit small budgets avoid host-dependent operating-profile caps.
+        assert_request(
+            dispatch_pack(serde_json::json!({"maxTokens": 1200, "candidatePool": 8})),
+            "balanced",
+            1200,
+            8,
+        );
+        let user_config_dir = PathBuf::from(
+            std::env::var_os("XDG_CONFIG_HOME").expect("isolated user config root"),
+        )
+        .join("ee");
+        fs::create_dir_all(&user_config_dir).expect("user config directory");
+        fs::write(
+            user_config_dir.join("config.toml"),
+            "[pack]\ndefault_profile = \"orientation\"\ndefault_max_tokens = 2400\ncandidate_pool = 13\n[memory]\ninclude_global = false\n",
+        )
+        .expect("user pack defaults");
+        for overrides in [serde_json::json!({}), serde_json::json!({"profile": null})] {
+            assert_request(dispatch_pack(overrides), "orientation", 2400, 13);
+        }
+
+        let project_config = fixture.workspace_path.join(".ee/config.toml");
+        fs::write(
+            &project_config,
+            "[pack]\ndefault_profile = \"thorough\"\ndefault_max_tokens = 2500\ncandidate_pool = 17\n",
+        )
+        .expect("workspace pack defaults");
+        for overrides in [serde_json::json!({}), serde_json::json!({"profile": null})] {
+            assert_request(dispatch_pack(overrides), "thorough", 2500, 17);
+        }
+        assert_request(
+            dispatch_pack(serde_json::json!({
+                "profile": "balanced", "maxTokens": 1200, "candidatePool": 8,
+            })),
+            "balanced",
+            1200,
+            8,
+        );
+
+        fs::write(
+            &project_config,
+            "[pack]\ndefault_profile = \"verbose\"\ndefault_max_tokens = 2500\ncandidate_pool = 17\n",
+        )
+        .expect("invalid configured profile");
+        for overrides in [serde_json::json!({}), serde_json::json!({"profile": null})] {
+            let response = dispatch_pack(overrides);
+            let error = response
+                .error
+                .expect("invalid profile is not silently balanced");
+            assert_eq!(error.code, DAEMON_CONTEXT_EXECUTION_FAILED_CODE);
+            assert!(error.message.contains("pack.default_profile"), "{error:?}");
+        }
+        assert_request(
+            dispatch_pack(serde_json::json!({"profile": "compact"})),
+            "compact",
+            2500,
+            17,
+        );
     }
 
     #[test]
