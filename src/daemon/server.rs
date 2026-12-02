@@ -7340,6 +7340,21 @@ fn dispatch_context_with_admission(
             );
         }
     };
+    if matches!(
+        options.memory_scope,
+        MemoryScope::SelfOnly | MemoryScope::Team
+    ) {
+        // The core resolves agent-scoped admission from EE_AGENT_NAME. The
+        // envelope's agent_id attributes this request; it cannot replace the
+        // caller-owned scope context with the long-lived daemon's identity.
+        return DaemonResponse::err(
+            request.request_id.clone(),
+            request.agent_id.clone(),
+            request.workspace_id.clone(),
+            DAEMON_CONTEXT_PARAMS_INVALID_CODE,
+            "agent-specific memory scopes remain local",
+        );
+    }
     policy.read_pools.retain(
         &options
             .database_path
@@ -14722,6 +14737,8 @@ mod tests {
         let shutdown = AtomicBool::new(false);
         let mut invalid_controls = vec![
             serde_json::json!({"memoryScope": "everywhere"}),
+            serde_json::json!({"memoryScope": "self"}),
+            serde_json::json!({"memory_scope": "team"}),
             serde_json::json!({"memoryScope": null}),
             serde_json::json!({"memoryScope": "verified", "memory_scope": "swarm"}),
             serde_json::json!({"strictScope": "true"}),
@@ -14799,6 +14816,184 @@ mod tests {
                 .next()
                 .is_none(),
             "invalid context controls must not create database/index/pack artifacts"
+        );
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn daemon_context_rejects_agent_scopes_without_using_the_daemon_identity() {
+        use crate::core::index::{IndexRebuildOptions, IndexRebuildStatus};
+        use std::collections::BTreeSet;
+
+        const CHILD_MARKER: &str = "EIDETIC_TEST_DAEMON_CONTEXT_AGENT_SCOPE";
+        const DAEMON_AGENT: &str = "daemon-owner";
+        const CALLER_AGENT: &str = "context-caller";
+        const DAEMON_MEMORY: &str = "mem_00000000000000000000005921";
+        const CALLER_MEMORY: &str = "mem_00000000000000000000005922";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let user_root = private_tempdir();
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("current test executable"),
+            )
+            .arg("--exact")
+            .arg("daemon::server::tests::daemon_context_rejects_agent_scopes_without_using_the_daemon_identity")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env(EnvVar::AgentName.name(), DAEMON_AGENT)
+            .env("XDG_CONFIG_HOME", user_root.path())
+            .env("XDG_DATA_HOME", user_root.path())
+            .env_remove(EnvVar::Profile.name())
+            .env_remove(EnvVar::MaxTokens.name())
+            .output()
+            .expect("isolated agent-scope test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"));
+            return;
+        }
+
+        assert_eq!(
+            crate::core::memory_scope::current_agent_name().as_deref(),
+            Some(DAEMON_AGENT)
+        );
+        let fixture = DaemonRememberReportFixture::new();
+        fs::write(
+            fixture.workspace_path.join(".ee/config.toml"),
+            "[memory]\ninclude_global = false\n",
+        )
+        .expect("isolated memory policy");
+        let connection =
+            crate::db::DbConnection::open_file(&fixture.database_path).expect("fixture connection");
+        for (id, agent, content, tags) in [
+            (
+                DAEMON_MEMORY,
+                DAEMON_AGENT,
+                "Quasar scope deployment requires verifying detached release signatures before publication.",
+                Vec::new(),
+            ),
+            (
+                CALLER_MEMORY,
+                CALLER_AGENT,
+                "Quasar scope testing covers transaction rollback and recovery after database contention.",
+                vec!["global".to_owned()],
+            ),
+        ] {
+            connection
+                .insert_memory_with_timestamps(
+                    id,
+                    &crate::db::CreateMemoryInput {
+                        workspace_id: fixture.workspace_id.clone(),
+                        level: "semantic".to_owned(),
+                        kind: "fact".to_owned(),
+                        content: content.to_owned(),
+                        workflow_id: None,
+                        confidence: 0.9,
+                        utility: 0.8,
+                        importance: 0.7,
+                        provenance_uri: Some("test://daemon-context-agent-scope".to_owned()),
+                        trust_class: "human_explicit".to_owned(),
+                        trust_subclass: crate::core::memory_scope::remember_trust_subclass_for_agent(
+                            "ee remember",
+                            Some(agent),
+                        ),
+                        tags,
+                        valid_from: None,
+                        valid_to: None,
+                    },
+                    "2020-01-01T00:00:00Z",
+                    "2020-01-01T00:00:00Z",
+                    id,
+                )
+                .expect("agent-owned fixture memory");
+        }
+        connection.close().expect("close fixture writer");
+        let rebuilt = crate::core::index::rebuild_index(&IndexRebuildOptions {
+            workspace_path: fixture.workspace_path.clone(),
+            database_path: Some(fixture.database_path.clone()),
+            index_dir: None,
+            dry_run: false,
+        })
+        .expect("rebuild fixture index");
+        assert_eq!(rebuilt.status, IndexRebuildStatus::Success);
+        let database_before = fs::read(&fixture.database_path).expect("source before requests");
+        let workspace_id = fixture.workspace_path.display().to_string();
+        let policy = DaemonDispatchPolicy::for_workspace(workspace_id.clone());
+        let shutdown = AtomicBool::new(false);
+        let dispatch_pack = |scope: &str, read_only: bool| {
+            let mut request = DaemonRequest::new(
+                format!("req-context-agent-scope-{scope}-{read_only}"),
+                CALLER_AGENT,
+                METHOD_CONTEXT,
+                serde_json::json!({
+                    "workspacePath": fixture.workspace_path,
+                    "databasePath": fixture.database_path,
+                    "task": "quasar scope",
+                    "sourceMode": "lexical_only",
+                    "strictSourceMode": true,
+                    "speed": "instant",
+                    "profile": "balanced",
+                    "candidatePool": 8,
+                    "maxTokens": 1200,
+                    "relevanceFloor": 0.0,
+                    "noLod": true,
+                    "memoryScope": scope,
+                    "readOnly": read_only,
+                }),
+            );
+            request.workspace_id = Some(workspace_id.clone());
+            let response = dispatch_with_echo_policy_and_workspace_inner(
+                &request, false, &policy, &shutdown, false, None,
+            );
+            assert_eq!(response.request_id, request.request_id);
+            assert_eq!(response.agent_id, CALLER_AGENT);
+            assert_eq!(response.workspace_id, request.workspace_id);
+            response
+        };
+
+        for scope in ["self", "team"] {
+            for read_only in [false, true] {
+                let response = dispatch_pack(scope, read_only);
+                assert!(response.result.is_none(), "{response:?}");
+                let error = response.error.expect("agent-specific scope refused");
+                assert_eq!(error.code, DAEMON_CONTEXT_PARAMS_INVALID_CODE);
+                assert!(error.message.contains("agent-specific memory scopes remain local"));
+            }
+        }
+        assert!(policy.read_pools.state.lock().unwrap().stores.is_empty());
+        assert_eq!(
+            fs::read(&fixture.database_path).expect("source after rejected requests"),
+            database_before,
+            "rejected persisted packs must not create retrieval audits or pack records"
+        );
+
+        // Shared scopes remain usable by a caller whose identity differs from
+        // the daemon, and continue to honor their evidence admission rules.
+        for (scope, expected) in [
+            ("workspace", vec![DAEMON_MEMORY, CALLER_MEMORY]),
+            ("global", vec![CALLER_MEMORY]),
+        ] {
+            let response = dispatch_pack(scope, true);
+            assert!(response.error.is_none(), "{response:?}");
+            let result = response.result.expect("shared-scope pack");
+            assert_eq!(result["success"], true, "{result}");
+            let ids: BTreeSet<_> = result["data"]["pack"]["items"]
+                .as_array()
+                .expect("pack items")
+                .iter()
+                .map(|item| item["memoryId"].as_str().expect("memory identity").to_owned())
+                .collect();
+            assert_eq!(
+                ids,
+                expected.into_iter().map(str::to_owned).collect::<BTreeSet<_>>()
+            );
+        }
+        assert_eq!(
+            fs::read(&fixture.database_path).expect("source after read-only controls"),
+            database_before
         );
     }
 
