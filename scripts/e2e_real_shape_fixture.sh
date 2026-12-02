@@ -72,7 +72,13 @@ if ! command -v cass >/dev/null 2>&1; then
 fi
 CASS_BIN="$(command -v cass)"
 CASS_VERSION="$(cass --version 2>&1 | head -1 | awk '{print $NF}')"
-e2e_log_note "real_cass binary=$CASS_BIN version=$CASS_VERSION"
+CASS_SHA256="$(python3 -c 'import hashlib,sys
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+print(digest.hexdigest())' "$CASS_BIN")"
+e2e_log_note "real_cass binary=$CASS_BIN version=$CASS_VERSION sha256=$CASS_SHA256"
 
 DATA_DIR="$LOG_DIR/cass-data"
 mkdir -p "$DATA_DIR" || { log_drop 1 "cannot create $DATA_DIR"; harness_summary; exit "$?"; }
@@ -82,14 +88,15 @@ step "index the corpus with real cass"
 INDEX_START="$(_harness_now_ns)"
 INDEX_JSON="$LOG_DIR/real-index.json"
 if "$E2E_DIR/real_shape_corpus/index_with_real_cass.sh" \
-        --corpus "$CORPUS" --data-dir "$DATA_DIR" --allow-version-drift \
+        --corpus "$CORPUS" --data-dir "$DATA_DIR" --sha256 "$CASS_SHA256" \
+        --allow-version-drift \
         >"$INDEX_JSON" 2>"$LOG_DIR/real-index.err"; then
     INDEX_MS=$(( ( $(_harness_now_ns) - INDEX_START ) / 1000000 ))
     INDEX_PAYLOAD="$(cat "$INDEX_JSON")"
     e2e_log_note "real_cass_index elapsed_ms=$INDEX_MS payload=$INDEX_JSON"
     assert_jq "$INDEX_PAYLOAD" \
-        "(.conversations == $EXPECTED_SESSIONS) and (.indexer == \"real\")" \
-        "real cass indexed every session in the corpus"
+        "(.conversations == $EXPECTED_SESSIONS) and (.indexer == \"real\") and (.binary_sha256 == \"$CASS_SHA256\") and (.path_policy == \"basename_cass_no_symlink\")" \
+        "real cass indexed every session in the corpus and recorded the executable digest"
     assert_jq "$INDEX_PAYLOAD" '.messages >= 3000' \
         "indexing through real cass yields at least 3k spans"
     assert_jq "$INDEX_PAYLOAD" '.hits > 0' \

@@ -48,6 +48,13 @@ imports from that same index. The summary records `cass_mode`, executable
 identity and the indexer's observations. Message counts come from CASS.
 Grading retains the original JSONL line coordinates for both connectors.
 
+`index_with_real_cass.sh` requires the same `--sha256` before it copies or
+indexes. The version pin stays `0.8.0`. `--allow-version-drift` records the
+other version in the receipt and still checks the digest. The executable
+path must be named `cass` and must not contain a symlink component. The
+receipt fields `binary_sha256`, `version_drift` and `path_policy` are how a
+real index is distinguished from the stub emulator.
+
 ## Layout
 
 | Path | Contents |

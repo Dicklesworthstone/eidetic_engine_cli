@@ -33,12 +33,16 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # The pin the bead asks to be RECORDED. A measuring stick read by a different
 # indexer is a different measuring stick, so a mismatch is reported loudly and
 # exits nonzero unless the caller opts out deliberately.
+# The digest is not optional either: --allow-version-drift records a different
+# version, and it still has to name the exact executable bytes.
 EXPECTED_CASS_VERSION="0.8.0"
 
 CORPUS="$REPO_ROOT/tests/fixtures/real_shape_cass"
 DATA_DIR=""
 CASS_BIN="cass"
 ALLOW_VERSION_DRIFT="false"
+SHA256=""
+SELF_TEST="false"
 SMOKE_QUERY="cargo publish"
 
 usage() {
@@ -50,7 +54,11 @@ usage: index_with_real_cass.sh --data-dir DIR [options]
   --corpus DIR           Corpus to index (default: tests/fixtures/real_shape_cass).
   --smoke-query STR      Query that must return >0 hits (default: "cargo publish").
   --cass PATH            Run this cass executable for every phase (default: cass on PATH).
+                         The path basename must be cass and no component may be a symlink.
+  --sha256 HEX           SHA-256 of that executable. Required. Compared before any index.
   --allow-version-drift  Report a cass version other than the pin instead of failing.
+                         Does not skip --sha256.
+  --self-test            Run the pin, digest and path-policy refusals. Does not index.
 USAGE
 }
 
@@ -60,7 +68,9 @@ while [ $# -gt 0 ]; do
         --corpus) CORPUS="${2:?--corpus requires a path}"; shift 2 ;;
         --smoke-query) SMOKE_QUERY="${2:?--smoke-query requires a string}"; shift 2 ;;
         --cass) CASS_BIN="${2:?--cass requires a path}"; shift 2 ;;
+        --sha256) SHA256="${2:?--sha256 requires 64 hex digits}"; shift 2 ;;
         --allow-version-drift) ALLOW_VERSION_DRIFT="true"; shift ;;
+        --self-test) SELF_TEST="true"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) printf 'index_with_real_cass: unknown argument %s\n' "$1" >&2; usage; exit 2 ;;
     esac
@@ -68,14 +78,108 @@ done
 
 fail() { printf 'index_with_real_cass: %s\n' "$1" >&2; exit "${2:-1}"; }
 
-[ -n "$DATA_DIR" ] || { usage; fail "--data-dir is required" 2; }
-[ -d "$CORPUS/home" ] || fail "no corpus at $CORPUS (expected a home/ subtree)"
-[ -f "$CORPUS/manifest.json" ] || fail "no manifest.json under $CORPUS"
+# Same component walk as probe.py assert_no_symlink_component. ee refuses an
+# import binary whose path contains a symlink, so this script refuses first.
+assert_cass_path_policy() {
+    python3 - "$1" <<'PY'
+import os, sys
+path = os.path.abspath(sys.argv[1])
+if os.path.basename(path) != "cass":
+    sys.stderr.write(
+        f"basename is {os.path.basename(path)!r}, expected 'cass'\n"
+    )
+    raise SystemExit(1)
+current = os.sep
+for part in [component for component in path.split(os.sep) if component]:
+    current = os.path.join(current, part)
+    if os.path.islink(current):
+        sys.stderr.write(f"symlink component {current}\n")
+        raise SystemExit(1)
+PY
+}
 
-# REFUSE RATHER THAN FALL BACK. A missing cass is exactly the condition that
-# would otherwise be papered over by the emulator, which is the thing this
-# script exists not to do.
+file_sha256() {
+    python3 -c 'import hashlib,sys
+digest = hashlib.sha256()
+with open(sys.argv[1], "rb") as handle:
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+print(digest.hexdigest())' "$1"
+}
+
+self_test() {
+    local tmp fake digest err rc arms=0
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/ee-real-cass-selftest.XXXXXX")"
+    tmp="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$tmp")"
+    mkdir -p "$tmp/bin"
+    printf '%s\n' '#!/bin/sh' 'echo "cass 9.9.9"' >"$tmp/bin/cass"
+    chmod 755 "$tmp/bin/cass"
+    digest="$(file_sha256 "$tmp/bin/cass")"
+    err="$tmp/err"
+
+    run_arm() {
+        local name="$1" want="$2"
+        shift 2
+        arms=$((arms + 1))
+        set +e
+        "$@" >"$err.out" 2>"$err"
+        rc=$?
+        set -e
+        if [ "$rc" != "$want" ]; then
+            printf 'index_with_real_cass_self_test FAIL %s: rc=%s want=%s\n' "$name" "$rc" "$want" >&2
+            cat "$err" >&2
+            exit 1
+        fi
+    }
+
+    set -e
+    run_arm missing-sha256 2 "$0" --data-dir "$tmp/data"
+    run_arm bad-sha256 2 "$0" --data-dir "$tmp/data" --sha256 notahex
+    run_arm digest-mismatch 8 "$0" --data-dir "$tmp/data" --cass "$tmp/bin/cass" \
+        --sha256 0000000000000000000000000000000000000000000000000000000000000000
+    mkdir -p "$tmp/linkdir"
+    ln -s "$tmp/bin/cass" "$tmp/linkdir/cass"
+    run_arm symlink-path 9 "$0" --data-dir "$tmp/data" --cass "$tmp/linkdir/cass" --sha256 "$digest"
+    run_arm version-pin 4 "$0" --data-dir "$tmp/data" --cass "$tmp/bin/cass" --sha256 "$digest"
+    if grep -q 're-pin deliberately' "$err"; then
+        : # the version-pin arm must name the pin failure
+    else
+        printf 'index_with_real_cass_self_test FAIL version-pin: missing pin message\n' >&2
+        exit 1
+    fi
+    run_arm drift-still-checksums 1 "$0" --data-dir "$tmp/data" \
+        --corpus "$tmp/missing-corpus" --cass "$tmp/bin/cass" \
+        --sha256 "$digest" --allow-version-drift
+    if ! grep -q 'version drift ALLOWED' "$err"; then
+        printf 'index_with_real_cass_self_test FAIL drift-still-checksums: drift was not recorded\n' >&2
+        exit 1
+    fi
+    if grep -q 're-pin deliberately' "$err"; then
+        printf 'index_with_real_cass_self_test FAIL drift-still-checksums: drift still hard-failed the pin\n' >&2
+        exit 1
+    fi
+    printf 'index_with_real_cass_self_test: %s/%s ok\n' "$arms" "$arms"
+}
+
+if [ "$SELF_TEST" = "true" ]; then
+    self_test
+    exit 0
+fi
+
+[ -n "$DATA_DIR" ] || { usage; fail "--data-dir is required" 2; }
+[ -n "$SHA256" ] || fail "--sha256 is required; a version string does not identify the executable" 2
+printf '%s' "$SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' \
+    || fail "--sha256 must be 64 hexadecimal digits" 2
+SHA256="$(printf '%s' "$SHA256" | tr '[:upper:]' '[:lower:]')"
+
+# Identity is checked before the corpus is touched. A wrong binary must not
+# copy transcripts, and a self-test must not depend on the committed fixture.
 command -v "$CASS_BIN" >/dev/null 2>&1 || fail "cass is not on PATH; this script will not fall back to the stub emulator" 3
+assert_cass_path_policy "$CASS_BIN" \
+    || fail "cass path violates the import policy (basename cass, no symlink component)" 9
+ACTUAL_SHA256="$(file_sha256 "$CASS_BIN")"
+[ "$ACTUAL_SHA256" = "$SHA256" ] \
+    || fail "cass sha256 $ACTUAL_SHA256 does not match --sha256 $SHA256" 8
 
 CASS_VERSION="$("$CASS_BIN" --version 2>&1 | head -1 | awk '{print $NF}')"
 printf 'index_with_real_cass: cass_version=%s pinned=%s\n' "$CASS_VERSION" "$EXPECTED_CASS_VERSION" >&2
@@ -86,6 +190,9 @@ if [ "$CASS_VERSION" != "$EXPECTED_CASS_VERSION" ]; then
         fail "cass $CASS_VERSION is not the pinned $EXPECTED_CASS_VERSION; re-pin deliberately or pass --allow-version-drift" 4
     fi
 fi
+
+[ -d "$CORPUS/home" ] || fail "no corpus at $CORPUS (expected a home/ subtree)"
+[ -f "$CORPUS/manifest.json" ] || fail "no manifest.json under $CORPUS"
 
 mkdir -p "$DATA_DIR/home" "$DATA_DIR/xdg/config" "$DATA_DIR/xdg/data" \
          "$DATA_DIR/xdg/cache" "$DATA_DIR/xdg/state" \
@@ -149,14 +256,29 @@ printf 'index_with_real_cass: smoke query %s -> hits=%s\n' "$SMOKE_QUERY" "$HITS
 [ "${HITS:-0}" -gt 0 ] 2>/dev/null \
     || fail "smoke query '$SMOKE_QUERY' returned $HITS hits from a populated index" 7
 
+VERSION_DRIFT="false"
+[ "$CASS_VERSION" = "$EXPECTED_CASS_VERSION" ] || VERSION_DRIFT="true"
 python3 - "$CASS_VERSION" "$EXPECTED_CASS_VERSION" "$CORPUS" "$DATA_DIR" \
-    "$EXPECTED_SESSIONS" "$CONVERSATIONS" "$MESSAGES" "$SMOKE_QUERY" "$HITS" <<'PY'
+    "$EXPECTED_SESSIONS" "$CONVERSATIONS" "$MESSAGES" "$SMOKE_QUERY" "$HITS" \
+    "$SHA256" "$VERSION_DRIFT" <<'PY'
 import json, sys
 
-version, pin, corpus, data, sessions, conversations, messages, query, hits = sys.argv[1:]
-print(json.dumps({"schema": "ee.real_shape_cass.real_index.v1", "cass_version": version,
-                  "pinned_cass_version": pin, "corpus": corpus, "data_dir": data,
-                  "sessions": int(sessions), "conversations": int(conversations),
-                  "messages": int(messages), "smoke_query": query, "hits": int(hits),
-                  "indexer": "real"}))
+(version, pin, corpus, data, sessions, conversations, messages, query, hits,
+ digest, drifted) = sys.argv[1:]
+print(json.dumps({
+    "schema": "ee.real_shape_cass.real_index.v1",
+    "cass_version": version,
+    "pinned_cass_version": pin,
+    "version_drift": drifted == "true",
+    "binary_sha256": digest,
+    "path_policy": "basename_cass_no_symlink",
+    "corpus": corpus,
+    "data_dir": data,
+    "sessions": int(sessions),
+    "conversations": int(conversations),
+    "messages": int(messages),
+    "smoke_query": query,
+    "hits": int(hits),
+    "indexer": "real",
+}))
 PY

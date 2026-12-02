@@ -427,7 +427,7 @@ def provision_real_cass(binary, expected_digest, corpus, root, workspace, env, m
             raise Harness("real CASS executable does not match --cass-sha256", code=CASS_UNAVAILABLE)
         index = subprocess.run(
             [os.path.join(HERE, "index_with_real_cass.sh"), "--cass", binary,
-             "--corpus", corpus, "--data-dir", root],
+             "--sha256", expected_digest, "--corpus", corpus, "--data-dir", root],
             cwd=workspace, env=env, capture_output=True, text=True, timeout=7200)
         if index.returncode:
             raise Harness(f"real CASS index failed ({index.returncode}): {index.stderr[-1500:]}",
@@ -436,7 +436,10 @@ def provision_real_cass(binary, expected_digest, corpus, root, workspace, env, m
         if (not isinstance(receipt, dict) or receipt.get("schema") != "ee.real_shape_cass.real_index.v1"
                 or receipt.get("data_dir") != root or receipt.get("corpus") != corpus
                 or receipt.get("conversations") != len(manifest["sessions"])
-                or receipt.get("indexer") != "real"):
+                or receipt.get("indexer") != "real"
+                or receipt.get("binary_sha256") != expected_digest
+                or receipt.get("path_policy") != "basename_cass_no_symlink"
+                or receipt.get("version_drift") is not False):
             raise Harness("real CASS index receipt does not match the generated corpus")
         listing = subprocess.run(
             [binary, "sessions", "--workspace", workspace, "--json",
