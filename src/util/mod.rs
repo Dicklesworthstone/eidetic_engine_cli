@@ -7,6 +7,26 @@ pub(crate) use fs_boundary::{FsBoundary, boundary_walk_plan, canonicalize_path, 
 
 pub mod radix_ulid_sort;
 
+/// Normalize words for derived similarity and topic signals, never stored text
+/// or content identities. Keep combining marks attached to their word so
+/// scripts with vowel marks do not fragment into unrelated tokens.
+pub(crate) fn normalized_word_tokens(text: &str) -> Vec<String> {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+    let normalized = if text.is_ascii() {
+        text.to_ascii_lowercase()
+    } else {
+        text.to_lowercase().nfc().collect()
+    };
+    normalized
+        .split(|ch: char| {
+            !ch.is_alphanumeric() && (ch.is_ascii() || !is_combining_mark(ch))
+        })
+        .filter(|token| token.chars().any(char::is_alphanumeric))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Canonicalize only a caller-designated trusted prefix. Never use an
 /// arbitrary configured path as `prefix`: doing so would hide hostile symlink
 /// components from downstream safety checks.
@@ -263,6 +283,27 @@ pub(crate) fn redact_path_like_segments_with_placeholder(
 mod tests {
     use super::{path_with_canonical_prefix, path_with_canonical_process_temp_prefix};
     use std::path::Path;
+
+    #[test]
+    fn word_tokens_preserve_unicode_words_and_canonical_equivalence() {
+        assert_eq!(
+            super::normalized_word_tokens("CAFÉ cafe\u{301} — Ошибка,資料 नमस्ते"),
+            vec!["café", "café", "ошибка", "資料", "नमस्ते"],
+        );
+        assert_eq!(
+            super::normalized_word_tokens("cargo-build std::fs foo_bar 123"),
+            vec!["cargo", "build", "std", "fs", "foo", "bar", "123"],
+        );
+        assert!(super::normalized_word_tokens(" \u{301} 🦀 ... ").is_empty());
+        assert_ne!(
+            super::normalized_word_tokens("über"),
+            super::normalized_word_tokens("ber"),
+        );
+        assert_ne!(
+            super::normalized_word_tokens("café"),
+            super::normalized_word_tokens("cafe"),
+        );
+    }
 
     #[test]
     fn process_temp_child_uses_canonical_temp_prefix() {

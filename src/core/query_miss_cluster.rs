@@ -46,11 +46,8 @@ pub struct KnowledgeGapCandidate {
 /// the same key. Empty for blank/whitespace-only queries.
 #[must_use]
 pub fn query_cluster_key(query: &str) -> String {
-    let mut tokens: Vec<String> = query
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_ascii_lowercase)
+    let mut tokens: Vec<String> = crate::util::normalized_word_tokens(query)
+        .into_iter()
         .filter(|token| !is_query_cluster_stopword(token))
         .collect();
     tokens.sort();
@@ -231,6 +228,34 @@ mod tests {
             "minor punctuation should not split equivalent miss demand",
         );
         assert_eq!(query_cluster_key("   "), "");
+    }
+
+    #[test]
+    fn multilingual_misses_keep_distinct_topics_and_accumulate_repeated_demand() {
+        let observations = vec![
+            miss("Ошибка памяти", 2),
+            miss("ПАМЯТИ ошибка!", 1),
+            miss("資料 復元", 2),
+            miss("復元、資料", 1),
+            miss("café timeout", 2),
+            miss("TIMEOUT cafe\u{301}", 1),
+            miss("cafe timeout", 3),
+        ];
+        let candidates = cluster_query_misses(&observations, 3);
+        assert_eq!(candidates.len(), 4);
+        assert!(candidates.iter().all(|candidate| candidate.miss_count == 3));
+        for query in ["ошибка памяти", "資料 復元", "café timeout", "cafe timeout"] {
+            assert!(
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.cluster_key == query_cluster_key(query)),
+                "missing knowledge gap for {query}",
+            );
+        }
+        assert_eq!(query_cluster_key("नमस्ते स्मृति"), "नमस्ते स्मृति");
+        let mut reversed = observations;
+        reversed.reverse();
+        assert_eq!(candidates, cluster_query_misses(&reversed, 3));
     }
 
     #[test]

@@ -1114,11 +1114,8 @@ fn query_miss_cluster_key(query_hash: &str, representative_queries: &[String]) -
 }
 
 fn normalized_query_cluster_key(query: &str) -> String {
-    let mut tokens = query
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(str::to_ascii_lowercase)
+    let mut tokens = crate::util::normalized_word_tokens(query)
+        .into_iter()
         .filter(|token| !is_query_cluster_stopword(token))
         .collect::<Vec<_>>();
     tokens.sort();
@@ -5708,6 +5705,67 @@ mod tests {
             ));
         }
         Ok(())
+    }
+
+    #[test]
+    fn learn_gaps_clusters_multilingual_queries_from_persisted_misses() -> TestResult {
+        let (workspace, database, workspace_id) =
+            seed_learning_workspace("ee-learn-gaps-unicode")?;
+        for (index, query) in ["Ошибка памяти", "ПАМЯТИ ошибка!", "ошибка, памяти"]
+            .into_iter()
+            .enumerate()
+        {
+            insert_query_miss_audit(
+                &database,
+                &workspace_id,
+                &format!("audit_{:026}", index + 40),
+                &format!("hash_unicode_{index}"),
+                "weak_query_recall",
+                Some("search"),
+                Some(query),
+            )?;
+        }
+
+        let options = LearnGapsOptions {
+            workspace: workspace.path().to_path_buf(),
+            since: None,
+            limit: 10,
+        };
+        let report = show_gaps(&options).map_err(|error| error.to_string())?;
+        assert_eq!(report.cluster_count, 1);
+        assert_eq!(report.gaps.len(), 1);
+        let gap = &report.gaps[0];
+        assert_eq!(gap.miss_count, 3);
+        assert_eq!(
+            gap.query_hashes,
+            ["hash_unicode_0", "hash_unicode_1", "hash_unicode_2"],
+        );
+        assert_eq!(gap.representative_redacted_queries.len(), 3);
+        let repeated = show_gaps(&options).map_err(|error| error.to_string())?;
+        assert_eq!(repeated.gaps[0].query_hashes, gap.query_hashes);
+        assert_eq!(repeated.gaps[0].miss_count, gap.miss_count);
+        Ok(())
+    }
+
+    #[test]
+    fn learn_gap_keys_retain_unicode_topics_without_hash_fallback() {
+        for query in ["資料 復元", "Ошибка памяти", "हिंदी स्मृति"] {
+            let key = super::query_miss_cluster_key("hash_fallback", &[query.to_owned()]);
+            assert!(key.starts_with("query:"));
+            assert!(!key.contains("hash_fallback"));
+        }
+        assert_eq!(
+            super::normalized_query_cluster_key("CAFÉ timeout"),
+            super::normalized_query_cluster_key("timeout cafe\u{301}"),
+        );
+        assert_ne!(
+            super::normalized_query_cluster_key("資料 復元"),
+            super::normalized_query_cluster_key("資料 検索"),
+        );
+        assert_ne!(
+            super::normalized_query_cluster_key("café timeout"),
+            super::normalized_query_cluster_key("cafe timeout"),
+        );
     }
 
     #[test]

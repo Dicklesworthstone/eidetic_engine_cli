@@ -224,6 +224,7 @@ impl SearchScoringConfig {
         // Native evidence now observes its own accepted harmful outcomes.
         // Old search handoffs and pack caches must not reuse neutral signals.
         hasher.update(b"native_evidence_feedback_v1");
+        hasher.update(b"unicode_bead_affinity_v1");
         let floor = stale_anchor_floor(self.stale_anchor_penalty);
         if floor < 1.0 {
             hasher.update(b"persisted_code_anchor_freshness_v1");
@@ -836,9 +837,10 @@ fn finite_positive(value: f32) -> Option<f32> {
 }
 
 fn bead_affinity_tokens(text: &str) -> BTreeSet<String> {
-    text.split(|ch: char| !ch.is_ascii_alphanumeric())
-        .filter(|token| token.len() >= 2)
-        .map(str::to_ascii_lowercase)
+    crate::util::normalized_word_tokens(text)
+        .into_iter()
+        // Single ASCII letters are noise; a single CJK character can be a word.
+        .filter(|token| !token.is_ascii() || token.chars().nth(1).is_some())
         .collect()
 }
 
@@ -846,13 +848,7 @@ fn normalize_label_set(values: impl IntoIterator<Item = impl Into<String>>) -> B
     values
         .into_iter()
         .map(Into::into)
-        .flat_map(|value| {
-            value
-                .split(|ch: char| !ch.is_ascii_alphanumeric())
-                .filter(|token| token.len() >= 2)
-                .map(str::to_ascii_lowercase)
-                .collect::<Vec<_>>()
-        })
+        .flat_map(|value| bead_affinity_tokens(&value))
         .collect()
 }
 
@@ -1242,6 +1238,44 @@ mod tests {
         assert_eq!(score.link_overlap, 1);
         assert!(score.value <= DEFAULT_BEAD_AFFINITY_BIAS_CAP);
         assert!(score.capped);
+    }
+
+    #[test]
+    fn bead_affinity_matches_unicode_topics_and_labels_without_accent_collisions() {
+        let context = BeadAffinityContext::new("bd-memory", ["資料", "MÉMOIRE"], "Ошибка ПАМЯТИ");
+        let candidate = BeadAffinityCandidateSignals::new()
+            .with_tags(["資料", "me\u{301}moire"])
+            .with_content("памяти ошибка!");
+        let score = bead_affinity_score(&context, &candidate, DEFAULT_BEAD_AFFINITY_BIAS_CAP);
+        assert_eq!(score.tag_overlap, 2);
+        assert_eq!(score.content_token_overlap, 2);
+        assert!(score.applied());
+        assert!(score.capped);
+
+        for (query, other) in [("über", "ber"), ("café", "caf"), ("資料", "復元")] {
+            let context = BeadAffinityContext::new("bd-memory", [query], query);
+            let candidate = BeadAffinityCandidateSignals::new()
+                .with_tags([other])
+                .with_content(other);
+            assert_eq!(
+                bead_affinity_score(&context, &candidate, DEFAULT_BEAD_AFFINITY_BIAS_CAP).value,
+                0.0,
+                "distinct words {query} and {other} must not share a truncated signal",
+            );
+        }
+    }
+
+    #[test]
+    fn bead_affinity_keeps_single_character_words_and_combining_marks() {
+        let context = BeadAffinityContext::new("bd-memory", ["日"], "नमस्ते");
+        let candidate = BeadAffinityCandidateSignals::new()
+            .with_tags(["日"])
+            .with_content("नमस्ते!");
+        let score = bead_affinity_score(&context, &candidate, DEFAULT_BEAD_AFFINITY_BIAS_CAP);
+        assert_eq!(score.tag_overlap, 1);
+        assert_eq!(score.content_token_overlap, 1);
+        assert_close(score.value, 0.04);
+        assert!(super::bead_affinity_tokens("a I x \u{301}").is_empty());
     }
 
     #[test]
@@ -1680,10 +1714,11 @@ mod tests {
     #[test]
     fn policy_hash_invalidates_legacy_pack_normalization() {
         let config = SearchScoringConfig::default();
-        // Reproduce the pre-fix cache identity: it bound configuration but not
-        // the fixed proven-rule multiplier or the resulting pack projection.
+        // Hold clock semantics fixed while adding prior policy inputs in
+        // stages, so an unrelated version change cannot make this gate pass.
         let mut legacy = blake3::Hasher::new();
         legacy.update(super::SEARCH_SCORING_POLICY_V1.as_bytes());
+        legacy.update(b"\0recency_clock=utc_unix_minute_v1");
         for (name, value) in [
             ("recency_tau_days", config.recency_tau_days),
             ("confidence_floor", config.confidence_floor),
@@ -1737,6 +1772,12 @@ mod tests {
             "packs and handoffs without native evidence feedback must not be reused"
         );
         legacy.update(b"native_evidence_feedback_v1");
+        assert_ne!(
+            config.policy_hash(),
+            format!("blake3:{}", legacy.finalize().to_hex()),
+            "packs and handoffs must not reuse ASCII-only bead affinity"
+        );
+        legacy.update(b"unicode_bead_affinity_v1");
         let expected_hash = format!("blake3:{}", legacy.finalize().to_hex());
         assert_eq!(config.policy_hash(), expected_hash);
     }
