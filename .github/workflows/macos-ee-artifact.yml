@@ -44,7 +44,7 @@ jobs:
           # FLOATING nightly by itself; this input is what dates the install --
           # which matters more here than elsewhere, since this job produces a
           # RELEASE ARTIFACT and a floating compiler makes it unreproducible.
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           targets: aarch64-apple-darwin
 
       - name: Build ee

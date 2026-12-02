@@ -13,9 +13,11 @@
 # host that gates a release and the host that builds the artifact can disagree
 # about what `nightly` means.
 #
-# nightly-2026-08-31 is the date standardised across this workspace. Bump it
-# deliberately, as its own commit, after a green gate -- never by letting it
-# float.
+# nightly-2026-12-02 is the date standardised across this workspace. The
+# previous operational pin was nightly-2026-08-31. Bump it deliberately, as
+# its own commit, after a green gate -- never by letting it float. This
+# 2026-12-02 move was requested explicitly; a compile gate on this nightly
+# had not been run when the pin changed.
 #
 # This sentence named nightly-2026-08-25 until 2026-09-21, six days behind the
 # `channel` two lines below it. Every OPERATIONAL value was already coherent --
@@ -29,6 +31,6 @@
 # CHANGELOG.md:388 still says 08-25 and MUST KEEP SAYING IT: that entry records
 # what was true at that release, which is the one place the old value belongs.
 [toolchain]
-channel = "nightly-2026-08-31"
+channel = "nightly-2026-12-02"
 components = ["rustfmt", "clippy"]
 profile = "default"

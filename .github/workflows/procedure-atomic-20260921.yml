@@ -21,7 +21,7 @@ jobs:
     outputs:
       source: ${{ steps.commit.outputs.source }}
     env:
-      RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      RUSTUP_TOOLCHAIN: nightly-2026-12-02
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
       - name: Preserve source bytes during checkout
@@ -36,7 +36,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt
       - name: Apply exact reviewed changes and parse edited Rust units
         shell: bash
@@ -153,7 +153,7 @@ jobs:
     permissions:
       contents: read
     env:
-      RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      RUSTUP_TOOLCHAIN: nightly-2026-12-02
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -201,7 +201,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt, clippy
       - name: Run nine procedure atomicity regressions
         run: |

@@ -3333,7 +3333,10 @@ mod tests {
             // workers have
             // one; the workers bd-8ig10 was verified on did not
             // (bd-context-pack-golden-stale-and-load-sensitive-8ig10).
-            .env("XDG_DATA_HOME", workspace.join(".ee").join("empty-user-data"))
+            .env(
+                "XDG_DATA_HOME",
+                workspace.join(".ee").join("empty-user-data"),
+            )
             .env("EE_L2_PACK_CACHE_DISABLE", "1")
             .arg("--json")
             .arg("--workspace")
@@ -3781,7 +3784,10 @@ mod tests {
                 workspace.join(".ee").join("empty-model-cache"),
             )
             // User-global store isolated for the same reason as the JSON twin.
-            .env("XDG_DATA_HOME", workspace.join(".ee").join("empty-user-data"))
+            .env(
+                "XDG_DATA_HOME",
+                workspace.join(".ee").join("empty-user-data"),
+            )
             .env("EE_L2_PACK_CACHE_DISABLE", "1")
             .arg("--format")
             .arg("markdown")

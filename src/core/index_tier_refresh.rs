@@ -459,11 +459,12 @@ async fn build_tier(
         &producer,
         embedder.dimension(),
         Quantization::F16,
-    ).map_err(|_| refused("native tier writer could not be created"))?
-        // The retained native tier must remain byte-identical. Carry its pair
-        // nonce into the new tier; EE atomically publishes the whole directory.
-        // A different nonce would silently disable quality on native reopen.
-        .with_publication_nonce(publication_nonce);
+    )
+    .map_err(|_| refused("native tier writer could not be created"))?
+    // The retained native tier must remain byte-identical. Carry its pair
+    // nonce into the new tier; EE atomically publishes the whole directory.
+    // A different nonce would silently disable quality on native reopen.
+    .with_publication_nonce(publication_nonce);
     let embedded = batch::embed_batches_with(
         publish_lock.cx,
         embedder,

@@ -22,12 +22,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt
       - name: Prepare guarded source blobs and test the real cache kernel
         env:
           GH_TOKEN: ${{ github.token }}
-          RUSTUP_TOOLCHAIN: nightly-2026-08-31
+          RUSTUP_TOOLCHAIN: nightly-2026-12-02
         run: |
           set -euo pipefail
           python3 - <<'PYTHON'

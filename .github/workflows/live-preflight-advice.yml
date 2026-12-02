@@ -19,11 +19,11 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt
       - name: Check committed preflight and shared admission source formatting
         env:
-          RUSTUP_TOOLCHAIN: nightly-2026-08-31
+          RUSTUP_TOOLCHAIN: nightly-2026-12-02
         run: |
           set -euo pipefail
           rustfmt --check --edition 2024 --config-path rustfmt.toml --config skip_children=true \

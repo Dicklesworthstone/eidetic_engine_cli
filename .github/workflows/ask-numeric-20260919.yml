@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      RUSTUP_TOOLCHAIN: nightly-2026-12-02
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -35,16 +35,16 @@ jobs:
           fetch-depth: 1
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
             ~/.cargo/registry
             target
-          key: ask-numeric-${{ runner.os }}-nightly-2026-08-31-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ask-numeric-${{ runner.os }}-nightly-2026-12-02-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            ask-numeric-${{ runner.os }}-nightly-2026-08-31-${{ hashFiles('Cargo.lock') }}-
-            ask-evidence-${{ runner.os }}-nightly-2026-08-31-${{ hashFiles('Cargo.lock') }}-
+            ask-numeric-${{ runner.os }}-nightly-2026-12-02-${{ hashFiles('Cargo.lock') }}-
+            ask-evidence-${{ runner.os }}-nightly-2026-12-02-${{ hashFiles('Cargo.lock') }}-
       - name: Record the exact unmodified source
         run: |
           git rev-parse HEAD | tee "$RUNNER_TEMP/numeric-source-sha.log"
@@ -157,4 +157,4 @@ jobs:
           path: |
             ~/.cargo/registry
             target
-          key: ask-numeric-${{ runner.os }}-nightly-2026-08-31-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ask-numeric-${{ runner.os }}-nightly-2026-12-02-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}-${{ github.run_attempt }}

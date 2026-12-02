@@ -27,12 +27,12 @@ jobs:
       # bd-niay4. PIN BOTH HALVES OR NEITHER. RUSTUP_TOOLCHAIN overrides the
       # action's install AT INVOCATION TIME, so a bare rustfmt/cargo later in
       # this job resolves through it, not through `toolchain:` below. Pinning
-      # only the action installs components onto nightly-2026-08-31 and then
+      # only the action installs components onto nightly-2026-12-02 and then
       # invokes floating nightly, which does not have them:
       #   error: 'rustfmt' is not installed for the toolchain 'nightly-x86_64-...'
       # That was d315cdc7f, repaired at 021a033b8. Keep equal to
       # rust-toolchain.toml's `channel`; the action does not read that file.
-      RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      RUSTUP_TOOLCHAIN: nightly-2026-12-02
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -47,7 +47,7 @@ jobs:
         run: grep -Fq 'MAX_PREFETCH_RESIDENT_HISTORIES' src/core/cass_prefetch.rs
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt, clippy
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         id: cache

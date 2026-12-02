@@ -284,7 +284,10 @@ pub fn build_agent_sources_report(options: &AgentSourcesOptions) -> AgentSources
         // path-rewrites filter below. Without this, a hyphenated canonical slug
         // like `github-copilot` never equals the underscore-folded `wanted`,
         // so `--only github-copilot` returned zero sources.
-        .filter(|(slug, _)| only.as_deref().is_none_or(|wanted| normalize_connector_slug(slug) == wanted))
+        .filter(|(slug, _)| {
+            only.as_deref()
+                .is_none_or(|wanted| normalize_connector_slug(slug) == wanted)
+        })
         .map(|(slug, paths)| AgentSourceCatalogEntry {
             slug: slug.to_string(),
             probe_paths: if options.include_paths {

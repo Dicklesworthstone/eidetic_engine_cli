@@ -37,12 +37,15 @@ fn benchmark_candidate_unchanged() -> ArtifactSummary {
 }
 
 fn benchmark_candidate_latency_regression() -> ArtifactSummary {
-    ArtifactSummary::new("candidate-bench-latency-regression", ArtifactKind::BenchmarkReport)
-        .with_metric("search_elapsed_ms", MetricValue::timing(280.0)) // 180% of baseline
-        .with_metric("pack_tokens", MetricValue::stable(4000.0))
-        .with_metric("candidate_count", MetricValue::stable(50.0))
-        .with_metric("cache_hit_rate", MetricValue::stable(0.85))
-        .with_metric("memory_rss_mb", MetricValue::resource(260.0, "MB"))
+    ArtifactSummary::new(
+        "candidate-bench-latency-regression",
+        ArtifactKind::BenchmarkReport,
+    )
+    .with_metric("search_elapsed_ms", MetricValue::timing(280.0)) // 180% of baseline
+    .with_metric("pack_tokens", MetricValue::stable(4000.0))
+    .with_metric("candidate_count", MetricValue::stable(50.0))
+    .with_metric("cache_hit_rate", MetricValue::stable(0.85))
+    .with_metric("memory_rss_mb", MetricValue::resource(260.0, "MB"))
 }
 
 fn benchmark_candidate_memory_regression() -> ArtifactSummary {
@@ -58,12 +61,15 @@ fn benchmark_candidate_memory_regression() -> ArtifactSummary {
 }
 
 fn benchmark_candidate_cache_regression() -> ArtifactSummary {
-    ArtifactSummary::new("candidate-bench-cache-regression", ArtifactKind::BenchmarkReport)
-        .with_metric("search_elapsed_ms", MetricValue::timing(150.0))
-        .with_metric("pack_tokens", MetricValue::stable(4000.0))
-        .with_metric("candidate_count", MetricValue::stable(50.0))
-        .with_metric("cache_hit_rate", MetricValue::stable(0.35)) // dropped from 0.85
-        .with_metric("memory_rss_mb", MetricValue::resource(256.0, "MB"))
+    ArtifactSummary::new(
+        "candidate-bench-cache-regression",
+        ArtifactKind::BenchmarkReport,
+    )
+    .with_metric("search_elapsed_ms", MetricValue::timing(150.0))
+    .with_metric("pack_tokens", MetricValue::stable(4000.0))
+    .with_metric("candidate_count", MetricValue::stable(50.0))
+    .with_metric("cache_hit_rate", MetricValue::stable(0.35)) // dropped from 0.85
+    .with_metric("memory_rss_mb", MetricValue::resource(256.0, "MB"))
 }
 
 fn benchmark_candidate_improved() -> ArtifactSummary {

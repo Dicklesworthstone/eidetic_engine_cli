@@ -24,7 +24,7 @@ jobs:
     env:
       # Pin installation and invocation together; never shadow a dated install
       # with a floating RUSTUP_TOOLCHAIN (bd-niay4).
-      RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      RUSTUP_TOOLCHAIN: nightly-2026-12-02
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -38,7 +38,7 @@ jobs:
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt, clippy
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         id: cache

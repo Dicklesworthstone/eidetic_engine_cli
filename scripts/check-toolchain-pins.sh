@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # bd-niay4 — every workflow that installs Rust must pin the repo's toolchain.
 #
-# WHY THIS EXISTS. rust-toolchain.toml pins `channel = "nightly-2026-08-31"` and
+# WHY THIS EXISTS. rust-toolchain.toml pins `channel = "nightly-2026-12-02"` and
 # its own comment states the hazard: a floating nightly means the same commit can
 # build clean on one host and ICE on another, and that failure "presents as a
 # code bug and gets debugged as one". Nineteen of forty-one workflow files
@@ -10,7 +10,7 @@
 #
 #     uses: dtolnay/rust-toolchain@nightly      <- `@nightly` is the ACTION REF
 #     with:
-#       toolchain: nightly-2026-08-31           <- THIS is the toolchain
+#       toolchain: nightly-2026-12-02           <- THIS is the toolchain
 #
 # Without the input, the action installs a floating nightly and exports
 # RUSTUP_TOOLCHAIN, which OVERRIDES rust-toolchain.toml. So the repo's pin is

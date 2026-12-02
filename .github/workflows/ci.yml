@@ -85,7 +85,7 @@ jobs:
         # supply an explicit `toolchain:`, so the branch default is never read.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
 
       - name: Record performance host
         shell: bash
@@ -224,7 +224,7 @@ jobs:
         # bd-niay4: pin to rust-toolchain.toml's channel; the action does not read it.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
 
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
@@ -407,7 +407,7 @@ jobs:
         # bd-niay4: pin to rust-toolchain.toml's channel; the action does not read it.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
 
       - name: Tests
         shell: bash
@@ -653,7 +653,7 @@ jobs:
         # bd-niay4: pin to rust-toolchain.toml's channel; the action does not read it.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           targets: ${{ matrix.target }}
 
       - name: Install Python for target evidence checks
@@ -1680,7 +1680,7 @@ jobs:
         # bd-niay4: pin to rust-toolchain.toml's channel; the action does not read it.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           targets: x86_64-pc-windows-msvc
 
       - name: Windows path resolver and binary smoke test

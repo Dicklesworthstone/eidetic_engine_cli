@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
-      RUSTUP_TOOLCHAIN: nightly-2026-08-31
+      RUSTUP_TOOLCHAIN: nightly-2026-12-02
       CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -51,7 +51,7 @@ jobs:
           retention-days: 7
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         id: cache
         with:
@@ -62,7 +62,7 @@ jobs:
           restore-keys: |
             recovery-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
             typed-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-
-            session-learning-${{ runner.os }}-nightly-2026-08-31-${{ hashFiles('Cargo.lock') }}-
+            session-learning-${{ runner.os }}-nightly-2026-12-02-${{ hashFiles('Cargo.lock') }}-
       - name: Test typed transport and durable recovery consumers
         run: |
           set -euo pipefail

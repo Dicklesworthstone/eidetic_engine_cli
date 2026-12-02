@@ -132,7 +132,7 @@ jobs:
         # and exports RUSTUP_TOOLCHAIN, which overrides rust-toolchain.toml --
         # so the repo's dated pin is silently defeated on the one gate that
         # blocks main. This run resolved rustc 1.100.0-nightly (2026-09-18)
-        # against a pin of nightly-2026-08-31.
+        # against a pin of nightly-2026-12-02.
         #
         # The date is duplicated from rust-toolchain.toml rather than read from
         # it: this action takes the toolchain from its ref or this input and
@@ -142,7 +142,7 @@ jobs:
         # Keep it equal to rust-toolchain.toml's `channel`.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt
 
       - name: Install jq
@@ -643,7 +643,7 @@ jobs:
         # (bd-niay4): the action ref alone would float the toolchain.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: clippy
 
       - name: Cache cargo registry and target
@@ -653,10 +653,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ci-static-clippy-${{ runner.os }}-nightly-2026-08-31-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: ci-static-clippy-${{ runner.os }}-nightly-2026-12-02-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            ci-static-clippy-${{ runner.os }}-nightly-2026-08-31-${{ hashFiles('Cargo.lock') }}-
-            ci-static-clippy-${{ runner.os }}-nightly-2026-08-31-
+            ci-static-clippy-${{ runner.os }}-nightly-2026-12-02-${{ hashFiles('Cargo.lock') }}-
+            ci-static-clippy-${{ runner.os }}-nightly-2026-12-02-
 
       - name: Clippy (all targets, warnings are errors)
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -706,7 +706,7 @@ jobs:
         # the action ref alone would float the toolchain.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           targets: x86_64-pc-windows-msvc
 
       # Cached separately from the host-triple jobs: a Windows-target target/ dir
@@ -721,10 +721,10 @@ jobs:
             ~/.cargo/bin/cargo-xwin
             ~/.cache/cargo-xwin
             target
-          key: ci-static-winxcheck-${{ runner.os }}-nightly-2026-08-31-xwin0.22.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          key: ci-static-winxcheck-${{ runner.os }}-nightly-2026-12-02-xwin0.22.0-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
           restore-keys: |
-            ci-static-winxcheck-${{ runner.os }}-nightly-2026-08-31-xwin0.22.0-${{ hashFiles('Cargo.lock') }}-
-            ci-static-winxcheck-${{ runner.os }}-nightly-2026-08-31-xwin0.22.0-
+            ci-static-winxcheck-${{ runner.os }}-nightly-2026-12-02-xwin0.22.0-${{ hashFiles('Cargo.lock') }}-
+            ci-static-winxcheck-${{ runner.os }}-nightly-2026-12-02-xwin0.22.0-
 
       # Version-pinned deliberately: an unpinned cargo-xwin would make this gate's
       # verdict depend on whatever version published most recently, which is the

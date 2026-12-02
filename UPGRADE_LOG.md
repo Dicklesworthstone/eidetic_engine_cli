@@ -1,5 +1,11 @@
 # Dependency Upgrade Log
 
+## 2026-12-01 — toolchain pin nightly-2026-08-31 -> nightly-2026-12-02
+
+`rust-toolchain.toml` now pins `nightly-2026-12-02` (`rustc 1.102.0-nightly (852931e6d 2026-12-01)`). Every `.github/workflows` `toolchain:` input and `RUSTUP_TOOLCHAIN:` assignment moved with it, and cache keys that embedded the old date moved so a new nightly cannot restore objects built by the previous one. `scripts/check-toolchain-pins.sh` reports 84 invocations and 84 pins, and its self-test is 9/9. The self-test fixture still uses `nightly-2026-08-31` as its own sample channel. CHANGELOG history that names `nightly-2026-08-25` was left alone.
+
+Five Rust files needed a reformat under rustfmt 1.12.0-nightly and were formatted with `skip_children`. No compile or test gate was run on this nightly before the pin changed.
+
 ## 2026-12-01 — compatible registry patches and curve25519-dalek 5.1.0
 
 Direct crates.io dependencies were compared with the latest stable releases. Only semver-compatible patches with no API migration were applied. Exact franken-stack pins, the `wasm-bindgen-futures <0.4.79` cap, and the `frankensearch-index` exact pins on `arc-swap` and `rustix` were left in place.

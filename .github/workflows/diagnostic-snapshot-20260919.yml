@@ -44,7 +44,7 @@ jobs:
           # Pinning it changes nothing here because this input overrides the
           # branch default, which was measured across all 84
           # dtolnay/rust-toolchain usages in .github/workflows before the pin.
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt, clippy
       - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         id: cache

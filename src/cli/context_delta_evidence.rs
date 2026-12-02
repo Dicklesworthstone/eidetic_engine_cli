@@ -27,7 +27,10 @@ pub(super) fn from_item(item: &PackEvidenceItem) -> ContextDeltaItemSnapshot {
         // Native evidence has no memory diversity key. Keep the shared
         // snapshot shape explicit rather than inventing memory metadata.
         .with_field("diversityKeyHash", Value::Null)
-        .with_field("provenanceHash", json!(blake3_text_hash_for_replay(&provenance)))
+        .with_field(
+            "provenanceHash",
+            json!(blake3_text_hash_for_replay(&provenance)),
+        )
         .with_field("trustClass", json!(item.trust.class.as_str()))
         .with_field(
             "trustSubclass",

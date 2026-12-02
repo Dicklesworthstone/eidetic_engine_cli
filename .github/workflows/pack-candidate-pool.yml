@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           components: rustfmt
       - name: Prepare the narrowly scoped source changes
         shell: bash

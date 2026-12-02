@@ -126,7 +126,7 @@ jobs:
         # all, so pinning this half alone is correct here -- see ce84cb0d6.
         uses: dtolnay/rust-toolchain@be39649afda95dbf70f87cce95f68b8d5797b296
         with:
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
 
       - name: Install jq
         run: sudo apt-get update && sudo apt-get install -y jq
@@ -295,7 +295,7 @@ jobs:
           # is the job that actually produces the per-target artifacts, so a
           # floating compiler here is the one that makes a RELEASE
           # unreproducible across days.
-          toolchain: nightly-2026-08-31
+          toolchain: nightly-2026-12-02
           targets: ${{ matrix.target }}
 
       - name: Install cross
