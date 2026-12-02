@@ -4803,13 +4803,29 @@ fn content_similarity(left: &str, right: &str) -> f32 {
 }
 
 fn normalized_content_tokens(content: &str) -> Vec<String> {
-    content
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .filter_map(|token| {
-            let token = token.trim().to_ascii_lowercase();
-            (token.len() >= 2).then_some(token)
+    let normalized = normalized_similarity_text(content);
+    normalized
+        .split(|character: char| !is_similarity_token_character(character))
+        .filter(|token| {
+            token.chars().count() >= 2 && token.chars().any(char::is_alphanumeric)
         })
+        .map(str::to_owned)
         .collect()
+}
+
+// Similarity projections may normalize text; stored bodies, content-addressed
+// identities and rendered source evidence must retain their original bytes.
+fn normalized_similarity_text(content: &str) -> String {
+    if content.is_ascii() {
+        return content.to_ascii_lowercase();
+    }
+    let lowercase = content.to_lowercase();
+    unicode_normalization::UnicodeNormalization::nfc(lowercase.as_str()).collect()
+}
+
+fn is_similarity_token_character(character: char) -> bool {
+    character.is_alphanumeric()
+        || (!character.is_ascii() && unicode_normalization::char::is_combining_mark(character))
 }
 
 fn is_direct_conflict(left: &PackDraftItem, right: &PackDraftItem) -> bool {
@@ -9688,13 +9704,14 @@ fn normalized_terms(content: &str) -> Vec<String> {
     #[cfg(test)]
     NORMALIZED_TERMS_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
 
-    let mut terms = content
+    let normalized = normalized_similarity_text(content);
+    let mut terms = normalized
         .split_whitespace()
         .map(|term| {
-            term.trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
-                .to_ascii_lowercase()
+            term.trim_matches(|character: char| !is_similarity_token_character(character))
+                .to_owned()
         })
-        .filter(|term| !term.is_empty())
+        .filter(|term| term.chars().any(char::is_alphanumeric))
         .collect::<Vec<_>>();
     terms.sort_unstable();
     terms.dedup();
@@ -16784,6 +16801,137 @@ mod tests {
             (similarity - expected).abs() < f32::EPSILON,
             format!("Jaccard similarity should be {expected}, got {similarity}"),
         )
+    }
+
+    #[test]
+    fn similarity_tokenizers_preserve_unicode_without_changing_ascii_boundaries() {
+        let text = "«ÉCOLE» e\u{301}cole ПАМЯТЬ память 日本語 q\u{301} हिंदी 🧠 \u{301}";
+        assert_eq!(
+            super::normalized_terms(text),
+            ["q\u{301}", "école", "память", "हिंदी", "日本語"],
+        );
+        assert_eq!(
+            super::normalized_content_tokens(text),
+            ["école", "école", "память", "память", "日本語", "q\u{301}", "हिंदी"],
+        );
+        assert_ne!(
+            super::normalized_terms("ÜBER"),
+            super::normalized_terms("ber"),
+        );
+        assert_ne!(
+            super::normalized_terms("café"),
+            super::normalized_terms("caf"),
+        );
+        assert_eq!(
+            super::normalized_terms("Run cargo-fmt --CHECK before release."),
+            ["before", "cargo-fmt", "check", "release", "run"],
+        );
+        assert_eq!(
+            super::normalized_content_tokens("Run cargo-fmt --CHECK before release."),
+            ["run", "cargo", "fmt", "check", "before", "release"],
+        );
+        assert!(super::normalized_content_tokens("a é 日").is_empty());
+    }
+
+    #[test]
+    fn unicode_overlap_drives_mmr_and_submodular_selection_without_rewriting_bodies()
+    -> TestResult {
+        let budget = TokenBudget::new(1_000).map_err(|error| error.to_string())?;
+        let determinism = Deterministic::from_seed(71);
+        let mut workspace = arena_workspace();
+        for (first, duplicate, distinct) in [
+            (
+                "«ПАМЯТЬ» ДАННЫЕ",
+                "память данные.",
+                "резервирование восстановление",
+            ),
+            ("記憶 データ", "「記憶」 データ。", "復元 検証"),
+            ("«ÉCOLE» CAFÉ", "e\u{301}cole cafe\u{301}.", "prüfen über"),
+            ("हिंदी स्मृति", "«हिंदी» स्मृति।", "परीक्षण पुनर्प्राप्ति"),
+        ] {
+            let candidates = vec![
+                candidate_with_content(1, 1.0, 0.5, 10, first)?,
+                candidate_with_content(2, 0.9, 0.5, 10, duplicate)?,
+                candidate_with_content(3, 0.8, 0.5, 10, distinct)?,
+            ];
+            for profile in [ContextPackProfile::Balanced, ContextPackProfile::Submodular] {
+                let options = PackAssemblyOptions {
+                    include_coverage_fill: false,
+                    include_anti_pattern_first: false,
+                    output_redaction_enabled: false,
+                    ..classic_pack_options()
+                };
+                let draft = assemble_draft_with_profile_and_options_seeded(
+                    profile,
+                    "select distinct knowledge",
+                    budget,
+                    candidates.clone(),
+                    options,
+                    &determinism,
+                )
+                .map_err(|error| error.to_string())?;
+                assert_eq!(
+                    draft
+                        .items
+                        .iter()
+                        .map(|item| item.memory_id)
+                        .collect::<Vec<_>>(),
+                    [memory_id(1), memory_id(3)],
+                    "{profile:?}: equivalent Unicode terms must not consume another slot",
+                );
+                assert_eq!(draft.items[0].content, first);
+                assert_eq!(draft.items[1].content, distinct);
+                assert_eq!(draft.omitted.len(), 1);
+                assert_eq!(draft.omitted[0].memory_id, memory_id(2));
+                assert_eq!(
+                    draft.omitted[0].reason,
+                    PackOmissionReason::RedundantCandidate,
+                );
+                // Reuse both selector implementations, including pooled scratch,
+                // without changing ranking, omission evidence or original text.
+                for arena_mode in [
+                    super::ArenaMode::RequestScoped,
+                    super::ArenaMode::WorkspaceReuse,
+                ] {
+                    let reused = assemble_draft_with_profile_and_options_seeded_in_workspace(
+                        profile,
+                        "select distinct knowledge",
+                        budget,
+                        candidates.clone(),
+                        PackAssemblyOptions {
+                            arena_mode,
+                            ..options
+                        },
+                        &determinism,
+                        &mut workspace,
+                    )
+                    .map_err(|error| error.to_string())?;
+                    assert_packs_equal_across_arena_mode(&draft, &reused, "Unicode similarity")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn consensus_recognizes_unicode_subjects_without_synthetic_diversity_keys() -> TestResult {
+        let first = "КЭШ ДАННЫХ";
+        let second = "кэш данных.";
+        let draft = draft_from_candidates(vec![
+            candidate_with_content(1, 1.0, 0.5, 10, first)?,
+            candidate_with_content(2, 0.9, 0.5, 10, second)?,
+        ])?;
+        let report = super::analyze_pack_consensus_conflicts(&draft);
+        assert_eq!(report.consensus.len(), 1);
+        assert_eq!(
+            report.consensus[0].member_memory_ids,
+            [memory_id(1), memory_id(2)],
+        );
+        assert_eq!(report.consensus[0].semantic_similarity_min, 1.0);
+        assert!(report.conflicts.is_empty());
+        assert_eq!(draft.items[0].content, first);
+        assert_eq!(draft.items[1].content, second);
+        Ok(())
     }
 
     #[test]
