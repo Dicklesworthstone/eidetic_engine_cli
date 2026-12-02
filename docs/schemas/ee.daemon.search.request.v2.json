@@ -41,6 +41,11 @@
       "type": "string",
       "enum": ["self", "team", "global", "workspace", "verified", "swarm"]
     },
+    "noGlobal": {
+      "type": "boolean",
+      "default": false,
+      "description": "Exclude the user-global store from search and pack retrieval, independently of memoryScope. Omitted when false for compatibility with older daemons; clients fall back locally if a daemon rejects an explicit true value."
+    },
     "strictScope": { "type": "boolean" }
   }
 }

@@ -3025,6 +3025,8 @@ pub struct DaemonSearchParams {
     strict_source_mode: bool,
     #[serde(default = "daemon_search_default_memory_scope")]
     memory_scope: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_global: bool,
     #[serde(default)]
     strict_scope: bool,
 }
@@ -3062,6 +3064,7 @@ impl DaemonSearchParams {
             source_mode: options.source_mode.as_str().to_owned(),
             strict_source_mode: options.strict_source_mode,
             memory_scope: options.memory_scope.as_str().to_owned(),
+            no_global: options.no_global,
             strict_scope: options.strict_scope,
         }
     }
@@ -3177,7 +3180,7 @@ impl DaemonSearchParams {
                 source_mode,
                 strict_source_mode: self.strict_source_mode,
                 memory_scope,
-                no_global: false,
+                no_global: self.no_global,
                 strict_scope: self.strict_scope,
             },
             kind,
@@ -6876,6 +6879,7 @@ struct DaemonContextParams {
     source_mode: SearchSourceMode,
     strict_source_mode: bool,
     memory_scope: MemoryScope,
+    no_global: bool,
     strict_scope: bool,
     as_of: Option<chrono::DateTime<chrono::Utc>>,
     include_tombstoned: bool,
@@ -6925,6 +6929,7 @@ impl DaemonContextParams {
             &["sourceMode", "source_mode"],
             &["strictSourceMode", "strict_source_mode"],
             &["memoryScope", "memory_scope"],
+            &["noGlobal", "no_global"],
             &["strictScope", "strict_scope"],
             &["asOf", "as_of"],
             &["includeTombstoned", "include_tombstoned"],
@@ -7047,6 +7052,7 @@ impl DaemonContextParams {
             )?
             .unwrap_or(false),
             memory_scope,
+            no_global: optional_bool_any(object, &["noGlobal", "no_global"])?.unwrap_or(false),
             strict_scope: optional_bool_any(object, &["strictScope", "strict_scope"])?
                 .unwrap_or(false),
             as_of,
@@ -7165,7 +7171,7 @@ impl DaemonContextParams {
             relevance_floor: self.relevance_floor,
             redaction_level: self.redaction_level,
             memory_scope: self.memory_scope,
-            no_global: false,
+            no_global: self.no_global,
             strict_scope: self.strict_scope,
             ppr_weight: self.ppr_weight,
             changed_symbols: self.changed_symbols.clone(),
@@ -10178,6 +10184,229 @@ mod tests {
             explain_performance,
             "performance request bit must survive strict wire decoding"
         );
+    }
+
+    #[test]
+    fn daemon_search_global_exclusion_round_trips_without_changing_default_requests() {
+        let workspace = private_tempdir();
+        let workspace_path = workspace.path().canonicalize().expect("canonical workspace");
+        let base = serde_json::json!({
+            "schema": DAEMON_SEARCH_REQUEST_SCHEMA_V2,
+            "query": "release",
+            "workspacePath": workspace_path,
+        });
+        let (mut options, _, _, _) = DaemonSearchParams::from_value(&base)
+            .expect("legacy-compatible request")
+            .into_search_parts(&workspace_path.display().to_string())
+            .expect("authorized search options");
+        assert!(!options.no_global);
+        for no_global in [false, true] {
+            options.no_global = no_global;
+            let wire = serde_json::to_value(DaemonSearchParams::from_search_options(
+                &options, None, &[], false,
+            ))
+            .expect("search request encoding");
+            assert_eq!(
+                wire.get("noGlobal").and_then(serde_json::Value::as_bool),
+                no_global.then_some(true)
+            );
+            let (decoded, _, _, _) = DaemonSearchParams::from_value(&wire)
+                .expect("strict request decoding")
+                .into_search_parts(&workspace_path.display().to_string())
+                .expect("authorized request options");
+            assert_eq!(decoded.no_global, no_global);
+        }
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(1),
+            serde_json::json!("true"),
+        ] {
+            let mut wire = base.clone();
+            wire["noGlobal"] = invalid;
+            assert!(DaemonSearchParams::from_value(&wire).is_err());
+        }
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn daemon_search_pack_and_context_honor_global_store_exclusion() {
+        use crate::core::index::{IndexRebuildOptions, IndexRebuildStatus};
+        use std::collections::BTreeSet;
+
+        const CHILD_MARKER: &str = "EIDETIC_TEST_DAEMON_GLOBAL_EXCLUSION";
+        const LOCAL_MEMORY: &str = "mem_00000000000000000000005931";
+        const GLOBAL_MEMORY: &str = "mem_00000000000000000000005932";
+        const QUERY: &str = "zephyr routing";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let user_root = private_tempdir();
+            let output = std::process::Command::new(
+                std::env::current_exe().expect("current test executable"),
+            )
+            .arg("--exact")
+            .arg("daemon::server::tests::daemon_search_pack_and_context_honor_global_store_exclusion")
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("XDG_CONFIG_HOME", user_root.path())
+            .env("XDG_DATA_HOME", user_root.path())
+            .env("LOCALAPPDATA", user_root.path())
+            .env_remove(EnvVar::Profile.name())
+            .env_remove(EnvVar::MaxTokens.name())
+            .output()
+            .expect("isolated global-exclusion test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"));
+            return;
+        }
+
+        let fixture = DaemonRememberReportFixture::new();
+        fs::write(
+            fixture.workspace_path.join(".ee/config.toml"),
+            "[memory]\nparticipate = true\ninclude_global = true\n",
+        )
+        .expect("enable global participation for the positive control");
+        let local = crate::db::DbConnection::open_file(&fixture.database_path)
+            .expect("local fixture connection");
+        insert_singleflight_memory(
+            &local,
+            &fixture.workspace_id,
+            LOCAL_MEMORY,
+            "Zephyr routing deployment verifies detached release signatures before publishing artifacts.",
+        );
+        local.close().expect("close local fixture writer");
+        let paths = crate::core::global_store::default_global_store_paths_from_env()
+            .expect("isolated global store paths");
+        let (global, global_workspace_id) =
+            crate::core::global_store::open_or_create_global_store(&paths)
+                .expect("global fixture store");
+        insert_singleflight_memory(
+            &global,
+            &global_workspace_id,
+            GLOBAL_MEMORY,
+            "Zephyr routing experiments use transaction rollback to recover database contention safely.",
+        );
+        global.close().expect("close global fixture writer");
+        let _global_embedder =
+            crate::core::index::install_test_hash_workspace_embedder(&global_workspace_id);
+        for options in [
+            IndexRebuildOptions {
+                workspace_path: fixture.workspace_path.clone(),
+                database_path: Some(fixture.database_path.clone()),
+                index_dir: None,
+                dry_run: false,
+            },
+            IndexRebuildOptions {
+                workspace_path: paths.root.clone(),
+                database_path: Some(paths.database_path.clone()),
+                index_dir: Some(paths.index_dir.clone()),
+                dry_run: false,
+            },
+        ] {
+            let rebuilt = crate::core::index::rebuild_index(&options).expect("publish fixture");
+            assert_eq!(rebuilt.status, IndexRebuildStatus::Success);
+        }
+        let local = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("local handoff validation connection");
+        let workspace_id = fixture.workspace_path.display().to_string();
+        let policy = DaemonDispatchPolicy::for_workspace(workspace_id.clone());
+        let shutdown = AtomicBool::new(false);
+        let (mut options, _, _) = singleflight_search_parts(&fixture.workspace_path, QUERY, 8);
+        options.relevance_floor = Some(0.0);
+        options.strict_source_mode = true;
+        options.memory_scope = MemoryScope::Swarm;
+
+        // Repeat the inclusive control after exclusion so neither retrieval
+        // handoffs nor assembled-pack caches can conflate the two policies.
+        for no_global in [false, true, false] {
+            options.no_global = no_global;
+            let expected: BTreeSet<_> = if no_global {
+                vec![LOCAL_MEMORY]
+            } else {
+                vec![LOCAL_MEMORY, GLOBAL_MEMORY]
+            }
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            for method in [METHOD_SEARCH, METHOD_PACK_SEARCH, METHOD_CONTEXT] {
+                let params = if method == METHOD_CONTEXT {
+                    serde_json::json!({
+                        "workspacePath": fixture.workspace_path,
+                        "task": QUERY,
+                        "sourceMode": "lexical_only",
+                        "strictSourceMode": true,
+                        "speed": "instant",
+                        "profile": "balanced",
+                        "candidatePool": 8,
+                        "maxTokens": 1200,
+                        "relevanceFloor": 0.0,
+                        "noLod": true,
+                        "memoryScope": "swarm",
+                        "noGlobal": no_global,
+                        "readOnly": true,
+                    })
+                } else {
+                    serde_json::to_value(DaemonSearchParams::from_search_options(
+                        &options, None, &[], false,
+                    ))
+                    .expect("canonical retrieval request")
+                };
+                let mut request = DaemonRequest::new(
+                    format!("global-exclusion-{method}-{no_global}"),
+                    TEST_AGENT_ID,
+                    method,
+                    params,
+                );
+                request.workspace_id = Some(workspace_id.clone());
+                let response = dispatch_with_echo_policy_and_workspace_inner(
+                    &request, false, &policy, &shutdown, false, None,
+                );
+                assert!(
+                    response.error.is_none(),
+                    "{method} noGlobal={no_global}: {response:?}"
+                );
+                let result = response.result.expect("daemon retrieval response");
+                let ids: BTreeSet<String> = if method == METHOD_PACK_SEARCH {
+                    let handoff = PackSearchHandoff::from_value(result["handoff"].clone())
+                        .expect("versioned pack handoff");
+                    assert!(handoff.matches_request(&options));
+                    assert!(handoff.snapshot_matches(&options, &local));
+                    let mut opposite = options.clone();
+                    opposite.no_global = !no_global;
+                    assert!(
+                        !handoff.matches_request(&opposite),
+                        "a handoff must remain bound to its global-store policy"
+                    );
+                    handoff
+                        .report
+                        .results
+                        .iter()
+                        .map(|hit| hit.doc_id.clone())
+                        .collect()
+                } else if method == METHOD_SEARCH {
+                    let decoded = DaemonSearchResult::from_value(result)
+                        .expect("canonical search response contract");
+                    decoded.response["data"]["results"]
+                        .as_array()
+                        .expect("search results")
+                        .iter()
+                        .map(|hit| hit["docId"].as_str().expect("search identity").to_owned())
+                        .collect()
+                } else {
+                    assert_eq!(result["success"], true, "{result}");
+                    result["data"]["pack"]["items"]
+                        .as_array()
+                        .expect("pack items")
+                        .iter()
+                        .map(|item| item["memoryId"].as_str().expect("pack identity").to_owned())
+                        .collect()
+                };
+                assert_eq!(ids, expected, "{method} noGlobal={no_global}");
+            }
+        }
     }
 
     #[test]
@@ -14637,6 +14866,7 @@ mod tests {
             "beadId": "bd-release",
             "taskPaths": ["src/signing.rs", "src/release.rs", "src/release.rs"],
             "memoryScope": "verified",
+            "noGlobal": true,
             "strictScope": true,
             "sourceMode": "lexical_only",
             "strictSourceMode": true,
@@ -14661,6 +14891,7 @@ mod tests {
         assert_eq!(options.bead_id.as_deref(), Some("bd-release"));
         assert_eq!(options.task_paths, ["src/release.rs", "src/signing.rs"]);
         assert_eq!(options.memory_scope, MemoryScope::Verified);
+        assert!(options.no_global);
         assert!(options.strict_scope);
         assert_eq!(options.source_mode, SearchSourceMode::LexicalOnly);
         assert!(options.strict_source_mode);
@@ -14688,6 +14919,7 @@ mod tests {
             ("beadId", "bead_id"),
             ("taskPaths", "task_paths"),
             ("memoryScope", "memory_scope"),
+            ("noGlobal", "no_global"),
             ("strictScope", "strict_scope"),
             ("sourceMode", "source_mode"),
             ("strictSourceMode", "strict_source_mode"),
@@ -14741,6 +14973,10 @@ mod tests {
             serde_json::json!({"memory_scope": "team"}),
             serde_json::json!({"memoryScope": null}),
             serde_json::json!({"memoryScope": "verified", "memory_scope": "swarm"}),
+            serde_json::json!({"noGlobal": null}),
+            serde_json::json!({"noGlobal": "true"}),
+            serde_json::json!({"no_global": 1}),
+            serde_json::json!({"noGlobal": true, "no_global": false}),
             serde_json::json!({"strictScope": "true"}),
             serde_json::json!({"strictScope": null}),
             serde_json::json!({"strictSourceMode": true, "strict_source_mode": false}),

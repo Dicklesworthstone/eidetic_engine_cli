@@ -943,7 +943,7 @@ Common red flags:
 | Resource profile | `--resource-profile lean\|standard\|swarm_heavy` | Pick pack assembly SLO posture |
 | Retrieval source | `--source-mode lexical_only\|semantic_only\|hybrid`, `--strict-source-mode` | Force lexical-only, semantic-only, or hybrid retrieval before packing; strict mode fails instead of falling back |
 | Retrieval speed | `--speed instant\|default\|quality` | Instant uses lexical retrieval without loading embedding or reranking models; default and quality allow semantic retrieval |
-| Warm retrieval | `--use-daemon`, `--daemon-socket <path>` | Reuse the workspace daemon's loaded search model, with local pack assembly and persistence; fall back to in-process retrieval when the daemon is unavailable or the request cannot be served there |
+| Warm retrieval | `--use-daemon`, `--daemon-socket <path>` | Reuse the workspace daemon's loaded search model, with local pack assembly and persistence; `--no-global` also works on the daemon and excludes the user-global store. Fall back to in-process retrieval when the daemon is unavailable or cannot serve the request, including older daemons that do not support this exclusion |
 | Size | `--max-tokens N`, `--candidate-pool N` | Bound prompt budget and candidate pool |
 | Output format | `--format markdown\|json\|toon`, `--stream --json` | Token-tight prompt text (markdown), parser output (json), stable-field structured output (toon — not smaller than json for packs), or NDJSON frames |
 | JSON diet | `--no-rendered-text`, `--no-skipped`, `--no-meta`, `--no-pack-dna` | Suppress bulky sections for structured consumers |

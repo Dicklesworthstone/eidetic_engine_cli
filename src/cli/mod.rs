@@ -51893,10 +51893,6 @@ fn daemon_search_fallback_degradation(reason: DaemonSearchFallbackReason) -> Sea
 fn daemon_search_unsupported_reason(args: &SearchArgs) -> Option<DaemonSearchFallbackReason> {
     [
         (
-            args.no_global,
-            DaemonSearchFallbackReason::UnsupportedCliOption("--no-global remains in-process"),
-        ),
-        (
             matches!(args.memory_scope, MemoryScope::SelfOnly | MemoryScope::Team),
             // Scope admission still resolves EE_AGENT_NAME in the executing
             // process. The request's agent_id is an attribution field, not a
@@ -52239,11 +52235,7 @@ fn run_context_pack_with_daemon_retrieval(
     }
     let serving = std::sync::Mutex::new(None);
     let provider = |search_options: &SearchOptions, require_cached_local: bool| {
-        let result = if options.no_global {
-            Err(DaemonSearchFallbackReason::UnsupportedCliOption(
-                "--no-global remains in-process",
-            ))
-        } else if !options.filters.filters.is_empty() {
+        let result = if !options.filters.filters.is_empty() {
             Err(DaemonSearchFallbackReason::UnsupportedCliOption(
                 "metadata field filters remain in-process",
             ))
@@ -99308,6 +99300,22 @@ mod tests {
         )
     }
 
+    #[test]
+    fn daemon_search_global_exclusion_remains_daemon_eligible() -> TestResult {
+        let parsed =
+            Cli::try_parse_from(["ee", "search", "release", "--use-daemon", "--no-global"])
+                .map_err(|error| error.to_string())?;
+        let Some(Command::Search(args)) = parsed.command else {
+            return Err("expected Search command".to_owned());
+        };
+        ensure(args.no_global, "global exclusion is explicit")?;
+        ensure_equal(
+            &daemon_search_unsupported_reason(&args),
+            &None,
+            "global exclusion must not force a cold local retrieval",
+        )
+    }
+
     #[cfg(unix)]
     #[test]
     fn daemon_search_agent_scopes_fall_back_before_contacting_a_peer() -> TestResult {
@@ -100388,6 +100396,187 @@ mod tests {
             &Err(DaemonSearchFallbackReason::SocketUnavailable),
             "missing daemon socket fallback reason",
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_global_exclusion_is_preserved_through_legacy_fallback() -> TestResult {
+        use crate::daemon::protocol::{DaemonResponse, read_request, write_response};
+        use crate::daemon::server::{
+            DAEMON_PACK_SEARCH_RESPONSE_SCHEMA_V4, DAEMON_SEARCH_PARAMS_INVALID_CODE,
+            DAEMON_SEARCH_REQUEST_SCHEMA_V2, DAEMON_SEARCH_RESPONSE_SCHEMA_V4,
+            METHOD_CAPABILITIES, METHOD_PACK_SEARCH, METHOD_SEARCH,
+        };
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::time::{Duration, Instant};
+
+        fn accept_before(listener: &UnixListener, deadline: Instant) -> Result<UnixStream, String> {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err("global-exclusion request deadline elapsed".to_owned());
+                        }
+                        stream
+                            .set_nonblocking(false)
+                            .and_then(|()| stream.set_read_timeout(Some(remaining)))
+                            .and_then(|()| stream.set_write_timeout(Some(remaining)))
+                            .map_err(|error| error.to_string())?;
+                        return Ok(stream);
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(error) => {
+                        return Err(format!("global-exclusion request missing: {error}"));
+                    }
+                }
+            }
+        }
+
+        for pack_retrieval in [false, true] {
+            for (no_global, legacy, speed) in [
+                (false, false, crate::search::SpeedMode::Instant),
+                (true, false, crate::search::SpeedMode::Instant),
+                (true, true, crate::search::SpeedMode::Instant),
+                (true, true, crate::search::SpeedMode::Default),
+            ] {
+                let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+                let socket_path = temp.path().join("global-exclusion.sock");
+                let listener =
+                    UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
+                listener
+                    .set_nonblocking(true)
+                    .map_err(|error| error.to_string())?;
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let server = std::thread::spawn(move || -> TestResult {
+                    let method = if pack_retrieval {
+                        METHOD_PACK_SEARCH
+                    } else {
+                        METHOD_SEARCH
+                    };
+                    let negotiate = legacy && speed == crate::search::SpeedMode::Default;
+                    let rounds = if negotiate { 3 } else { 1 };
+                    for phase in 0..rounds {
+                        let mut stream = accept_before(&listener, deadline)?;
+                        let request =
+                            read_request(&mut stream).map_err(|error| error.to_string())?;
+                        let response = if negotiate && phase == 1 {
+                            ensure_equal(
+                                &request.method.as_str(),
+                                &METHOD_CAPABILITIES,
+                                "legacy capability negotiation",
+                            )?;
+                            DaemonResponse::ok(
+                                request.request_id,
+                                request.agent_id,
+                                request.workspace_id,
+                                serde_json::json!({
+                                    "protocol": "ee.daemon",
+                                    "request_schemas": [crate::daemon::DAEMON_REQUEST_SCHEMA_V1],
+                                    "response_schemas": [crate::daemon::DAEMON_RESPONSE_SCHEMA_V1],
+                                    "methods": [method],
+                                    "authorization": {(method): "same_uid_workspace"},
+                                    "method_schemas": {(method): {
+                                        "request": DAEMON_SEARCH_REQUEST_SCHEMA_V2,
+                                        "response": if pack_retrieval {
+                                            DAEMON_PACK_SEARCH_RESPONSE_SCHEMA_V4
+                                        } else {
+                                            DAEMON_SEARCH_RESPONSE_SCHEMA_V4
+                                        },
+                                    }},
+                                    "warm": {"posture": "ready"},
+                                }),
+                            )
+                        } else {
+                            ensure_equal(
+                                &request.method.as_str(),
+                                &method,
+                                "retrieval method",
+                            )?;
+                            ensure_equal(
+                                &request
+                                    .params
+                                    .get("noGlobal")
+                                    .and_then(serde_json::Value::as_bool),
+                                &no_global.then_some(true),
+                                "global exclusion must survive the primary request and every retry",
+                            )?;
+                            if legacy {
+                                DaemonResponse::err(
+                                    request.request_id,
+                                    request.agent_id,
+                                    request.workspace_id,
+                                    DAEMON_SEARCH_PARAMS_INVALID_CODE,
+                                    "unknown field `noGlobal`",
+                                )
+                            } else {
+                                DaemonResponse::ok(
+                                    request.request_id,
+                                    request.agent_id,
+                                    request.workspace_id,
+                                    serde_json::json!({"excludedGlobal": no_global}),
+                                )
+                            }
+                        };
+                        write_response(&mut stream, &response)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                });
+                let options = SearchOptions {
+                    workspace_path: temp.path().to_path_buf(),
+                    database_path: None,
+                    index_dir: None,
+                    query: "release".to_owned(),
+                    limit: 10,
+                    speed,
+                    explain: false,
+                    as_of: None,
+                    include_tombstoned: false,
+                    include_expired: false,
+                    include_future: false,
+                    include_stale: false,
+                    relevance_floor: None,
+                    dedup_mode: SearchDedupMode::DocId,
+                    source_mode: SearchSourceMode::Hybrid,
+                    strict_source_mode: false,
+                    memory_scope: MemoryScope::Swarm,
+                    no_global,
+                    strict_scope: false,
+                };
+                let result = super::search_daemon_response_before(
+                    &socket_path,
+                    &options,
+                    None,
+                    &[],
+                    false,
+                    pack_retrieval,
+                    false,
+                    deadline,
+                );
+                server
+                    .join()
+                    .map_err(|_| "global-exclusion peer panicked".to_owned())??;
+                let expected = if legacy {
+                    Err(DaemonSearchFallbackReason::SearchMethodError(
+                        DAEMON_SEARCH_PARAMS_INVALID_CODE.to_owned(),
+                    ))
+                } else {
+                    Ok(serde_json::json!({"excludedGlobal": no_global}))
+                };
+                ensure_equal(
+                    &result,
+                    &expected,
+                    "older daemons must trigger local fallback, never retry with global access",
+                )?;
+            }
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
