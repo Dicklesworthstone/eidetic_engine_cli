@@ -7208,24 +7208,16 @@ fn query_assist_memory_kind_query(hit: &SearchHit, terms: &[String]) -> Option<S
 }
 
 fn query_assist_terms(text: &str) -> Vec<String> {
-    let normalized = text
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>();
     let mut seen = BTreeSet::new();
     let mut terms = Vec::new();
-    for token in normalized.split_whitespace() {
-        if token.len() < 3 || query_assist_stopword(token) {
+    for token in crate::util::normalized_word_tokens(text) {
+        // A short CJK word is still a useful refinement term. The length
+        // cutoff is an English noise filter, not a Unicode byte budget.
+        if (token.is_ascii() && token.len() < 3) || query_assist_stopword(&token) {
             continue;
         }
-        if seen.insert(token.to_owned()) {
-            terms.push(token.to_owned());
+        if seen.insert(token.clone()) {
+            terms.push(token);
         }
     }
     terms
@@ -8363,16 +8355,28 @@ fn dedupe_hits_on_mutual_information(
         return (hits, 0, eligible_indices.len());
     }
 
+    // Normalize each body once. Pairwise comparisons must not repeatedly
+    // tokenize full memories, particularly now that normalization includes NFC.
+    let token_counts = eligible_indices
+        .iter()
+        .map(|&index| {
+            contents_by_doc_id
+                .get(&hits[index].doc_id)
+                .map_or_else(BTreeMap::new, |content| mi_token_counts(content))
+        })
+        .collect::<Vec<_>>();
     let mut adjacency: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for (left_pos, left_index) in eligible_indices.iter().copied().enumerate() {
-        for right_index in eligible_indices.iter().copied().skip(left_pos + 1) {
-            let Some(left_content) = contents_by_doc_id.get(&hits[left_index].doc_id) else {
-                continue;
-            };
-            let Some(right_content) = contents_by_doc_id.get(&hits[right_index].doc_id) else {
-                continue;
-            };
-            let Some(metrics) = mi_dedup_metrics_for_contents(left_content, right_content) else {
+        for (right_pos, right_index) in eligible_indices
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(left_pos + 1)
+        {
+            let Some(metrics) = mi_dedup_metrics_for_token_counts(
+                &token_counts[left_pos],
+                &token_counts[right_pos],
+            ) else {
                 continue;
             };
             if metrics.cosine_similarity < SEARCH_MI_DEDUP_MIN_COSINE_SIMILARITY
@@ -8536,15 +8540,16 @@ struct SearchMiDedupMetrics {
     normalized_mi: f64,
 }
 
-fn mi_dedup_metrics_for_contents(left: &str, right: &str) -> Option<SearchMiDedupMetrics> {
-    let left_counts = mi_token_counts(left);
-    let right_counts = mi_token_counts(right);
+fn mi_dedup_metrics_for_token_counts(
+    left_counts: &BTreeMap<String, u32>,
+    right_counts: &BTreeMap<String, u32>,
+) -> Option<SearchMiDedupMetrics> {
     if left_counts.is_empty() || right_counts.is_empty() {
         return None;
     }
-    let cosine_similarity = token_cosine_similarity(&left_counts, &right_counts);
-    let mutual_information = token_mutual_information(&left_counts, &right_counts);
-    let min_entropy = token_entropy(&left_counts).min(token_entropy(&right_counts));
+    let cosine_similarity = token_cosine_similarity(left_counts, right_counts);
+    let mutual_information = token_mutual_information(left_counts, right_counts);
+    let min_entropy = token_entropy(left_counts).min(token_entropy(right_counts));
     let normalized_mi = if min_entropy > f64::EPSILON {
         (mutual_information / min_entropy).clamp(0.0, 1.0)
     } else {
@@ -8558,15 +8563,7 @@ fn mi_dedup_metrics_for_contents(left: &str, right: &str) -> Option<SearchMiDedu
 
 fn mi_token_counts(content: &str) -> BTreeMap<String, u32> {
     let mut counts = BTreeMap::new();
-    let mut token = String::new();
-    for ch in content.chars().flat_map(char::to_lowercase) {
-        if ch.is_ascii_alphanumeric() {
-            token.push(ch);
-        } else if !token.is_empty() {
-            *counts.entry(std::mem::take(&mut token)).or_insert(0) += 1;
-        }
-    }
-    if !token.is_empty() {
+    for token in crate::util::normalized_word_tokens(content) {
         *counts.entry(token).or_insert(0) += 1;
     }
     counts
@@ -34586,7 +34583,10 @@ mod tests {
             .prefix("ee-search-miss-fingerprints")
             .tempdir()
             .map_err(|error| error.to_string())?;
-        let root = workspace.path().canonicalize().map_err(|error| error.to_string())?;
+        let root = workspace
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
         let marker = root.join(".ee");
         std::fs::create_dir(&marker).map_err(|error| error.to_string())?;
         let database_path = marker.join("ee.db");
@@ -34632,8 +34632,7 @@ mod tests {
             .list_audit_by_action(audit_actions::SEARCH_MISS_RECORDED, None)
             .map_err(|error| error.to_string())?;
         assert_eq!(misses.len(), 3);
-        let fingerprint =
-            crate::core::query_miss_cluster::query_miss_cluster_hash(queries[0]);
+        let fingerprint = crate::core::query_miss_cluster::query_miss_cluster_hash(queries[0]);
         let mut exact_hashes = queries.map(audit_query_hash).to_vec();
         exact_hashes.sort();
         for miss in &misses {
@@ -34641,7 +34640,11 @@ mod tests {
             let value: serde_json::Value =
                 serde_json::from_str(details).map_err(|error| error.to_string())?;
             assert_eq!(value["queryClusterHash"].as_str(), fingerprint.as_deref());
-            assert!(exact_hashes.iter().any(|hash| value["queryHash"].as_str() == Some(hash.as_str())));
+            assert!(
+                exact_hashes
+                    .iter()
+                    .any(|hash| value["queryHash"].as_str() == Some(hash.as_str()))
+            );
             assert_eq!(value["redaction"]["queryTextStored"], false);
             assert_eq!(value["redaction"]["queryVectorStored"], false);
             for query in queries {
@@ -34656,12 +34659,18 @@ mod tests {
         })
         .map_err(|error| error.to_string())?;
         assert_eq!(report.cluster_count, 1);
-        let gap = report.gaps.first().ok_or("normalized search misses did not form a gap")?;
+        let gap = report
+            .gaps
+            .first()
+            .ok_or("normalized search misses did not form a gap")?;
         assert_eq!(gap.miss_count, 3);
         assert_eq!(gap.query_hashes, exact_hashes);
         assert!(gap.query_hashes.contains(&gap.query_hash));
         assert!(gap.representative_redacted_queries.is_empty());
-        assert_eq!(gap.nearest_existing_evidence_status, "unavailable_raw_query_not_persisted");
+        assert_eq!(
+            gap.nearest_existing_evidence_status,
+            "unavailable_raw_query_not_persisted"
+        );
         Ok(())
     }
 
@@ -34704,6 +34713,60 @@ mod tests {
                 .as_array()
                 .is_some_and(|items| !items.is_empty()),
             "near-memory content terms should produce at least one reformulation"
+        );
+    }
+
+    #[test]
+    fn query_assist_keeps_unicode_refinements_and_excludes_normalized_query_words() {
+        for (query, content, expected_terms) in [
+            ("ОШИБКА", "Ошибка СЕТИ устранена", vec!["сети", "устранена"]),
+            (
+                "ΣΦΆΛΜΑ",
+                "Σφάλμα ΔΙΚΤΎΟΥ σύνδεση",
+                vec!["δικτύου", "σύνδεση"],
+            ),
+            ("資料", "資料 保存 方式", vec!["保存", "方式"]),
+            (
+                "CAFÉ",
+                "cafe\u{301} RÉSEAU configuration",
+                vec!["réseau", "configuration"],
+            ),
+            ("नमस्ते", "नमस्ते दुनिया संग्रह", vec!["दुनिया", "संग्रह"]),
+        ] {
+            let mut candidate = synthetic_hit("mem_unicode_refinement", 0.02);
+            candidate.metadata = Some(serde_json::json!({
+                "content": content,
+                "level": "semantic",
+                "kind": "fact",
+            }));
+            let query_terms = query_assist_terms(query).into_iter().collect();
+            assert_eq!(
+                query_assist_candidate_terms(&candidate, &query_terms),
+                expected_terms,
+                "refinements must retain the actual source words for {query}"
+            );
+            let assist = build_query_assist(
+                query,
+                true,
+                0,
+                RelevanceFloorCounts::new(1, 0),
+                0.05,
+                None,
+                None,
+                1,
+                &[candidate],
+            )
+            .expect("a Unicode near miss should produce query assist");
+            assert!(assist.reformulations.iter().any(|reformulation| {
+                expected_terms
+                    .iter()
+                    .all(|term| reformulation.query.contains(*term))
+            }));
+        }
+        assert_eq!(
+            query_assist_terms("the cargo --check foo_bar to cargo"),
+            vec!["cargo", "check", "foo", "bar"],
+            "ASCII token and stopword behavior stays stable"
         );
     }
 
@@ -35421,6 +35484,84 @@ mod tests {
         let json = report.data_json();
         assert_eq!(json["degraded"][0]["code"], "mi_dedup_candidate_proposed");
         assert_eq!(json["results"][0]["metadata"]["mergedFrom"][0], "mem_b");
+    }
+
+    #[test]
+    fn mi_dedup_normalizes_unicode_without_rewriting_retained_content() {
+        let mut options = source_mode_test_options(SearchSourceMode::Hybrid, false);
+        options.dedup_mode = SearchDedupMode::MutualInformation;
+        for (original, reordered) in [
+            ("ОШИБКА СЕТИ ПОВТОР", "повтор ошибка сети"),
+            ("ΣΦΆΛΜΑ ΔΙΚΤΎΟΥ ΣΎΝΔΕΣΗ", "σύνδεση σφάλμα δικτύου"),
+            (
+                "CAFÉ RÉSEAU VÉRIFIÉ",
+                "ve\u{301}rifie\u{301} cafe\u{301} re\u{301}seau",
+            ),
+            ("資料 保存 方式", "方式 資料 保存"),
+            ("नमस्ते दुनिया संग्रह", "संग्रह नमस्ते दुनिया"),
+        ] {
+            let hits = vec![
+                synthetic_content_hit("mem_original", 0.90, original),
+                synthetic_content_hit("mem_reordered", 0.80, reordered),
+                synthetic_content_hit("mem_distinct", 0.70, "independent graph maintenance"),
+            ];
+            let (deduped, collapsed, eligible) =
+                dedupe_hits_on_mutual_information(hits, &options, None);
+            assert_eq!(eligible, 3);
+            assert_eq!(collapsed, 1, "equivalent words were lost: {original}");
+            assert_eq!(deduped.len(), 2);
+            assert_eq!(deduped[0].doc_id, "mem_original");
+            assert_eq!(deduped[1].doc_id, "mem_distinct");
+            let metadata = deduped[0].metadata.as_ref().unwrap();
+            assert_eq!(metadata["content"], original);
+            assert_eq!(metadata["mergedFrom"], serde_json::json!(["mem_reordered"]));
+        }
+    }
+
+    #[test]
+    fn mi_dedup_keeps_distinct_unicode_memories_with_shared_ascii_tools() {
+        let mut options = source_mode_test_options(SearchSourceMode::Hybrid, false);
+        options.dedup_mode = SearchDedupMode::MutualInformation;
+        let hits = vec![
+            synthetic_content_hit(
+                "mem_network",
+                0.90,
+                "cargo test ошибка сети повтор соединения",
+            ),
+            synthetic_content_hit(
+                "mem_storage",
+                0.80,
+                "cargo test миграция базы проверка таблиц",
+            ),
+        ];
+        let (deduped, collapsed, eligible) =
+            dedupe_hits_on_mutual_information(hits, &options, None);
+        assert_eq!(eligible, 2);
+        assert_eq!(
+            collapsed, 0,
+            "shared tool names must not erase different instructions"
+        );
+        assert_eq!(deduped.len(), 2);
+        assert!(
+            deduped
+                .iter()
+                .all(|hit| hit.metadata.as_ref().unwrap().get("mergedFrom").is_none())
+        );
+    }
+
+    #[test]
+    fn mi_token_counts_preserve_multiplicity_and_canonical_unicode_words() {
+        assert_eq!(
+            mi_token_counts("CAFÉ cafe\u{301} Ошибка ОШИБКА foo_bar foo"),
+            BTreeMap::from([
+                ("café".to_owned(), 2),
+                ("ошибка".to_owned(), 2),
+                ("foo".to_owned(), 2),
+                ("bar".to_owned(), 1),
+            ])
+        );
+        assert_ne!(mi_token_counts("über"), mi_token_counts("ber"));
+        assert!(mi_token_counts("🦀 \u{301} ...").is_empty());
     }
 
     #[test]

@@ -11,20 +11,44 @@ pub mod radix_ulid_sort;
 /// or content identities. Keep combining marks attached to their word so
 /// scripts with vowel marks do not fragment into unrelated tokens.
 pub(crate) fn normalized_word_tokens(text: &str) -> Vec<String> {
-    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    normalized_tokens(text, false)
+}
 
-    let normalized = if text.is_ascii() {
+/// The same word normalization with underscores retained inside identifiers.
+/// This keeps `foo_bar` distinct from prose `foo bar` in extractive answers.
+pub(crate) fn normalized_identifier_tokens(text: &str) -> Vec<String> {
+    normalized_tokens(text, true)
+}
+
+fn normalized_tokens(text: &str, preserve_underscores: bool) -> Vec<String> {
+    use unicode_normalization::char::is_combining_mark;
+
+    let normalized = normalized_lowercase_text(text);
+    normalized
+        .split(|ch: char| {
+            !ch.is_alphanumeric()
+                && !(preserve_underscores && ch == '_')
+                && (ch.is_ascii() || !is_combining_mark(ch))
+        })
+        .filter(|token| {
+            token
+                .chars()
+                .any(|ch| ch.is_alphanumeric() || (preserve_underscores && ch == '_'))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Normalize derived matching text while retaining punctuation and spacing.
+/// Never use this as a replacement for original source or identity bytes.
+pub(crate) fn normalized_lowercase_text(text: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+
+    if text.is_ascii() {
         text.to_ascii_lowercase()
     } else {
         text.to_lowercase().nfc().collect()
-    };
-    normalized
-        .split(|ch: char| {
-            !ch.is_alphanumeric() && (ch.is_ascii() || !is_combining_mark(ch))
-        })
-        .filter(|token| token.chars().any(char::is_alphanumeric))
-        .map(str::to_owned)
-        .collect()
+    }
 }
 
 /// Canonicalize only a caller-designated trusted prefix. Never use an
@@ -303,6 +327,19 @@ mod tests {
             super::normalized_word_tokens("café"),
             super::normalized_word_tokens("cafe"),
         );
+    }
+
+    #[test]
+    fn identifier_tokens_keep_identifiers_and_normalize_only_derived_text() {
+        assert_eq!(
+            super::normalized_identifier_tokens("FOO_BAR __ CAFÉ cafe\u{301} Ошибка_СЕТИ नमस्ते"),
+            vec!["foo_bar", "__", "café", "café", "ошибка_сети", "नमस्ते"],
+        );
+        assert_ne!(
+            super::normalized_identifier_tokens("foo_bar"),
+            super::normalized_identifier_tokens("foo bar"),
+        );
+        assert!(super::normalized_identifier_tokens(" \u{301} 🦀 ... ").is_empty());
     }
 
     #[test]

@@ -738,13 +738,11 @@ const STOPWORDS: &[&str] = &[
     "what", "which", "who", "whom", "whose", "when", "where", "why", "how", "must", "need",
 ];
 
-/// Tokenize text for ask scoring: lowercase, split on non-alphanumeric,
-/// drop stopwords and single-character tokens.
+/// Normalize words for scoring only; citations retain their original bytes.
+/// Keep technical identifiers intact and drop stopwords and single-byte tokens.
 pub fn tokenize_for_ask(text: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_ascii_lowercase())
+    let mut tokens: Vec<String> = crate::util::normalized_identifier_tokens(text)
+        .into_iter()
         .filter(|t| t.len() > 1 && !STOPWORDS.contains(&t.as_str()))
         .collect();
     tokens.sort();
@@ -1739,24 +1737,14 @@ fn ask_query_assist_capture_template_json(question: &str) -> serde_json::Value {
 }
 
 fn ask_query_assist_terms(text: &str) -> Vec<String> {
-    let normalized = text
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() {
-                character.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect::<String>();
     let mut seen = BTreeSet::new();
     let mut terms = Vec::new();
-    for token in normalized.split_whitespace() {
-        if token.len() < 3 || ask_query_assist_stopword(token) {
+    for token in crate::util::normalized_word_tokens(text) {
+        if (token.is_ascii() && token.len() < 3) || ask_query_assist_stopword(&token) {
             continue;
         }
-        if seen.insert(token.to_owned()) {
-            terms.push(token.to_owned());
+        if seen.insert(token.clone()) {
+            terms.push(token);
         }
     }
     terms
@@ -2005,6 +1993,105 @@ mod tests {
         }
         for kept in ["command", "run", "before", "every", "release", "tag"] {
             assert!(tokens.contains(&kept.to_owned()), "{kept} dropped");
+        }
+    }
+
+    #[test]
+    fn tokenize_normalizes_unicode_words_without_merging_identifiers_or_accents() {
+        assert_eq!(
+            tokenize_for_ask("НАСТРОЙКА СЕРВЕРА ΔΟΚΙΜΉ ΜΝΉΜΗΣ CAFÉ cafe\u{301}"),
+            tokenize_for_ask("настройка сервера δοκιμή μνήμης café"),
+        );
+        assert_eq!(
+            tokenize_for_ask("CACHE_TTL std::fs foo-bar __"),
+            vec!["__", "bar", "cache_ttl", "foo", "fs", "std"],
+        );
+        assert_ne!(tokenize_for_ask("cache_ttl"), tokenize_for_ask("cache ttl"));
+        assert_ne!(tokenize_for_ask("café"), tokenize_for_ask("cafe"));
+        assert_ne!(tokenize_for_ask("рара"), tokenize_for_ask("papa"));
+        assert_eq!(tokenize_for_ask("資料 नमस्ते"), vec!["नमस्ते", "資料"]);
+    }
+
+    #[test]
+    fn evaluate_ask_normalizes_unicode_evidence_without_rewriting_source_spans() {
+        for (question, evidence) in [
+            (
+                "НАСТРОЙКА СЕРВЕРА",
+                "настройка сервера требует перезапуска.",
+            ),
+            ("ΔΟΚΙΜΉ ΜΝΉΜΗΣ", "δοκιμή μνήμης διατηρεί αποτέλεσμα."),
+            (
+                "CONFIGURATION CAFÉ",
+                "configuration cafe\u{301} conserve les preuves.",
+            ),
+            ("資料 नमस्ते", "資料 नमस्ते preserved evidence."),
+        ] {
+            let prefix = "🦀 Introduction.\n";
+            let content = format!("{prefix}{evidence}");
+            let report = evaluate_ask(
+                &AskRequest {
+                    question: question.to_owned(),
+                    ..AskRequest::default()
+                },
+                &[AskCandidate {
+                    memory_id: "unicode-source".to_owned(),
+                    content: content.clone(),
+                    confidence: 1.0,
+                    trust_class: "human_explicit".to_owned(),
+                    provenance_uri: Some("manual://unicode-source".to_owned()),
+                    level: "semantic".to_owned(),
+                    kind: "fact".to_owned(),
+                    team_provenance: None,
+                }],
+            );
+            assert!(!report.abstained, "Unicode evidence lost for {question:?}");
+            assert!(!report.extractiveness_violated);
+            assert!(!report.conflict_detected);
+            assert_eq!(report.citations.len(), 1);
+            let citation = &report.citations[0];
+            assert_eq!(citation.memory_id, "unicode-source");
+            assert_eq!(citation.byte_start, prefix.len());
+            assert_eq!(citation.byte_end, content.len());
+            assert_eq!(citation.text, evidence);
+            assert_eq!(&content[citation.byte_start..citation.byte_end], evidence);
+            assert!(
+                report
+                    .answer_text
+                    .as_deref()
+                    .is_some_and(|text| text.contains(evidence))
+            );
+        }
+    }
+
+    #[test]
+    fn unicode_normalization_never_turns_unrelated_or_distinct_terms_into_answers() {
+        for (question, content) in [
+            ("НАСТРОЙКА СЕРВЕРА", "оплата счетов требует подтверждения."),
+            ("ΔΟΚΙΜΉ ΜΝΉΜΗΣ", "πληρωμή λογαριασμού απαιτεί έγκριση."),
+            ("café", "cafe"),
+            ("cache_ttl", "cache ttl"),
+            ("рара", "papa"),
+        ] {
+            let report = evaluate_ask(
+                &AskRequest {
+                    question: question.to_owned(),
+                    ..AskRequest::default()
+                },
+                &[AskCandidate {
+                    memory_id: "unrelated-source".to_owned(),
+                    content: content.to_owned(),
+                    confidence: 1.0,
+                    trust_class: "human_explicit".to_owned(),
+                    provenance_uri: None,
+                    level: "semantic".to_owned(),
+                    kind: "fact".to_owned(),
+                    team_provenance: None,
+                }],
+            );
+            assert!(report.abstained, "unsupported answer to {question:?}");
+            assert!(report.answer_text.is_none());
+            assert!(report.citations.is_empty());
+            assert!(!report.extractiveness_violated);
         }
     }
 
@@ -2574,6 +2661,64 @@ mod tests {
     }
 
     #[test]
+    fn ask_query_assist_keeps_unicode_evidence_terms_and_skips_equivalent_query_terms() {
+        assert_eq!(
+            ask_query_assist_terms("the CAFÉ cafe\u{301} НАСТРОЙКА 資料 नमस्ते du foo_bar"),
+            vec!["café", "настройка", "資料", "नमस्ते", "foo", "bar"],
+        );
+        let evidence = AskNearestEvidence {
+            memory_id: "unicode-evidence".to_owned(),
+            byte_start: 0,
+            byte_end: "настройка cafe\u{301} сервера 資料".len(),
+            text: "настройка cafe\u{301} сервера 資料".to_owned(),
+            score: 0.2,
+        };
+        let reformulations =
+            ask_query_assist_reformulations("НАСТРОЙКА CAFÉ", &[evidence], &BTreeMap::new());
+        assert_eq!(reformulations.len(), 1);
+        assert_eq!(reformulations[0]["query"], "НАСТРОЙКА CAFÉ сервера 資料");
+        assert_eq!(reformulations[0]["matchedDocId"], "unicode-evidence");
+    }
+
+    #[test]
+    fn unicode_query_assist_is_grounded_in_exact_nearest_evidence_after_abstention() {
+        let content = "Настройка сервера требует перезапуска.";
+        let report = evaluate_ask(
+            &AskRequest {
+                question: "КАК ОПЛАТИТЬ СЧЁТ".to_owned(),
+                ..AskRequest::default()
+            },
+            &[AskCandidate {
+                memory_id: "unicode-nearest".to_owned(),
+                content: content.to_owned(),
+                confidence: 1.0,
+                trust_class: "human_explicit".to_owned(),
+                provenance_uri: None,
+                level: "semantic".to_owned(),
+                kind: "fact".to_owned(),
+                team_provenance: None,
+            }],
+        );
+        assert!(report.abstained);
+        assert!(report.answer_text.is_none());
+        assert!(report.citations.is_empty());
+        let json = ask_data_json(&report);
+        assert_eq!(
+            json["queryAssist"]["weakResultReason"],
+            "no_confident_answer"
+        );
+        assert_eq!(json["queryAssist"]["didYouMean"][0]["content"], content);
+        assert_eq!(
+            json["queryAssist"]["reformulations"][0]["query"],
+            "КАК ОПЛАТИТЬ СЧЁТ настройка сервера требует перезапуска",
+        );
+        assert_eq!(
+            json["queryAssist"]["reformulations"][0]["matchedDocId"],
+            "unicode-nearest",
+        );
+    }
+
+    #[test]
     fn ask_query_miss_audit_details_are_hash_only_and_origin_ask() -> Result<(), String> {
         let report = AskReport {
             native_sources: BTreeMap::new(),
@@ -2611,8 +2756,7 @@ mod tests {
         assert_eq!(value["queryHash"], "blake3:test");
         assert_eq!(
             value["queryClusterHash"].as_str(),
-            crate::core::query_miss_cluster::query_miss_cluster_hash(&report.question)
-                .as_deref(),
+            crate::core::query_miss_cluster::query_miss_cluster_hash(&report.question).as_deref(),
         );
         assert_eq!(value["reason"], DEGRADED_NO_ANSWER);
         assert_eq!(value["candidateCount"], 7);
