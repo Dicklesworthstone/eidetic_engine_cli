@@ -9568,8 +9568,9 @@ fn facility_candidate_weight(candidate: &PackCandidate) -> f32 {
 /// Similarity used by the facility-location picker to decide whether
 /// `candidate` is redundant with an already-selected signature.
 ///
-/// Returns `1.0` for an exact memory_id or normalized-content match, then
-/// falls back to the larger of:
+/// Shares MMR's exact-identity rule: the same memory is fully redundant, but
+/// identical text with distinct diversity keys retains independent coverage
+/// (for example, a fact and a decision). Otherwise, falls back to the larger of:
 /// - [`FACILITY_LOCATION_DIVERSITY_KEY_SIMILARITY_FLOOR`] when both sides
 ///   advertise the same `diversity_key` bucket, and
 /// - the Jaccard content overlap from precomputed content terms.
@@ -9588,11 +9589,8 @@ fn facility_signature_similarity(
     candidate: &CandidateSignature,
     selected: &CandidateSignature,
 ) -> f32 {
-    if candidate.memory_id == selected.memory_id {
-        return 1.0;
-    }
-    if candidate.normalized_content == selected.normalized_content {
-        return 1.0;
+    if let Some(similarity) = exact_candidate_signature_similarity(candidate, selected) {
+        return similarity;
     }
 
     let mut similarity = 0.0_f32;
@@ -9744,24 +9742,8 @@ fn candidate_signature_similarity(
     candidate: &CandidateSignature,
     selected: &CandidateSignature,
 ) -> f32 {
-    // Same memory is always fully redundant
-    if candidate.memory_id == selected.memory_id {
-        return 1.0;
-    }
-
-    // Exact content match is fully redundant unless the candidates explicitly
-    // declare distinct diversity keys (for example, consolidation preserves
-    // identical text across different memory kinds/sections such as fact vs
-    // decision), in which case similarity is capped so both kinds remain
-    // eligible in StrictMmr.
-    if candidate.normalized_content == selected.normalized_content {
-        if matches!(
-            (&candidate.diversity_key, &selected.diversity_key),
-            (Some(left), Some(right)) if left != right
-        ) {
-            return 0.5;
-        }
-        return 1.0;
+    if let Some(similarity) = exact_candidate_signature_similarity(candidate, selected) {
+        return similarity;
     }
 
     // Compute content overlap similarity
@@ -9779,6 +9761,30 @@ fn candidate_signature_similarity(
     }
 
     content_similarity
+}
+
+fn exact_candidate_signature_similarity(
+    candidate: &CandidateSignature,
+    selected: &CandidateSignature,
+) -> Option<f32> {
+    if candidate.memory_id == selected.memory_id {
+        return Some(1.0);
+    }
+    if candidate.normalized_content != selected.normalized_content {
+        return None;
+    }
+    // Consolidation preserves identical text across distinct memory kinds.
+    // Neither picker may treat one kind as complete coverage of the other.
+    Some(
+        if matches!(
+            (&candidate.diversity_key, &selected.diversity_key),
+            (Some(left), Some(right)) if left != right
+        ) {
+            0.5
+        } else {
+            1.0
+        },
+    )
 }
 
 fn normalize_redundancy_content(content: &str) -> String {
@@ -16787,6 +16793,89 @@ mod tests {
             similarity < FACILITY_LOCATION_DIVERSITY_KEY_SIMILARITY_FLOOR,
             format!("non-matching diversity_keys must not trigger the floor, got {similarity}"),
         )
+    }
+
+    #[test]
+    fn both_selectors_retain_distinct_kinds_and_omit_same_kind_duplicates() -> TestResult {
+        let budget = TokenBudget::new(1_000).map_err(|error| error.to_string())?;
+        let determinism = Deterministic::from_seed(72);
+        let body = "Run deployment smoke checks before release.";
+        let decision_body = "Run  deployment smoke checks before release.";
+        let candidates = vec![
+            candidate_in_section(1, PackSection::Artifacts, 1.0, 0.9, 16, body)?
+                .with_diversity_key("semantic:fact:untagged"),
+            candidate_in_section(2, PackSection::Decisions, 0.9, 0.8, 16, decision_body)?
+                .with_diversity_key("semantic:decision:untagged"),
+            candidate_in_section(3, PackSection::Artifacts, 0.8, 0.7, 16, body)?
+                .with_diversity_key("semantic:fact:untagged"),
+        ];
+        let mut workspace = arena_workspace();
+        for profile in [ContextPackProfile::Balanced, ContextPackProfile::Submodular] {
+            let options = PackAssemblyOptions {
+                include_coverage_fill: false,
+                include_anti_pattern_first: false,
+                ..classic_pack_options()
+            };
+            let draft = assemble_draft_with_profile_and_options_seeded(
+                profile,
+                "prepare release",
+                budget,
+                candidates.clone(),
+                options,
+                &determinism,
+            )
+            .map_err(|error| error.to_string())?;
+            let mut selected_ids = draft
+                .items
+                .iter()
+                .map(|item| item.memory_id)
+                .collect::<Vec<_>>();
+            selected_ids.sort();
+            assert_eq!(
+                selected_ids,
+                [memory_id(1), memory_id(2)],
+                "{profile:?}: a fact must not exhaust coverage of a distinct decision",
+            );
+            assert_eq!(draft.used_tokens, 32);
+            assert_eq!(draft.omitted.len(), 1);
+            assert_eq!(draft.omitted[0].memory_id, memory_id(3));
+            assert_eq!(
+                draft.omitted[0].reason,
+                PackOmissionReason::RedundantCandidate
+            );
+            let decision = selected_item_for_memory(&draft, memory_id(2))?;
+            assert_eq!(decision.section, PackSection::Decisions);
+            assert_eq!(decision.content, decision_body);
+            assert!(
+                draft
+                    .items
+                    .iter()
+                    .all(|item| item.selected_in != PackSelectionPhase::CoverageFill)
+            );
+
+            for arena_mode in [
+                super::ArenaMode::RequestScoped,
+                super::ArenaMode::WorkspaceReuse,
+            ] {
+                let mut reversed = candidates.clone();
+                reversed.reverse();
+                let reused = assemble_draft_with_profile_and_options_seeded_in_workspace(
+                    profile,
+                    "prepare release",
+                    budget,
+                    reversed,
+                    PackAssemblyOptions {
+                        arena_mode,
+                        ..options
+                    },
+                    &determinism,
+                    &mut workspace,
+                )
+                .map_err(|error| error.to_string())?;
+                assert_packs_equal_across_arena_mode(&draft, &reused, "typed duplicate coverage")?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
