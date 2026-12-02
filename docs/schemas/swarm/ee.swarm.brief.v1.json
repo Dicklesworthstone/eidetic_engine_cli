@@ -99,13 +99,15 @@
     },
     "knowledgeGaps": {
       "type": "array",
-      "description": "Knowledge-gap candidates: queries the swarm repeatedly searched and missed (bd-1n0np.6.4), surfaced from the query-miss audit log. Omitted when empty. Query text is redacted at the source (bd-1n0np.6.3), so each gap is identified by its opaque query hash, repeat count, and miss reasons.",
+      "description": "Knowledge-gap candidates from repeated query misses, omitted when empty. Current rows may group equivalent normalized prose using an opaque versioned fingerprint; legacy rows group by exact query hash. Raw query text and vectors are never exposed.",
       "items": {
         "type": "object",
         "additionalProperties": false,
         "required": ["queryHash", "missCount", "reasons"],
         "properties": {
-          "queryHash": { "type": "string" },
+          "queryHash": { "type": "string", "description": "An exact member query hash, chosen deterministically. Never a normalized cluster fingerprint." },
+          "queryClusterHash": { "type": "string", "pattern": "^qmc:v1:blake3:[0-9a-f]{64}$", "description": "Versioned hash of normalized query words, or exact syntax-bearing query identity. Present only for groups with versioned fingerprints." },
+          "queryHashes": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string" }, "description": "Sorted distinct exact query hashes in a normalized group, including queryHash. Omitted for legacy exact-hash groups." },
           "missCount": { "type": "integer", "minimum": 0 },
           "reasons": { "type": "array", "items": { "type": "string" } }
         }

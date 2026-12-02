@@ -1390,8 +1390,8 @@ fn evaluate_ask_inner(
 
 /// Record an ask abstention in the query-miss ledger.
 ///
-/// The row deliberately stores only a query hash and redaction posture, never
-/// raw question text or vectors. Callers should treat this as best-effort: ask
+/// The row deliberately stores only query fingerprints and redaction posture,
+/// never raw question text or vectors. Callers should treat this as best-effort: ask
 /// answers and abstentions remain useful even when the audit lane is degraded.
 pub fn record_ask_query_miss_best_effort(
     connection: &DbConnection,
@@ -1501,6 +1501,7 @@ fn ask_query_miss_audit_details(query_hash: &str, report: &AskReport, reason: &s
         "schema": "ee.search.query_miss.v1",
         "origin": ASK_QUERY_MISS_ORIGIN,
         "queryHash": query_hash,
+        "queryClusterHash": super::query_miss_cluster::query_miss_cluster_hash(&report.question),
         "reason": reason,
         "status": "abstained",
         "resultCount": 0,
@@ -2608,6 +2609,11 @@ mod tests {
         assert_eq!(value["schema"], "ee.search.query_miss.v1");
         assert_eq!(value["origin"], ASK_QUERY_MISS_ORIGIN);
         assert_eq!(value["queryHash"], "blake3:test");
+        assert_eq!(
+            value["queryClusterHash"].as_str(),
+            crate::core::query_miss_cluster::query_miss_cluster_hash(&report.question)
+                .as_deref(),
+        );
         assert_eq!(value["reason"], DEGRADED_NO_ANSWER);
         assert_eq!(value["candidateCount"], 7);
         assert_eq!(value["nearestEvidenceCount"], 1);

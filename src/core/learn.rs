@@ -16,7 +16,10 @@ use crate::core::curate::{
 use crate::core::outcome::{
     OutcomeRecordOptions, OutcomeRecordReport, OutcomeRecordStatus, record_learning_outcome,
 };
-use crate::core::query_miss_cluster::KNOWLEDGE_GAP_MIN_CLUSTER_MISSES;
+use crate::core::query_miss_cluster::{
+    KNOWLEDGE_GAP_MIN_CLUSTER_MISSES, resolved_query_miss_cluster_hashes,
+    validated_query_miss_cluster_hash,
+};
 use crate::db::{
     CreateAuditInput, CreateCurationCandidateInput, CreateFeedbackEventInput,
     CreateLearningObservationInput, DbConnection, StoredAuditEntry, StoredCurationCandidate,
@@ -618,6 +621,7 @@ impl LearnGapsReport {
 #[derive(Clone, Debug)]
 struct ParsedQueryMiss {
     query_hash: String,
+    query_cluster_hash: Option<String>,
     cluster_key: String,
     reason: String,
     origin: String,
@@ -979,9 +983,15 @@ fn parse_query_miss_audit_entry(entry: &StoredAuditEntry) -> Option<ParsedQueryM
         .to_string();
     let origin = query_miss_origin(&value);
     let representative_redacted_queries = query_miss_representative_queries(&value);
+    let query_cluster_hash = value
+        .get("queryClusterHash")
+        .and_then(serde_json::Value::as_str)
+        .and_then(validated_query_miss_cluster_hash)
+        .map(str::to_owned);
     let cluster_key = query_miss_cluster_key(&query_hash, &representative_redacted_queries);
     Some(ParsedQueryMiss {
         query_hash,
+        query_cluster_hash,
         cluster_key,
         reason,
         origin,
@@ -1046,8 +1056,19 @@ fn query_miss_cluster_assignments<'a>(
     let mut redacted_inputs = Vec::new();
     let mut redacted_by_id: BTreeMap<String, &'a ParsedQueryMiss> = BTreeMap::new();
     let embedder = HashEmbedder::default_256();
+    let resolved = resolved_query_miss_cluster_hashes(misses.iter().map(|miss| {
+        (miss.query_hash.as_str(), miss.query_cluster_hash.as_deref())
+    }));
 
     for (index, miss) in misses.iter().enumerate() {
+        if let Some(cluster_hash) = resolved.get(miss.query_hash.as_str()) {
+            let cluster_key = cluster_hash.map_or_else(
+                || format!("hash:{}", miss.query_hash),
+                |hash| format!("cluster:{hash}"),
+            );
+            assignments.push((cluster_key, *miss));
+            continue;
+        }
         let Some(query) = miss.representative_redacted_queries.first() else {
             assignments.push((miss.cluster_key.clone(), *miss));
             continue;
@@ -1166,8 +1187,28 @@ fn learn_gap_cluster(
         stable_suffix("learn_gap", &cluster.cluster_key, 20)
     );
     let coverage_tag = format!("{GAP_COVERAGE_TAG_PREFIX}{cluster_id}");
+    let mut coverage_tags = BTreeSet::from([coverage_tag.clone()]);
+    if cluster
+        .cluster_key
+        .strip_prefix("cluster:")
+        .and_then(validated_query_miss_cluster_hash)
+        .is_some()
+    {
+        // A remember command issued before this ledger gained normalized
+        // fingerprints still binds the exact member's old gap identity.
+        coverage_tags.extend(cluster.query_hashes.iter().map(|hash| {
+            format!(
+                "{GAP_COVERAGE_TAG_PREFIX}gap_{}",
+                stable_suffix("learn_gap", &format!("hash:{hash}"), 20)
+            )
+        }));
+    }
+    let representative_query_hash = cluster
+        .query_hashes
+        .first()
+        .map_or(cluster.cluster_key.as_str(), String::as_str);
     let remember_template = infer_remember_template(
-        &cluster.cluster_key,
+        representative_query_hash,
         representative_redacted_queries.first(),
     );
     let (nearest_existing_evidence, nearest_existing_evidence_status, top_hit) =
@@ -1183,7 +1224,7 @@ fn learn_gap_cluster(
                 .is_ok_and(|created| created.with_timezone(&Utc) > cluster.last_seen_at)
             && memory_tags
                 .get(&memory.id)
-                .is_some_and(|tags| tags.iter().any(|tag| tag == &coverage_tag))
+                .is_some_and(|tags| tags.iter().any(|tag| coverage_tags.contains(tag)))
     });
     let (status, covered_by, covered_by_created_at) = if let Some(memory) = explicit_coverage {
         (
@@ -1220,11 +1261,7 @@ fn learn_gap_cluster(
 
     LearnGapCluster {
         cluster_id,
-        query_hash: cluster
-            .query_hashes
-            .first()
-            .cloned()
-            .unwrap_or_else(|| cluster.cluster_key.clone()),
+        query_hash: representative_query_hash.to_owned(),
         query_hashes: cluster.query_hashes(),
         demand_score: query_miss_demand_score(cluster, newest_cluster_ts, retention_days),
         miss_count: cluster.miss_count,
@@ -5998,6 +6035,127 @@ mod tests {
         if gap.nearest_existing_evidence_status != "unavailable_raw_query_not_persisted" {
             return Err("coverage must not require persisted query text".to_owned());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn normalized_gap_retains_legacy_coverage_binding_after_audit_upgrade() -> TestResult {
+        use crate::core::ask::{AskRequest, evaluate_ask, record_ask_query_miss_best_effort};
+
+        let (workspace, database, workspace_id) =
+            seed_learning_workspace("ee-learn-gaps-fingerprint-upgrade")?;
+        let query = "restore snapshots";
+        let query_hash = crate::obs::audit_events::query_hash(query);
+        for index in 0..3 {
+            insert_query_miss_audit(
+                &database,
+                &workspace_id,
+                &format!("audit_{:026}", 160 + index),
+                &query_hash,
+                "empty_results",
+                Some("ask"),
+                None,
+            )?;
+        }
+        let options = LearnGapsOptions {
+            workspace: workspace.path().to_path_buf(),
+            since: None,
+            limit: 10,
+        };
+        let before = show_gaps(&options).map_err(|error| error.to_string())?;
+        let legacy_gap = before.gaps.first().ok_or("legacy demand did not form a gap")?;
+        let legacy_coverage_tag = format!("{GAP_COVERAGE_TAG_PREFIX}{}", legacy_gap.cluster_id);
+        assert!(legacy_gap.suggested_command.contains(&legacy_coverage_tag));
+
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        let report = evaluate_ask(
+            &AskRequest {
+                question: query.to_owned(),
+                ..AskRequest::default()
+            },
+            &[],
+        );
+        assert!(report.abstained);
+        record_ask_query_miss_best_effort(&connection, &workspace_id, &report);
+        // Backdate only this isolated fixture after exercising the real writer.
+        // Explicit memory times can then prove strict ordering without either
+        // wall-clock races or a future-created memory being hidden on reads.
+        connection
+            .execute_raw(
+                "UPDATE audit_log SET timestamp = '2020-01-01T00:00:00Z' \
+                 WHERE action = 'search.miss_recorded'",
+            )
+            .map_err(|error| error.to_string())?;
+        let upgraded = show_gaps_with_connection(&options, Some(&connection))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(upgraded.cluster_count, 1);
+        let gap = upgraded.gaps.first().ok_or("upgraded demand did not form a gap")?;
+        assert_eq!(gap.miss_count, 4);
+        assert_eq!(gap.query_hash, query_hash);
+        assert_ne!(gap.cluster_id, legacy_gap.cluster_id);
+        assert_eq!(gap.status, "open");
+        assert!(gap.representative_redacted_queries.is_empty());
+
+        let entries = connection
+            .list_audit_by_action(audit_actions::SEARCH_MISS_RECORDED, None)
+            .map_err(|error| error.to_string())?;
+        let parsed = entries.iter().filter_map(parse_query_miss_audit_entry).collect::<Vec<_>>();
+        let mut refs = parsed.iter().collect::<Vec<_>>();
+        let mut forward = query_miss_cluster_assignments(&refs)
+            .into_iter()
+            .map(|(key, miss)| (key, miss.query_hash.clone()))
+            .collect::<Vec<_>>();
+        refs.reverse();
+        let mut reversed = query_miss_cluster_assignments(&refs)
+            .into_iter()
+            .map(|(key, miss)| (key, miss.query_hash.clone()))
+            .collect::<Vec<_>>();
+        forward.sort();
+        reversed.sort();
+        assert_eq!(forward, reversed);
+
+        let last_miss = DateTime::parse_from_rfc3339(&gap.last_seen_at)
+            .map_err(|error| error.to_string())?
+            .with_timezone(&Utc);
+        let memory = CreateMemoryInput {
+            workspace_id: workspace_id.clone(),
+            level: "procedural".to_owned(),
+            kind: "rule".to_owned(),
+            content: "Restore the last verified snapshot and check its manifest.".to_owned(),
+            workflow_id: None,
+            confidence: 0.8,
+            utility: 0.5,
+            importance: 0.5,
+            provenance_uri: None,
+            trust_class: "human_explicit".to_owned(),
+            trust_subclass: None,
+            tags: vec![legacy_coverage_tag],
+            valid_from: None,
+            valid_to: None,
+        };
+        connection
+            .insert_memory_at(
+                "mem_00000000000000000000000160",
+                &memory,
+                last_miss - chrono::Duration::seconds(1),
+            )
+            .map_err(|error| error.to_string())?;
+        let still_open = show_gaps_with_connection(&options, Some(&connection))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(still_open.gaps[0].status, "open");
+        connection
+            .insert_memory_at(
+                "mem_00000000000000000000000161",
+                &memory,
+                last_miss + chrono::Duration::seconds(1),
+            )
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let covered = show_gaps(&options).map_err(|error| error.to_string())?;
+        let gap = covered.gaps.first().ok_or("covered gap disappeared")?;
+        assert_eq!(gap.status, "likely_covered");
+        assert_eq!(gap.covered_by.as_deref(), Some("mem_00000000000000000000000161"));
+        assert_eq!(gap.nearest_existing_evidence_status, "unavailable_raw_query_not_persisted");
         Ok(())
     }
 

@@ -55,6 +55,92 @@ pub fn query_cluster_key(query: &str) -> String {
     tokens.join(" ")
 }
 
+/// Versioned, opaque grouping identity for miss telemetry. The existing
+/// `queryHash` remains the exact query identity used by audit joins. Only this
+/// additional digest groups ordinary prose with equivalent normalized words;
+/// neither the words nor an embedding are persisted.
+pub(crate) fn query_miss_cluster_hash(query: &str) -> Option<String> {
+    let key = query_cluster_key(query);
+    if key.is_empty() {
+        return None;
+    }
+    // A word set must not turn `deploy -production` into `deploy production`,
+    // or make C++, C#, quoted phrases, field filters and paths interchangeable.
+    // Preserve exact identity for syntax-bearing queries. This deliberately
+    // prefers a missed grouping over inventing a shared technical need.
+    let (kind, value) = if query_has_structured_syntax(query) {
+        ("literal", query)
+    } else {
+        ("words", key.as_str())
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"ee.query_miss_cluster.v1\0");
+    hasher.update(kind.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(value.as_bytes());
+    Some(format!("qmc:v1:blake3:{}", hasher.finalize().to_hex()))
+}
+
+fn query_has_structured_syntax(query: &str) -> bool {
+    let mut chars = query.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_alphanumeric()
+            || ch.is_whitespace()
+            || unicode_normalization::char::is_combining_mark(ch)
+            || matches!(ch, ',' | ';' | '!' | '?' | '，' | '；' | '！' | '？' | '。')
+        {
+            continue;
+        }
+        if ch == '.' && chars.peek().is_none_or(|next| next.is_whitespace()) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Accept only the current fingerprint format. Malformed or future-version
+/// audit fields must fall back to exact query hashes, never become grouping
+/// keys or leak arbitrary stored text into public reports.
+pub(crate) fn validated_query_miss_cluster_hash(value: &str) -> Option<&str> {
+    let digest = value.strip_prefix("qmc:v1:blake3:")?;
+    (digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+    .then_some(value)
+}
+
+/// Upgrade a retained exact query's older rows when the ledger contains one
+/// unambiguous current fingerprint for that same identity. Conflicting valid
+/// fingerprints force that exact query back to exact-only grouping; they must
+/// not bridge otherwise unrelated groups through a malformed audit history.
+pub(crate) fn resolved_query_miss_cluster_hashes<'a>(
+    observations: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+) -> BTreeMap<&'a str, Option<&'a str>> {
+    let mut by_query: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (query_hash, cluster_hash) in observations {
+        let query_hash = query_hash.trim();
+        if query_hash.is_empty() {
+            continue;
+        }
+        if let Some(hash) = cluster_hash.and_then(validated_query_miss_cluster_hash) {
+            by_query.entry(query_hash).or_default().insert(hash);
+        }
+    }
+    by_query
+        .into_iter()
+        .map(|(query_hash, hashes)| {
+            let cluster_hash = if hashes.len() == 1 {
+                hashes.first().copied()
+            } else {
+                None
+            };
+            (query_hash, cluster_hash)
+        })
+        .collect()
+}
+
 fn is_query_cluster_stopword(token: &str) -> bool {
     matches!(
         token,
@@ -122,11 +208,9 @@ pub fn cluster_query_misses(
 
 /// One missed search read back from the query-miss audit log (bd-1n0np.6.3).
 ///
-/// 6.3's privacy redaction stores `queryHash` only — the raw query text and the
-/// query vector are deliberately NOT persisted (`queryTextStored: false`,
-/// `queryVectorStored: false`). So paraphrase/vector clustering (the original
-/// 6.4 ambition) is impossible on this data; the only honest signal is **exact
-/// repeated misses of the same query hash**, which this models.
+/// Legacy 6.3 rows store `queryHash` only, without text or vectors. This API
+/// retains exact-repeat grouping for those callers. Current producers add a
+/// versioned hash-only normalization fingerprint consumed separately below.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MissAuditObservation {
     /// Opaque blake3 query hash (the only surviving query identity).
@@ -144,6 +228,81 @@ pub struct RepeatedMissGap {
     pub miss_count: u32,
     /// Distinct miss reasons observed for this hash, sorted.
     pub reasons: Vec<String>,
+}
+
+/// Hash-only audit input with an optional versioned normalization fingerprint.
+/// Kept separate from the exact-only public observation API for old callers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HashOnlyMissObservation {
+    pub query_hash: String,
+    pub query_cluster_hash: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HashOnlyMissCluster {
+    pub query_cluster_hash: Option<String>,
+    pub query_hashes: Vec<String>,
+    pub miss_count: u32,
+    pub reasons: Vec<String>,
+}
+
+/// Group current hash-only telemetry without changing exact query identities.
+/// Legacy and invalid fingerprints retain the original exact-hash behavior
+/// unless that exact query has one unambiguous fingerprint elsewhere in the input.
+pub(crate) fn cluster_hash_only_misses(
+    observations: &[HashOnlyMissObservation],
+    min_misses: u32,
+) -> Vec<HashOnlyMissCluster> {
+    let resolved = resolved_query_miss_cluster_hashes(observations.iter().map(|observation| {
+        (
+            observation.query_hash.as_str(),
+            observation.query_cluster_hash.as_deref(),
+        )
+    }));
+    let mut by_key: BTreeMap<String, HashOnlyMissCluster> = BTreeMap::new();
+    for observation in observations {
+        let query_hash = observation.query_hash.trim();
+        if query_hash.is_empty() {
+            continue;
+        }
+        let cluster_hash = resolved.get(query_hash).copied().flatten();
+        let key = cluster_hash.map_or_else(
+            || format!("hash:{query_hash}"),
+            |hash| format!("cluster:{hash}"),
+        );
+        let cluster = by_key.entry(key).or_insert_with(|| HashOnlyMissCluster {
+            query_cluster_hash: cluster_hash.map(str::to_owned),
+            query_hashes: Vec::new(),
+            miss_count: 0,
+            reasons: Vec::new(),
+        });
+        cluster.query_hashes.push(query_hash.to_owned());
+        cluster.miss_count = cluster.miss_count.saturating_add(1);
+        let reason = observation.reason.trim();
+        if !reason.is_empty() {
+            cluster.reasons.push(reason.to_owned());
+        }
+    }
+    let mut clusters = by_key
+        .into_values()
+        .filter(|cluster| cluster.miss_count >= min_misses)
+        .map(|mut cluster| {
+            cluster.query_hashes.sort();
+            cluster.query_hashes.dedup();
+            cluster.reasons.sort();
+            cluster.reasons.dedup();
+            cluster
+        })
+        .collect::<Vec<_>>();
+    clusters.sort_by(|left, right| {
+        right
+            .miss_count
+            .cmp(&left.miss_count)
+            .then_with(|| left.query_hashes.cmp(&right.query_hashes))
+            .then_with(|| left.query_cluster_hash.cmp(&right.query_cluster_hash))
+    });
+    clusters
 }
 
 /// Cluster query-miss audit observations by exact query hash into knowledge-gap
@@ -193,8 +352,10 @@ pub fn cluster_repeated_misses(
 #[cfg(test)]
 mod tests {
     use super::{
-        KNOWLEDGE_GAP_MIN_CLUSTER_MISSES, MissAuditObservation, QueryMissObservation,
-        cluster_query_misses, cluster_repeated_misses, query_cluster_key,
+        HashOnlyMissObservation, KNOWLEDGE_GAP_MIN_CLUSTER_MISSES, MissAuditObservation,
+        QueryMissObservation, cluster_hash_only_misses, cluster_query_misses,
+        cluster_repeated_misses, query_cluster_key, query_miss_cluster_hash,
+        validated_query_miss_cluster_hash,
     };
 
     fn miss_audit(query_hash: &str, reason: &str) -> MissAuditObservation {
@@ -209,6 +370,128 @@ mod tests {
             query: query.to_string(),
             miss_count: count,
         }
+    }
+
+    #[test]
+    fn miss_fingerprints_group_unicode_prose_without_erasing_query_syntax() {
+        for variants in [
+            ["Ошибка памяти", "ПАМЯТИ ошибка!", "ошибка, памяти."],
+            ["CAFÉ timeout", "timeout cafe\u{301}!", "café, timeout"],
+            ["資料 復元", "復元 資料。", "資料，復元"],
+        ] {
+            let expected = query_miss_cluster_hash(variants[0]);
+            assert!(expected.is_some());
+            for query in variants {
+                assert_eq!(query_miss_cluster_hash(query), expected);
+            }
+        }
+        for (left, right) in [
+            ("café timeout", "cafe timeout"),
+            ("資料 復元", "資料 検索"),
+            ("deploy production", "deploy -production"),
+            ("deploy production", "do not deploy production"),
+            ("C++ memory", "C# memory"),
+            ("src/Foo.rs", "src/foo.rs"),
+            ("title:release", "title release"),
+            ("\"alpha beta\"", "\"beta alpha\""),
+            ("foo_bar", "foo bar"),
+        ] {
+            assert_ne!(query_miss_cluster_hash(left), query_miss_cluster_hash(right));
+        }
+        assert_eq!(query_miss_cluster_hash("   "), None);
+        assert_eq!(query_miss_cluster_hash("!?"), None);
+    }
+
+    #[test]
+    fn miss_fingerprint_validation_rejects_unknown_versions_and_arbitrary_text() {
+        let valid = format!("qmc:v1:blake3:{}", "0123456789abcdef".repeat(4));
+        assert_eq!(validated_query_miss_cluster_hash(&valid), Some(valid.as_str()));
+        for invalid in [
+            valid.replacen("v1", "v2", 1),
+            valid.replacen('f', "F", 1),
+            valid[..valid.len() - 1].to_owned(),
+            format!("{valid}0"),
+            "qmc:v1:blake3:secret query text".to_owned(),
+            format!(" {valid}"),
+            String::new(),
+        ] {
+            assert_eq!(validated_query_miss_cluster_hash(&invalid), None);
+        }
+    }
+
+    #[test]
+    fn hash_only_groups_keep_member_hashes_and_legacy_invalid_controls() {
+        let mut observations = Vec::new();
+        for (index, query) in ["Ошибка памяти", "ПАМЯТИ ошибка!", "ошибка, памяти"]
+            .into_iter()
+            .enumerate()
+        {
+            observations.push(HashOnlyMissObservation {
+                query_hash: format!("exact_{index}"),
+                query_cluster_hash: query_miss_cluster_hash(query),
+                reason: "empty_results".to_owned(),
+            });
+            observations.push(HashOnlyMissObservation {
+                query_hash: "legacy_exact".to_owned(),
+                query_cluster_hash: None,
+                reason: "weak_query_recall".to_owned(),
+            });
+            observations.push(HashOnlyMissObservation {
+                query_hash: format!("invalid_{index}"),
+                query_cluster_hash: Some("qmc:v1:blake3:invalid".to_owned()),
+                reason: "empty_results".to_owned(),
+            });
+        }
+        let forward = cluster_hash_only_misses(&observations, 3);
+        observations.reverse();
+        assert_eq!(forward, cluster_hash_only_misses(&observations, 3));
+        assert_eq!(forward.len(), 2);
+        assert_eq!(forward[0].query_hashes, ["exact_0", "exact_1", "exact_2"]);
+        assert!(forward[0].query_cluster_hash.is_some());
+        assert_eq!(forward[0].miss_count, 3);
+        assert_eq!(forward[1].query_hashes, ["legacy_exact"]);
+        assert!(forward[1].query_cluster_hash.is_none());
+        assert_eq!(forward[1].miss_count, 3);
+    }
+
+    #[test]
+    fn retained_misses_join_one_known_fingerprint_but_conflicts_never_bridge_groups() {
+        let first = query_miss_cluster_hash("restore snapshots");
+        let second = query_miss_cluster_hash("rotate credentials");
+        let mut observations = [None, Some("invalid".to_owned()), first.clone()]
+            .into_iter()
+            .map(|query_cluster_hash| HashOnlyMissObservation {
+                query_hash: "exact_retained".to_owned(),
+                query_cluster_hash,
+                reason: "empty_results".to_owned(),
+            })
+            .collect::<Vec<_>>();
+        let mixed = cluster_hash_only_misses(&observations, 3);
+        observations.reverse();
+        assert_eq!(mixed, cluster_hash_only_misses(&observations, 3));
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].miss_count, 3);
+        assert_eq!(mixed[0].query_cluster_hash, first);
+
+        observations.push(HashOnlyMissObservation {
+            query_hash: "exact_retained".to_owned(),
+            query_cluster_hash: second.clone(),
+            reason: "empty_results".to_owned(),
+        });
+        for (query_hash, query_cluster_hash) in [("other_first", first), ("other_second", second)] {
+            observations.push(HashOnlyMissObservation {
+                query_hash: query_hash.to_owned(),
+                query_cluster_hash,
+                reason: "empty_results".to_owned(),
+            });
+        }
+        let conflicting = cluster_hash_only_misses(&observations, 3);
+        observations.reverse();
+        assert_eq!(conflicting, cluster_hash_only_misses(&observations, 3));
+        assert_eq!(conflicting.len(), 1);
+        assert_eq!(conflicting[0].query_hashes, ["exact_retained"]);
+        assert_eq!(conflicting[0].miss_count, 4);
+        assert!(conflicting[0].query_cluster_hash.is_none());
     }
 
     #[test]

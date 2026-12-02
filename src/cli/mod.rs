@@ -98224,6 +98224,8 @@ mod tests {
         report.knowledge_gaps = (0..7_u32)
             .map(|index| crate::core::swarm_brief::SwarmBriefKnowledgeGap {
                 query_hash: format!("hash{index}"),
+                query_cluster_hash: None,
+                query_hashes: Vec::new(),
                 miss_count: 9 - index,
                 reasons: vec!["no_relevant_results".to_string()],
             })

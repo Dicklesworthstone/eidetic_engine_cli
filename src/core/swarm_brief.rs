@@ -39,7 +39,8 @@ use crate::core::git_ahead::{
 };
 use crate::core::profile::{HostResourceProbeReport, recommend_operating_profile};
 use crate::core::query_miss_cluster::{
-    KNOWLEDGE_GAP_MIN_CLUSTER_MISSES, MissAuditObservation, cluster_repeated_misses,
+    HashOnlyMissObservation, KNOWLEDGE_GAP_MIN_CLUSTER_MISSES, cluster_hash_only_misses,
+    validated_query_miss_cluster_hash,
 };
 use crate::core::singleflight::singleflight_posture_report;
 use crate::core::support_bundle::{
@@ -356,13 +357,18 @@ pub struct SwarmBriefReport {
 /// surfaced set small regardless.
 const SWARM_BRIEF_MISS_AUDIT_SCAN_LIMIT: u32 = 5_000;
 
-/// A surfaced knowledge gap (bd-1n0np.6.4): a query hash the swarm repeatedly
-/// searched and missed. The query text is redacted at the source (6.3), so the
-/// gap is identified by its opaque hash, the repeat count, and the miss reasons.
+/// A surfaced knowledge gap (bd-1n0np.6.4). Query text is redacted at the
+/// source; normalized groups retain their distinct exact query hashes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmBriefKnowledgeGap {
+    /// An actual member's exact query hash, never the normalization fingerprint.
     pub query_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_cluster_hash: Option<String>,
+    /// Exact member identities for normalized groups; omitted for legacy rows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub query_hashes: Vec<String>,
     pub miss_count: u32,
     pub reasons: Vec<String>,
 }
@@ -3606,10 +3612,10 @@ fn skipped_source_output(
     }
 }
 
-/// Parse a query-miss audit row's `details` JSON into a [`MissAuditObservation`].
+/// Parse a query-miss audit row's `details` JSON into a [`HashOnlyMissObservation`].
 /// Returns `None` for rows without a usable `queryHash` (defensive: malformed or
 /// schema-drifted rows are skipped, never panicked on).
-fn parse_miss_audit_observation(entry: &StoredAuditEntry) -> Option<MissAuditObservation> {
+fn parse_miss_audit_observation(entry: &StoredAuditEntry) -> Option<HashOnlyMissObservation> {
     let details = entry.details.as_deref()?;
     let value: Value = serde_json::from_str(details).ok()?;
     let query_hash = value.get("queryHash")?.as_str()?.trim().to_string();
@@ -3621,12 +3627,21 @@ fn parse_miss_audit_observation(entry: &StoredAuditEntry) -> Option<MissAuditObs
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_string();
-    Some(MissAuditObservation { query_hash, reason })
+    let query_cluster_hash = value
+        .get("queryClusterHash")
+        .and_then(Value::as_str)
+        .and_then(validated_query_miss_cluster_hash)
+        .map(str::to_owned);
+    Some(HashOnlyMissObservation {
+        query_hash,
+        query_cluster_hash,
+        reason,
+    })
 }
 
 /// Surface knowledge-gap candidates (bd-1n0np.6.4) from the query-miss audit log:
-/// read recorded misses, cluster by exact query hash, and keep hashes that
-/// crossed the repeat threshold. Read-only and graceful — a missing/unreadable
+/// use validated normalized fingerprints when present, otherwise exact query
+/// hashes, and keep groups that crossed the repeat threshold. A missing/unreadable
 /// workspace DB leaves `knowledge_gaps` empty rather than failing the brief.
 fn attach_knowledge_gaps(
     report: &mut SwarmBriefReport,
@@ -3650,17 +3665,27 @@ fn attach_knowledge_gaps(
     ) else {
         return;
     };
-    let observations: Vec<MissAuditObservation> = entries
+    let observations: Vec<HashOnlyMissObservation> = entries
         .iter()
         .filter_map(parse_miss_audit_observation)
         .collect();
     report.knowledge_gaps =
-        cluster_repeated_misses(&observations, KNOWLEDGE_GAP_MIN_CLUSTER_MISSES)
+        cluster_hash_only_misses(&observations, KNOWLEDGE_GAP_MIN_CLUSTER_MISSES)
             .into_iter()
-            .map(|gap| SwarmBriefKnowledgeGap {
-                query_hash: gap.query_hash,
-                miss_count: gap.miss_count,
-                reasons: gap.reasons,
+            .filter_map(|gap| {
+                let query_hash = gap.query_hashes.first()?.clone();
+                let query_hashes = if gap.query_cluster_hash.is_some() {
+                    gap.query_hashes
+                } else {
+                    Vec::new()
+                };
+                Some(SwarmBriefKnowledgeGap {
+                    query_hash,
+                    query_cluster_hash: gap.query_cluster_hash,
+                    query_hashes,
+                    miss_count: gap.miss_count,
+                    reasons: gap.reasons,
+                })
             })
             .collect();
 }
@@ -11001,6 +11026,180 @@ mod tests {
             &before,
             "read-only inspection preserves every audit row",
         )
+    }
+
+    #[test]
+    fn persisted_ask_misses_group_in_learning_and_swarm_without_query_text() -> TestResult {
+        use crate::core::ask::{AskRequest, evaluate_ask, record_ask_query_miss_best_effort};
+        use crate::core::learn::{LearnGapsOptions, show_gaps_with_connection};
+        use crate::core::query_miss_cluster::query_miss_cluster_hash;
+        use crate::obs::audit_events::query_hash as exact_query_hash;
+
+        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = workspace.path().canonicalize().map_err(|error| error.to_string())?;
+        let marker = root.join(".ee");
+        std::fs::create_dir(&marker).map_err(|error| error.to_string())?;
+        let database = marker.join("ee.db");
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let workspace_id = crate::core::curate::stable_workspace_id(&root);
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &crate::db::CreateWorkspaceInput {
+                    path: root.display().to_string(),
+                    name: Some("miss-fingerprint-consumers".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let insert_retained = |query_hash: &str, fingerprint: Option<&str>| -> TestResult {
+            let mut details = json!({
+                "schema": "ee.search.query_miss.v1",
+                "queryHash": query_hash,
+                "origin": "ask",
+                "reason": "empty_results",
+            });
+            if let Some(fingerprint) = fingerprint {
+                details["queryClusterHash"] = json!(fingerprint);
+            }
+            connection
+                .insert_audit(
+                    &crate::db::generate_audit_id(),
+                    &crate::db::CreateAuditInput {
+                        workspace_id: Some(workspace_id.clone()),
+                        actor: None,
+                        action: audit_actions::SEARCH_MISS_RECORDED.to_owned(),
+                        target_type: Some("query_hash".to_owned()),
+                        target_id: Some(query_hash.to_owned()),
+                        details: Some(details.to_string()),
+                    },
+                )
+                .map_err(|error| error.to_string())
+        };
+
+        let mixed_query = "restore snapshots";
+        let mixed_hash = exact_query_hash(mixed_query);
+        for _ in 0..2 {
+            insert_retained(&mixed_hash, None)?;
+        }
+        for index in 0..3 {
+            insert_retained("legacy-query", None)?;
+            insert_retained(&format!("invalid-{index}"), Some("qmc:v1:blake3:invalid"))?;
+        }
+        let first_fingerprint = query_miss_cluster_hash("first conflicting topic");
+        let second_fingerprint = query_miss_cluster_hash("second conflicting topic");
+        for fingerprint in [first_fingerprint.as_deref(), second_fingerprint.as_deref(), None] {
+            insert_retained("conflicted-query", fingerprint)?;
+        }
+
+        let queries = [
+            "Ошибка памяти",
+            "ПАМЯТИ ошибка!",
+            "ошибка, памяти.",
+            "CAFÉ timeout",
+            "timeout cafe\u{301}!",
+            "café, timeout",
+            "資料 検索",
+            mixed_query,
+        ];
+        for query in queries {
+            let report = evaluate_ask(
+                &AskRequest {
+                    question: query.to_owned(),
+                    ..AskRequest::default()
+                },
+                &[],
+            );
+            assert!(report.abstained);
+            assert!(!report.extractiveness_violated);
+            record_ask_query_miss_best_effort(&connection, &workspace_id, &report);
+        }
+        let before = connection
+            .list_audit_by_action(audit_actions::SEARCH_MISS_RECORDED, None)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(before.len(), 19);
+        for query in queries {
+            let query_hash = exact_query_hash(query);
+            let fingerprint = query_miss_cluster_hash(query);
+            let produced = before
+                .iter()
+                .filter_map(|entry| serde_json::from_str::<Value>(entry.details.as_deref()?).ok())
+                .find(|details| {
+                    details["queryHash"].as_str() == Some(query_hash.as_str())
+                        && details["queryClusterHash"].as_str() == fingerprint.as_deref()
+                })
+                .ok_or("ask did not persist both exact and normalized fingerprints")?;
+            assert_eq!(produced["redaction"]["strategy"], "query_hash_only_v1");
+            assert_eq!(produced["redaction"]["rawQueryStored"], false);
+            assert_eq!(produced["redaction"]["queryTextStored"], false);
+            assert_eq!(produced["redaction"]["queryVectorStored"], false);
+            assert!(!produced.to_string().contains(query));
+        }
+
+        let mut brief = SwarmBriefReport::empty(&root);
+        attach_knowledge_gaps(&mut brief, &root, Some(&connection));
+        let learning = show_gaps_with_connection(
+            &LearnGapsOptions {
+                workspace: root.clone(),
+                since: None,
+                limit: 10,
+            },
+            Some(&connection),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(brief.knowledge_gaps.len(), 5);
+        assert_eq!(learning.cluster_count, 5);
+        for gap in &brief.knowledge_gaps {
+            let learned = learning
+                .gaps
+                .iter()
+                .find(|candidate| candidate.query_hash == gap.query_hash)
+                .ok_or("learning and swarm disagree on exact member identity")?;
+            assert_eq!(gap.miss_count, 3);
+            assert_eq!(learned.miss_count, 3);
+            let member_hashes = if gap.query_hashes.is_empty() {
+                vec![gap.query_hash.clone()]
+            } else {
+                assert!(gap.query_hashes.contains(&gap.query_hash));
+                gap.query_hashes.clone()
+            };
+            assert_eq!(learned.query_hashes, member_hashes);
+            assert!(learned.representative_redacted_queries.is_empty());
+            assert_eq!(learned.nearest_existing_evidence_status, "unavailable_raw_query_not_persisted");
+        }
+        let mixed = brief
+            .knowledge_gaps
+            .iter()
+            .find(|gap| gap.query_hash == mixed_hash)
+            .ok_or("two legacy rows plus one current miss failed to cross the threshold")?;
+        assert_eq!(mixed.query_hashes, [mixed_hash]);
+        assert_eq!(mixed.query_cluster_hash, query_miss_cluster_hash(mixed_query));
+        for query_hash in ["legacy-query", "conflicted-query"] {
+            let gap = brief
+                .knowledge_gaps
+                .iter()
+                .find(|gap| gap.query_hash == query_hash)
+                .ok_or("exact fallback gap missing")?;
+            assert!(gap.query_cluster_hash.is_none());
+            assert!(gap.query_hashes.is_empty());
+        }
+        let mut observations = before
+            .iter()
+            .filter_map(parse_miss_audit_observation)
+            .collect::<Vec<_>>();
+        let forward = cluster_hash_only_misses(&observations, 3);
+        observations.reverse();
+        assert_eq!(forward, cluster_hash_only_misses(&observations, 3));
+        let serialized = serde_json::to_string(&brief.knowledge_gaps)
+            .map_err(|error| error.to_string())?;
+        for query in queries {
+            assert!(!serialized.contains(query));
+        }
+        let after = connection
+            .list_audit_by_action(audit_actions::SEARCH_MISS_RECORDED, None)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(after, before, "both reports must leave the persisted ledger unchanged");
+        Ok(())
     }
 
     #[derive(Default)]

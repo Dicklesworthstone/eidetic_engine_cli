@@ -2445,6 +2445,7 @@ impl SearchAuditFacts {
         ) {
             let details = search_query_miss_audit_details(SearchQueryMissAuditDetails {
                 query_hash: &q_hash,
+                query: &options.query,
                 reason,
                 status,
                 kept: self.kept,
@@ -8744,6 +8745,7 @@ fn classify_search_query_miss(
 
 struct SearchQueryMissAuditDetails<'a> {
     query_hash: &'a str,
+    query: &'a str,
     reason: SearchQueryMissReason,
     status: SearchStatus,
     kept: usize,
@@ -8758,6 +8760,7 @@ fn search_query_miss_audit_details(details: SearchQueryMissAuditDetails<'_>) -> 
     serde_json::json!({
         "schema": SEARCH_QUERY_MISS_AUDIT_SCHEMA_V1,
         "queryHash": details.query_hash,
+        "queryClusterHash": super::query_miss_cluster::query_miss_cluster_hash(details.query),
         "reason": details.reason.as_str(),
         "status": details.status.as_str(),
         "resultCount": details.kept,
@@ -8786,9 +8789,9 @@ fn search_query_miss_audit_details(details: SearchQueryMissAuditDetails<'_>) -> 
 /// bd-21gya: per-search audit batch.
 ///
 /// Buffers `search.executed` / `search.miss_recorded` /
-/// `search.returned_mem` / `redact_at_output` rows for an enclosing mutating
-/// operation that explicitly supplies its write connection. Canonical search
-/// never constructs or flushes this batch.
+/// `search.returned_mem` / `redact_at_output` rows when the caller supplies an
+/// audit write connection. Ordinary searches flush after releasing their read
+/// snapshot; retrieval-only and explicitly read-only callers do not flush.
 struct SearchAuditBatch {
     entries: Vec<(String, CreateAuditInput)>,
 }
@@ -34578,6 +34581,91 @@ mod tests {
     }
 
     #[test]
+    fn search_miss_fingerprints_reach_persisted_learning_gaps() -> TestResult {
+        let workspace = tempfile::Builder::new()
+            .prefix("ee-search-miss-fingerprints")
+            .tempdir()
+            .map_err(|error| error.to_string())?;
+        let root = workspace.path().canonicalize().map_err(|error| error.to_string())?;
+        let marker = root.join(".ee");
+        std::fs::create_dir(&marker).map_err(|error| error.to_string())?;
+        let database_path = marker.join("ee.db");
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let canonical = default_workspace_root(&root);
+        let workspace_id = crate::core::curate::stable_workspace_id(&canonical);
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &CreateWorkspaceInput {
+                    path: canonical.display().to_string(),
+                    name: Some("miss-fingerprints".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let queries = ["Ошибка памяти", "ПАМЯТИ ошибка!", "ошибка, памяти."];
+        let mut options = fusion_config_test_options(&root);
+        options.database_path = Some(database_path);
+        let facts = SearchAuditFacts {
+            floor_counts: RelevanceFloorCounts::new(1, 0),
+            kept: 0,
+            dropped: 1,
+            floor: 0.05,
+            pre_floor_top_score: Some(0.01),
+            weak_semantic_top: None,
+            redactions: BTreeMap::new(),
+        };
+        let mut audit_ids = SearchAuditIdSource::Seeded(Deterministic::from_seed(6_872));
+        for query in queries {
+            options.query = query.to_owned();
+            facts.record(
+                &options,
+                &connection,
+                &[],
+                SearchStatus::NoResults,
+                &mut audit_ids,
+                &mut SearchPerformanceTrace::default(),
+            );
+        }
+        let misses = connection
+            .list_audit_by_action(audit_actions::SEARCH_MISS_RECORDED, None)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(misses.len(), 3);
+        let fingerprint =
+            crate::core::query_miss_cluster::query_miss_cluster_hash(queries[0]);
+        let mut exact_hashes = queries.map(audit_query_hash).to_vec();
+        exact_hashes.sort();
+        for miss in &misses {
+            let details = miss.details.as_deref().ok_or("miss details missing")?;
+            let value: serde_json::Value =
+                serde_json::from_str(details).map_err(|error| error.to_string())?;
+            assert_eq!(value["queryClusterHash"].as_str(), fingerprint.as_deref());
+            assert!(exact_hashes.iter().any(|hash| value["queryHash"].as_str() == Some(hash.as_str())));
+            assert_eq!(value["redaction"]["queryTextStored"], false);
+            assert_eq!(value["redaction"]["queryVectorStored"], false);
+            for query in queries {
+                assert!(!details.contains(query));
+            }
+        }
+        connection.close().map_err(|error| error.to_string())?;
+        let report = crate::core::learn::show_gaps(&crate::core::learn::LearnGapsOptions {
+            workspace: root,
+            since: None,
+            limit: 10,
+        })
+        .map_err(|error| error.to_string())?;
+        assert_eq!(report.cluster_count, 1);
+        let gap = report.gaps.first().ok_or("normalized search misses did not form a gap")?;
+        assert_eq!(gap.miss_count, 3);
+        assert_eq!(gap.query_hashes, exact_hashes);
+        assert!(gap.query_hashes.contains(&gap.query_hash));
+        assert!(gap.representative_redacted_queries.is_empty());
+        assert_eq!(gap.nearest_existing_evidence_status, "unavailable_raw_query_not_persisted");
+        Ok(())
+    }
+
+    #[test]
     fn query_assist_triggers_on_below_floor_candidate() {
         let mut candidate = synthetic_hit("mem_semantic_release", 0.02);
         candidate.metadata = Some(serde_json::json!({
@@ -34954,6 +35042,7 @@ mod tests {
     fn search_query_miss_audit_details_are_hash_only_and_ttl_bounded() -> TestResult {
         let details = search_query_miss_audit_details(SearchQueryMissAuditDetails {
             query_hash: "blake3:abcdef1234567890",
+            query: "secret project name",
             reason: SearchQueryMissReason::NoRelevantResults,
             status: SearchStatus::NoResults,
             kept: 0,
@@ -34968,6 +35057,11 @@ mod tests {
 
         assert_eq!(value["schema"], SEARCH_QUERY_MISS_AUDIT_SCHEMA_V1);
         assert_eq!(value["queryHash"], "blake3:abcdef1234567890");
+        assert_eq!(
+            value["queryClusterHash"].as_str(),
+            crate::core::query_miss_cluster::query_miss_cluster_hash("secret project name")
+                .as_deref(),
+        );
         assert_eq!(value["reason"], "no_relevant_results");
         assert_eq!(value["status"], "no_results");
         assert_eq!(value["resultCount"], 0);
