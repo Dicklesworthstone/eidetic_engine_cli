@@ -1,5 +1,28 @@
 # Dependency Upgrade Log
 
+## 2026-12-01 — compatible registry patches and curve25519-dalek 5.1.0
+
+Direct crates.io dependencies were compared with the latest stable releases. Only semver-compatible patches with no API migration were applied. Exact franken-stack pins, the `wasm-bindgen-futures <0.4.79` cap, and the `frankensearch-index` exact pins on `arc-swap` and `rustix` were left in place.
+
+- **Updated**
+  - `blake3` 1.8.7 -> 1.8.9. 1.8.8 is alignment work. 1.8.9 fixes out-of-bounds reads in the AVX2 and AVX-512 assembly (the extra bytes were discarded; an unmapped following page can crash). No public API change. The lock also moved transitive `constant_time_eq` 0.4.2 -> 0.6.2 because 1.8.9 requires it. ee does not call `constant_time_eq`.
+  - `clap` / `clap_builder` 4.6.9 -> 4.6.10. Changelog: reduce per-argument parse overhead. No API change. `fuzz/Cargo.toml` floor moved 4.6.1 -> 4.6.10. `clap_complete` was already 4.6.12.
+  - `sha2` 0.11.1 -> 0.11.3. 0.11.2 is yanked. 0.11.3 fixes big-endian AArch64 backends, an explicitly selected `aarch64-sha2` backend, and the 32-bit RISC-V SHA-512 backend. The 0.10.9 copy stays for older transitive users. MSRV 1.88, inside the pinned nightly.
+  - `toml_edit` 0.25.20 -> 0.25.21 (and `toml_parser` 1.1.6 -> 1.1.7). 0.25.21 returns an error instead of a serde stack overflow on many dotted keys.
+  - `zstd` 0.14.4 -> 0.14.5, `zstd-safe` 8.3.0 -> 8.4.0, `zstd-sys` 2.1.3+zstd.1.5.7 -> 2.2.0+zstd.1.6.0. The 0.13.5 / `zstd-safe` 7.4.1 line stays. The zstd-rs repository root has no changelog; this is the published 0.14 patch and it bumps the bundled C library to 1.6.0.
+  - `curve25519-dalek` 5.0.0 -> 5.1.0 (`RUSTSEC-2026-0620`, AVX-512 scalar-multiplication bug). `ed25519-dalek` 3.0.0 allows `^5.0.0`. Same bump in `fuzz/Cargo.lock`.
+- **Gates actually run:** `./scripts/check-forbidden-deps.sh --strict-fuzz-lock --json` reports `root.status = audited`, `fuzz.status = audited`, caps verified, no forbidden crate. `cargo audit` went from 2 vulnerabilities to 1. No `cargo test` or `cargo check` was run: those subcommands are tripwired on this host.
+- **Still vulnerable, not updated**
+  - `curve25519-dalek` 4.1.3 remains. `asupersync` 0.5.0 -> `nkeys` 0.4.5 -> `ed25519-dalek` 2.2.0 requires `curve25519-dalek ^4`, and 4.1.3 is the newest 4.x. Clearing `RUSTSEC-2026-0620` completely needs an asupersync release that stops pulling dalek 4.
+  - `chrono` 0.4.45 (`RUSTSEC-2026-0543`) is already the newest 0.4 release. `cargo audit` classifies it as an allowed warning.
+  - `rustix` 1.1.5 (`RUSTSEC-2026-0486`, warning) cannot move to 1.1.6: `frankensearch-index` 0.4.0 requires `=1.1.5`.
+  - `lru` 0.16.4 (`RUSTSEC-2026-0253`, warning) stays upstream-constrained.
+- **Skipped on purpose**
+  - Franken-stack exact pins: `asupersync` 0.5.0 (latest 0.7.0), `fsqlite` 0.4.10 (latest 0.5.1), `frankensearch` 0.7.1 (latest 0.8.0), `sqlmodel-core` / `sqlmodel-frankensqlite` 0.5.0 (latest 0.6.0), `tru` 0.2.4 (latest 0.3.0), `franken-agent-detection` 0.3.8 (latest 0.4.1). Each is a new minor or major of a coordinated stack. Not applied.
+  - `arc-swap` stays `=1.9.2` because `frankensearch-index` 0.4.0 requires that exact version. Latest is 1.9.5.
+  - `roaring` stays 0.11.5. 0.12.0 adds `fearless_simd` and `fearless_simd_macros` and raises MSRV to 1.90.
+  - `wasm-bindgen-futures` cap `>=0.4, <0.4.79` stays. 0.4.79 and 0.4.80 still depend on `tokio` for `cfg(all(target_os = "emscripten", wasm_bindgen_unstable_tokio))`, which is enough to put tokio in `Cargo.lock`. Resolved version remains 0.4.45.
+
 ## 2026-11-26 — FrankenNetworkX 0.3.0 -> 0.4.1 (GH #73, bd-reality-core-convergence-1azkt.82)
 
 `fnx-algorithms`, `fnx-classes` and `fnx-runtime` move `=0.3.0 -> =0.4.1`, and transitive `fnx-cgse` moves `0.2.3 -> 0.4.1`. Those four are the only packages that change in `Cargo.lock` and `fuzz/Cargo.lock`. Every other new 0.4.1 dependency (`rayon`, `mt19937`, `mwmatching`, `rand_core 0.10`, `indexmap`, `rustc-hash`) was already in the tree, and `ftui`/`pprof`/`dhat` stay optional and off.

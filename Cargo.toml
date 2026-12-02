@@ -107,12 +107,12 @@ science-analytics = []
 asupersync = { version = "=0.5.0", default-features = false, features = ["tracing-integration"] }
 arc-swap = { version = "=1.9.2" }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
-blake3 = { version = "1.5" }
+blake3 = { version = "1.8.9" }
 crossbeam-queue = { version = "0.3.14" }
 determinism = { package = "ee-determinism", version = "0.1.0" }
 franken-agent-detection = { version = "=0.3.8", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
-clap = { version = "4.6.1", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = { version = "4.6.1" }
 fnx-algorithms = { version = "=0.4.1" }
 fnx-classes = { version = "=0.4.1" }
@@ -140,7 +140,7 @@ rustix = { version = "1.1.4", features = ["event", "fs", "net", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["arbitrary_precision", "preserve_order"] }
 serde_yaml = { version = "0.9.34" }
-sha2 = { version = "0.11.0" }
+sha2 = { version = "0.11.3" }
 signal-hook = { version = "0.4" }
 sqlmodel-core = { version = "=0.5.0" }
 sqlmodel-frankensqlite = { version = "=0.5.0" }
@@ -150,7 +150,7 @@ tempfile = { version = "3.27.0" }
 # feature would pull tokio/reqwest/hyper which are forbidden here.
 tiktoken-rs = { version = "0.12.0", default-features = false }
 toon = { package = "tru", version = "=0.2.4", default-features = false }
-toml_edit = { version = "0.25.15", default-features = false, features = ["parse", "display"] }
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse", "display"] }
 tracing = { version = "0.1.44" }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 # NFC normalization for policy tag/secret detection (bd-17c65.3.3 / C3).
@@ -160,7 +160,7 @@ uuid = { version = "1.26.1", features = ["v7"] }
 # Direct dependency for deterministic pack-compression dictionary training.
 # The default zstd features include zdict_builder; no forbidden async or HTTP
 # stack is introduced.
-zstd = { version = "0.14.0" }
+zstd = { version = "0.14.5" }
 # Pure-Rust tar extraction to unpack the reranker model artifact (.tar.zst) into a
 # loadable model dir during `ee model fetch`. default-features off drops the
 # unix-only xattr extra so it cross-compiles to windows-msvc cleanly.
