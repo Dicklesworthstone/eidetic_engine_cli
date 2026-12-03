@@ -26883,7 +26883,11 @@ mod tests {
     /// limit, are held once they pass it.
     #[test]
     fn remember_holds_distinct_writes_past_the_configured_hourly_ceiling() -> TestResult {
-        for ceiling in [1, 3, crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES] {
+        for ceiling in [
+            1,
+            3,
+            crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES,
+        ] {
             let temp = upgrade_test_workspace()?;
             set_workspace_feedback_config(
                 temp.path(),
@@ -26953,8 +26957,7 @@ mod tests {
         set_workspace_feedback_config(temp.path(), "write_immune_writes_per_hour = 3\n")?;
         let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
         let mut batch_session = None;
-        let options =
-            upgrade_remember_options(temp.path(), "Retry the upload.", 0.8, None, false);
+        let options = upgrade_remember_options(temp.path(), "Retry the upload.", 0.8, None, false);
         for index in 1..=minimum {
             let outcome = remember_memory_outcome_inner_with_store_and_batch_session(
                 &options,
@@ -26995,8 +26998,7 @@ mod tests {
         let first = remember_as(temp.path(), "First capture.", Some("daemon-agent"))?;
         assert!(first.write_immune_hold.is_none());
         let db = open_upgrade_test_db(temp.path())?;
-        let options =
-            upgrade_remember_options(temp.path(), "Second capture.", 0.8, None, false);
+        let options = upgrade_remember_options(temp.path(), "Second capture.", 0.8, None, false);
         let mut write = prepare_remember_txn_write_for_connection_with_agent(
             &db,
             &options,
@@ -27004,16 +27006,10 @@ mod tests {
             Some("daemon-agent"),
         )
         .map_err(|error| error.message())?;
-        let guard = acquire_remember_workspace_lock(
-            &db,
-            &first.workspace_id,
-            write.memory_id(),
-        )
-        .map_err(|error| error.message())?;
+        let guard = acquire_remember_workspace_lock(&db, &first.workspace_id, write.memory_id())
+            .map_err(|error| error.message())?;
         db.with_transaction(|| {
-            record_prepared_remember_txn_write_with_write_immune_in_txn(
-                &db, &mut write, &guard,
-            )
+            record_prepared_remember_txn_write_with_write_immune_in_txn(&db, &mut write, &guard)
         })
         .map_err(|error| error.to_string())?;
         let hold = write

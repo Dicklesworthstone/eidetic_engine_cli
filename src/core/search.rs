@@ -35750,7 +35750,10 @@ mod tests {
                     assert!(hits.iter().any(|hit| hit.doc_id == EXCLUDED));
                     let (visible, degraded) = fixture.finish(&options, hits);
                     if strict_scope {
-                        assert!(visible.is_empty(), "strict scope must still see the excluded hit");
+                        assert!(
+                            visible.is_empty(),
+                            "strict scope must still see the excluded hit"
+                        );
                         assert!(
                             degraded
                                 .iter()
@@ -35788,7 +35791,11 @@ mod tests {
                 .map_err(|error| error.to_string())?;
             for connection in [None, Some(&fixture.connection)] {
                 let mut original = Fixture::hits(0.95);
-                original.push(synthetic_content_hit("rule_00000000000000000000000884", 0.99, BODY));
+                original.push(synthetic_content_hit(
+                    "rule_00000000000000000000000884",
+                    0.99,
+                    BODY,
+                ));
                 let (hits, collapsed, eligible) = dedupe_visible_hits_on_mutual_information(
                     original.clone(),
                     &fixture.options,
@@ -35821,7 +35828,10 @@ mod tests {
                     None,
                 );
                 assert_eq!((collapsed, eligible), (1, 2));
-                assert_eq!(hits[1].score, 0.9, "the admission probe must not adjust originals");
+                assert_eq!(
+                    hits[1].score, 0.9,
+                    "the admission probe must not adjust originals"
+                );
                 let (visible, degraded) = fixture.finish(&fixture.options, hits);
                 assert_eq!(visible.len(), 1);
                 assert_eq!(visible[0].doc_id, RETAINED);
@@ -35888,14 +35898,16 @@ mod tests {
                 Some(&global_ids),
             );
             assert_eq!((collapsed, eligible), (0, 1));
-            assert_eq!(hits.len(), 2, "local source tags must beat colliding global preloads");
-            assert!(
-                hits.iter().all(|hit| {
-                    hit.metadata
-                        .as_ref()
-                        .is_none_or(|metadata| metadata.get("mergedFrom").is_none())
-                })
+            assert_eq!(
+                hits.len(),
+                2,
+                "local source tags must beat colliding global preloads"
             );
+            assert!(hits.iter().all(|hit| {
+                hit.metadata
+                    .as_ref()
+                    .is_none_or(|metadata| metadata.get("mergedFrom").is_none())
+            }));
             Ok(())
         }
     }

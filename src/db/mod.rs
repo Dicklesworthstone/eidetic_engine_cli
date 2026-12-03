@@ -65214,7 +65214,7 @@ UPDATE memories
             "2026-01-01T13:00:00+02:00",           // 11:00 UTC: expired.
             "2026-01-01T08:00:00.123456789-04:00", // Exact inclusive boundary.
             "2026-01-01T12:00:00.123456788Z",      // One nanosecond too early.
-            "2026-01-01T12:00:00Z",               // Same second, no fraction.
+            "2026-01-01T12:00:00Z",                // Same second, no fraction.
             "2025-12-31T23:30:00-13:00",           // Earlier date, later instant.
             "2026-01-02T00:30:00+13:00",           // Later date, earlier instant.
             "2025-12-31T12:01:00.123456789-23:59", // Largest negative offset.
@@ -65348,9 +65348,7 @@ UPDATE memories
         ] {
             let error = result.expect_err("malformed time cannot produce an admission count");
             assert!(
-                error
-                    .to_string()
-                    .contains("invalid event timestamp"),
+                error.to_string().contains("invalid event timestamp"),
                 "{error}"
             );
         }
@@ -65369,8 +65367,7 @@ UPDATE memories
         let last_year = super::FeedbackSinceBoundary::parse("9999-12-31T00:00:00Z")?;
         assert_eq!(last_year.candidate_date, "9999-12-30");
         assert!(last_year.includes("9999-12-30T00:01:00-23:59")?);
-        let before_year_zero =
-            super::FeedbackSinceBoundary::parse("0000-01-01T00:00:00+23:59")?;
+        let before_year_zero = super::FeedbackSinceBoundary::parse("0000-01-01T00:00:00+23:59")?;
         assert!(before_year_zero.candidate_date.is_empty());
         assert!(before_year_zero.includes("0000-01-01T00:00:00+23:59")?);
         let after_four_digit_years =
