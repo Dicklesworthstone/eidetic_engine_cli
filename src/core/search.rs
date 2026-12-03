@@ -8319,6 +8319,91 @@ fn dedupe_hits_on_doc_id(hits: Vec<SearchHit>) -> (Vec<SearchHit>, usize) {
     (deduped, collapsed)
 }
 
+/// Restrict MI clustering to memory candidates that can pass live admission.
+///
+/// Revision admission has already run. The remaining lifecycle, scope and mesh
+/// gates normally run after the relevance floor, where they own diagnostics and
+/// strict scope's all-results-withheld decision. Probe copies here, then retain
+/// every rejected original for those gates. Otherwise a hidden higher-scored
+/// duplicate can erase a visible result, or its ID can leak through mergedFrom.
+fn dedupe_visible_hits_on_mutual_information(
+    hits: Vec<SearchHit>,
+    options: &SearchOptions,
+    read_connection: Option<&DbConnection>,
+    preloaded_memories: Option<&BTreeMap<String, StoredMemory>>,
+    admitted_global_ids: Option<&BTreeSet<String>>,
+) -> (Vec<SearchHit>, usize, usize) {
+    let Some(connection) = read_connection else {
+        // Cached bodies cannot authorize suppression without the caller's
+        // source view. Leave the candidates for the usual visibility gates.
+        return (hits, 0, 0);
+    };
+    let admission_options = SearchOptions {
+        strict_scope: false,
+        ..options.clone()
+    };
+    let mut probe_degraded = Vec::new();
+    let mut probe_preloaded = hits
+        .iter()
+        .filter_map(|hit| {
+            preloaded_memories
+                .and_then(|memories| memories.get(&hit.doc_id))
+                .map(|memory| (hit.doc_id.clone(), memory.clone()))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let memory_hits = hits
+        .iter()
+        .filter(|hit| hit.doc_id.starts_with("mem_"))
+        .cloned()
+        .collect();
+    let memory_hits = apply_tombstone_visibility_collecting(
+        &admission_options,
+        memory_hits,
+        &mut probe_degraded,
+        Some(connection),
+        Some(&mut probe_preloaded),
+    );
+    let (memory_hits, _) = apply_memory_scope_visibility_with_metadata_mode_collecting(
+        &admission_options,
+        memory_hits,
+        &mut probe_degraded,
+        Some(connection),
+        false,
+        Some(&mut probe_preloaded),
+        admitted_global_ids,
+    );
+    let memory_hits = apply_mesh_query_visibility(memory_hits, &mut probe_degraded);
+    let admitted_ids = memory_hits
+        .into_iter()
+        .map(|hit| hit.doc_id)
+        .collect::<BTreeSet<_>>();
+
+    // Cluster the originals, not the probes: final admission must still apply
+    // metadata normalization and mesh trust adjustment exactly once.
+    let eligible_hits = hits
+        .iter()
+        .filter(|hit| admitted_ids.contains(&hit.doc_id))
+        .cloned()
+        .collect();
+    let (deduped, collapsed, eligible) =
+        dedupe_hits_on_mutual_information(eligible_hits, options, Some(connection));
+    let mut deduped_by_id = deduped
+        .into_iter()
+        .map(|hit| (hit.doc_id.clone(), hit))
+        .collect::<BTreeMap<_, _>>();
+    let hits = hits
+        .into_iter()
+        .filter_map(|hit| {
+            if admitted_ids.contains(&hit.doc_id) {
+                deduped_by_id.remove(&hit.doc_id)
+            } else {
+                Some(hit)
+            }
+        })
+        .collect();
+    (hits, collapsed, eligible)
+}
+
 /// Dedupe memory hits by conservative token mutual-information clusters.
 ///
 /// This is opt-in (`--dedupe=mi`) and intentionally runs after exact doc-id
@@ -12220,7 +12305,18 @@ async fn run_search_inner_with_performance(
             let dedupe_mi_start = Instant::now();
             let (raw_hits, mi_duplicates_collapsed, mi_eligible_count) =
                 if options.dedup_mode == SearchDedupMode::MutualInformation {
-                    dedupe_hits_on_mutual_information(raw_hits, options, read_connection)
+                    dedupe_visible_hits_on_mutual_information(
+                        raw_hits,
+                        &SearchOptions {
+                            as_of: Some(scoring_reference_time),
+                            ..options.clone()
+                        },
+                        read_connection,
+                        preloaded_memories
+                            .as_deref()
+                            .or(Some(&global_source_memories)),
+                        Some(&admitted_global_ids),
+                    )
                 } else {
                     (raw_hits, 0, 0)
                 };
@@ -13058,7 +13154,16 @@ async fn run_diag_search_in_snapshot(
     let raw_hits = rule_admission::admit_hits(options, raw_hits, &mut degraded, read_connection);
     let (raw_hits, mi_duplicates_collapsed, mi_eligible_count) =
         if options.dedup_mode == SearchDedupMode::MutualInformation {
-            dedupe_hits_on_mutual_information(raw_hits, options, read_connection)
+            dedupe_visible_hits_on_mutual_information(
+                raw_hits,
+                &SearchOptions {
+                    as_of: Some(scoring_reference_time),
+                    ..options.clone()
+                },
+                read_connection,
+                None,
+                None,
+            )
         } else {
             (raw_hits, 0, 0)
         };
@@ -13089,7 +13194,10 @@ async fn run_diag_search_in_snapshot(
         .partition(|hit| search_hit_meets_relevance_floor(hit, user_floor_override));
     let floor_counts = RelevanceFloorCounts::new(pre_floor_count, above_floor.len());
     let above_floor = apply_tombstone_visibility_collecting(
-        options,
+        &SearchOptions {
+            as_of: Some(scoring_reference_time),
+            ..options.clone()
+        },
         above_floor,
         &mut degraded,
         read_connection,
@@ -35419,6 +35527,377 @@ mod tests {
         let mut hit = synthetic_hit(doc_id, score);
         hit.metadata = Some(serde_json::json!({ "content": content }));
         hit
+    }
+
+    mod mi_visibility {
+        use super::*;
+
+        const WORKSPACE: &str = "wsp_00000000000000000000000881";
+        const EXCLUDED: &str = "mem_00000000000000000000000881";
+        const RETAINED: &str = "mem_00000000000000000000000882";
+        const DUPLICATE: &str = "mem_00000000000000000000000883";
+        const BODY: &str = "run cargo fmt before release cargo test";
+
+        struct Fixture {
+            _workspace: tempfile::TempDir,
+            connection: DbConnection,
+            options: SearchOptions,
+        }
+
+        impl Fixture {
+            fn new() -> Result<Self, String> {
+                let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+                let workspace_path = workspace
+                    .path()
+                    .canonicalize()
+                    .map_err(|error| error.to_string())?;
+                let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+                connection.migrate().map_err(|error| error.to_string())?;
+                connection
+                    .insert_workspace(
+                        WORKSPACE,
+                        &CreateWorkspaceInput {
+                            path: workspace_path.display().to_string(),
+                            name: None,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                for id in [EXCLUDED, RETAINED, DUPLICATE] {
+                    let mut input = test_memory_input(WORKSPACE, BODY);
+                    input.valid_from = Some("2020-01-01T00:00:00Z".to_owned());
+                    if id != EXCLUDED {
+                        input.tags = vec!["global".to_owned()];
+                    }
+                    connection
+                        .insert_memory(id, &input)
+                        .map_err(|error| error.to_string())?;
+                }
+                let mut options = source_mode_test_options(SearchSourceMode::LexicalOnly, false);
+                options.workspace_path = workspace_path.clone();
+                options.database_path = Some(workspace_path.join("ee.db"));
+                options.index_dir = Some(workspace_path.join("index"));
+                options.memory_scope = MemoryScope::Workspace;
+                options.no_global = true;
+                options.dedup_mode = SearchDedupMode::MutualInformation;
+                options.as_of = Some(
+                    "2026-06-01T00:00:00Z"
+                        .parse::<DateTime<Utc>>()
+                        .map_err(|error| error.to_string())?,
+                );
+                Ok(Self {
+                    _workspace: workspace,
+                    connection,
+                    options,
+                })
+            }
+
+            fn hits(excluded_score: f32) -> Vec<SearchHit> {
+                vec![
+                    synthetic_content_hit(EXCLUDED, excluded_score, BODY),
+                    synthetic_content_hit(RETAINED, 0.9, BODY),
+                    synthetic_content_hit(DUPLICATE, 0.8, BODY),
+                ]
+            }
+
+            fn finish(
+                &self,
+                options: &SearchOptions,
+                hits: Vec<SearchHit>,
+            ) -> (Vec<SearchHit>, Vec<SearchDegradation>) {
+                let mut degraded = Vec::new();
+                let hits = apply_tombstone_visibility(
+                    options,
+                    hits,
+                    &mut degraded,
+                    Some(&self.connection),
+                );
+                let (hits, _) = apply_memory_scope_visibility(
+                    options,
+                    hits,
+                    &mut degraded,
+                    Some(&self.connection),
+                );
+                let hits = apply_mesh_query_visibility(hits, &mut degraded);
+                (hits, degraded)
+            }
+        }
+
+        #[test]
+        fn mi_dedup_lifecycle_exclusions_preserve_recall_and_private_ids() -> TestResult {
+            for (state, degradation) in [
+                ("tombstoned", "tombstoned_filtered"),
+                ("expired", "expired_filtered"),
+                ("future", "future_validity_filtered"),
+                ("stale", "stale_validity_filtered"),
+            ] {
+                let fixture = Fixture::new()?;
+                match state {
+                    "tombstoned" => {
+                        fixture
+                            .connection
+                            .tombstone_memory(EXCLUDED)
+                            .map_err(|error| error.to_string())?;
+                    }
+                    "expired" => {
+                        fixture
+                            .connection
+                            .execute_raw(&format!(
+                                "UPDATE memories SET valid_to = '2021-01-01T00:00:00Z' WHERE id = '{EXCLUDED}'"
+                            ))
+                            .map_err(|error| error.to_string())?;
+                    }
+                    "future" => {
+                        fixture
+                            .connection
+                            .execute_raw(&format!(
+                                "UPDATE memories SET valid_from = '2030-01-01T00:00:00Z' WHERE id = '{EXCLUDED}'"
+                            ))
+                            .map_err(|error| error.to_string())?;
+                    }
+                    _ => {}
+                }
+                for excluded_score in [0.95, 0.7] {
+                    let mut original = Fixture::hits(excluded_score);
+                    if state == "stale" {
+                        let metadata = original[0].metadata.as_mut().expect("content metadata");
+                        metadata["validity_status"] = serde_json::json!("stale");
+                    }
+                    let (hits, collapsed, eligible) = dedupe_visible_hits_on_mutual_information(
+                        original.clone(),
+                        &fixture.options,
+                        Some(&fixture.connection),
+                        None,
+                        None,
+                    );
+                    assert_eq!((collapsed, eligible), (1, 2), "{state}");
+                    assert_eq!(hits.len(), 2, "{state}");
+                    assert_eq!(
+                        serde_json::json!(hits[0]),
+                        serde_json::json!(original[0]),
+                        "excluded candidates must reach final diagnostics unchanged"
+                    );
+                    let (visible, degraded) = fixture.finish(&fixture.options, hits);
+                    assert_eq!(visible.len(), 1, "{state}: {degraded:?}");
+                    assert_eq!(visible[0].doc_id, RETAINED, "{state}");
+                    assert_eq!(
+                        visible[0].metadata.as_ref().expect("MI metadata")["mergedFrom"],
+                        serde_json::json!([DUPLICATE]),
+                        "{state}"
+                    );
+                    assert!(
+                        !serde_json::json!(visible).to_string().contains(EXCLUDED),
+                        "excluded duplicate identity leaked into the visible result: {state}"
+                    );
+                    assert!(
+                        degraded.iter().any(|entry| entry.code == degradation),
+                        "MI must retain the lifecycle diagnostic: {state}"
+                    );
+
+                    // Explicit lifecycle inclusion makes the same source row
+                    // eligible to participate in the cluster again.
+                    let mut include = fixture.options.clone();
+                    match state {
+                        "tombstoned" => include.include_tombstoned = true,
+                        "expired" => include.include_expired = true,
+                        "future" => include.include_future = true,
+                        "stale" => include.include_stale = true,
+                        _ => unreachable!(),
+                    }
+                    let (hits, collapsed, eligible) = dedupe_visible_hits_on_mutual_information(
+                        original,
+                        &include,
+                        Some(&fixture.connection),
+                        None,
+                        None,
+                    );
+                    assert_eq!((collapsed, eligible), (2, 3), "{state}");
+                    let (visible, _) = fixture.finish(&include, hits);
+                    assert_eq!(visible.len(), 1, "{state}");
+                    let expected = if excluded_score > 0.9 {
+                        EXCLUDED
+                    } else {
+                        RETAINED
+                    };
+                    assert_eq!(visible[0].doc_id, expected, "{state}");
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn mi_dedup_scope_exclusions_keep_strict_refusal_and_private_ids() -> TestResult {
+            let fixture = Fixture::new()?;
+            for strict_scope in [false, true] {
+                let options = SearchOptions {
+                    memory_scope: MemoryScope::Global,
+                    strict_scope,
+                    ..fixture.options.clone()
+                };
+                for excluded_score in [0.95, 0.7] {
+                    let mut hits = Fixture::hits(excluded_score);
+                    // Indexed tags cannot authorize a currently private row.
+                    hits[0].metadata.as_mut().expect("content metadata")["tags"] =
+                        serde_json::json!(["global"]);
+                    let (hits, collapsed, eligible) = dedupe_visible_hits_on_mutual_information(
+                        hits,
+                        &options,
+                        Some(&fixture.connection),
+                        None,
+                        None,
+                    );
+                    assert_eq!((collapsed, eligible), (1, 2));
+                    assert_eq!(hits.len(), 2);
+                    assert!(hits.iter().any(|hit| hit.doc_id == EXCLUDED));
+                    let (visible, degraded) = fixture.finish(&options, hits);
+                    if strict_scope {
+                        assert!(visible.is_empty(), "strict scope must still see the excluded hit");
+                        assert!(
+                            degraded
+                                .iter()
+                                .any(|entry| entry.code == "scope_strict_excluded_evidence")
+                        );
+                    } else {
+                        assert_eq!(visible.len(), 1);
+                        assert_eq!(visible[0].doc_id, RETAINED);
+                        assert_eq!(
+                            visible[0].metadata.as_ref().expect("MI metadata")["mergedFrom"],
+                            serde_json::json!([DUPLICATE])
+                        );
+                        assert!(!serde_json::json!(visible).to_string().contains(EXCLUDED));
+                        assert!(
+                            degraded
+                                .iter()
+                                .any(|entry| entry.code == "scope_excluded_evidence")
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn mi_dedup_unreadable_source_cannot_authorize_cached_clusters() -> TestResult {
+            let fixture = Fixture::new()?;
+            let preloaded = fixture
+                .connection
+                .get_memories_batch(&[EXCLUDED, RETAINED, DUPLICATE])
+                .map_err(|error| error.to_string())?;
+            fixture
+                .connection
+                .execute_raw("ALTER TABLE memories RENAME TO temporarily_unavailable_memories")
+                .map_err(|error| error.to_string())?;
+            for connection in [None, Some(&fixture.connection)] {
+                let mut original = Fixture::hits(0.95);
+                original.push(synthetic_content_hit("rule_00000000000000000000000884", 0.99, BODY));
+                let (hits, collapsed, eligible) = dedupe_visible_hits_on_mutual_information(
+                    original.clone(),
+                    &fixture.options,
+                    connection,
+                    Some(&preloaded),
+                    None,
+                );
+                assert_eq!((collapsed, eligible), (0, 0));
+                assert_eq!(serde_json::json!(hits), serde_json::json!(original));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn mi_dedup_mesh_exclusions_preserve_diagnostics_and_apply_trust_once() -> TestResult {
+            let fixture = Fixture::new()?;
+            for excluded_score in [0.95, 0.7] {
+                let mut original = Fixture::hits(excluded_score);
+                let mut blocked = mesh_hit_metadata("wsp_remote_hidden", "peer_agent");
+                blocked["mesh"]["workspaceScopeDecision"] = serde_json::json!("deny");
+                original[0].metadata.as_mut().expect("content metadata")["mesh"] =
+                    blocked["mesh"].clone();
+                original[1].metadata.as_mut().expect("content metadata")["mesh"] =
+                    mesh_hit_metadata("wsp_remote_visible", "peer_agent")["mesh"].clone();
+                let (hits, collapsed, eligible) = dedupe_visible_hits_on_mutual_information(
+                    original,
+                    &fixture.options,
+                    Some(&fixture.connection),
+                    None,
+                    None,
+                );
+                assert_eq!((collapsed, eligible), (1, 2));
+                assert_eq!(hits[1].score, 0.9, "the admission probe must not adjust originals");
+                let (visible, degraded) = fixture.finish(&fixture.options, hits);
+                assert_eq!(visible.len(), 1);
+                assert_eq!(visible[0].doc_id, RETAINED);
+                assert!((visible[0].score - 0.9 * 0.92).abs() < 1e-6);
+                assert_eq!(
+                    visible[0].metadata.as_ref().expect("MI metadata")["mergedFrom"],
+                    serde_json::json!([DUPLICATE])
+                );
+                assert!(!serde_json::json!(visible).to_string().contains(EXCLUDED));
+                assert!(
+                    degraded
+                        .iter()
+                        .any(|entry| entry.code == "mesh_workspace_scope_filtered")
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn mi_dedup_admits_global_preloads_without_overriding_local_scope() -> TestResult {
+            let mut fixture = MemoryPreloadCollisionFixture::new()?;
+            fixture.options.memory_scope = MemoryScope::Global;
+            fixture.options.dedup_mode = SearchDedupMode::MutualInformation;
+            fixture
+                .global_memories
+                .get_mut(MemoryPreloadCollisionFixture::GLOBAL_ONLY_ID)
+                .expect("global source fixture")
+                .content = fixture.local_memory.content.clone();
+            let global_ids = fixture.global_memories.keys().cloned().collect();
+            let local = memory_visibility_hit(
+                MemoryPreloadCollisionFixture::LOCAL_ID,
+                &fixture.local_memory.content,
+            );
+            let mut global = fixture.global_hit(MemoryPreloadCollisionFixture::GLOBAL_ONLY_ID);
+            global.score = 0.8;
+            let original = vec![local, global];
+            let (hits, collapsed, eligible) = dedupe_visible_hits_on_mutual_information(
+                original.clone(),
+                &fixture.options,
+                Some(&fixture.connection),
+                Some(&fixture.global_memories),
+                Some(&global_ids),
+            );
+            assert_eq!((collapsed, eligible), (1, 2));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].doc_id, MemoryPreloadCollisionFixture::LOCAL_ID);
+            assert_eq!(
+                hits[0].metadata.as_ref().expect("MI metadata")["mergedFrom"],
+                serde_json::json!([MemoryPreloadCollisionFixture::GLOBAL_ONLY_ID])
+            );
+
+            fixture
+                .connection
+                .remove_memory_tags(
+                    MemoryPreloadCollisionFixture::LOCAL_ID,
+                    &["global".to_owned()],
+                )
+                .map_err(|error| error.to_string())?;
+            let (hits, collapsed, eligible) = dedupe_visible_hits_on_mutual_information(
+                original,
+                &fixture.options,
+                Some(&fixture.connection),
+                Some(&fixture.global_memories),
+                Some(&global_ids),
+            );
+            assert_eq!((collapsed, eligible), (0, 1));
+            assert_eq!(hits.len(), 2, "local source tags must beat colliding global preloads");
+            assert!(
+                hits.iter().all(|hit| {
+                    hit.metadata
+                        .as_ref()
+                        .is_none_or(|metadata| metadata.get("mergedFrom").is_none())
+                })
+            );
+            Ok(())
+        }
     }
 
     #[test]
