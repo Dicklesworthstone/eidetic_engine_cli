@@ -100406,8 +100406,8 @@ mod tests {
         use crate::daemon::protocol::{DaemonResponse, read_request, write_response};
         use crate::daemon::server::{
             DAEMON_PACK_SEARCH_RESPONSE_SCHEMA_V4, DAEMON_SEARCH_PARAMS_INVALID_CODE,
-            DAEMON_SEARCH_REQUEST_SCHEMA_V2, DAEMON_SEARCH_RESPONSE_SCHEMA_V4,
-            METHOD_CAPABILITIES, METHOD_PACK_SEARCH, METHOD_SEARCH,
+            DAEMON_SEARCH_REQUEST_SCHEMA_V2, DAEMON_SEARCH_RESPONSE_SCHEMA_V4, METHOD_CAPABILITIES,
+            METHOD_PACK_SEARCH, METHOD_SEARCH,
         };
         use std::os::unix::net::{UnixListener, UnixStream};
         use std::time::{Duration, Instant};
@@ -100495,11 +100495,7 @@ mod tests {
                                 }),
                             )
                         } else {
-                            ensure_equal(
-                                &request.method.as_str(),
-                                &method,
-                                "retrieval method",
-                            )?;
+                            ensure_equal(&request.method.as_str(), &method, "retrieval method")?;
                             ensure_equal(
                                 &request
                                     .params

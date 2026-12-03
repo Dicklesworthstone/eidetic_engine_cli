@@ -429,8 +429,104 @@ def self_test() -> int:
         arm("MUTANT scrubber pattern Python cannot compile cannot answer (3), not red",
             run(tree(directory, scrubber="(unclosed"), quiet=True) == EXIT_CANNOT)
 
+    # --resync-anchors positive + negative arms (bd-reality-core-convergence-1azkt.95)
+    with tempfile.TemporaryDirectory() as directory:
+        root = tree(directory)
+        (root / "README.md").write_text("intro 1\nintro 2\n" + readme, encoding="utf-8")
+        arm("resync-anchors relocates a uniquely shifted line and makes the tree green",
+            resync_anchors(root, quiet=True) == EXIT_OK and run(root, quiet=True) == EXIT_OK)
+    with tempfile.TemporaryDirectory() as directory:
+        root = tree(directory)
+        before = (root / MANIFEST_PATH).read_text(encoding="utf-8")
+        (root / "README.md").write_text(readme.replace(claim, "Every pack names most sources."), encoding="utf-8")
+        rc = resync_anchors(root, quiet=True)
+        after = (root / MANIFEST_PATH).read_text(encoding="utf-8")
+        arm("MUTANT resync-anchors refuses edited text (0 hash matches) without modifying manifest",
+            rc == EXIT_RED and before == after)
+    with tempfile.TemporaryDirectory() as directory:
+        root = tree(directory)
+        before = (root / MANIFEST_PATH).read_text(encoding="utf-8")
+        (root / "README.md").write_text("intro 1\n" + readme + claim + "\n", encoding="utf-8")
+        rc = resync_anchors(root, quiet=True)
+        after = (root / MANIFEST_PATH).read_text(encoding="utf-8")
+        arm("MUTANT resync-anchors refuses ambiguous duplicate lines (2+ matches) without modifying manifest",
+            rc == EXIT_RED and before == after)
+
     print(f"self-test: {len(failed)} of the arms failed" if failed else "self-test: all arms passed")
     return EXIT_RED if failed else EXIT_OK
+
+
+def resync_anchors(root: pathlib.Path, quiet: bool = False) -> int:
+    """Relocate readme_line_anchor entries ONLY when sentence_hash uniquely matches one README line."""
+    say = (lambda *_: None) if quiet else print
+    manifest_file = root / MANIFEST_PATH
+    readme_file = root / "README.md"
+    try:
+        manifest_text = manifest_file.read_text(encoding="utf-8")
+        readme_text = readme_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        say(f"check-readme-invariants: CANNOT ANSWER, unreadable input: {exc}")
+        return EXIT_CANNOT
+
+    lines = rust_lines(readme_text)
+    hash_to_lines: dict[str, list[int]] = {}
+    for lineno, line in enumerate(lines, 1):
+        h = sentence_hash(line)
+        hash_to_lines.setdefault(h, []).append(lineno)
+
+    # Split manifest into [[invariant]] blocks while preserving comments, formatting, and inline verify tables.
+    parts = re.split(r"(?m)(?=^\[\[invariant\]\]\s*$)", manifest_text)
+    updated_parts: list[str] = []
+    relocated = 0
+    errors: list[str] = []
+
+    for part in parts:
+        if not part.startswith("[[invariant]]"):
+            updated_parts.append(part)
+            continue
+        id_m = re.search(r'(?m)^id\s*=\s*"([^"]+)"', part)
+        anchor_m = re.search(r"(?m)^(readme_line_anchor\s*=\s*)(\d+)(\s*)$", part)
+        hash_m = re.search(r'(?m)^sentence_hash\s*=\s*"([^"]+)"', part)
+        if not (id_m and anchor_m and hash_m):
+            updated_parts.append(part)
+            continue
+        inv_id = id_m.group(1)
+        old_anchor = int(anchor_m.group(2))
+        digest = hash_m.group(1)
+        current_ok = 1 <= old_anchor <= len(lines) and sentence_hash(lines[old_anchor - 1]) == digest
+        if current_ok:
+            updated_parts.append(part)
+            continue
+        matches = hash_to_lines.get(digest, [])
+        if len(matches) == 1:
+            new_anchor = matches[0]
+            new_part = (
+                part[: anchor_m.start()]
+                + f"{anchor_m.group(1)}{new_anchor}{anchor_m.group(3)}"
+                + part[anchor_m.end() :]
+            )
+            updated_parts.append(new_part)
+            relocated += 1
+            say(f"  relocated {inv_id}: line {old_anchor} -> {new_anchor}")
+        elif len(matches) == 0:
+            errors.append(f"{inv_id}: sentence_hash {digest} no longer matches any line in README.md (text changed)")
+            updated_parts.append(part)
+        else:
+            errors.append(
+                f"{inv_id}: sentence_hash {digest} matched multiple README lines {matches} (ambiguous)"
+            )
+            updated_parts.append(part)
+
+    if errors:
+        say(f"check-readme-invariants: --resync-anchors refused ({len(errors)} unresolved):")
+        for err in errors:
+            say(f"  {err}")
+        return EXIT_RED
+
+    if relocated > 0:
+        manifest_file.write_text("".join(updated_parts), encoding="utf-8")
+    say(f"check-readme-invariants: relocated {relocated} uniquely matched anchor(s)")
+    return EXIT_OK
 
 
 def run(root: pathlib.Path, quiet: bool = False) -> int:
@@ -452,8 +548,12 @@ def run(root: pathlib.Path, quiet: bool = False) -> int:
 def main(argv: list[str]) -> int:
     if "--self-test" in argv:
         return self_test()
+    if argv == ["--resync-anchors"]:
+        return resync_anchors(REPO)
+    if argv == ["--quiet"]:
+        return run(REPO, quiet=True)
     if argv:
-        print("usage: check-readme-invariants.py [--self-test]", file=sys.stderr)
+        print("usage: check-readme-invariants.py [--self-test | --resync-anchors | --quiet]", file=sys.stderr)
         return EXIT_USAGE
     return run(REPO)
 

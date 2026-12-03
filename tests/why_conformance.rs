@@ -1039,7 +1039,12 @@ fn why_response_schema_is_ee_response_v1() -> TestResult {
         ])?;
         ensure(
             response.status.success(),
-            format!("why --cards {level} exit"),
+            format!(
+                "why --cards {level} failed (code={:?}): stdout={} stderr={}",
+                response.status.code(),
+                String::from_utf8_lossy(&response.stdout),
+                String::from_utf8_lossy(&response.stderr),
+            ),
         )?;
         let response = stdout_json(&response)?;
         let cards = response["data"].get("cards");

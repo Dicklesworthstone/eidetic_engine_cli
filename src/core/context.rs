@@ -9334,7 +9334,11 @@ fn context_pack_l2_feature_flags_hash(
     hash_labeled_bytes(&mut hasher, "pack_relevance_floor_policy", b"v4");
     // Older selectors and consensus projections erased non-ASCII words.
     // Reassemble cached packs with the Unicode-aware similarity projection.
-    hash_labeled_bytes(&mut hasher, "pack_similarity_text_policy", b"unicode_nfc.v1");
+    hash_labeled_bytes(
+        &mut hasher,
+        "pack_similarity_text_policy",
+        b"unicode_nfc.v1",
+    );
     // Older packs can reintroduce excluded text through graph/focus fan-in,
     // incident-card replacement, or conversational completion.
     hash_labeled_bytes(&mut hasher, "pack_query_exclusion_policy", b"v1");

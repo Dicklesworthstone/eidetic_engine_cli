@@ -396,7 +396,10 @@ mod tests {
             ("\"alpha beta\"", "\"beta alpha\""),
             ("foo_bar", "foo bar"),
         ] {
-            assert_ne!(query_miss_cluster_hash(left), query_miss_cluster_hash(right));
+            assert_ne!(
+                query_miss_cluster_hash(left),
+                query_miss_cluster_hash(right)
+            );
         }
         assert_eq!(query_miss_cluster_hash("   "), None);
         assert_eq!(query_miss_cluster_hash("!?"), None);
@@ -405,7 +408,10 @@ mod tests {
     #[test]
     fn miss_fingerprint_validation_rejects_unknown_versions_and_arbitrary_text() {
         let valid = format!("qmc:v1:blake3:{}", "0123456789abcdef".repeat(4));
-        assert_eq!(validated_query_miss_cluster_hash(&valid), Some(valid.as_str()));
+        assert_eq!(
+            validated_query_miss_cluster_hash(&valid),
+            Some(valid.as_str())
+        );
         for invalid in [
             valid.replacen("v1", "v2", 1),
             valid.replacen('f', "F", 1),
@@ -527,7 +533,8 @@ mod tests {
         let candidates = cluster_query_misses(&observations, 3);
         assert_eq!(candidates.len(), 4);
         assert!(candidates.iter().all(|candidate| candidate.miss_count == 3));
-        for query in ["ошибка памяти", "資料 復元", "café timeout", "cafe timeout"] {
+        for query in ["ошибка памяти", "資料 復元", "café timeout", "cafe timeout"]
+        {
             assert!(
                 candidates
                     .iter()

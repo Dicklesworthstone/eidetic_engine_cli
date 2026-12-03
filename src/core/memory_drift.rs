@@ -623,7 +623,10 @@ pub(crate) fn sweep_memory_freshness(
     .ok_or_else(|| DomainError::Usage {
         message: "Freshness maintenance requires the workspace registered in the addressed store."
             .to_owned(),
-        repair: Some("Select an initialized --workspace and its --database.".to_owned()),
+        repair: Some(
+            "Run `ee init --workspace <path>` or pass an initialized store to `ee job run freshness_sweep --workspace <path> --database <path> --json`."
+                .to_owned(),
+        ),
     })?
     .id;
     if reader

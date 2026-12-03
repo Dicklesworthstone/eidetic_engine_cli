@@ -10189,7 +10189,10 @@ mod tests {
     #[test]
     fn daemon_search_global_exclusion_round_trips_without_changing_default_requests() {
         let workspace = private_tempdir();
-        let workspace_path = workspace.path().canonicalize().expect("canonical workspace");
+        let workspace_path = workspace
+            .path()
+            .canonicalize()
+            .expect("canonical workspace");
         let base = serde_json::json!({
             "schema": DAEMON_SEARCH_REQUEST_SCHEMA_V2,
             "query": "release",
@@ -10203,7 +10206,10 @@ mod tests {
         for no_global in [false, true] {
             options.no_global = no_global;
             let wire = serde_json::to_value(DaemonSearchParams::from_search_options(
-                &options, None, &[], false,
+                &options,
+                None,
+                &[],
+                false,
             ))
             .expect("search request encoding");
             assert_eq!(
@@ -10350,7 +10356,10 @@ mod tests {
                     })
                 } else {
                     serde_json::to_value(DaemonSearchParams::from_search_options(
-                        &options, None, &[], false,
+                        &options,
+                        None,
+                        &[],
+                        false,
                     ))
                     .expect("canonical retrieval request")
                 };
@@ -14780,17 +14789,15 @@ mod tests {
                 &request, false, &policy, &shutdown, false, None,
             )
         };
-        let assert_request = |response: DaemonResponse,
-                              profile: &str,
-                              max_tokens: u32,
-                              candidate_pool: u32| {
-            assert!(response.error.is_none(), "{response:?}");
-            let result = response.result.expect("canonical pack response");
-            assert_eq!(result["success"], true, "{result}");
-            assert_eq!(result["data"]["request"]["profile"], profile);
-            assert_eq!(result["data"]["request"]["maxTokens"], max_tokens);
-            assert_eq!(result["data"]["request"]["candidatePool"], candidate_pool);
-        };
+        let assert_request =
+            |response: DaemonResponse, profile: &str, max_tokens: u32, candidate_pool: u32| {
+                assert!(response.error.is_none(), "{response:?}");
+                let result = response.result.expect("canonical pack response");
+                assert_eq!(result["success"], true, "{result}");
+                assert_eq!(result["data"]["request"]["profile"], profile);
+                assert_eq!(result["data"]["request"]["maxTokens"], max_tokens);
+                assert_eq!(result["data"]["request"]["candidatePool"], candidate_pool);
+            };
 
         // Explicit small budgets avoid host-dependent operating-profile caps.
         assert_request(
@@ -14799,10 +14806,9 @@ mod tests {
             1200,
             8,
         );
-        let user_config_dir = PathBuf::from(
-            std::env::var_os("XDG_CONFIG_HOME").expect("isolated user config root"),
-        )
-        .join("ee");
+        let user_config_dir =
+            PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").expect("isolated user config root"))
+                .join("ee");
         fs::create_dir_all(&user_config_dir).expect("user config directory");
         fs::write(
             user_config_dir.join("config.toml"),
@@ -15132,10 +15138,11 @@ mod tests {
                         importance: 0.7,
                         provenance_uri: Some("test://daemon-context-agent-scope".to_owned()),
                         trust_class: "human_explicit".to_owned(),
-                        trust_subclass: crate::core::memory_scope::remember_trust_subclass_for_agent(
-                            "ee remember",
-                            Some(agent),
-                        ),
+                        trust_subclass:
+                            crate::core::memory_scope::remember_trust_subclass_for_agent(
+                                "ee remember",
+                                Some(agent),
+                            ),
                         tags,
                         valid_from: None,
                         valid_to: None,
@@ -15196,7 +15203,11 @@ mod tests {
                 assert!(response.result.is_none(), "{response:?}");
                 let error = response.error.expect("agent-specific scope refused");
                 assert_eq!(error.code, DAEMON_CONTEXT_PARAMS_INVALID_CODE);
-                assert!(error.message.contains("agent-specific memory scopes remain local"));
+                assert!(
+                    error
+                        .message
+                        .contains("agent-specific memory scopes remain local")
+                );
             }
         }
         assert!(policy.read_pools.state.lock().unwrap().stores.is_empty());
@@ -15220,11 +15231,19 @@ mod tests {
                 .as_array()
                 .expect("pack items")
                 .iter()
-                .map(|item| item["memoryId"].as_str().expect("memory identity").to_owned())
+                .map(|item| {
+                    item["memoryId"]
+                        .as_str()
+                        .expect("memory identity")
+                        .to_owned()
+                })
                 .collect();
             assert_eq!(
                 ids,
-                expected.into_iter().map(str::to_owned).collect::<BTreeSet<_>>()
+                expected
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>()
             );
         }
         assert_eq!(

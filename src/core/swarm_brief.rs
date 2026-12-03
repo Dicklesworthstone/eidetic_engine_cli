@@ -11036,7 +11036,10 @@ mod tests {
         use crate::obs::audit_events::query_hash as exact_query_hash;
 
         let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let root = workspace.path().canonicalize().map_err(|error| error.to_string())?;
+        let root = workspace
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
         let marker = root.join(".ee");
         std::fs::create_dir(&marker).map_err(|error| error.to_string())?;
         let database = marker.join("ee.db");
@@ -11088,7 +11091,11 @@ mod tests {
         }
         let first_fingerprint = query_miss_cluster_hash("first conflicting topic");
         let second_fingerprint = query_miss_cluster_hash("second conflicting topic");
-        for fingerprint in [first_fingerprint.as_deref(), second_fingerprint.as_deref(), None] {
+        for fingerprint in [
+            first_fingerprint.as_deref(),
+            second_fingerprint.as_deref(),
+            None,
+        ] {
             insert_retained("conflicted-query", fingerprint)?;
         }
 
@@ -11165,7 +11172,10 @@ mod tests {
             };
             assert_eq!(learned.query_hashes, member_hashes);
             assert!(learned.representative_redacted_queries.is_empty());
-            assert_eq!(learned.nearest_existing_evidence_status, "unavailable_raw_query_not_persisted");
+            assert_eq!(
+                learned.nearest_existing_evidence_status,
+                "unavailable_raw_query_not_persisted"
+            );
         }
         let mixed = brief
             .knowledge_gaps
@@ -11173,7 +11183,10 @@ mod tests {
             .find(|gap| gap.query_hash == mixed_hash)
             .ok_or("two legacy rows plus one current miss failed to cross the threshold")?;
         assert_eq!(mixed.query_hashes, [mixed_hash]);
-        assert_eq!(mixed.query_cluster_hash, query_miss_cluster_hash(mixed_query));
+        assert_eq!(
+            mixed.query_cluster_hash,
+            query_miss_cluster_hash(mixed_query)
+        );
         for query_hash in ["legacy-query", "conflicted-query"] {
             let gap = brief
                 .knowledge_gaps
@@ -11190,15 +11203,18 @@ mod tests {
         let forward = cluster_hash_only_misses(&observations, 3);
         observations.reverse();
         assert_eq!(forward, cluster_hash_only_misses(&observations, 3));
-        let serialized = serde_json::to_string(&brief.knowledge_gaps)
-            .map_err(|error| error.to_string())?;
+        let serialized =
+            serde_json::to_string(&brief.knowledge_gaps).map_err(|error| error.to_string())?;
         for query in queries {
             assert!(!serialized.contains(query));
         }
         let after = connection
             .list_audit_by_action(audit_actions::SEARCH_MISS_RECORDED, None)
             .map_err(|error| error.to_string())?;
-        assert_eq!(after, before, "both reports must leave the persisted ledger unchanged");
+        assert_eq!(
+            after, before,
+            "both reports must leave the persisted ledger unchanged"
+        );
         Ok(())
     }
 

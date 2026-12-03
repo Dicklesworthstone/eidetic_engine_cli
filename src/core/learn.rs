@@ -1056,9 +1056,11 @@ fn query_miss_cluster_assignments<'a>(
     let mut redacted_inputs = Vec::new();
     let mut redacted_by_id: BTreeMap<String, &'a ParsedQueryMiss> = BTreeMap::new();
     let embedder = HashEmbedder::default_256();
-    let resolved = resolved_query_miss_cluster_hashes(misses.iter().map(|miss| {
-        (miss.query_hash.as_str(), miss.query_cluster_hash.as_deref())
-    }));
+    let resolved = resolved_query_miss_cluster_hashes(
+        misses
+            .iter()
+            .map(|miss| (miss.query_hash.as_str(), miss.query_cluster_hash.as_deref())),
+    );
 
     for (index, miss) in misses.iter().enumerate() {
         if let Some(cluster_hash) = resolved.get(miss.query_hash.as_str()) {
@@ -5746,8 +5748,7 @@ mod tests {
 
     #[test]
     fn learn_gaps_clusters_multilingual_queries_from_persisted_misses() -> TestResult {
-        let (workspace, database, workspace_id) =
-            seed_learning_workspace("ee-learn-gaps-unicode")?;
+        let (workspace, database, workspace_id) = seed_learning_workspace("ee-learn-gaps-unicode")?;
         for (index, query) in ["Ошибка памяти", "ПАМЯТИ ошибка!", "ошибка, памяти"]
             .into_iter()
             .enumerate()
@@ -5786,7 +5787,8 @@ mod tests {
 
     #[test]
     fn learn_gap_keys_retain_unicode_topics_without_hash_fallback() {
-        for query in ["資料 復元", "Ошибка памяти", "हिंदी स्मृति"] {
+        for query in ["資料 復元", "Ошибка памяти", "हिंदी स्मृति"]
+        {
             let key = super::query_miss_cluster_key("hash_fallback", &[query.to_owned()]);
             assert!(key.starts_with("query:"));
             assert!(!key.contains("hash_fallback"));
@@ -6063,7 +6065,10 @@ mod tests {
             limit: 10,
         };
         let before = show_gaps(&options).map_err(|error| error.to_string())?;
-        let legacy_gap = before.gaps.first().ok_or("legacy demand did not form a gap")?;
+        let legacy_gap = before
+            .gaps
+            .first()
+            .ok_or("legacy demand did not form a gap")?;
         let legacy_coverage_tag = format!("{GAP_COVERAGE_TAG_PREFIX}{}", legacy_gap.cluster_id);
         assert!(legacy_gap.suggested_command.contains(&legacy_coverage_tag));
 
@@ -6089,7 +6094,10 @@ mod tests {
         let upgraded = show_gaps_with_connection(&options, Some(&connection))
             .map_err(|error| error.to_string())?;
         assert_eq!(upgraded.cluster_count, 1);
-        let gap = upgraded.gaps.first().ok_or("upgraded demand did not form a gap")?;
+        let gap = upgraded
+            .gaps
+            .first()
+            .ok_or("upgraded demand did not form a gap")?;
         assert_eq!(gap.miss_count, 4);
         assert_eq!(gap.query_hash, query_hash);
         assert_ne!(gap.cluster_id, legacy_gap.cluster_id);
@@ -6099,7 +6107,10 @@ mod tests {
         let entries = connection
             .list_audit_by_action(audit_actions::SEARCH_MISS_RECORDED, None)
             .map_err(|error| error.to_string())?;
-        let parsed = entries.iter().filter_map(parse_query_miss_audit_entry).collect::<Vec<_>>();
+        let parsed = entries
+            .iter()
+            .filter_map(parse_query_miss_audit_entry)
+            .collect::<Vec<_>>();
         let mut refs = parsed.iter().collect::<Vec<_>>();
         let mut forward = query_miss_cluster_assignments(&refs)
             .into_iter()
@@ -6154,8 +6165,14 @@ mod tests {
         let covered = show_gaps(&options).map_err(|error| error.to_string())?;
         let gap = covered.gaps.first().ok_or("covered gap disappeared")?;
         assert_eq!(gap.status, "likely_covered");
-        assert_eq!(gap.covered_by.as_deref(), Some("mem_00000000000000000000000161"));
-        assert_eq!(gap.nearest_existing_evidence_status, "unavailable_raw_query_not_persisted");
+        assert_eq!(
+            gap.covered_by.as_deref(),
+            Some("mem_00000000000000000000000161")
+        );
+        assert_eq!(
+            gap.nearest_existing_evidence_status,
+            "unavailable_raw_query_not_persisted"
+        );
         Ok(())
     }
 

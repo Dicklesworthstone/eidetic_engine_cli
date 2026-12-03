@@ -4806,9 +4806,7 @@ fn normalized_content_tokens(content: &str) -> Vec<String> {
     let normalized = normalized_similarity_text(content);
     normalized
         .split(|character: char| !is_similarity_token_character(character))
-        .filter(|token| {
-            token.chars().count() >= 2 && token.chars().any(char::is_alphanumeric)
-        })
+        .filter(|token| token.chars().count() >= 2 && token.chars().any(char::is_alphanumeric))
         .map(str::to_owned)
         .collect()
 }
@@ -16901,7 +16899,15 @@ mod tests {
         );
         assert_eq!(
             super::normalized_content_tokens(text),
-            ["école", "école", "память", "память", "日本語", "q\u{301}", "हिंदी"],
+            [
+                "école",
+                "école",
+                "память",
+                "память",
+                "日本語",
+                "q\u{301}",
+                "हिंदी"
+            ],
         );
         assert_ne!(
             super::normalized_terms("ÜBER"),
@@ -16923,8 +16929,8 @@ mod tests {
     }
 
     #[test]
-    fn unicode_overlap_drives_mmr_and_submodular_selection_without_rewriting_bodies()
-    -> TestResult {
+    fn unicode_overlap_drives_mmr_and_submodular_selection_without_rewriting_bodies() -> TestResult
+    {
         let budget = TokenBudget::new(1_000).map_err(|error| error.to_string())?;
         let determinism = Deterministic::from_seed(71);
         let mut workspace = arena_workspace();

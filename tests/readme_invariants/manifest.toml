@@ -157,6 +157,7 @@ denylist_regexes = [
   '^not widened to this command-only surface\. This r',
   '^from the latest GitHub release, always verifies ',
   '^the workspace cannot be opened or synced, set `EE_FS_BOUNDARY` to an existing$',
+  '^anchor downgrades and their audit records:$',
 ]
 
 [[invariant]]
@@ -170,7 +171,7 @@ verify = { type = "test", path = "tests/contracts/audit_event_coverage.rs" }
 [[invariant]]
 id = "rfm-002-asupersync-cancellation-contract"
 readme_section = "Architecture"
-readme_line_anchor = 2223
+readme_line_anchor = 2273
 sentence_hash = "blake3:c05d0af84098e260b86cad6624db408d40ddc6adf39c35630714912378d7a2ba"
 classification = "invariant"
 verify = { type = "test", path = "tests/cancellation_graph.rs" }
@@ -178,7 +179,7 @@ verify = { type = "test", path = "tests/cancellation_graph.rs" }
 [[invariant]]
 id = "rfm-003-concurrent-writer-performance-row"
 readme_section = "Performance"
-readme_line_anchor = 3207
+readme_line_anchor = 3258
 sentence_hash = "blake3:b9bdf07e2ed0c10b141a3f35a7530f674158aa9f04a4ad00d8b9fad997277b62"
 classification = "quantitative"
 verify = { type = "test", path = "tests/readme_perf_sync.rs" }
@@ -186,7 +187,7 @@ verify = { type = "test", path = "tests/readme_perf_sync.rs" }
 [[invariant]]
 id = "rfm-004-no-silent-memory-rewrite-faq"
 readme_section = "FAQ"
-readme_line_anchor = 3757
+readme_line_anchor = 3808
 sentence_hash = "blake3:935a24556f4d3cffd019528aae7efa59e2c4dba3abd93112a8f0e8f8e85ec4b2"
 classification = "promise"
 verify = { type = "test", path = "tests/contracts/audit_event_coverage.rs" }
@@ -262,7 +263,7 @@ verify = { type = "test", path = "tests/forbidden_deps.rs" }
 [[invariant]]
 id = "rfm-013-swarm-brief-readonly-write-side"
 readme_section = "Swarm brief workflow"
-readme_line_anchor = 1282
+readme_line_anchor = 1332
 sentence_hash = "blake3:ac52155d63e39cb46e3ae62baefd75f774357e801506df558be3239beb1d6c8b"
 classification = "promise"
 verify = { type = "test", path = "tests/swarm_schema_lifecycle.rs" }
@@ -270,7 +271,7 @@ verify = { type = "test", path = "tests/swarm_schema_lifecycle.rs" }
 [[invariant]]
 id = "rfm-014-swarm-brief-readonly-mail-build-edit"
 readme_section = "Swarm brief workflow"
-readme_line_anchor = 1283
+readme_line_anchor = 1333
 sentence_hash = "blake3:b0af280214216e68649833bdf166b0aea328831f25a7bd5ceca466a1b71b9f66"
 classification = "promise"
 verify = { type = "test", path = "tests/swarm_schema_lifecycle.rs" }
@@ -278,7 +279,7 @@ verify = { type = "test", path = "tests/swarm_schema_lifecycle.rs" }
 [[invariant]]
 id = "rfm-015-swarm-brief-readonly-store-git-schedule"
 readme_section = "Swarm brief workflow"
-readme_line_anchor = 1284
+readme_line_anchor = 1334
 sentence_hash = "blake3:d3927881bc4f25ea6144805263c8ebd542a80e84698097a731a52036199cf372"
 classification = "promise"
 verify = { type = "test", path = "tests/swarm_schema_lifecycle.rs" }
@@ -286,7 +287,7 @@ verify = { type = "test", path = "tests/swarm_schema_lifecycle.rs" }
 [[invariant]]
 id = "rfm-016-schema-x-ee-status-marker"
 readme_section = "Swarm schema contracts"
-readme_line_anchor = 1382
+readme_line_anchor = 1432
 sentence_hash = "blake3:99b1f388c6ee2d74e246666c8a135b4383b32bfb36f236eac8ac5443ba2fed3b"
 classification = "invariant"
 verify = { type = "test", path = "tests/contracts/schema_drift.rs" }
@@ -294,7 +295,7 @@ verify = { type = "test", path = "tests/contracts/schema_drift.rs" }
 [[invariant]]
 id = "rfm-017-source-of-truth-derived-assets"
 readme_section = "Architecture"
-readme_line_anchor = 2219
+readme_line_anchor = 2269
 sentence_hash = "blake3:0cd1c6fd5565f696b91a5f01127930c6ccb1943b0447c88c403081073ce2791e"
 classification = "invariant"
 verify = { type = "test", path = "tests/snapshot_index_recovery_e2e.rs" }
@@ -302,7 +303,7 @@ verify = { type = "test", path = "tests/snapshot_index_recovery_e2e.rs" }
 [[invariant]]
 id = "rfm-018-strict-dependency-direction"
 readme_section = "Architecture"
-readme_line_anchor = 2221
+readme_line_anchor = 2271
 sentence_hash = "blake3:f89e8c39222c1bfc3a4ece47fc4ac261202508a6d77beebf0a6e97e12cd06563"
 classification = "invariant"
 verify = { type = "test", path = "tests/forbidden_deps.rs" }
@@ -310,7 +311,7 @@ verify = { type = "test", path = "tests/forbidden_deps.rs" }
 [[invariant]]
 id = "rfm-019-secret-redaction-never-on-disk"
 readme_section = "Privacy & Trust"
-readme_line_anchor = 2825
+readme_line_anchor = 2875
 sentence_hash = "blake3:eebb6a8aaa842756b7e3ff0aeea595201c28631b3bbb68e6247e1a1358ce99fd"
 classification = "promise"
 verify = { type = "test", path = "tests/redaction_fuzz.rs" }
@@ -318,7 +319,7 @@ verify = { type = "test", path = "tests/redaction_fuzz.rs" }
 [[invariant]]
 id = "rfm-020-prompt-injection-quarantine"
 readme_section = "Privacy & Trust"
-readme_line_anchor = 2860
+readme_line_anchor = 2910
 sentence_hash = "blake3:e4d1857af79753026cbd737ed2948623dd8ba0a79e3415a09df0e2146c4dbb73"
 classification = "promise"
 verify = { type = "test", path = "tests/bayesian_trust_class_transitions_unit.rs" }
@@ -326,7 +327,7 @@ verify = { type = "test", path = "tests/bayesian_trust_class_transitions_unit.rs
 [[invariant]]
 id = "rfm-021-migration-atomicity"
 readme_section = "Troubleshooting"
-readme_line_anchor = 3348
+readme_line_anchor = 3399
 sentence_hash = "blake3:d2dc20f433b4ffa3639fb7ace57d4fc947841a76bef53ca8b7c03c2d4f2d6efe"
 classification = "promise"
 verify = { type = "test", path = "tests/e2e_migration_boundary.rs" }
@@ -334,7 +335,7 @@ verify = { type = "test", path = "tests/e2e_migration_boundary.rs" }
 [[invariant]]
 id = "rfm-022-tokio-forbidden-ci-audit"
 readme_section = "FAQ"
-readme_line_anchor = 3689
+readme_line_anchor = 3740
 sentence_hash = "blake3:2e498161dfcffd18f603f9839f366494f4bd887bf162d2cd6b74d9bbed78a371"
 classification = "constraint"
 verify = { type = "test", path = "tests/forbidden_deps.rs" }
@@ -342,7 +343,7 @@ verify = { type = "test", path = "tests/forbidden_deps.rs" }
 [[invariant]]
 id = "rfm-023-indexes-derived-from-db"
 readme_section = "FAQ"
-readme_line_anchor = 3715
+readme_line_anchor = 3766
 sentence_hash = "blake3:d57134fa7080b09c3954a8ff2e9055da2d5e70472f26c8bde42805d6164fbb9c"
 classification = "promise"
 verify = { type = "test", path = "tests/snapshot_index_recovery_e2e.rs" }
@@ -353,7 +354,7 @@ verify = { type = "test", path = "tests/snapshot_index_recovery_e2e.rs" }
 [[invariant]]
 id = "rfm-024-warm-daemon-read-only-pack-latency"
 readme_section = "Claude Code"
-readme_line_anchor = 2726
+readme_line_anchor = 2776
 sentence_hash = "blake3:6430dcca283570b80337493089515e35f85a2cb1d1b93e508096550aba9f04ad"
 classification = "quantitative"
 verify = { type = "test", path = "tests/readme_perf_sync.rs" }
@@ -363,7 +364,7 @@ verify = { type = "test", path = "tests/readme_perf_sync.rs" }
 [[invariant]]
 id = "rfm-025-handoff-snapshot-canonical-binding"
 readme_section = "Handoff and resume"
-readme_line_anchor = 1359
+readme_line_anchor = 1409
 sentence_hash = "blake3:debe9998b56acaaa7e7db02783867f0d37e3a7b7682358847295e789f233f1cb"
 classification = "constraint"
 verify = { type = "test", path = "tests/handoff_agent_mail_snapshot.rs" }
@@ -371,7 +372,7 @@ verify = { type = "test", path = "tests/handoff_agent_mail_snapshot.rs" }
 [[invariant]]
 id = "rfm-026-handoff-unverified-reservations-are-not-zero"
 readme_section = "Handoff and resume"
-readme_line_anchor = 1363
+readme_line_anchor = 1413
 sentence_hash = "blake3:1dd163789f606f66d07443c65004f69a5ed586fdc92f014f1a267ff6631c6af8"
 classification = "promise"
 verify = { type = "test", path = "tests/handoff_agent_mail_snapshot.rs" }
@@ -387,7 +388,7 @@ verify = { type = "test", path = "tests/verification_drift_guard.rs" }
 [[invariant]]
 id = "rfm-028-index-intake-immutable-generation"
 readme_section = "Curation"
-readme_line_anchor = 1775
+readme_line_anchor = 1825
 sentence_hash = "blake3:be15142d4e1a7298721a7de17a62171979728d727b644e1fb3ed245dde931ec3"
 classification = "invariant"
 verify = { type = "test", path = "tests/contracts/index_intake_schema.rs" }
@@ -395,7 +396,7 @@ verify = { type = "test", path = "tests/contracts/index_intake_schema.rs" }
 [[invariant]]
 id = "rfm-029-hooks-never-deny-shell-commands"
 readme_section = "Harness Hooks"
-readme_line_anchor = 2705
+readme_line_anchor = 2755
 sentence_hash = "blake3:ed7d8aae70ef924a7449e8fb4b4d10157f00e9e273d1ff00996346df24b41def"
 classification = "invariant"
 verify = { type = "test", path = "tests/harness_hook_install_audit.rs" }
@@ -403,7 +404,7 @@ verify = { type = "test", path = "tests/harness_hook_install_audit.rs" }
 [[invariant]]
 id = "rfm-030-restore-never-replaces-existing-store"
 readme_section = "Backup & Restore"
-readme_line_anchor = 3064
+readme_line_anchor = 3114
 sentence_hash = "blake3:be1b159840a5834e0d875000389fdbfd8a7d5b769ffa6fd982e86b96ed36aff6"
 classification = "invariant"
 verify = { type = "test", path = "tests/e2e_backup_restore_roundtrip.rs" }
@@ -411,7 +412,7 @@ verify = { type = "test", path = "tests/e2e_backup_restore_roundtrip.rs" }
 [[invariant]]
 id = "rfm-031-cass-binary-path-validation"
 readme_section = "CASS Integration"
-readme_line_anchor = 3330
+readme_line_anchor = 3381
 sentence_hash = "blake3:f9bcb3cf3d3d2214558cdaa706c7d0dbf96a6c162ab155bafafaf6bbe96aab18"
 classification = "invariant"
 verify = { type = "test", path = "tests/contracts/cass_robot.rs" }
@@ -425,7 +426,7 @@ verify = { type = "test", path = "tests/contracts/cass_robot.rs" }
 [[invariant]]
 id = "rfm-032-keyed-retry-repeats-no-write-or-audit"
 readme_section = "Deferred index publication for individual memories"
-readme_line_anchor = 742
+readme_line_anchor = 792
 sentence_hash = "blake3:d9bd8d5f36ab83704b4637cc58e0b6b5845ffc45c19f1dce9488ea2f45dbe8d7"
 classification = "invariant"
 verify = { type = "test", path = "tests/property_remember_search_metamorphic.rs::remember_is_idempotent_on_byte_identical_keyed_re_run" }
@@ -433,7 +434,7 @@ verify = { type = "test", path = "tests/property_remember_search_metamorphic.rs:
 [[invariant]]
 id = "rfm-033-hook-counts-null-when-settings-uninspectable"
 readme_section = "Agent integration"
-readme_line_anchor = 783
+readme_line_anchor = 833
 sentence_hash = "blake3:7b0629c86f1956a51295c9d15550c7636e51d20a63724d8edf4f2d69f924a7e8"
 classification = "promise"
 verify = { type = "test", path = "tests/harness_hook_install_audit.rs::install_audit_distinguishes_empty_counts_from_unavailable_settings" }
@@ -441,7 +442,7 @@ verify = { type = "test", path = "tests/harness_hook_install_audit.rs::install_a
 [[invariant]]
 id = "rfm-034-decay-half-lives-are-learn-decay-defaults"
 readme_section = "Memory Model"
-readme_line_anchor = 2274
+readme_line_anchor = 2324
 sentence_hash = "blake3:f5451037f019ea7e42e583d606594ee0e6a697634f7d285c4d74e45697cb576e"
 classification = "quantitative"
 verify = { type = "test", path = "tests/decay_compute_unit.rs::default_half_lives_are_the_documented_learn_decay_defaults" }
@@ -453,7 +454,7 @@ verify = { type = "test", path = "tests/decay_compute_unit.rs::default_half_live
 [[invariant]]
 id = "rfm-035-decay-applies-the-same-rule-at-every-level"
 readme_section = "Memory Model"
-readme_line_anchor = 2275
+readme_line_anchor = 2325
 sentence_hash = "blake3:fc852335b3a450220e570dcc7274348242c615bebb244c1e9ffd356ace1ff9f9"
 classification = "invariant"
 verify = { type = "test", path = "tests/decay_level_demotion_unit.rs::the_same_decay_rule_applies_at_every_level" }
@@ -463,7 +464,7 @@ verify = { type = "test", path = "tests/decay_level_demotion_unit.rs::the_same_d
 [[invariant]]
 id = "rfm-036-decay-tombstones-below-forget-threshold"
 readme_section = "Memory Model"
-readme_line_anchor = 2279
+readme_line_anchor = 2329
 sentence_hash = "blake3:eef61fcad991088e52c30d62b2402c3e27f6c570257088029fc2f2e0e3e70564"
 classification = "invariant"
 verify = { type = "test", path = "tests/decay_threshold_classification_unit.rs::lifecycle_score_classifies_preserve_demote_and_tombstone" }
@@ -474,7 +475,7 @@ verify = { type = "test", path = "tests/decay_threshold_classification_unit.rs::
 [[invariant]]
 id = "rfm-037-global-lane-loads-no-second-model"
 readme_section = "Memory Model"
-readme_line_anchor = 2422
+readme_line_anchor = 2472
 sentence_hash = "blake3:31a857b1db19d160df4e3f69a83cfd810aa46d9c716f87b145a7511c035fad5c"
 classification = "invariant"
 verify = { type = "defer_bead", id = "bd-1blfb", defer_until = "2027-01-31" }
@@ -490,7 +491,43 @@ verify = { type = "defer_bead", id = "bd-1blfb", defer_until = "2027-01-31" }
 [[invariant]]
 id = "rfm-038-contradiction-has-no-decay-path-of-its-own"
 readme_section = "Memory Model"
-readme_line_anchor = 2279
+readme_line_anchor = 2329
 sentence_hash = "blake3:eef61fcad991088e52c30d62b2402c3e27f6c570257088029fc2f2e0e3e70564"
 classification = "invariant"
 verify = { type = "test", path = "tests/bayesian_backfill_unit.rs::feedback_replay_normalizes_legacy_signal_spellings" }
+
+# Unit tests in src/core/recorder.rs
+# (persisted_recorder_links_replay_receipts_without_touching_events_or_audit,
+# recorder_links_reject_missing_foreign_targets_and_roll_back_audit_failure)
+# assert atomic commit + idempotent replay; verify paths must live under
+# tests/ or scripts/, so the black-box CLI E2E anchor is tracked on .101.
+[[invariant]]
+id = "rfm-039-recorder-link-atomic-commit-and-replay"
+readme_section = "Persisted recorder associations"
+readme_line_anchor = 722
+sentence_hash = "blake3:b09bf57e554c4c1c37332572ff435b08564a0f43f2dec8f51f500a70fc3dff40"
+classification = "invariant"
+verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
+
+# Unit tests in src/core/recorder.rs
+# (recorder_link_dry_run_redacts_metadata_without_opening_or_mutating_a_store)
+# and src/cli/mod.rs (recorder_link_add_dry_run_uses_dispatcher_without_creating_a_store)
+# assert store-free --dry-run preview; tests/scripts E2E anchor tracked on .101.
+[[invariant]]
+id = "rfm-040-recorder-link-dry-run-no-store-mutation"
+readme_section = "Persisted recorder associations"
+readme_line_anchor = 725
+sentence_hash = "blake3:743c9c521cf7993b7125c41ac7f1134d4ffd97c26afc9201ed73c9da82471a66"
+classification = "invariant"
+verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
+
+# Unit tests in src/core/memory_drift.rs assert conservative downward-only
+# freshness_sweep transitions that never promote an anchor back to current;
+# tests/scripts black-box CLI E2E anchor is tracked on .101.
+[[invariant]]
+id = "rfm-041-freshness-sweep-never-promotes-anchor-to-current"
+readme_section = "Explicit code-anchor freshness maintenance"
+readme_line_anchor = 757
+sentence_hash = "blake3:7f93ec54f17c35b7d496491e7e2e3db45124913958341a08b83c763d6c0299c8"
+classification = "invariant"
+verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }

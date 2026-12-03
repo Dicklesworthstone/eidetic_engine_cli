@@ -87,6 +87,7 @@ scan_definitions() {
                 --glob '!target/**' \
                 --glob '!tmp/**' \
                 --glob '!beads_compliance_audit/**' \
+                --glob '!pinned-v*/**' \
                 . 2>/dev/null
         ) | sed "s|^\./|${root%/}/|" || true
     else
@@ -98,6 +99,7 @@ scan_definitions() {
             --exclude-dir='target' \
             --exclude-dir='tmp' \
             --exclude-dir='beads_compliance_audit' \
+            --exclude-dir='pinned-v*' \
             "$root" 2>/dev/null || true
     fi
 }
@@ -235,7 +237,25 @@ if [[ "${1:-}" == "--self-test" ]]; then
     printf 'const PINNED_TABLE: &[&str] = &["c"];\n' >"$nested/.ntm/tree/src/copy.rs"
     arm "$nested" 1 "a real second definition still FAILS while a scratch copy is ignored"
 
-    echo "self-test: $((8 - failures))/8 passed"
+    # A committed-tree pinned export (pinned-v1/<sha>/...) under repo root is
+    # another untracked scratch copy; it must not trip the gate, while a real
+    # duplicate under src/ must STILL fail alongside it (bd-reality-core-convergence-1azkt.95).
+    pinned_copy="$root_tmp/pinned_copy"
+    mkdir -p "$pinned_copy/src/policy" "$pinned_copy/pinned-v1/deadbeef/eidetic_engine_cli/src/policy"
+    printf 'const PINNED_TABLE: &[&str] = &["a"];\n' >"$pinned_copy/src/policy/mod.rs"
+    printf 'const PINNED_TABLE: &[&str] = &["a"];\n' \
+        >"$pinned_copy/pinned-v1/deadbeef/eidetic_engine_cli/src/policy/mod.rs"
+    arm "$pinned_copy" 0 "untracked pinned-v1 committed-tree copy is excluded, so one real definition passes"
+
+    pinned_dup="$root_tmp/pinned_dup"
+    mkdir -p "$pinned_dup/src/policy" "$pinned_dup/pinned-v1/deadbeef/eidetic_engine_cli/src/policy"
+    printf 'const PINNED_TABLE: &[&str] = &["a"];\n' >"$pinned_dup/src/policy/mod.rs"
+    printf 'const PINNED_TABLE: &[&str] = &["b"];\n' >"$pinned_dup/src/policy/shadow.rs"
+    printf 'const PINNED_TABLE: &[&str] = &["c"];\n' \
+        >"$pinned_dup/pinned-v1/deadbeef/eidetic_engine_cli/src/policy/mod.rs"
+    arm "$pinned_dup" 1 "a real second definition in src/ still FAILS when pinned-v1 copy is present"
+
+    echo "self-test: $((10 - failures))/10 passed"
     [ "$failures" -eq 0 ] || exit 2
     exit 0
 fi
