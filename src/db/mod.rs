@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, SecondsFormat, Utc};
 #[cfg(unix)]
 use rustix::fs::{FlockOperation, flock};
 use serde::de::DeserializeOwned;
@@ -25048,7 +25048,7 @@ impl DbConnection {
         })
     }
 
-    /// Count nonzero harmful observations from one source in a bounded window.
+    /// Count nonzero harmful observations from one source since an exact instant.
     /// Raw zero-weight events remain available in the feedback ledger summary.
     pub fn count_harmful_feedback_for_source_since(
         &self,
@@ -25056,32 +25056,41 @@ impl DbConnection {
         source_id: &str,
         since: &str,
     ) -> Result<u32> {
+        let boundary = FeedbackSinceBoundary::parse(since)?;
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT COUNT(*) FROM feedback_events WHERE workspace_id = ?1 AND source_id = ?2 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?3 AND weight > ?4",
+            "SELECT created_at, COUNT(*) FROM feedback_events WHERE workspace_id = ?1 AND source_id = ?2 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?3 AND weight > ?4 GROUP BY created_at ORDER BY created_at",
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(source_id.to_string()),
-                Value::Text(since.to_string()),
+                Value::Text(boundary.candidate_date.clone()),
                 feedback_observation_weight_floor(),
             ],
         )?;
-        rows.first().map_or(Ok(0), |row| {
-            required_u32(row, 0, DbOperation::Query, "count")
+        rows.iter().try_fold(0_u32, |count, row| {
+            if boundary.includes(required_text(row, 0, DbOperation::Query, "created_at")?)? {
+                count
+                    .checked_add(required_u32(row, 1, DbOperation::Query, "harmful_count")?)
+                    .ok_or_else(harmful_feedback_count_overflow)
+            } else {
+                Ok(count)
+            }
         })
     }
 
-    /// Count pending nonzero harmful outcomes, excluding memory-write holds.
+    /// Count pending nonzero harmful outcomes since the same exact boundary,
+    /// excluding memory-write holds.
     pub fn count_pending_quarantine_for_source_since(
         &self,
         workspace_id: &str,
         source_id: &str,
         since: &str,
     ) -> Result<u32> {
+        let boundary = FeedbackSinceBoundary::parse(since)?;
         let rows = self.query_for(
             DbOperation::Query,
             "SELECT signal, weight, 1 AS ledger_order, raw_event_hash, reason,
-                    proposed_event_id, source_type, evidence_json
+                    proposed_event_id, source_type, evidence_json, recorded_at
              FROM feedback_quarantine
              WHERE workspace_id = ?1 AND source_id = ?2 AND status = 'pending'
                AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate')
@@ -25089,38 +25098,66 @@ impl DbConnection {
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(source_id.to_string()),
-                Value::Text(since.to_string()),
+                Value::Text(boundary.candidate_date.clone()),
                 feedback_observation_weight_floor(),
             ],
         )?;
         rows.iter().try_fold(0_u32, |count, row| {
-            Ok(count.saturating_add(u32::from(feedback_source_row_is_observation(row)?)))
+            if feedback_source_row_is_observation(row)?
+                && boundary.includes(required_text(row, 8, DbOperation::Query, "recorded_at")?)?
+            {
+                count
+                    .checked_add(1)
+                    .ok_or_else(harmful_feedback_count_overflow)
+            } else {
+                Ok(count)
+            }
         })
     }
 
-    /// List accepted, nonzero harmful observations grouped by source.
+    /// List accepted, nonzero harmful observations grouped by source. The
+    /// health report uses the same exact time boundary as burst admission.
     pub fn list_harmful_feedback_source_counts_since(
         &self,
         workspace_id: &str,
         since: &str,
     ) -> Result<Vec<FeedbackSourceHarmfulCount>> {
+        let boundary = FeedbackSinceBoundary::parse(since)?;
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT COALESCE(source_id, 'source:unknown') AS source_id, COUNT(*) AS harmful_count FROM feedback_events WHERE workspace_id = ?1 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?2 AND weight > ?3 GROUP BY COALESCE(source_id, 'source:unknown') ORDER BY harmful_count DESC, source_id ASC",
+            "SELECT COALESCE(source_id, 'source:unknown') AS source_id, created_at, COUNT(*) AS harmful_count FROM feedback_events WHERE workspace_id = ?1 AND signal IN ('negative', 'contradiction', 'harmful', 'inaccurate') AND created_at >= ?2 AND weight > ?3 GROUP BY COALESCE(source_id, 'source:unknown'), created_at ORDER BY source_id ASC, created_at ASC",
             &[
                 Value::Text(workspace_id.to_string()),
-                Value::Text(since.to_string()),
+                Value::Text(boundary.candidate_date.clone()),
                 feedback_observation_weight_floor(),
             ],
         )?;
-        rows.iter()
-            .map(|row| {
-                Ok(FeedbackSourceHarmfulCount {
-                    source_id: required_text(row, 0, DbOperation::Query, "source_id")?.to_string(),
-                    harmful_count: required_u32(row, 1, DbOperation::Query, "harmful_count")?,
-                })
+        let mut counts = BTreeMap::new();
+        for row in rows {
+            if !boundary.includes(required_text(&row, 1, DbOperation::Query, "created_at")?)? {
+                continue;
+            }
+            let source_id = required_text(&row, 0, DbOperation::Query, "source_id")?;
+            let count = required_u32(&row, 2, DbOperation::Query, "harmful_count")?;
+            let total = counts.entry(source_id.to_owned()).or_insert(0_u32);
+            *total = total
+                .checked_add(count)
+                .ok_or_else(harmful_feedback_count_overflow)?;
+        }
+        let mut counts = counts
+            .into_iter()
+            .map(|(source_id, harmful_count)| FeedbackSourceHarmfulCount {
+                source_id,
+                harmful_count,
             })
-            .collect()
+            .collect::<Vec<_>>();
+        counts.sort_unstable_by(|left, right| {
+            right
+                .harmful_count
+                .cmp(&left.harmful_count)
+                .then_with(|| left.source_id.cmp(&right.source_id))
+        });
+        Ok(counts)
     }
 
     /// Insert a quarantined feedback event without applying it to scoring.
@@ -25686,6 +25723,61 @@ fn feedback_weight_from_row(row: &Row, column: usize) -> f32 {
 /// decoding. Half the smallest subnormal rounds to zero (ties to even).
 fn feedback_observation_weight_floor() -> Value {
     Value::Double(f64::from(f32::from_bits(1)) / 2.0)
+}
+
+/// RFC3339 offsets and fractional precision do not sort chronologically as
+/// text. SQL only trims dates that cannot possibly reach the requested instant;
+/// the shared parsed comparison owns admission for every remaining row.
+struct FeedbackSinceBoundary {
+    instant: DateTime<Utc>,
+    candidate_date: String,
+}
+
+impl FeedbackSinceBoundary {
+    fn parse(raw: &str) -> Result<Self> {
+        let instant = DateTime::parse_from_rfc3339(raw)
+            .map(|instant| instant.with_timezone(&Utc))
+            .or_else(|_| {
+                // Existing database callers also use a calendar date to mean
+                // midnight UTC. Keep that shorthand at the cutoff only.
+                chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+                    .map(|date| date.and_time(chrono::NaiveTime::MIN).and_utc())
+            })
+            .map_err(|_| DbError::MalformedRow {
+                operation: DbOperation::Query,
+                message: "harmful feedback cutoff must be an RFC3339 instant or UTC date"
+                    .to_owned(),
+            })?;
+        // RFC3339 offsets are strictly less than 24 hours. An in-window
+        // observation can have the preceding UTC calendar date in its text.
+        // Outside four-digit years, use no textual bound: signed/expanded
+        // years do not share RFC3339's lexicographic calendar ordering.
+        let candidate_date = instant
+            .date_naive()
+            .pred_opt()
+            .filter(|date| (0..=9999).contains(&date.year()))
+            .map(|date| date.format("%Y-%m-%d").to_string())
+            .unwrap_or_default();
+        Ok(Self {
+            instant,
+            candidate_date,
+        })
+    }
+
+    fn includes(&self, raw: &str) -> Result<bool> {
+        let observed = DateTime::parse_from_rfc3339(raw).map_err(|_| DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "harmful feedback has an invalid event timestamp".to_owned(),
+        })?;
+        Ok(observed.with_timezone(&Utc) >= self.instant)
+    }
+}
+
+fn harmful_feedback_count_overflow() -> DbError {
+    DbError::MalformedRow {
+        operation: DbOperation::Query,
+        message: "harmful feedback count exceeds the supported range".to_owned(),
+    }
 }
 
 /// Decode the common source-admission projection: signal, weight, ledger kind,
@@ -65071,8 +65163,8 @@ UPDATE memories
         );
         assert_eq!(
             db.count_pending_quarantine_for_source_since(owner, "source-A", "2026-01-01")?,
-            2,
-            "legacy nonzero harmful holds remain source observations"
+            1,
+            "only legacy nonzero harmful holds since midnight UTC consume the rate budget"
         );
         db.execute(
             "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash) VALUES ('fq_00000000000000000000000007', ?1, 'source-A', 'source', 'task', 'harmful', ?3, 'outcome_observed', ?2, 'fixture', 'blake3:test')",
@@ -65088,7 +65180,7 @@ UPDATE memories
         )?;
         assert_eq!(
             db.count_pending_quarantine_for_source_since(owner, "source-A", "2026-01-01")?,
-            2,
+            1,
             "zero and f32-underflow pending weights are not harmful observations"
         );
         let harmful_counts = db.list_harmful_feedback_source_counts_since(owner, "2026-01-01")?;
@@ -65100,6 +65192,191 @@ UPDATE memories
             [("source-a", 1), ("source:unknown", 1)],
             "source health uses the same weighted population as rate admission"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn harmful_source_windows_compare_exact_instants_across_ledgers() -> TestResult {
+        let db = DbConnection::open_memory()?;
+        db.migrate()?;
+        setup_workspace(&db)?;
+        let owner = "wsp_01234567890123456789012345";
+        let other = "wsp_11234567890123456789012345";
+        db.insert_workspace(
+            other,
+            &CreateWorkspaceInput {
+                path: "/harmful-window-other".to_owned(),
+                name: None,
+            },
+        )?;
+        let timestamps = [
+            "2026-01-01T08:30:00-04:00",           // 12:30 UTC: included.
+            "2026-01-01T13:00:00+02:00",           // 11:00 UTC: expired.
+            "2026-01-01T08:00:00.123456789-04:00", // Exact inclusive boundary.
+            "2026-01-01T12:00:00.123456788Z",      // One nanosecond too early.
+            "2026-01-01T12:00:00Z",               // Same second, no fraction.
+            "2025-12-31T23:30:00-13:00",           // Earlier date, later instant.
+            "2026-01-02T00:30:00+13:00",           // Later date, earlier instant.
+            "2025-12-31T12:01:00.123456789-23:59", // Largest negative offset.
+            "2026-01-02T11:59:00.123456789+23:59", // Largest positive offset.
+        ];
+        for (index, at) in timestamps.iter().enumerate() {
+            db.execute(
+                "INSERT INTO feedback_events (id, workspace_id, target_type, target_id, signal, weight, source_type, source_id, created_at) VALUES (?1, ?2, 'source', 'task', 'harmful', 1.0, 'outcome_observed', 'source-A', ?3)",
+                &[
+                    Value::Text(format!("fb_{index:026}")),
+                    Value::Text(owner.to_owned()),
+                    Value::Text((*at).to_owned()),
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash) VALUES (?1, ?2, 'source-A', 'source', 'task', 'harmful', 1.0, 'outcome_observed', ?3, 'fixture', 'blake3:test')",
+                &[
+                    Value::Text(format!("fq_{index:026}")),
+                    Value::Text(owner.to_owned()),
+                    Value::Text((*at).to_owned()),
+                ],
+            )?;
+        }
+        for (id, workspace, source, weight, signal) in [
+            (20, other, "source-A", 1.0, "harmful"),
+            (21, owner, "source-A", 0.0, "harmful"),
+            (22, owner, "source-A", 1.0e-100, "harmful"),
+            (23, owner, "source-A", 1.0, "helpful"),
+            (24, owner, "source-B", 1.0, "harmful"),
+            (25, owner, "source-C", 1.0, "harmful"),
+        ] {
+            let params = [
+                Value::Text(format!("fb_{id:026}")),
+                Value::Text(workspace.to_owned()),
+                Value::Text(source.to_owned()),
+                Value::Double(weight),
+                Value::Text(signal.to_owned()),
+            ];
+            db.execute(
+                "INSERT INTO feedback_events (id, workspace_id, target_type, target_id, signal, weight, source_type, source_id, created_at) VALUES (?1, ?2, 'source', 'task', ?5, ?4, 'outcome_observed', ?3, '2026-01-01T12:30:00Z')",
+                &params,
+            )?;
+            let mut pending = params;
+            pending[0] = Value::Text(format!("fq_{id:026}"));
+            db.execute(
+                "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash) VALUES (?1, ?2, ?3, 'source', 'task', ?5, ?4, 'outcome_observed', '2026-01-01T12:30:00Z', 'fixture', 'blake3:test')",
+                &pending,
+            )?;
+        }
+        for (id, status, hash) in [
+            (30, "released", "blake3:test"),
+            (31, "rejected", "blake3:test"),
+            (32, "pending", "blake3:write-immune-v1:test"),
+        ] {
+            db.execute(
+                "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash, status) VALUES (?1, ?2, 'source-A', 'source', 'task', 'harmful', 1.0, 'outcome_observed', '2026-01-01T12:30:00Z', 'fixture', ?3, ?4)",
+                &[
+                    Value::Text(format!("fq_{id:026}")),
+                    Value::Text(owner.to_owned()),
+                    Value::Text(hash.to_owned()),
+                    Value::Text(status.to_owned()),
+                ],
+            )?;
+        }
+
+        for cutoff in [
+            "2026-01-01T12:00:00.123456789Z",
+            "2026-01-01T08:00:00.123456789-04:00",
+        ] {
+            assert_eq!(
+                db.count_harmful_feedback_for_source_since(owner, "source-A", cutoff)?,
+                5,
+                "accepted observations use inclusive instants, not text order"
+            );
+            assert_eq!(
+                db.count_pending_quarantine_for_source_since(owner, "source-A", cutoff)?,
+                5,
+                "pending observations use the same window and exclude memory holds"
+            );
+            let counts = db.list_harmful_feedback_source_counts_since(owner, cutoff)?;
+            assert_eq!(
+                counts
+                    .iter()
+                    .map(|row| (row.source_id.as_str(), row.harmful_count))
+                    .collect::<Vec<_>>(),
+                [("source-A", 5), ("source-B", 1), ("source-C", 1)],
+                "health agrees with admission and retains count/source ordering"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn harmful_source_windows_reject_invalid_cutoffs_and_observation_times() -> TestResult {
+        let db = DbConnection::open_memory()?;
+        db.migrate()?;
+        setup_workspace(&db)?;
+        let owner = "wsp_01234567890123456789012345";
+        for cutoff in ["not-a-date", "2026-01-01T12:00:00", "2026-02-30"] {
+            assert!(
+                db.count_harmful_feedback_for_source_since(owner, "source-A", cutoff)
+                    .is_err()
+            );
+            assert!(
+                db.count_pending_quarantine_for_source_since(owner, "source-A", cutoff)
+                    .is_err()
+            );
+            assert!(
+                db.list_harmful_feedback_source_counts_since(owner, cutoff)
+                    .is_err()
+            );
+        }
+        // Date-only callers retain their existing midnight-UTC interpretation.
+        assert_eq!(
+            db.count_harmful_feedback_for_source_since(owner, "source-A", "2026-01-01")?,
+            0
+        );
+        db.execute(
+            "INSERT INTO feedback_events (id, workspace_id, target_type, target_id, signal, weight, source_type, source_id, created_at) VALUES ('fb_00000000000000000000000001', ?1, 'source', 'task', 'harmful', 1.0, 'outcome_observed', 'source-A', '2026-01-01Tinvalid')",
+            &[Value::Text(owner.to_owned())],
+        )?;
+        db.execute(
+            "INSERT INTO feedback_quarantine (id, workspace_id, source_id, target_type, target_id, signal, weight, source_type, recorded_at, reason, raw_event_hash) VALUES ('fq_00000000000000000000000001', ?1, 'source-A', 'source', 'task', 'harmful', 1.0, 'outcome_observed', '2026-01-01Tinvalid', 'fixture', 'blake3:test')",
+            &[Value::Text(owner.to_owned())],
+        )?;
+        for result in [
+            db.count_harmful_feedback_for_source_since(owner, "source-A", "2026-01-01"),
+            db.count_pending_quarantine_for_source_since(owner, "source-A", "2026-01-01"),
+            db.list_harmful_feedback_source_counts_since(owner, "2026-01-01")
+                .map(|_| 0_u32),
+        ] {
+            let error = result.expect_err("malformed time cannot produce an admission count");
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid event timestamp"),
+                "{error}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn harmful_source_date_guard_preserves_midnight_and_year_boundary_offsets() -> TestResult {
+        let midnight = super::FeedbackSinceBoundary::parse("2026-01-01")?;
+        assert_eq!(midnight.candidate_date, "2025-12-31");
+        assert!(midnight.includes("2025-12-31T00:01:00-23:59")?);
+        assert!(!midnight.includes("2025-12-31T00:00:59.999999999-23:59")?);
+        let first_year = super::FeedbackSinceBoundary::parse("0000-01-01T00:00:00Z")?;
+        assert!(first_year.candidate_date.is_empty());
+        assert!(first_year.includes("0000-01-01T00:00:00Z")?);
+        let last_year = super::FeedbackSinceBoundary::parse("9999-12-31T00:00:00Z")?;
+        assert_eq!(last_year.candidate_date, "9999-12-30");
+        assert!(last_year.includes("9999-12-30T00:01:00-23:59")?);
+        let before_year_zero =
+            super::FeedbackSinceBoundary::parse("0000-01-01T00:00:00+23:59")?;
+        assert!(before_year_zero.candidate_date.is_empty());
+        assert!(before_year_zero.includes("0000-01-01T00:00:00+23:59")?);
+        let after_four_digit_years =
+            super::FeedbackSinceBoundary::parse("9999-12-31T23:59:59-23:59")?;
+        assert_eq!(after_four_digit_years.candidate_date, "9999-12-31");
+        assert!(after_four_digit_years.includes("9999-12-31T23:59:59-23:59")?);
         Ok(())
     }
 
