@@ -5726,8 +5726,20 @@ fn remember_write_immune_hold(
             break;
         }
     }
+    let mut thresholds = thresholds.clone();
+    if is_batch_session {
+        thresholds.max_writes_per_window = u32::MAX;
+    }
     if prior.len() < REMEMBER_WRITE_IMMUNE_MIN_WRITES.saturating_sub(1) as usize {
-        return Ok(None);
+        // Ratios need a meaningful sample, but an explicit write ceiling
+        // applies immediately. The pending write is the next observation, so
+        // it exceeds the ceiling once that many predecessors already exist.
+        if prior.len() < thresholds.max_writes_per_window as usize {
+            return Ok(None);
+        }
+        thresholds.max_near_duplicate_ratio = 1.0;
+        thresholds.max_missing_evidence_ratio = 1.0;
+        thresholds.max_high_trust_missing_evidence_ratio = 1.0;
     }
     let mut observations = prior
         .into_iter()
@@ -5754,13 +5766,6 @@ fn remember_write_immune_hold(
     else {
         return Ok(None);
     };
-    if stats.write_count < REMEMBER_WRITE_IMMUNE_MIN_WRITES {
-        return Ok(None);
-    }
-    let mut thresholds = thresholds.clone();
-    if is_batch_session {
-        thresholds.max_writes_per_window = u32::MAX;
-    }
     let decision = evaluate_write_immune_quarantine(&stats, &thresholds);
     let recorded_at = Utc::now().to_rfc3339();
     let Some(mut input) = build_write_immune_quarantine_input(
@@ -26878,35 +26883,154 @@ mod tests {
     /// limit, are held once they pass it.
     #[test]
     fn remember_holds_distinct_writes_past_the_configured_hourly_ceiling() -> TestResult {
-        let temp = upgrade_test_workspace()?;
-        let ceiling = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
-        set_workspace_feedback_config(
-            temp.path(),
-            &format!("write_immune_writes_per_hour = {ceiling}\n"),
-        )?;
-        for index in 0..=ceiling {
-            let content = (0..8)
-                .map(|word| format!("q{index}z{word}"))
-                .collect::<Vec<_>>()
-                .join(" ");
-            let report = remember_as(temp.path(), &content, Some("busy-agent"))?;
-            if index < ceiling {
-                ensure(
-                    report.write_immune_hold.is_none(),
-                    true,
-                    &format!("distinct write {index} is within the ceiling"),
-                )?;
-            } else {
-                let hold = report
-                    .write_immune_hold
-                    .ok_or("the write past the configured ceiling is held")?;
-                ensure(
-                    hold.reason_codes,
-                    vec!["writes_per_window_exceeded".to_owned()],
-                    "only the configured ceiling trips",
-                )?;
+        for ceiling in [1, 3, crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES] {
+            let temp = upgrade_test_workspace()?;
+            set_workspace_feedback_config(
+                temp.path(),
+                &format!("write_immune_writes_per_hour = {ceiling}\n"),
+            )?;
+            for index in 0..=ceiling {
+                let content = (0..8)
+                    .map(|word| format!("q{index}z{word}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let report = remember_as(temp.path(), &content, Some("busy-agent"))?;
+                if index < ceiling {
+                    ensure(
+                        report.write_immune_hold.is_none(),
+                        true,
+                        &format!("distinct write {index} is within ceiling {ceiling}"),
+                    )?;
+                } else {
+                    let hold = report
+                        .write_immune_hold
+                        .ok_or("the write past the configured ceiling is held")?;
+                    ensure(
+                        hold.reason_codes,
+                        vec!["writes_per_window_exceeded".to_owned()],
+                        "only the configured ceiling trips",
+                    )?;
+                    let db = open_upgrade_test_db(temp.path())?;
+                    let memory_id = report.memory_id.to_string();
+                    let pending = db
+                        .pending_memory_review_ids(&report.workspace_id, &[memory_id.as_str()])
+                        .map_err(|error| error.to_string())?;
+                    assert!(
+                        pending.contains(&memory_id),
+                        "the over-limit write is durably withheld from retrieval"
+                    );
+                }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn remember_small_write_ceiling_does_not_enable_small_sample_ratio_holds() -> TestResult {
+        let temp = upgrade_test_workspace()?;
+        set_workspace_feedback_config(
+            temp.path(),
+            "write_immune_writes_per_hour = 3\nwrite_immune_near_duplicate_ratio = 0.0\n",
+        )?;
+        for index in 0..4 {
+            let report = remember_as(temp.path(), "Retry the upload.", Some("small-burst"))?;
+            if index < 3 {
+                assert!(report.write_immune_hold.is_none());
+            } else {
+                assert_eq!(
+                    report.write_immune_hold.map(|hold| hold.reason_codes),
+                    Some(vec!["writes_per_window_exceeded".to_owned()]),
+                    "the count trips, while ratios still need twenty observations"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn remember_bulk_capture_bypasses_small_ceiling_but_keeps_ratio_protection() -> TestResult {
+        let temp = upgrade_test_workspace()?;
+        set_workspace_feedback_config(temp.path(), "write_immune_writes_per_hour = 3\n")?;
+        let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
+        let mut batch_session = None;
+        let options =
+            upgrade_remember_options(temp.path(), "Retry the upload.", 0.8, None, false);
+        for index in 1..=minimum {
+            let outcome = remember_memory_outcome_inner_with_store_and_batch_session(
+                &options,
+                &mut RememberIdSource::Ambient,
+                None,
+                true,
+                None,
+                &[],
+                None,
+                None,
+                RememberCreationCompanions::default(),
+                RememberWriteOrigin::Manual,
+                Some(&mut batch_session),
+                RememberAgentIdentity::Explicit(Some("bulk-agent")),
+            )
+            .map_err(|error| error.message())?;
+            let report = upgrade_created_report(outcome, "explicit bulk capture")?;
+            if index < minimum {
+                assert!(
+                    report.write_immune_hold.is_none(),
+                    "explicit bulk capture bypasses the count ceiling"
+                );
+            } else {
+                assert_eq!(
+                    report.write_immune_hold.map(|hold| hold.reason_codes),
+                    Some(vec!["near_duplicate_ratio_exceeded".to_owned()]),
+                    "bulk capture still observes the duplicate-ratio floor"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn daemon_remember_obeys_small_ceiling_without_the_bulk_exemption() -> TestResult {
+        let temp = upgrade_test_workspace()?;
+        set_workspace_feedback_config(temp.path(), "write_immune_writes_per_hour = 1\n")?;
+        let first = remember_as(temp.path(), "First capture.", Some("daemon-agent"))?;
+        assert!(first.write_immune_hold.is_none());
+        let db = open_upgrade_test_db(temp.path())?;
+        let options =
+            upgrade_remember_options(temp.path(), "Second capture.", 0.8, None, false);
+        let mut write = prepare_remember_txn_write_for_connection_with_agent(
+            &db,
+            &options,
+            true,
+            Some("daemon-agent"),
+        )
+        .map_err(|error| error.message())?;
+        let guard = acquire_remember_workspace_lock(
+            &db,
+            &first.workspace_id,
+            write.memory_id(),
+        )
+        .map_err(|error| error.message())?;
+        db.with_transaction(|| {
+            record_prepared_remember_txn_write_with_write_immune_in_txn(
+                &db, &mut write, &guard,
+            )
+        })
+        .map_err(|error| error.to_string())?;
+        let hold = write
+            .finish
+            .write_immune_hold
+            .as_ref()
+            .ok_or("the daemon's second write must be held")?;
+        assert_eq!(
+            hold.report.reason_codes,
+            vec!["writes_per_window_exceeded".to_owned()]
+        );
+        assert!(
+            db.get_feedback_quarantine(&hold.report.quarantine_id)
+                .map_err(|error| error.to_string())?
+                .is_some(),
+            "the daemon transaction persists the same review hold"
+        );
         Ok(())
     }
 

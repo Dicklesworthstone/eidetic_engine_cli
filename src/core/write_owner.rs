@@ -242,8 +242,8 @@ pub const DEFAULT_WRITE_IMMUNE_HIGH_TRUST_MISSING_EVIDENCE_RATIO: f32 = 0.20;
 /// Maximum write observations retained by the in-process write-owner diagnostics.
 pub const DEFAULT_WRITE_STREAM_OBSERVATION_CAPACITY: usize = 4_096;
 
-/// `ee remember` evaluates a named agent's window only once it holds this many
-/// writes, so a handful of repeated captures can never trip a ratio.
+/// `ee remember` evaluates ratios only once a named agent's window holds this
+/// many writes. A configured write-count ceiling still applies below this floor.
 pub const REMEMBER_WRITE_IMMUNE_MIN_WRITES: u32 = 20;
 
 /// `ee remember`'s per-agent write ceiling for one window. Legitimate bulk

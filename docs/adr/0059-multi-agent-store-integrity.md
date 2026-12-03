@@ -66,9 +66,10 @@ design above:
   coalescing retains both thresholds: grouping independent RPC writes does not
   turn them into an explicit bulk-capture request. The caller's agent identity,
   rather than the daemon process's identity, selects the window.
-- **Thresholds.** Nothing trips until the window holds 20 writes. Then a write is
-  held when more than half of the window repeats earlier writes, or when the
-  window exceeds 500 writes. Both evidence ratios are off for remember: a
+- **Thresholds.** The near-duplicate ratio needs at least 20 writes; then a write
+  is held when more than half of the window repeats earlier writes. The hourly
+  write ceiling applies immediately, including configured ceilings below 20;
+  its default is 500 writes. Both evidence ratios are off for remember: a
   remember without `--source` records no provenance, and a named agent's manual
   remember is stored as `human_explicit`, so either ratio would hold every
   agent's twentieth ordinary write. The workspace's
