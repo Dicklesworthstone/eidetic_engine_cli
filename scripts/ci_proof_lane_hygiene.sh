@@ -251,6 +251,10 @@ def analyze_workflow(data, workflow_path, findings)
         )
       end
     end
+
+    if artifact_lanes.any? && workflow["policyVerdicts"].empty?
+      workflow["policyVerdicts"] << "ci_conditional_artifact"
+    end
   end
 
   if workflow_path == ".github/workflows/macos-ee-artifact.yml"
@@ -343,17 +347,24 @@ def analyze_workflow(data, workflow_path, findings)
   end
 
   if artifact_lanes.any? && workflow["policyVerdicts"].empty?
-    workflow["policyVerdicts"] << "abstain_manual_review"
-    add_finding(
-      findings,
-      code: "proof_lane_artifact_workflow_unclassified",
-      severity: "low",
-      workflow_path: workflow_path,
-      job: artifact_lanes.map { |lane| lane["job"] }.join(","),
-      verdict: "abstain_manual_review",
-      message: "artifact-producing workflow is not classified by proof-lane hygiene policy",
-      guidance: "Classify this workflow as ci, dedicated artifact, release, or external before relying on its artifacts for proof."
-    )
+    if workflow_path.match?(/-\d{8}\.ya?ml\z/)
+      # Dated one-off historical delivery workflows retained under RULE 1 and
+      # non-executable under AGENTS.md Standing Policy (DSR Only — Never GitHub
+      # Actions). Classified explicitly as non-proof rather than unclassified.
+      workflow["policyVerdicts"] << "retired_historical_non_proof"
+    else
+      workflow["policyVerdicts"] << "abstain_manual_review"
+      add_finding(
+        findings,
+        code: "proof_lane_artifact_workflow_unclassified",
+        severity: "low",
+        workflow_path: workflow_path,
+        job: artifact_lanes.map { |lane| lane["job"] }.join(","),
+        verdict: "abstain_manual_review",
+        message: "artifact-producing workflow is not classified by proof-lane hygiene policy",
+        guidance: "Classify this workflow as ci, dedicated artifact, release, or external before relying on its artifacts for proof."
+      )
+    end
   end
 
   workflow
@@ -575,6 +586,13 @@ def run_self_test
   report = synthetic_report(".github/workflows/extra-artifact.yml" => unclassified_artifact)
   assert_self_test(report.fetch("status") == "warning", "unknown artifact workflow should warn")
   assert_codes(report, ["proof_lane_artifact_workflow_unclassified"])
+
+  historical_report = synthetic_report(".github/workflows/one-off-20260919.yml" => unclassified_artifact)
+  assert_self_test(historical_report.fetch("status") == "pass", "dated historical non-proof workflow should classify cleanly")
+  assert_self_test(
+    historical_report.fetch("workflows").first.fetch("policyVerdicts").include?("retired_historical_non_proof"),
+    "dated historical workflow should carry retired_historical_non_proof verdict"
+  )
 
   puts "ci proof-lane hygiene self-test passed"
 end

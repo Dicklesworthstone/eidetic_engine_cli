@@ -56,6 +56,10 @@ jobs:
           EE_BUILD_TARGET: aarch64-apple-darwin
         run: cargo build --locked --workspace --bin ee --target aarch64-apple-darwin
 
+      - name: Probe environment attestation surface
+        shell: bash
+        run: target/aarch64-apple-darwin/debug/ee diag environment-attestation --help
+
       - name: Package artifact
         shell: bash
         run: |
