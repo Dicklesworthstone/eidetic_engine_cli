@@ -27,7 +27,6 @@ edition = "2024"
 license = "MIT"
 description = "Durable, local-first, explainable memory for coding agents."
 repository = "https://github.com/Dicklesworthstone/eidetic_engine_cli"
-homepage = "https://github.com/Dicklesworthstone/eidetic_engine_cli"
 documentation = "https://docs.rs/eidetic-engine"
 readme = "README.md"
 keywords = ["memory", "agents", "cli", "local-first", "search"]
@@ -160,7 +159,11 @@ uuid = { version = "1.26.1", features = ["v7"] }
 # Direct dependency for deterministic pack-compression dictionary training.
 # The default zstd features include zdict_builder; no forbidden async or HTTP
 # stack is introduced.
-zstd = { version = "0.14.5" }
+# Cap below 0.14.5 / zstd-sys 2.2.0+zstd.1.6.0 until tantivy drops zstd 0.13:
+# zstd-sys 2.2.0 (zstd 1.6.0) removed ZSTD_copyCCtx / ZSTD_copyDCtx, which
+# breaks compilation of transitive zstd-safe 7.4.1 (bd-reality-core-convergence-1azkt.96).
+zstd = { version = ">=0.14.0, <0.14.5" }
+zstd-sys = { version = ">=2.0, <2.2.0", default-features = false }
 # Pure-Rust tar extraction to unpack the reranker model artifact (.tar.zst) into a
 # loadable model dir during `ee model fetch`. default-features off drops the
 # unix-only xattr extra so it cross-compiles to windows-msvc cleanly.
