@@ -4634,8 +4634,7 @@ mod tests {
             let snapshot = distill_source_snapshot(&connection, &workspace_id)?;
             let entry_id = &snapshot[0].entry_id;
             connection
-                .execute_for(
-                    crate::db::DbOperation::Execute,
+                .execute(
                     &format!("UPDATE journal_entries SET {field} = ?1 WHERE entry_id = ?2"),
                     &[
                         sqlmodel_core::Value::Text(value.to_owned()),

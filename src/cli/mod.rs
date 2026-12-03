@@ -1112,6 +1112,9 @@ const TASK_LENS_CATALOG_SCHEMA_V1: &str = "ee.task_lens.catalog.v1";
 const TASK_LENS_EXPLAIN_SCHEMA_V1: &str = "ee.task_lens.explain.v1";
 const DEFAULT_CAPTURE_SUGGEST_MIN_CONFIDENCE: f32 = 0.58;
 
+// clap_derive's generated Subcommand builder chain triggers nightly-2026-12-02's
+// `clippy::large_unopt_stack_frames` in debug builds due to the ~60 CLI variants.
+#[allow(clippy::large_unopt_stack_frames)]
 #[derive(Clone, Debug, PartialEq, Subcommand)]
 pub enum Command {
     /// Detect and manage coding agent installations.
@@ -3698,6 +3701,9 @@ impl From<CompletionShell> for Shell {
 }
 
 /// Arguments for `ee pack`.
+// clap_derive's generated Parser builder chain triggers nightly-2026-12-02's
+// `clippy::large_unopt_stack_frames` in debug builds due to the flag count on `ee pack`.
+#[allow(clippy::large_unopt_stack_frames)]
 #[derive(Clone, Debug, Parser, PartialEq)]
 #[command(
     args_conflicts_with_subcommands = true,
@@ -87184,7 +87190,7 @@ mod tests {
         ] {
             let parsed = Cli::try_parse_from(arguments).map_err(|error| error.to_string())?;
             let (kind, after, dry_run) = match parsed.command {
-                Some(Command::Job(JobCommand::Run(args))) => {
+                Some(Command::Job(super::JobCommand::Run(args))) => {
                     (args.kind, args.after_memory, args.dry_run)
                 }
                 Some(Command::Maintenance(MaintenanceCommand::Run(args))) => {
@@ -87192,7 +87198,11 @@ mod tests {
                 }
                 _ => return Err("expected a maintenance command".to_owned()),
             };
-            ensure_equal(&kind, &JobType::FreshnessSweep, "freshness handler")?;
+            ensure_equal(
+                &kind,
+                &crate::steward::JobType::FreshnessSweep,
+                "freshness handler",
+            )?;
             ensure_equal(
                 &after,
                 &Some(cursor.clone()),
@@ -87207,8 +87217,8 @@ mod tests {
     fn invalid_freshness_cursor_is_rejected_before_creating_maintenance_history() -> TestResult {
         let valid_cursor = crate::testing::mem("freshness_cursor");
         for (kind, cursor) in [
-            (JobType::FreshnessSweep, "not-a-memory-id"),
-            (JobType::DecaySweep, valid_cursor.as_str()),
+            (crate::steward::JobType::FreshnessSweep, "not-a-memory-id"),
+            (crate::steward::JobType::DecaySweep, valid_cursor.as_str()),
         ] {
             let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
             let workspace = directory.path().to_string_lossy().into_owned();
