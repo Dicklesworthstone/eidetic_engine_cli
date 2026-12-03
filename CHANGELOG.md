@@ -80,6 +80,24 @@ future changelog pass expands those rows into full capability sections.
 
 ## [Unreleased]
 
+### Added
+- **Live Personalized PageRank & `fnx 0.4.1` Louvain (`4fdfc37b9`, `330b7a9a3`):** Upgraded `fnx-*` pins to `=0.4.1`, enabled live production Personalized PageRank in context packing (`src/core/context.rs`, `src/graph/ppr.rs`, `src/graph/pack_dna.rs`), and adopted `fnx_algorithms::louvain_communities` with `PythonSum` and native-decline (`Option`) support (GH `#73`).
+- **Persisted recorder links (`V135_RECORDER_LINKS`, `fa4d35634`, `657004284`):** Added `ee recorder link add` and `ee recorder links list` with atomic association + audit commits, idempotent receipt replay, store-free `--dry-run` previews, and backup/restore/shard-migration preservation.
+- **Explicit code-anchor freshness maintenance (`3cfde7e48`..`ae0043abb`):** Added bounded audited `ee job run freshness_sweep` / `ee maintenance run --job freshness_sweep`, live drift reporting, and conservative downward-only anchor transitions.
+- **Hash-only query-miss clustering (`d1d6735b0`):** Added privacy-preserving query-miss clustering (`src/core/query_miss_cluster.rs`) feeding `ee learn gaps` without storing raw query text.
+- **Outcome calibration CLI & `--cards` rendering (`c7e184e3d`, `bea9753a6`, `fd31ae7cb`):** Exposed `ee outcome calibration` and wired `--cards none|summary|math|full` into `ee pack` and `ee why`.
+- **ADR 0059 write-immune flood defense (`d3337f746`..`bf7384c98`):** Wired cross-process `write_immune` hold evaluation into both CLI `ee remember` and daemon write paths.
+- **Sentinel JSON value comparison (`V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE`, GH `#90`):** Added `json_value_compare` sentinel kind with lossless dual-table rebuild.
+- **Legacy Eidetic native import & local-only daemon routing (`6de7aea5e`, `615adb606`, `571bb74c0`):** Added legacy Eidetic memory import via native writer, local-only daemon search/context serving, and agent-scope rejection guards.
+
+### Fixed
+- **Backup & recovery hardening (`9bc59ec63`..`e22c5ace`):** Completed recovery table specs (zero `not_implemented` tables remaining), trust-history v2 provenance recovery, redacted-rule trust capping, attempt-family & Bayesian count preservation, and unrecognized-table refusal.
+- **Unicode recall, similarity, & submodular packing (`82c168304`, `dd2e5428d`, `13f1de1af`, `623db697b`):** Preserved Unicode text across evidence answers, similarity, affinity, and distinct-kind submodular pack selection.
+- **Static verification & anti-drift guards (`2ee975d60`):** Restored green `./scripts/verify.sh --static-only`, added deterministic fail-closed `--resync-anchors` to `scripts/check-readme-invariants.py`, and excluded untracked `pinned-v*` exports in `scripts/check-pinned-definitions.sh`.
+
+### Toolchain & Dependencies
+- Pinned Rust `nightly-2026-12-02` (`681db4e36`) and bumped compatible crates including `curve25519-dalek 5.1.0` (`e09b0f64e`).
+
 ## [0.19.0] - 2026-11-21
 
 Covers `v0.18.0..8e155f41b`: 1,647 commits (1,634 non-merge: 139 features, 489

@@ -1064,7 +1064,7 @@ uploaded. Expected assets per release:
 - `ee-{target}.tar.xz`
 - `ee-{target}.tar.xz.sha256`
 - `ee-{target}.tar.xz.minisig` — **this is the signature that actually ships.**
-  v0.18.0 and v0.17.0 each carry 7 (one per target archive, plus
+  v0.19.0, v0.18.0, and v0.17.0 each carry 7 (one per target archive, plus
   `SHA256SUMS.minisig`); v0.16.0 carries none.
 - `release-probe-{target}.json` — **`ee.release_probe.v1` black-box execution
   capture (`scripts/release_binary_probe.sh`)**, one per target where the probe
@@ -1078,16 +1078,17 @@ uploaded. Expected assets per release:
 - `SHA256SUMS`, and `SHA256SUMS.minisig` since v0.17.0
 - `install.sh`, `install.ps1`
 
-**Two assets this list claimed until 2026-10-22 and no release has ever
-carried.** Measured with `gh release view <tag> --json assets` across the three
+**Assets this list claimed historically and published releases have never
+carried.** Measured with `gh release view <tag> --json assets` across the four
 most recent releases, so this is an observation of the published artifacts, not
 a reading of the release flow:
 
-| asset | v0.18.0 | v0.17.0 | v0.16.0 |
-|---|---|---|---|
-| `ee-v{version}-manifest.json` | 0 | 0 | 0 |
-| `*.sigstore.json` | 0 | 0 | 0 |
-| `*.minisig` | 7 | 7 | 0 |
+| asset | v0.19.0 | v0.18.0 | v0.17.0 | v0.16.0 |
+|---|---|---|---|---|
+| `ee-v{version}-manifest.json` | 0 | 0 | 0 | 0 |
+| `*.sigstore.json` | 0 | 0 | 0 | 0 |
+| `release-probe-{target}.json` | 0 | 0 | 0 | 0 |
+| `*.minisig` | 7 | 7 | 7 | 0 |
 
 - `ee-v{version}-manifest.json` is **not produced by the hand-cut flow.** Whether
   to restore it or drop the expectation is the open decision on

@@ -123,6 +123,12 @@ def check_repo(
     comp_plan = read_required_doc(root / "COMPREHENSIVE_PLAN.md")
     ff_registry = read_required_doc(root / "docs" / "feature_flag_registry.md")
     env_vars_doc = read_required_doc(root / "docs" / "env_vars.md")
+    testing_strategy_path = root / "docs" / "testing-strategy.md"
+    testing_strategy = read_required_doc(testing_strategy_path) if testing_strategy_path.exists() else None
+    mig_seq_path = root / "docs" / "agent-ux" / "dueling-wizards" / "migration-sequencing.md"
+    mig_seq = read_required_doc(mig_seq_path) if mig_seq_path.exists() else None
+    db_mod_path = root / "src" / "db" / "mod.rs"
+    db_mod = read_required_doc(db_mod_path) if db_mod_path.exists() else None
 
     # 1. AGENTS.md DSR-Only vs hosted CI Static contradiction
     checks_run.append("agents_dsr_only_no_hosted_ci_claim")
@@ -377,6 +383,54 @@ def check_repo(
             line=7,
         )
 
+    # 8. docs/testing-strategy.md active hosted GitHub Actions dispatch contradiction (.97)
+    checks_run.append("docs_testing_strategy_dsr_only")
+    if testing_strategy is not None and "Standing Policy: DSR Only — Never GitHub Actions" in agents:
+        for idx, line in enumerate(testing_strategy.splitlines(), 1):
+            lower = line.lower()
+            if (
+                "the hosted executing gate for cargo-free invariants is" in lower
+                or ("dispatch a `ci static` scratch run" in lower and "never" not in lower and "historical" not in lower)
+            ):
+                add_violation(
+                    "docs_testing_strategy_active_actions_dispatch",
+                    "docs/testing-strategy.md",
+                    "docs/testing-strategy.md directs agents to dispatch hosted GitHub Actions despite Standing Policy: DSR Only — Never GitHub Actions",
+                    line=idx,
+                )
+
+    # 9. migration-sequencing.md compiled tail matches highest pub const V<N>_ in src/db/mod.rs (.97)
+    checks_run.append("migration_sequencing_compiled_tail")
+    if mig_seq is not None and db_mod is not None:
+        compiled_versions = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*pub\s+const\s+V(\d+)_", db_mod)]
+        if compiled_versions:
+            max_compiled = max(compiled_versions)
+            tail_m = re.search(
+                r"The current compiled migration tail in `src/db/mod\.rs` is `V(\d+)`",
+                mig_seq,
+            )
+            if not tail_m or int(tail_m.group(1)) != max_compiled:
+                declared = f"V{tail_m.group(1)}" if tail_m else "<missing>"
+                add_violation(
+                    "migration_sequencing_compiled_tail_drift",
+                    "docs/agent-ux/dueling-wizards/migration-sequencing.md",
+                    f"migration-sequencing.md declares compiled tail {declared}, but src/db/mod.rs compiles through V{max_compiled}",
+                    line=8,
+                )
+
+    # 10. AGENTS.md measured release-asset table includes latest published release from CHANGELOG.md (.97)
+    checks_run.append("agents_release_asset_table_freshness")
+    pub_m = re.search(r"Latest \*\*published\*\* GitHub Release:\s*\[`(v\d+\.\d+\.\d+)`\]", changelog)
+    if pub_m:
+        latest_pub = pub_m.group(1)
+        table_header_m = re.search(r"(?m)^(\|\s*asset\s*\|[^\n]+)$", agents)
+        if table_header_m and latest_pub not in table_header_m.group(1):
+            add_violation(
+                "agents_release_table_missing_published_version",
+                "AGENTS.md",
+                f"AGENTS.md measured release-asset table header omits latest published release {latest_pub}",
+            )
+
     return violations, checks_run
 
 
@@ -407,7 +461,26 @@ def build_synthetic_clean_tree(root: pathlib.Path) -> None:
         "remove only with explicit approval via `git branch -d master && git push origin --delete master`.\n\n"
         "Static checks run via `./scripts/verify.sh --static-only` and local `dsr` / `act`.\n"
         "`ee-v{version}-manifest.json` is not produced by the hand-cut flow.\n"
-        "Consistent with the DSR-only policy and Actions signing job being disabled repo-wide.\n",
+        "Consistent with the DSR-only policy and Actions signing job being disabled repo-wide.\n\n"
+        "| asset | v0.18.0 | v0.17.0 | v0.16.0 |\n"
+        "|---|---|---|---|\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "testing-strategy.md").write_text(
+        "# Testing Strategy\n\n"
+        "Historical note: hosted GitHub Actions is permanently prohibited under DSR-Only policy.\n"
+        "Run `./scripts/verify.sh --static-only` and `scripts/rch_verify.sh` instead.\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "agent-ux" / "dueling-wizards").mkdir(parents=True, exist_ok=True)
+    (root / "docs" / "agent-ux" / "dueling-wizards" / "migration-sequencing.md").write_text(
+        "# Migration Sequencing\n\n"
+        "The current compiled migration tail in `src/db/mod.rs` is `V135`. The next planned allocation starts at `V136`.\n",
+        encoding="utf-8",
+    )
+    (root / "src" / "db").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "db" / "mod.rs").write_text(
+        "pub const V134_FOO: u32 = 134;\npub const V135_BAR: u32 = 135;\n",
         encoding="utf-8",
     )
     (root / "README.md").write_text(
@@ -608,8 +681,35 @@ def run_self_test() -> int:
         ),
         "comprehensive_plan_stale_banner",
     )
+    assert_arm(
+        "planted_testing_strategy_active_actions_dispatch",
+        lambda r: (r / "docs" / "testing-strategy.md").write_text(
+            "Dispatch a `CI Static` scratch run when you need hosted proof.\n",
+            encoding="utf-8",
+        ),
+        "docs_testing_strategy_active_actions_dispatch",
+    )
+    assert_arm(
+        "planted_migration_sequencing_tail_drift",
+        lambda r: (r / "docs" / "agent-ux" / "dueling-wizards" / "migration-sequencing.md").write_text(
+            "The current compiled migration tail in `src/db/mod.rs` is `V134`.\n",
+            encoding="utf-8",
+        ),
+        "migration_sequencing_compiled_tail_drift",
+    )
+    assert_arm(
+        "planted_agents_release_table_missing_published",
+        lambda r: (r / "AGENTS.md").write_text(
+            (r / "AGENTS.md").read_text(encoding="utf-8").replace(
+                "| asset | v0.18.0 | v0.17.0 | v0.16.0 |",
+                "| asset | v0.17.0 | v0.16.0 |",
+            ),
+            encoding="utf-8",
+        ),
+        "agents_release_table_missing_published_version",
+    )
 
-    print(f"EE_RC20261120_78_RC={0 if arms_failed == 0 else 1} self_test_passed={arms_passed} self_test_failed={arms_failed}")
+    print(f"EE_RC20261120_78_RC={0 if arms_failed == 0 else 1} EE_RC20261202_97_RC={0 if arms_failed == 0 else 1} self_test_passed={arms_passed} self_test_failed={arms_failed}")
     return EXIT_OK if arms_failed == 0 else EXIT_RED
 
 

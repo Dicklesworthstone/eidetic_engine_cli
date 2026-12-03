@@ -324,7 +324,7 @@ Every promotion, consolidation, replacement, and tombstone produces an audit ent
 | Feature | `ee` | Vector DB (Chroma, Qdrant) | MCP memory server | Plain notes / CLAUDE.md |
 |---|:---:|:---:|:---:|:---:|
 | Local-first by default | ✅ | varies | varies | ✅ |
-| Hybrid lexical + semantic | ✅ | ❌ vector-only | partial | ❌ |
+| Hybrid lexical + semantic | ✅ | hybrid available (configured/cloud) | partial | ❌ |
 | Provenance per fact | ✅ | ❌ | partial | manual |
 | Procedural rules with decay | ✅ | ❌ | ❌ | ❌ |
 | Anti-patterns + harmful feedback | ✅ | ❌ | ❌ | manual |

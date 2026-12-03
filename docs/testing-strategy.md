@@ -634,13 +634,13 @@ model-path overrides, and runs with `EE_EMBED_DOWNLOAD=off`. It therefore proves
 that the verified registered artifact remains neural-local while network model
 downloads and remote embedding providers are forbidden.
 
-The `workflow_dispatch` daemon-search SLO lane is self-contained on a GitHub
-Linux runner: it restores the pinned fixture from the Actions cache or
-provisions it once through the public `ee model fetch embedding-default`
-command, then compiles the focused test binary before entering a route-free
-network namespace. The acceptance tests rerun there with Cargo offline, while
-the separate 10k-document benchmark records the runner hardware alongside its
-cold and warm latency measurements.
+Historical note (pre-DSR-only policy): the `workflow_dispatch` daemon-search
+SLO lane was designed to run on a Linux runner by restoring the pinned fixture
+from cache or provisioning it once through `ee model fetch embedding-default`,
+then compiling the focused test binary before entering a route-free network
+namespace. Under `AGENTS.md` Standing Policy (DSR Only — Never GitHub Actions),
+execute these checks locally via `./scripts/verify.sh`, `scripts/rch_verify.sh`,
+or local `dsr` / `act`, never hosted GitHub Actions.
 
 A second egress-denied branch bootstraps the same verified artifact through
 `EE_EMBED_MODEL_DIR`, runs public `ee index reembed`, and verifies through
@@ -700,9 +700,12 @@ revision in `franken-stack.lock`; the evidence sidecar records that revision.
 The `x86_64-unknown-linux-musl` row remains useful extra determinism coverage but
 does not count among the five release targets.
 
-Real-model execution is an explicit, fail-closed `workflow_dispatch` profile.
-The caller must enable `run_native_reranker_release_matrix` and supply
-`rerank_model_url`. CI does not assume the manifest URL is live: it verifies the
+Historical note (pre-DSR-only policy): real-model execution was previously
+configured as an explicit, fail-closed `workflow_dispatch` profile requiring
+`run_native_reranker_release_matrix` and `rerank_model_url`. Under `AGENTS.md`
+Standing Policy (DSR Only — Never GitHub Actions), keep the local YAML contract
+verified through `dsr` / `act` and pinned RCH rather than hosted GitHub Actions.
+Verification does not assume the manifest URL is live: it verifies the
 downloaded archive is exactly 82,767,464 bytes with SHA-256
 `adaada3ccc15ae535e9bea238d2ec05e4f39726bdcad07dd87cba9f85dc10edb`
 before using it. Hosting and publishing that immutable artifact belongs to the
@@ -984,16 +987,16 @@ The script runs gates in order (forbidden-deps → cargo test → E2E suites),
 reports per-gate exit codes and durations, and lists artifact directories
 written by the E2E harnesses. See `./scripts/verify.sh --help` for details.
 
-Hosted GitHub Actions is split on purpose (`bd-o7wh0`). `.github/workflows/ci.yml`,
-`release.yml`, and `macos-ee-artifact.yml` remain `disabled_manually`; enabling
-`ci.yml` on `push: main` during a swarm would queue 90-minute cargo shards
-against a predicted-red tree. The hosted executing gate for cargo-free
-invariants is `.github/workflows/ci-static.yml` (`CI Static`): forbidden-deps,
-migration-registry, closure-lint, vision-coverage, MCP lib-test vacuity guard,
-contract-drift-radar, and `cargo fmt --check`. A green `CI Static` run is not
-"CI restored." Cargo tests and clippy stay on the pinned RCH lane
-(`scripts/rch_verify.sh`). Dispatch a `CI Static` scratch run when you need a
-hosted proof that will not be cancelled by the next push to `main`.
+Historical note (`bd-o7wh0`, superseded by `AGENTS.md` Standing Policy: DSR Only
+— Never GitHub Actions): `.github/workflows/ci.yml`, `release.yml`,
+`macos-ee-artifact.yml`, and `ci-static.yml` are preserved as local workflow
+definitions checked by static gates and runnable locally via `dsr` / `act`, but
+hosted GitHub Actions is permanently prohibited and disabled repository-wide.
+Run cargo-free static invariants locally via `./scripts/verify.sh --static-only`
+(covering forbidden-deps, migration-registry, closure-lint, vision-coverage,
+MCP lib-test vacuity guard, contract-drift-radar, and `cargo fmt --check`), and
+run Cargo tests and clippy on the pinned RCH lane (`scripts/rch_verify.sh`). Never
+dispatch hosted GitHub Actions runs (including `CI Static` scratch runs).
 
 ## Every Gate Has A Population, And Green Only Covers That Population
 
