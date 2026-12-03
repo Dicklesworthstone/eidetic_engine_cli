@@ -437,6 +437,13 @@ def self_test() -> int:
             resync_anchors(root, quiet=True) == EXIT_OK and run(root, quiet=True) == EXIT_OK)
     with tempfile.TemporaryDirectory() as directory:
         root = tree(directory)
+        # Leading/trailing/repeated whitespace must canonicalize identically to schema_failures.
+        spaced_readme = "intro 1\n" + readme.replace(claim, "  Every   pack names\tits sources.  ")
+        (root / "README.md").write_text(spaced_readme, encoding="utf-8")
+        arm("resync-anchors canonicalizes whitespace identically to schema_failures",
+            resync_anchors(root, quiet=True) == EXIT_OK and run(root, quiet=True) == EXIT_OK)
+    with tempfile.TemporaryDirectory() as directory:
+        root = tree(directory)
         before = (root / MANIFEST_PATH).read_text(encoding="utf-8")
         (root / "README.md").write_text(readme.replace(claim, "Every pack names most sources."), encoding="utf-8")
         rc = resync_anchors(root, quiet=True)
@@ -451,6 +458,14 @@ def self_test() -> int:
         after = (root / MANIFEST_PATH).read_text(encoding="utf-8")
         arm("MUTANT resync-anchors refuses ambiguous duplicate lines (2+ matches) without modifying manifest",
             rc == EXIT_RED and before == after)
+    with tempfile.TemporaryDirectory() as directory:
+        root = tree(directory)
+        broken = (root / MANIFEST_PATH).read_text(encoding="utf-8") + "\n[[invariant]]\nid = \"broken-entry\"\n"
+        (root / MANIFEST_PATH).write_text(broken, encoding="utf-8")
+        rc = resync_anchors(root, quiet=True)
+        after = (root / MANIFEST_PATH).read_text(encoding="utf-8")
+        arm("MUTANT resync-anchors refuses malformed [[invariant]] block without modifying manifest",
+            rc == EXIT_RED and broken == after)
 
     print(f"self-test: {len(failed)} of the arms failed" if failed else "self-test: all arms passed")
     return EXIT_RED if failed else EXIT_OK
@@ -471,11 +486,13 @@ def resync_anchors(root: pathlib.Path, quiet: bool = False) -> int:
     lines = rust_lines(readme_text)
     hash_to_lines: dict[str, list[int]] = {}
     for lineno, line in enumerate(lines, 1):
-        h = sentence_hash(line)
-        hash_to_lines.setdefault(h, []).append(lineno)
+        text = canonical(line)
+        if not text:
+            continue
+        hash_to_lines.setdefault(sentence_hash(text), []).append(lineno)
 
     # Split manifest into [[invariant]] blocks while preserving comments, formatting, and inline verify tables.
-    parts = re.split(r"(?m)(?=^\[\[invariant\]\]\s*$)", manifest_text)
+    parts = re.split(r"(?m)(?=^\[\[invariant\]\](?:\s*(?:#.*)?)?$)", manifest_text)
     updated_parts: list[str] = []
     relocated = 0
     errors: list[str] = []
@@ -485,15 +502,18 @@ def resync_anchors(root: pathlib.Path, quiet: bool = False) -> int:
             updated_parts.append(part)
             continue
         id_m = re.search(r'(?m)^id\s*=\s*"([^"]+)"', part)
-        anchor_m = re.search(r"(?m)^(readme_line_anchor\s*=\s*)(\d+)(\s*)$", part)
+        anchor_m = re.search(r"(?m)^(readme_line_anchor\s*=\s*)(\d+)(\s*(?:#.*)?)$", part)
         hash_m = re.search(r'(?m)^sentence_hash\s*=\s*"([^"]+)"', part)
         if not (id_m and anchor_m and hash_m):
+            label = id_m.group(1) if id_m else "<missing-id>"
+            errors.append(f"{label}: malformed [[invariant]] block missing id, readme_line_anchor, or sentence_hash")
             updated_parts.append(part)
             continue
         inv_id = id_m.group(1)
         old_anchor = int(anchor_m.group(2))
         digest = hash_m.group(1)
-        current_ok = 1 <= old_anchor <= len(lines) and sentence_hash(lines[old_anchor - 1]) == digest
+        current_text = canonical(lines[old_anchor - 1]) if 1 <= old_anchor <= len(lines) else ""
+        current_ok = bool(current_text) and sentence_hash(current_text) == digest
         if current_ok:
             updated_parts.append(part)
             continue
@@ -546,14 +566,16 @@ def run(root: pathlib.Path, quiet: bool = False) -> int:
 
 
 def main(argv: list[str]) -> int:
-    if "--self-test" in argv:
+    if argv == ["--self-test"]:
         return self_test()
     if argv == ["--resync-anchors"]:
         return resync_anchors(REPO)
+    if argv in (["--resync-anchors", "--quiet"], ["--quiet", "--resync-anchors"]):
+        return resync_anchors(REPO, quiet=True)
     if argv == ["--quiet"]:
         return run(REPO, quiet=True)
     if argv:
-        print("usage: check-readme-invariants.py [--self-test | --resync-anchors | --quiet]", file=sys.stderr)
+        print("usage: check-readme-invariants.py [--self-test | --resync-anchors [--quiet] | --quiet]", file=sys.stderr)
         return EXIT_USAGE
     return run(REPO)
 

@@ -123,12 +123,9 @@ def check_repo(
     comp_plan = read_required_doc(root / "COMPREHENSIVE_PLAN.md")
     ff_registry = read_required_doc(root / "docs" / "feature_flag_registry.md")
     env_vars_doc = read_required_doc(root / "docs" / "env_vars.md")
-    testing_strategy_path = root / "docs" / "testing-strategy.md"
-    testing_strategy = read_required_doc(testing_strategy_path) if testing_strategy_path.exists() else None
-    mig_seq_path = root / "docs" / "agent-ux" / "dueling-wizards" / "migration-sequencing.md"
-    mig_seq = read_required_doc(mig_seq_path) if mig_seq_path.exists() else None
-    db_mod_path = root / "src" / "db" / "mod.rs"
-    db_mod = read_required_doc(db_mod_path) if db_mod_path.exists() else None
+    testing_strategy = read_required_doc(root / "docs" / "testing-strategy.md")
+    mig_seq = read_required_doc(root / "docs" / "agent-ux" / "dueling-wizards" / "migration-sequencing.md")
+    db_mod = read_required_doc(root / "src" / "db" / "mod.rs")
 
     # 1. AGENTS.md DSR-Only vs hosted CI Static contradiction
     checks_run.append("agents_dsr_only_no_hosted_ci_claim")
@@ -385,38 +382,59 @@ def check_repo(
 
     # 8. docs/testing-strategy.md active hosted GitHub Actions dispatch contradiction (.97)
     checks_run.append("docs_testing_strategy_dsr_only")
-    if testing_strategy is not None and "Standing Policy: DSR Only — Never GitHub Actions" in agents:
-        for idx, line in enumerate(testing_strategy.splitlines(), 1):
-            lower = line.lower()
-            if (
-                "the hosted executing gate for cargo-free invariants is" in lower
-                or ("dispatch a `ci static` scratch run" in lower and "never" not in lower and "historical" not in lower)
-            ):
+    if "Standing Policy: DSR Only — Never GitHub Actions" in agents:
+        # Check paragraph blocks (whitespace-collapsed) so wrapped lines cannot evade detection.
+        for para_m in re.finditer(r"(?s)(?:^|\n\n)(.+?)(?=\n\n|\Z)", testing_strategy):
+            raw_para = para_m.group(1)
+            norm = re.sub(r"\s+", " ", raw_para).strip().lower()
+            para_line = testing_strategy[: para_m.start(1)].count("\n") + 1
+            active_hosted_gate = "the hosted executing gate for cargo-free invariants is" in norm
+            active_scratch_dispatch = (
+                "dispatch a `ci static` scratch run" in norm
+                and "never dispatch" not in norm
+                and "never" not in norm.split("dispatch a `ci static` scratch run", 1)[0][-40:]
+                and not norm.startswith("historical note")
+            )
+            if active_hosted_gate or active_scratch_dispatch:
                 add_violation(
                     "docs_testing_strategy_active_actions_dispatch",
                     "docs/testing-strategy.md",
                     "docs/testing-strategy.md directs agents to dispatch hosted GitHub Actions despite Standing Policy: DSR Only — Never GitHub Actions",
-                    line=idx,
+                    line=para_line,
                 )
 
-    # 9. migration-sequencing.md compiled tail matches highest pub const V<N>_ in src/db/mod.rs (.97)
+    # 9. migration-sequencing.md compiled tail & next planned slot match highest pub const V<N>_ in src/db/mod.rs (.97)
     checks_run.append("migration_sequencing_compiled_tail")
-    if mig_seq is not None and db_mod is not None:
-        compiled_versions = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*pub\s+const\s+V(\d+)_", db_mod)]
-        if compiled_versions:
-            max_compiled = max(compiled_versions)
-            tail_m = re.search(
-                r"The current compiled migration tail in `src/db/mod\.rs` is `V(\d+)`",
-                mig_seq,
-            )
-            if not tail_m or int(tail_m.group(1)) != max_compiled:
-                declared = f"V{tail_m.group(1)}" if tail_m else "<missing>"
-                add_violation(
-                    "migration_sequencing_compiled_tail_drift",
-                    "docs/agent-ux/dueling-wizards/migration-sequencing.md",
-                    f"migration-sequencing.md declares compiled tail {declared}, but src/db/mod.rs compiles through V{max_compiled}",
-                    line=8,
-                )
+    compiled_versions = [int(m.group(1)) for m in re.finditer(r"(?m)^\s*pub\s+const\s+V(\d+)_", db_mod)]
+    if not compiled_versions:
+        raise CannotAnswer("src/db/mod.rs yielded 0 compiled `pub const V<N>_` migration constants")
+    max_compiled = max(compiled_versions)
+    tail_m = re.search(
+        r"The current compiled migration tail in `src/db/mod\.rs` is `V(\d+)`",
+        mig_seq,
+    )
+    if not tail_m or int(tail_m.group(1)) != max_compiled:
+        declared = f"V{tail_m.group(1)}" if tail_m else "<missing>"
+        tail_line = mig_seq[: tail_m.start()].count("\n") + 1 if tail_m else 1
+        add_violation(
+            "migration_sequencing_compiled_tail_drift",
+            "docs/agent-ux/dueling-wizards/migration-sequencing.md",
+            f"migration-sequencing.md declares compiled tail {declared}, but src/db/mod.rs compiles through V{max_compiled}",
+            line=tail_line,
+        )
+    next_m = re.search(
+        r"The next\s+planned allocation starts at `V(\d+)`",
+        mig_seq,
+    )
+    if not next_m or int(next_m.group(1)) != max_compiled + 1:
+        declared_next = f"V{next_m.group(1)}" if next_m else "<missing>"
+        next_line = mig_seq[: next_m.start()].count("\n") + 1 if next_m else 1
+        add_violation(
+            "migration_sequencing_next_slot_drift",
+            "docs/agent-ux/dueling-wizards/migration-sequencing.md",
+            f"migration-sequencing.md declares next planned allocation {declared_next}, expected V{max_compiled + 1}",
+            line=next_line,
+        )
 
     # 10. AGENTS.md measured release-asset table includes latest published release from CHANGELOG.md (.97)
     checks_run.append("agents_release_asset_table_freshness")
@@ -424,11 +442,19 @@ def check_repo(
     if pub_m:
         latest_pub = pub_m.group(1)
         table_header_m = re.search(r"(?m)^(\|\s*asset\s*\|[^\n]+)$", agents)
-        if table_header_m and latest_pub not in table_header_m.group(1):
+        if not table_header_m:
+            add_violation(
+                "agents_release_table_missing_published_version",
+                "AGENTS.md",
+                f"AGENTS.md is missing the measured `| asset |` release-asset table expected to list {latest_pub}",
+            )
+        elif latest_pub not in table_header_m.group(1):
+            table_line = agents[: table_header_m.start()].count("\n") + 1
             add_violation(
                 "agents_release_table_missing_published_version",
                 "AGENTS.md",
                 f"AGENTS.md measured release-asset table header omits latest published release {latest_pub}",
+                line=table_line,
             )
 
     return violations, checks_run
@@ -684,7 +710,7 @@ def run_self_test() -> int:
     assert_arm(
         "planted_testing_strategy_active_actions_dispatch",
         lambda r: (r / "docs" / "testing-strategy.md").write_text(
-            "Dispatch a `CI Static` scratch run when you need hosted proof.\n",
+            "Dispatch a `CI Static`\nscratch run when you need hosted proof.\n",
             encoding="utf-8",
         ),
         "docs_testing_strategy_active_actions_dispatch",
@@ -692,10 +718,18 @@ def run_self_test() -> int:
     assert_arm(
         "planted_migration_sequencing_tail_drift",
         lambda r: (r / "docs" / "agent-ux" / "dueling-wizards" / "migration-sequencing.md").write_text(
-            "The current compiled migration tail in `src/db/mod.rs` is `V134`.\n",
+            "The current compiled migration tail in `src/db/mod.rs` is `V134`. The next planned allocation starts at `V136`.\n",
             encoding="utf-8",
         ),
         "migration_sequencing_compiled_tail_drift",
+    )
+    assert_arm(
+        "planted_migration_sequencing_next_slot_drift",
+        lambda r: (r / "docs" / "agent-ux" / "dueling-wizards" / "migration-sequencing.md").write_text(
+            "The current compiled migration tail in `src/db/mod.rs` is `V135`. The next\nplanned allocation starts at `V135`.\n",
+            encoding="utf-8",
+        ),
+        "migration_sequencing_next_slot_drift",
     )
     assert_arm(
         "planted_agents_release_table_missing_published",
@@ -703,6 +737,17 @@ def run_self_test() -> int:
             (r / "AGENTS.md").read_text(encoding="utf-8").replace(
                 "| asset | v0.18.0 | v0.17.0 | v0.16.0 |",
                 "| asset | v0.17.0 | v0.16.0 |",
+            ),
+            encoding="utf-8",
+        ),
+        "agents_release_table_missing_published_version",
+    )
+    assert_arm(
+        "planted_agents_release_table_deleted",
+        lambda r: (r / "AGENTS.md").write_text(
+            (r / "AGENTS.md").read_text(encoding="utf-8").replace(
+                "| asset | v0.18.0 | v0.17.0 | v0.16.0 |\n|---|---|---|---|\n",
+                "",
             ),
             encoding="utf-8",
         ),

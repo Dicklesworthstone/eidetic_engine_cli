@@ -181,7 +181,7 @@ frankensearch-lexical|0.4.0|transitive|frankensearch 0.7.1 workspace dependency|
 frankensearch-storage|0.4.0|transitive|frankensearch 0.7.1 workspace dependency|must_be_published
 frankensearch-fusion|0.4.0|transitive|frankensearch 0.7.1 workspace dependency|must_be_published
 frankensearch-rerank|0.5.0|transitive|frankensearch 0.7.1 workspace dependency|must_be_published
-fnx-cgse|0.2.3|transitive|franken_networkx feature surface|graph_feature_or_publish
+fnx-cgse|0.4.1|transitive|franken_networkx feature surface|graph_feature_or_publish
 EOF
 
     jq -n --argjson crates "$results" '{

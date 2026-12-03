@@ -91,12 +91,12 @@ future changelog pass expands those rows into full capability sections.
 - **Legacy Eidetic native import & local-only daemon routing (`6de7aea5e`, `615adb606`, `571bb74c0`):** Added legacy Eidetic memory import via native writer, local-only daemon search/context serving, and agent-scope rejection guards.
 
 ### Fixed
-- **Backup & recovery hardening (`9bc59ec63`..`e22c5ace`):** Completed recovery table specs (zero `not_implemented` tables remaining), trust-history v2 provenance recovery, redacted-rule trust capping, attempt-family & Bayesian count preservation, and unrecognized-table refusal.
+- **Backup & recovery hardening (`9bc59ec63`..`e22c5ace2`):** Completed recovery table specs (zero `not_implemented` tables remaining), trust-history v2 provenance recovery, redacted-rule trust capping, attempt-family & Bayesian count preservation, and unrecognized-table refusal.
 - **Unicode recall, similarity, & submodular packing (`82c168304`, `dd2e5428d`, `13f1de1af`, `623db697b`):** Preserved Unicode text across evidence answers, similarity, affinity, and distinct-kind submodular pack selection.
 - **Static verification & anti-drift guards (`2ee975d60`):** Restored green `./scripts/verify.sh --static-only`, added deterministic fail-closed `--resync-anchors` to `scripts/check-readme-invariants.py`, and excluded untracked `pinned-v*` exports in `scripts/check-pinned-definitions.sh`.
 
 ### Toolchain & Dependencies
-- Pinned Rust `nightly-2026-12-02` (`681db4e36`) and bumped compatible crates including `curve25519-dalek 5.1.0` (`e09b0f64e`).
+- Pinned Rust `nightly-2026-12-02` (`681db4e36`), bumped compatible crates including `curve25519-dalek 5.1.0` (`e09b0f64e`), and capped `zstd <0.14.5` / `zstd-sys <2.2.0` (`087b6c9a9`) to preserve `zstd-safe 7.4.1` compatibility alongside `tantivy 0.26.2`.
 
 ## [0.19.0] - 2026-11-21
 
