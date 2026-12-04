@@ -8,8 +8,14 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+# witness_retention builds its fixed clock and checks RFC 3339 timestamps with
+# chrono; same requirement as the root crate, so the locked version is shared.
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.10", features = ["derive"] }
 ee = { package = "eidetic-engine", path = ".." }
+# rule_provenance_ego builds graph attributes from fnx-runtime types directly;
+# same exact pin and features as the root crate.
+fnx-runtime = { version = "=0.4.1", default-features = false, features = ["asupersync-integration"] }
 libfuzzer-sys = "0.4"
 serde_json = "1.0.149"
 

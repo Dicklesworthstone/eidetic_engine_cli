@@ -67,19 +67,10 @@ fn run_case(query: &str, budget_tokens: u32, candidates: &[PackCandidate]) {
         assert_eq!(first, second);
         if let Ok(first) = first {
             assert!(first.used_tokens <= budget.max_tokens());
-            assert_eq!(first.selection_certificate.budget_used, first.used_tokens);
-            assert_eq!(
-                first.selection_certificate.budget_limit,
-                budget.max_tokens()
-            );
-            assert_eq!(
-                first.selection_certificate.selected_count,
-                first.items.len()
-            );
-            assert_eq!(
-                first.selection_certificate.omitted_count,
-                first.omitted.len()
-            );
+            assert_eq!(first.selection_audit.budget_used, first.used_tokens);
+            assert_eq!(first.selection_audit.budget_limit, budget.max_tokens());
+            assert_eq!(first.selection_audit.selected_count, first.items.len());
+            assert_eq!(first.selection_audit.omitted_count, first.omitted.len());
             assert!(first.items.iter().all(|item| item.estimated_tokens > 0));
         }
     }

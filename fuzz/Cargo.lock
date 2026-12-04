@@ -1253,8 +1253,10 @@ checksum = "fa54cf3a70a400e92d1fff502b845ae883145bca4dae8753d4c6ff8c68a6f78b"
 name = "ee-fuzz"
 version = "0.0.0"
 dependencies = [
+ "chrono",
  "clap",
  "eidetic-engine",
+ "fnx-runtime",
  "libfuzzer-sys",
  "serde_json",
 ]

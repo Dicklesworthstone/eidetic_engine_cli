@@ -26,6 +26,6 @@ fuzz_target!(|data: &[u8]| {
     };
     assert!(
         value.get("$id").and_then(Value::as_str).is_some()
-            || value.get("schema").and_then(Value::as_str) == Some(ee::models::ERROR_SCHEMA_V1)
+            || value.get("schema").and_then(Value::as_str) == Some(ee::models::ERROR_SCHEMA_V2)
     );
 });
