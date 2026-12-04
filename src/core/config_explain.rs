@@ -99,12 +99,32 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
     // Keep sorted by `key`.
     &[
         ConfigKnob {
+            key: CURATION_HARMFUL_WEIGHT_KEY,
+            category: "curation",
+            effect: "Bayesian beta increment for newly accepted harmful memory feedback, including quarantine release. The default is 2.5.",
+            valid_range: "finite number greater than 1.0 and at most 10.0",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Helpful memory observations retain a unit increment. Source-trust ledger weights and rule/procedure lifecycle policies are independent. Backfill preserves audited learning increments, so changing this setting does not reweight past observations.",
+            ),
+        },
+        ConfigKnob {
             key: MESH_ENABLED_KEY,
             category: "mesh",
             effect: "Enables the optional machine-to-machine memory mesh; off by default and never required for local operation.",
             valid_range: "true | false",
             status: ConfigRuntimeStatus::Active,
             caveat: None,
+        },
+        ConfigKnob {
+            key: PACK_DEFAULT_FORMAT_KEY,
+            category: "pack",
+            effect: "Default output renderer for canonical packs and the context alias. The default is markdown.",
+            valid_range: "human | json | markdown | toon | jsonl | compact | hook",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Explicit CLI output controls take precedence, followed by a query document's renderer, then this setting. An explicit human renderer is preserved too.",
+            ),
         },
         ConfigKnob {
             key: PACK_DEFAULT_MAX_TOKENS_KEY,
@@ -131,6 +151,26 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
             valid_range: "0.0 ..= 1.0",
             status: ConfigRuntimeStatus::Active,
             caveat: None,
+        },
+        ConfigKnob {
+            key: RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            category: "runtime",
+            effect: "Bounds CASS transcript request pages and JSONL prepared write batches. The default is 200.",
+            valid_range: "integer in 1..=10000",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "CASS retains its existing page and byte safety caps. JSONL validates the complete input first and writes all batches in one transaction; this setting does not split an import into partial commits.",
+            ),
+        },
+        ConfigKnob {
+            key: RUNTIME_JOB_BUDGET_MS_KEY,
+            category: "runtime",
+            effect: "Optional shared time budget for workspace maintenance jobs, in milliseconds. Omit it to retain each job type's existing default.",
+            valid_range: "positive integer (milliseconds), or unset",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "An explicit --time-limit-ms takes precedence. Limits are checked at cooperative work boundaries; an individual operation can finish after its deadline.",
+            ),
         },
         ConfigKnob {
             key: SEARCH_DEFAULT_SPEED_KEY,
@@ -182,46 +222,6 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
             status: ConfigRuntimeStatus::Active,
             caveat: Some(
                 "Does not imply neural semantic search by itself: this weights the active vector tier, which may be a neural model or the deterministic hash fallback. Check `ee index status` for the active embedding mode (see ADR 0070 and the bundled-embeddings work, bd-1et0v).",
-            ),
-        },
-        ConfigKnob {
-            key: PACK_DEFAULT_FORMAT_KEY,
-            category: "pack",
-            effect: "Default output format used by `ee pack` and `ee context` when no explicit --format, --json, --robot, or EE_FORMAT override is given (default: markdown).",
-            valid_range: "markdown | json | toon | human | jsonl | compact | hook | mermaid",
-            status: ConfigRuntimeStatus::Active,
-            caveat: Some(
-                "Explicit CLI flags (--format, --json, --robot) and EE_FORMAT always override this default.",
-            ),
-        },
-        ConfigKnob {
-            key: RUNTIME_JOB_BUDGET_MS_KEY,
-            category: "runtime",
-            effect: "Cooperative wall-clock time budget in milliseconds for bounded steward and maintenance jobs when --time-limit-ms is omitted.",
-            valid_range: "1 ..= 86400000",
-            status: ConfigRuntimeStatus::Active,
-            caveat: Some(
-                "When only the built-in default is present, each maintenance job retains its own documented default budget; an explicit config setting replaces that per-job time limit unless --time-limit-ms is passed.",
-            ),
-        },
-        ConfigKnob {
-            key: RUNTIME_IMPORT_BATCH_SIZE_KEY,
-            category: "runtime",
-            effect: "Maximum number of rows processed per batch chunk during JSONL and CASS imports (default: 200).",
-            valid_range: "1 ..= 10000",
-            status: ConfigRuntimeStatus::Active,
-            caveat: Some(
-                "Bounds in-memory chunk sizes without weakening single-transaction rollback guarantees.",
-            ),
-        },
-        ConfigKnob {
-            key: CURATION_HARMFUL_WEIGHT_KEY,
-            category: "curation",
-            effect: "Bayesian Beta posterior penalty weight applied to harmful memory outcomes and --backfill-bayes (default: 2.5); also overrides regret scoring harmful weight when explicitly configured.",
-            valid_range: "1.0 ..= 10.0",
-            status: ConfigRuntimeStatus::Active,
-            caveat: Some(
-                "Minimum 1.0 preserves the invariant that harmful feedback never weighs less than helpful feedback (1.0).",
             ),
         },
         ConfigKnob {

@@ -193,6 +193,9 @@ impl ReadPoolConfig {
     }
 }
 
+/// Upper bound on importer preparation and write batches.
+pub const MAX_IMPORT_BATCH_SIZE: u64 = 10_000;
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RuntimeConfig {
     pub job_budget_ms: Option<u64>,
@@ -203,10 +206,21 @@ pub struct RuntimeConfig {
 
 impl RuntimeConfig {
     fn parse(document: &DocumentMut) -> Result<Self, ConfigParseError> {
+        let import_batch_size =
+            optional_positive_u64_path(document, &["runtime"], "import_batch_size")?;
+        if let Some(value) = import_batch_size
+            && value > MAX_IMPORT_BATCH_SIZE
+        {
+            return Err(ConfigParseError::InvalidValue {
+                key: "runtime.import_batch_size".to_owned(),
+                value: value.to_string(),
+                message: format!("expected an integer in the range 1..={MAX_IMPORT_BATCH_SIZE}"),
+            });
+        }
         Ok(Self {
-            job_budget_ms: optional_u64(document, "runtime", "job_budget_ms")?,
+            job_budget_ms: optional_positive_u64_path(document, &["runtime"], "job_budget_ms")?,
             explanation_budget_ms: optional_u64(document, "runtime", "explanation_budget_ms")?,
-            import_batch_size: optional_u64(document, "runtime", "import_batch_size")?,
+            import_batch_size,
         })
     }
 }
@@ -521,9 +535,23 @@ pub struct PackConfig {
 
 impl PackConfig {
     fn parse(document: &DocumentMut) -> Result<Self, ConfigParseError> {
+        let default_format = optional_string(document, "pack", "default_format")?
+            .map(|value| value.trim().to_ascii_lowercase());
+        if let Some(value) = default_format.as_deref()
+            && !matches!(
+                value,
+                "human" | "json" | "markdown" | "toon" | "jsonl" | "compact" | "hook"
+            )
+        {
+            return Err(ConfigParseError::InvalidValue {
+                key: "pack.default_format".to_owned(),
+                value: value.to_owned(),
+                message: "expected human, json, markdown, toon, jsonl, compact, or hook".to_owned(),
+            });
+        }
         Ok(Self {
             default_profile: optional_string(document, "pack", "default_profile")?,
-            default_format: optional_string(document, "pack", "default_format")?,
+            default_format,
             default_max_tokens: optional_u64(document, "pack", "default_max_tokens")?,
             adaptive_budget: optional_bool(document, "pack", "adaptive_budget")?,
             mmr_lambda: optional_unit_float(document, "pack", "mmr_lambda")?,
@@ -1224,7 +1252,7 @@ impl CurationConfig {
                 "curation",
                 "duplicate_similarity",
             )?,
-            harmful_weight: optional_nonnegative_float(document, "curation", "harmful_weight")?,
+            harmful_weight: optional_harmful_weight(document)?,
             specificity_min: optional_unit_float(document, "curation", "specificity_min")?,
         })
     }
@@ -1645,16 +1673,16 @@ pub enum ConfigParseError {
 pub fn retired_config_key_migration(key: &str) -> Option<&'static str> {
     match key {
         "storage.jsonl_export" => Some(
-            "automatic JSONL export is retired; run `ee export --output-dir <dir>` or `ee backup create` instead",
+            "remove this key; exports are explicit: use `ee export --output-dir <dir>` or `ee backup create`",
         ),
         "runtime.daemon" => Some(
-            "auto-spawning a background daemon from config is retired; run `ee daemon start` or pass `--use-daemon` explicitly",
+            "remove this key; start the daemon explicitly with `ee daemon start` and opt into it with `--use-daemon`",
         ),
         "curation.decay_half_life_days" => Some(
-            "single-value decay half-life is retired; configure per-level half-lives under `[learn.decay]` (for example `learn.decay.default_half_life_days`)",
+            "replace this key with `[learn.decay].default_half_life_days` or the per-level half-life keys under `[learn.decay]`",
         ),
         "trust.default_class" => Some(
-            "configuring a default trust class is retired (ADR 0009); trust class derives from provenance (`human_explicit`, `agent_assertion`, etc.) rather than config override",
+            "remove this key; human_explicit and agent_assertion trust derive from provenance under ADR 0009 and cannot be overridden by config",
         ),
         _ => None,
     }
@@ -1694,7 +1722,7 @@ impl fmt::Display for ConfigParseError {
                 Ok(())
             }
             Self::RetiredKey { key, migration } => {
-                write!(formatter, "retired config key `{key}`: {migration}")
+                write!(formatter, "config key `{key}` is retired: {migration}")
             }
         }
     }
@@ -2038,6 +2066,14 @@ fn validate_config_table(
     };
 
     for (key, item) in table.iter() {
+        let child_schema_path = append_config_path(schema_path, key);
+        let child_display_path = append_config_path(display_path, key);
+        if let Some(migration) = retired_config_key_migration(&child_schema_path) {
+            return Err(ConfigParseError::RetiredKey {
+                key: child_display_path,
+                migration,
+            });
+        }
         if !allowed_keys.contains(&key) {
             let full_key = append_config_path(display_path, key);
             if let Some(migration) = retired_config_key_migration(&full_key) {
@@ -2054,8 +2090,6 @@ fn validate_config_table(
             });
         }
 
-        let child_schema_path = append_config_path(schema_path, key);
-        let child_display_path = append_config_path(display_path, key);
         // A scalar or array in place of a policy table hides every nested
         // setting from the optional field readers. Reject it before callers
         // can mistake those settings for absent and apply defaults.
@@ -2493,17 +2527,13 @@ fn optional_unit_float_path(
     }
 }
 
-fn optional_nonnegative_float(
-    document: &DocumentMut,
-    section: &str,
-    key: &str,
-) -> Result<Option<f64>, ConfigParseError> {
-    match optional_float(document, section, key)? {
-        Some(number) if number >= 0.0 => Ok(Some(number)),
+fn optional_harmful_weight(document: &DocumentMut) -> Result<Option<f64>, ConfigParseError> {
+    match optional_float(document, "curation", "harmful_weight")? {
+        Some(number) if number > 1.0 && number <= 10.0 => Ok(Some(number)),
         Some(number) => Err(ConfigParseError::InvalidValue {
-            key: key_name(section, key),
+            key: "curation.harmful_weight".to_owned(),
             value: number.to_string(),
-            message: "expected a non-negative number".to_string(),
+            message: "expected a finite number greater than 1.0 and at most 10.0; harmful feedback must outweigh helpful feedback".to_owned(),
         }),
         None => Ok(None),
     }
@@ -3939,11 +3969,11 @@ prompt_injection_guard = true
             &None,
             "read pool pin snapshot",
         )?;
-        ensure_equal(&config.runtime.job_budget_ms, &None, "runtime job budget")?;
+        ensure_equal(&config.runtime.job_budget_ms, &None, "job budget")?;
         ensure_equal(
             &config.runtime.import_batch_size,
             &None,
-            "runtime import batch size",
+            "import batch size",
         )?;
         ensure_equal(
             &config.write.group_commit_enabled,
@@ -4239,6 +4269,133 @@ allowed_kind = ["failure"]
             ),
             format!("unexpected error: {error:?}"),
         )
+    }
+
+    #[test]
+    fn retired_config_keys_require_actionable_migration_for_every_toml_shape() -> TestResult {
+        for (section, key, migration_hint) in [
+            ("storage", "jsonl_export", "ee export --output-dir"),
+            ("runtime", "daemon", "ee daemon start"),
+            (
+                "curation",
+                "decay_half_life_days",
+                "[learn.decay].default_half_life_days",
+            ),
+            ("trust", "default_class", "derive from provenance"),
+        ] {
+            let full_key = format!("{section}.{key}");
+            for value in ["false", "true", "60", "\"EE_RETIRED_VALUE_CANARY\""] {
+                for input in [
+                    format!("[{section}]\n{key} = {value}\n"),
+                    format!("{full_key} = {value}\n"),
+                    format!("{section} = {{ {key} = {value} }}\n"),
+                ] {
+                    let error = expect_config_error(&input)?;
+                    ensure(
+                        matches!(
+                            &error,
+                            ConfigParseError::RetiredKey { key, migration }
+                                if key == &full_key && migration.contains(migration_hint)
+                        ),
+                        format!("expected actionable retirement for {full_key}: {error}"),
+                    )?;
+                    ensure(
+                        !format!("{error} {error:?}").contains("EE_RETIRED_VALUE_CANARY"),
+                        "retired setting diagnostics must not disclose the rejected value",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_job_and_import_limits_require_positive_bounded_values() -> TestResult {
+        for (budget, batch) in [
+            (1_u64, 1_u64),
+            (5000, 200),
+            (3_600_001, 10_000),
+            (9_223_372_036_854_775_807, 1),
+        ] {
+            let config = ConfigFile::parse(&format!(
+                "[runtime]\njob_budget_ms = {budget}\nimport_batch_size = {batch}\n"
+            ))
+            .map_err(|error| error.to_string())?;
+            ensure_equal(&config.runtime.job_budget_ms, &Some(budget), "job budget")?;
+            ensure_equal(
+                &config.runtime.import_batch_size,
+                &Some(batch),
+                "batch size",
+            )?;
+        }
+        for (key, value) in [
+            ("job_budget_ms", "0"),
+            ("job_budget_ms", "-1"),
+            ("import_batch_size", "0"),
+            ("import_batch_size", "-1"),
+            ("import_batch_size", "10001"),
+        ] {
+            let error = expect_config_error(&format!("[runtime]\n{key} = {value}\n"))?;
+            ensure(
+                matches!(&error, ConfigParseError::InvalidValue { key: actual, .. }
+                    if actual == &format!("runtime.{key}")),
+                format!("expected invalid runtime limit: {error}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn harmful_weight_is_finite_bounded_and_exceeds_helpful_weight() -> TestResult {
+        for value in [1.000_001, 2.5, 4.0, 10.0] {
+            let config = ConfigFile::parse(&format!("[curation]\nharmful_weight = {value}\n"))
+                .map_err(|error| error.to_string())?;
+            ensure_equal(
+                &config.curation.harmful_weight,
+                &Some(value),
+                "harmful weight",
+            )?;
+        }
+        for value in ["-1", "0", "1", "10.0001", "nan", "inf", "-inf"] {
+            let error = expect_config_error(&format!("[curation]\nharmful_weight = {value}\n"))?;
+            ensure(
+                matches!(&error, ConfigParseError::InvalidValue { key, .. }
+                    if key == "curation.harmful_weight"),
+                format!("expected invalid harmful weight: {error}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pack_default_format_accepts_only_supported_pack_renderers() -> TestResult {
+        for format in [
+            "human", "json", "markdown", "toon", "jsonl", "compact", "hook",
+        ] {
+            let config = ConfigFile::parse(&format!(
+                "[pack]\ndefault_format = \" {} \"\n",
+                format.to_ascii_uppercase()
+            ))
+            .map_err(|error| error.to_string())?;
+            ensure_equal(
+                &config.pack.default_format.as_deref(),
+                &Some(format),
+                "pack format",
+            )?;
+        }
+        for format in ["", "binary", "mermaid", "xml", "EE_FORMAT_VALUE_CANARY"] {
+            let error = expect_config_error(&format!("[pack]\ndefault_format = \"{format}\"\n"))?;
+            ensure(
+                matches!(&error, ConfigParseError::InvalidValue { key, .. }
+                    if key == "pack.default_format"),
+                format!("expected invalid pack format: {error}"),
+            )?;
+            ensure(
+                !error.to_string().contains("EE_FORMAT_VALUE_CANARY"),
+                "pack format diagnostics must not disclose rejected values",
+            )?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -1189,7 +1189,8 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
             },
         },
         runtime: RuntimeConfig {
-            job_budget_ms: Some(5000),
+            // An absent override preserves each job type's execution budget.
+            job_budget_ms: None,
             explanation_budget_ms: None,
             import_batch_size: Some(200),
         },
@@ -3268,7 +3269,11 @@ mod tests {
             &Some(PathBuf::from("/home/agent/.local/share/ee/indexes")),
             "index dir",
         )?;
-        ensure_equal(&defaults.runtime.job_budget_ms, &Some(5000), "job budget")?;
+        ensure_equal(
+            &defaults.runtime.job_budget_ms,
+            &None,
+            "per-job default budget",
+        )?;
         ensure_equal(
             &defaults.write.group_commit_enabled,
             &Some(false),
@@ -3467,7 +3472,7 @@ mod tests {
         ensure_equal(
             &defaults.trust.prompt_injection_guard,
             &Some(true),
-            "trust prompt injection guard",
+            "prompt injection guard",
         )
     }
 
@@ -4725,6 +4730,29 @@ mod tests {
             }
         }
         ensure_equal(&report.entry_count, &report.entries.len(), "entry count")
+    }
+
+    #[test]
+    fn retired_settings_are_absent_from_defaults_sources_and_show() -> TestResult {
+        let defaults = built_in_config(&expander());
+        let merged = merge_config(&ConfigLayers::with_defaults(defaults));
+        let report = merged.to_show_report();
+        for key in [
+            "storage.jsonl_export",
+            "runtime.daemon",
+            "curation.decay_half_life_days",
+            "trust.default_class",
+        ] {
+            ensure_equal(&merged.source(key), &None, key)?;
+            if report.entries.iter().any(|entry| entry.key == key) {
+                return Err(format!("retired setting {key} must not be advertised"));
+            }
+        }
+        ensure_equal(
+            &merged.values.runtime.job_budget_ms,
+            &None,
+            "per-job default budget",
+        )
     }
 
     #[test]

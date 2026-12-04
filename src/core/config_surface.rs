@@ -648,6 +648,88 @@ fn pack_profile_from(
         .transpose()
 }
 
+/// Resolve presentation independently from pack construction so changing the
+/// configured format cannot alter selection, token accounting, or pack hashes.
+pub(crate) fn resolve_pack_default_format(
+    workspace_root: &Path,
+) -> Result<crate::output::Renderer, ConfigSurfaceError> {
+    pack_default_format_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn pack_default_format_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<crate::output::Renderer, ConfigSurfaceError> {
+    use crate::output::Renderer;
+
+    let value = merged
+        .values
+        .pack
+        .default_format
+        .as_deref()
+        .unwrap_or("markdown");
+    match value {
+        "human" => Ok(Renderer::Human),
+        "json" => Ok(Renderer::Json),
+        "markdown" => Ok(Renderer::Markdown),
+        "toon" => Ok(Renderer::Toon),
+        "jsonl" => Ok(Renderer::Jsonl),
+        "compact" => Ok(Renderer::Compact),
+        "hook" => Ok(Renderer::Hook),
+        _ => Err(ConfigSurfaceError::InvalidValue {
+            key: crate::config::PACK_DEFAULT_FORMAT_KEY,
+            value: value.to_owned(),
+            expected: "one of human, json, markdown, toon, jsonl, compact, or hook",
+        }),
+    }
+}
+
+/// An absent global budget preserves the established per-job policy. Explicit
+/// runner limits are applied by the runner before consulting this setting.
+pub(crate) fn resolve_job_budget_ms(
+    workspace_root: &Path,
+) -> Result<Option<u64>, ConfigSurfaceError> {
+    job_budget_ms_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn job_budget_ms_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<Option<u64>, ConfigSurfaceError> {
+    match merged.values.runtime.job_budget_ms {
+        Some(0) => Err(ConfigSurfaceError::InvalidValue {
+            key: crate::config::RUNTIME_JOB_BUDGET_MS_KEY,
+            value: "0".to_owned(),
+            expected: "a positive integer number of milliseconds",
+        }),
+        value => Ok(value),
+    }
+}
+
+/// Bound import preparation batches while keeping each importer's existing
+/// transaction and checkpoint semantics intact.
+pub(crate) fn resolve_import_batch_size(
+    workspace_root: &Path,
+) -> Result<usize, ConfigSurfaceError> {
+    import_batch_size_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn import_batch_size_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<usize, ConfigSurfaceError> {
+    let value = merged.values.runtime.import_batch_size.unwrap_or(200);
+    if !(1..=crate::config::file::MAX_IMPORT_BATCH_SIZE).contains(&value) {
+        return Err(ConfigSurfaceError::InvalidValue {
+            key: crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            value: value.to_string(),
+            expected: "an integer in the range 1..=10000",
+        });
+    }
+    usize::try_from(value).map_err(|_| ConfigSurfaceError::InvalidValue {
+        key: crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY,
+        value: value.to_string(),
+        expected: "an import batch size representable on this platform",
+    })
+}
+
 /// Harmful-feedback rate limits for one `ee outcome` call: each explicit flag
 /// wins, otherwise the merged `[feedback]` value (environment, project, user,
 /// then the built-in 5 events per source in a 3600-second window). The flags
@@ -702,92 +784,18 @@ fn harmful_feedback_limits_from(
     Ok((limit, window))
 }
 
-/// Minimum and maximum bounds for `curation.harmful_weight` (preserves
-/// `harmful >= helpful` while preventing runaway single-event saturation).
+/// Minimum (exclusive) and maximum (inclusive) bounds for `curation.harmful_weight`
+/// (preserves `harmful > helpful` while preventing runaway single-event saturation).
 pub const MIN_CURATION_HARMFUL_WEIGHT: f64 = 1.0;
 pub const MAX_CURATION_HARMFUL_WEIGHT: f64 = 10.0;
-
-/// Safe bounds for `runtime.job_budget_ms` (1 ms ..= 24 hours).
-pub const MIN_RUNTIME_JOB_BUDGET_MS: u64 = 1;
-pub const MAX_RUNTIME_JOB_BUDGET_MS: u64 = 86_400_000;
 
 /// Safe bounds and built-in default for `runtime.import_batch_size`.
 pub const DEFAULT_RUNTIME_IMPORT_BATCH_SIZE: usize = 200;
 pub const MIN_RUNTIME_IMPORT_BATCH_SIZE: usize = 1;
 pub const MAX_RUNTIME_IMPORT_BATCH_SIZE: usize = 10_000;
 
-/// Resolved default format for `ee pack` / `ee context` when no explicit CLI
-/// output flag (`--json`, `--robot`, `--format`) was passed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PackDefaultFormat {
-    Markdown,
-    Mermaid,
-    Json,
-    Toon,
-    Human,
-    Jsonl,
-    Compact,
-    Hook,
-}
-
-impl PackDefaultFormat {
-    #[must_use]
-    pub(crate) const fn renderer(self) -> crate::output::Renderer {
-        match self {
-            Self::Markdown | Self::Mermaid => crate::output::Renderer::Markdown,
-            Self::Json => crate::output::Renderer::Json,
-            Self::Toon => crate::output::Renderer::Toon,
-            Self::Human => crate::output::Renderer::Human,
-            Self::Jsonl => crate::output::Renderer::Jsonl,
-            Self::Compact => crate::output::Renderer::Compact,
-            Self::Hook => crate::output::Renderer::Hook,
-        }
-    }
-}
-
-/// Resolve `pack.default_format` across all config layers when no explicit CLI
-/// output format (`--json`, `--robot`, `--format`, `EE_JSON`, `EE_FORMAT`) was
-/// requested. Defaults to `PackDefaultFormat::Markdown`.
-pub(crate) fn resolve_pack_default_format(
-    workspace_root: &Path,
-) -> Result<PackDefaultFormat, ConfigSurfaceError> {
-    pack_default_format_from(&merged_workspace_config(workspace_root)?)
-}
-
-fn pack_default_format_from(
-    merged: &crate::config::MergedConfig,
-) -> Result<PackDefaultFormat, ConfigSurfaceError> {
-    let Some(raw) = merged.values.pack.default_format.as_deref() else {
-        return Ok(PackDefaultFormat::Markdown);
-    };
-    parse_pack_default_format(raw).ok_or_else(|| ConfigSurfaceError::InvalidValue {
-        key: PACK_DEFAULT_FORMAT_KEY,
-        value: raw.to_owned(),
-        expected: "one of markdown, json, toon, human, jsonl, compact, hook, or mermaid",
-    })
-}
-
-fn parse_pack_default_format(raw: &str) -> Option<PackDefaultFormat> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "markdown" => Some(PackDefaultFormat::Markdown),
-        "mermaid" => Some(PackDefaultFormat::Mermaid),
-        "json" => Some(PackDefaultFormat::Json),
-        "toon" => Some(PackDefaultFormat::Toon),
-        "human" => Some(PackDefaultFormat::Human),
-        "jsonl" => Some(PackDefaultFormat::Jsonl),
-        "compact" => Some(PackDefaultFormat::Compact),
-        "hook" => Some(PackDefaultFormat::Hook),
-        _ => None,
-    }
-}
-
 /// Resolve the cooperative wall-clock budget for bounded steward/maintenance
-/// jobs (`runtime.job_budget_ms`).
-///
-/// Precedence: explicit CLI `--time-limit-ms` wins; otherwise an explicitly
-/// configured `runtime.job_budget_ms` (project or user config) applies; when
-/// only the built-in default is present, returns `Ok(None)` so each `JobType`
-/// retains its own documented built-in default budget.
+/// jobs (`runtime.job_budget_ms`). Explicit CLI `--time-limit-ms` wins.
 pub(crate) fn resolve_runtime_job_budget_ms(
     workspace_root: &Path,
     explicit: Option<u64>,
@@ -795,37 +803,7 @@ pub(crate) fn resolve_runtime_job_budget_ms(
     if explicit.is_some() {
         return Ok(explicit);
     }
-    runtime_job_budget_ms_from(&merged_workspace_config(workspace_root)?)
-}
-
-fn runtime_job_budget_ms_from(
-    merged: &crate::config::MergedConfig,
-) -> Result<Option<u64>, ConfigSurfaceError> {
-    let Some(source) = merged.source(RUNTIME_JOB_BUDGET_MS_KEY) else {
-        return Ok(None);
-    };
-    if source == ConfigValueSource::Default {
-        return Ok(None);
-    }
-    let Some(budget) = merged.values.runtime.job_budget_ms else {
-        return Ok(None);
-    };
-    if !(MIN_RUNTIME_JOB_BUDGET_MS..=MAX_RUNTIME_JOB_BUDGET_MS).contains(&budget) {
-        return Err(ConfigSurfaceError::InvalidValue {
-            key: RUNTIME_JOB_BUDGET_MS_KEY,
-            value: budget.to_string(),
-            expected: "an integer in the range 1..=86400000",
-        });
-    }
-    Ok(Some(budget))
-}
-
-/// Resolve the per-batch chunk size for JSONL and CASS importers
-/// (`runtime.import_batch_size`, default 200, bounded to `1..=10000`).
-pub(crate) fn resolve_runtime_import_batch_size(
-    workspace_root: &Path,
-) -> Result<usize, ConfigSurfaceError> {
-    runtime_import_batch_size_from(&merged_workspace_config(workspace_root)?)
+    resolve_job_budget_ms(workspace_root)
 }
 
 /// Resolve an explicitly configured `runtime.import_batch_size` override
@@ -842,31 +820,12 @@ pub(crate) fn resolve_runtime_import_batch_size_override(
     if source == ConfigValueSource::Default {
         return Ok(None);
     }
-    runtime_import_batch_size_from(&merged).map(Some)
-}
-
-fn runtime_import_batch_size_from(
-    merged: &crate::config::MergedConfig,
-) -> Result<usize, ConfigSurfaceError> {
-    let Some(raw) = merged.values.runtime.import_batch_size else {
-        return Ok(DEFAULT_RUNTIME_IMPORT_BATCH_SIZE);
-    };
-    let converted = usize::try_from(raw)
-        .ok()
-        .filter(|size| {
-            (MIN_RUNTIME_IMPORT_BATCH_SIZE..=MAX_RUNTIME_IMPORT_BATCH_SIZE).contains(size)
-        })
-        .ok_or_else(|| ConfigSurfaceError::InvalidValue {
-            key: RUNTIME_IMPORT_BATCH_SIZE_KEY,
-            value: raw.to_string(),
-            expected: "an integer in the range 1..=10000",
-        })?;
-    Ok(converted)
+    import_batch_size_from(&merged).map(Some)
 }
 
 /// Resolve the harmful-outcome weight (`curation.harmful_weight`, built-in
-/// default `2.5`, bounded to `1.0..=10.0` so harmful feedback always weighs at
-/// least as much as helpful feedback).
+/// default `2.5`, bounded to `1.0 < w <= 10.0` so harmful feedback always weighs
+/// more than helpful feedback).
 pub(crate) fn resolve_curation_harmful_weight(
     workspace_root: &Path,
 ) -> Result<f64, ConfigSurfaceError> {
@@ -898,12 +857,13 @@ fn curation_harmful_weight_from(
         .harmful_weight
         .unwrap_or(crate::core::bayes::DEFAULT_HARMFUL_WEIGHT);
     if !weight.is_finite()
-        || !(MIN_CURATION_HARMFUL_WEIGHT..=MAX_CURATION_HARMFUL_WEIGHT).contains(&weight)
+        || weight <= MIN_CURATION_HARMFUL_WEIGHT
+        || weight > MAX_CURATION_HARMFUL_WEIGHT
     {
         return Err(ConfigSurfaceError::InvalidValue {
             key: CURATION_HARMFUL_WEIGHT_KEY,
             value: weight.to_string(),
-            expected: "a finite number in the range 1.0..=10.0",
+            expected: "a finite number greater than 1.0 and at most 10.0",
         });
     }
     Ok(weight)
@@ -1426,14 +1386,13 @@ fn ensure_no_config_symlink_components(
 enum GraphValueKind {
     Bool,
     ScoringFloat,
-    UnitFloat,
     HarmfulWeight,
+    UnitFloat,
     PositiveFloat,
     NonNegativeFloat,
     UnsignedInteger,
     PositiveInteger,
     PositiveU32,
-    JobBudgetMs,
     ImportBatchSize,
     PercentInteger,
     UnsignedIntegerMap,
@@ -1451,30 +1410,30 @@ struct GraphKeySpec {
 
 fn config_key_spec(key: &str) -> Option<GraphKeySpec> {
     match key {
+        crate::config::PACK_DEFAULT_FORMAT_KEY => Some(GraphKeySpec {
+            key: crate::config::PACK_DEFAULT_FORMAT_KEY,
+            path: &["pack", "default_format"],
+            kind: GraphValueKind::PackFormat,
+        }),
+        crate::config::RUNTIME_JOB_BUDGET_MS_KEY => Some(GraphKeySpec {
+            key: crate::config::RUNTIME_JOB_BUDGET_MS_KEY,
+            path: &["runtime", "job_budget_ms"],
+            kind: GraphValueKind::PositiveInteger,
+        }),
+        crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY => Some(GraphKeySpec {
+            key: crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            path: &["runtime", "import_batch_size"],
+            kind: GraphValueKind::ImportBatchSize,
+        }),
+        crate::config::CURATION_HARMFUL_WEIGHT_KEY => Some(GraphKeySpec {
+            key: crate::config::CURATION_HARMFUL_WEIGHT_KEY,
+            path: &["curation", "harmful_weight"],
+            kind: GraphValueKind::HarmfulWeight,
+        }),
         crate::config::RUNTIME_EXPLANATION_BUDGET_MS_KEY => Some(GraphKeySpec {
             key: crate::config::RUNTIME_EXPLANATION_BUDGET_MS_KEY,
             path: &["runtime", "explanation_budget_ms"],
             kind: GraphValueKind::UnsignedInteger,
-        }),
-        RUNTIME_JOB_BUDGET_MS_KEY => Some(GraphKeySpec {
-            key: RUNTIME_JOB_BUDGET_MS_KEY,
-            path: &["runtime", "job_budget_ms"],
-            kind: GraphValueKind::JobBudgetMs,
-        }),
-        RUNTIME_IMPORT_BATCH_SIZE_KEY => Some(GraphKeySpec {
-            key: RUNTIME_IMPORT_BATCH_SIZE_KEY,
-            path: &["runtime", "import_batch_size"],
-            kind: GraphValueKind::ImportBatchSize,
-        }),
-        PACK_DEFAULT_FORMAT_KEY => Some(GraphKeySpec {
-            key: PACK_DEFAULT_FORMAT_KEY,
-            path: &["pack", "default_format"],
-            kind: GraphValueKind::PackFormat,
-        }),
-        CURATION_HARMFUL_WEIGHT_KEY => Some(GraphKeySpec {
-            key: CURATION_HARMFUL_WEIGHT_KEY,
-            path: &["curation", "harmful_weight"],
-            kind: GraphValueKind::HarmfulWeight,
         }),
         RETRIEVAL_STALE_ANCHOR_PENALTY_KEY => Some(GraphKeySpec {
             key: RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
@@ -1732,6 +1691,13 @@ impl TomlScalar {
 
 fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, ConfigSurfaceError> {
     match spec.kind {
+        GraphValueKind::HarmfulWeight => {
+            let expected = "a finite number greater than 1.0 and at most 10.0";
+            let value = parse_finite_float(spec, raw, expected)?;
+            ConfigFile::parse(&format!("{} = {}\n", spec.key, toml_edit::value(value)))
+                .map_err(|_| invalid_value(spec, raw, expected))?;
+            Ok(TomlScalar::Float(value))
+        }
         GraphValueKind::ScoringFloat => {
             let expected = match spec.key {
                 SCORING_RECENCY_TAU_DAYS_KEY => "a positive finite number representable as f32",
@@ -1760,18 +1726,6 @@ fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, Config
                     spec,
                     raw,
                     "a finite number in the range 0.0..=1.0",
-                ))
-            }
-        }
-        GraphValueKind::HarmfulWeight => {
-            let value = parse_finite_float(spec, raw, "a finite number in the range 1.0..=10.0")?;
-            if (MIN_CURATION_HARMFUL_WEIGHT..=MAX_CURATION_HARMFUL_WEIGHT).contains(&value) {
-                Ok(TomlScalar::Float(value))
-            } else {
-                Err(invalid_value(
-                    spec,
-                    raw,
-                    "a finite number in the range 1.0..=10.0",
                 ))
             }
         }
@@ -1822,19 +1776,6 @@ fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, Config
                 ));
             }
             Ok(TomlScalar::Integer(i64::from(value)))
-        }
-        GraphValueKind::JobBudgetMs => {
-            let value = raw
-                .parse::<u64>()
-                .map_err(|_| invalid_value(spec, raw, "an integer in the range 1..=86400000"))?;
-            if !(MIN_RUNTIME_JOB_BUDGET_MS..=MAX_RUNTIME_JOB_BUDGET_MS).contains(&value) {
-                return Err(invalid_value(
-                    spec,
-                    raw,
-                    "an integer in the range 1..=86400000",
-                ));
-            }
-            Ok(TomlScalar::Integer(value as i64))
         }
         GraphValueKind::ImportBatchSize => {
             let value = raw
@@ -1892,18 +1833,17 @@ fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, Config
             )),
         },
         GraphValueKind::PackFormat => match raw.trim().to_ascii_lowercase().as_str() {
-            "markdown" => Ok(TomlScalar::String("markdown")),
-            "json" => Ok(TomlScalar::String("json")),
-            "toon" => Ok(TomlScalar::String("toon")),
             "human" => Ok(TomlScalar::String("human")),
+            "json" => Ok(TomlScalar::String("json")),
             "jsonl" => Ok(TomlScalar::String("jsonl")),
+            "markdown" => Ok(TomlScalar::String("markdown")),
+            "toon" => Ok(TomlScalar::String("toon")),
             "compact" => Ok(TomlScalar::String("compact")),
             "hook" => Ok(TomlScalar::String("hook")),
-            "mermaid" => Ok(TomlScalar::String("mermaid")),
             _ => Err(invalid_value(
                 spec,
                 raw,
-                "one of `markdown`, `json`, `toon`, `human`, `jsonl`, `compact`, `hook`, or `mermaid`",
+                "human, json, jsonl, markdown, toon, compact, or hook",
             )),
         },
     }
@@ -2006,6 +1946,63 @@ mod tests {
             workspace_root: root.to_path_buf(),
             config_path: None,
         }
+    }
+
+    #[test]
+    fn operational_defaults_set_show_and_runtime_resolution_agree() -> TestResult {
+        let temp = workspace()?;
+        let options = options(temp.path());
+        let path = temp.path().join(".ee/config.toml");
+        let preview = set_config(&options, "pack.default_format", "JSONL", true)
+            .map_err(|error| error.to_string())?;
+        assert!(preview.would_write && !preview.applied);
+        assert!(!path.exists());
+
+        for (key, raw, expected) in [
+            ("pack.default_format", " JSONL ", "jsonl"),
+            ("runtime.job_budget_ms", "750", "750"),
+            ("runtime.import_batch_size", "3", "3"),
+            ("curation.harmful_weight", "4.5", "4.5"),
+        ] {
+            set_config(&options, key, raw, false).map_err(|error| error.to_string())?;
+            let shown = get_config(&options, key).map_err(|error| error.to_string())?;
+            assert_eq!(shown.source, "project");
+            assert_eq!(shown.value, expected);
+        }
+        assert_eq!(
+            super::resolve_job_budget_ms(temp.path()).map_err(|error| error.to_string())?,
+            Some(750)
+        );
+        assert_eq!(
+            super::resolve_import_batch_size(temp.path()).map_err(|error| error.to_string())?,
+            3
+        );
+        assert_eq!(
+            crate::core::outcome::configured_harmful_weight(temp.path())
+                .map_err(|error| error.to_string())?,
+            4.5
+        );
+
+        let before = fs::read(&path).map_err(|error| error.to_string())?;
+        for (key, value) in [
+            ("pack.default_format", "binary"),
+            ("runtime.job_budget_ms", "0"),
+            ("runtime.job_budget_ms", "-1"),
+            ("runtime.import_batch_size", "0"),
+            ("runtime.import_batch_size", "10001"),
+            ("curation.harmful_weight", "1"),
+            ("curation.harmful_weight", "10.01"),
+            ("curation.harmful_weight", "NaN"),
+            ("curation.harmful_weight", "inf"),
+        ] {
+            assert!(set_config(&options, key, value, false).is_err(), "{key}");
+            assert_eq!(fs::read(&path).map_err(|error| error.to_string())?, before);
+        }
+        let preview = set_config(&options, "runtime.import_batch_size", "9", true)
+            .map_err(|error| error.to_string())?;
+        assert!(preview.would_write && !preview.applied);
+        assert_eq!(fs::read(path).map_err(|error| error.to_string())?, before);
+        Ok(())
     }
 
     #[test]

@@ -11,11 +11,24 @@ use std::ffi::OsString;
 /// Merge built-ins, an optional project file and the given variables, with an
 /// empty home so no real user config can leak in.
 fn layered(project: Option<&str>, variables: &[(&str, &str)]) -> crate::config::MergedConfig {
+    layered_with_user(project, None, variables)
+}
+
+fn layered_with_user(
+    project: Option<&str>,
+    user: Option<&str>,
+    variables: &[(&str, &str)],
+) -> crate::config::MergedConfig {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     let home = temp.path().join("home");
     fs::create_dir_all(workspace.join(".ee")).unwrap();
     fs::create_dir_all(&home).unwrap();
+    if let Some(contents) = user {
+        let user_dir = home.join(".config/ee");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(user_dir.join("config.toml"), contents).unwrap();
+    }
     if let Some(contents) = project {
         fs::write(workspace.join(".ee/config.toml"), contents).unwrap();
     }
@@ -34,6 +47,48 @@ fn layered(project: Option<&str>, variables: &[(&str, &str)]) -> crate::config::
         &environment,
     )
     .unwrap()
+}
+
+#[test]
+fn advertised_pack_format_reads_project_and_user_layers() {
+    use crate::output::Renderer;
+
+    assert_eq!(
+        pack_default_format_from(&layered(None, &[])).unwrap(),
+        Renderer::Markdown
+    );
+    let user = "[pack]\ndefault_format = \"json\"\n";
+    assert_eq!(
+        pack_default_format_from(&layered_with_user(None, Some(user), &[])).unwrap(),
+        Renderer::Json,
+    );
+    assert_eq!(
+        pack_default_format_from(&layered_with_user(
+            Some("[pack]\ndefault_format = \"human\"\n"),
+            Some(user),
+            &[],
+        ))
+        .unwrap(),
+        Renderer::Human,
+    );
+}
+
+#[test]
+fn advertised_runtime_limits_read_layers_and_preserve_job_policy_by_default() {
+    let defaults = layered(None, &[]);
+    assert_eq!(job_budget_ms_from(&defaults).unwrap(), None);
+    assert_eq!(import_batch_size_from(&defaults).unwrap(), 200);
+    let user = "[runtime]\njob_budget_ms = 12000\nimport_batch_size = 3\n";
+    let merged = layered_with_user(None, Some(user), &[]);
+    assert_eq!(job_budget_ms_from(&merged).unwrap(), Some(12000));
+    assert_eq!(import_batch_size_from(&merged).unwrap(), 3);
+    let merged = layered_with_user(
+        Some("[runtime]\njob_budget_ms = 2\nimport_batch_size = 1\n"),
+        Some(user),
+        &[],
+    );
+    assert_eq!(job_budget_ms_from(&merged).unwrap(), Some(2));
+    assert_eq!(import_batch_size_from(&merged).unwrap(), 1);
 }
 
 #[test]
@@ -630,30 +685,36 @@ fn unconsumed_config_key_contract_fails_closed_for_synthetic_knob() {
 
 #[test]
 fn pack_default_format_reads_every_layer_and_rejects_invalid_values() {
+    use crate::output::Renderer;
+
     assert_eq!(
         pack_default_format_from(&layered(None, &[])).unwrap(),
-        PackDefaultFormat::Markdown
+        Renderer::Markdown
     );
     assert_eq!(
         pack_default_format_from(&layered(Some("[pack]\ndefault_format = \"json\"\n"), &[]))
             .unwrap(),
-        PackDefaultFormat::Json
-    );
-    assert_eq!(
-        pack_default_format_from(&layered(
-            Some("[pack]\ndefault_format = \"mermaid\"\n"),
-            &[]
-        ))
-        .unwrap(),
-        PackDefaultFormat::Mermaid
+        Renderer::Json
     );
     assert_eq!(
         pack_default_format_from(&layered(Some("[pack]\ndefault_format = \"toon\"\n"), &[]))
             .unwrap(),
-        PackDefaultFormat::Toon
+        Renderer::Toon
     );
-    let err = pack_default_format_from(&layered(Some("[pack]\ndefault_format = \"xml\"\n"), &[]))
-        .unwrap_err();
+    for invalid in ["xml", "mermaid"] {
+        let parse_err =
+            crate::config::ConfigFile::parse(&format!("[pack]\ndefault_format = \"{invalid}\"\n"))
+                .unwrap_err();
+        assert!(
+            parse_err
+                .to_string()
+                .contains(crate::config::PACK_DEFAULT_FORMAT_KEY),
+            "{parse_err}"
+        );
+    }
+    let mut bad_merged = layered(None, &[]);
+    bad_merged.values.pack.default_format = Some("xml".to_owned());
+    let err = pack_default_format_from(&bad_merged).unwrap_err();
     assert!(
         err.to_string()
             .contains(crate::config::PACK_DEFAULT_FORMAT_KEY),
@@ -664,13 +725,12 @@ fn pack_default_format_reads_every_layer_and_rejects_invalid_values() {
 #[test]
 fn runtime_job_budget_ms_honors_precedence_and_preserves_builtin_job_defaults() {
     assert_eq!(
-        runtime_job_budget_ms_from(&layered(None, &[])).unwrap(),
+        job_budget_ms_from(&layered(None, &[])).unwrap(),
         None,
         "built-in default must yield None so each JobType retains its own default budget"
     );
     assert_eq!(
-        runtime_job_budget_ms_from(&layered(Some("[runtime]\njob_budget_ms = 1234\n"), &[]))
-            .unwrap(),
+        job_budget_ms_from(&layered(Some("[runtime]\njob_budget_ms = 1234\n"), &[])).unwrap(),
         Some(1234)
     );
     let temp = tempfile::tempdir().unwrap();
@@ -689,9 +749,16 @@ fn runtime_job_budget_ms_honors_precedence_and_preserves_builtin_job_defaults() 
         resolve_runtime_job_budget_ms(temp.path(), None).unwrap(),
         Some(1234)
     );
-    let err =
-        runtime_job_budget_ms_from(&layered(Some("[runtime]\njob_budget_ms = 86400001\n"), &[]))
-            .unwrap_err();
+    let parse_err = crate::config::ConfigFile::parse("[runtime]\njob_budget_ms = 0\n").unwrap_err();
+    assert!(
+        parse_err
+            .to_string()
+            .contains(crate::config::RUNTIME_JOB_BUDGET_MS_KEY),
+        "{parse_err}"
+    );
+    let mut bad_merged = layered(None, &[]);
+    bad_merged.values.runtime.job_budget_ms = Some(0);
+    let err = job_budget_ms_from(&bad_merged).unwrap_err();
     assert!(
         err.to_string()
             .contains(crate::config::RUNTIME_JOB_BUDGET_MS_KEY),
@@ -702,19 +769,24 @@ fn runtime_job_budget_ms_honors_precedence_and_preserves_builtin_job_defaults() 
 #[test]
 fn runtime_import_batch_size_chunks_jsonl_import_and_rejects_out_of_range() {
     assert_eq!(
-        runtime_import_batch_size_from(&layered(None, &[])).unwrap(),
+        import_batch_size_from(&layered(None, &[])).unwrap(),
         DEFAULT_RUNTIME_IMPORT_BATCH_SIZE
     );
     assert_eq!(
-        runtime_import_batch_size_from(&layered(Some("[runtime]\nimport_batch_size = 7\n"), &[]))
-            .unwrap(),
+        import_batch_size_from(&layered(Some("[runtime]\nimport_batch_size = 7\n"), &[])).unwrap(),
         7
     );
-    let err = runtime_import_batch_size_from(&layered(
-        Some("[runtime]\nimport_batch_size = 10001\n"),
-        &[],
-    ))
-    .unwrap_err();
+    let parse_err =
+        crate::config::ConfigFile::parse("[runtime]\nimport_batch_size = 10001\n").unwrap_err();
+    assert!(
+        parse_err
+            .to_string()
+            .contains(crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY),
+        "{parse_err}"
+    );
+    let mut bad_merged = layered(None, &[]);
+    bad_merged.values.runtime.import_batch_size = Some(10_001);
+    let err = import_batch_size_from(&bad_merged).unwrap_err();
     assert!(
         err.to_string()
             .contains(crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY),
@@ -787,9 +859,17 @@ fn curation_harmful_weight_changes_live_outcome_posterior_and_regret_config() {
             .abs()
             < 1e-12
     );
-    let err =
-        curation_harmful_weight_from(&layered(Some("[curation]\nharmful_weight = 0.5\n"), &[]))
-            .unwrap_err();
+    let parse_err =
+        crate::config::ConfigFile::parse("[curation]\nharmful_weight = 0.5\n").unwrap_err();
+    assert!(
+        parse_err
+            .to_string()
+            .contains(crate::config::CURATION_HARMFUL_WEIGHT_KEY),
+        "{parse_err}"
+    );
+    let mut bad_merged = layered(None, &[]);
+    bad_merged.values.curation.harmful_weight = Some(1.0);
+    let err = curation_harmful_weight_from(&bad_merged).unwrap_err();
     assert!(
         err.to_string()
             .contains(crate::config::CURATION_HARMFUL_WEIGHT_KEY),

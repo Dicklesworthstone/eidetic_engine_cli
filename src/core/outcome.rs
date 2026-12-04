@@ -376,6 +376,53 @@ pub const DEFAULT_HARMFUL_PER_SOURCE_PER_HOUR: u32 = 5;
 /// Default harmful-feedback burst window in seconds.
 pub const DEFAULT_HARMFUL_BURST_WINDOW_SECONDS: u32 = 3600;
 
+/// Resolve the weight of a newly admitted harmful memory observation.
+/// Existing posteriors and their audited observations retain their original
+/// weights when this setting changes.
+pub(crate) fn configured_harmful_weight(workspace_root: &Path) -> Result<f64, DomainError> {
+    let config =
+        crate::core::config_surface::merged_workspace_config(workspace_root).map_err(|error| {
+            DomainError::Configuration {
+                message: format!("Failed to resolve harmful-feedback configuration: {error}"),
+                repair: Some("ee config show --workspace . --json".to_owned()),
+            }
+        })?;
+    let weight = config
+        .values
+        .curation
+        .harmful_weight
+        .unwrap_or(DEFAULT_HARMFUL_WEIGHT);
+    if !weight.is_finite() || weight <= 1.0 || weight > 10.0 {
+        return Err(DomainError::Configuration {
+            message: "curation.harmful_weight must be finite, greater than 1, and at most 10."
+                .to_owned(),
+            repair: Some("Set [curation].harmful_weight = 2.5 in .ee/config.toml.".to_owned()),
+        });
+    }
+    Ok(weight)
+}
+
+fn memory_harmful_weight(
+    connection: &DbConnection,
+    feedback: &CreateFeedbackEventInput,
+) -> Result<f64, DomainError> {
+    if feedback.target_type != "memory" {
+        return Ok(DEFAULT_HARMFUL_WEIGHT);
+    }
+    let workspace = connection
+        .get_workspace(&feedback.workspace_id)
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to resolve feedback workspace configuration: {error}"),
+            repair: Some("ee doctor --json".to_owned()),
+        })?
+        .ok_or_else(|| DomainError::Storage {
+            message: "The memory's workspace is missing before feedback could be applied."
+                .to_owned(),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+    configured_harmful_weight(Path::new(&workspace.path))
+}
+
 /// Stable schema for `ee outcome quarantine list` response data.
 pub const OUTCOME_QUARANTINE_LIST_SCHEMA_V1: &str = "ee.outcome.quarantine.list.v1";
 /// Stable schema for `ee outcome quarantine release/reject` response data.
@@ -1016,36 +1063,6 @@ impl OutcomeIdSource<'_> {
     }
 }
 
-fn outcome_config_workspace_path(database_path: &Path) -> &Path {
-    if let Some(parent) = database_path.parent() {
-        if parent.join(".ee").join("config.toml").is_file() {
-            return parent;
-        }
-        for ancestor in parent.ancestors() {
-            if ancestor
-                .file_name()
-                .is_some_and(|name| name == crate::config::WORKSPACE_MARKER)
-                && let Some(workspace) = ancestor.parent()
-            {
-                return workspace;
-            }
-        }
-    }
-    outcome_write_intake_workspace_path(database_path)
-}
-
-fn resolve_outcome_harmful_weight(workspace_path: &Path) -> Result<f64, DomainError> {
-    crate::core::config_surface::resolve_curation_harmful_weight(workspace_path).map_err(|error| {
-        DomainError::Configuration {
-            message: format!("Failed to resolve curation.harmful_weight: {error}"),
-            repair: Some(
-                "Set `curation.harmful_weight` to a finite number in 1.0..=10.0 in `.ee/config.toml`."
-                    .to_owned(),
-            ),
-        }
-    })
-}
-
 fn outcome_write_intake_workspace_path(database_path: &Path) -> &Path {
     database_path
         .parent()
@@ -1055,7 +1072,7 @@ fn outcome_write_intake_workspace_path(database_path: &Path) -> &Path {
 
 fn record_outcome_inner(
     options: &OutcomeRecordOptions<'_>,
-    config_workspace: Option<&Path>,
+    _config_workspace: Option<&Path>,
     id_source: &mut OutcomeIdSource<'_>,
     require_learning_observation: bool,
 ) -> Result<OutcomeRecordReport, DomainError> {
@@ -1252,6 +1269,7 @@ fn record_outcome_inner(
         // Exact receipts above retain their identity after later retirement
         // or evidence withdrawal. A new observation still needs current live
         // admission, under the same writer fence as its ownership and commit.
+        let harmful_weight = memory_harmful_weight(&connection, &feedback_input)?;
         if !options.dry_run && matches!(target_type.as_str(), "rule" | "evidence") {
             resolve_target_workspace(
                 &connection,
@@ -1499,10 +1517,6 @@ fn record_outcome_inner(
             decision,
             audit_id: id_source.next_audit_id(),
         });
-        let harmful_weight = resolve_outcome_harmful_weight(
-            config_workspace
-                .unwrap_or_else(|| outcome_config_workspace_path(options.database_path)),
-        )?;
         let (audit_id, confidence) = crate::core::write_owner::run_one_shot_write_intake(
             outcome_write_intake_workspace_path(options.database_path),
             &write_operation,
@@ -2910,6 +2924,7 @@ pub fn review_feedback_quarantine(
         if !options.reject {
             let (event_id, feedback_input) = quarantined_feedback_event(&row, None)?;
             validate_quarantined_feedback_target(&connection, &feedback_input, &event_id)?;
+            memory_harmful_weight(&connection, &feedback_input)?;
         }
         return Ok(outcome_quarantine_review_report(
             &prepared,
@@ -2935,7 +2950,7 @@ pub fn review_feedback_quarantine(
     }
 
     let (event_id, feedback_input) = quarantined_feedback_event(&row, None)?;
-    let harmful_weight = resolve_outcome_harmful_weight(&prepared.workspace_path)?;
+    let harmful_weight = memory_harmful_weight(&connection, &feedback_input)?;
     let summary = release_feedback_quarantine_audited(
         &connection,
         &row,

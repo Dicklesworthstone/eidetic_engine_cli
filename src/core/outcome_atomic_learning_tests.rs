@@ -232,6 +232,14 @@ impl Fixture {
         self.db.get_memory_bayes_posterior(MEMORY).unwrap().unwrap()
     }
 
+    fn configure_harmful_weight(&self, value: &str) {
+        std::fs::write(
+            self._root.path().join(".ee/config.toml"),
+            format!("[curation]\nharmful_weight = {value}\n"),
+        )
+        .unwrap();
+    }
+
     fn assert_posterior_confidence(&self) -> crate::db::StoredMemory {
         let posterior = self.posterior();
         let memory = self.db.get_memory(MEMORY).unwrap().unwrap();
@@ -2851,6 +2859,143 @@ fn concurrent_same_event_id_records_once_and_replays_before_source_admission() {
             .counts,
         AgentContextProfileCounts::new(0, 1, 0)
     );
+}
+
+#[test]
+fn configured_harmful_weight_controls_learning_and_preserves_ledger_weights() {
+    for (configured, signal, event_weight, applied_weight) in [
+        (None, "harmful", 0.75, DEFAULT_HARMFUL_WEIGHT),
+        (Some("4.0"), "harmful", 0.75, 4.0),
+        (Some("10.0"), "helpful", 0.75, 1.0),
+        (Some("4.0"), "harmful", 0.0, 0.0),
+    ] {
+        let fixture = Fixture::new();
+        if let Some(value) = configured {
+            fixture.configure_harmful_weight(value);
+        }
+        let prior = fixture.posterior();
+        let mut options = fixture.options();
+        options.signal = signal.to_owned();
+        options.weight = Some(event_weight);
+        let report = record_outcome(&options).unwrap();
+        assert_eq!(report.status, OutcomeRecordStatus::Recorded);
+        assert_eq!(report.weight, event_weight);
+        assert_eq!(
+            fixture
+                .db
+                .get_feedback_event(EVENT)
+                .unwrap()
+                .unwrap()
+                .weight,
+            event_weight,
+            "source-trust evidence is independent of the learning increment"
+        );
+        let expected = if signal == "helpful" {
+            (prior.0 + applied_weight, prior.1)
+        } else {
+            (prior.0, prior.1 + applied_weight)
+        };
+        assert_eq!(fixture.posterior(), expected);
+        fixture.assert_posterior_confidence();
+        let audits = fixture
+            .db
+            .list_audit_by_target("memory", MEMORY, None)
+            .unwrap();
+        let applied = audits
+            .iter()
+            .find(|audit| audit.action == audit_actions::OUTCOME_BAYES_UPDATE)
+            .map(|audit| {
+                let details: serde_json::Value =
+                    serde_json::from_str(audit.details.as_deref().unwrap()).unwrap();
+                assert_eq!(details["feedbackEventId"], EVENT);
+                details["appliedWeight"].as_f64().unwrap()
+            });
+        assert_eq!(applied, (applied_weight > 0.0).then_some(applied_weight));
+    }
+}
+
+#[test]
+fn changing_harmful_weight_does_not_relearn_retries_or_reweight_backfill() {
+    let fixture = Fixture::new();
+    fixture.configure_harmful_weight("2.0");
+    let mut options = fixture.harmful_options();
+    assert_eq!(
+        record_outcome(&options).unwrap().status,
+        OutcomeRecordStatus::Recorded
+    );
+    let after_first = fixture.feedback_state();
+
+    fixture.configure_harmful_weight("6.0");
+    assert_eq!(
+        record_outcome(&options).unwrap().status,
+        OutcomeRecordStatus::AlreadyRecorded
+    );
+    assert_eq!(fixture.feedback_state(), after_first);
+    options.event_id = Some(HELD_EVENT.to_owned());
+    assert_eq!(
+        record_outcome(&options).unwrap().status,
+        OutcomeRecordStatus::Recorded
+    );
+    assert_eq!(fixture.posterior(), (0.5, 8.5));
+    let before_backfill = fixture.feedback_state();
+
+    fixture.configure_harmful_weight("9.0");
+    let report = crate::core::bayes_backfill::backfill_workspace(
+        &fixture.db,
+        WORKSPACE,
+        crate::core::bayes_backfill::BackfillMode::FromFeedbackEvents,
+        configured_harmful_weight(fixture._root.path()).unwrap(),
+        Some("configured-weight-replay"),
+    )
+    .unwrap();
+    assert_eq!(report.scanned, 1);
+    assert_eq!(report.updated, 0);
+    assert_eq!(fixture.feedback_state(), before_backfill);
+}
+
+#[test]
+fn invalid_harmful_weight_refuses_new_learning_without_partial_writes() {
+    for invalid in ["0.0", "1.0", "10.01", "nan", "inf"] {
+        let fixture = Fixture::new();
+        fixture.configure_harmful_weight(invalid);
+        let before = fixture.feedback_state();
+        let error = record_outcome(&fixture.harmful_options()).unwrap_err();
+        assert!(
+            matches!(error, DomainError::Configuration { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("harmful_weight"), "{error}");
+        assert_eq!(fixture.feedback_state(), before);
+    }
+}
+
+#[test]
+fn quarantine_release_uses_current_harmful_weight_once() {
+    let fixture = Fixture::new();
+    fixture.configure_harmful_weight("4.0");
+    let quarantine_id = fixture.queue_harmful_feedback("outcome_observed");
+    assert_eq!(fixture.posterior(), (0.5, 4.5));
+
+    fixture.configure_harmful_weight("6.0");
+    let report = review_feedback_quarantine(&fixture.release_options(&quarantine_id)).unwrap();
+    assert_eq!(report.status, "released");
+    assert_eq!(fixture.posterior(), (0.5, 10.5));
+    let after_release = fixture.feedback_state();
+
+    fixture.configure_harmful_weight("8.0");
+    let replay = review_feedback_quarantine(&fixture.release_options(&quarantine_id)).unwrap();
+    assert_eq!(replay.status, "already_reviewed");
+    assert_eq!(fixture.feedback_state(), after_release);
+    let backfill = crate::core::bayes_backfill::backfill_workspace(
+        &fixture.db,
+        WORKSPACE,
+        crate::core::bayes_backfill::BackfillMode::FromFeedbackEvents,
+        8.0,
+        Some("released-weight-replay"),
+    )
+    .unwrap();
+    assert_eq!(backfill.updated, 0);
+    assert_eq!(fixture.feedback_state(), after_release);
 }
 
 #[test]

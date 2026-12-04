@@ -566,6 +566,7 @@ impl JsonlImportFooterSummary {
 /// Error produced by JSONL import setup.
 #[derive(Debug)]
 pub enum JsonlImportError {
+    Configuration(crate::core::config_surface::ConfigSurfaceError),
     Io { path: PathBuf, message: String },
     Storage(DbError),
 }
@@ -574,6 +575,9 @@ impl JsonlImportError {
     #[must_use]
     pub const fn repair_hint(&self) -> Option<&'static str> {
         match self {
+            Self::Configuration(_) => {
+                Some("check runtime.import_batch_size with ee config explain")
+            }
             Self::Io { .. } => Some("check the JSONL source path and workspace permissions"),
             Self::Storage(_) => {
                 Some("ee init --workspace . && ee migrate run --workspace . --json")
@@ -585,6 +589,7 @@ impl JsonlImportError {
 impl fmt::Display for JsonlImportError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Configuration(error) => write!(formatter, "{error}"),
             Self::Io { path, message } => {
                 write!(formatter, "I/O error at {}: {message}", path.display())
             }
@@ -944,6 +949,8 @@ fn import_jsonl_text_with_policy(
         });
     }
     let workspace_path = normalize_path(&options.workspace_path);
+    let import_batch_size = crate::core::config_surface::resolve_import_batch_size(&workspace_path)
+        .map_err(JsonlImportError::Configuration)?;
     let source_path = normalize_path(&options.source_path);
     let source_id = source_id(&source_path);
 
@@ -1005,17 +1012,7 @@ fn import_jsonl_text_with_policy(
         &workspace_path,
         options.database_path.as_deref(),
     )
-    .map_err(|error| JsonlImportError::Io {
-        path: workspace_path.clone(),
-        message: format!("Failed to resolve storage.database_path: {error}"),
-    })?;
-    let import_batch_size = crate::core::config_surface::resolve_runtime_import_batch_size(
-        &workspace_path,
-    )
-    .map_err(|error| JsonlImportError::Io {
-        path: workspace_path.clone(),
-        message: format!("Failed to resolve runtime.import_batch_size: {error}"),
-    })?;
+    .map_err(JsonlImportError::Configuration)?;
     ensure_database_parent(&database_path)?;
     let connection = DbConnection::open(DatabaseConfig::file(database_path.clone()))?;
     connection.migrate()?;
@@ -1045,7 +1042,6 @@ fn import_jsonl_text_with_policy(
     // rows no-op, and divergent or tombstone-conflicting rows are preserved
     // untouched with an explicit conflict signal — never overwritten or
     // resurrected (ADR 0086 TC-D14).
-    let mut to_insert = Vec::new();
     let mut publication_memory_ids = Vec::new();
     let mut conflicting_memory_ids = BTreeSet::new();
     let mut skipped_duplicate = 0_u32;
@@ -1085,12 +1081,17 @@ fn import_jsonl_text_with_policy(
         for family_id in preserved {
             new_family_origins.remove(family_id);
         }
-        for memory in prepared.memories {
+        // Classify against the original destination before inserting anything:
+        // a new sibling may update shared attempt-family metadata observed by
+        // a later existing row. Keep only the insertion decisions, so batch
+        // size cannot change conflict or link admission.
+        let mut insert_flags = Vec::with_capacity(prepared.memories.len());
+        for memory in &prepared.memories {
             match connection.get_memory(&memory.id)? {
                 Some(existing) => {
+                    insert_flags.push(false);
                     skipped_duplicate = skipped_duplicate.saturating_add(1);
-                    if let Some(issue) = existing_memory_conflict(&connection, &existing, &memory)?
-                    {
+                    if let Some(issue) = existing_memory_conflict(&connection, &existing, memory)? {
                         report.issues.push(issue);
                         conflicting_memory_ids.insert(memory.id.clone());
                     } else {
@@ -1098,22 +1099,34 @@ fn import_jsonl_text_with_policy(
                     }
                 }
                 None => {
+                    insert_flags.push(true);
                     publication_memory_ids.push(memory.id.clone());
-                    to_insert.push(memory);
                 }
             }
         }
-        for (batch_index, memory_batch) in to_insert.chunks(import_batch_size).enumerate() {
+        // Release prepared payloads after each bounded insertion batch. The
+        // surrounding transaction still owns the complete restore, including
+        // later links and publication jobs: a failure never commits an earlier
+        // batch, and whole-source lineage validation remains authoritative.
+        let mut imported_legacy_ids = Vec::new();
+        let mut pending = prepared.memories.into_iter().zip(insert_flags);
+        while pending.len() > 0 {
+            let mut to_insert = Vec::with_capacity(import_batch_size.min(pending.len()));
+            for (memory, should_insert) in pending.by_ref().take(import_batch_size) {
+                if should_insert {
+                    to_insert.push(memory);
+                }
+            }
             tracing::debug!(
-                target: "ee::import::jsonl",
-                batch_index,
-                batch_len = memory_batch.len(),
-                import_batch_size,
-                "inserting JSONL memory import batch"
+                pending_writes = to_insert.len(),
+                configured_batch_size = import_batch_size,
+                "writing JSONL batch inside the atomic import transaction"
             );
             #[cfg(test)]
-            record_jsonl_import_batch(memory_batch.len());
-            for memory in memory_batch {
+            if !to_insert.is_empty() {
+                record_jsonl_import_batch(to_insert.len());
+            }
+            for memory in to_insert {
                 connection.insert_memory_inner(
                     &memory.id,
                     &memory.input,
@@ -1122,9 +1135,8 @@ fn import_jsonl_text_with_policy(
                     &memory.updated_at,
                     &memory.logical_id,
                 )?;
-                // The setter intentionally refuses tombstoned rows. Restore the
-                // validated sidecar while the inserted row is live, then its
-                // historical tombstone and updated_at in this same transaction.
+                // Restore validated sidecars while the row is live, before
+                // restoring any historical tombstone in this transaction.
                 if let Some(fields) = memory.typed_fields_json.as_deref() {
                     if !connection.set_memory_typed_fields_json(&memory.id, Some(fields))? {
                         return Err(DbError::MalformedRow {
@@ -1152,10 +1164,8 @@ fn import_jsonl_text_with_policy(
                 if let Some((alpha, beta)) = memory.bayes_posterior {
                     connection.update_memory_bayes_posterior(&memory.id, alpha, beta)?;
                 }
-                // bd-multiplicity-aware-trust-p0u7g: rebuild the family pointer
-                // and the attempt-family ledger from the exported block; the
-                // ledger keys to the restored row's own logical identity, and the
-                // exported origin is preserved for legacy_v094 forensics.
+                // Rebuild the family ledger with the restored logical identity
+                // and preserve the exported origin for legacy forensics.
                 if let Some(family) = &memory.attempt_family {
                     connection.set_memory_attempt_family(
                         &memory.id,
@@ -1223,6 +1233,12 @@ fn import_jsonl_text_with_policy(
                         details: Some(audit_details),
                     },
                 )?;
+                if legacy_supersession_ids.contains(&memory.id) {
+                    imported_legacy_ids.push(memory.id.clone());
+                }
+                report.tags_imported = report.tags_imported.saturating_add(memory.tag_count);
+                report.memories_imported = report.memories_imported.saturating_add(1);
+                report.imported_memory_ids.push(memory.id);
             }
         }
 
@@ -1230,65 +1246,58 @@ fn import_jsonl_text_with_policy(
         // the pre-V123 fallback. Explicit revision edges are authoritative,
         // including the absence of a marker on their terminal head. Re-running
         // timestamp inference on that head can retire it under clock skew.
-        let imported_ids = to_insert
-            .iter()
-            .filter(|memory| legacy_supersession_ids.contains(&memory.id))
-            .map(|memory| memory.id.clone())
-            .collect::<Vec<_>>();
-        connection.derive_supersession_for_memory_ids(&imported_ids)?;
-        for link_batch in links.chunks(import_batch_size) {
-            for link in link_batch {
-                if conflicting_memory_ids.contains(&link.input.src_memory_id)
-                    || conflicting_memory_ids.contains(&link.input.dst_memory_id)
-                {
-                    report.links_skipped_conflict += 1;
-                    report.issues.push(link_conflict_issue(
-                        &link.id,
-                        "an endpoint conflicts with an existing memory",
-                    ));
-                    continue;
-                }
-                if let Some(existing) = connection.get_memory_link(&link.id)? {
-                    if link_matches(&existing, link) {
-                        report.links_skipped_duplicate += 1;
-                    } else {
-                        report.links_skipped_conflict += 1;
-                        report.issues.push(link_conflict_issue(
-                            &link.id,
-                            "the same link ID already has different fields",
-                        ));
-                    }
-                    continue;
-                }
-                if connection
-                    .get_memory_link_by_edge(
-                        &link.input.src_memory_id,
-                        &link.input.dst_memory_id,
-                        link.input.relation,
-                    )?
-                    .is_some()
-                {
-                    report.links_skipped_conflict += 1;
-                    report.issues.push(link_conflict_issue(
-                        &link.id,
-                        "the ordered endpoints and relation already have another link ID",
-                    ));
-                    continue;
-                }
-                connection.insert_memory_link_at(&link.id, &link.input, &link.created_at)?;
-                connection.insert_audit(
-                    &crate::db::generate_audit_id(),
-                    &CreateAuditInput {
-                        workspace_id: Some(workspace_id.clone()),
-                        actor: Some("ee import jsonl".to_owned()),
-                        action: crate::db::audit_actions::MEMORY_LINK_CREATE.to_owned(),
-                        target_type: Some("memory_link".to_owned()),
-                        target_id: Some(link.id.clone()),
-                        details: Some(link.details.clone()),
-                    },
-                )?;
-                report.links_imported += 1;
+        connection.derive_supersession_for_memory_ids(&imported_legacy_ids)?;
+        for link in &links {
+            if conflicting_memory_ids.contains(&link.input.src_memory_id)
+                || conflicting_memory_ids.contains(&link.input.dst_memory_id)
+            {
+                report.links_skipped_conflict += 1;
+                report.issues.push(link_conflict_issue(
+                    &link.id,
+                    "an endpoint conflicts with an existing memory",
+                ));
+                continue;
             }
+            if let Some(existing) = connection.get_memory_link(&link.id)? {
+                if link_matches(&existing, link) {
+                    report.links_skipped_duplicate += 1;
+                } else {
+                    report.links_skipped_conflict += 1;
+                    report.issues.push(link_conflict_issue(
+                        &link.id,
+                        "the same link ID already has different fields",
+                    ));
+                }
+                continue;
+            }
+            if connection
+                .get_memory_link_by_edge(
+                    &link.input.src_memory_id,
+                    &link.input.dst_memory_id,
+                    link.input.relation,
+                )?
+                .is_some()
+            {
+                report.links_skipped_conflict += 1;
+                report.issues.push(link_conflict_issue(
+                    &link.id,
+                    "the ordered endpoints and relation already have another link ID",
+                ));
+                continue;
+            }
+            connection.insert_memory_link_at(&link.id, &link.input, &link.created_at)?;
+            connection.insert_audit(
+                &crate::db::generate_audit_id(),
+                &CreateAuditInput {
+                    workspace_id: Some(workspace_id.clone()),
+                    actor: Some("ee import jsonl".to_owned()),
+                    action: crate::db::audit_actions::MEMORY_LINK_CREATE.to_owned(),
+                    target_type: Some("memory_link".to_owned()),
+                    target_id: Some(link.id.clone()),
+                    details: Some(link.details.clone()),
+                },
+            )?;
+            report.links_imported += 1;
         }
         // bd-index-auto-freshness-m5kwf: every valid imported identity needs
         // durable publication work. Reimports preserve an existing logical
@@ -1321,12 +1330,7 @@ fn import_jsonl_text_with_policy(
         return Ok(report);
     }
     report.status = "completed".to_owned();
-    report.memories_imported = saturating_len(to_insert.len());
     report.memories_skipped_duplicate = skipped_duplicate;
-    report.tags_imported = to_insert.iter().fold(0_u32, |total, memory| {
-        total.saturating_add(memory.tag_count)
-    });
-    report.imported_memory_ids = to_insert.into_iter().map(|memory| memory.id).collect();
     // Ordinary JSONL import retains immediate index convergence; backup
     // recovery owns its full-corpus rebuild after restoring the job ledger.
     if !publication_memory_ids.is_empty() && publish_imported_memories {
@@ -5379,6 +5383,116 @@ mod tests {
     }
 
     #[test]
+    fn configured_jsonl_batches_preserve_cross_batch_links_and_idempotency() -> TestResult {
+        let records = linked_jsonl_values()?;
+        for batch_size in [1, 2, 200] {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = directory.path().join("workspace");
+            fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+            fs::write(
+                workspace.join(".ee/config.toml"),
+                format!("[runtime]\nimport_batch_size = {batch_size}\n"),
+            )
+            .map_err(|error| error.to_string())?;
+            let options = JsonlImportOptions {
+                workspace_path: workspace,
+                database_path: None,
+                source_path: directory.path().join("source.jsonl"),
+                dry_run: false,
+            };
+            fs::write(&options.source_path, jsonl_values_text(&records))
+                .map_err(|error| error.to_string())?;
+            let first = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+            assert_eq!(
+                first.status, "completed",
+                "batch {batch_size}: {:?}",
+                first.issues
+            );
+            assert_eq!(
+                (
+                    first.memories_imported,
+                    first.links_imported,
+                    first.tags_imported
+                ),
+                (2, 1, 1),
+            );
+            assert_eq!(first.imported_memory_ids.len(), 2);
+            let duplicate = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+            assert_eq!(duplicate.status, "completed");
+            assert_eq!(duplicate.memories_imported, 0);
+            assert_eq!(duplicate.memories_skipped_duplicate, 2);
+            assert_eq!(duplicate.links_skipped_duplicate, 1);
+            let connection = DbConnection::open_file(&database_path(&options))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                connection
+                    .count_table_rows("memories")
+                    .map_err(|error| error.to_string())?,
+                2,
+            );
+            assert_eq!(
+                connection
+                    .count_table_rows("memory_links")
+                    .map_err(|error| error.to_string())?,
+                1,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_record_jsonl_batches_still_reject_late_invalid_records_before_writes() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory.path().join("workspace");
+        fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+        fs::write(
+            workspace.join(".ee/config.toml"),
+            "[runtime]\nimport_batch_size = 1\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let options = JsonlImportOptions {
+            workspace_path: workspace,
+            database_path: None,
+            source_path: directory.path().join("source.jsonl"),
+            dry_run: false,
+        };
+        let mut records = linked_jsonl_values()?;
+        records[3]["confidence"] = json!(2.0);
+        fs::write(&options.source_path, jsonl_values_text(&records))
+            .map_err(|error| error.to_string())?;
+        let report = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+        assert_eq!(report.status, "rejected");
+        assert_eq!(report.memories_imported, 0);
+        assert_eq!(report.links_imported, 0);
+        assert!(!database_path(&options).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn jsonl_import_rejects_invalid_batch_config_before_creating_a_store() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        fs::create_dir_all(directory.path().join(".ee")).map_err(|error| error.to_string())?;
+        fs::write(
+            directory.path().join(".ee/config.toml"),
+            "[runtime]\nimport_batch_size = 0\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let options = JsonlImportOptions {
+            workspace_path: directory.path().to_path_buf(),
+            database_path: None,
+            source_path: directory.path().join("source.jsonl"),
+            dry_run: false,
+        };
+        fs::write(&options.source_path, sample_jsonl()).map_err(|error| error.to_string())?;
+        let error = import_jsonl_records(&options)
+            .err()
+            .ok_or("zero import batch was accepted")?;
+        assert!(error.to_string().contains("runtime.import_batch_size"));
+        assert!(!database_path(&options).exists());
+        Ok(())
+    }
+
+    #[test]
     fn import_jsonl_restores_exported_bayes_posterior() -> TestResult {
         let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = tempdir.path().join("workspace");
@@ -6864,6 +6978,105 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let legacy = import_jsonl_records(&options).map_err(|error| error.to_string())?;
         assert_eq!((legacy.memories_imported, legacy.links_imported), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn configured_batches_preserve_conflicts_before_shared_family_updates() -> TestResult {
+        for batch_size in [1, 2, 200] {
+            let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let options = JsonlImportOptions {
+                workspace_path: dir.path().join("workspace"),
+                database_path: None,
+                source_path: dir.path().join("source.jsonl"),
+                dry_run: false,
+            };
+            fs::create_dir_all(options.workspace_path.join(".ee"))
+                .map_err(|error| error.to_string())?;
+            fs::write(
+                options.workspace_path.join(".ee/config.toml"),
+                format!("[runtime]\nimport_batch_size = {batch_size}\n"),
+            )
+            .map_err(|error| error.to_string())?;
+            let mut seed = sample_jsonl()
+                .lines()
+                .map(serde_json::from_str::<JsonValue>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?;
+            seed[1]["attempt_family"] = json!({"family_id": "batch-review"});
+            let existing_id = seed[1]["memory_id"].as_str().ok_or("seed id")?.to_owned();
+            fs::write(&options.source_path, jsonl_values_text(&seed))
+                .map_err(|error| error.to_string())?;
+            let seeded = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+            assert_eq!(seeded.memories_imported, 1);
+            let db = DbConnection::open_file(database_path(&options))
+                .map_err(|error| error.to_string())?;
+            let before = db
+                .get_memory(&existing_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("seed memory")?;
+            assert_eq!(
+                db.get_memory_attempt_family(&existing_id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("seed family")?
+                    .declared_size,
+                None,
+            );
+            db.close().map_err(|error| error.to_string())?;
+
+            let mut records = linked_jsonl_values()?;
+            for position in [1, 3] {
+                records[position]["attempt_family"] = json!({
+                    "family_id": "batch-review", "declared_size": 2,
+                });
+            }
+            // The new sibling fills the shared declaration. Classifying the
+            // existing endpoint after that write would erase its conflict
+            // only when the configured batch ends between these two rows.
+            records.swap(1, 3);
+            let new_id = records[1]["memory_id"].as_str().ok_or("new id")?.to_owned();
+            fs::write(&options.source_path, jsonl_values_text(&records))
+                .map_err(|error| error.to_string())?;
+            let report = import_jsonl_records(&options).map_err(|error| error.to_string())?;
+            assert_eq!(
+                report.status, "completed",
+                "batch {batch_size}: {:?}",
+                report.issues,
+            );
+            assert_eq!(
+                (report.memories_imported, report.memories_skipped_duplicate),
+                (1, 1),
+            );
+            assert_eq!(report.imported_memory_ids, vec![new_id]);
+            assert_eq!(
+                (report.links_imported, report.links_skipped_conflict),
+                (0, 1)
+            );
+            assert!(report.issues.iter().any(|issue| {
+                issue.code == "reimport_divergent_existing_row"
+                    && issue.message.contains("attempt_family")
+            }));
+            let db = DbConnection::open_file(database_path(&options))
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                db.get_memory(&existing_id)
+                    .map_err(|error| error.to_string())?,
+                Some(before),
+            );
+            assert_eq!(
+                db.get_memory_attempt_family(&existing_id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or("restored family")?
+                    .declared_size,
+                Some(2),
+            );
+            assert_eq!(
+                db.count_table_rows("memory_links")
+                    .map_err(|error| error.to_string())?,
+                0,
+            );
+            db.close().map_err(|error| error.to_string())?;
+        }
         Ok(())
     }
 

@@ -2056,17 +2056,15 @@ Full annotated example:
 # ~/.config/ee/config.toml
 
 [storage]
-# Precedence: `--database`/`--index-dir` > `EE_DATABASE_PATH`/`EE_INDEX_DIR` > `.ee/config.toml` >
-# user config > `<workspace>/.ee/{ee.db,index}` (all explicit overrides enforce `EE_FS_BOUNDARY`).
-# Retired key `jsonl_export` is rejected; use `ee export` / `ee backup create`.
+# Active overrides: --database/--index-dir > EE_DATABASE_PATH/EE_INDEX_DIR >
+# .ee/config.toml > user config > <workspace>/.ee/{ee.db,index} (EE_FS_BOUNDARY enforced).
 database_path = "~/.local/share/ee/ee.db"
 index_dir     = "~/.local/share/ee/indexes"
 
 [runtime]
-job_budget_ms     = 5000             # cooperative wall-clock budget for bounded maintenance jobs (1..=86400000 ms)
-import_batch_size = 200              # row chunk size for JSONL and CASS imports (1..=10000)
+# job_budget_ms   = 5000             # optional override; omit to keep per-job budgets
+import_batch_size = 200              # 1..=10000; CASS pages and JSONL prepared write batches
 explanation_budget_ms = 0            # optional why / Pack DNA work; 0 disables
-# Retired key `runtime.daemon` is rejected; start a daemon explicitly with `ee daemon start`.
 
 [cass]
 enabled = true
@@ -2101,7 +2099,7 @@ query_miss_retention_days = 30        # retained hash-only miss demand for `ee l
 
 [pack]
 default_profile  = "balanced"
-default_format   = "markdown"         # default `ee pack` format when --format/--json/--robot/EE_FORMAT is omitted
+default_format   = "markdown"         # CLI output flags and query-file renderers take precedence
 default_max_tokens = 4000
 adaptive_budget  = false
 mmr_lambda       = 0.75
@@ -2114,8 +2112,7 @@ memory_tier_admission = false
 
 [curation]
 duplicate_similarity = 0.92
-harmful_weight       = 2.5            # Bayesian harmful-outcome weight (1.0..=10.0; default 2.5)
-# Retired key `curation.decay_half_life_days` is rejected; configure `[learn.decay].*` instead.
+harmful_weight       = 2.5            # new harmful memory observations; greater than 1, at most 10
 
 [journal]
 enabled = true
@@ -2154,7 +2151,6 @@ primer_keyword_gate = "keyword"       # keyword | value_only — which matches w
                                       # matches are listed in `keywordGateAdmitted`.
 
 [trust]
-# Retired key `trust.default_class` is rejected; trust classes follow ADR 0009 provenance rules.
 prompt_injection_guard = true
 
 [graph.memory]
@@ -2178,6 +2174,43 @@ command_mode = "off"                  # off | cache | revisable | blocking
 # managed by `ee mesh discovery-policy set|allow|deny`, with
 # EE_TAILSCALE_DISCOVERY_MODE / EE_TAILSCALE_RESPOND_MODE as env overrides.
 ```
+
+`pack.default_format` accepts `human`, `json`, `markdown`, `toon`, `jsonl`,
+`compact`, and `hook`. It applies to both `ee pack` and the `ee context` alias.
+Explicit CLI output controls take precedence, followed by the query document's
+renderer, then the configured default. This includes an explicit `--format human`.
+
+`runtime.job_budget_ms` supplies a shared time budget for workspace maintenance
+jobs when `--time-limit-ms` is absent. Leaving it unset preserves the existing
+budget for each job type. These are cooperative limits checked at work boundaries;
+an individual operation can finish after the deadline.
+
+`runtime.import_batch_size` controls the number of transcript lines requested
+per CASS page, subject to the existing CASS safety caps, and the number of prepared
+JSONL writes held in a batch. JSONL still validates the complete input and commits
+all batches together, so changing the batch size cannot leave a partial import.
+
+These settings and `curation.harmful_weight` are available through
+`ee config set`, `ee config get`, and `ee config explain`. Invalid values are
+rejected before the config file is changed.
+
+`curation.harmful_weight` controls the Bayesian learning increment for newly
+accepted harmful memory feedback, including feedback released from quarantine.
+Helpful observations still contribute 1, and neutral or zero-weight observations
+do not change the posterior. The feedback ledger's source-trust weights remain
+independent of this increment. Exact retries do not learn twice, and feedback
+backfill preserves each recorded learning increment when the setting changes.
+Older events without an applied-weight audit retain the legacy replay policy.
+
+Four former settings are now rejected with migration guidance because they never
+controlled their advertised behavior:
+
+| Retired key | Replacement |
+|---|---|
+| `storage.jsonl_export` | Export explicitly with `ee export --output-dir <dir>` or `ee backup create`. |
+| `runtime.daemon` | Start with `ee daemon start` and opt into daemon requests with `--use-daemon`. |
+| `curation.decay_half_life_days` | Use `learn.decay.default_half_life_days` or the per-level keys under `[learn.decay]`. |
+| `trust.default_class` | Trust derives from provenance under ADR 0009; manual remember is `human_explicit`. |
 
 Environment variable overrides:
 

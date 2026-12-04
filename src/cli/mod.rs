@@ -950,37 +950,6 @@ impl Cli {
         }
     }
 
-    /// Returns the effective context-pack `(Renderer, OutputFormat)` for
-    /// `workspace_root`. Explicit CLI output flags (`--json`, `--robot`,
-    /// `--format`, `EE_FORMAT`) always win; otherwise `[pack].default_format`
-    /// is read from the merged workspace config (defaulting to Markdown).
-    pub(crate) fn context_output_format_for_workspace(
-        &self,
-        workspace_root: &Path,
-    ) -> Result<(output::Renderer, OutputFormat), crate::core::config_surface::ConfigSurfaceError>
-    {
-        if self.json
-            || self.robot
-            || self.format_explicit
-            || self.format != OutputFormat::Human
-            || crate::config::read_env_var(crate::config::EnvVar::Format).is_some()
-        {
-            return Ok((self.context_renderer(), self.format));
-        }
-        let configured = crate::core::config_surface::resolve_pack_default_format(workspace_root)?;
-        let format = match configured {
-            crate::core::config_surface::PackDefaultFormat::Markdown => OutputFormat::Markdown,
-            crate::core::config_surface::PackDefaultFormat::Mermaid => OutputFormat::Mermaid,
-            crate::core::config_surface::PackDefaultFormat::Json => OutputFormat::Json,
-            crate::core::config_surface::PackDefaultFormat::Toon => OutputFormat::Toon,
-            crate::core::config_surface::PackDefaultFormat::Human => OutputFormat::Human,
-            crate::core::config_surface::PackDefaultFormat::Jsonl => OutputFormat::Jsonl,
-            crate::core::config_surface::PackDefaultFormat::Compact => OutputFormat::Compact,
-            crate::core::config_surface::PackDefaultFormat::Hook => OutputFormat::Hook,
-        };
-        Ok((configured.renderer(), format))
-    }
-
     #[must_use]
     pub fn fields_level(&self) -> FieldsLevel {
         if self.fields.needs_full_render() {
@@ -45302,6 +45271,12 @@ where
     W: Write,
     E: Write,
 {
+    let workspace_path = resolve_cli_workspace_path(&cli.resolve_workspace());
+    let configured_cli = match cli_with_pack_default_format(cli, &workspace_path, None) {
+        Ok(cli) => cli,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let cli = &configured_cli;
     // Canonical `pack <task>` calls this handler directly, as does the
     // deprecated context alias. Keep admission before every output/cache/
     // streaming path so neither entry point can bypass the requested fence.
@@ -45345,15 +45320,8 @@ where
         }
     };
 
-    let workspace_path = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let (context_renderer, context_format) =
-        match cli.context_output_format_for_workspace(&workspace_path) {
-            Ok(pair) => pair,
-            Err(error) => {
-                let domain_error = config_surface_error_to_domain(error);
-                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
-            }
-        };
+    let context_renderer = cli.context_renderer();
+    let context_format = cli.format;
     let resolved_database_path =
         match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
             Ok(path) => path,
@@ -48039,20 +48007,15 @@ fn bayes_backfill_plan_json(
     mode: Option<crate::core::bayes_backfill::BackfillMode>,
     dry_run: bool,
 ) -> Result<serde_json::Value, DomainError> {
-    match mode {
-        Some(mode) => {
-            let harmful_weight =
-                crate::core::config_surface::resolve_curation_harmful_weight(workspace_path)
-                    .map_err(config_surface_error_to_domain)?;
-            Ok(serde_json::json!({
-                "mode": mode.audit_source(),
-                "dryRun": dry_run,
-                "wouldRunAfterMigrations": true,
-                "harmfulWeight": harmful_weight,
-            }))
-        }
-        None => Ok(serde_json::Value::Null),
-    }
+    Ok(match mode {
+        Some(mode) => serde_json::json!({
+            "mode": mode.audit_source(),
+            "dryRun": dry_run,
+            "wouldRunAfterMigrations": true,
+            "harmfulWeight": crate::core::outcome::configured_harmful_weight(workspace_path)?,
+        }),
+        None => serde_json::Value::Null,
+    })
 }
 
 fn run_migrate_bayes_backfill(
@@ -48064,11 +48027,9 @@ fn run_migrate_bayes_backfill(
         return Ok(serde_json::Value::Null);
     };
 
-    let harmful_weight =
-        crate::core::config_surface::resolve_curation_harmful_weight(workspace_path)
-            .map_err(config_surface_error_to_domain)?;
     let workspace_id = migration_audit_workspace_id(conn, workspace_path)?
         .unwrap_or_else(|| crate::core::workspace::stable_workspace_id(workspace_path));
+    let harmful_weight = crate::core::outcome::configured_harmful_weight(workspace_path)?;
     let report = crate::core::bayes_backfill::backfill_workspace(
         conn,
         &workspace_id,
@@ -49042,6 +49003,12 @@ where
 
     // A query document may address a different workspace than the process
     // cwd. Observe the same store that this build will actually retrieve.
+    let configured_cli = match cli_with_pack_default_format(cli, &workspace_root, request.renderer)
+    {
+        Ok(cli) => cli,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let cli = &configured_cli;
     if let Some(exit) = read_fence_preflight(
         || IndexStatusOptions {
             workspace_path: workspace_root.clone(),
@@ -51446,11 +51413,47 @@ fn validate_output_fields(
     }
 }
 
+/// Resolve the renderer once before cache, streaming, output, and error paths
+/// branch. CLI choices win over a query document, then workspace/user defaults.
+fn cli_with_pack_default_format(
+    cli: &Cli,
+    workspace_root: &Path,
+    query_renderer: Option<output::Renderer>,
+) -> Result<Cli, DomainError> {
+    let mut resolved = cli.clone();
+    if cli.format != OutputFormat::Human
+        || cli.format_explicit
+        || cli.json
+        || cli.robot
+        || crate::config::read_env_var(crate::config::EnvVar::Format).is_some()
+    {
+        return Ok(resolved);
+    }
+    let renderer = match query_renderer {
+        Some(renderer) => renderer,
+        None => crate::core::config_surface::resolve_pack_default_format(workspace_root)
+            .map_err(config_surface_error_to_domain)?,
+    };
+    resolved.format = match renderer {
+        output::Renderer::Human => OutputFormat::Human,
+        output::Renderer::Json => OutputFormat::Json,
+        output::Renderer::Markdown => OutputFormat::Markdown,
+        output::Renderer::Toon => OutputFormat::Toon,
+        output::Renderer::Jsonl => OutputFormat::Jsonl,
+        output::Renderer::Compact => OutputFormat::Compact,
+        output::Renderer::Hook => OutputFormat::Hook,
+    };
+    // A configured `human` is an intentional choice too: do not let the
+    // compatibility context renderer replace it with its Markdown fallback.
+    resolved.format_explicit = true;
+    Ok(resolved)
+}
+
 fn effective_pack_renderer(
     cli: &Cli,
     query_renderer: Option<output::Renderer>,
 ) -> output::Renderer {
-    if cli.format != OutputFormat::Human || cli.json || cli.robot {
+    if cli.format != OutputFormat::Human || cli.format_explicit || cli.json || cli.robot {
         cli.renderer()
     } else {
         query_renderer.unwrap_or_else(|| cli.renderer())
@@ -69811,6 +69814,21 @@ where
             return write_maintenance_response(cli, stdout, false, data);
         }
     }
+    // Resolve configured limits before creating the persistent maintenance
+    // lock or writing a job-history row for a request that cannot be admitted.
+    let time_limit_ms = if let Some(limit) = request.time_limit_ms {
+        Some(limit)
+    } else if let Some(workspace_path) = selected_workspace.as_deref() {
+        match crate::core::config_surface::resolve_job_budget_ms(workspace_path) {
+            Ok(limit) => limit,
+            Err(error) => {
+                let error = config_surface_error_to_domain(error);
+                return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
+            }
+        }
+    } else {
+        None
+    };
     let history_path = selected_workspace.as_deref().map(|workspace_path| {
         maintenance_job_history_path(workspace_path, explicit_database.as_deref())
     });
@@ -69911,19 +69929,6 @@ where
         }
         (None, None) => None,
     };
-    let effective_time_limit_ms = match selected_workspace.as_deref() {
-        Some(workspace_path) => match crate::core::config_surface::resolve_runtime_job_budget_ms(
-            workspace_path,
-            request.time_limit_ms,
-        ) {
-            Ok(limit) => limit,
-            Err(error) => {
-                let domain_error = config_surface_error_to_domain(error);
-                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
-            }
-        },
-        None => request.time_limit_ms,
-    };
     if let Some(workspace_path) = selected_workspace.as_ref() {
         runner_options = runner_options.with_workspace_path(workspace_path.clone());
     }
@@ -69936,7 +69941,7 @@ where
     if let Some(as_of) = request.as_of {
         runner_options = runner_options.with_as_of(as_of.to_owned());
     }
-    if let Some(time_limit_ms) = effective_time_limit_ms {
+    if let Some(time_limit_ms) = time_limit_ms {
         runner_options = runner_options.with_time_limit(time_limit_ms);
     }
     if let Some(item_limit) = request.item_limit {
@@ -87485,6 +87490,56 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn invalid_maintenance_config_is_rejected_before_lock_or_history() -> TestResult {
+        for (config, key) in [
+            ("[runtime]\njob_budget_ms = 0\n", "runtime.job_budget_ms"),
+            ("[runtime]\ndaemon = true\n", "runtime.daemon"),
+        ] {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let state = directory.path().join(".ee");
+            std::fs::create_dir(&state).map_err(|error| error.to_string())?;
+            std::fs::write(state.join("config.toml"), config).map_err(|error| error.to_string())?;
+            let workspace = directory.path().to_string_lossy().into_owned();
+            let cli = Cli::try_parse_from(["ee", "--workspace", &workspace, "--json"])
+                .map_err(|error| error.to_string())?;
+            for dry_run in [true, false] {
+                let mut stdout = Vec::new();
+                let exit = super::run_maintenance_job(
+                    &cli,
+                    super::MaintenanceJobRunRequest {
+                        command: "job run",
+                        job_type: crate::steward::JobType::HealthCheck,
+                        database: None,
+                        index_dir: None,
+                        dry_run,
+                        include_decay: false,
+                        structural_decay: true,
+                        as_of: None,
+                        time_limit_ms: None,
+                        item_limit: None,
+                        after_memory: None,
+                    },
+                    &mut stdout,
+                );
+                ensure_equal(
+                    &exit,
+                    &ProcessExitCode::Configuration,
+                    "invalid maintenance config fails admission",
+                )?;
+                let output = String::from_utf8(stdout).map_err(|error| error.to_string())?;
+                ensure_contains(&output, key, "configuration error identifies the key")?;
+                for file in ["maintenance-job.lock", "maintenance-jobs.jsonl", "ee.db"] {
+                    ensure(
+                        !state.join(file).exists(),
+                        "config rejection must not create a lock, history, or store",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// A store's job history takes rows from runs in other workspaces
     /// (`ee job run --database <store>/.ee/ee.db`), and each run holds only
     /// its own workspace's maintenance lock. Concurrent appends must still
@@ -97588,6 +97643,137 @@ mod tests {
             &output::Renderer::Human,
             "context renderer with explicit --format human should be human",
         )
+    }
+
+    #[test]
+    fn configured_pack_renderer_preserves_cli_and_query_document_precedence() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(directory.path().join(".ee")).map_err(|error| error.to_string())?;
+        let config = directory.path().join(".ee/config.toml");
+        let cli = Cli::try_parse_from(["ee", "pack", "renderer fixture"])
+            .map_err(|error| error.to_string())?;
+        for (name, expected) in [
+            ("human", output::Renderer::Human),
+            ("json", output::Renderer::Json),
+            ("markdown", output::Renderer::Markdown),
+            ("toon", output::Renderer::Toon),
+            ("jsonl", output::Renderer::Jsonl),
+            ("compact", output::Renderer::Compact),
+            ("hook", output::Renderer::Hook),
+        ] {
+            std::fs::write(&config, format!("[pack]\ndefault_format = \"{name}\"\n"))
+                .map_err(|error| error.to_string())?;
+            let resolved = super::cli_with_pack_default_format(&cli, directory.path(), None)
+                .map_err(|error| error.to_string())?;
+            ensure_equal(
+                &resolved.context_renderer(),
+                &expected,
+                "configured context renderer",
+            )?;
+            ensure_equal(
+                &super::effective_pack_renderer(&resolved, None),
+                &expected,
+                "configured query-file renderer",
+            )?;
+        }
+        let query_choice = super::cli_with_pack_default_format(
+            &cli,
+            directory.path(),
+            Some(output::Renderer::Toon),
+        )
+        .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &query_choice.context_renderer(),
+            &output::Renderer::Toon,
+            "query document overrides configured hook format",
+        )?;
+        for (args, expected) in [
+            (
+                vec!["ee", "--json", "pack", "fixture"],
+                output::Renderer::Json,
+            ),
+            (
+                vec!["ee", "--robot", "pack", "fixture"],
+                output::Renderer::Json,
+            ),
+            (
+                vec!["ee", "--format", "human", "pack", "fixture"],
+                output::Renderer::Human,
+            ),
+            (
+                vec!["ee", "--format", "markdown", "pack", "fixture"],
+                output::Renderer::Markdown,
+            ),
+        ] {
+            let format_explicit = args.contains(&"--format");
+            let mut explicit = Cli::try_parse_from(args).map_err(|error| error.to_string())?;
+            explicit.format_explicit = format_explicit;
+            let resolved = super::cli_with_pack_default_format(
+                &explicit,
+                directory.path(),
+                Some(output::Renderer::Toon),
+            )
+            .map_err(|error| error.to_string())?;
+            ensure_equal(
+                &super::effective_pack_renderer(&resolved, Some(output::Renderer::Toon)),
+                &expected,
+                "explicit CLI renderer wins over query document and config",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_pack_json_reaches_canonical_and_alias_error_output() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(directory.path().join(".ee")).map_err(|error| error.to_string())?;
+        std::fs::write(
+            directory.path().join(".ee/config.toml"),
+            "[pack]\ndefault_format = \"json\"\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let workspace = directory.path().to_string_lossy();
+        for command in ["pack", "context"] {
+            let (exit, stdout, stderr) =
+                invoke(&["ee", "--workspace", &workspace, command, "renderer fixture"]);
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::WorkspaceStoreMissing,
+                "missing store",
+            )?;
+            let value: serde_json::Value =
+                serde_json::from_str(&stdout).map_err(|error| error.to_string())?;
+            ensure_equal(
+                &value["error"]["code"],
+                &serde_json::json!("workspace_store_missing"),
+                "configured JSON error envelope",
+            )?;
+            ensure(
+                stderr.is_empty(),
+                "configured JSON keeps diagnostics on stdout",
+            )?;
+
+            let (exit, stdout, stderr) = invoke(&[
+                "ee",
+                "--workspace",
+                &workspace,
+                "--format",
+                "human",
+                command,
+                "renderer fixture",
+            ]);
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::WorkspaceStoreMissing,
+                "explicit human exit",
+            )?;
+            ensure(
+                stdout.is_empty(),
+                "explicit human overrides configured JSON",
+            )?;
+            ensure_contains(&stderr, "Database not found", "explicit human diagnostic")?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -533,6 +533,7 @@ fn bounded_public_cass_text(value: &str, max_chars: usize) -> String {
 #[derive(Debug)]
 pub enum CassImportError {
     Cancelled(asupersync::CancelReason),
+    Configuration(crate::core::config_surface::ConfigSurfaceError),
     Cass(CassError),
     CassCommand {
         command: String,
@@ -569,6 +570,9 @@ impl CassImportError {
     pub fn repair_hint(&self) -> Option<&str> {
         match self {
             Self::Cancelled(_) => Some("rerun the import to resume committed sessions"),
+            Self::Configuration(_) => {
+                Some("check runtime.import_batch_size with ee config explain")
+            }
             Self::Cass(error) => error.repair_hint(),
             Self::CassCommand { .. } => Some("run cass health --json"),
             Self::InvalidJson { .. } => Some("run cass api-version --json and cass doctor --json"),
@@ -651,6 +655,9 @@ impl fmt::Display for CassImportError {
                 &crate::core::outcome::cancel_message(reason),
                 2_048,
             )),
+            Self::Configuration(error) => {
+                formatter.write_str(&bounded_public_cass_text(&error.to_string(), 2_048))
+            }
             Self::Cass(error) => {
                 formatter.write_str(&bounded_public_cass_text(&error.to_string(), 2_048))
             }
@@ -1014,6 +1021,8 @@ pub fn import_cass_sessions(
 ) -> Result<CassImportReport, CassImportError> {
     cass_request_checkpoint()?;
     let workspace_path = normalize_path(&options.workspace_path);
+    let import_batch_size = crate::core::config_surface::resolve_import_batch_size(&workspace_path)
+        .map_err(CassImportError::Configuration)?;
     let since_cutoff = options.since.map(format_since_cutoff);
     let source_id = source_id(&workspace_path, options.limit, since_cutoff.as_deref());
     let sessions = filter_sessions_since(
@@ -1045,16 +1054,10 @@ pub fn import_cass_sessions(
         ));
     }
 
-    let database_path = resolve_database_path(options).map_err(|error| CassImportError::Io {
-        path: workspace_path.clone(),
-        message: format!("Failed to resolve storage.database_path: {error}"),
-    })?;
+    let database_path = resolve_database_path(options).map_err(CassImportError::Configuration)?;
     let import_batch_rows =
         crate::core::config_surface::resolve_runtime_import_batch_size_override(&workspace_path)
-            .map_err(|error| CassImportError::Io {
-                path: workspace_path.clone(),
-                message: format!("Failed to resolve runtime.import_batch_size: {error}"),
-            })?
+            .map_err(CassImportError::Configuration)?
             .unwrap_or(refresh::REFRESH_WRITE_BATCH_ROWS);
     ensure_database_parent(&database_path)?;
     let connection = DbConnection::open(DatabaseConfig::file(database_path.clone()))?;
@@ -1079,7 +1082,7 @@ pub fn import_cass_sessions(
         for session in sessions {
             cass_request_checkpoint()?;
             let spans = if options.include_spans {
-                match view_session_spans(client, &session.source_path) {
+                match view_session_spans(client, &session.source_path, import_batch_size) {
                     Ok(spans) => spans,
                     Err(error) => {
                         let Some(reason) = view_session_refusal(&error) else {
@@ -1593,10 +1596,12 @@ fn session_time_for_since_filter(
 fn view_session_spans(
     client: &CassClient,
     source_path: &str,
+    import_batch_size: usize,
 ) -> Result<Vec<CassViewSpanForImport>, CassImportError> {
     collect_cass_view_snapshot(
         source_path,
         CASS_VIEW_RETAINED_MAX_BYTES,
+        import_batch_size,
         |line, context| read_cass_view_page(client, source_path, line, context),
     )
 }
@@ -1607,12 +1612,18 @@ fn view_session_spans(
 fn collect_cass_view_snapshot(
     source_path: &str,
     retained_limit: usize,
+    import_batch_size: usize,
     mut read_page: impl FnMut(u32, u32) -> Result<CassViewStdoutBuffer, CassImportError>,
 ) -> Result<Vec<CassViewSpanForImport>, CassImportError> {
     let mut spans = Vec::new();
     let mut first_line = 1;
     let mut target_line = 1;
-    let mut context = DEFAULT_VIEW_CONTEXT;
+    // CASS uses symmetric windows, so an even batch limit leaves one spare
+    // slot. Keep the established native page cap for larger configured values.
+    let page_context = u32::try_from(import_batch_size.saturating_sub(1) / 2)
+        .unwrap_or(PAGED_VIEW_CONTEXT)
+        .min(PAGED_VIEW_CONTEXT);
+    let mut context = DEFAULT_VIEW_CONTEXT.min(page_context);
     let mut expected_total = None;
     let mut total_bytes = 0_usize;
     let mut retained_bytes = 0_usize;
@@ -1630,10 +1641,18 @@ fn collect_cass_view_snapshot(
             return Err(invalid_view_page(UNSTABLE_VIEW_MESSAGE));
         }
         let page = parse_view_json(buffer.as_bytes(), source_path)?;
+        if total_lines.is_some() && page.len() > import_batch_size {
+            return Err(invalid_view_page(
+                "view page exceeds configured runtime.import_batch_size",
+            ));
+        }
         // A JSONL stream is read to EOF in one invocation. Validate its line
         // coverage too; a sparse or reordered stream is not a complete import.
         let total = total_lines.unwrap_or_else(|| page.last().map_or(0, |span| span.end_line));
-        let next = next_cass_view_page(&page, first_line, total)?;
+        let next = next_cass_view_page(&page, first_line, total)?.map(|(first, _, context)| {
+            let context = context.min(page_context);
+            (first, first + context, context)
+        });
         // A per-page bound cannot protect a paginated session. Charge every
         // retained row before making the complete snapshot available to import.
         for span in &page {
@@ -2656,6 +2675,7 @@ fn error_code(error: &CassImportError) -> &'static str {
             "cancelled"
         }
         CassImportError::Cass(_) => "cass",
+        CassImportError::Configuration(_) => "configuration",
         CassImportError::CassCommand { .. } => "cass_command",
         CassImportError::InvalidJson { .. } => "invalid_json",
         CassImportError::InvalidSince { .. } => "invalid_since",
@@ -4160,14 +4180,19 @@ mod tests {
         pages: &[String],
     ) -> Result<Vec<CassViewSpanForImport>, CassImportError> {
         let mut pages = pages.iter();
-        collect_cass_view_snapshot("session.jsonl", CASS_VIEW_RETAINED_MAX_BYTES, |_, _| {
-            let page = pages
-                .next()
-                .ok_or_else(|| invalid_view_page("fixture exhausted before complete view"))?;
-            Ok(CassViewStdoutBuffer {
-                bytes: page.as_bytes().to_vec(),
-            })
-        })
+        collect_cass_view_snapshot(
+            "session.jsonl",
+            CASS_VIEW_RETAINED_MAX_BYTES,
+            200,
+            |_, _| {
+                let page = pages
+                    .next()
+                    .ok_or_else(|| invalid_view_page("fixture exhausted before complete view"))?;
+                Ok(CassViewStdoutBuffer {
+                    bytes: page.as_bytes().to_vec(),
+                })
+            },
+        )
     }
 
     fn view_window_fixture(first: u32, last: u32, total: u32) -> String {
@@ -4217,6 +4242,7 @@ mod tests {
         let rows = collect_cass_view_snapshot(
             "session.jsonl",
             CASS_VIEW_RETAINED_MAX_BYTES,
+            200,
             |target, context| {
                 calls.push((target, context));
                 if calls.len() > 3 {
@@ -4254,6 +4280,71 @@ mod tests {
             )?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn configured_import_batch_size_bounds_cass_pages_without_changing_evidence() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(directory.path().join(".ee")).map_err(|error| error.to_string())?;
+        let mut previous = None;
+        let mut request_counts = Vec::new();
+        for batch_size in [1, 3, 200] {
+            std::fs::write(
+                directory.path().join(".ee/config.toml"),
+                format!("[runtime]\nimport_batch_size = {batch_size}\n"),
+            )
+            .map_err(|error| error.to_string())?;
+            let configured =
+                crate::core::config_surface::resolve_import_batch_size(directory.path())
+                    .map_err(|error| error.to_string())?;
+            let mut requests = 0;
+            let rows = collect_cass_view_snapshot(
+                "session.jsonl",
+                CASS_VIEW_RETAINED_MAX_BYTES,
+                configured,
+                |target, context| {
+                    requests += 1;
+                    let first = target.saturating_sub(context).max(1);
+                    let last = target.saturating_add(context).min(17);
+                    let line_count =
+                        usize::try_from(last - first + 1).expect("view line count fits usize");
+                    assert!(line_count <= configured);
+                    Ok(CassViewStdoutBuffer {
+                        bytes: view_window_fixture(first, last, 17).into_bytes(),
+                    })
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            let evidence = rows
+                .into_iter()
+                .map(|row| (row.cass_span_id, row.content_hash, row.excerpt))
+                .collect::<Vec<_>>();
+            assert_eq!(evidence.len(), 17);
+            if let Some(previous) = previous.as_ref() {
+                assert_eq!(previous, &evidence);
+            }
+            previous = Some(evidence);
+            request_counts.push(requests);
+        }
+        assert_eq!(request_counts[0], 17);
+        assert!(request_counts[0] > request_counts[1]);
+        assert!(request_counts[1] > request_counts[2]);
+        Ok(())
+    }
+
+    #[test]
+    fn cass_refuses_a_producer_page_larger_than_the_configured_batch() -> TestResult {
+        let result =
+            collect_cass_view_snapshot("session.jsonl", CASS_VIEW_RETAINED_MAX_BYTES, 1, |_, _| {
+                Ok(CassViewStdoutBuffer {
+                    bytes: view_window_fixture(1, 2, 2).into_bytes(),
+                })
+            });
+        let error = result.err().ok_or("oversized producer page was accepted")?;
+        ensure(
+            error.to_string().contains("runtime.import_batch_size"),
+            "page bound failure names the configured key",
+        )
     }
 
     #[test]
@@ -4479,7 +4570,7 @@ mod tests {
         }
         for (limit, accepted) in [(charge, true), (charge - 1, false)] {
             let mut calls = 0;
-            let result = collect_cass_view_snapshot("session.jsonl", limit, |_, _| {
+            let result = collect_cass_view_snapshot("session.jsonl", limit, 200, |_, _| {
                 let page = pages
                     .get(calls)
                     .ok_or_else(|| invalid_view_page("unexpected extra page request"))?;
@@ -4520,7 +4611,7 @@ mod tests {
             "fixture must expand beyond wire bytes",
         )?;
         for (limit, accepted) in [(charge, true), (charge - 1, false)] {
-            let result = collect_cass_view_snapshot(&source, limit, |_, _| {
+            let result = collect_cass_view_snapshot(&source, limit, 200, |_, _| {
                 Ok(CassViewStdoutBuffer {
                     bytes: page.as_bytes().to_vec(),
                 })

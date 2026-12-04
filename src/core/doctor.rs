@@ -3003,8 +3003,8 @@ fn check_workspace(workspace_path: Option<&Path>) -> CheckResult {
                 Err(
                     ConfigParseError::InvalidType { key, .. }
                     | ConfigParseError::InvalidValue { key, .. }
-                    | ConfigParseError::UnknownKey { key, .. }
-                    | ConfigParseError::RetiredKey { key, .. },
+                    | ConfigParseError::RetiredKey { key, .. }
+                    | ConfigParseError::UnknownKey { key, .. },
                 ) => {
                     // An unknown key or rejected value may be private. Only the
                     // recognized section name belongs in the diagnostic.
