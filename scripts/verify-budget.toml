@@ -1700,6 +1700,15 @@ name = "Proof Capsule Emitter (1azkt.5 B9)"
 expected_seconds_p50 = 1
 regression_factor = 1.5
 
+[[stage]]
+name = "Reality-Check Convergence Companion (1azkt.101)"
+# Opt-in companion suite (--include-reality-check-convergence) running all 9
+# static/hygiene/governance gates and their positive+negative mutation twins.
+# Excluded from the 608s default readiness ceiling by opt_in_gated_stage_names.
+# P50_PROVENANCE measured=2026-12-03 host=mac-dev-1 load=1.46 samples_s=28.05,63.34,40.55 median_s=40.55 declared_p50_s=41
+expected_seconds_p50 = 41
+regression_factor = 2.0
+
 # Mandatory pinned-RCH receipts for candidate qualification. The verifier
 # reads this inventory and target paths from the candidate Git tree.
 [release_rch]

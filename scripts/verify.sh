@@ -40,6 +40,9 @@ set -euo pipefail
 #   ./scripts/verify.sh --include-real-shape-fixture # Include the ~555s real-cass
 #                                       # corpus import (needs a real `cass` on
 #                                       # PATH and the committed corpus fixture)
+#   ./scripts/verify.sh --include-reality-check-convergence # Include the ~41s
+#                                       # 2026-12-02 reality-check convergence
+#                                       # static/hygiene/mutation companion suite
 #   ./scripts/verify.sh --help         # Show this help
 #
 # Exit status:
@@ -130,6 +133,7 @@ INCLUDE_BENCH=false
 INCLUDE_EVAL=false
 INCLUDE_FUZZ_SMOKE=false
 INCLUDE_REAL_SHAPE_FIXTURE=false
+INCLUDE_REALITY_CHECK_CONVERGENCE=false
 INCLUDE_REACH_E2E=false
 INCLUDE_SAFETY_HARNESS=false
 INCLUDE_E2E_ORPHANS=false
@@ -200,6 +204,9 @@ for arg in "$@"; do
         --include-real-shape-fixture)
             INCLUDE_REAL_SHAPE_FIXTURE=true
             ;;
+        --include-reality-check-convergence)
+            INCLUDE_REALITY_CHECK_CONVERGENCE=true
+            ;;
         --include-reach-e2e)
             INCLUDE_REACH_E2E=true
             ;;
@@ -226,6 +233,7 @@ for arg in "$@"; do
             INCLUDE_COMPILE_GATE=true
             INCLUDE_SAFETY_HARNESS=true
             INCLUDE_E2E_ORPHANS=true
+            INCLUDE_REALITY_CHECK_CONVERGENCE=true
             PLAN_DOC_SMOKE=true
             ;;
         *)
@@ -2407,6 +2415,15 @@ elif [ ! -f "${REPO_ROOT}/tests/fixtures/real_shape_cass/manifest.json" ]; then
     record_gated_off "Real-Shape Corpus Fixture E2E (1azkt.43)" "real-shape corpus fixture absent"
 else
     run_stage "Real-Shape Corpus Fixture E2E (1azkt.43)" "./scripts/e2e_real_shape_fixture.sh"
+fi
+
+# Gate 4.83: Reality-Check Convergence Companion (bd-reality-core-convergence-1azkt.101).
+# Runs all 9 static/hygiene/governance gates plus positive+negative mutation
+# self-tests (~41s median, opt-in so default readiness stays under 608s).
+if [ "$INCLUDE_REALITY_CHECK_CONVERGENCE" = "true" ]; then
+    run_stage "Reality-Check Convergence Companion (1azkt.101)" "./scripts/e2e_reality_check_convergence.sh --mutation-only"
+else
+    record_gated_off "Reality-Check Convergence Companion (1azkt.101)" "--include-reality-check-convergence not set"
 fi
 
 # Gate 4: Strategic Vision Coverage
