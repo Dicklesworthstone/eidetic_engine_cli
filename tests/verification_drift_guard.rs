@@ -1433,8 +1433,7 @@ fn budget_stage_blocks(manifest: &str) -> Vec<Vec<&str>> {
     for line in manifest.lines() {
         if line.trim() == "[[stage]]" {
             if !current.is_empty() {
-                blocks.push(current);
-                current = Vec::new();
+                blocks.push(std::mem::take(&mut current));
             }
             continue;
         }
