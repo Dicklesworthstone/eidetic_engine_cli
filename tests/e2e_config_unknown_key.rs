@@ -784,7 +784,8 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
     ensure(
         init.status.success(),
         format!(
-            "init with EE_DATABASE_PATH/EE_INDEX_DIR must succeed; exit={:?} stdout={} stderr={}",
+            "init with EE_DATABASE_PATH/EE_INDEX_DIR must succeed: {} (code {:?})\nstdout={}\nstderr={}",
+            init.status,
             init.status.code(),
             String::from_utf8_lossy(&init.stdout),
             String::from_utf8_lossy(&init.stderr)
@@ -838,7 +839,8 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
         ensure(
             set.status.success(),
             format!(
-                "config set {key} {value} failed; exit={:?} stdout={} stderr={}",
+                "config set {key} {value} failed: {} (code {:?})\nstdout={}\nstderr={}",
+                set.status,
                 set.status.code(),
                 String::from_utf8_lossy(&set.stdout),
                 String::from_utf8_lossy(&set.stderr),
@@ -851,9 +853,11 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
         ensure(
             explain.status.success(),
             format!(
-                "config explain {key} failed; exit={:?} stdout={}",
+                "config explain {key} failed: {} (code {:?})\nstdout={}\nstderr={}",
+                explain.status,
                 explain.status.code(),
                 String::from_utf8_lossy(&explain.stdout),
+                String::from_utf8_lossy(&explain.stderr),
             ),
         )?;
         let explain_json: Value = serde_json::from_slice(&explain.stdout)
@@ -883,7 +887,8 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
     ensure(
         remember.status.success(),
         format!(
-            "remember into redirected DB failed; exit={:?} stdout={} stderr={}",
+            "remember into redirected DB failed: {} (code {:?})\nstdout={}\nstderr={}",
+            remember.status,
             remember.status.code(),
             String::from_utf8_lossy(&remember.stdout),
             String::from_utf8_lossy(&remember.stderr),
@@ -909,7 +914,8 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
     ensure(
         pack_default_json.status.success(),
         format!(
-            "ee pack with pack.default_format=json failed; exit={:?} stdout={} stderr={}",
+            "ee pack with pack.default_format=json failed: {} (code {:?})\nstdout={}\nstderr={}",
+            pack_default_json.status,
             pack_default_json.status.code(),
             String::from_utf8_lossy(&pack_default_json.stdout),
             String::from_utf8_lossy(&pack_default_json.stderr),
@@ -940,8 +946,10 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
     ensure(
         pack_explicit_md.status.success(),
         format!(
-            "ee pack --format markdown failed; exit={:?} stderr={}",
+            "ee pack --format markdown failed: {} (code {:?})\nstdout={}\nstderr={}",
+            pack_explicit_md.status,
             pack_explicit_md.status.code(),
+            String::from_utf8_lossy(&pack_explicit_md.stdout),
             String::from_utf8_lossy(&pack_explicit_md.stderr),
         ),
     )?;
@@ -969,7 +977,8 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
     ensure(
         outcome.status.success(),
         format!(
-            "ee outcome failed; exit={:?} stdout={} stderr={}",
+            "ee outcome failed: {} (code {:?})\nstdout={}\nstderr={}",
+            outcome.status,
             outcome.status.code(),
             String::from_utf8_lossy(&outcome.stdout),
             String::from_utf8_lossy(&outcome.stderr),
@@ -977,15 +986,16 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
     )?;
     let outcome_json: Value = serde_json::from_slice(&outcome.stdout)
         .map_err(|error| format!("outcome JSON: {error}"))?;
-    let conf_after = outcome_json["data"]["confidenceAfter"]
-        .as_f64()
-        .ok_or_else(|| format!("missing confidenceAfter in {outcome_json}"))?;
-    // With default Jeffreys prior (0.5, 0.5) + harmful_weight 4.5 -> 0.5 / (0.5 + 5.0) = 0.0909,
-    // whereas default 2.5 would yield 0.5 / (0.5 + 3.0) = 0.1429.
+    let conf_after = outcome_json
+        .pointer("/data/confidence/after")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| format!("missing data.confidence.after in {outcome_json}"))?;
+    // With default Jeffreys prior (0.5, 0.5) + harmful_weight 4.5 -> 0.5 / (0.5 + 0.5 + 4.5) = 0.0909,
+    // whereas default 2.5 would yield 0.5 / (0.5 + 0.5 + 2.5) = 0.1429.
     ensure(
         conf_after < 0.11,
         format!(
-            "expected confidenceAfter < 0.11 for harmful_weight=4.5 (vs 0.143 for 2.5), got {conf_after} ({outcome_json})"
+            "expected data.confidence.after < 0.11 for harmful_weight=4.5 (vs 0.143 for 2.5), got {conf_after} ({outcome_json})"
         ),
     )?;
     Ok(())

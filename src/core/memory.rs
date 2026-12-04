@@ -3920,7 +3920,7 @@ fn prepare_remember_memory_with_store(
         .map_err(|error| DomainError::Configuration {
             message: format!("Failed to resolve storage.database_path: {error}"),
             repair: Some(
-                "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
                     .to_owned(),
             ),
         })?,
@@ -3944,7 +3944,7 @@ fn prepare_remember_memory_with_store(
         .map_err(|error| DomainError::Configuration {
             message: format!("Failed to resolve storage.index_dir: {error}"),
             repair: Some(
-                "Check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
+                "Run `ee config get storage.index_dir` and check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
                     .to_owned(),
             ),
         })?,
@@ -11004,7 +11004,7 @@ where
             .map_err(|error| DomainError::Configuration {
                 message: format!("Failed to resolve storage.database_path: {error}"),
                 repair: Some(
-                    "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                    "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
                         .to_owned(),
                 ),
             })?,
@@ -11017,7 +11017,7 @@ where
         .map_err(|error| DomainError::Configuration {
             message: format!("Failed to resolve storage.index_dir: {error}"),
             repair: Some(
-                "Check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
+                "Run `ee config get storage.index_dir` and check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
                     .to_owned(),
             ),
         })?;

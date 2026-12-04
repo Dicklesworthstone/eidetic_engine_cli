@@ -2565,7 +2565,7 @@ fn resolved_database_path(
     .map_err(|error| DomainError::Configuration {
         message: format!("Failed to resolve storage.database_path: {error}"),
         repair: Some(
-            "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+            "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
                 .to_owned(),
         ),
     })?;
@@ -2748,7 +2748,7 @@ fn build_model_lifecycle_report_for_workspace_with_selection(
         .map_err(|error| DomainError::Configuration {
             message: format!("Failed to resolve storage.database_path: {error}"),
             repair: Some(
-                "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
                     .to_owned(),
             ),
         })?;
@@ -2899,7 +2899,7 @@ fn build_model_status_report_with_posture(
     .map_err(|error| DomainError::Configuration {
         message: format!("Failed to resolve storage.index_dir: {error}"),
         repair: Some(
-            "Check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
+            "Run `ee config get storage.index_dir` and check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
                 .to_owned(),
         ),
     })?;

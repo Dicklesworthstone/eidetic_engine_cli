@@ -1187,7 +1187,7 @@ fn recall_for_workspace_with_boundary(
     .map_err(|error| DomainError::Configuration {
         message: format!("Failed to resolve storage.database_path: {error}"),
         repair: Some(
-            "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+            "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
                 .to_owned(),
         ),
     })?;
