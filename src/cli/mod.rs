@@ -43721,6 +43721,11 @@ where
     write_context_text(renderer, stdout, stderr, output_path, &rendered)
 }
 
+#[cfg(test)]
+fn validate_context_stream_request(cli: &Cli, args: &ContextArgs) -> Result<(), DomainError> {
+    validate_context_stream_request_with_renderer(cli.context_renderer(), cli.format, args)
+}
+
 fn validate_context_stream_request_with_renderer(
     renderer: output::Renderer,
     requested_format: OutputFormat,
