@@ -1347,8 +1347,14 @@ fn apply_rule_index_convergence(
     index_status: &mut String,
     degraded: &mut Vec<RuleAddDegradation>,
 ) {
-    let index_dir =
-        crate::config::workspace::resolve_store_index_dir(workspace_path, database_path, None);
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
+        workspace_path,
+        database_path,
+        None,
+    )
+    .unwrap_or_else(|_| {
+        crate::config::workspace::resolve_store_index_dir(workspace_path, database_path, None)
+    });
     let failure = match crate::core::index::process_pending_index_jobs_coalesced(
         connection,
         workspace_id,

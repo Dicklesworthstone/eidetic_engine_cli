@@ -652,3 +652,341 @@ fn config_explain_surfaces_real_env_faults_without_values_or_store_writes() -> T
         "config explain must remain storeless and must not download or load model files",
     )
 }
+
+fn run_ee_with_env(args: &[&str], envs: &[(&str, &str)]) -> Result<Output, String> {
+    let iso_root =
+        std::env::temp_dir().join(format!("ee-config-unknown-key-iso-{}", std::process::id()));
+    let mut command = crate::isolated_ee::isolated_ee_command(&iso_root)?;
+    command.args(args);
+    for &(key, value) in envs {
+        command.env(key, value);
+    }
+    command
+        .output()
+        .map_err(|error| format!("failed to run ee {}: {error}", args.join(" ")))
+}
+
+#[test]
+fn retired_config_keys_return_migration_guidance_across_cli_and_file() -> TestResult {
+    let workspace = unique_workspace("retired-keys")?;
+    let workspace_arg = workspace
+        .to_str()
+        .ok_or_else(|| "workspace path must be UTF-8".to_string())?;
+    init_workspace(workspace_arg)?;
+
+    let cases = [
+        (
+            "storage.jsonl_export",
+            "[storage]\njsonl_export = true\n",
+            "ee export",
+        ),
+        (
+            "runtime.daemon",
+            "[runtime]\ndaemon = true\n",
+            "ee daemon start",
+        ),
+        (
+            "curation.decay_half_life_days",
+            "[curation]\ndecay_half_life_days = 60\n",
+            "[learn.decay]",
+        ),
+        (
+            "trust.default_class",
+            "[trust]\ndefault_class = \"agent_assertion\"\n",
+            "ADR 0009",
+        ),
+    ];
+
+    for (key, toml_snippet, expected_hint) in cases {
+        for subcommand in [
+            vec!["config", "get", key],
+            vec!["config", "set", key, "true"],
+            vec!["config", "explain", key],
+        ] {
+            let mut argv = vec!["--workspace", workspace_arg, "--json"];
+            argv.extend(subcommand.iter().copied());
+            let output = run_ee(&argv)?;
+            ensure(
+                output.status.code() == Some(2),
+                format!(
+                    "ee {} must exit 2 for retired key `{key}`; exit={:?} stdout={} stderr={}",
+                    subcommand.join(" "),
+                    output.status.code(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                ),
+            )?;
+            let parsed: Value = serde_json::from_slice(&output.stdout)
+                .map_err(|error| format!("stdout must be JSON: {error}"))?;
+            let message = parsed["error"]["message"].as_str().unwrap_or_default();
+            let repair = parsed["error"]["repair"].as_str().unwrap_or_default();
+            ensure(
+                message.contains(key) && message.contains("retired"),
+                format!("expected retired-key error for {key}; got message={message}"),
+            )?;
+            ensure(
+                repair.contains(expected_hint),
+                format!("expected migration hint `{expected_hint}` for {key}; got repair={repair}"),
+            )?;
+        }
+
+        // Retired key inside .ee/config.toml must also fail closed with the hint.
+        let config_path = workspace.join(".ee").join("config.toml");
+        fs::write(&config_path, toml_snippet).map_err(|error| error.to_string())?;
+        let show = run_ee(&["--workspace", workspace_arg, "--json", "config", "show"])?;
+        ensure(
+            show.status.code() == Some(2),
+            format!(
+                "config show must reject retired key `{key}` in config.toml; exit={:?} stdout={}",
+                show.status.code(),
+                String::from_utf8_lossy(&show.stdout)
+            ),
+        )?;
+        let parsed: Value = serde_json::from_slice(&show.stdout)
+            .map_err(|error| format!("config show error must be JSON: {error}"))?;
+        let message = parsed["error"]["message"].as_str().unwrap_or_default();
+        ensure(
+            message.contains(key) && message.contains(expected_hint),
+            format!(
+                "config.toml parse error for {key} must cite migration `{expected_hint}`; got `{message}`"
+            ),
+        )?;
+        fs::write(&config_path, "").map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> TestResult {
+    let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let sandbox = temp.path().join("sandbox");
+    let workspace = sandbox.join("ws");
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+    fs::create_dir_all(&outside).map_err(|error| error.to_string())?;
+    let canonical_sandbox = sandbox.canonicalize().map_err(|error| error.to_string())?;
+    let canonical_ws = workspace
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let canonical_outside = outside.canonicalize().map_err(|error| error.to_string())?;
+    let ws_arg = canonical_ws.to_str().ok_or("utf8 ws")?;
+    let sandbox_arg = canonical_sandbox.to_str().ok_or("utf8 sandbox")?;
+
+    // 1. EE_DATABASE_PATH & EE_INDEX_DIR redirect init, remember, and pack inside EE_FS_BOUNDARY.
+    let custom_db = canonical_sandbox.join("alt-store").join("custom.db");
+    let custom_idx = canonical_sandbox.join("alt-index");
+    let custom_env = [
+        ("EE_FS_BOUNDARY", sandbox_arg),
+        ("EE_DATABASE_PATH", custom_db.to_str().ok_or("utf8 db")?),
+        ("EE_INDEX_DIR", custom_idx.to_str().ok_or("utf8 idx")?),
+    ];
+    let init = run_ee_with_env(&["--workspace", ws_arg, "--json", "init"], &custom_env)?;
+    ensure(
+        init.status.success(),
+        format!(
+            "init with EE_DATABASE_PATH/EE_INDEX_DIR must succeed; exit={:?} stdout={} stderr={}",
+            init.status.code(),
+            String::from_utf8_lossy(&init.stdout),
+            String::from_utf8_lossy(&init.stderr)
+        ),
+    )?;
+    ensure(
+        custom_db.is_file() && custom_idx.is_dir(),
+        format!(
+            "custom store {} and index {} must be created",
+            custom_db.display(),
+            custom_idx.display()
+        ),
+    )?;
+    ensure(
+        !canonical_ws.join(".ee").join("ee.db").exists(),
+        "default .ee/ee.db must NOT be created when EE_DATABASE_PATH overrides it",
+    )?;
+
+    // Escaping EE_FS_BOUNDARY via EE_DATABASE_PATH must fail closed.
+    let escape_db = canonical_outside.join("escape.db");
+    let escape_init = run_ee_with_env(
+        &["--workspace", ws_arg, "--json", "init"],
+        &[
+            ("EE_FS_BOUNDARY", sandbox_arg),
+            (
+                "EE_DATABASE_PATH",
+                escape_db.to_str().ok_or("utf8 escape db")?,
+            ),
+        ],
+    )?;
+    ensure(
+        !escape_init.status.success() && !escape_db.exists(),
+        format!(
+            "EE_DATABASE_PATH escaping EE_FS_BOUNDARY must fail closed; exit={:?} stdout={}",
+            escape_init.status.code(),
+            String::from_utf8_lossy(&escape_init.stdout)
+        ),
+    )?;
+
+    // 2. Config set + explain on the newly wired keys.
+    for (key, value) in [
+        ("pack.default_format", "json"),
+        ("runtime.job_budget_ms", "1500"),
+        ("runtime.import_batch_size", "4"),
+        ("curation.harmful_weight", "4.5"),
+    ] {
+        let set = run_ee_with_env(
+            &["--workspace", ws_arg, "--json", "config", "set", key, value],
+            &custom_env,
+        )?;
+        ensure(
+            set.status.success(),
+            format!(
+                "config set {key} {value} failed; exit={:?} stdout={} stderr={}",
+                set.status.code(),
+                String::from_utf8_lossy(&set.stdout),
+                String::from_utf8_lossy(&set.stderr),
+            ),
+        )?;
+        let explain = run_ee_with_env(
+            &["--workspace", ws_arg, "--json", "config", "explain", key],
+            &custom_env,
+        )?;
+        ensure(
+            explain.status.success(),
+            format!(
+                "config explain {key} failed; exit={:?} stdout={}",
+                explain.status.code(),
+                String::from_utf8_lossy(&explain.stdout),
+            ),
+        )?;
+        let explain_json: Value = serde_json::from_slice(&explain.stdout)
+            .map_err(|error| format!("explain JSON: {error}"))?;
+        ensure(
+            explain_json["data"]["status"].as_str() == Some("active"),
+            format!("config explain {key} must report status=active; got {explain_json}"),
+        )?;
+    }
+
+    // 3. Remember a memory into the redirected store and verify `ee pack` without `--json`
+    // honors `pack.default_format = "json"` AND explicit `--format markdown` overrides it.
+    let remember = run_ee_with_env(
+        &[
+            "--workspace",
+            ws_arg,
+            "--json",
+            "remember",
+            "Wired config knobs govern pack format and harmful weight.",
+            "--level",
+            "semantic",
+            "--kind",
+            "fact",
+        ],
+        &custom_env,
+    )?;
+    ensure(
+        remember.status.success(),
+        format!(
+            "remember into redirected DB failed; exit={:?} stdout={} stderr={}",
+            remember.status.code(),
+            String::from_utf8_lossy(&remember.stdout),
+            String::from_utf8_lossy(&remember.stderr),
+        ),
+    )?;
+    let remember_json: Value = serde_json::from_slice(&remember.stdout)
+        .map_err(|error| format!("remember JSON: {error}"))?;
+    let memory_id = remember_json["data"]["memoryId"]
+        .as_str()
+        .or_else(|| remember_json["data"]["id"].as_str())
+        .ok_or_else(|| format!("missing memory id in {remember_json}"))?
+        .to_owned();
+
+    let pack_default_json = run_ee_with_env(
+        &[
+            "--workspace",
+            ws_arg,
+            "pack",
+            "Wired config knobs govern pack format",
+        ],
+        &custom_env,
+    )?;
+    ensure(
+        pack_default_json.status.success(),
+        format!(
+            "ee pack with pack.default_format=json failed; exit={:?} stdout={} stderr={}",
+            pack_default_json.status.code(),
+            String::from_utf8_lossy(&pack_default_json.stdout),
+            String::from_utf8_lossy(&pack_default_json.stderr),
+        ),
+    )?;
+    let pack_parsed: Value = serde_json::from_slice(&pack_default_json.stdout).map_err(|error| {
+        format!(
+            "ee pack without --json must emit JSON when pack.default_format=json: {error}; stdout={}",
+            String::from_utf8_lossy(&pack_default_json.stdout)
+        )
+    })?;
+    ensure(
+        pack_parsed["schema"].as_str() == Some("ee.response.v2"),
+        format!("expected ee.response.v2 JSON pack envelope; got {pack_parsed}"),
+    )?;
+
+    let pack_explicit_md = run_ee_with_env(
+        &[
+            "--workspace",
+            ws_arg,
+            "--format",
+            "markdown",
+            "pack",
+            "Wired config knobs govern pack format",
+        ],
+        &custom_env,
+    )?;
+    ensure(
+        pack_explicit_md.status.success(),
+        format!(
+            "ee pack --format markdown failed; exit={:?} stderr={}",
+            pack_explicit_md.status.code(),
+            String::from_utf8_lossy(&pack_explicit_md.stderr),
+        ),
+    )?;
+    ensure(
+        serde_json::from_slice::<Value>(&pack_explicit_md.stdout).is_err(),
+        "explicit --format markdown must override pack.default_format=json",
+    )?;
+
+    // 4. Live `ee outcome --signal harmful` honors `curation.harmful_weight = 4.5`
+    // (posterior beta delta 4.5 instead of 2.5 -> confidenceAfter drops sharply below 0.25).
+    let outcome = run_ee_with_env(
+        &[
+            "--workspace",
+            ws_arg,
+            "--json",
+            "outcome",
+            &memory_id,
+            "--signal",
+            "harmful",
+            "--reason",
+            "verifying wired curation.harmful_weight",
+        ],
+        &custom_env,
+    )?;
+    ensure(
+        outcome.status.success(),
+        format!(
+            "ee outcome failed; exit={:?} stdout={} stderr={}",
+            outcome.status.code(),
+            String::from_utf8_lossy(&outcome.stdout),
+            String::from_utf8_lossy(&outcome.stderr),
+        ),
+    )?;
+    let outcome_json: Value = serde_json::from_slice(&outcome.stdout)
+        .map_err(|error| format!("outcome JSON: {error}"))?;
+    let conf_after = outcome_json["data"]["confidenceAfter"]
+        .as_f64()
+        .ok_or_else(|| format!("missing confidenceAfter in {outcome_json}"))?;
+    // With default Jeffreys prior (0.5, 0.5) + harmful_weight 4.5 -> 0.5 / (0.5 + 5.0) = 0.0909,
+    // whereas default 2.5 would yield 0.5 / (0.5 + 3.0) = 0.1429.
+    ensure(
+        conf_after < 0.11,
+        format!(
+            "expected confidenceAfter < 0.11 for harmful_weight=4.5 (vs 0.143 for 2.5), got {conf_after} ({outcome_json})"
+        ),
+    )?;
+    Ok(())
+}

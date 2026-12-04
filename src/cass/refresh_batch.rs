@@ -21,7 +21,7 @@ use super::{
 
 // Bound temporary copies independently of the complete retained transcript.
 // The database writer further splits each batch at its SQL parameter limit.
-const REFRESH_WRITE_BATCH_ROWS: usize = 128;
+pub(super) const REFRESH_WRITE_BATCH_ROWS: usize = 128;
 const REFRESH_PREPARED_HEAP_BYTES: usize = 256 * 1024;
 
 type PreparedRow = (String, CreateEvidenceSpanInput);
@@ -46,6 +46,7 @@ fn record_prepared_batch(rows: &[PreparedRow]) {
 /// Keep its existing INSERT conflict semantics and write redaction audits only
 /// after all spans, inside the caller's session transaction. No batch commits
 /// independently, and the stored evidence boundary still screens every row.
+#[cfg(test)]
 pub(in crate::cass::import) fn insert_initial_spans(
     connection: &DbConnection,
     workspace_id: &str,
@@ -53,19 +54,48 @@ pub(in crate::cass::import) fn insert_initial_spans(
     spans: &[CassViewSpanForImport],
     source_root: Option<&StoreAuthRoot>,
 ) -> Result<EvidenceAdmissionTally, DbError> {
+    insert_initial_spans_with_batch_rows(
+        connection,
+        workspace_id,
+        session,
+        spans,
+        source_root,
+        REFRESH_WRITE_BATCH_ROWS,
+    )
+}
+
+pub(in crate::cass::import) fn insert_initial_spans_with_batch_rows(
+    connection: &DbConnection,
+    workspace_id: &str,
+    session: &StoredSession,
+    spans: &[CassViewSpanForImport],
+    source_root: Option<&StoreAuthRoot>,
+    max_batch_rows: usize,
+) -> Result<EvidenceAdmissionTally, DbError> {
+    let max_batch_rows = max_batch_rows.max(1);
     let rows = spans.iter().map(|span| {
         Ok((
             stable_evidence_id(&session.id, &span.cass_span_id),
             evidence_input_with_source_key(workspace_id, &session.id, span, source_root)?,
         ))
     });
-    let admission = write_prepared_batches(rows, REFRESH_PREPARED_HEAP_BYTES, |rows| {
-        connection.insert_evidence_spans_in_session(rows, session)
-    })?;
-    insert_redaction_audits(connection, workspace_id, &session.id, spans.iter())?;
+    let admission = write_prepared_batches_with_rows(
+        rows,
+        max_batch_rows,
+        REFRESH_PREPARED_HEAP_BYTES,
+        |rows| connection.insert_evidence_spans_in_session(rows, session),
+    )?;
+    insert_redaction_audits_with_batch_rows(
+        connection,
+        workspace_id,
+        &session.id,
+        spans.iter(),
+        max_batch_rows,
+    )?;
     Ok(admission)
 }
 
+#[cfg(test)]
 pub(super) fn insert_additions(
     connection: &DbConnection,
     workspace_id: &str,
@@ -73,9 +103,28 @@ pub(super) fn insert_additions(
     additions: &[&CassViewSpanForImport],
     source_root: Option<&StoreAuthRoot>,
 ) -> Result<(Vec<u32>, EvidenceAdmissionTally), DbError> {
+    insert_additions_with_batch_rows(
+        connection,
+        workspace_id,
+        session,
+        additions,
+        source_root,
+        REFRESH_WRITE_BATCH_ROWS,
+    )
+}
+
+pub(super) fn insert_additions_with_batch_rows(
+    connection: &DbConnection,
+    workspace_id: &str,
+    session: &StoredSession,
+    additions: &[&CassViewSpanForImport],
+    source_root: Option<&StoreAuthRoot>,
+    max_batch_rows: usize,
+) -> Result<(Vec<u32>, EvidenceAdmissionTally), DbError> {
+    let max_batch_rows = max_batch_rows.max(1);
     let mut added_lines = Vec::with_capacity(additions.len());
     let mut admission = EvidenceAdmissionTally::default();
-    for batch in additions.chunks(REFRESH_WRITE_BATCH_ROWS) {
+    for batch in additions.chunks(max_batch_rows) {
         crate::db::sleep_retry_delay_or_cancel(DbOperation::Query, std::time::Duration::ZERO)?;
         let identities = batch
             .iter()
@@ -107,8 +156,9 @@ pub(super) fn insert_additions(
                 evidence_input_with_source_key(workspace_id, &session.id, span, source_root)?,
             ))
         });
-        admission.merge(&write_prepared_batches(
+        admission.merge(&write_prepared_batches_with_rows(
             rows,
+            max_batch_rows,
             REFRESH_PREPARED_HEAP_BYTES,
             |rows| connection.insert_evidence_spans_in_session(rows, session),
         )?);
@@ -116,11 +166,12 @@ pub(super) fn insert_additions(
             added_lines.push(span.end_line);
         }
     }
-    insert_redaction_audits(
+    insert_redaction_audits_with_batch_rows(
         connection,
         workspace_id,
         &session.id,
         additions.iter().copied(),
+        max_batch_rows,
     )?;
     Ok((added_lines, admission))
 }
@@ -129,13 +180,15 @@ pub(super) fn insert_additions(
 /// audit identity and payload, but the global chain tip is read once per group
 /// and the DB writer uses bind-safe multi-row inserts. Only bounded audit
 /// metadata is copied; transcript bodies never enter this buffer or the log.
-fn insert_redaction_audits<'a>(
+fn insert_redaction_audits_with_batch_rows<'a>(
     connection: &DbConnection,
     workspace_id: &str,
     session_id: &str,
     spans: impl IntoIterator<Item = &'a CassViewSpanForImport>,
+    max_batch_rows: usize,
 ) -> Result<(), DbError> {
-    let mut audits = Vec::with_capacity(REFRESH_WRITE_BATCH_ROWS);
+    let max_batch_rows = max_batch_rows.max(1);
+    let mut audits = Vec::with_capacity(max_batch_rows.min(REFRESH_WRITE_BATCH_ROWS));
     for span in spans.into_iter().filter(|span| span.redacted) {
         crate::db::sleep_retry_delay_or_cancel(DbOperation::Execute, std::time::Duration::ZERO)?;
         let evidence_id = stable_evidence_id(session_id, &span.cass_span_id);
@@ -143,26 +196,36 @@ fn insert_redaction_audits<'a>(
             stable_cass_redaction_audit_id(&evidence_id),
             cass_redaction_audit_input(workspace_id, session_id, &evidence_id, span),
         ));
-        if audits.len() == REFRESH_WRITE_BATCH_ROWS {
-            insert_audits(connection, &audits)?;
+        if audits.len() == max_batch_rows {
+            insert_audits_with_batch_rows(connection, &audits, max_batch_rows)?;
             audits.clear();
         }
     }
-    insert_audits(connection, &audits)
+    insert_audits_with_batch_rows(connection, &audits, max_batch_rows)
 }
 
 /// Both new-source redactions and retained-source reconciliation extend the
 /// same ordered chain under the import transaction. Never start another
 /// transaction or publish an independently committed audit prefix.
-pub(super) fn insert_audits(
+pub(super) fn insert_audits_with_batch_rows(
     connection: &DbConnection,
     entries: &[(String, CreateAuditInput)],
+    max_batch_rows: usize,
 ) -> Result<(), DbError> {
-    for chunk in entries.chunks(REFRESH_WRITE_BATCH_ROWS) {
+    let max_batch_rows = max_batch_rows.max(1);
+    for chunk in entries.chunks(max_batch_rows) {
         crate::db::sleep_retry_delay_or_cancel(DbOperation::Execute, std::time::Duration::ZERO)?;
         connection.insert_audit_batch_in_current_transaction(chunk)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn insert_audits(
+    connection: &DbConnection,
+    entries: &[(String, CreateAuditInput)],
+) -> Result<(), DbError> {
+    insert_audits_with_batch_rows(connection, entries, REFRESH_WRITE_BATCH_ROWS)
 }
 
 /// Account all owned string/vector capacity in a prepared input. The fixed
@@ -213,12 +276,23 @@ fn exceeds_heap_limit(retained: usize, additional: usize, limit: usize) -> bool 
 /// to fit a batch. Full and oversized groups flush before preparing the next
 /// row. The first writer error stops iteration and propagates to the refresh
 /// transaction; no group commits independently or bypasses normal screening.
+#[cfg(test)]
 fn write_prepared_batches(
     rows: impl IntoIterator<Item = Result<PreparedRow, DbError>>,
     max_heap_bytes: usize,
+    write: impl FnMut(&[PreparedRow]) -> Result<EvidenceAdmissionTally, DbError>,
+) -> Result<EvidenceAdmissionTally, DbError> {
+    write_prepared_batches_with_rows(rows, REFRESH_WRITE_BATCH_ROWS, max_heap_bytes, write)
+}
+
+fn write_prepared_batches_with_rows(
+    rows: impl IntoIterator<Item = Result<PreparedRow, DbError>>,
+    max_batch_rows: usize,
+    max_heap_bytes: usize,
     mut write: impl FnMut(&[PreparedRow]) -> Result<EvidenceAdmissionTally, DbError>,
 ) -> Result<EvidenceAdmissionTally, DbError> {
-    let mut batch = Vec::with_capacity(REFRESH_WRITE_BATCH_ROWS);
+    let max_batch_rows = max_batch_rows.max(1);
+    let mut batch = Vec::with_capacity(max_batch_rows.min(REFRESH_WRITE_BATCH_ROWS));
     let mut heap_bytes = 0_usize;
     let mut admission = EvidenceAdmissionTally::default();
     for row in rows {
@@ -234,7 +308,7 @@ fn write_prepared_batches(
         }
         heap_bytes = heap_bytes.saturating_add(row_bytes);
         batch.push(row);
-        if batch.len() == REFRESH_WRITE_BATCH_ROWS || heap_bytes >= max_heap_bytes {
+        if batch.len() == max_batch_rows || heap_bytes >= max_heap_bytes {
             #[cfg(test)]
             record_prepared_batch(&batch);
             admission.merge(&write(&batch)?);

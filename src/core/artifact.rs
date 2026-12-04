@@ -20,7 +20,6 @@ use crate::models::{DomainError, ProvenanceUri};
 pub const ARTIFACT_REGISTER_SCHEMA_V1: &str = "ee.artifact.register.v1";
 pub const ARTIFACT_INSPECT_SCHEMA_V1: &str = "ee.artifact.inspect.v1";
 pub const ARTIFACT_LIST_SCHEMA_V1: &str = "ee.artifact.list.v1";
-const DEFAULT_DB_FILE: &str = "ee.db";
 const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 1_048_576;
 const DEFAULT_SNIPPET_CHARS: usize = 2_048;
 const REDACTED_SNIPPET: &str = "[REDACTED]";
@@ -1054,9 +1053,17 @@ fn resolved_database_path(
     database_path: Option<&Path>,
     dry_run: bool,
 ) -> Result<PathBuf, DomainError> {
-    let path = database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join(DEFAULT_DB_FILE));
+    let path = crate::core::config_surface::resolve_workspace_database_path(
+        workspace_path,
+        database_path,
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: format!("Failed to resolve storage.database_path: {error}"),
+        repair: Some(
+            "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                .to_owned(),
+        ),
+    })?;
     if dry_run || path.exists() {
         Ok(path)
     } else {

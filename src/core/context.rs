@@ -2993,10 +2993,13 @@ async fn run_context_pack_attempt(
         ));
     }
 
-    let database_path = options
-        .database_path
-        .clone()
-        .unwrap_or_else(|| options.workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &options.workspace_path,
+        options.database_path.as_deref(),
+    )
+    .map_err(|error| {
+        ContextPackError::Pack(format!("Failed to resolve storage.database_path: {error}"))
+    })?;
     if !database_path.exists() {
         return Err(ContextPackError::WorkspaceStoreMissing(database_path));
     }
@@ -3009,15 +3012,18 @@ async fn run_context_pack_attempt(
     let bead_context = bead_affinity::resolve(options, &mut degraded);
     request.bead_affinity_identity = bead_context.as_ref().map(|bead| bead.identity.clone());
 
-    let index_dir = crate::config::workspace::resolve_store_index_dir(
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
         &options.workspace_path,
-        options.database_path.as_deref(),
+        Some(&database_path),
         options.index_dir.as_deref(),
-    );
+    )
+    .map_err(|error| {
+        ContextPackError::Pack(format!("Failed to resolve storage.index_dir: {error}"))
+    })?;
     let search_options = SearchOptions {
         workspace_path: options.workspace_path.clone(),
         database_path: Some(database_path.clone()),
-        index_dir: options.index_dir.clone(),
+        index_dir: Some(index_dir.clone()),
         query: request.query.clone(),
         limit: request.candidate_pool,
         speed: options.speed,
@@ -9195,11 +9201,17 @@ fn context_pack_l2_index_generation(options: &ContextPackOptions) -> Result<u64,
     // Larger indexes still assemble normally; never hash a truncated prefix.
     const MAX_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_ENTRIES: usize = 4096;
-    let index_dir = crate::config::workspace::resolve_store_index_dir(
+    let resolved_db = crate::core::config_surface::resolve_workspace_database_path(
         &options.workspace_path,
         options.database_path.as_deref(),
+    )
+    .map_err(|error| format!("failed to resolve storage.database_path: {error}"))?;
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
+        &options.workspace_path,
+        Some(&resolved_db),
         options.index_dir.as_deref(),
-    );
+    )
+    .map_err(|error| format!("failed to resolve storage.index_dir: {error}"))?;
     crate::core::index::ensure_index_path_has_no_symlinks(
         &index_dir,
         "fingerprint pack cache index",

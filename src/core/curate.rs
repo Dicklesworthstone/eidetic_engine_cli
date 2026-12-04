@@ -7096,11 +7096,18 @@ fn reconcile_curation_index_job(
         }
     }
 
-    let index_dir = crate::config::workspace::resolve_store_index_dir(
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
         workspace_path,
         Some(Path::new(connection.path())),
         None,
-    );
+    )
+    .unwrap_or_else(|_| {
+        crate::config::workspace::resolve_store_index_dir(
+            workspace_path,
+            Some(Path::new(connection.path())),
+            None,
+        )
+    });
     // Attempt this candidate's durable publication once. The workspace drain
     // re-arms failed peer jobs between cycles, which can loop indefinitely on
     // a persistent failure when curation has no enclosing command deadline.

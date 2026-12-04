@@ -33,7 +33,6 @@ use super::path::{PathExpander, PathExpansionError};
 
 pub const STORAGE_DATABASE_PATH_KEY: &str = "storage.database_path";
 pub const STORAGE_INDEX_DIR_KEY: &str = "storage.index_dir";
-pub const STORAGE_JSONL_EXPORT_KEY: &str = "storage.jsonl_export";
 pub const STORAGE_READ_POOL_SIZE_KEY: &str = "storage.read_pool.size";
 pub const STORAGE_READ_POOL_IDLE_TIMEOUT_SECONDS_KEY: &str =
     "storage.read_pool.idle_timeout_seconds";
@@ -41,7 +40,6 @@ pub const STORAGE_READ_POOL_MAX_PIN_DURATION_SECONDS_KEY: &str =
     "storage.read_pool.max_pin_duration_seconds";
 pub const STORAGE_READ_POOL_ACQUIRE_TIMEOUT_MS_KEY: &str = "storage.read_pool.acquire_timeout_ms";
 pub const STORAGE_READ_POOL_PIN_SNAPSHOT_KEY: &str = "storage.read_pool.pin_snapshot";
-pub const RUNTIME_DAEMON_KEY: &str = "runtime.daemon";
 pub const RUNTIME_JOB_BUDGET_MS_KEY: &str = "runtime.job_budget_ms";
 pub const RUNTIME_EXPLANATION_BUDGET_MS_KEY: &str = "runtime.explanation_budget_ms";
 pub const RUNTIME_IMPORT_BATCH_SIZE_KEY: &str = "runtime.import_batch_size";
@@ -138,7 +136,6 @@ pub const GRAPH_FEATURE_LOAD_BEARING_ENABLED_KEY: &str = "graph.feature.load_bea
 pub const GRAPH_FEATURE_HITS_PROFILES_ENABLED_KEY: &str = "graph.feature.hits_profiles.enabled";
 pub const CURATION_DUPLICATE_SIMILARITY_KEY: &str = "curation.duplicate_similarity";
 pub const CURATION_HARMFUL_WEIGHT_KEY: &str = "curation.harmful_weight";
-pub const CURATION_DECAY_HALF_LIFE_DAYS_KEY: &str = "curation.decay_half_life_days";
 pub const CURATION_SPECIFICITY_MIN_KEY: &str = "curation.specificity_min";
 pub const JOURNAL_ENABLED_KEY: &str = "journal.enabled";
 pub const JOURNAL_RETENTION_DAYS_KEY: &str = "journal.retention_days";
@@ -180,7 +177,6 @@ pub const POLICY_OUTPUT_REDACTION_ENABLED_KEY: &str = "policy.output_redaction.e
 pub const PRIVACY_REDACT_SECRETS_KEY: &str = "privacy.redact_secrets";
 pub const PRIVACY_REDACTION_CLASSES_KEY: &str = "privacy.redaction_classes";
 pub const PRIVACY_PRIMER_KEYWORD_GATE_KEY: &str = "privacy.primer_keyword_gate";
-pub const TRUST_DEFAULT_CLASS_KEY: &str = "trust.default_class";
 pub const TRUST_PROMPT_INJECTION_GUARD_KEY: &str = "trust.prompt_injection_guard";
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -263,13 +259,6 @@ impl MergedConfig {
                 self.source(STORAGE_INDEX_DIR_KEY),
             ));
         }
-        if let Some(export) = self.values.storage.jsonl_export {
-            entries.push(ConfigShowEntry::new(
-                STORAGE_JSONL_EXPORT_KEY,
-                export.to_string(),
-                self.source(STORAGE_JSONL_EXPORT_KEY),
-            ));
-        }
         if let Some(size) = self.values.storage.read_pool.size {
             entries.push(ConfigShowEntry::new(
                 STORAGE_READ_POOL_SIZE_KEY,
@@ -307,13 +296,6 @@ impl MergedConfig {
         }
 
         // Runtime section
-        if let Some(daemon) = self.values.runtime.daemon {
-            entries.push(ConfigShowEntry::new(
-                RUNTIME_DAEMON_KEY,
-                daemon.to_string(),
-                self.source(RUNTIME_DAEMON_KEY),
-            ));
-        }
         if let Some(budget) = self.values.runtime.job_budget_ms {
             entries.push(ConfigShowEntry::new(
                 RUNTIME_JOB_BUDGET_MS_KEY,
@@ -870,13 +852,6 @@ impl MergedConfig {
                 self.source(CURATION_HARMFUL_WEIGHT_KEY),
             ));
         }
-        if let Some(days) = self.values.curation.decay_half_life_days {
-            entries.push(ConfigShowEntry::new(
-                CURATION_DECAY_HALF_LIFE_DAYS_KEY,
-                days.to_string(),
-                self.source(CURATION_DECAY_HALF_LIFE_DAYS_KEY),
-            ));
-        }
         if let Some(threshold) = self.values.curation.specificity_min {
             entries.push(ConfigShowEntry::new(
                 CURATION_SPECIFICITY_MIN_KEY,
@@ -1128,13 +1103,6 @@ impl MergedConfig {
         }
 
         // Trust section
-        if let Some(ref class) = self.values.trust.default_class {
-            entries.push(ConfigShowEntry::new(
-                TRUST_DEFAULT_CLASS_KEY,
-                class.clone(),
-                self.source(TRUST_DEFAULT_CLASS_KEY),
-            ));
-        }
         if let Some(guard) = self.values.trust.prompt_injection_guard {
             entries.push(ConfigShowEntry::new(
                 TRUST_PROMPT_INJECTION_GUARD_KEY,
@@ -1212,7 +1180,6 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
         storage: StorageConfig {
             database_path: user_data_root.as_ref().map(|root| root.join("ee.db")),
             index_dir: user_data_root.as_ref().map(|root| root.join("indexes")),
-            jsonl_export: Some(false),
             read_pool: ReadPoolConfig {
                 size: Some(1),
                 idle_timeout_seconds: Some(30),
@@ -1222,7 +1189,6 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
             },
         },
         runtime: RuntimeConfig {
-            daemon: Some(false),
             job_budget_ms: Some(5000),
             explanation_budget_ms: None,
             import_batch_size: Some(200),
@@ -1367,7 +1333,6 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
         curation: CurationConfig {
             duplicate_similarity: Some(0.92),
             harmful_weight: Some(2.5),
-            decay_half_life_days: Some(60),
             specificity_min: Some(0.45),
         },
         journal: JournalConfig {
@@ -1441,7 +1406,6 @@ pub fn built_in_config(expander: &PathExpander) -> ConfigFile {
             primer_keyword_gate: Some(PrimerKeywordGate::Keyword),
         },
         trust: TrustConfig {
-            default_class: Some("agent_assertion".to_string()),
             prompt_injection_guard: Some(true),
         },
         memory: MemoryConfig {
@@ -1470,7 +1434,6 @@ pub fn config_from_env(
         storage: StorageConfig {
             database_path: optional_env_path(env, EnvVar::DatabasePath.name(), expander)?,
             index_dir: optional_env_path(env, EnvVar::IndexDir.name(), expander)?,
-            jsonl_export: None,
             read_pool: ReadPoolConfig {
                 size: optional_env_u64(env, EnvVar::ReadPoolSize.name())?,
                 idle_timeout_seconds: optional_env_u64(
@@ -1706,15 +1669,6 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
                 &layers.user.storage.index_dir,
                 &layers.defaults.storage.index_dir,
             ),
-            jsonl_export: pick_field(
-                &mut sources,
-                STORAGE_JSONL_EXPORT_KEY,
-                &layers.cli.storage.jsonl_export,
-                &layers.environment.storage.jsonl_export,
-                &layers.project.storage.jsonl_export,
-                &layers.user.storage.jsonl_export,
-                &layers.defaults.storage.jsonl_export,
-            ),
             read_pool: ReadPoolConfig {
                 size: pick_field(
                     &mut sources,
@@ -1768,15 +1722,6 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
             },
         },
         runtime: RuntimeConfig {
-            daemon: pick_field(
-                &mut sources,
-                RUNTIME_DAEMON_KEY,
-                &layers.cli.runtime.daemon,
-                &layers.environment.runtime.daemon,
-                &layers.project.runtime.daemon,
-                &layers.user.runtime.daemon,
-                &layers.defaults.runtime.daemon,
-            ),
             job_budget_ms: pick_field(
                 &mut sources,
                 RUNTIME_JOB_BUDGET_MS_KEY,
@@ -2650,15 +2595,6 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
                 &layers.user.curation.harmful_weight,
                 &layers.defaults.curation.harmful_weight,
             ),
-            decay_half_life_days: pick_field(
-                &mut sources,
-                CURATION_DECAY_HALF_LIFE_DAYS_KEY,
-                &layers.cli.curation.decay_half_life_days,
-                &layers.environment.curation.decay_half_life_days,
-                &layers.project.curation.decay_half_life_days,
-                &layers.user.curation.decay_half_life_days,
-                &layers.defaults.curation.decay_half_life_days,
-            ),
             specificity_min: pick_field(
                 &mut sources,
                 CURATION_SPECIFICITY_MIN_KEY,
@@ -2957,15 +2893,6 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
             ),
         },
         trust: TrustConfig {
-            default_class: pick_field(
-                &mut sources,
-                TRUST_DEFAULT_CLASS_KEY,
-                &layers.cli.trust.default_class,
-                &layers.environment.trust.default_class,
-                &layers.project.trust.default_class,
-                &layers.user.trust.default_class,
-                &layers.defaults.trust.default_class,
-            ),
             prompt_injection_guard: pick_field(
                 &mut sources,
                 TRUST_PROMPT_INJECTION_GUARD_KEY,
@@ -3538,9 +3465,9 @@ mod tests {
             "procedural rule half-life",
         )?;
         ensure_equal(
-            &defaults.trust.default_class.as_deref(),
-            &Some("agent_assertion"),
-            "trust default class",
+            &defaults.trust.prompt_injection_guard,
+            &Some(true),
+            "trust prompt injection guard",
         )
     }
 

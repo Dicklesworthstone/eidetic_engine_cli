@@ -2442,13 +2442,16 @@ pub fn close_experiment(options: &LearnCloseOptions) -> Result<LearnCloseReport,
 }
 
 fn learning_database_path(database_path: Option<&Path>, workspace: &Path) -> PathBuf {
-    database_path.map(Path::to_path_buf).unwrap_or_else(|| {
-        workspace
-            .canonicalize()
-            .unwrap_or_else(|_| normalize_workspace_path(workspace))
-            .join(".ee")
-            .join("ee.db")
-    })
+    crate::core::config_surface::resolve_workspace_database_path(workspace, database_path)
+        .unwrap_or_else(|_| {
+            database_path.map(Path::to_path_buf).unwrap_or_else(|| {
+                workspace
+                    .canonicalize()
+                    .unwrap_or_else(|_| normalize_workspace_path(workspace))
+                    .join(".ee")
+                    .join("ee.db")
+            })
+        })
 }
 
 fn ensure_learning_workspace(

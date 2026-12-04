@@ -1402,7 +1402,8 @@ pub fn probe_toon_output_capability() -> CapabilityStatus {
 }
 
 fn workspace_database_path(workspace_path: &Path) -> PathBuf {
-    workspace_path.join(".ee").join("ee.db")
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+        .unwrap_or_else(|_| workspace_path.join(".ee").join("ee.db"))
 }
 
 /// Whether `cass` is usable from this workspace.
@@ -1615,7 +1616,7 @@ impl ReadPoolStatusReport {
         let Some(workspace_path) = workspace_path else {
             return Self::gather();
         };
-        let database = DatabaseConfig::file(workspace_path.join(".ee").join("ee.db"));
+        let database = DatabaseConfig::file(workspace_database_path(workspace_path));
         let Some(stats) = process_read_pool_stats_for_database(&database) else {
             return Self::gather();
         };
@@ -1686,7 +1687,7 @@ impl WalStatusReport {
                 ..Self::default()
             };
         };
-        let database_path = workspace_path.join(".ee").join("ee.db");
+        let database_path = workspace_database_path(workspace_path);
         if !database_path.exists() {
             return Self {
                 checkpoint_threshold_bytes: threshold,
@@ -3446,7 +3447,7 @@ fn gather_mesh_storage_status_with_connection(
     connection: Option<&DbConnection>,
 ) -> Option<MeshStorageStatusReport> {
     let workspace_path = workspace_path?;
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = workspace_database_path(workspace_path);
     if !database_path.exists() {
         return None;
     }
@@ -3491,7 +3492,7 @@ fn gather_pack_budget_buckets_with_connection(
     let Some(workspace_path) = workspace_path else {
         return PackBudgetBucketReport::default();
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = workspace_database_path(workspace_path);
     if !database_path.exists() {
         return PackBudgetBucketReport::default();
     }
@@ -3603,7 +3604,7 @@ pub fn gather_rch_verify_ledger_status_with_connection(
     let Some(workspace_path) = workspace_path else {
         return RchVerifyLedgerStatusReport::not_inspected();
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = workspace_database_path(workspace_path);
     if !database_path.exists() {
         return RchVerifyLedgerStatusReport::not_initialized();
     }
@@ -4915,7 +4916,7 @@ fn gather_status_skyline(
         let connection = if let Some(connection) = connection {
             connection
         } else {
-            let database_path = workspace_path.join(".ee").join("ee.db");
+            let database_path = workspace_database_path(workspace_path);
             if !database_path.exists() {
                 return None;
             }
@@ -5354,7 +5355,7 @@ fn gather_graph_algorithm_result_cache_with_connection(
     let Some(workspace_path) = workspace_path else {
         return GraphAlgorithmResultCacheReport::not_inspected();
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = workspace_database_path(workspace_path);
     let owned_connection;
     let connection = if let Some(connection) = connection {
         connection
@@ -5435,7 +5436,7 @@ fn gather_graph_snapshot_artifact_with_connection(
         );
     };
 
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = workspace_database_path(workspace_path);
     if !database_path.exists() {
         return graph_snapshot_artifact_report(
             DerivedAssetStatus::Unavailable,
@@ -5716,7 +5717,7 @@ fn gather_memory_health_with_connection(
         );
     };
 
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = workspace_database_path(workspace_path);
     if !database_path.exists() {
         return (
             MemoryHealthReport::gather(),
@@ -5974,7 +5975,7 @@ fn gather_curation_health_with_connection(
     let Some(workspace_path) = workspace_path else {
         return (CurationHealthReport::not_inspected(), Vec::new());
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = workspace_database_path(workspace_path);
     if !database_path.exists() {
         return (
             CurationHealthReport::unavailable(),
@@ -6051,7 +6052,7 @@ fn gather_feedback_health_with_connection(
     let Some(workspace_path) = workspace_path else {
         return (FeedbackHealthReport::not_inspected(), Vec::new());
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = workspace_database_path(workspace_path);
     if !database_path.exists() {
         return (
             FeedbackHealthReport::unavailable(),

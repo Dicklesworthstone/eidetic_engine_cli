@@ -1045,7 +1045,17 @@ pub fn import_cass_sessions(
         ));
     }
 
-    let database_path = database_path(options);
+    let database_path = resolve_database_path(options).map_err(|error| CassImportError::Io {
+        path: workspace_path.clone(),
+        message: format!("Failed to resolve storage.database_path: {error}"),
+    })?;
+    let import_batch_rows =
+        crate::core::config_surface::resolve_runtime_import_batch_size_override(&workspace_path)
+            .map_err(|error| CassImportError::Io {
+                path: workspace_path.clone(),
+                message: format!("Failed to resolve runtime.import_batch_size: {error}"),
+            })?
+            .unwrap_or(refresh::REFRESH_WRITE_BATCH_ROWS);
     ensure_database_parent(&database_path)?;
     let connection = DbConnection::open(DatabaseConfig::file(database_path.clone()))?;
     connection.migrate()?;
@@ -1115,19 +1125,21 @@ pub fn import_cass_sessions(
                 &session,
                 &spans,
                 source_root,
+                import_batch_rows,
             )? {
                 SessionImportPersistResult::Skipped { session_id } => {
                     // A known session may have grown, or its first import may
                     // have omitted evidence. Revisit only when the caller has
                     // explicitly requested spans and obtained a complete view.
                     let refreshed = if options.include_spans {
-                        match refresh::refresh_session_with_source_key(
+                        match refresh::refresh_session_with_source_key_and_batch_rows(
                             &connection,
                             &workspace_id,
                             &session_id,
                             &session,
                             &spans,
                             source_root,
+                            import_batch_rows,
                         ) {
                             Ok(report) => Some(report),
                             Err(error) => {
@@ -1352,6 +1364,7 @@ fn persist_session_import_with_source_key(
     session: &CassSessionInfo,
     spans: &[CassViewSpanForImport],
     source_root: Option<&StoreAuthRoot>,
+    max_batch_rows: usize,
 ) -> Result<SessionImportPersistResult, DbError> {
     let session_id = stable_session_id(workspace_id, &session.source_path);
     let index_job_id = stable_search_index_job_id(workspace_id, &session_id);
@@ -1378,12 +1391,13 @@ fn persist_session_import_with_source_key(
         // another session-sized copy (then another in the DB writer) defeats
         // the streaming capture's memory bound. Initial and growing imports
         // share bounded preparation inside this one session transaction.
-        let admission = refresh::insert_initial_spans(
+        let admission = refresh::insert_initial_spans_with_batch_rows(
             connection,
             workspace_id,
             &stored_session,
             spans,
             source_root,
+            max_batch_rows,
         )?;
         connection.insert_search_index_job(
             &index_job_id,
@@ -3003,13 +3017,26 @@ fn push_missing_metadata(fields: &mut Vec<String>, field: &'static str) {
     }
 }
 
+/// Resolve the store an import writes with full precedence
+/// (`--database` > `EE_DATABASE_PATH` > `[storage].database_path` > `<workspace>/.ee/ee.db`).
+pub(crate) fn resolve_database_path(
+    options: &CassImportOptions,
+) -> Result<PathBuf, crate::core::config_surface::ConfigSurfaceError> {
+    crate::core::config_surface::resolve_workspace_database_path(
+        &options.workspace_path,
+        options.database_path.as_deref(),
+    )
+}
+
 /// The store an import writes; the CLI preflights this exact path (bd-hin8m).
 pub(crate) fn database_path(options: &CassImportOptions) -> PathBuf {
-    options.database_path.clone().unwrap_or_else(|| {
-        options
-            .workspace_path
-            .join(crate::config::WORKSPACE_MARKER)
-            .join(DEFAULT_DB_FILE)
+    resolve_database_path(options).unwrap_or_else(|_| {
+        options.database_path.clone().unwrap_or_else(|| {
+            options
+                .workspace_path
+                .join(crate::config::WORKSPACE_MARKER)
+                .join(DEFAULT_DB_FILE)
+        })
     })
 }
 

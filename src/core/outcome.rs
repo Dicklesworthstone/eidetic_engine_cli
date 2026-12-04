@@ -33,8 +33,8 @@ use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::core::bayes::{
-    BetaPosterior, DEFAULT_HARMFUL_WEIGHT, FeedbackSignal, TrustClassTransition,
-    TrustClassTransitionDirection, trust_class_transition,
+    BetaPosterior, FeedbackSignal, TrustClassTransition, TrustClassTransitionDirection,
+    trust_class_transition,
 };
 use crate::core::sprt::{
     SPRT_ALPHA, SPRT_BETA, SprtDecision, SprtEvaluation, SprtObservation, evaluate_sprt,
@@ -931,7 +931,18 @@ pub fn record_outcome(
     options: &OutcomeRecordOptions<'_>,
 ) -> Result<OutcomeRecordReport, DomainError> {
     let mut id_source = OutcomeIdSource::Ambient;
-    record_outcome_inner(options, &mut id_source, false)
+    record_outcome_inner(options, None, &mut id_source, false)
+}
+
+/// Record observed feedback using `workspace_path` to resolve workspace-scoped
+/// configuration (such as `curation.harmful_weight`) even when `database_path`
+/// has been redirected outside `<workspace>/.ee/ee.db`.
+pub fn record_outcome_in_workspace(
+    options: &OutcomeRecordOptions<'_>,
+    workspace_path: &Path,
+) -> Result<OutcomeRecordReport, DomainError> {
+    let mut id_source = OutcomeIdSource::Ambient;
+    record_outcome_inner(options, Some(workspace_path), &mut id_source, false)
 }
 
 /// Commit an experiment's accepted feedback and mandatory learning observation
@@ -939,7 +950,7 @@ pub fn record_outcome(
 pub(crate) fn record_learning_outcome(
     options: &OutcomeRecordOptions<'_>,
 ) -> Result<OutcomeRecordReport, DomainError> {
-    record_outcome_inner(options, &mut OutcomeIdSource::Ambient, true)
+    record_outcome_inner(options, None, &mut OutcomeIdSource::Ambient, true)
 }
 
 pub fn record_outcome_seeded(
@@ -947,7 +958,7 @@ pub fn record_outcome_seeded(
     determinism: &mut Deterministic<Seed>,
 ) -> Result<OutcomeRecordReport, DomainError> {
     let mut id_source = OutcomeIdSource::Seeded(determinism);
-    record_outcome_inner(options, &mut id_source, false)
+    record_outcome_inner(options, None, &mut id_source, false)
 }
 
 enum OutcomeIdSource<'a> {
@@ -1005,6 +1016,36 @@ impl OutcomeIdSource<'_> {
     }
 }
 
+fn outcome_config_workspace_path(database_path: &Path) -> &Path {
+    if let Some(parent) = database_path.parent() {
+        if parent.join(".ee").join("config.toml").is_file() {
+            return parent;
+        }
+        for ancestor in parent.ancestors() {
+            if ancestor
+                .file_name()
+                .is_some_and(|name| name == crate::config::WORKSPACE_MARKER)
+                && let Some(workspace) = ancestor.parent()
+            {
+                return workspace;
+            }
+        }
+    }
+    outcome_write_intake_workspace_path(database_path)
+}
+
+fn resolve_outcome_harmful_weight(workspace_path: &Path) -> Result<f64, DomainError> {
+    crate::core::config_surface::resolve_curation_harmful_weight(workspace_path).map_err(|error| {
+        DomainError::Configuration {
+            message: format!("Failed to resolve curation.harmful_weight: {error}"),
+            repair: Some(
+                "Set `curation.harmful_weight` to a finite number in 1.0..=10.0 in `.ee/config.toml`."
+                    .to_owned(),
+            ),
+        }
+    })
+}
+
 fn outcome_write_intake_workspace_path(database_path: &Path) -> &Path {
     database_path
         .parent()
@@ -1014,6 +1055,7 @@ fn outcome_write_intake_workspace_path(database_path: &Path) -> &Path {
 
 fn record_outcome_inner(
     options: &OutcomeRecordOptions<'_>,
+    config_workspace: Option<&Path>,
     id_source: &mut OutcomeIdSource<'_>,
     require_learning_observation: bool,
 ) -> Result<OutcomeRecordReport, DomainError> {
@@ -1457,6 +1499,10 @@ fn record_outcome_inner(
             decision,
             audit_id: id_source.next_audit_id(),
         });
+        let harmful_weight = resolve_outcome_harmful_weight(
+            config_workspace
+                .unwrap_or_else(|| outcome_config_workspace_path(options.database_path)),
+        )?;
         let (audit_id, confidence) = crate::core::write_owner::run_one_shot_write_intake(
             outcome_write_intake_workspace_path(options.database_path),
             &write_operation,
@@ -1478,6 +1524,7 @@ fn record_outcome_inner(
                             &event_id,
                             options.actor.as_deref(),
                             explicit_human_promotion,
+                            harmful_weight,
                             id_source,
                         )?;
                         apply_procedure_outcome_in_txn(
@@ -1788,6 +1835,7 @@ fn apply_memory_outcome_in_txn(
     event_id: &str,
     actor: Option<&str>,
     explicit_human_promotion: bool,
+    harmful_weight: f64,
     id_source: &mut OutcomeIdSource<'_>,
 ) -> crate::db::Result<Option<(f32, f32)>> {
     if feedback.target_type != "memory" {
@@ -1827,10 +1875,7 @@ fn apply_memory_outcome_in_txn(
     } else {
         match FeedbackSignal::from_signal_str(&feedback.signal) {
             FeedbackSignal::Helpful => (prior.update_helpful(), 1.0_f64),
-            FeedbackSignal::Harmful => (
-                prior.update_harmful(DEFAULT_HARMFUL_WEIGHT),
-                DEFAULT_HARMFUL_WEIGHT,
-            ),
+            FeedbackSignal::Harmful => (prior.update_harmful(harmful_weight), harmful_weight),
             FeedbackSignal::Neutral => (prior, 0.0),
         }
     };
@@ -1843,7 +1888,7 @@ fn apply_memory_outcome_in_txn(
             prior_beta = prior.beta(),
             posterior_alpha = posterior.alpha(),
             posterior_beta = posterior.beta(),
-            harmful_weight = DEFAULT_HARMFUL_WEIGHT,
+            harmful_weight,
             applied_weight,
             "applying Bayesian posterior outcome update"
         );
@@ -2890,12 +2935,14 @@ pub fn review_feedback_quarantine(
     }
 
     let (event_id, feedback_input) = quarantined_feedback_event(&row, None)?;
+    let harmful_weight = resolve_outcome_harmful_weight(&prepared.workspace_path)?;
     let summary = release_feedback_quarantine_audited(
         &connection,
         &row,
         &event_id,
         &feedback_input,
         options.actor,
+        harmful_weight,
     )?;
     let mut report = outcome_quarantine_review_report(&prepared, &quarantine_id, summary);
     complete_released_feedback_proposal(&connection, &row, options.actor, &mut report);
@@ -3257,9 +3304,17 @@ fn prepare_quarantine_workspace(
     database_path: Option<&Path>,
 ) -> Result<PreparedQuarantineWorkspace, DomainError> {
     let workspace_path = resolve_workspace_path(workspace_path)?;
-    let database_path = database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &workspace_path,
+        database_path,
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: format!("Failed to resolve storage.database_path: {error}"),
+        repair: Some(
+            "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                .to_owned(),
+        ),
+    })?;
     Ok(PreparedQuarantineWorkspace {
         workspace_id: super::curate::stable_workspace_id(&workspace_path),
         workspace_path,
@@ -3624,6 +3679,7 @@ fn release_feedback_quarantine_audited(
     event_id: &str,
     feedback_input: &CreateFeedbackEventInput,
     actor: Option<&str>,
+    harmful_weight: f64,
 ) -> Result<QuarantineReviewSummary<'static>, DomainError> {
     let audit_id = generate_audit_id();
     let details = feedback_quarantine_review_audit_details(row, "released", Some(event_id));
@@ -3654,6 +3710,7 @@ fn release_feedback_quarantine_audited(
                 event_id,
                 actor,
                 false,
+                harmful_weight,
                 &mut OutcomeIdSource::Ambient,
             )?;
             apply_procedure_outcome_in_txn(connection, feedback_input, event_id, actor)?;
@@ -12244,6 +12301,7 @@ mod tests {
                     event_id,
                     &feedback_input,
                     Some("stale-reviewer"),
+                    crate::core::bayes::DEFAULT_HARMFUL_WEIGHT,
                 )
             }
             .map_err(|error| error.message())?;

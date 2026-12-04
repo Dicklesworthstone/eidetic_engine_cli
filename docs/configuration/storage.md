@@ -6,7 +6,6 @@ Storage settings live under `[storage]` in `.ee/config.toml`.
 [storage]
 database_path = "~/.local/share/ee/ee.db"
 index_dir = "~/.local/share/ee/indexes"
-jsonl_export = false
 
 [storage.read_pool]
 size = 1
@@ -16,11 +15,12 @@ acquire_timeout_ms = 5000
 pin_snapshot = true
 ```
 
-`database_path`, `index_dir` and `jsonl_export` are parsed but not yet read.
-Workspace commands open `<workspace>/.ee/ee.db` (or `--database`) as the
-FrankenSQLite source of truth and keep derived search assets, which can be
-rebuilt from storage, under `.ee/index`. Nothing writes a JSONL export on its
-own; run `ee export` for one.
+`database_path` and `index_dir` are active overrides with precedence
+`--database`/`--index-dir` > `EE_DATABASE_PATH`/`EE_INDEX_DIR` >
+`.ee/config.toml` > user config > `<workspace>/.ee/{ee.db,index}`. The built-in
+defaults preserve per-workspace isolation; any explicit override is enforced
+against `EE_FS_BOUNDARY`. The former `storage.jsonl_export` key has been retired
+and is rejected with migration guidance to run `ee export` or `ee backup create`.
 
 `[storage.read_pool]` controls read-side connection reuse for read-heavy
 surfaces. The default `size = 1` preserves the single-connection behavior until

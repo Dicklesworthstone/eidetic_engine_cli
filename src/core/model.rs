@@ -71,6 +71,7 @@ fn db_error_to_domain(error: DbError, context: &str, repair: Option<String>) -> 
 
 pub use crate::models::{MODEL_LIST_SCHEMA_V1, MODEL_STATUS_SCHEMA_V2};
 
+#[cfg(test)]
 const DEFAULT_DB_FILE: &str = "ee.db";
 const RERANK_MODEL_MANIFEST_JSON: &str = include_str!("../data/rerank_model_manifest.json");
 const DEFAULT_RERANK_MODEL_ALIAS: &str = "rerank-default";
@@ -2557,9 +2558,17 @@ fn resolved_database_path(
     workspace_path: &Path,
     database_path: Option<&Path>,
 ) -> Result<PathBuf, DomainError> {
-    let path = database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join(DEFAULT_DB_FILE));
+    let path = crate::core::config_surface::resolve_workspace_database_path(
+        workspace_path,
+        database_path,
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: format!("Failed to resolve storage.database_path: {error}"),
+        repair: Some(
+            "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                .to_owned(),
+        ),
+    })?;
 
     ensure_no_model_database_symlink_components(&path)?;
     match fs::symlink_metadata(&path) {
@@ -2732,9 +2741,17 @@ fn build_model_lifecycle_report_for_workspace_with_selection(
 ) -> Result<ModelLifecycleReport, DomainError> {
     let workspace_path = resolve_workspace_path(workspace_path)?;
     let database_path = if connection.is_some() {
-        let path = database_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| workspace_path.join(".ee").join(DEFAULT_DB_FILE));
+        let path = crate::core::config_surface::resolve_workspace_database_path(
+            &workspace_path,
+            database_path,
+        )
+        .map_err(|error| DomainError::Configuration {
+            message: format!("Failed to resolve storage.database_path: {error}"),
+            repair: Some(
+                "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                    .to_owned(),
+            ),
+        })?;
         ensure_no_model_database_symlink_components(&path)?;
         path
     } else {
@@ -2874,11 +2891,18 @@ fn build_model_status_report_with_posture(
         fetch_command: format!("ee model fetch {DEFAULT_RERANK_MODEL_ALIAS}"),
     };
 
-    let index_dir = crate::config::workspace::resolve_store_index_dir(
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
         &workspace_path,
         Some(&database_path),
         None,
-    );
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: format!("Failed to resolve storage.index_dir: {error}"),
+        repair: Some(
+            "Check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
+                .to_owned(),
+        ),
+    })?;
     let (embedding_posture, cached_default_model_available) =
         observe_posture(&connection, &workspace_id, &index_dir).map_err(|error| {
             db_error_to_domain(

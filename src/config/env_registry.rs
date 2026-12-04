@@ -697,12 +697,10 @@ impl EnvVar {
             Self::DaemonWarm => {
                 "Set to `off` to stop a workspace-bound `ee daemon` from warming its search stack at startup."
             }
-            // Not "Override the ... path": the key it sets is unread, and `ee capabilities` lists
-            // this text as what the variable controls (bd-env-store-override-advertised-not-read-p6iqy).
             // TOON quotes a string holding a comma, colon, quote, backslash, bracket or brace
             // (tru is_safe_unquoted), which would change the capabilities golden's shape.
             Self::DatabasePath => {
-                "Set `storage.database_path` in config. Workspace commands do not read that key yet; they open `--database` or the workspace `.ee/ee.db`. `ee insights` reads this variable directly."
+                "Override the default workspace SQLite database path when --database is omitted."
             }
             Self::DemoEvidenceRoot => "Override the demo evidence storage root.",
             Self::DiagForceCapabilityGap => {
@@ -806,9 +804,9 @@ impl EnvVar {
             }
             Self::HarmfulPerSourcePerHour => "Override the harmful feedback rate limit per source.",
             Self::HookMode => "Use hook-oriented machine output defaults.",
-            // Same as DatabasePath: `storage.index_dir` is only displayed by `ee config show`.
+            // TOON-safe unquoted description matching `capabilities_toon.golden`.
             Self::IndexDir => {
-                "Set `storage.index_dir` in config. No command reads that key yet; pass `--index-dir` to choose the search index directory."
+                "Override the default workspace search index directory when --index-dir is omitted."
             }
             Self::IndexPublishLockRetryAttempts => {
                 "Override index publish advisory-lock retry attempts."

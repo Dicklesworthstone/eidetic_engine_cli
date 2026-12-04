@@ -375,9 +375,17 @@ fn decide_scope(
 ) -> Result<DecideScope, DomainError> {
     let workspace_path = resolve_workspace_path(workspace_path, dry_run)?;
     let workspace_id = stable_workspace_id(&workspace_path);
-    let database_path = database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &workspace_path,
+        database_path,
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: format!("Failed to resolve storage.database_path: {error}"),
+        repair: Some(
+            "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                .to_owned(),
+        ),
+    })?;
     Ok(DecideScope {
         workspace_path,
         workspace_id,

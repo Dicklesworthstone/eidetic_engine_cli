@@ -2056,17 +2056,17 @@ Full annotated example:
 # ~/.config/ee/config.toml
 
 [storage]
-# Parsed but not yet read: workspace commands open <workspace>/.ee/ee.db (or
-# --database) and the index under .ee/index; nothing writes memory.jsonl itself.
+# Precedence: `--database`/`--index-dir` > `EE_DATABASE_PATH`/`EE_INDEX_DIR` > `.ee/config.toml` >
+# user config > `<workspace>/.ee/{ee.db,index}` (all explicit overrides enforce `EE_FS_BOUNDARY`).
+# Retired key `jsonl_export` is rejected; use `ee export` / `ee backup create`.
 database_path = "~/.local/share/ee/ee.db"
 index_dir     = "~/.local/share/ee/indexes"
-jsonl_export  = false
 
 [runtime]
-daemon            = false            # parsed, not read yet: start one with `ee daemon`
-job_budget_ms     = 5000             # parsed, not read yet
-import_batch_size = 200              # parsed, not read yet
+job_budget_ms     = 5000             # cooperative wall-clock budget for bounded maintenance jobs (1..=86400000 ms)
+import_batch_size = 200              # row chunk size for JSONL and CASS imports (1..=10000)
 explanation_budget_ms = 0            # optional why / Pack DNA work; 0 disables
+# Retired key `runtime.daemon` is rejected; start a daemon explicitly with `ee daemon start`.
 
 [cass]
 enabled = true
@@ -2101,7 +2101,7 @@ query_miss_retention_days = 30        # retained hash-only miss demand for `ee l
 
 [pack]
 default_profile  = "balanced"
-default_format   = "markdown"         # parsed but not yet read; pass --format
+default_format   = "markdown"         # default `ee pack` format when --format/--json/--robot/EE_FORMAT is omitted
 default_max_tokens = 4000
 adaptive_budget  = false
 mmr_lambda       = 0.75
@@ -2114,8 +2114,8 @@ memory_tier_admission = false
 
 [curation]
 duplicate_similarity = 0.92
-harmful_weight       = 2.5            # parsed, not read yet: harmful feedback weighs a fixed 2.5
-decay_half_life_days = 60             # parsed, not read yet
+harmful_weight       = 2.5            # Bayesian harmful-outcome weight (1.0..=10.0; default 2.5)
+# Retired key `curation.decay_half_life_days` is rejected; configure `[learn.decay].*` instead.
 
 [journal]
 enabled = true
@@ -2154,7 +2154,7 @@ primer_keyword_gate = "keyword"       # keyword | value_only — which matches w
                                       # matches are listed in `keywordGateAdmitted`.
 
 [trust]
-default_class = "agent_assertion"     # parsed, not read yet: manual remember is human_explicit (ADR 0009)
+# Retired key `trust.default_class` is rejected; trust classes follow ADR 0009 provenance rules.
 prompt_injection_guard = true
 
 [graph.memory]
@@ -2183,8 +2183,8 @@ Environment variable overrides:
 
 | Variable | Equivalent |
 |---|---|
-| `EE_DATABASE_PATH` | `[storage].database_path`, parsed but not yet read (see `[storage]` above) |
-| `EE_INDEX_DIR`     | `[storage].index_dir`, parsed but not yet read |
+| `EE_DATABASE_PATH` | `[storage].database_path` (when `--database` is omitted; enforces `EE_FS_BOUNDARY`) |
+| `EE_INDEX_DIR`     | `[storage].index_dir` (when `--index-dir` is omitted; enforces `EE_FS_BOUNDARY`) |
 | `EE_PROFILE`       | `[pack].default_profile` |
 | `EE_MAX_TOKENS`    | `[pack].default_max_tokens` |
 | `EE_AGENT_NAME` | agent identity for outcome attribution and per-agent bias |

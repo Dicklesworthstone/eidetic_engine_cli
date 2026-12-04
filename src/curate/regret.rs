@@ -61,6 +61,21 @@ impl Default for RegretScoringConfig {
 }
 
 impl RegretScoringConfig {
+    /// Load regret scoring config for a workspace, applying an explicit
+    /// `curation.harmful_weight` override from `.ee/config.toml` or user config
+    /// while preserving [`DEFAULT_HARMFUL_WEIGHT`] when unset.
+    pub fn for_workspace(
+        workspace_root: &std::path::Path,
+    ) -> Result<Self, crate::core::config_surface::ConfigSurfaceError> {
+        let mut config = Self::default();
+        if let Some(harmful_weight) =
+            crate::core::config_surface::resolve_curation_harmful_weight_override(workspace_root)?
+        {
+            config.harmful_weight = harmful_weight;
+        }
+        Ok(config)
+    }
+
     /// Create a new config with custom weights.
     #[must_use]
     pub fn new(

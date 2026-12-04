@@ -719,7 +719,7 @@ data:
       source: registry_default
     - name: EE_DATABASE_PATH
       category: paths
-      controls: Set `storage.database_path` in config. Workspace commands do not read that key yet; they open `--database` or the workspace `.ee/ee.db`. `ee insights` reads this variable directly.
+      controls: Override the default workspace SQLite database path when --database is omitted.
       defaultValue: null
       isSet: false
       source: unset
@@ -953,7 +953,7 @@ data:
       source: unset
     - name: EE_INDEX_DIR
       category: paths
-      controls: Set `storage.index_dir` in config. No command reads that key yet; pass `--index-dir` to choose the search index directory.
+      controls: Override the default workspace search index directory when --index-dir is omitted.
       defaultValue: null
       isSet: false
       source: unset

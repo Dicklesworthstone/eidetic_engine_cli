@@ -1180,8 +1180,18 @@ fn recall_for_workspace_with_boundary(
             repair: Some("Select one git diff mode.".to_owned()),
         });
     }
-    let default_database = workspace_path.join(".ee").join("ee.db");
-    let database_path = database_path.unwrap_or(&default_database);
+    let resolved_database = crate::core::config_surface::resolve_workspace_database_path(
+        workspace_path,
+        database_path,
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: format!("Failed to resolve storage.database_path: {error}"),
+        repair: Some(
+            "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                .to_owned(),
+        ),
+    })?;
+    let database_path = resolved_database.as_path();
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(database_path));
     }

@@ -495,8 +495,8 @@ pub fn init_workspace(options: &InitOptions) -> InitReport {
         };
 
     let ee_dir = workspace.join(".ee");
-    let database_path = ee_dir.join("ee.db");
-    let index_dir = ee_dir.join("index");
+    let mut database_path = ee_dir.join("ee.db");
+    let mut index_dir = ee_dir.join("index");
 
     let mut actions = Vec::new();
     let mut action_errors = Vec::new();
@@ -565,6 +565,62 @@ pub fn init_workspace(options: &InitOptions) -> InitReport {
             action_errors,
             dry_run: options.dry_run,
         };
+    }
+
+    // Honor explicit storage overrides (`EE_DATABASE_PATH`, `EE_INDEX_DIR`,
+    // `[storage].database_path`, `[storage].index_dir`) while failing closed on
+    // boundary escapes or invalid config.
+    match crate::core::config_surface::resolve_workspace_database_path(&workspace, None) {
+        Ok(resolved) => database_path = resolved,
+        Err(error) => {
+            record_failed_init_action(
+                &mut actions,
+                &mut action_errors,
+                "resolve_storage_config",
+                database_path.clone(),
+                "config_error",
+                format!("failed to resolve storage.database_path: {error}"),
+            );
+            return InitReport {
+                version,
+                status: InitStatus::Failed,
+                workspace,
+                ee_dir,
+                database_path,
+                index_dir,
+                actions,
+                action_errors,
+                dry_run: options.dry_run,
+            };
+        }
+    }
+    match crate::core::config_surface::resolve_workspace_index_dir(
+        &workspace,
+        Some(&database_path),
+        None,
+    ) {
+        Ok(resolved) => index_dir = resolved,
+        Err(error) => {
+            record_failed_init_action(
+                &mut actions,
+                &mut action_errors,
+                "resolve_storage_config",
+                index_dir.clone(),
+                "config_error",
+                format!("failed to resolve storage.index_dir: {error}"),
+            );
+            return InitReport {
+                version,
+                status: InitStatus::Failed,
+                workspace,
+                ee_dir,
+                database_path,
+                index_dir,
+                actions,
+                action_errors,
+                dry_run: options.dry_run,
+            };
+        }
     }
 
     // Repair plan mode: report what could be fixed without making changes
@@ -1174,6 +1230,15 @@ fn initialize_database(
 
 fn prepare_init_database_path(path: &Path, allow_symlink: bool) -> Result<(), String> {
     ensure_init_path_has_no_symlink_components(path, allow_symlink)?;
+    if let Some(parent) = path.parent()
+        && !parent.exists()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("failed to create database directory: {error}"))?;
+        ensure_init_path_has_no_symlink_components(path, allow_symlink)?;
+        harden_init_directory_mode(parent, allow_symlink)
+            .map_err(|error| format!("failed to harden database directory permissions: {error}"))?;
+    }
     if allow_symlink {
         return Ok(());
     }

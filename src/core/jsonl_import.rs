@@ -61,7 +61,24 @@ pub const VERIFIED_BACKUP_TRUST_DOWNGRADED_CODE: &str = "verified_backup_trust_d
 pub const PEER_HUMAN_ATTESTED_IMPORT_PATH_REQUIRED_CODE: &str =
     "peer_human_attested_requires_team_import_path";
 
+#[cfg(test)]
 const DEFAULT_DB_FILE: &str = "ee.db";
+
+#[cfg(test)]
+thread_local! {
+    static JSONL_IMPORT_BATCH_MEASUREMENTS: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_jsonl_import_batch_measurements() -> Vec<usize> {
+    JSONL_IMPORT_BATCH_MEASUREMENTS.with(|samples| std::mem::take(&mut *samples.borrow_mut()))
+}
+
+#[cfg(test)]
+fn record_jsonl_import_batch(len: usize) {
+    JSONL_IMPORT_BATCH_MEASUREMENTS.with(|samples| samples.borrow_mut().push(len));
+}
 pub(crate) const IMPORT_ACTION: &str = "memory.import.jsonl";
 
 /// Hard cap on the byte length of an `ee import jsonl --source-path` file.
@@ -984,7 +1001,21 @@ fn import_jsonl_text_with_policy(
         return Ok(report);
     }
 
-    let database_path = database_path(options);
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &workspace_path,
+        options.database_path.as_deref(),
+    )
+    .map_err(|error| JsonlImportError::Io {
+        path: workspace_path.clone(),
+        message: format!("Failed to resolve storage.database_path: {error}"),
+    })?;
+    let import_batch_size = crate::core::config_surface::resolve_runtime_import_batch_size(
+        &workspace_path,
+    )
+    .map_err(|error| JsonlImportError::Io {
+        path: workspace_path.clone(),
+        message: format!("Failed to resolve runtime.import_batch_size: {error}"),
+    })?;
     ensure_database_parent(&database_path)?;
     let connection = DbConnection::open(DatabaseConfig::file(database_path.clone()))?;
     connection.migrate()?;
@@ -1072,115 +1103,127 @@ fn import_jsonl_text_with_policy(
                 }
             }
         }
-        for memory in &to_insert {
-            connection.insert_memory_inner(
-                &memory.id,
-                &memory.input,
-                memory.content_simhash,
-                &memory.created_at,
-                &memory.updated_at,
-                &memory.logical_id,
-            )?;
-            // The setter intentionally refuses tombstoned rows. Restore the
-            // validated sidecar while the inserted row is live, then its
-            // historical tombstone and updated_at in this same transaction.
-            if let Some(fields) = memory.typed_fields_json.as_deref() {
-                if !connection.set_memory_typed_fields_json(&memory.id, Some(fields))? {
-                    return Err(DbError::MalformedRow {
-                        operation: DbOperation::Execute,
-                        message: "imported memory could not retain its typed fields".to_owned(),
-                    });
-                }
-            }
-            if !memory.code_anchors.is_empty() {
-                connection.attach_memory_code_anchor_sources(
-                    &memory.input.workspace_id,
+        for (batch_index, memory_batch) in to_insert.chunks(import_batch_size).enumerate() {
+            tracing::debug!(
+                target: "ee::import::jsonl",
+                batch_index,
+                batch_len = memory_batch.len(),
+                import_batch_size,
+                "inserting JSONL memory import batch"
+            );
+            #[cfg(test)]
+            record_jsonl_import_batch(memory_batch.len());
+            for memory in memory_batch {
+                connection.insert_memory_inner(
                     &memory.id,
-                    &memory.code_anchors,
+                    &memory.input,
+                    memory.content_simhash,
+                    &memory.created_at,
+                    &memory.updated_at,
+                    &memory.logical_id,
                 )?;
-            }
-            if let Some(at) = &memory.superseded_at {
-                if !connection.restore_imported_memory_supersession(&memory.id, at)? {
-                    return Err(DbError::MalformedRow {
-                        operation: DbOperation::Execute,
-                        message: "imported revision could not retain its supersession marker"
-                            .to_owned(),
-                    });
+                // The setter intentionally refuses tombstoned rows. Restore the
+                // validated sidecar while the inserted row is live, then its
+                // historical tombstone and updated_at in this same transaction.
+                if let Some(fields) = memory.typed_fields_json.as_deref() {
+                    if !connection.set_memory_typed_fields_json(&memory.id, Some(fields))? {
+                        return Err(DbError::MalformedRow {
+                            operation: DbOperation::Execute,
+                            message: "imported memory could not retain its typed fields".to_owned(),
+                        });
+                    }
                 }
-            }
-            if let Some((alpha, beta)) = memory.bayes_posterior {
-                connection.update_memory_bayes_posterior(&memory.id, alpha, beta)?;
-            }
-            // bd-multiplicity-aware-trust-p0u7g: rebuild the family pointer
-            // and the attempt-family ledger from the exported block; the
-            // ledger keys to the restored row's own logical identity, and the
-            // exported origin is preserved for legacy_v094 forensics.
-            if let Some(family) = &memory.attempt_family {
-                connection.set_memory_attempt_family(
-                    &memory.id,
-                    &crate::db::MemoryAttemptFamily {
-                        family_id: family.family_id.clone(),
-                        declared_size: family.declared_size,
-                        attempt_index: family.attempt_index,
-                        disposition: family.disposition.clone(),
-                    },
-                )?;
-                let family_id = family.family_id.trim();
-                if family.origin.is_some()
-                    && let Some(origin) = new_family_origins.remove(family_id)
-                {
-                    connection.set_attempt_family_origin(
+                if !memory.code_anchors.is_empty() {
+                    connection.attach_memory_code_anchor_sources(
                         &memory.input.workspace_id,
-                        family_id,
-                        origin,
+                        &memory.id,
+                        &memory.code_anchors,
                     )?;
                 }
-            }
-            if let Some(tombstoned_at) = memory.tombstoned_at.as_deref() {
-                connection.restore_imported_memory_tombstone(&memory.id, tombstoned_at)?;
+                if let Some(at) = &memory.superseded_at {
+                    if !connection.restore_imported_memory_supersession(&memory.id, at)? {
+                        return Err(DbError::MalformedRow {
+                            operation: DbOperation::Execute,
+                            message: "imported revision could not retain its supersession marker"
+                                .to_owned(),
+                        });
+                    }
+                }
+                if let Some((alpha, beta)) = memory.bayes_posterior {
+                    connection.update_memory_bayes_posterior(&memory.id, alpha, beta)?;
+                }
+                // bd-multiplicity-aware-trust-p0u7g: rebuild the family pointer
+                // and the attempt-family ledger from the exported block; the
+                // ledger keys to the restored row's own logical identity, and the
+                // exported origin is preserved for legacy_v094 forensics.
+                if let Some(family) = &memory.attempt_family {
+                    connection.set_memory_attempt_family(
+                        &memory.id,
+                        &crate::db::MemoryAttemptFamily {
+                            family_id: family.family_id.clone(),
+                            declared_size: family.declared_size,
+                            attempt_index: family.attempt_index,
+                            disposition: family.disposition.clone(),
+                        },
+                    )?;
+                    let family_id = family.family_id.trim();
+                    if family.origin.is_some()
+                        && let Some(origin) = new_family_origins.remove(family_id)
+                    {
+                        connection.set_attempt_family_origin(
+                            &memory.input.workspace_id,
+                            family_id,
+                            origin,
+                        )?;
+                    }
+                }
+                if let Some(tombstoned_at) = memory.tombstoned_at.as_deref() {
+                    connection.restore_imported_memory_tombstone(&memory.id, tombstoned_at)?;
+                    connection.insert_audit(
+                        &crate::db::generate_audit_id(),
+                        &CreateAuditInput {
+                            workspace_id: Some(memory.input.workspace_id.clone()),
+                            actor: Some("ee import jsonl".to_owned()),
+                            action: crate::db::audit_actions::MEMORY_TOMBSTONE.to_owned(),
+                            target_type: Some("memory".to_owned()),
+                            target_id: Some(memory.id.clone()),
+                            details: Some(
+                                json!({
+                                    "tombstoned_at": tombstoned_at,
+                                    "reason": memory.tombstoned_reason.as_deref(),
+                                    "source": "jsonl_import",
+                                })
+                                .to_string(),
+                            ),
+                        },
+                    )?;
+                }
+                connection.restore_imported_memory_updated_at(&memory.id, &memory.updated_at)?;
+                let audit_details = match provenance.and_then(|items| items.get(&memory.id)) {
+                    Some(source_provenance) => {
+                        let mut details: JsonValue = serde_json::from_str(&memory.details)
+                            .map_err(|_| DbError::MalformedRow {
+                                operation: DbOperation::Execute,
+                                message: "prepared import audit details are not valid JSON"
+                                    .to_owned(),
+                            })?;
+                        details["sourceProvenance"] = source_provenance.clone();
+                        details.to_string()
+                    }
+                    None => memory.details.clone(),
+                };
                 connection.insert_audit(
                     &crate::db::generate_audit_id(),
                     &CreateAuditInput {
                         workspace_id: Some(memory.input.workspace_id.clone()),
                         actor: Some("ee import jsonl".to_owned()),
-                        action: crate::db::audit_actions::MEMORY_TOMBSTONE.to_owned(),
+                        action: IMPORT_ACTION.to_owned(),
                         target_type: Some("memory".to_owned()),
                         target_id: Some(memory.id.clone()),
-                        details: Some(
-                            json!({
-                                "tombstoned_at": tombstoned_at,
-                                "reason": memory.tombstoned_reason.as_deref(),
-                                "source": "jsonl_import",
-                            })
-                            .to_string(),
-                        ),
+                        details: Some(audit_details),
                     },
                 )?;
             }
-            connection.restore_imported_memory_updated_at(&memory.id, &memory.updated_at)?;
-            let audit_details = match provenance.and_then(|items| items.get(&memory.id)) {
-                Some(source_provenance) => {
-                    let mut details: JsonValue = serde_json::from_str(&memory.details)
-                        .map_err(|_| DbError::MalformedRow {
-                            operation: DbOperation::Execute,
-                            message: "prepared import audit details are not valid JSON".to_owned(),
-                        })?;
-                    details["sourceProvenance"] = source_provenance.clone();
-                    details.to_string()
-                }
-                None => memory.details.clone(),
-            };
-            connection.insert_audit(
-                &crate::db::generate_audit_id(),
-                &CreateAuditInput {
-                    workspace_id: Some(memory.input.workspace_id.clone()),
-                    actor: Some("ee import jsonl".to_owned()),
-                    action: IMPORT_ACTION.to_owned(),
-                    target_type: Some("memory".to_owned()),
-                    target_id: Some(memory.id.clone()),
-                    details: Some(audit_details),
-                },
-            )?;
         }
 
         // Only rows whose archive still encodes history through expiry need
@@ -1193,76 +1236,80 @@ fn import_jsonl_text_with_policy(
             .map(|memory| memory.id.clone())
             .collect::<Vec<_>>();
         connection.derive_supersession_for_memory_ids(&imported_ids)?;
-        for link in &links {
-            if conflicting_memory_ids.contains(&link.input.src_memory_id)
-                || conflicting_memory_ids.contains(&link.input.dst_memory_id)
-            {
-                report.links_skipped_conflict += 1;
-                report.issues.push(link_conflict_issue(
-                    &link.id,
-                    "an endpoint conflicts with an existing memory",
-                ));
-                continue;
-            }
-            if let Some(existing) = connection.get_memory_link(&link.id)? {
-                if link_matches(&existing, link) {
-                    report.links_skipped_duplicate += 1;
-                } else {
+        for link_batch in links.chunks(import_batch_size) {
+            for link in link_batch {
+                if conflicting_memory_ids.contains(&link.input.src_memory_id)
+                    || conflicting_memory_ids.contains(&link.input.dst_memory_id)
+                {
                     report.links_skipped_conflict += 1;
                     report.issues.push(link_conflict_issue(
                         &link.id,
-                        "the same link ID already has different fields",
+                        "an endpoint conflicts with an existing memory",
                     ));
+                    continue;
                 }
-                continue;
+                if let Some(existing) = connection.get_memory_link(&link.id)? {
+                    if link_matches(&existing, link) {
+                        report.links_skipped_duplicate += 1;
+                    } else {
+                        report.links_skipped_conflict += 1;
+                        report.issues.push(link_conflict_issue(
+                            &link.id,
+                            "the same link ID already has different fields",
+                        ));
+                    }
+                    continue;
+                }
+                if connection
+                    .get_memory_link_by_edge(
+                        &link.input.src_memory_id,
+                        &link.input.dst_memory_id,
+                        link.input.relation,
+                    )?
+                    .is_some()
+                {
+                    report.links_skipped_conflict += 1;
+                    report.issues.push(link_conflict_issue(
+                        &link.id,
+                        "the ordered endpoints and relation already have another link ID",
+                    ));
+                    continue;
+                }
+                connection.insert_memory_link_at(&link.id, &link.input, &link.created_at)?;
+                connection.insert_audit(
+                    &crate::db::generate_audit_id(),
+                    &CreateAuditInput {
+                        workspace_id: Some(workspace_id.clone()),
+                        actor: Some("ee import jsonl".to_owned()),
+                        action: crate::db::audit_actions::MEMORY_LINK_CREATE.to_owned(),
+                        target_type: Some("memory_link".to_owned()),
+                        target_id: Some(link.id.clone()),
+                        details: Some(link.details.clone()),
+                    },
+                )?;
+                report.links_imported += 1;
             }
-            if connection
-                .get_memory_link_by_edge(
-                    &link.input.src_memory_id,
-                    &link.input.dst_memory_id,
-                    link.input.relation,
-                )?
-                .is_some()
-            {
-                report.links_skipped_conflict += 1;
-                report.issues.push(link_conflict_issue(
-                    &link.id,
-                    "the ordered endpoints and relation already have another link ID",
-                ));
-                continue;
-            }
-            connection.insert_memory_link_at(&link.id, &link.input, &link.created_at)?;
-            connection.insert_audit(
-                &crate::db::generate_audit_id(),
-                &CreateAuditInput {
-                    workspace_id: Some(workspace_id.clone()),
-                    actor: Some("ee import jsonl".to_owned()),
-                    action: crate::db::audit_actions::MEMORY_LINK_CREATE.to_owned(),
-                    target_type: Some("memory_link".to_owned()),
-                    target_id: Some(link.id.clone()),
-                    details: Some(link.details.clone()),
-                },
-            )?;
-            report.links_imported += 1;
         }
         // bd-index-auto-freshness-m5kwf: every valid imported identity needs
         // durable publication work. Reimports preserve an existing logical
         // job, while legacy duplicates that predate this lane receive their
         // missing deterministic job before the post-commit drain.
         if publish_imported_memories {
-            for memory_id in &publication_memory_ids {
-                let job_id = import_search_index_job_id(&workspace_id, memory_id);
-                if connection.get_search_index_job(&job_id)?.is_none() {
-                    connection.insert_search_index_job(
-                        &job_id,
-                        &CreateSearchIndexJobInput {
-                            workspace_id: workspace_id.clone(),
-                            job_type: SearchIndexJobType::SingleDocument,
-                            document_source: Some("memory".to_owned()),
-                            document_id: Some(memory_id.clone()),
-                            documents_total: 1,
-                        },
-                    )?;
+            for id_batch in publication_memory_ids.chunks(import_batch_size) {
+                for memory_id in id_batch {
+                    let job_id = import_search_index_job_id(&workspace_id, memory_id);
+                    if connection.get_search_index_job(&job_id)?.is_none() {
+                        connection.insert_search_index_job(
+                            &job_id,
+                            &CreateSearchIndexJobInput {
+                                workspace_id: workspace_id.clone(),
+                                job_type: SearchIndexJobType::SingleDocument,
+                                document_source: Some("memory".to_owned()),
+                                document_id: Some(memory_id.clone()),
+                                documents_total: 1,
+                            },
+                        )?;
+                    }
                 }
             }
         }
@@ -1288,11 +1335,15 @@ fn import_jsonl_text_with_policy(
         // path so a prior failed deterministic job is requeued and retried.
         // A drain failure downgrades to a truthful non-fatal issue while the
         // durable jobs remain retryable (bd-index-auto-freshness-m5kwf).
-        let index_dir = crate::config::workspace::resolve_store_index_dir(
+        let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
             &workspace_path,
             Some(&database_path),
             None,
-        );
+        )
+        .map_err(|error| JsonlImportError::Io {
+            path: workspace_path.clone(),
+            message: format!("Failed to resolve storage.index_dir: {error}"),
+        })?;
         let expected_job_ids = publication_memory_ids
             .iter()
             .map(|memory_id| import_search_index_job_id(&workspace_id, memory_id))
@@ -3144,6 +3195,7 @@ fn ensure_workspace(connection: &DbConnection, workspace_path: &Path) -> Result<
     })
 }
 
+#[cfg(test)]
 fn database_path(options: &JsonlImportOptions) -> PathBuf {
     options.database_path.clone().unwrap_or_else(|| {
         options

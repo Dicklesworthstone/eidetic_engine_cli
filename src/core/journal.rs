@@ -2794,9 +2794,12 @@ fn persist_prepared_entry_with_id(
 }
 
 fn effective_database_path(workspace_path: &Path, database_path: Option<&Path>) -> PathBuf {
-    database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"))
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, database_path)
+        .unwrap_or_else(|_| {
+            database_path
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"))
+        })
 }
 
 fn resolve_workspace_path(path: &Path) -> Result<PathBuf, DomainError> {

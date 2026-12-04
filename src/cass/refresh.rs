@@ -31,7 +31,7 @@ const CHECKPOINT_SCHEMA: &str = "ee.cass.session_checkpoint.v1";
 #[path = "refresh_batch.rs"]
 mod batch;
 
-pub(super) use batch::insert_initial_spans;
+pub(super) use batch::{REFRESH_WRITE_BATCH_ROWS, insert_initial_spans_with_batch_rows};
 
 type SessionMetadata = serde_json::Map<String, serde_json::Value>;
 
@@ -102,6 +102,7 @@ pub(super) fn committed_session_publication_id(
 /// The caller obtained a complete bounded `cass view` snapshot before entering
 /// here. A failure never partially updates this session; earlier successfully
 /// imported sessions remain committed, as in the ordinary import path.
+#[cfg(test)]
 pub(super) fn refresh_session_with_source_key(
     connection: &DbConnection,
     workspace_id: &str,
@@ -109,6 +110,26 @@ pub(super) fn refresh_session_with_source_key(
     discovered: &CassSessionInfo,
     spans: &[CassViewSpanForImport],
     source_root: Option<&StoreAuthRoot>,
+) -> Result<RefreshReport, DbError> {
+    refresh_session_with_source_key_and_batch_rows(
+        connection,
+        workspace_id,
+        session_id,
+        discovered,
+        spans,
+        source_root,
+        batch::REFRESH_WRITE_BATCH_ROWS,
+    )
+}
+
+pub(super) fn refresh_session_with_source_key_and_batch_rows(
+    connection: &DbConnection,
+    workspace_id: &str,
+    session_id: &str,
+    discovered: &CassSessionInfo,
+    spans: &[CassViewSpanForImport],
+    source_root: Option<&StoreAuthRoot>,
+    max_batch_rows: usize,
 ) -> Result<RefreshReport, DbError> {
     with_import_session_transaction(connection, || {
         let stored = connection
@@ -272,9 +293,15 @@ pub(super) fn refresh_session_with_source_key(
         );
         input.metadata_json = Some(serde_json::Value::Object(metadata).to_string());
 
-        let (mut added_lines, admission) =
-            batch::insert_additions(connection, workspace_id, &stored, &additions, source_root)?;
-        batch::insert_audits(connection, &reconciliations)?;
+        let (mut added_lines, admission) = batch::insert_additions_with_batch_rows(
+            connection,
+            workspace_id,
+            &stored,
+            &additions,
+            source_root,
+            max_batch_rows,
+        )?;
+        batch::insert_audits_with_batch_rows(connection, &reconciliations, max_batch_rows)?;
         // Persist the checkpoint even when discovery fields did not change.
         // Its job and every captured row belong to this same transaction.
         update_metadata(connection, workspace_id, session_id, &input)?;

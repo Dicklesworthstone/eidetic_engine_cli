@@ -945,9 +945,12 @@ fn default_workspace_root(workspace_path: &Path) -> PathBuf {
 }
 
 fn default_workspace_database_path(workspace_path: &Path) -> PathBuf {
-    default_workspace_root(workspace_path)
-        .join(".ee")
-        .join("ee.db")
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+        .unwrap_or_else(|_| {
+            default_workspace_root(workspace_path)
+                .join(".ee")
+                .join("ee.db")
+        })
 }
 
 fn resolve_workspace_id(

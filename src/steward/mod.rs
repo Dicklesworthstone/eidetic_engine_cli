@@ -3538,16 +3538,26 @@ impl ManualRunner {
     }
 
     /// CLI limits replace defaults for their resource before work starts.
+    /// When no explicit `--time-limit-ms` was given, an explicitly configured
+    /// `runtime.job_budget_ms` replaces the per-job default time budget.
     /// Keep `add_budget` additive for callers that need several independent
     /// constraints, such as a soft warning followed by a hard time limit.
     fn create_run_budget(&self, job_id: &str, job_type: JobType, now: &str) -> JobBudgetState {
         let mut budget = create_job_budget(job_id, job_type, now);
+        let configured_time_limit = self.options.time_limit_ms.or_else(|| {
+            self.options.workspace_path.as_deref().and_then(|ws| {
+                let normalized = normalize_runner_workspace_path(ws);
+                crate::core::config_surface::resolve_runtime_job_budget_ms(&normalized, None)
+                    .ok()
+                    .flatten()
+            })
+        });
         budget.budgets.retain(|limit| match limit.resource {
-            ResourceType::TimeMs => self.options.time_limit_ms.is_none(),
+            ResourceType::TimeMs => configured_time_limit.is_none(),
             ResourceType::Items => self.options.item_limit.is_none(),
             _ => true,
         });
-        if let Some(time_limit) = self.options.time_limit_ms {
+        if let Some(time_limit) = configured_time_limit {
             budget.add_budget(ResourceBudget::time_limit_ms(time_limit));
         }
         if let Some(item_limit) = self.options.item_limit {
@@ -6975,9 +6985,9 @@ impl ManualRunner {
     fn resolve_database_path(&self) -> Option<PathBuf> {
         self.options.database_path.clone().or_else(|| {
             self.options.workspace_path.as_ref().map(|workspace| {
-                normalize_runner_workspace_path(workspace)
-                    .join(".ee")
-                    .join("ee.db")
+                let normalized = normalize_runner_workspace_path(workspace);
+                crate::core::config_surface::resolve_workspace_database_path(&normalized, None)
+                    .unwrap_or_else(|_| normalized.join(".ee").join("ee.db"))
             })
         })
     }

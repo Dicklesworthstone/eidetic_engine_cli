@@ -853,11 +853,19 @@ impl IndexRebuildOptions {
     }
 
     fn resolve_index_dir(&self) -> PathBuf {
-        crate::config::workspace::resolve_store_index_dir(
+        let resolved_db = self.resolve_database_path();
+        crate::core::config_surface::resolve_workspace_index_dir(
             &self.workspace_path,
-            self.database_path.as_deref(),
+            Some(&resolved_db),
             self.index_dir.as_deref(),
         )
+        .unwrap_or_else(|_| {
+            crate::config::workspace::resolve_store_index_dir(
+                &self.workspace_path,
+                Some(&resolved_db),
+                self.index_dir.as_deref(),
+            )
+        })
     }
 }
 
@@ -1145,11 +1153,19 @@ impl IndexReembedOptions {
     }
 
     fn resolve_index_dir(&self) -> PathBuf {
-        crate::config::workspace::resolve_store_index_dir(
+        let resolved_db = self.resolve_database_path();
+        crate::core::config_surface::resolve_workspace_index_dir(
             &self.workspace_path,
-            self.database_path.as_deref(),
+            Some(&resolved_db),
             self.index_dir.as_deref(),
         )
+        .unwrap_or_else(|_| {
+            crate::config::workspace::resolve_store_index_dir(
+                &self.workspace_path,
+                Some(&resolved_db),
+                self.index_dir.as_deref(),
+            )
+        })
     }
 }
 
@@ -1195,11 +1211,19 @@ impl IndexProcessingOptions {
     }
 
     fn resolve_index_dir(&self) -> PathBuf {
-        crate::config::workspace::resolve_store_index_dir(
+        let resolved_db = self.resolve_database_path();
+        crate::core::config_surface::resolve_workspace_index_dir(
             &self.workspace_path,
-            self.database_path.as_deref(),
+            Some(&resolved_db),
             self.index_dir.as_deref(),
         )
+        .unwrap_or_else(|_| {
+            crate::config::workspace::resolve_store_index_dir(
+                &self.workspace_path,
+                Some(&resolved_db),
+                self.index_dir.as_deref(),
+            )
+        })
     }
 }
 
@@ -1208,9 +1232,12 @@ fn default_workspace_root(workspace_path: &Path) -> PathBuf {
 }
 
 fn default_workspace_database_path(workspace_path: &Path) -> PathBuf {
-    default_workspace_root(workspace_path)
-        .join(".ee")
-        .join("ee.db")
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+        .unwrap_or_else(|_| {
+            default_workspace_root(workspace_path)
+                .join(".ee")
+                .join("ee.db")
+        })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -11143,11 +11170,19 @@ impl IndexStatusOptions {
     }
 
     pub(crate) fn resolve_index_dir(&self) -> PathBuf {
-        crate::config::workspace::resolve_store_index_dir(
+        let resolved_db = self.resolve_database_path();
+        crate::core::config_surface::resolve_workspace_index_dir(
             &self.workspace_path,
-            self.database_path.as_deref(),
+            Some(&resolved_db),
             self.index_dir.as_deref(),
         )
+        .unwrap_or_else(|_| {
+            crate::config::workspace::resolve_store_index_dir(
+                &self.workspace_path,
+                Some(&resolved_db),
+                self.index_dir.as_deref(),
+            )
+        })
     }
 }
 
@@ -11167,11 +11202,19 @@ impl IndexVacuumOptions {
     }
 
     fn resolve_index_dir(&self) -> PathBuf {
-        crate::config::workspace::resolve_store_index_dir(
+        let resolved_db = self.resolve_database_path();
+        crate::core::config_surface::resolve_workspace_index_dir(
             &self.workspace_path,
-            self.database_path.as_deref(),
+            Some(&resolved_db),
             self.index_dir.as_deref(),
         )
+        .unwrap_or_else(|_| {
+            crate::config::workspace::resolve_store_index_dir(
+                &self.workspace_path,
+                Some(&resolved_db),
+                self.index_dir.as_deref(),
+            )
+        })
     }
 }
 

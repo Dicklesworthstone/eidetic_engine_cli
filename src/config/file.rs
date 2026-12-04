@@ -150,7 +150,6 @@ impl ConfigFile {
 pub struct StorageConfig {
     pub database_path: Option<PathBuf>,
     pub index_dir: Option<PathBuf>,
-    pub jsonl_export: Option<bool>,
     pub read_pool: ReadPoolConfig,
 }
 
@@ -162,7 +161,6 @@ impl StorageConfig {
         Ok(Self {
             database_path: optional_path(document, "storage", "database_path", expander)?,
             index_dir: optional_path(document, "storage", "index_dir", expander)?,
-            jsonl_export: optional_bool(document, "storage", "jsonl_export")?,
             read_pool: ReadPoolConfig::parse(document)?,
         })
     }
@@ -197,7 +195,6 @@ impl ReadPoolConfig {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct RuntimeConfig {
-    pub daemon: Option<bool>,
     pub job_budget_ms: Option<u64>,
     /// Optional explanation work budget shared by why and pack; zero disables it.
     pub explanation_budget_ms: Option<u64>,
@@ -207,7 +204,6 @@ pub struct RuntimeConfig {
 impl RuntimeConfig {
     fn parse(document: &DocumentMut) -> Result<Self, ConfigParseError> {
         Ok(Self {
-            daemon: optional_bool(document, "runtime", "daemon")?,
             job_budget_ms: optional_u64(document, "runtime", "job_budget_ms")?,
             explanation_budget_ms: optional_u64(document, "runtime", "explanation_budget_ms")?,
             import_batch_size: optional_u64(document, "runtime", "import_batch_size")?,
@@ -1217,7 +1213,6 @@ impl GraphFeatureFlagsConfig {
 pub struct CurationConfig {
     pub duplicate_similarity: Option<f64>,
     pub harmful_weight: Option<f64>,
-    pub decay_half_life_days: Option<u64>,
     pub specificity_min: Option<f64>,
 }
 
@@ -1230,7 +1225,6 @@ impl CurationConfig {
                 "duplicate_similarity",
             )?,
             harmful_weight: optional_nonnegative_float(document, "curation", "harmful_weight")?,
-            decay_half_life_days: optional_u64(document, "curation", "decay_half_life_days")?,
             specificity_min: optional_unit_float(document, "curation", "specificity_min")?,
         })
     }
@@ -1568,14 +1562,12 @@ impl PrivacyConfig {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct TrustConfig {
-    pub default_class: Option<String>,
     pub prompt_injection_guard: Option<bool>,
 }
 
 impl TrustConfig {
     fn parse(document: &DocumentMut) -> Result<Self, ConfigParseError> {
         Ok(Self {
-            default_class: optional_string(document, "trust", "default_class")?,
             prompt_injection_guard: optional_bool(document, "trust", "prompt_injection_guard")?,
         })
     }
@@ -1641,7 +1633,40 @@ pub enum ConfigParseError {
         key: String,
         suggestion: Option<String>,
     },
+    RetiredKey {
+        key: String,
+        migration: &'static str,
+    },
 }
+
+/// Actionable migration guidance for config keys that have been retired rather
+/// than silently accepted as no-ops (bd-reality-core-convergence-1azkt.98).
+#[must_use]
+pub fn retired_config_key_migration(key: &str) -> Option<&'static str> {
+    match key {
+        "storage.jsonl_export" => Some(
+            "automatic JSONL export is retired; run `ee export --output-dir <dir>` or `ee backup create` instead",
+        ),
+        "runtime.daemon" => Some(
+            "auto-spawning a background daemon from config is retired; run `ee daemon start` or pass `--use-daemon` explicitly",
+        ),
+        "curation.decay_half_life_days" => Some(
+            "single-value decay half-life is retired; configure per-level half-lives under `[learn.decay]` (for example `learn.decay.default_half_life_days`)",
+        ),
+        "trust.default_class" => Some(
+            "configuring a default trust class is retired (ADR 0009); trust class derives from provenance (`human_explicit`, `agent_assertion`, etc.) rather than config override",
+        ),
+        _ => None,
+    }
+}
+
+/// Retired config keys rejected with actionable migration guidance.
+pub const RETIRED_CONFIG_KEYS: &[&str] = &[
+    "storage.jsonl_export",
+    "runtime.daemon",
+    "curation.decay_half_life_days",
+    "trust.default_class",
+];
 
 impl fmt::Display for ConfigParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1668,6 +1693,9 @@ impl fmt::Display for ConfigParseError {
                 }
                 Ok(())
             }
+            Self::RetiredKey { key, migration } => {
+                write!(formatter, "retired config key `{key}`: {migration}")
+            }
         }
     }
 }
@@ -1679,7 +1707,8 @@ impl std::error::Error for ConfigParseError {
             Self::Toml { .. }
             | Self::InvalidType { .. }
             | Self::InvalidValue { .. }
-            | Self::UnknownKey { .. } => None,
+            | Self::UnknownKey { .. }
+            | Self::RetiredKey { .. } => None,
         }
     }
 }
@@ -1720,9 +1749,7 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
             "profile",
             "memory",
         ]),
-        "storage" => {
-            ConfigKeyPolicy::Closed(&["database_path", "index_dir", "jsonl_export", "read_pool"])
-        }
+        "storage" => ConfigKeyPolicy::Closed(&["database_path", "index_dir", "read_pool"]),
         "storage.read_pool" => ConfigKeyPolicy::Closed(&[
             "size",
             "idle_timeout_seconds",
@@ -1731,7 +1758,6 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
             "pin_snapshot",
         ]),
         "runtime" => ConfigKeyPolicy::Closed(&[
-            "daemon",
             "job_budget_ms",
             "explanation_budget_ms",
             "import_batch_size",
@@ -1920,12 +1946,9 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
         | "graph.feature.skyline"
         | "graph.feature.load_bearing"
         | "graph.feature.hits_profiles" => ConfigKeyPolicy::Closed(&["enabled"]),
-        "curation" => ConfigKeyPolicy::Closed(&[
-            "duplicate_similarity",
-            "harmful_weight",
-            "decay_half_life_days",
-            "specificity_min",
-        ]),
+        "curation" => {
+            ConfigKeyPolicy::Closed(&["duplicate_similarity", "harmful_weight", "specificity_min"])
+        }
         "journal" => ConfigKeyPolicy::Closed(&["enabled", "retention_days"]),
         "primer" => ConfigKeyPolicy::Closed(&["default_tokens"]),
         "decide" => ConfigKeyPolicy::Closed(&["revisit_warning_days"]),
@@ -1958,7 +1981,7 @@ fn config_key_policy(table_path: &str) -> Option<ConfigKeyPolicy> {
             ConfigKeyPolicy::Closed(&["redact_secrets", "redaction_classes", "primer_keyword_gate"])
         }
         "memory" => ConfigKeyPolicy::Closed(&["include_global", "participate"]),
-        "trust" => ConfigKeyPolicy::Closed(&["default_class", "prompt_injection_guard"]),
+        "trust" => ConfigKeyPolicy::Closed(&["prompt_injection_guard"]),
         "profile" => ConfigKeyPolicy::Closed(&["selected", "budgets"]),
         "profile.budgets" => ConfigKeyPolicy::Closed(&[
             "search_candidate_limit",
@@ -2016,10 +2039,17 @@ fn validate_config_table(
 
     for (key, item) in table.iter() {
         if !allowed_keys.contains(&key) {
+            let full_key = append_config_path(display_path, key);
+            if let Some(migration) = retired_config_key_migration(&full_key) {
+                return Err(ConfigParseError::RetiredKey {
+                    key: full_key,
+                    migration,
+                });
+            }
             let suggestion = closest_config_key(key, allowed_keys)
                 .map(|candidate| append_config_path(display_path, candidate));
             return Err(ConfigParseError::UnknownKey {
-                key: append_config_path(display_path, key),
+                key: full_key,
                 suggestion,
             });
         }
@@ -2065,6 +2095,30 @@ fn append_config_path(parent: &str, child: &str) -> String {
     } else {
         format!("{parent}.{child}")
     }
+}
+
+/// Recursively collect every leaf config key declared in `config_key_policy`.
+/// Used by the mechanical config-consumption contract test so no new key can
+/// be added to the parser without registering a real runtime consumer.
+#[cfg(test)]
+pub(crate) fn all_declared_config_leaf_keys() -> std::collections::BTreeSet<String> {
+    fn collect(table_path: &str, keys: &mut std::collections::BTreeSet<String>) {
+        let Some(ConfigKeyPolicy::Closed(allowed)) = config_key_policy(table_path) else {
+            return;
+        };
+        for &child in allowed {
+            let full_path = append_config_path(table_path, child);
+            match config_key_policy(&full_path) {
+                Some(ConfigKeyPolicy::Closed(_)) => collect(&full_path, keys),
+                Some(ConfigKeyPolicy::Open) | None => {
+                    keys.insert(full_path);
+                }
+            }
+        }
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    collect("", &mut keys);
+    keys
 }
 
 fn closest_config_key(unknown: &str, candidates: &'static [&'static str]) -> Option<&'static str> {
@@ -3258,7 +3312,6 @@ mod tests {
 [storage]
 database_path = "~/.local/share/ee/ee.db"
 index_dir = "$EE_INDEX_ROOT"
-jsonl_export = false
 
 [storage.read_pool]
 size = 4
@@ -3268,7 +3321,6 @@ acquire_timeout_ms = 250
 pin_snapshot = true
 
 [runtime]
-daemon = false
 job_budget_ms = 5000
 import_batch_size = 200
 
@@ -3408,7 +3460,6 @@ growth_multiplier_basis_points = 15000
 [curation]
 duplicate_similarity = 0.92
 harmful_weight = 2.5
-decay_half_life_days = 60
 specificity_min = 0.45
 
 [decide]
@@ -3445,7 +3496,6 @@ redact_secrets = true
 redaction_classes = ["api_key", "jwt", "password"]
 
 [trust]
-default_class = "agent_assertion"
 prompt_injection_guard = true
 "#;
         let mut env = BTreeMap::new();
@@ -3469,7 +3519,6 @@ prompt_injection_guard = true
             &Some(PathBuf::from("/tmp/ee-indexes")),
             "index dir",
         )?;
-        ensure_equal(&config.storage.jsonl_export, &Some(false), "jsonl export")?;
         ensure_equal(&config.storage.read_pool.size, &Some(4), "read pool size")?;
         ensure_equal(
             &config.storage.read_pool.idle_timeout_seconds,
@@ -3890,7 +3939,12 @@ prompt_injection_guard = true
             &None,
             "read pool pin snapshot",
         )?;
-        ensure_equal(&config.runtime.daemon, &None, "runtime daemon")?;
+        ensure_equal(&config.runtime.job_budget_ms, &None, "runtime job budget")?;
+        ensure_equal(
+            &config.runtime.import_batch_size,
+            &None,
+            "runtime import batch size",
+        )?;
         ensure_equal(
             &config.write.group_commit_enabled,
             &None,

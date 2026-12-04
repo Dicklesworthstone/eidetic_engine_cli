@@ -32,10 +32,11 @@ use serde_json::{Value, json};
 use crate::config::env_registry::{EmbeddingTrapEnvVar, EnvVar, read_os};
 
 use crate::config::merge::{
-    ConfigValueSource, MESH_ENABLED_KEY, PACK_DEFAULT_MAX_TOKENS_KEY, PACK_MMR_LAMBDA_KEY,
-    RETRIEVAL_STALE_ANCHOR_PENALTY_KEY, SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY,
-    SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
-    SEARCH_SEMANTIC_WEIGHT_KEY, STORAGE_DATABASE_PATH_KEY,
+    CURATION_HARMFUL_WEIGHT_KEY, ConfigValueSource, MESH_ENABLED_KEY, PACK_DEFAULT_FORMAT_KEY,
+    PACK_DEFAULT_MAX_TOKENS_KEY, PACK_MMR_LAMBDA_KEY, RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+    RUNTIME_IMPORT_BATCH_SIZE_KEY, RUNTIME_JOB_BUDGET_MS_KEY, SEARCH_DEFAULT_SPEED_KEY,
+    SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
+    SEARCH_SEMANTIC_WEIGHT_KEY, STORAGE_DATABASE_PATH_KEY, STORAGE_INDEX_DIR_KEY,
 };
 
 /// Schema identifier for the config-explain block.
@@ -184,16 +185,63 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
             ),
         },
         ConfigKnob {
+            key: PACK_DEFAULT_FORMAT_KEY,
+            category: "pack",
+            effect: "Default output format used by `ee pack` and `ee context` when no explicit --format, --json, --robot, or EE_FORMAT override is given (default: markdown).",
+            valid_range: "markdown | json | toon | human | jsonl | compact | hook | mermaid",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Explicit CLI flags (--format, --json, --robot) and EE_FORMAT always override this default.",
+            ),
+        },
+        ConfigKnob {
+            key: RUNTIME_JOB_BUDGET_MS_KEY,
+            category: "runtime",
+            effect: "Cooperative wall-clock time budget in milliseconds for bounded steward and maintenance jobs when --time-limit-ms is omitted.",
+            valid_range: "1 ..= 86400000",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "When only the built-in default is present, each maintenance job retains its own documented default budget; an explicit config setting replaces that per-job time limit unless --time-limit-ms is passed.",
+            ),
+        },
+        ConfigKnob {
+            key: RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            category: "runtime",
+            effect: "Maximum number of rows processed per batch chunk during JSONL and CASS imports (default: 200).",
+            valid_range: "1 ..= 10000",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Bounds in-memory chunk sizes without weakening single-transaction rollback guarantees.",
+            ),
+        },
+        ConfigKnob {
+            key: CURATION_HARMFUL_WEIGHT_KEY,
+            category: "curation",
+            effect: "Bayesian Beta posterior penalty weight applied to harmful memory outcomes and --backfill-bayes (default: 2.5); also overrides regret scoring harmful weight when explicitly configured.",
+            valid_range: "1.0 ..= 10.0",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Minimum 1.0 preserves the invariant that harmful feedback never weighs less than helpful feedback (1.0).",
+            ),
+        },
+        ConfigKnob {
             key: STORAGE_DATABASE_PATH_KEY,
             category: "storage",
-            effect: "Intended filesystem path to the durable ee memory database (the source of truth).",
+            effect: "Filesystem path to the durable ee FrankenSQLite database (source of truth) when --database is omitted.",
             valid_range: "filesystem path",
-            // The config layer parses and shows this key, but no command opens
-            // it: each falls back to default_workspace_database_path when
-            // --database is absent (bd-9ra55).
-            status: ConfigRuntimeStatus::ForwardLooking,
+            status: ConfigRuntimeStatus::Active,
             caveat: Some(
-                "Not read yet: workspace commands open --database, or <workspace>/.ee/ee.db when it is absent, whatever this key holds. EE_DATABASE_PATH sets this key too; `ee insights` is the one command that reads that variable directly.",
+                "Precedence: --database > EE_DATABASE_PATH > .ee/config.toml [storage].database_path > user config > <workspace>/.ee/ee.db. The built-in default preserves per-workspace isolation; any explicit override is enforced against EE_FS_BOUNDARY.",
+            ),
+        },
+        ConfigKnob {
+            key: STORAGE_INDEX_DIR_KEY,
+            category: "storage",
+            effect: "Directory for derived search index artifacts when --index-dir is omitted.",
+            valid_range: "filesystem path",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Precedence: --index-dir > EE_INDEX_DIR > .ee/config.toml [storage].index_dir > user config > <store>/.ee/index. Explicit overrides are enforced against EE_FS_BOUNDARY.",
             ),
         },
     ]
@@ -619,25 +667,35 @@ mod tests {
         assert!(caveat.contains("coverage-fill"));
     }
 
-    /// bd-9ra55: no command opens storage.database_path. The caveat must name
-    /// the store commands do open, in the words every `--database` flag uses
-    /// ("Defaults to <workspace>/.ee/ee.db"), so wiring the key or moving the
-    /// default has to revisit this status.
+    /// bd-reality-core-convergence-1azkt.98: storage.database_path and
+    /// storage.index_dir are now active runtime knobs honoring
+    /// `--database`/`--index-dir` > `EE_*` > `.ee/config.toml` > user config >
+    /// workspace default, bounded by `EE_FS_BOUNDARY`.
     #[test]
-    fn database_path_knob_is_forward_looking_while_commands_open_the_workspace_store() {
-        let knob = knob_for_key(STORAGE_DATABASE_PATH_KEY).expect("database_path is covered");
-        assert_eq!(knob.status, ConfigRuntimeStatus::ForwardLooking);
-        let caveat = knob
+    fn database_path_and_index_dir_knobs_are_active_with_precedence_caveats() {
+        let db = knob_for_key(STORAGE_DATABASE_PATH_KEY).expect("database_path is covered");
+        assert_eq!(db.status, ConfigRuntimeStatus::Active);
+        let db_caveat = db
             .caveat
-            .expect("storage.database_path must say it is not read");
+            .expect("storage.database_path documents precedence");
         assert!(
-            caveat.contains("--database") && caveat.contains("<workspace>/.ee/ee.db"),
-            "caveat must name the store commands actually open: {caveat}"
+            db_caveat.contains("--database")
+                && db_caveat.contains("EE_DATABASE_PATH")
+                && db_caveat.contains("<workspace>/.ee/ee.db")
+                && db_caveat.contains("EE_FS_BOUNDARY"),
+            "caveat must document full precedence and boundary enforcement: {db_caveat}"
         );
-        assert!(
-            caveat.contains("ee insights"),
-            "caveat must name the one command that reads EE_DATABASE_PATH: {caveat}"
-        );
+        let idx = knob_for_key(STORAGE_INDEX_DIR_KEY).expect("index_dir is covered");
+        assert_eq!(idx.status, ConfigRuntimeStatus::Active);
+        for key in [
+            PACK_DEFAULT_FORMAT_KEY,
+            RUNTIME_JOB_BUDGET_MS_KEY,
+            RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            CURATION_HARMFUL_WEIGHT_KEY,
+        ] {
+            let knob = knob_for_key(key).unwrap_or_else(|| panic!("{key} must be covered"));
+            assert_eq!(knob.status, ConfigRuntimeStatus::Active, "{key}");
+        }
     }
 
     #[test]

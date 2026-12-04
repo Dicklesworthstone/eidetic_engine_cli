@@ -15,27 +15,30 @@ use serde::Serialize;
 use toml_edit::{DocumentMut, Item};
 
 use crate::config::{
-    ConfigFile, ConfigLayers, ConfigShowEntry, ConfigShowReport, EnvironmentConfigError,
-    GRAPH_CAUSAL_MIN_COST_NORMALIZATION_KEY, GRAPH_CURATE_ARTICULATION_PROTECTION_MULTIPLIER_KEY,
-    GRAPH_CURATE_ONION_DECAY_MAX_KEY, GRAPH_FEATURE_CAUSAL_EXPLAIN_ENABLED_KEY,
-    GRAPH_FEATURE_HITS_PROFILES_ENABLED_KEY, GRAPH_FEATURE_LOAD_BEARING_ENABLED_KEY,
-    GRAPH_FEATURE_PACK_DNA_ENABLED_KEY, GRAPH_FEATURE_PPR_ENABLED_KEY,
-    GRAPH_FEATURE_PROXIMITY_ENABLED_KEY, GRAPH_FEATURE_REVISION_DOMINANCE_ENABLED_KEY,
-    GRAPH_FEATURE_SKYLINE_ENABLED_KEY, GRAPH_FEATURE_STRUCTURAL_DECAY_ENABLED_KEY,
-    GRAPH_FEATURE_STRUCTURAL_HEALTH_ENABLED_KEY, GRAPH_GOMORY_HU_SAMPLE_SIZE_KEY,
-    GRAPH_GOMORY_HU_SAMPLE_THRESHOLD_KEY, GRAPH_HEALTH_CONTRADICTION_THRESHOLD_KEY,
-    GRAPH_HITS_PROFILE_BOOST_KEY, GRAPH_MEMORY_DEGRADED_BELOW_PCT_KEY,
-    GRAPH_MEMORY_GROWTH_MULTIPLIER_BASIS_POINTS_KEY, GRAPH_MEMORY_PER_ALGORITHM_CAP_MB_KEY,
-    GRAPH_MEMORY_SNAPSHOT_CAP_MB_KEY, GRAPH_PACK_DNA_MAX_EDGES_KEY, GRAPH_PACK_DNA_MAX_ITEMS_KEY,
-    GRAPH_PPR_ALPHA_KEY, GRAPH_WITNESSES_ALGORITHM_TTL_DAYS_KEY,
-    GRAPH_WITNESSES_RETENTION_DAYS_KEY, MEMORY_INCLUDE_GLOBAL_KEY, MEMORY_PARTICIPATE_KEY,
-    PACK_CANDIDATE_POOL_KEY, PACK_MMR_LAMBDA_KEY, PathExpander, RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
-    SCORING_CANDIDATE_MULTIPLIER_KEY, SCORING_CONFIDENCE_FLOOR_KEY,
-    SCORING_ESTABLISHED_MULTIPLIER_KEY, SCORING_HARMFUL_PENALTY_FLOOR_KEY,
-    SCORING_HARMFUL_PENALTY_PER_HIT_KEY, SCORING_RECENCY_TAU_DAYS_KEY,
-    SCORING_SCOPE_MATCH_BONUS_KEY, SCORING_UTILITY_FLOOR_KEY, SEARCH_DEFAULT_SPEED_KEY,
-    SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
-    SEARCH_SEMANTIC_WEIGHT_KEY, built_in_config, config_from_env, merge_config,
+    CURATION_HARMFUL_WEIGHT_KEY, ConfigFile, ConfigLayers, ConfigShowEntry, ConfigShowReport,
+    ConfigValueSource, EnvironmentConfigError, GRAPH_CAUSAL_MIN_COST_NORMALIZATION_KEY,
+    GRAPH_CURATE_ARTICULATION_PROTECTION_MULTIPLIER_KEY, GRAPH_CURATE_ONION_DECAY_MAX_KEY,
+    GRAPH_FEATURE_CAUSAL_EXPLAIN_ENABLED_KEY, GRAPH_FEATURE_HITS_PROFILES_ENABLED_KEY,
+    GRAPH_FEATURE_LOAD_BEARING_ENABLED_KEY, GRAPH_FEATURE_PACK_DNA_ENABLED_KEY,
+    GRAPH_FEATURE_PPR_ENABLED_KEY, GRAPH_FEATURE_PROXIMITY_ENABLED_KEY,
+    GRAPH_FEATURE_REVISION_DOMINANCE_ENABLED_KEY, GRAPH_FEATURE_SKYLINE_ENABLED_KEY,
+    GRAPH_FEATURE_STRUCTURAL_DECAY_ENABLED_KEY, GRAPH_FEATURE_STRUCTURAL_HEALTH_ENABLED_KEY,
+    GRAPH_GOMORY_HU_SAMPLE_SIZE_KEY, GRAPH_GOMORY_HU_SAMPLE_THRESHOLD_KEY,
+    GRAPH_HEALTH_CONTRADICTION_THRESHOLD_KEY, GRAPH_HITS_PROFILE_BOOST_KEY,
+    GRAPH_MEMORY_DEGRADED_BELOW_PCT_KEY, GRAPH_MEMORY_GROWTH_MULTIPLIER_BASIS_POINTS_KEY,
+    GRAPH_MEMORY_PER_ALGORITHM_CAP_MB_KEY, GRAPH_MEMORY_SNAPSHOT_CAP_MB_KEY,
+    GRAPH_PACK_DNA_MAX_EDGES_KEY, GRAPH_PACK_DNA_MAX_ITEMS_KEY, GRAPH_PPR_ALPHA_KEY,
+    GRAPH_WITNESSES_ALGORITHM_TTL_DAYS_KEY, GRAPH_WITNESSES_RETENTION_DAYS_KEY,
+    MEMORY_INCLUDE_GLOBAL_KEY, MEMORY_PARTICIPATE_KEY, PACK_CANDIDATE_POOL_KEY,
+    PACK_DEFAULT_FORMAT_KEY, PACK_MMR_LAMBDA_KEY, PathExpander, RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+    RUNTIME_IMPORT_BATCH_SIZE_KEY, RUNTIME_JOB_BUDGET_MS_KEY, SCORING_CANDIDATE_MULTIPLIER_KEY,
+    SCORING_CONFIDENCE_FLOOR_KEY, SCORING_ESTABLISHED_MULTIPLIER_KEY,
+    SCORING_HARMFUL_PENALTY_FLOOR_KEY, SCORING_HARMFUL_PENALTY_PER_HIT_KEY,
+    SCORING_RECENCY_TAU_DAYS_KEY, SCORING_SCOPE_MATCH_BONUS_KEY, SCORING_UTILITY_FLOOR_KEY,
+    SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY,
+    SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY, SEARCH_SEMANTIC_WEIGHT_KEY,
+    STORAGE_DATABASE_PATH_KEY, STORAGE_INDEX_DIR_KEY, built_in_config, config_from_env,
+    merge_config, retired_config_key_migration,
 };
 
 pub const CONFIG_GET_SCHEMA_V1: &str = "ee.config.get.v1";
@@ -84,6 +87,11 @@ pub enum ConfigSurfaceError {
     UnknownKey {
         key: String,
     },
+    /// The key was explicitly retired rather than left as a silent no-op.
+    RetiredKey {
+        key: String,
+        migration: &'static str,
+    },
     /// The key has no value in the merged configuration. bd-p7wjm.
     ///
     /// Distinct from `UnknownKey` because the two call for opposite actions
@@ -124,6 +132,9 @@ impl fmt::Display for ConfigSurfaceError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnknownKey { key } => write!(formatter, "unknown config key `{key}`"),
+            Self::RetiredKey { key, migration } => {
+                write!(formatter, "retired config key `{key}`: {migration}")
+            }
             Self::UnsetKey { key } => {
                 write!(formatter, "no value for config key `{key}`")
             }
@@ -172,6 +183,7 @@ impl std::error::Error for ConfigSurfaceError {
             Self::Environment { source } => Some(source),
             Self::Read { source, .. } | Self::Write { source, .. } => Some(source),
             Self::UnknownKey { .. }
+            | Self::RetiredKey { .. }
             | Self::UnsetKey { .. }
             | Self::InvalidPattern { .. }
             | Self::InvalidValue { .. }
@@ -246,6 +258,12 @@ pub fn get_config(
     // obtain a `&'static str` for the report. `ConfigShowEntry::key` is
     // already `&'static str`, so the entry supplies it directly and the read
     // path no longer needs a typed table at all.
+    if let Some(migration) = retired_config_key_migration(key) {
+        return Err(ConfigSurfaceError::RetiredKey {
+            key: key.to_owned(),
+            migration,
+        });
+    }
     let report = show_config(options, None)?;
     let entry = report
         .entries
@@ -268,6 +286,12 @@ pub fn set_config(
     value: &str,
     dry_run: bool,
 ) -> Result<ConfigSetReport, ConfigSurfaceError> {
+    if let Some(migration) = retired_config_key_migration(key) {
+        return Err(ConfigSurfaceError::RetiredKey {
+            key: key.to_owned(),
+            migration,
+        });
+    }
     let spec = config_key_spec(key).ok_or_else(|| ConfigSurfaceError::UnknownKey {
         key: key.to_owned(),
     })?;
@@ -678,6 +702,338 @@ fn harmful_feedback_limits_from(
     Ok((limit, window))
 }
 
+/// Minimum and maximum bounds for `curation.harmful_weight` (preserves
+/// `harmful >= helpful` while preventing runaway single-event saturation).
+pub const MIN_CURATION_HARMFUL_WEIGHT: f64 = 1.0;
+pub const MAX_CURATION_HARMFUL_WEIGHT: f64 = 10.0;
+
+/// Safe bounds for `runtime.job_budget_ms` (1 ms ..= 24 hours).
+pub const MIN_RUNTIME_JOB_BUDGET_MS: u64 = 1;
+pub const MAX_RUNTIME_JOB_BUDGET_MS: u64 = 86_400_000;
+
+/// Safe bounds and built-in default for `runtime.import_batch_size`.
+pub const DEFAULT_RUNTIME_IMPORT_BATCH_SIZE: usize = 200;
+pub const MIN_RUNTIME_IMPORT_BATCH_SIZE: usize = 1;
+pub const MAX_RUNTIME_IMPORT_BATCH_SIZE: usize = 10_000;
+
+/// Resolved default format for `ee pack` / `ee context` when no explicit CLI
+/// output flag (`--json`, `--robot`, `--format`) was passed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PackDefaultFormat {
+    Markdown,
+    Mermaid,
+    Json,
+    Toon,
+    Human,
+    Jsonl,
+    Compact,
+    Hook,
+}
+
+impl PackDefaultFormat {
+    #[must_use]
+    pub(crate) const fn renderer(self) -> crate::output::Renderer {
+        match self {
+            Self::Markdown | Self::Mermaid => crate::output::Renderer::Markdown,
+            Self::Json => crate::output::Renderer::Json,
+            Self::Toon => crate::output::Renderer::Toon,
+            Self::Human => crate::output::Renderer::Human,
+            Self::Jsonl => crate::output::Renderer::Jsonl,
+            Self::Compact => crate::output::Renderer::Compact,
+            Self::Hook => crate::output::Renderer::Hook,
+        }
+    }
+}
+
+/// Resolve `pack.default_format` across all config layers when no explicit CLI
+/// output format (`--json`, `--robot`, `--format`, `EE_JSON`, `EE_FORMAT`) was
+/// requested. Defaults to `PackDefaultFormat::Markdown`.
+pub(crate) fn resolve_pack_default_format(
+    workspace_root: &Path,
+) -> Result<PackDefaultFormat, ConfigSurfaceError> {
+    pack_default_format_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn pack_default_format_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<PackDefaultFormat, ConfigSurfaceError> {
+    let Some(raw) = merged.values.pack.default_format.as_deref() else {
+        return Ok(PackDefaultFormat::Markdown);
+    };
+    parse_pack_default_format(raw).ok_or_else(|| ConfigSurfaceError::InvalidValue {
+        key: PACK_DEFAULT_FORMAT_KEY,
+        value: raw.to_owned(),
+        expected: "one of markdown, json, toon, human, jsonl, compact, hook, or mermaid",
+    })
+}
+
+fn parse_pack_default_format(raw: &str) -> Option<PackDefaultFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "markdown" => Some(PackDefaultFormat::Markdown),
+        "mermaid" => Some(PackDefaultFormat::Mermaid),
+        "json" => Some(PackDefaultFormat::Json),
+        "toon" => Some(PackDefaultFormat::Toon),
+        "human" => Some(PackDefaultFormat::Human),
+        "jsonl" => Some(PackDefaultFormat::Jsonl),
+        "compact" => Some(PackDefaultFormat::Compact),
+        "hook" => Some(PackDefaultFormat::Hook),
+        _ => None,
+    }
+}
+
+/// Resolve the cooperative wall-clock budget for bounded steward/maintenance
+/// jobs (`runtime.job_budget_ms`).
+///
+/// Precedence: explicit CLI `--time-limit-ms` wins; otherwise an explicitly
+/// configured `runtime.job_budget_ms` (project or user config) applies; when
+/// only the built-in default is present, returns `Ok(None)` so each `JobType`
+/// retains its own documented built-in default budget.
+pub(crate) fn resolve_runtime_job_budget_ms(
+    workspace_root: &Path,
+    explicit: Option<u64>,
+) -> Result<Option<u64>, ConfigSurfaceError> {
+    if explicit.is_some() {
+        return Ok(explicit);
+    }
+    runtime_job_budget_ms_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn runtime_job_budget_ms_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<Option<u64>, ConfigSurfaceError> {
+    let Some(source) = merged.source(RUNTIME_JOB_BUDGET_MS_KEY) else {
+        return Ok(None);
+    };
+    if source == ConfigValueSource::Default {
+        return Ok(None);
+    }
+    let Some(budget) = merged.values.runtime.job_budget_ms else {
+        return Ok(None);
+    };
+    if !(MIN_RUNTIME_JOB_BUDGET_MS..=MAX_RUNTIME_JOB_BUDGET_MS).contains(&budget) {
+        return Err(ConfigSurfaceError::InvalidValue {
+            key: RUNTIME_JOB_BUDGET_MS_KEY,
+            value: budget.to_string(),
+            expected: "an integer in the range 1..=86400000",
+        });
+    }
+    Ok(Some(budget))
+}
+
+/// Resolve the per-batch chunk size for JSONL and CASS importers
+/// (`runtime.import_batch_size`, default 200, bounded to `1..=10000`).
+pub(crate) fn resolve_runtime_import_batch_size(
+    workspace_root: &Path,
+) -> Result<usize, ConfigSurfaceError> {
+    runtime_import_batch_size_from(&merged_workspace_config(workspace_root)?)
+}
+
+/// Resolve an explicitly configured `runtime.import_batch_size` override
+/// (returns `Ok(None)` when only the built-in default is present, allowing
+/// subsystems with tighter built-in row caps such as CASS span refresh to
+/// preserve their default unless the operator explicitly configured a value).
+pub(crate) fn resolve_runtime_import_batch_size_override(
+    workspace_root: &Path,
+) -> Result<Option<usize>, ConfigSurfaceError> {
+    let merged = merged_workspace_config(workspace_root)?;
+    let Some(source) = merged.source(RUNTIME_IMPORT_BATCH_SIZE_KEY) else {
+        return Ok(None);
+    };
+    if source == ConfigValueSource::Default {
+        return Ok(None);
+    }
+    runtime_import_batch_size_from(&merged).map(Some)
+}
+
+fn runtime_import_batch_size_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<usize, ConfigSurfaceError> {
+    let Some(raw) = merged.values.runtime.import_batch_size else {
+        return Ok(DEFAULT_RUNTIME_IMPORT_BATCH_SIZE);
+    };
+    let converted = usize::try_from(raw)
+        .ok()
+        .filter(|size| {
+            (MIN_RUNTIME_IMPORT_BATCH_SIZE..=MAX_RUNTIME_IMPORT_BATCH_SIZE).contains(size)
+        })
+        .ok_or_else(|| ConfigSurfaceError::InvalidValue {
+            key: RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            value: raw.to_string(),
+            expected: "an integer in the range 1..=10000",
+        })?;
+    Ok(converted)
+}
+
+/// Resolve the harmful-outcome weight (`curation.harmful_weight`, built-in
+/// default `2.5`, bounded to `1.0..=10.0` so harmful feedback always weighs at
+/// least as much as helpful feedback).
+pub(crate) fn resolve_curation_harmful_weight(
+    workspace_root: &Path,
+) -> Result<f64, ConfigSurfaceError> {
+    curation_harmful_weight_from(&merged_workspace_config(workspace_root)?)
+}
+
+/// Resolve an explicitly configured `curation.harmful_weight` override (returns
+/// `Ok(None)` when only the built-in default is present, so regret scoring can
+/// preserve its built-in 1.5 default unless configured).
+pub(crate) fn resolve_curation_harmful_weight_override(
+    workspace_root: &Path,
+) -> Result<Option<f64>, ConfigSurfaceError> {
+    let merged = merged_workspace_config(workspace_root)?;
+    let Some(source) = merged.source(CURATION_HARMFUL_WEIGHT_KEY) else {
+        return Ok(None);
+    };
+    if source == ConfigValueSource::Default {
+        return Ok(None);
+    }
+    curation_harmful_weight_from(&merged).map(Some)
+}
+
+fn curation_harmful_weight_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<f64, ConfigSurfaceError> {
+    let weight = merged
+        .values
+        .curation
+        .harmful_weight
+        .unwrap_or(crate::core::bayes::DEFAULT_HARMFUL_WEIGHT);
+    if !weight.is_finite()
+        || !(MIN_CURATION_HARMFUL_WEIGHT..=MAX_CURATION_HARMFUL_WEIGHT).contains(&weight)
+    {
+        return Err(ConfigSurfaceError::InvalidValue {
+            key: CURATION_HARMFUL_WEIGHT_KEY,
+            value: weight.to_string(),
+            expected: "a finite number in the range 1.0..=10.0",
+        });
+    }
+    Ok(weight)
+}
+
+/// Resolve the workspace database path with full precedence:
+/// `--database` > `EE_DATABASE_PATH` > `.ee/config.toml [storage].database_path`
+/// > user `[storage].database_path` > `<workspace>/.ee/ee.db`.
+///
+/// The built-in `Default` value (`~/.local/share/ee/ee.db`) does NOT override
+/// per-workspace isolation; only an explicit CLI, env, project, or user config
+/// entry redirects the store, and any configured path must honor `EE_FS_BOUNDARY`.
+pub(crate) fn resolve_workspace_database_path(
+    workspace_root: &Path,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, ConfigSurfaceError> {
+    if let Some(path) = explicit {
+        return Ok(path.to_path_buf());
+    }
+    let boundary = crate::util::fs_boundary().map_err(|source| ConfigSurfaceError::Read {
+        path: workspace_root.to_path_buf(),
+        source,
+    })?;
+    workspace_database_path_from_with_boundary(
+        workspace_root,
+        &merged_workspace_config(workspace_root)?,
+        boundary.as_ref(),
+    )
+}
+
+fn workspace_database_path_from_with_boundary(
+    workspace_root: &Path,
+    merged: &crate::config::MergedConfig,
+    boundary: Option<&crate::util::FsBoundary>,
+) -> Result<PathBuf, ConfigSurfaceError> {
+    let canonical_workspace =
+        crate::config::workspace::canonical_workspace_root_or_lexical(workspace_root);
+    let configured = merged
+        .source(STORAGE_DATABASE_PATH_KEY)
+        .filter(|source| *source != ConfigValueSource::Default)
+        .and_then(|_| merged.values.storage.database_path.as_deref());
+    let Some(path) = configured else {
+        return Ok(canonical_workspace.join(".ee").join("ee.db"));
+    };
+    resolve_configured_storage_path(
+        path,
+        &canonical_workspace,
+        STORAGE_DATABASE_PATH_KEY,
+        boundary,
+    )
+}
+
+/// Resolve the workspace index directory with full precedence:
+/// `--index-dir` > `EE_INDEX_DIR` > `.ee/config.toml [storage].index_dir`
+/// > user `[storage].index_dir` > `resolve_store_index_dir(workspace, db, None)`.
+///
+/// As with `storage.database_path`, the built-in `Default` value does NOT
+/// override per-workspace isolation; any explicitly configured directory honors
+/// `EE_FS_BOUNDARY`.
+pub(crate) fn resolve_workspace_index_dir(
+    workspace_root: &Path,
+    database_path: Option<&Path>,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, ConfigSurfaceError> {
+    if let Some(dir) = explicit {
+        return Ok(dir.to_path_buf());
+    }
+    let boundary = crate::util::fs_boundary().map_err(|source| ConfigSurfaceError::Read {
+        path: workspace_root.to_path_buf(),
+        source,
+    })?;
+    workspace_index_dir_from_with_boundary(
+        workspace_root,
+        database_path,
+        &merged_workspace_config(workspace_root)?,
+        boundary.as_ref(),
+    )
+}
+
+fn workspace_index_dir_from_with_boundary(
+    workspace_root: &Path,
+    database_path: Option<&Path>,
+    merged: &crate::config::MergedConfig,
+    boundary: Option<&crate::util::FsBoundary>,
+) -> Result<PathBuf, ConfigSurfaceError> {
+    let configured = merged
+        .source(STORAGE_INDEX_DIR_KEY)
+        .filter(|source| *source != ConfigValueSource::Default)
+        .and_then(|_| merged.values.storage.index_dir.as_deref());
+    let Some(dir) = configured else {
+        return Ok(crate::config::workspace::resolve_store_index_dir(
+            workspace_root,
+            database_path,
+            None,
+        ));
+    };
+    let canonical_workspace =
+        crate::config::workspace::canonical_workspace_root_or_lexical(workspace_root);
+    resolve_configured_storage_path(dir, &canonical_workspace, STORAGE_INDEX_DIR_KEY, boundary)
+}
+
+fn resolve_configured_storage_path(
+    configured: &Path,
+    workspace_root: &Path,
+    key: &'static str,
+    boundary: Option<&crate::util::FsBoundary>,
+) -> Result<PathBuf, ConfigSurfaceError> {
+    if configured.as_os_str().is_empty() {
+        return Err(ConfigSurfaceError::InvalidValue {
+            key,
+            value: String::new(),
+            expected: "a non-empty filesystem path",
+        });
+    }
+    let resolved = if configured.is_absolute() {
+        configured.to_path_buf()
+    } else {
+        workspace_root.join(configured)
+    };
+    if let Some(boundary) = boundary {
+        return boundary
+            .ensure_within(&resolved)
+            .map_err(|source| ConfigSurfaceError::Read {
+                path: resolved,
+                source,
+            });
+    }
+    Ok(resolved)
+}
+
 /// A positive `u32` from a `u64` config value. The config layer accepts any
 /// `u64`, and a zero or an overflow caught further down would be reported
 /// under a CLI flag's name rather than the key that actually holds it.
@@ -1071,15 +1427,19 @@ enum GraphValueKind {
     Bool,
     ScoringFloat,
     UnitFloat,
+    HarmfulWeight,
     PositiveFloat,
     NonNegativeFloat,
     UnsignedInteger,
     PositiveInteger,
     PositiveU32,
+    JobBudgetMs,
+    ImportBatchSize,
     PercentInteger,
     UnsignedIntegerMap,
     RerankMode,
     SearchSpeed,
+    PackFormat,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1095,6 +1455,26 @@ fn config_key_spec(key: &str) -> Option<GraphKeySpec> {
             key: crate::config::RUNTIME_EXPLANATION_BUDGET_MS_KEY,
             path: &["runtime", "explanation_budget_ms"],
             kind: GraphValueKind::UnsignedInteger,
+        }),
+        RUNTIME_JOB_BUDGET_MS_KEY => Some(GraphKeySpec {
+            key: RUNTIME_JOB_BUDGET_MS_KEY,
+            path: &["runtime", "job_budget_ms"],
+            kind: GraphValueKind::JobBudgetMs,
+        }),
+        RUNTIME_IMPORT_BATCH_SIZE_KEY => Some(GraphKeySpec {
+            key: RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            path: &["runtime", "import_batch_size"],
+            kind: GraphValueKind::ImportBatchSize,
+        }),
+        PACK_DEFAULT_FORMAT_KEY => Some(GraphKeySpec {
+            key: PACK_DEFAULT_FORMAT_KEY,
+            path: &["pack", "default_format"],
+            kind: GraphValueKind::PackFormat,
+        }),
+        CURATION_HARMFUL_WEIGHT_KEY => Some(GraphKeySpec {
+            key: CURATION_HARMFUL_WEIGHT_KEY,
+            path: &["curation", "harmful_weight"],
+            kind: GraphValueKind::HarmfulWeight,
         }),
         RETRIEVAL_STALE_ANCHOR_PENALTY_KEY => Some(GraphKeySpec {
             key: RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
@@ -1383,6 +1763,18 @@ fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, Config
                 ))
             }
         }
+        GraphValueKind::HarmfulWeight => {
+            let value = parse_finite_float(spec, raw, "a finite number in the range 1.0..=10.0")?;
+            if (MIN_CURATION_HARMFUL_WEIGHT..=MAX_CURATION_HARMFUL_WEIGHT).contains(&value) {
+                Ok(TomlScalar::Float(value))
+            } else {
+                Err(invalid_value(
+                    spec,
+                    raw,
+                    "a finite number in the range 1.0..=10.0",
+                ))
+            }
+        }
         GraphValueKind::PositiveFloat => {
             let value = parse_finite_float(spec, raw, "a finite number greater than 0.0")?;
             if value > 0.0 {
@@ -1431,6 +1823,32 @@ fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, Config
             }
             Ok(TomlScalar::Integer(i64::from(value)))
         }
+        GraphValueKind::JobBudgetMs => {
+            let value = raw
+                .parse::<u64>()
+                .map_err(|_| invalid_value(spec, raw, "an integer in the range 1..=86400000"))?;
+            if !(MIN_RUNTIME_JOB_BUDGET_MS..=MAX_RUNTIME_JOB_BUDGET_MS).contains(&value) {
+                return Err(invalid_value(
+                    spec,
+                    raw,
+                    "an integer in the range 1..=86400000",
+                ));
+            }
+            Ok(TomlScalar::Integer(value as i64))
+        }
+        GraphValueKind::ImportBatchSize => {
+            let value = raw
+                .parse::<usize>()
+                .map_err(|_| invalid_value(spec, raw, "an integer in the range 1..=10000"))?;
+            if !(MIN_RUNTIME_IMPORT_BATCH_SIZE..=MAX_RUNTIME_IMPORT_BATCH_SIZE).contains(&value) {
+                return Err(invalid_value(
+                    spec,
+                    raw,
+                    "an integer in the range 1..=10000",
+                ));
+            }
+            Ok(TomlScalar::Integer(value as i64))
+        }
         GraphValueKind::PositiveInteger => {
             let value = raw
                 .parse::<u64>()
@@ -1471,6 +1889,21 @@ fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, Config
                 spec,
                 raw,
                 "`fast`, `balanced`, or `thorough`",
+            )),
+        },
+        GraphValueKind::PackFormat => match raw.trim().to_ascii_lowercase().as_str() {
+            "markdown" => Ok(TomlScalar::String("markdown")),
+            "json" => Ok(TomlScalar::String("json")),
+            "toon" => Ok(TomlScalar::String("toon")),
+            "human" => Ok(TomlScalar::String("human")),
+            "jsonl" => Ok(TomlScalar::String("jsonl")),
+            "compact" => Ok(TomlScalar::String("compact")),
+            "hook" => Ok(TomlScalar::String("hook")),
+            "mermaid" => Ok(TomlScalar::String("mermaid")),
+            _ => Err(invalid_value(
+                spec,
+                raw,
+                "one of `markdown`, `json`, `toon`, `human`, `jsonl`, `compact`, `hook`, or `mermaid`",
             )),
         },
     }

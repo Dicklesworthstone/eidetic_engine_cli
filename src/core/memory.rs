@@ -3911,10 +3911,20 @@ fn prepare_remember_memory_with_store(
     } else {
         resolve_memory_write_workspace_path(options.workspace_path, options.dry_run)?
     };
-    let default_database_path = options
-        .database_path
-        .map(absolute_path_from_cwd)
-        .unwrap_or_else(|| caller_workspace_path.join(".ee").join("ee.db"));
+    let default_database_path = match options.database_path {
+        Some(path) => absolute_path_from_cwd(path),
+        None => crate::core::config_surface::resolve_workspace_database_path(
+            &caller_workspace_path,
+            None,
+        )
+        .map_err(|error| DomainError::Configuration {
+            message: format!("Failed to resolve storage.database_path: {error}"),
+            repair: Some(
+                "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                    .to_owned(),
+            ),
+        })?,
+    };
     let workspace_path = store_override
         .map(|store| store.workspace_path.clone())
         .unwrap_or_else(|| caller_workspace_path.clone());
@@ -3924,15 +3934,21 @@ fn prepare_remember_memory_with_store(
     let workspace_id = store_override
         .map(|store| store.workspace_id.clone())
         .unwrap_or_else(|| stable_workspace_id(&workspace_path));
-    let index_dir = store_override
-        .map(|store| store.index_dir.clone())
-        .unwrap_or_else(|| {
-            crate::config::workspace::resolve_store_index_dir(
-                &workspace_path,
-                Some(&database_path),
-                None,
-            )
-        });
+    let index_dir = match store_override {
+        Some(store) => store.index_dir.clone(),
+        None => crate::core::config_surface::resolve_workspace_index_dir(
+            &workspace_path,
+            Some(&database_path),
+            None,
+        )
+        .map_err(|error| DomainError::Configuration {
+            message: format!("Failed to resolve storage.index_dir: {error}"),
+            repair: Some(
+                "Check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
+                    .to_owned(),
+            ),
+        })?,
+    };
     let content = MemoryContent::parse(options.content)
         .map_err(|error| remember_usage_error(error.to_string()))?
         .as_str()
@@ -9627,11 +9643,18 @@ fn reconcile_remember_replay_index(
     };
     let index_dir = store_override.map_or_else(
         || {
-            crate::config::workspace::resolve_store_index_dir(
+            crate::core::config_surface::resolve_workspace_index_dir(
                 &workspace_path,
                 Some(&database_path),
                 None,
             )
+            .unwrap_or_else(|_| {
+                crate::config::workspace::resolve_store_index_dir(
+                    &workspace_path,
+                    Some(&database_path),
+                    None,
+                )
+            })
         },
         |store| store.index_dir.clone(),
     );
@@ -10972,15 +10995,32 @@ where
         } else {
             resolve_memory_write_workspace_path(options.workspace_path, false)?
         };
-        let database_path = options
-            .database_path
-            .map(absolute_path_from_cwd)
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
-        let index_dir = crate::config::workspace::resolve_store_index_dir(
+        let database_path = match options.database_path {
+            Some(path) => absolute_path_from_cwd(path),
+            None => crate::core::config_surface::resolve_workspace_database_path(
+                &workspace_path,
+                None,
+            )
+            .map_err(|error| DomainError::Configuration {
+                message: format!("Failed to resolve storage.database_path: {error}"),
+                repair: Some(
+                    "Check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                        .to_owned(),
+                ),
+            })?,
+        };
+        let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
             &workspace_path,
             Some(&database_path),
             None,
-        );
+        )
+        .map_err(|error| DomainError::Configuration {
+            message: format!("Failed to resolve storage.index_dir: {error}"),
+            repair: Some(
+                "Check `--index-dir`, `EE_INDEX_DIR`, or `[storage].index_dir` in `.ee/config.toml`."
+                    .to_owned(),
+            ),
+        })?;
         let owned_connection;
         let (connection, workspace_id) = if let Some(session) = batch_session
             .as_ref()
@@ -14155,11 +14195,18 @@ where
             );
         }
     };
-    let index_dir = crate::config::workspace::resolve_store_index_dir(
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
         Path::new(&workspace.path),
         Some(options.database_path),
         None,
-    );
+    )
+    .unwrap_or_else(|_| {
+        crate::config::workspace::resolve_store_index_dir(
+            Path::new(&workspace.path),
+            Some(options.database_path),
+            None,
+        )
+    });
 
     // N15.2 (bd-17c65.14.15.3): turn on the immutable-revision write path.
     //

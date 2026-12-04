@@ -950,6 +950,37 @@ impl Cli {
         }
     }
 
+    /// Returns the effective context-pack `(Renderer, OutputFormat)` for
+    /// `workspace_root`. Explicit CLI output flags (`--json`, `--robot`,
+    /// `--format`, `EE_FORMAT`) always win; otherwise `[pack].default_format`
+    /// is read from the merged workspace config (defaulting to Markdown).
+    pub(crate) fn context_output_format_for_workspace(
+        &self,
+        workspace_root: &Path,
+    ) -> Result<(output::Renderer, OutputFormat), crate::core::config_surface::ConfigSurfaceError>
+    {
+        if self.json
+            || self.robot
+            || self.format_explicit
+            || self.format != OutputFormat::Human
+            || crate::config::read_env_var(crate::config::EnvVar::Format).is_some()
+        {
+            return Ok((self.context_renderer(), self.format));
+        }
+        let configured = crate::core::config_surface::resolve_pack_default_format(workspace_root)?;
+        let format = match configured {
+            crate::core::config_surface::PackDefaultFormat::Markdown => OutputFormat::Markdown,
+            crate::core::config_surface::PackDefaultFormat::Mermaid => OutputFormat::Mermaid,
+            crate::core::config_surface::PackDefaultFormat::Json => OutputFormat::Json,
+            crate::core::config_surface::PackDefaultFormat::Toon => OutputFormat::Toon,
+            crate::core::config_surface::PackDefaultFormat::Human => OutputFormat::Human,
+            crate::core::config_surface::PackDefaultFormat::Jsonl => OutputFormat::Jsonl,
+            crate::core::config_surface::PackDefaultFormat::Compact => OutputFormat::Compact,
+            crate::core::config_surface::PackDefaultFormat::Hook => OutputFormat::Hook,
+        };
+        Ok((configured.renderer(), format))
+    }
+
     #[must_use]
     pub fn fields_level(&self) -> FieldsLevel {
         if self.fields.needs_full_render() {
@@ -25452,12 +25483,17 @@ where
     };
     // bd-hin8m: like every write surface since 91cf7bcbd, an import into a
     // storeless address is refused instead of planting a new store there.
-    if !options.dry_run
-        && let Err(error) = crate::core::ensure_addressed_database_exists(
-            &crate::cass::import::database_path(&options),
-        )
-    {
-        return write_domain_error(&error, cli.renderer(), stdout, stderr);
+    if !options.dry_run {
+        let database_path = match crate::cass::import::resolve_database_path(&options) {
+            Ok(path) => path,
+            Err(error) => {
+                let domain_error = config_surface_error_to_domain(error);
+                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+            }
+        };
+        if let Err(error) = crate::core::ensure_addressed_database_exists(&database_path) {
+            return write_domain_error(&error, cli.renderer(), stdout, stderr);
+        }
     }
 
     // bd-reality-core-convergence-1azkt.44: honour the operator's `[cass]
@@ -25727,11 +25763,18 @@ async fn publish_cass_import_index(
         .map(PathBuf::from)
         .ok_or_else(|| "committed CASS import report omitted its database path".to_owned())?;
     let workspace_path = PathBuf::from(&report.workspace_path);
-    let index_dir = crate::config::workspace::resolve_store_index_dir(
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
         &workspace_path,
         Some(&database_path),
         None,
-    );
+    )
+    .unwrap_or_else(|_| {
+        crate::config::workspace::resolve_store_index_dir(
+            &workspace_path,
+            Some(&database_path),
+            None,
+        )
+    });
     let connection = DbConnection::open_file(&database_path)
         .map_err(|error| format!("failed to reopen the committed import database: {error}"))?;
     let workspace_id = resolve_database_workspace_id(&connection, &workspace_path)
@@ -29688,6 +29731,15 @@ where
     let Some(explanation) =
         crate::core::config_explain::explain(key, effective_value, merged.source(key))
     else {
+        if let Some(migration) = crate::config::retired_config_key_migration(key) {
+            let domain_error = config_surface_error_to_domain(
+                crate::core::config_surface::ConfigSurfaceError::RetiredKey {
+                    key: key.to_owned(),
+                    migration,
+                },
+            );
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
         // An honest miss rather than a crash: the key has no entry in the knob
         // registry, so there is nothing truthful to say about its effect.
         // Reuses the existing surface error so the envelope and exit code
@@ -30358,8 +30410,33 @@ fn append_list(out: &mut String, indent: &str, label: &str, values: &[String], e
     }
 }
 
+fn resolve_cli_database_path(
+    workspace_path: &Path,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, DomainError> {
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, explicit)
+        .map_err(config_surface_error_to_domain)
+}
+
+fn resolve_cli_index_dir(
+    workspace_path: &Path,
+    database_path: Option<&Path>,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, DomainError> {
+    crate::core::config_surface::resolve_workspace_index_dir(
+        workspace_path,
+        database_path,
+        explicit,
+    )
+    .map_err(config_surface_error_to_domain)
+}
+
 fn config_surface_error_to_domain(error: ConfigSurfaceError) -> DomainError {
     match error {
+        ConfigSurfaceError::RetiredKey { key, migration } => DomainError::Configuration {
+            message: format!("Config key `{key}` has been retired."),
+            repair: Some(migration.to_owned()),
+        },
         // bd-p7wjm: `set` genuinely supports a narrow typed surface, so
         // "unknown" is honest here. The old repair hint answered a question
         // nobody asked: a user who mistyped
@@ -30368,8 +30445,8 @@ fn config_surface_error_to_domain(error: ConfigSurfaceError) -> DomainError {
             message: format!("`{key}` is not a config key that `ee config set` can write."),
             repair: Some(
                 "`ee config set` writes supported typed keys in `graph.*`, `search.*`, \
-                 `scoring.*`, `memory.*`, and `pack.candidate_pool`; run `ee config show --json` \
-                 to see every key with a value, and \
+                 `scoring.*`, `memory.*`, `pack.*`, `runtime.*`, and `curation.harmful_weight`; \
+                 run `ee config show --json` to see every key with a value, and \
                  set anything else directly in `.ee/config.toml`."
                     .into(),
             ),
@@ -39029,9 +39106,7 @@ fn graph_database_path(
     explicit_database: Option<&Path>,
 ) -> Result<PathBuf, DomainError> {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = explicit_database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace, explicit_database)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -41046,9 +41121,10 @@ fn resolve_memory_store_target(
         });
     }
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = database
-        .map(|path| resolve_cli_workspace_path(path))
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match database {
+        Some(path) => resolve_cli_workspace_path(path),
+        None => resolve_cli_database_path(&workspace, None)?,
+    };
     crate::core::ensure_addressed_database_exists(&database_path)?;
     Ok(MemoryStoreTarget {
         workspace,
@@ -43645,11 +43721,15 @@ where
     write_context_text(renderer, stdout, stderr, output_path, &rendered)
 }
 
-fn validate_context_stream_request(cli: &Cli, args: &ContextArgs) -> Result<(), DomainError> {
+fn validate_context_stream_request_with_renderer(
+    renderer: output::Renderer,
+    requested_format: OutputFormat,
+    args: &ContextArgs,
+) -> Result<(), DomainError> {
     if !args.stream {
         return Ok(());
     }
-    if cli.format == OutputFormat::Binary {
+    if requested_format == OutputFormat::Binary {
         return Err(DomainError::Usage {
             message: "`ee context --stream` cannot be combined with --format binary.".to_string(),
             repair: Some(
@@ -43668,7 +43748,7 @@ fn validate_context_stream_request(cli: &Cli, args: &ContextArgs) -> Result<(), 
             ),
         });
     }
-    match cli.context_renderer() {
+    match renderer {
         output::Renderer::Json | output::Renderer::Jsonl => Ok(()),
         _ => Err(DomainError::Usage {
             message:
@@ -43679,9 +43759,24 @@ fn validate_context_stream_request(cli: &Cli, args: &ContextArgs) -> Result<(), 
     }
 }
 
+#[cfg(test)]
 fn context_json_cache_enabled(cli: &Cli, args: &ContextArgs, deprecated_alias: bool) -> bool {
-    cli.context_renderer() == output::Renderer::Json
-        && cli.format != OutputFormat::Binary
+    context_json_cache_enabled_with_renderer(
+        cli.context_renderer(),
+        cli.format,
+        args,
+        deprecated_alias,
+    )
+}
+
+fn context_json_cache_enabled_with_renderer(
+    renderer: output::Renderer,
+    requested_format: OutputFormat,
+    args: &ContextArgs,
+    deprecated_alias: bool,
+) -> bool {
+    renderer == output::Renderer::Json
+        && requested_format != OutputFormat::Binary
         && !deprecated_alias
         && !args.explain
         && !args.explain_gaps
@@ -45246,13 +45341,38 @@ where
     };
 
     let workspace_path = resolve_cli_workspace_path(&cli.resolve_workspace());
+    let (context_renderer, context_format) =
+        match cli.context_output_format_for_workspace(&workspace_path) {
+            Ok(pair) => pair,
+            Err(error) => {
+                let domain_error = config_surface_error_to_domain(error);
+                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+            }
+        };
+    let resolved_database_path =
+        match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+            Ok(path) => path,
+            Err(domain_error) => {
+                return write_domain_error(&domain_error, context_renderer, stdout, stderr);
+            }
+        };
+    let resolved_index_dir = match resolve_cli_index_dir(
+        &workspace_path,
+        Some(&resolved_database_path),
+        args.index_dir.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, context_renderer, stdout, stderr);
+        }
+    };
     // GH #49: an omitted `--candidate-pool` follows `pack.candidate_pool`.
     // `ee pack` resolves this (with lens overrides) before bridging here.
     let candidate_pool = match args.candidate_pool {
         Some(pool) => pool,
         None => match configured_pack_candidate_pool(&workspace_path) {
             Ok(pool) => pool,
-            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+            Err(error) => return write_domain_error(&error, context_renderer, stdout, stderr),
         },
     };
     let advisory_workspace_id =
@@ -45268,7 +45388,12 @@ where
         args.include_non_affecting_degradations,
     )
     .with_pack_dna(args.explain && !args.no_pack_dna)
-    .with_cache_json_response(context_json_cache_enabled(cli, args, deprecated_alias));
+    .with_cache_json_response(context_json_cache_enabled_with_renderer(
+        context_renderer,
+        context_format,
+        args,
+        deprecated_alias,
+    ));
     let redaction = effective_redaction_level(
         &workspace_path,
         args.redaction,
@@ -45277,15 +45402,17 @@ where
     );
     let mut filters = crate::models::QueryFilters::default();
     filters.temporal.as_of = args.as_of;
-    if let Err(domain_error) = validate_context_stream_request(cli, args) {
-        return write_domain_error(&domain_error, cli.context_renderer(), stdout, stderr);
+    if let Err(domain_error) =
+        validate_context_stream_request_with_renderer(context_renderer, context_format, args)
+    {
+        return write_domain_error(&domain_error, context_renderer, stdout, stderr);
     }
     let options = ContextPackOptions {
         task_paths: args.task_paths.clone(),
         workspace_path: workspace_path.clone(),
         bead_id: args.bead_id.clone(),
-        database_path: args.database.clone(),
-        index_dir: args.index_dir.clone(),
+        database_path: Some(resolved_database_path),
+        index_dir: Some(resolved_index_dir),
         query: args.query.clone(),
         speed: args.speed,
         source_mode: args.source_mode,
@@ -45354,7 +45481,7 @@ where
         let request = match context_request_from_options(&options) {
             Ok(request) => request,
             Err(error) => {
-                return write_context_pack_error(&error, cli.context_renderer(), stdout, stderr);
+                return write_context_pack_error(&error, context_renderer, stdout, stderr);
             }
         };
         let mut frame_options =
@@ -45369,7 +45496,7 @@ where
                 ),
             };
             let stdout = writer.into_inner();
-            return write_domain_error(&domain_error, cli.context_renderer(), stdout, stderr);
+            return write_domain_error(&domain_error, context_renderer, stdout, stderr);
         }
         let mut response = match run_pack() {
             Ok(run) => run.response,
@@ -45391,7 +45518,7 @@ where
                             ),
                         };
                         let stdout = writer.into_inner();
-                        write_domain_error(&domain_error, cli.context_renderer(), stdout, stderr)
+                        write_domain_error(&domain_error, context_renderer, stdout, stderr)
                     }
                 };
             }
@@ -45416,8 +45543,8 @@ where
         let mut delta_sink = io::sink();
         let mut delta_err_sink = io::sink();
         let _ = maybe_write_context_delta(
-            cli.context_renderer(),
-            cli.format,
+            context_renderer,
+            context_format,
             args,
             &workspace_path,
             &mut response,
@@ -45446,7 +45573,7 @@ where
                             ),
                         };
                         let stdout = writer.into_inner();
-                        write_domain_error(&domain_error, cli.context_renderer(), stdout, stderr)
+                        write_domain_error(&domain_error, context_renderer, stdout, stderr)
                     }
                 }
             }
@@ -45475,8 +45602,8 @@ where
             if args.explain_gaps {
                 let report = crate::pack::explain_coverage_gap(&args.query, &response.data.pack);
                 return write_coverage_gap_report(
-                    cli.context_renderer(),
-                    cli.format,
+                    context_renderer,
+                    context_format,
                     args.output.as_deref(),
                     &report,
                     stdout,
@@ -45486,8 +45613,8 @@ where
             attach_revisable_pack_metadata(&mut response, args.mesh_mode, command);
             let render_options = output::ContextJsonRenderOptions::from(output_options);
             if let Some(exit) = maybe_write_context_delta(
-                cli.context_renderer(),
-                cli.format,
+                context_renderer,
+                context_format,
                 args,
                 &workspace_path,
                 &mut response,
@@ -45498,8 +45625,8 @@ where
                 return exit;
             }
             write_context_response(
-                cli.context_renderer(),
-                cli.format,
+                context_renderer,
+                context_format,
                 &response,
                 Some(&redaction),
                 render_options,
@@ -45515,7 +45642,7 @@ where
                 stderr,
             )
         }
-        Err(error) => write_context_pack_error(&error, cli.renderer(), stdout, stderr),
+        Err(error) => write_context_pack_error(&error, context_renderer, stdout, stderr),
     }
 }
 
@@ -45555,10 +45682,15 @@ where
     // sessions. Every miss is an honest full-pack fallback.
     let resolved_last_hash;
     let prior_pack_hash = if prior_pack_hash.eq_ignore_ascii_case("last") {
-        let database_path = args
-            .database
-            .clone()
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+        let database_path = crate::core::config_surface::resolve_workspace_database_path(
+            workspace_path,
+            args.database.as_deref(),
+        )
+        .unwrap_or_else(|_| {
+            args.database
+                .clone()
+                .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"))
+        });
         match resolve_last_baseline_hash(&database_path, workspace_path, args.task_key.as_deref()) {
             Ok(LastBaselineResolution::Resolved(hash)) => {
                 resolved_last_hash = hash;
@@ -46921,15 +47053,27 @@ where
     W: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
-    let index_dir = crate::config::workspace::resolve_store_index_dir(
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &workspace_path,
+        args.database.as_deref(),
+    )
+    .unwrap_or_else(|_| {
+        args.database
+            .clone()
+            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"))
+    });
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
         &workspace_path,
         Some(&database_path),
         args.index_dir.as_deref(),
-    );
+    )
+    .unwrap_or_else(|_| {
+        crate::config::workspace::resolve_store_index_dir(
+            &workspace_path,
+            Some(&database_path),
+            args.index_dir.as_deref(),
+        )
+    });
     let rebuild_command = if args.database.is_some() || args.index_dir.is_some() {
         format!(
             "ee index rebuild --workspace {} --database {} --index-dir {} --json",
@@ -47620,10 +47764,12 @@ where
 {
     let workspace_path =
         crate::config::workspace::canonical_workspace_root_or_lexical(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         // A lookup miss is an addressing failure, never a mandate to create
@@ -47884,17 +48030,23 @@ fn migration_index_rebuild_report_json(
 }
 
 fn bayes_backfill_plan_json(
+    workspace_path: &Path,
     mode: Option<crate::core::bayes_backfill::BackfillMode>,
     dry_run: bool,
-) -> serde_json::Value {
+) -> Result<serde_json::Value, DomainError> {
     match mode {
-        Some(mode) => serde_json::json!({
-            "mode": mode.audit_source(),
-            "dryRun": dry_run,
-            "wouldRunAfterMigrations": true,
-            "harmfulWeight": crate::core::bayes::DEFAULT_HARMFUL_WEIGHT,
-        }),
-        None => serde_json::Value::Null,
+        Some(mode) => {
+            let harmful_weight =
+                crate::core::config_surface::resolve_curation_harmful_weight(workspace_path)
+                    .map_err(config_surface_error_to_domain)?;
+            Ok(serde_json::json!({
+                "mode": mode.audit_source(),
+                "dryRun": dry_run,
+                "wouldRunAfterMigrations": true,
+                "harmfulWeight": harmful_weight,
+            }))
+        }
+        None => Ok(serde_json::Value::Null),
     }
 }
 
@@ -47907,13 +48059,16 @@ fn run_migrate_bayes_backfill(
         return Ok(serde_json::Value::Null);
     };
 
+    let harmful_weight =
+        crate::core::config_surface::resolve_curation_harmful_weight(workspace_path)
+            .map_err(config_surface_error_to_domain)?;
     let workspace_id = migration_audit_workspace_id(conn, workspace_path)?
         .unwrap_or_else(|| crate::core::workspace::stable_workspace_id(workspace_path));
     let report = crate::core::bayes_backfill::backfill_workspace(
         conn,
         &workspace_id,
         mode,
-        crate::core::bayes::DEFAULT_HARMFUL_WEIGHT,
+        harmful_weight,
         Some("ee migrate run"),
     )?;
 
@@ -47924,7 +48079,7 @@ fn run_migrate_bayes_backfill(
         "scanned": report.scanned,
         "updated": report.updated,
         "skipped": report.skipped,
-        "harmfulWeight": crate::core::bayes::DEFAULT_HARMFUL_WEIGHT,
+        "harmfulWeight": harmful_weight,
     }))
 }
 
@@ -48158,10 +48313,12 @@ where
 {
     let workspace_path =
         crate::config::workspace::canonical_workspace_root_or_lexical(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         // A lookup miss is an addressing failure, never a mandate to create
@@ -48204,7 +48361,11 @@ where
     // Dry-run: report what would be applied without mutating.
     if args.dry_run {
         let pending_count = pending_summaries.len();
-        let bayes_backfill = bayes_backfill_plan_json(args.bayes_backfill_mode(), true);
+        let bayes_backfill =
+            match bayes_backfill_plan_json(&workspace_path, args.bayes_backfill_mode(), true) {
+                Ok(plan) => plan,
+                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+            };
         let json = serde_json::json!({
             "schema": "ee.response.v2",
             "success": true,
@@ -48383,10 +48544,12 @@ where
 
     let workspace_path =
         crate::config::workspace::canonical_workspace_root_or_lexical(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     // --shards-dir wins, then EE_SHARDS_DIR (as doctor, status and backup
     // resolve it), then the XDG default (bd-qxc0b).
     let shards_dir = args
@@ -49199,10 +49362,11 @@ struct PackDiffItem {
 }
 
 fn pack_database_path(cli: &Cli, database: Option<&Path>) -> PathBuf {
-    database.map_or_else(
-        || cli.resolve_workspace().join(".ee").join("ee.db"),
-        Path::to_path_buf,
-    )
+    let workspace = cli.resolve_workspace();
+    crate::core::config_surface::resolve_workspace_database_path(&workspace, database)
+        .unwrap_or_else(|_| {
+            database.map_or_else(|| workspace.join(".ee").join("ee.db"), Path::to_path_buf)
+        })
 }
 
 fn open_pack_read_database(
@@ -53043,11 +53207,20 @@ where
         "command::workspaceResolve",
         workspace_start.elapsed(),
     ));
-    let addressed_database_path = args
-        .database
-        .as_deref()
-        .map(resolve_cli_workspace_path)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let addressed_database_path = match args.database.as_deref() {
+        Some(path) => resolve_cli_workspace_path(path),
+        None => match resolve_cli_database_path(&workspace_path, None) {
+            Ok(path) => path,
+            Err(error) => {
+                return write_domain_error(
+                    &error,
+                    cli.wants_json() || args.explain_performance,
+                    stdout,
+                    stderr,
+                );
+            }
+        },
+    };
     if let Err(error) = crate::core::ensure_addressed_database_exists(&addressed_database_path) {
         return write_domain_error(
             &error,
@@ -54146,10 +54319,10 @@ where
         .map(|target| target.workspace_id.clone())
         .or_else(|| args.workspace_id.clone());
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     if crate::core::outcome::outcome_target_is_native(&target_type) {
         match crate::core::outcome::outcome_addressed_workspace(
             &database_path,
@@ -54194,7 +54367,7 @@ where
         .unwrap_or(true),
     };
 
-    match record_outcome(&options) {
+    match crate::core::outcome::record_outcome_in_workspace(&options, &workspace_path) {
         Ok(report) => match cli.renderer() {
             output::Renderer::Human | output::Renderer::Markdown => {
                 write_stdout(stdout, &report.human_summary())
@@ -62415,10 +62588,10 @@ where
     }
 
     let workspace_path = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     if !args.dry_run
         && let Err(error) = crate::core::ensure_addressed_database_exists(&database_path)
     {
@@ -64577,9 +64750,13 @@ where
 }
 
 fn situation_read_database_path(cli: &Cli, database: Option<&Path>) -> PathBuf {
-    database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| cli.resolve_workspace().join(".ee").join("ee.db"))
+    let workspace = cli.resolve_workspace();
+    crate::core::config_surface::resolve_workspace_database_path(&workspace, database)
+        .unwrap_or_else(|_| {
+            database
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| workspace.join(".ee").join("ee.db"))
+        })
 }
 
 fn open_situation_read_database(
@@ -69711,19 +69888,50 @@ where
         .with_include_decay_actions(request.include_decay)
         .with_structural_decay(request.structural_decay)
         .with_decay_settings(decay_settings);
+    let effective_database = match (request.database, selected_workspace.as_deref()) {
+        (Some(database), _) => Some(database.to_path_buf()),
+        (None, Some(workspace_path)) => match resolve_cli_database_path(workspace_path, None) {
+            Ok(path) => Some(path),
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        },
+        (None, None) => None,
+    };
+    let effective_index_dir = match (request.index_dir, selected_workspace.as_deref()) {
+        (Some(index_dir), _) => Some(index_dir.to_path_buf()),
+        (None, Some(workspace_path)) => {
+            match resolve_cli_index_dir(workspace_path, effective_database.as_deref(), None) {
+                Ok(path) => Some(path),
+                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+            }
+        }
+        (None, None) => None,
+    };
+    let effective_time_limit_ms = match selected_workspace.as_deref() {
+        Some(workspace_path) => match crate::core::config_surface::resolve_runtime_job_budget_ms(
+            workspace_path,
+            request.time_limit_ms,
+        ) {
+            Ok(limit) => limit,
+            Err(error) => {
+                let domain_error = config_surface_error_to_domain(error);
+                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+            }
+        },
+        None => request.time_limit_ms,
+    };
     if let Some(workspace_path) = selected_workspace.as_ref() {
         runner_options = runner_options.with_workspace_path(workspace_path.clone());
     }
-    if let Some(database) = request.database {
-        runner_options = runner_options.with_database_path(database.clone());
+    if let Some(database) = effective_database {
+        runner_options = runner_options.with_database_path(database);
     }
-    if let Some(index_dir) = request.index_dir {
-        runner_options = runner_options.with_index_dir(index_dir.clone());
+    if let Some(index_dir) = effective_index_dir {
+        runner_options = runner_options.with_index_dir(index_dir);
     }
     if let Some(as_of) = request.as_of {
         runner_options = runner_options.with_as_of(as_of.to_owned());
     }
-    if let Some(time_limit_ms) = request.time_limit_ms {
+    if let Some(time_limit_ms) = effective_time_limit_ms {
         runner_options = runner_options.with_time_limit(time_limit_ms);
     }
     if let Some(item_limit) = request.item_limit {

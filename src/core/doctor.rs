@@ -1801,9 +1801,15 @@ pub struct IntegrityDiagnosticsOptions {
 impl IntegrityDiagnosticsOptions {
     #[must_use]
     pub fn resolved_database_path(&self) -> PathBuf {
-        self.database_path
-            .clone()
-            .unwrap_or_else(|| self.workspace_path.join(".ee").join("ee.db"))
+        crate::core::config_surface::resolve_workspace_database_path(
+            &self.workspace_path,
+            self.database_path.as_deref(),
+        )
+        .unwrap_or_else(|_| {
+            self.database_path
+                .clone()
+                .unwrap_or_else(|| self.workspace_path.join(".ee").join("ee.db"))
+        })
     }
 }
 
@@ -2997,7 +3003,8 @@ fn check_workspace(workspace_path: Option<&Path>) -> CheckResult {
                 Err(
                     ConfigParseError::InvalidType { key, .. }
                     | ConfigParseError::InvalidValue { key, .. }
-                    | ConfigParseError::UnknownKey { key, .. },
+                    | ConfigParseError::UnknownKey { key, .. }
+                    | ConfigParseError::RetiredKey { key, .. },
                 ) => {
                     // An unknown key or rejected value may be private. Only the
                     // recognized section name belongs in the diagnostic.
