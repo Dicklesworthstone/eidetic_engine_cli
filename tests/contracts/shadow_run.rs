@@ -454,7 +454,8 @@ fn gate14_resource_admission_candidate_degrades_to_lean_under_pressure() -> Test
     ensure(
         report
             .reason_codes
-            .contains(&"budget_delta_recommends_decrease".to_string()),
+            .iter()
+            .any(|code| code == "budget_delta_recommends_decrease"),
         "budget decrease reason is retained",
     )?;
     ensure(
@@ -483,7 +484,8 @@ fn gate14_resource_admission_candidate_waits_for_rch_without_local_fallback() ->
     ensure(
         report
             .reason_codes
-            .contains(&"rch_active_project_exclusion".to_string()),
+            .iter()
+            .any(|code| code == "rch_active_project_exclusion"),
         "wait_for_rch records the active-project exclusion",
     )?;
     ensure(
@@ -510,7 +512,8 @@ fn gate14_resource_admission_candidate_refuses_unsafe_local_cargo() -> TestResul
     ensure(
         report
             .reason_codes
-            .contains(&"local_cargo_refused".to_string()),
+            .iter()
+            .any(|code| code == "local_cargo_refused"),
         "refuse_local_cargo records the refusal reason",
     )?;
     ensure(
@@ -542,7 +545,7 @@ fn gate14_resource_admission_candidate_abstains_on_stale_or_unsafe_evidence() ->
         "redaction_posture_unknown",
     ] {
         ensure(
-            report.abstention_reasons.contains(&reason.to_string()),
+            report.abstention_reasons.iter().any(|item| item == reason),
             format!("abstain includes {reason}"),
         )?;
     }
@@ -698,13 +701,15 @@ fn gate14_shadow_policy_promotion_rejects_regressions_with_counter_evidence() ->
     ensure(
         report
             .safety_guards_triggered
-            .contains(&"dropped_required_evidence".to_string()),
+            .iter()
+            .any(|guard| guard == "dropped_required_evidence"),
         "dropped required evidence is a hard safety guard",
     )?;
     ensure(
         report
             .counter_evidence
-            .contains(&"golden.shadow.cache.regression".to_string()),
+            .iter()
+            .any(|artifact| artifact == "golden.shadow.cache.regression"),
         "reject verdict carries counter-evidence artifact id",
     )
 }
@@ -748,7 +753,7 @@ fn gate14_shadow_policy_promotion_abstains_on_missing_or_unsafe_evidence() -> Te
         "unsafe_local_cargo_posture",
     ] {
         ensure(
-            report.abstention_reasons.contains(&reason.to_string()),
+            report.abstention_reasons.iter().any(|item| item == reason),
             format!("abstain includes {reason}"),
         )?;
     }

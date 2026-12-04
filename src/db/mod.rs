@@ -68385,8 +68385,11 @@ UPDATE memories
 
         let tags = connection.get_memory_tags("mem_00000000000000000000000004")?;
         ensure_equal(&tags.len(), &2, "2 unique tags after add")?;
-        ensure(tags.contains(&"initial".to_string()), "has initial")?;
-        ensure(tags.contains(&"added".to_string()), "has added")?;
+        ensure(
+            tags.iter().any(|tag: &String| tag == "initial"),
+            "has initial",
+        )?;
+        ensure(tags.iter().any(|tag: &String| tag == "added"), "has added")?;
 
         connection
             .remove_memory_tags("mem_00000000000000000000000004", &["initial".to_string()])?;
@@ -72041,13 +72044,15 @@ UPDATE memories
         // row's tag IS present; the applicability twins are what exclude it.
         let all_tags = connection.list_all_tags("wsp_01234567890123456789012345")?;
         ensure(
-            all_tags.contains(&"expired-only".to_string()),
+            all_tags.iter().any(|tag: &String| tag == "expired-only"),
             "identity tag list includes an expired-but-current memory's tag",
         )?;
         let in_force_tags = connection
             .list_all_tags_valid_at("wsp_01234567890123456789012345", "2026-09-16T00:00:00Z")?;
         ensure(
-            !in_force_tags.contains(&"expired-only".to_string()),
+            !in_force_tags
+                .iter()
+                .any(|tag: &String| tag == "expired-only"),
             "applicability tag list excludes expired-only tag",
         )?;
 
@@ -72139,11 +72144,15 @@ UPDATE memories
         // expired row. list_memories_by_tag answers identity and would return it.
         ensure_equal(&memories.len(), &1, "one in-force memory with target tag")?;
         ensure(
-            memories.contains(&"mem_bytag000000000000000000001".to_string()),
+            memories
+                .iter()
+                .any(|id: &String| id == "mem_bytag000000000000000000001"),
             "first memory included",
         )?;
         ensure(
-            !memories.contains(&"mem_bytag000000000000000000002".to_string()),
+            !memories
+                .iter()
+                .any(|id: &String| id == "mem_bytag000000000000000000002"),
             "superseded tagged memory excluded",
         )?;
 
@@ -72215,11 +72224,17 @@ UPDATE memories
 
         let after = connection.get_memory_tags("mem_settags0000000000000000001")?;
         ensure_equal(&after.len(), &3, "three new tags")?;
-        ensure(after.contains(&"new1".to_string()), "has new1")?;
-        ensure(after.contains(&"new2".to_string()), "has new2")?;
-        ensure(after.contains(&"new3".to_string()), "has new3")?;
-        ensure(!after.contains(&"old1".to_string()), "old1 removed")?;
-        ensure(!after.contains(&"old2".to_string()), "old2 removed")?;
+        ensure(after.iter().any(|tag: &String| tag == "new1"), "has new1")?;
+        ensure(after.iter().any(|tag: &String| tag == "new2"), "has new2")?;
+        ensure(after.iter().any(|tag: &String| tag == "new3"), "has new3")?;
+        ensure(
+            !after.iter().any(|tag: &String| tag == "old1"),
+            "old1 removed",
+        )?;
+        ensure(
+            !after.iter().any(|tag: &String| tag == "old2"),
+            "old2 removed",
+        )?;
 
         connection.set_memory_tags("mem_settags0000000000000000001", &[])?;
         let cleared = connection.get_memory_tags("mem_settags0000000000000000001")?;

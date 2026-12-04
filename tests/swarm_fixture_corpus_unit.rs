@@ -592,9 +592,9 @@ fn fixture_manifest_rejects_volatile_field_names_by_contract() -> TestResult {
     let manifest = manifest()?;
     let denylist = string_array(&manifest, "volatileFieldDenylist")?;
     ensure(
-        denylist.contains(&"generatedAt".to_string())
-            && denylist.contains(&"timestamp".to_string())
-            && denylist.contains(&"wallClockMs".to_string()),
+        denylist.iter().any(|entry| entry == "generatedAt")
+            && denylist.iter().any(|entry| entry == "timestamp")
+            && denylist.iter().any(|entry| entry == "wallClockMs"),
         "volatile field denylist must cover wall-clock and generated timestamp fields",
     )?;
     validate_manifest_rejects_volatile_keys(&manifest)

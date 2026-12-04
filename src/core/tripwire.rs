@@ -1411,7 +1411,7 @@ mod tests {
             ensure(tw.state.as_str(), "armed", "filtered state")?;
         }
         ensure(
-            report.filters_applied.contains(&"state=armed".to_string()),
+            report.filters_applied.iter().any(|f| f == "state=armed"),
             true,
             "filter applied",
         )

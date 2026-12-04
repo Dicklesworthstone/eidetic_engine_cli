@@ -252,7 +252,7 @@ fn revise_sets_original_superseded_at_and_keeps_new_row_live() -> TestResult {
             seed.original_id
         ));
     }
-    if !current_ids.contains(&new_id.to_string()) {
+    if !current_ids.iter().any(|id| id == new_id) {
         return Err(format!(
             "default current-state queries must include live revision {new_id}; current_ids={current_ids:?}"
         ));

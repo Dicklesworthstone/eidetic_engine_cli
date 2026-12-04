@@ -19560,6 +19560,451 @@ fn open_lexical_searcher(_index_dir: &Path) -> Result<Option<Arc<dyn LexicalRead
     Ok(None)
 }
 
+/// Queryless attempt-family retrieval (bd-multiplicity-aware-trust-p0u7g).
+///
+/// `ee search --family <id>` without a positional query is a deterministic,
+/// workspace-scoped DB retrieval of every recorded family member — including
+/// the rejected failures — through the normal admission pipeline rather than
+/// a raw table listing: members surface only through their CURRENT live
+/// revision (tombstoned and superseded rows are skipped and counted), each
+/// candidate passes the same memory-scope context normal search applies
+/// (scope-filtered members are counted, never leaked), and member content
+/// runs through the secret redaction policy before rendering. Frankensearch
+/// stays the owner of query search; this surface never touches the index.
+#[derive(Clone, Copy, Debug)]
+pub struct FamilyRetrievalOptions<'a> {
+    pub workspace_path: &'a Path,
+    pub database_path: Option<&'a Path>,
+    pub family_id: &'a str,
+    pub memory_scope: MemoryScope,
+    pub strict_scope: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchFamilyMember {
+    pub memory_id: String,
+    pub logical_id: String,
+    pub attempt_index: Option<u32>,
+    pub disposition: Option<String>,
+    pub discount_factor: f32,
+    pub promotion_posture: String,
+    pub promotion_reason: String,
+    pub membership_family_aliases: Vec<String>,
+    pub kind: String,
+    pub level: String,
+    pub trust_class: String,
+    pub content: String,
+    pub content_redacted: bool,
+    pub provenance_uri: Option<String>,
+    pub provenance_redacted: bool,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchFamilyReport {
+    pub workspace_id: String,
+    pub family_alias: String,
+    pub declared_size: Option<u32>,
+    pub origin: Option<String>,
+    pub recorded_slots: u32,
+    pub selected_count: u32,
+    pub rejected_count: u32,
+    pub unslotted_count: u32,
+    pub duplicate_member_count: u32,
+    pub unrecorded_count: u32,
+    pub discount_factor: f32,
+    pub survivor_only: bool,
+    pub promotion_eligible: bool,
+    pub promotion_posture: String,
+    pub promotion_reason: String,
+    pub posture_summary: String,
+    pub members: Vec<SearchFamilyMember>,
+    pub scope_filtered_count: u32,
+    pub missing_current_revision_count: u32,
+    pub memory_scope: MemoryScope,
+    pub strict_scope: bool,
+}
+
+impl SearchFamilyReport {
+    #[must_use]
+    pub fn data_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": crate::models::schema::SEARCH_FAMILY_SCHEMA_V1,
+            "workspaceId": self.workspace_id,
+            "familyAlias": self.family_alias,
+            "declaredSize": self.declared_size,
+            "origin": self.origin,
+            "recordedSlots": self.recorded_slots,
+            "selectedCount": self.selected_count,
+            "rejectedCount": self.rejected_count,
+            "unslottedCount": self.unslotted_count,
+            "duplicateMemberCount": self.duplicate_member_count,
+            "unrecordedCount": self.unrecorded_count,
+            "discountFactor": self.discount_factor,
+            "survivorOnly": self.survivor_only,
+            "promotionEligible": self.promotion_eligible,
+            "promotionPosture": self.promotion_posture,
+            "promotionReason": self.promotion_reason,
+            "postureSummary": self.posture_summary,
+            "memoryScope": self.memory_scope.as_str(),
+            "strictScope": self.strict_scope,
+            "scopeFilteredCount": self.scope_filtered_count,
+            "missingCurrentRevisionCount": self.missing_current_revision_count,
+            "members": self
+                .members
+                .iter()
+                .map(|member| {
+                    serde_json::json!({
+                        "memoryId": member.memory_id,
+                        "logicalId": member.logical_id,
+                        "attemptIndex": member.attempt_index,
+                        "disposition": member.disposition,
+                        "discountFactor": member.discount_factor,
+                        "promotionPosture": member.promotion_posture,
+                        "promotionReason": member.promotion_reason,
+                        "membershipFamilyAliases": member.membership_family_aliases,
+                        "kind": member.kind,
+                        "level": member.level,
+                        "trustClass": member.trust_class,
+                        "content": member.content,
+                        "contentRedacted": member.content_redacted,
+                        "provenanceUri": member.provenance_uri,
+                        "provenanceRedacted": member.provenance_redacted,
+                        "createdAt": member.created_at,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    #[must_use]
+    pub fn human_summary(&self) -> String {
+        let mut output = format!(
+            "Attempt family {}\n\n  Posture: {}\n  Promotion posture: {} ({})\n  Declared: {}\n  Recorded slots: {} \
+             ({} selected, {} rejected, {} unslotted, {} unrecorded)\n  Promotion eligible: {}\n  \
+             Memory scope: {}{}\n  Visible members: {}\n  Scope-filtered members: {}\n  \
+             Missing live revisions: {}\n",
+            self.family_alias,
+            self.posture_summary,
+            self.promotion_posture,
+            self.promotion_reason,
+            self.declared_size
+                .map_or_else(|| "unknown".to_owned(), |size| size.to_string()),
+            self.recorded_slots,
+            self.selected_count,
+            self.rejected_count,
+            self.unslotted_count,
+            self.unrecorded_count,
+            self.promotion_eligible,
+            self.memory_scope.as_str(),
+            if self.strict_scope { " (strict)" } else { "" },
+            self.members.len(),
+            self.scope_filtered_count,
+            self.missing_current_revision_count,
+        );
+        if self.members.is_empty() {
+            output.push_str("\n  (no admitted members)\n");
+            return output;
+        }
+        output.push_str("\nMembers:\n");
+        for member in &self.members {
+            output.push_str(&format!(
+                "\n  {}. slot {} [{}] {}\n     Memory: {}\n     Discount: {}\n     Promotion posture: {} ({})\n     Kind/level/trust: {}/{}/{}\n     \
+                 Content: {}\n",
+                member.attempt_index.map_or_else(|| "?".to_owned(), |index| index.to_string()),
+                member.attempt_index.map_or_else(|| "unslotted".to_owned(), |index| index.to_string()),
+                member.disposition.as_deref().unwrap_or("unknown"),
+                member.logical_id,
+                member.memory_id,
+                member.discount_factor,
+                member.promotion_posture,
+                member.promotion_reason,
+                member.kind,
+                member.level,
+                member.trust_class,
+                member.content.replace('\n', "\n              "),
+            ));
+            if let Some(provenance_uri) = member.provenance_uri.as_deref() {
+                output.push_str(&format!("     Provenance: {provenance_uri}\n"));
+            }
+        }
+        output
+    }
+}
+
+/// Run the queryless family retrieval described on
+/// [`FamilyRetrievalOptions`].
+///
+/// # Errors
+///
+/// Returns `DomainError::Storage` when the workspace database cannot be
+/// opened or read.
+pub fn run_family_retrieval(
+    options: &FamilyRetrievalOptions<'_>,
+) -> Result<SearchFamilyReport, DomainError> {
+    let family_id = options.family_id.trim();
+    if family_id.is_empty() {
+        return Err(DomainError::Usage {
+            message: "--family requires a non-empty family id".to_owned(),
+            repair: Some("ee search --family <id> --json".to_owned()),
+        });
+    }
+    let family_alias = crate::models::public_attempt_family_alias(family_id);
+    let workspace_root = default_workspace_root(options.workspace_path);
+    let requested_workspace_id = crate::core::curate::stable_workspace_id(&workspace_root);
+    let default_database_path = default_workspace_database_path(options.workspace_path);
+    let database_path = options.database_path.unwrap_or(&default_database_path);
+    let storage_error = |message: String| DomainError::Storage {
+        message,
+        repair: Some("ee doctor --workspace . --json".to_owned()),
+    };
+    let migration_connection = DbConnection::open_file(database_path)
+        .map_err(|error| storage_error(format!("Failed to open database: {error}")))?;
+    migration_connection
+        .migrate()
+        .map_err(|error| storage_error(format!("Failed to migrate database: {error}")))?;
+    drop(migration_connection);
+
+    let read_pool = registered_process_read_pool(
+        DatabaseConfig::file(database_path.to_path_buf()),
+        PoolConfig::default_single(),
+    );
+    let read_snapshot = read_pool.pin_snapshot().map_err(|error| {
+        storage_error(format!(
+            "Failed to acquire attempt-family read snapshot: {error}"
+        ))
+    })?;
+    let connection = read_snapshot.checked_connection().map_err(|error| {
+        storage_error(format!(
+            "Attempt-family read snapshot became unavailable: {error}"
+        ))
+    })?;
+    let workspace_id = crate::core::workspace::select_existing_workspace_row(
+        connection,
+        &requested_workspace_id,
+        &[options.workspace_path, workspace_root.as_path()],
+    )
+    .map_err(|error| storage_error(error.message()))?
+    .map_or(requested_workspace_id, |workspace| workspace.id);
+
+    let logical_ids = connection
+        .list_attempt_family_membership_logical_ids(&workspace_id, family_id)
+        .map_err(|error| storage_error(format!("Failed to list attempt family: {error}")))?;
+    let declaration = connection
+        .get_attempt_family_declaration(&workspace_id, family_id)
+        .map_err(|error| {
+            storage_error(format!(
+                "Failed to read attempt-family declaration: {error}"
+            ))
+        })?;
+    let (fallback_declared_size, fallback_origin) = match declaration {
+        Some((declared, origin)) => (declared, Some(origin)),
+        None => (None, None),
+    };
+
+    let current_ids_by_logical = connection
+        .get_current_memory_ids_for_ledger_keys(&workspace_id, &logical_ids)
+        .map_err(|error| {
+            storage_error(format!("Failed to resolve live family revisions: {error}"))
+        })?;
+    let current_ids = current_ids_by_logical.values().cloned().collect::<Vec<_>>();
+    // Membership, current revisions, and scope metadata must share the pinned
+    // snapshot; the standalone loader starts a transaction of its own.
+    let snapshot_batch = connection
+        .get_attempt_family_membership_snapshots_for_memory_ids_in_current_snapshot(&current_ids)
+        .map_err(|error| {
+            storage_error(format!(
+                "Failed to load batched attempt-family membership snapshots: {error}"
+            ))
+        })?;
+    let mut snapshots = Vec::with_capacity(current_ids.len());
+    let mut target_family_snapshot = None;
+    let mut multi_family_membership = false;
+    for (logical_id, current_id) in &current_ids_by_logical {
+        let snapshot = snapshot_batch.by_memory_id.get(current_id).ok_or_else(|| {
+            storage_error(format!(
+                "Batched attempt-family snapshot omitted live memory `{current_id}`"
+            ))
+        })?;
+        let Some(target_family) = snapshot.family(family_id) else {
+            return Err(storage_error(format!(
+                "Attempt-family membership snapshot omitted requested family `{family_alias}` for logical memory `{logical_id}`"
+            )));
+        };
+        if target_family_snapshot.is_none() {
+            target_family_snapshot = Some(target_family.clone());
+        }
+        multi_family_membership |= snapshot.families.len() > 1;
+        snapshots.push((logical_id.clone(), current_id.clone(), snapshot.clone()));
+    }
+
+    let multiplicity = target_family_snapshot.as_ref().map_or_else(
+        || {
+            crate::models::AttemptFamilyMultiplicity::from_members(
+                family_id.to_owned(),
+                fallback_declared_size,
+                std::iter::empty(),
+            )
+        },
+        crate::db::AttemptFamilySnapshot::multiplicity,
+    );
+    let origin = target_family_snapshot
+        .as_ref()
+        .and_then(|family| family.origin.clone())
+        .or(fallback_origin);
+
+    let scope_context = crate::core::memory_scope::MemoryScopeContext::for_workspace(
+        &workspace_root,
+        options.memory_scope,
+        options.strict_scope,
+    );
+    if let Some(error) = scope_context.team_roster_read_error() {
+        return Err(storage_error(format!(
+            "Could not verify family retrieval team scope: {error}"
+        )));
+    }
+    let mut admitted = Vec::new();
+    let mut scope_filtered_count = 0_u32;
+    let missing_current_revision_count = u32::try_from(
+        logical_ids
+            .len()
+            .saturating_sub(current_ids_by_logical.len()),
+    )
+    .unwrap_or(u32::MAX);
+    let mut memories_by_id = BTreeMap::new();
+    let mut tags_by_id = BTreeMap::new();
+    for chunk in current_ids.chunks(crate::db::ATTEMPT_FAMILY_MEMBERSHIP_BATCH_SIZE) {
+        let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
+        memories_by_id.extend(connection.get_memories_batch(&refs).map_err(|error| {
+            storage_error(format!("Failed to load batched family members: {error}"))
+        })?);
+        tags_by_id.extend(connection.get_memory_tags_batch(&refs).map_err(|error| {
+            storage_error(format!(
+                "Failed to load batched family member tags: {error}"
+            ))
+        })?);
+    }
+    for (logical_id, current_id, snapshot) in &snapshots {
+        let target_family = snapshot.family(family_id).ok_or_else(|| {
+            storage_error(format!(
+                "Attempt-family membership snapshot omitted requested family `{family_alias}` for logical memory `{logical_id}`"
+            ))
+        })?;
+        let memory = memories_by_id.get(current_id).ok_or_else(|| {
+            storage_error(format!(
+                "Batched family member load omitted live memory `{current_id}`"
+            ))
+        })?;
+        let tags = tags_by_id.get(current_id).map_or(&[][..], Vec::as_slice);
+        if !scope_context.memory_in_scope_with_tags(&memory, &tags) {
+            scope_filtered_count = scope_filtered_count.saturating_add(1);
+            continue;
+        }
+        let redaction = crate::policy::redact_secret_like_content(&memory.content);
+        let (provenance_uri, provenance_redacted) =
+            memory.provenance_uri.as_ref().map_or((None, false), |uri| {
+                let mut redacted_patterns = BTreeSet::new();
+                let redacted_uri = redact_search_provenance_uri(uri, true, &mut redacted_patterns);
+                let redacted = redacted_uri.as_str() != uri;
+                (Some(redacted_uri), redacted)
+            });
+        let membership_posture = snapshot
+            .promotion_posture()
+            .unwrap_or(crate::models::AttemptFamilyPromotionPosture::BlockedUndeclared);
+        let mut membership_records = target_family
+            .ledger_members
+            .iter()
+            .filter(|member| member.memory_logical_id == *logical_id)
+            .map(|member| (Some(member.attempt_index), Some(member.disposition.clone())))
+            .collect::<Vec<_>>();
+        if target_family
+            .pointer_only_logical_ids
+            .iter()
+            .any(|pointer_id| pointer_id == logical_id)
+        {
+            membership_records.push((None, None));
+        }
+        for (attempt_index, disposition) in membership_records {
+            admitted.push(SearchFamilyMember {
+                memory_id: memory.id.clone(),
+                logical_id: logical_id.clone(),
+                attempt_index,
+                discount_factor: snapshot.member_discount_factor(family_id, disposition.as_deref()),
+                disposition,
+                promotion_posture: membership_posture.as_str().to_owned(),
+                promotion_reason: membership_posture.reason().to_owned(),
+                membership_family_aliases: snapshot
+                    .family_ids()
+                    .iter()
+                    .map(|family_id| crate::models::public_attempt_family_alias(family_id))
+                    .collect(),
+                kind: memory.kind.clone(),
+                level: memory.level.clone(),
+                trust_class: memory.trust_class.clone(),
+                content: redaction.content.clone(),
+                content_redacted: redaction.redacted,
+                provenance_uri: provenance_uri.clone(),
+                provenance_redacted,
+                created_at: memory.created_at.clone(),
+            });
+        }
+    }
+
+    admitted.sort_by(|left, right| {
+        left.attempt_index
+            .unwrap_or(u32::MAX)
+            .cmp(&right.attempt_index.unwrap_or(u32::MAX))
+            .then_with(|| left.logical_id.cmp(&right.logical_id))
+            .then_with(|| left.memory_id.cmp(&right.memory_id))
+    });
+
+    if options.strict_scope && scope_filtered_count > 0 {
+        // Mirror normal search's strict-scope contract: once any relevant
+        // family member falls outside the requested trust lane, disclose no
+        // family members from the mixed-scope result.
+        admitted.clear();
+    }
+
+    let promotion_posture = if multi_family_membership {
+        crate::models::AttemptFamilyPromotionPosture::BlockedMultipleFamilies
+    } else {
+        multiplicity.promotion_posture()
+    };
+
+    let report = SearchFamilyReport {
+        workspace_id,
+        family_alias,
+        declared_size: multiplicity.declared_size,
+        origin,
+        recorded_slots: multiplicity.recorded_slots,
+        selected_count: multiplicity.selected_count,
+        rejected_count: multiplicity.rejected_count,
+        unslotted_count: multiplicity.unslotted_count,
+        duplicate_member_count: multiplicity.duplicate_member_count,
+        unrecorded_count: multiplicity.unrecorded_count(),
+        discount_factor: multiplicity.discount_factor(),
+        survivor_only: multiplicity.is_survivor_only(),
+        promotion_eligible: matches!(
+            promotion_posture,
+            crate::models::AttemptFamilyPromotionPosture::Eligible
+        ),
+        promotion_posture: promotion_posture.as_str().to_owned(),
+        promotion_reason: promotion_posture.reason().to_owned(),
+        posture_summary: multiplicity.summary(),
+        members: admitted,
+        scope_filtered_count,
+        missing_current_revision_count,
+        memory_scope: options.memory_scope,
+        strict_scope: options.strict_scope,
+    };
+    read_snapshot.commit().map_err(|error| {
+        storage_error(format!(
+            "Failed to release attempt-family read snapshot: {error}"
+        ))
+    })?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -36736,449 +37181,4 @@ mod tests {
             "a non-allowlisted InvalidConfig must stay on the generic index-error path, got {mapped:?}"
         );
     }
-}
-
-/// Queryless attempt-family retrieval (bd-multiplicity-aware-trust-p0u7g).
-///
-/// `ee search --family <id>` without a positional query is a deterministic,
-/// workspace-scoped DB retrieval of every recorded family member — including
-/// the rejected failures — through the normal admission pipeline rather than
-/// a raw table listing: members surface only through their CURRENT live
-/// revision (tombstoned and superseded rows are skipped and counted), each
-/// candidate passes the same memory-scope context normal search applies
-/// (scope-filtered members are counted, never leaked), and member content
-/// runs through the secret redaction policy before rendering. Frankensearch
-/// stays the owner of query search; this surface never touches the index.
-#[derive(Clone, Copy, Debug)]
-pub struct FamilyRetrievalOptions<'a> {
-    pub workspace_path: &'a Path,
-    pub database_path: Option<&'a Path>,
-    pub family_id: &'a str,
-    pub memory_scope: MemoryScope,
-    pub strict_scope: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SearchFamilyMember {
-    pub memory_id: String,
-    pub logical_id: String,
-    pub attempt_index: Option<u32>,
-    pub disposition: Option<String>,
-    pub discount_factor: f32,
-    pub promotion_posture: String,
-    pub promotion_reason: String,
-    pub membership_family_aliases: Vec<String>,
-    pub kind: String,
-    pub level: String,
-    pub trust_class: String,
-    pub content: String,
-    pub content_redacted: bool,
-    pub provenance_uri: Option<String>,
-    pub provenance_redacted: bool,
-    pub created_at: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SearchFamilyReport {
-    pub workspace_id: String,
-    pub family_alias: String,
-    pub declared_size: Option<u32>,
-    pub origin: Option<String>,
-    pub recorded_slots: u32,
-    pub selected_count: u32,
-    pub rejected_count: u32,
-    pub unslotted_count: u32,
-    pub duplicate_member_count: u32,
-    pub unrecorded_count: u32,
-    pub discount_factor: f32,
-    pub survivor_only: bool,
-    pub promotion_eligible: bool,
-    pub promotion_posture: String,
-    pub promotion_reason: String,
-    pub posture_summary: String,
-    pub members: Vec<SearchFamilyMember>,
-    pub scope_filtered_count: u32,
-    pub missing_current_revision_count: u32,
-    pub memory_scope: MemoryScope,
-    pub strict_scope: bool,
-}
-
-impl SearchFamilyReport {
-    #[must_use]
-    pub fn data_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "schema": crate::models::schema::SEARCH_FAMILY_SCHEMA_V1,
-            "workspaceId": self.workspace_id,
-            "familyAlias": self.family_alias,
-            "declaredSize": self.declared_size,
-            "origin": self.origin,
-            "recordedSlots": self.recorded_slots,
-            "selectedCount": self.selected_count,
-            "rejectedCount": self.rejected_count,
-            "unslottedCount": self.unslotted_count,
-            "duplicateMemberCount": self.duplicate_member_count,
-            "unrecordedCount": self.unrecorded_count,
-            "discountFactor": self.discount_factor,
-            "survivorOnly": self.survivor_only,
-            "promotionEligible": self.promotion_eligible,
-            "promotionPosture": self.promotion_posture,
-            "promotionReason": self.promotion_reason,
-            "postureSummary": self.posture_summary,
-            "memoryScope": self.memory_scope.as_str(),
-            "strictScope": self.strict_scope,
-            "scopeFilteredCount": self.scope_filtered_count,
-            "missingCurrentRevisionCount": self.missing_current_revision_count,
-            "members": self
-                .members
-                .iter()
-                .map(|member| {
-                    serde_json::json!({
-                        "memoryId": member.memory_id,
-                        "logicalId": member.logical_id,
-                        "attemptIndex": member.attempt_index,
-                        "disposition": member.disposition,
-                        "discountFactor": member.discount_factor,
-                        "promotionPosture": member.promotion_posture,
-                        "promotionReason": member.promotion_reason,
-                        "membershipFamilyAliases": member.membership_family_aliases,
-                        "kind": member.kind,
-                        "level": member.level,
-                        "trustClass": member.trust_class,
-                        "content": member.content,
-                        "contentRedacted": member.content_redacted,
-                        "provenanceUri": member.provenance_uri,
-                        "provenanceRedacted": member.provenance_redacted,
-                        "createdAt": member.created_at,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        })
-    }
-
-    #[must_use]
-    pub fn human_summary(&self) -> String {
-        let mut output = format!(
-            "Attempt family {}\n\n  Posture: {}\n  Promotion posture: {} ({})\n  Declared: {}\n  Recorded slots: {} \
-             ({} selected, {} rejected, {} unslotted, {} unrecorded)\n  Promotion eligible: {}\n  \
-             Memory scope: {}{}\n  Visible members: {}\n  Scope-filtered members: {}\n  \
-             Missing live revisions: {}\n",
-            self.family_alias,
-            self.posture_summary,
-            self.promotion_posture,
-            self.promotion_reason,
-            self.declared_size
-                .map_or_else(|| "unknown".to_owned(), |size| size.to_string()),
-            self.recorded_slots,
-            self.selected_count,
-            self.rejected_count,
-            self.unslotted_count,
-            self.unrecorded_count,
-            self.promotion_eligible,
-            self.memory_scope.as_str(),
-            if self.strict_scope { " (strict)" } else { "" },
-            self.members.len(),
-            self.scope_filtered_count,
-            self.missing_current_revision_count,
-        );
-        if self.members.is_empty() {
-            output.push_str("\n  (no admitted members)\n");
-            return output;
-        }
-        output.push_str("\nMembers:\n");
-        for member in &self.members {
-            output.push_str(&format!(
-                "\n  {}. slot {} [{}] {}\n     Memory: {}\n     Discount: {}\n     Promotion posture: {} ({})\n     Kind/level/trust: {}/{}/{}\n     \
-                 Content: {}\n",
-                member.attempt_index.map_or_else(|| "?".to_owned(), |index| index.to_string()),
-                member.attempt_index.map_or_else(|| "unslotted".to_owned(), |index| index.to_string()),
-                member.disposition.as_deref().unwrap_or("unknown"),
-                member.logical_id,
-                member.memory_id,
-                member.discount_factor,
-                member.promotion_posture,
-                member.promotion_reason,
-                member.kind,
-                member.level,
-                member.trust_class,
-                member.content.replace('\n', "\n              "),
-            ));
-            if let Some(provenance_uri) = member.provenance_uri.as_deref() {
-                output.push_str(&format!("     Provenance: {provenance_uri}\n"));
-            }
-        }
-        output
-    }
-}
-
-/// Run the queryless family retrieval described on
-/// [`FamilyRetrievalOptions`].
-///
-/// # Errors
-///
-/// Returns `DomainError::Storage` when the workspace database cannot be
-/// opened or read.
-pub fn run_family_retrieval(
-    options: &FamilyRetrievalOptions<'_>,
-) -> Result<SearchFamilyReport, DomainError> {
-    let family_id = options.family_id.trim();
-    if family_id.is_empty() {
-        return Err(DomainError::Usage {
-            message: "--family requires a non-empty family id".to_owned(),
-            repair: Some("ee search --family <id> --json".to_owned()),
-        });
-    }
-    let family_alias = crate::models::public_attempt_family_alias(family_id);
-    let workspace_root = default_workspace_root(options.workspace_path);
-    let requested_workspace_id = crate::core::curate::stable_workspace_id(&workspace_root);
-    let default_database_path = default_workspace_database_path(options.workspace_path);
-    let database_path = options.database_path.unwrap_or(&default_database_path);
-    let storage_error = |message: String| DomainError::Storage {
-        message,
-        repair: Some("ee doctor --workspace . --json".to_owned()),
-    };
-    let migration_connection = DbConnection::open_file(database_path)
-        .map_err(|error| storage_error(format!("Failed to open database: {error}")))?;
-    migration_connection
-        .migrate()
-        .map_err(|error| storage_error(format!("Failed to migrate database: {error}")))?;
-    drop(migration_connection);
-
-    let read_pool = registered_process_read_pool(
-        DatabaseConfig::file(database_path.to_path_buf()),
-        PoolConfig::default_single(),
-    );
-    let read_snapshot = read_pool.pin_snapshot().map_err(|error| {
-        storage_error(format!(
-            "Failed to acquire attempt-family read snapshot: {error}"
-        ))
-    })?;
-    let connection = read_snapshot.checked_connection().map_err(|error| {
-        storage_error(format!(
-            "Attempt-family read snapshot became unavailable: {error}"
-        ))
-    })?;
-    let workspace_id = crate::core::workspace::select_existing_workspace_row(
-        connection,
-        &requested_workspace_id,
-        &[options.workspace_path, workspace_root.as_path()],
-    )
-    .map_err(|error| storage_error(error.message()))?
-    .map_or(requested_workspace_id, |workspace| workspace.id);
-
-    let logical_ids = connection
-        .list_attempt_family_membership_logical_ids(&workspace_id, family_id)
-        .map_err(|error| storage_error(format!("Failed to list attempt family: {error}")))?;
-    let declaration = connection
-        .get_attempt_family_declaration(&workspace_id, family_id)
-        .map_err(|error| {
-            storage_error(format!(
-                "Failed to read attempt-family declaration: {error}"
-            ))
-        })?;
-    let (fallback_declared_size, fallback_origin) = match declaration {
-        Some((declared, origin)) => (declared, Some(origin)),
-        None => (None, None),
-    };
-
-    let current_ids_by_logical = connection
-        .get_current_memory_ids_for_ledger_keys(&workspace_id, &logical_ids)
-        .map_err(|error| {
-            storage_error(format!("Failed to resolve live family revisions: {error}"))
-        })?;
-    let current_ids = current_ids_by_logical.values().cloned().collect::<Vec<_>>();
-    // Membership, current revisions, and scope metadata must share the pinned
-    // snapshot; the standalone loader starts a transaction of its own.
-    let snapshot_batch = connection
-        .get_attempt_family_membership_snapshots_for_memory_ids_in_current_snapshot(&current_ids)
-        .map_err(|error| {
-            storage_error(format!(
-                "Failed to load batched attempt-family membership snapshots: {error}"
-            ))
-        })?;
-    let mut snapshots = Vec::with_capacity(current_ids.len());
-    let mut target_family_snapshot = None;
-    let mut multi_family_membership = false;
-    for (logical_id, current_id) in &current_ids_by_logical {
-        let snapshot = snapshot_batch.by_memory_id.get(current_id).ok_or_else(|| {
-            storage_error(format!(
-                "Batched attempt-family snapshot omitted live memory `{current_id}`"
-            ))
-        })?;
-        let Some(target_family) = snapshot.family(family_id) else {
-            return Err(storage_error(format!(
-                "Attempt-family membership snapshot omitted requested family `{family_alias}` for logical memory `{logical_id}`"
-            )));
-        };
-        if target_family_snapshot.is_none() {
-            target_family_snapshot = Some(target_family.clone());
-        }
-        multi_family_membership |= snapshot.families.len() > 1;
-        snapshots.push((logical_id.clone(), current_id.clone(), snapshot.clone()));
-    }
-
-    let multiplicity = target_family_snapshot.as_ref().map_or_else(
-        || {
-            crate::models::AttemptFamilyMultiplicity::from_members(
-                family_id.to_owned(),
-                fallback_declared_size,
-                std::iter::empty(),
-            )
-        },
-        crate::db::AttemptFamilySnapshot::multiplicity,
-    );
-    let origin = target_family_snapshot
-        .as_ref()
-        .and_then(|family| family.origin.clone())
-        .or(fallback_origin);
-
-    let scope_context = crate::core::memory_scope::MemoryScopeContext::for_workspace(
-        &workspace_root,
-        options.memory_scope,
-        options.strict_scope,
-    );
-    if let Some(error) = scope_context.team_roster_read_error() {
-        return Err(storage_error(format!(
-            "Could not verify family retrieval team scope: {error}"
-        )));
-    }
-    let mut admitted = Vec::new();
-    let mut scope_filtered_count = 0_u32;
-    let missing_current_revision_count = u32::try_from(
-        logical_ids
-            .len()
-            .saturating_sub(current_ids_by_logical.len()),
-    )
-    .unwrap_or(u32::MAX);
-    let mut memories_by_id = BTreeMap::new();
-    let mut tags_by_id = BTreeMap::new();
-    for chunk in current_ids.chunks(crate::db::ATTEMPT_FAMILY_MEMBERSHIP_BATCH_SIZE) {
-        let refs = chunk.iter().map(String::as_str).collect::<Vec<_>>();
-        memories_by_id.extend(connection.get_memories_batch(&refs).map_err(|error| {
-            storage_error(format!("Failed to load batched family members: {error}"))
-        })?);
-        tags_by_id.extend(connection.get_memory_tags_batch(&refs).map_err(|error| {
-            storage_error(format!(
-                "Failed to load batched family member tags: {error}"
-            ))
-        })?);
-    }
-    for (logical_id, current_id, snapshot) in &snapshots {
-        let target_family = snapshot.family(family_id).ok_or_else(|| {
-            storage_error(format!(
-                "Attempt-family membership snapshot omitted requested family `{family_alias}` for logical memory `{logical_id}`"
-            ))
-        })?;
-        let memory = memories_by_id.get(current_id).ok_or_else(|| {
-            storage_error(format!(
-                "Batched family member load omitted live memory `{current_id}`"
-            ))
-        })?;
-        let tags = tags_by_id.get(current_id).map_or(&[][..], Vec::as_slice);
-        if !scope_context.memory_in_scope_with_tags(&memory, &tags) {
-            scope_filtered_count = scope_filtered_count.saturating_add(1);
-            continue;
-        }
-        let redaction = crate::policy::redact_secret_like_content(&memory.content);
-        let (provenance_uri, provenance_redacted) =
-            memory.provenance_uri.as_ref().map_or((None, false), |uri| {
-                let mut redacted_patterns = BTreeSet::new();
-                let redacted_uri = redact_search_provenance_uri(uri, true, &mut redacted_patterns);
-                let redacted = redacted_uri.as_str() != uri;
-                (Some(redacted_uri), redacted)
-            });
-        let membership_posture = snapshot
-            .promotion_posture()
-            .unwrap_or(crate::models::AttemptFamilyPromotionPosture::BlockedUndeclared);
-        let mut membership_records = target_family
-            .ledger_members
-            .iter()
-            .filter(|member| member.memory_logical_id == *logical_id)
-            .map(|member| (Some(member.attempt_index), Some(member.disposition.clone())))
-            .collect::<Vec<_>>();
-        if target_family
-            .pointer_only_logical_ids
-            .iter()
-            .any(|pointer_id| pointer_id == logical_id)
-        {
-            membership_records.push((None, None));
-        }
-        for (attempt_index, disposition) in membership_records {
-            admitted.push(SearchFamilyMember {
-                memory_id: memory.id.clone(),
-                logical_id: logical_id.clone(),
-                attempt_index,
-                discount_factor: snapshot.member_discount_factor(family_id, disposition.as_deref()),
-                disposition,
-                promotion_posture: membership_posture.as_str().to_owned(),
-                promotion_reason: membership_posture.reason().to_owned(),
-                membership_family_aliases: snapshot
-                    .family_ids()
-                    .iter()
-                    .map(|family_id| crate::models::public_attempt_family_alias(family_id))
-                    .collect(),
-                kind: memory.kind.clone(),
-                level: memory.level.clone(),
-                trust_class: memory.trust_class.clone(),
-                content: redaction.content.clone(),
-                content_redacted: redaction.redacted,
-                provenance_uri: provenance_uri.clone(),
-                provenance_redacted,
-                created_at: memory.created_at.clone(),
-            });
-        }
-    }
-
-    admitted.sort_by(|left, right| {
-        left.attempt_index
-            .unwrap_or(u32::MAX)
-            .cmp(&right.attempt_index.unwrap_or(u32::MAX))
-            .then_with(|| left.logical_id.cmp(&right.logical_id))
-            .then_with(|| left.memory_id.cmp(&right.memory_id))
-    });
-
-    if options.strict_scope && scope_filtered_count > 0 {
-        // Mirror normal search's strict-scope contract: once any relevant
-        // family member falls outside the requested trust lane, disclose no
-        // family members from the mixed-scope result.
-        admitted.clear();
-    }
-
-    let promotion_posture = if multi_family_membership {
-        crate::models::AttemptFamilyPromotionPosture::BlockedMultipleFamilies
-    } else {
-        multiplicity.promotion_posture()
-    };
-
-    let report = SearchFamilyReport {
-        workspace_id,
-        family_alias,
-        declared_size: multiplicity.declared_size,
-        origin,
-        recorded_slots: multiplicity.recorded_slots,
-        selected_count: multiplicity.selected_count,
-        rejected_count: multiplicity.rejected_count,
-        unslotted_count: multiplicity.unslotted_count,
-        duplicate_member_count: multiplicity.duplicate_member_count,
-        unrecorded_count: multiplicity.unrecorded_count(),
-        discount_factor: multiplicity.discount_factor(),
-        survivor_only: multiplicity.is_survivor_only(),
-        promotion_eligible: matches!(
-            promotion_posture,
-            crate::models::AttemptFamilyPromotionPosture::Eligible
-        ),
-        promotion_posture: promotion_posture.as_str().to_owned(),
-        promotion_reason: promotion_posture.reason().to_owned(),
-        posture_summary: multiplicity.summary(),
-        members: admitted,
-        scope_filtered_count,
-        missing_current_revision_count,
-        memory_scope: options.memory_scope,
-        strict_scope: options.strict_scope,
-    };
-    read_snapshot.commit().map_err(|error| {
-        storage_error(format!(
-            "Failed to release attempt-family read snapshot: {error}"
-        ))
-    })?;
-    Ok(report)
 }

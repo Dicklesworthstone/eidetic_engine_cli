@@ -3166,10 +3166,12 @@ mod tests {
                 decision.surface == SituationRoutingSurface::FixtureFamily
                     && decision
                         .fixture_ids
-                        .contains(&"fixture.situation.bug_fix".to_string())
+                        .iter()
+                        .any(|id: &String| id == "fixture.situation.bug_fix")
                     && decision
                         .fixture_ids
-                        .contains(&"fixture.preflight.standard".to_string())
+                        .iter()
+                        .any(|id: &String| id == "fixture.preflight.standard")
             }),
             true,
             "heuristic tags route fixture and preflight hints",
@@ -3201,10 +3203,12 @@ mod tests {
                 decision.surface == SituationRoutingSurface::FixtureFamily
                     && decision
                         .fixture_ids
-                        .contains(&"fixture.situation.documentation".to_string())
+                        .iter()
+                        .any(|id: &String| id == "fixture.situation.documentation")
                     && decision
                         .fixture_ids
-                        .contains(&"fixture.situation.bug_fix".to_string())
+                        .iter()
+                        .any(|id: &String| id == "fixture.situation.bug_fix")
             }),
             true,
             "low-confidence alternative broadens fixture route",
@@ -3233,7 +3237,8 @@ mod tests {
                 decision.surface == SituationRoutingSurface::TripwireCandidate
                     && decision
                         .tripwire_candidate_ids
-                        .contains(&"tripwire.release_readiness".to_string())
+                        .iter()
+                        .any(|id: &String| id == "tripwire.release_readiness")
             }),
             true,
             "high-risk alternative produces a tripwire route",
@@ -3301,7 +3306,8 @@ mod tests {
             report
                 .overlap
                 .routing_targets
-                .contains(&"fixture_family:fixture.situation.bug_fix".to_string()),
+                .iter()
+                .any(|target| target == "fixture_family:fixture.situation.bug_fix"),
             true,
             "shared routing target",
         )?;

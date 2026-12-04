@@ -11683,11 +11683,13 @@ mod tests {
         assert_eq!(rec.severity, "medium");
         assert!(
             rec.reason_codes
-                .contains(&"verification_recent_reusable_run".to_string())
+                .iter()
+                .any(|item| item == "verification_recent_reusable_run")
         );
         assert!(
             rec.reason_codes
-                .contains(&"rch_queue_capacity_blocked".to_string())
+                .iter()
+                .any(|item| item == "rch_queue_capacity_blocked")
         );
         assert!(
             rec.suggested_commands
@@ -11744,11 +11746,13 @@ mod tests {
         assert_eq!(rec.severity, "high");
         assert!(
             rec.reason_codes
-                .contains(&"verification_known_blocker_present".to_string())
+                .iter()
+                .any(|item| item == "verification_known_blocker_present")
         );
         assert!(
             rec.reason_codes
-                .contains(&"verification_topology_blocked".to_string())
+                .iter()
+                .any(|item| item == "verification_topology_blocked")
         );
         assert!(
             rec.must_not_do
@@ -11783,7 +11787,8 @@ mod tests {
         assert_eq!(rec.kind, "verification_in_flight");
         assert!(
             rec.reason_codes
-                .contains(&"verification_in_flight_equivalent_command".to_string())
+                .iter()
+                .any(|item| item == "verification_in_flight_equivalent_command")
         );
         assert!(
             rec.must_not_do
@@ -11955,11 +11960,12 @@ mod tests {
 
         let rec = recommendation(&report, "rec.work_selection.no_ready_beads");
         assert_eq!(rec.kind, "work_selection");
-        assert!(rec.reason_codes.contains(&"no_ready_work".to_string()));
-        assert!(rec.evidence.contains(&"beads.ready:0".to_string()));
+        assert!(rec.reason_codes.iter().any(|item| item == "no_ready_work"));
+        assert!(rec.evidence.iter().any(|item| item == "beads.ready:0"));
         assert!(
             rec.suggested_commands
-                .contains(&"bv --robot-triage".to_string())
+                .iter()
+                .any(|item| item == "bv --robot-triage")
         );
     }
 
@@ -12016,10 +12022,11 @@ mod tests {
         assert_eq!(rec.kind, "candidate_work");
         assert_eq!(rec.severity, "low");
         assert_eq!(rec.confidence, "high");
-        assert!(rec.reason_codes.contains(&"bv_top_pick".to_string()));
+        assert!(rec.reason_codes.iter().any(|item| item == "bv_top_pick"));
         assert!(
             rec.evidence
-                .contains(&"likely_surface:src/core/swarm_brief.rs".to_string())
+                .iter()
+                .any(|item| item == "likely_surface:src/core/swarm_brief.rs")
         );
     }
 
@@ -12087,16 +12094,19 @@ mod tests {
         let risk = require_some(report.file_surface_risks.first(), "surface risk");
         assert!(
             risk.risk_factors
-                .contains(&"active_exclusive_reservation".to_string())
+                .iter()
+                .any(|item| item == "active_exclusive_reservation")
         );
         assert!(
             risk.risk_factors
-                .contains(&"bead_reservation_overlap".to_string())
+                .iter()
+                .any(|item| item == "bead_reservation_overlap")
         );
         assert_eq!(risk.reservation_holders, vec!["OtherAgent".to_string()]);
         assert!(
             risk.related_bead_ids
-                .contains(&"eidetic_engine_cli-u7r5".to_string())
+                .iter()
+                .any(|item| item == "eidetic_engine_cli-u7r5")
         );
         assert!(
             risk.suggested_commands
@@ -12124,13 +12134,15 @@ mod tests {
         assert!(
             pressure
                 .likely_surfaces
-                .contains(&"src/core/swarm_brief.rs".to_string())
+                .iter()
+                .any(|item| item == "src/core/swarm_brief.rs")
         );
         assert_eq!(pressure.reservation_holders, vec!["OtherAgent".to_string()]);
         assert!(
             pressure
                 .risk_factors
-                .contains(&"ready_bead_reservation_pressure".to_string())
+                .iter()
+                .any(|item| item == "ready_bead_reservation_pressure")
         );
 
         report.finalize();
@@ -12190,11 +12202,13 @@ mod tests {
         let risk = require_some(report.file_surface_risks.first(), "surface risk");
         assert!(
             risk.risk_factors
-                .contains(&"dirty_worktree_path".to_string())
+                .iter()
+                .any(|item| item == "dirty_worktree_path")
         );
         assert!(
             risk.risk_factors
-                .contains(&"dirty_bead_overlap".to_string())
+                .iter()
+                .any(|item| item == "dirty_bead_overlap")
         );
         assert_eq!(risk.git_status_buckets, vec!["M".to_string()]);
         assert!(
@@ -12205,7 +12219,8 @@ mod tests {
         let rec = recommendation(&report, "rec.candidate.eidetic_engine_cli-u7r5");
         assert!(
             rec.reason_codes
-                .contains(&"candidate_blocked_by_surface_conflict".to_string())
+                .iter()
+                .any(|item| item == "candidate_blocked_by_surface_conflict")
         );
     }
 
@@ -12242,7 +12257,8 @@ mod tests {
         assert!(
             pressure
                 .suggested_commands
-                .contains(&BEADS_READY_COMMAND.to_string())
+                .iter()
+                .any(|item| item == BEADS_READY_COMMAND)
         );
         assert!(
             report
@@ -12312,7 +12328,8 @@ mod tests {
         assert_eq!(rec.kind, "stale_in_progress_follow_up");
         assert!(
             rec.reason_codes
-                .contains(&"in_progress_without_assignee".to_string())
+                .iter()
+                .any(|item| item == "in_progress_without_assignee")
         );
     }
 
@@ -12411,12 +12428,14 @@ mod tests {
         assert!(
             liveness
                 .suggested_commands
-                .contains(&"br update bd-stale --status open --json".to_string())
+                .iter()
+                .any(|item| item == "br update bd-stale --status open --json")
         );
         assert!(
-            liveness.must_not_do.contains(
-                &"Do not auto-reopen in-progress work from swarm brief output.".to_string()
-            )
+            liveness
+                .must_not_do
+                .iter()
+                .any(|item| item == "Do not auto-reopen in-progress work from swarm brief output.")
         );
     }
 
@@ -12450,7 +12469,8 @@ mod tests {
         assert!(
             liveness
                 .evidence_sources
-                .contains(&"agent_mail_agent".to_string())
+                .iter()
+                .any(|item| item == "agent_mail_agent")
         );
         assert!(
             !liveness
@@ -12487,7 +12507,8 @@ mod tests {
         assert!(
             liveness
                 .evidence_sources
-                .contains(&"beads_updated_at".to_string())
+                .iter()
+                .any(|item| item == "beads_updated_at")
         );
         assert!(
             !liveness
@@ -12528,12 +12549,14 @@ mod tests {
         assert!(
             liveness
                 .evidence
-                .contains(&"source_status:agent_mail:not_ready".to_string())
+                .iter()
+                .any(|item| item == "source_status:agent_mail:not_ready")
         );
         assert!(
             liveness
                 .must_not_do
-                .contains(&"Do not treat missing Agent Mail data as inactivity proof.".to_string())
+                .iter()
+                .any(|item| item == "Do not treat missing Agent Mail data as inactivity proof.")
         );
     }
 
@@ -12569,7 +12592,8 @@ mod tests {
         assert!(
             liveness
                 .evidence_sources
-                .contains(&"agent_mail_reservation".to_string())
+                .iter()
+                .any(|item| item == "agent_mail_reservation")
         );
     }
 
@@ -12597,12 +12621,14 @@ mod tests {
         assert!(
             liveness
                 .evidence_sources
-                .contains(&"git_commit".to_string())
+                .iter()
+                .any(|item| item == "git_commit")
         );
         assert!(
             liveness
                 .evidence
-                .contains(&"git_commit_mentions:bd-git-active:abc123".to_string())
+                .iter()
+                .any(|item| item == "git_commit_mentions:bd-git-active:abc123")
         );
         assert!(
             !liveness
@@ -12657,7 +12683,8 @@ mod tests {
         assert_eq!(rec.kind, "degraded_capability");
         assert!(
             rec.suggested_commands
-                .contains(&"bv --robot-triage --robot-triage-by-track".to_string())
+                .iter()
+                .any(|item| item == "bv --robot-triage --robot-triage-by-track")
         );
     }
 
@@ -12674,7 +12701,8 @@ mod tests {
         assert_eq!(rec.kind, "degraded_capability");
         assert!(
             rec.must_not_do
-                .contains(&"Do not treat missing agent_mail data as empty evidence.".to_string())
+                .iter()
+                .any(|item| item == "Do not treat missing agent_mail data as empty evidence.")
         );
     }
 
@@ -12702,18 +12730,24 @@ mod tests {
         assert_eq!(rec.severity, "critical");
         assert!(
             rec.reason_codes
-                .contains(&"git_operation:rebase".to_string())
+                .iter()
+                .any(|item| item == "git_operation:rebase")
         );
         assert!(
             rec.reason_codes
-                .contains(&"git_autostash_marker_present".to_string())
+                .iter()
+                .any(|item| item == "git_autostash_marker_present")
         );
         assert!(
             rec.must_not_do
                 .iter()
                 .any(|item| item.contains("Do not stage or commit"))
         );
-        assert!(rec.suggested_commands.contains(&"git status".to_string()));
+        assert!(
+            rec.suggested_commands
+                .iter()
+                .any(|item| item == "git status")
+        );
     }
 
     #[test]
@@ -12734,11 +12768,13 @@ mod tests {
         assert_eq!(rec.severity, "high");
         assert!(
             rec.reason_codes
-                .contains(&"git_ahead_mixed_author".to_string())
+                .iter()
+                .any(|item| item == "git_ahead_mixed_author")
         );
         assert!(
             rec.suggested_commands
-                .contains(&"git log origin/main..HEAD --oneline --decorate".to_string())
+                .iter()
+                .any(|item| item == "git log origin/main..HEAD --oneline --decorate")
         );
         assert!(
             rec.must_not_do
@@ -12803,7 +12839,8 @@ mod tests {
         assert_eq!(rec.kind, "degraded_capability");
         assert!(
             rec.suggested_commands
-                .contains(&"rch status --json".to_string())
+                .iter()
+                .any(|item| item == "rch status --json")
         );
     }
 
@@ -12861,19 +12898,23 @@ mod tests {
         assert_eq!(rec.severity, "high");
         assert!(
             rec.reason_codes
-                .contains(&"memory_drift_queue_non_empty".to_string())
+                .iter()
+                .any(|item| item == "memory_drift_queue_non_empty")
         );
         assert!(
             rec.reason_codes
-                .contains(&"memory_drift_source_missing".to_string())
+                .iter()
+                .any(|item| item == "memory_drift_source_missing")
         );
         assert!(
             rec.evidence
-                .contains(&"memory_drift_affected:3".to_string())
+                .iter()
+                .any(|item| item == "memory_drift_affected:3")
         );
         assert!(
             rec.suggested_commands
-                .contains(&"ee memory drift --mode recent-pack-items --json".to_string())
+                .iter()
+                .any(|item| item == "ee memory drift --mode recent-pack-items --json")
         );
         assert!(
             rec.must_not_do
@@ -13061,9 +13102,9 @@ mod tests {
         );
         assert_eq!(rec.kind, "degraded_capability");
         assert!(
-            rec.evidence.contains(
-                &"could_not_know:memory_drift:recent pack memory drift posture".to_string()
-            )
+            rec.evidence
+                .iter()
+                .any(|item| item == "could_not_know:memory_drift:recent pack memory drift posture")
         );
         assert!(
             rec.must_not_do
@@ -15123,7 +15164,7 @@ mod tests {
         for recovery in require_some(expected["recovery"].as_array(), "expected recovery") {
             let recovery = require_some(recovery.as_str(), "expected recovery action");
             assert!(
-                report.recovery.contains(&recovery.to_string()),
+                report.recovery.iter().any(|item| item == recovery),
                 "missing expected recovery action {recovery}"
             );
         }
@@ -15225,9 +15266,10 @@ mod tests {
                 && degradation.message.contains("worker pressure posture")
         }));
         assert!(
-            report.recovery.contains(
-                &"reuse_rch_known_blocker_or_wait_for_worker_pressure_recovery".to_string()
-            )
+            report
+                .recovery
+                .iter()
+                .any(|item| item == "reuse_rch_known_blocker_or_wait_for_worker_pressure_recovery")
         );
 
         let hints = require_ok(
@@ -15392,7 +15434,8 @@ mod tests {
         assert!(
             report
                 .recovery
-                .contains(&"repair_rch_queue_scheduler_before_remote_cargo".to_string())
+                .iter()
+                .any(|item| item == "repair_rch_queue_scheduler_before_remote_cargo")
         );
     }
 
@@ -15451,7 +15494,8 @@ mod tests {
         assert!(
             report
                 .recovery
-                .contains(&"wait_for_rch_capacity_or_fail_fast_before_remote_cargo".to_string())
+                .iter()
+                .any(|item| item == "wait_for_rch_capacity_or_fail_fast_before_remote_cargo")
         );
     }
 

@@ -10142,8 +10142,8 @@ mod tests {
 
         assert!(!report.passes_threshold);
         assert!(report.score < report.threshold);
-        assert!(report.generic_tokens.contains(&"code".to_string()));
-        assert!(report.generic_tokens.contains(&"system".to_string()));
+        assert!(report.generic_tokens.iter().any(|t| t == "code"));
+        assert!(report.generic_tokens.iter().any(|t| t == "system"));
         assert!(
             report
                 .rejected_reasons

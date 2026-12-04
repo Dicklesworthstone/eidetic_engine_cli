@@ -6538,11 +6538,13 @@ mod tests {
         assert_eq!(item.topic, "testing");
         assert!(
             item.sample_ids
-                .contains(&"fb_11234567890123456789012345".to_string())
+                .iter()
+                .any(|id: &String| id == "fb_11234567890123456789012345")
         );
         assert!(
             item.sample_ids
-                .contains(&"mem_11234567890123456789012345".to_string())
+                .iter()
+                .any(|id: &String| id == "mem_11234567890123456789012345")
         );
         assert!(item.uncertainty >= 0.7);
         Ok(())

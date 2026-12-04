@@ -654,9 +654,9 @@ fn capabilities_report_serializes_with_stable_schema() {
         .iter()
         .filter_map(|k| k.as_str().map(String::from))
         .collect();
-    assert!(kinds.contains(&"write_file".to_string()));
-    assert!(kinds.contains(&"quarantine_by_rename".to_string()));
-    assert!(kinds.contains(&"manual".to_string()));
+    assert!(kinds.iter().any(|kind| kind == "write_file"));
+    assert!(kinds.iter().any(|kind| kind == "quarantine_by_rename"));
+    assert!(kinds.iter().any(|kind| kind == "manual"));
 
     // bd-223vl M5: op_kinds is the mutate() vocabulary; fix_dispatch is what
     // `ee doctor --fix` actually dispatches, and it is a subset of op_kinds.

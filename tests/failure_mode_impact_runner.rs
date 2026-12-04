@@ -107,11 +107,11 @@ fn fixture_only_change_gets_complete_focused_j6_plan() -> TestResult {
     )?;
     let ids = command_ids(&report)?;
     ensure(
-        ids.contains(&"focused_j6".to_string()),
+        ids.iter().any(|id| id == "focused_j6"),
         "focused J6 command",
     )?;
     ensure(
-        !ids.contains(&"full_j6_catalog".to_string()),
+        !ids.iter().any(|id| id == "full_j6_catalog"),
         "complete focused impact should not require full catalog in the command plan",
     )
 }
@@ -134,11 +134,11 @@ fn generated_doc_change_is_partial_and_preserves_full_catalog_caveat() -> TestRe
     )?;
     let ids = command_ids(&report)?;
     ensure(
-        ids.contains(&"regenerate_degraded_codes_doc".to_string()),
+        ids.iter().any(|id| id == "regenerate_degraded_codes_doc"),
         "doc regeneration command",
     )?;
     ensure(
-        ids.contains(&"full_j6_catalog".to_string()),
+        ids.iter().any(|id| id == "full_j6_catalog"),
         "partial impact should recommend full J6",
     )
 }
@@ -159,11 +159,11 @@ fn source_path_with_known_codes_gets_partial_focused_plan() -> TestResult {
     )?;
     let ids = command_ids(&report)?;
     ensure(
-        ids.contains(&"focused_j6".to_string()),
+        ids.iter().any(|id| id == "focused_j6"),
         "focused J6 command",
     )?;
     ensure(
-        ids.contains(&"full_j6_catalog".to_string()),
+        ids.iter().any(|id| id == "full_j6_catalog"),
         "source impact should keep full catalog caveat",
     )
 }
@@ -186,7 +186,7 @@ fn driver_change_is_ambiguous_and_requires_full_catalog() -> TestResult {
     )?;
     let ids = command_ids(&report)?;
     ensure(
-        ids.contains(&"full_j6_catalog".to_string()),
+        ids.iter().any(|id| id == "full_j6_catalog"),
         "ambiguous impact should require full catalog",
     )
 }

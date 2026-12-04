@@ -6166,7 +6166,7 @@ mod tests {
     fn freshness_sweep_cursor_advances_past_unchanged_memories_without_the_reverse_index()
     -> Result<(), String> {
         let fixture = FreshnessSweepFixture::new()?;
-        let mut memories = vec![
+        let mut memories = [
             (fixture.bind("sweep_cursor_one", "src/a.rs")?, "src/a.rs"),
             (fixture.bind("sweep_cursor_two", "src/b.rs")?, "src/b.rs"),
         ];

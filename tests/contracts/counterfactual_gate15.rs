@@ -468,7 +468,8 @@ fn replay_non_dry_run_reports_missing_frozen_inputs() -> TestResult {
     ensure(
         report
             .missing_frozen_inputs
-            .contains(&"frozen episode manifest".to_string()),
+            .iter()
+            .any(|input| input == "frozen episode manifest"),
         "missing inputs identify the episode manifest",
     )
 }

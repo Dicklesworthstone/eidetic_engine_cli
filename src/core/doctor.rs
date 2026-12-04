@@ -7492,7 +7492,8 @@ mod tests {
         ensure(
             plan.cass_import_guidance
                 .suggested_commands
-                .contains(&"ee agent status --json".to_string()),
+                .iter()
+                .any(|item| item == "ee agent status --json"),
             true,
             "deferred guidance suggests agent status",
         )
@@ -7547,7 +7548,8 @@ mod tests {
         ensure(
             plan.cass_import_guidance
                 .suggested_commands
-                .contains(&"ee import cass --dry-run --json".to_string()),
+                .iter()
+                .any(|item| item == "ee import cass --dry-run --json"),
             true,
             "CASS dry-run command suggested",
         )

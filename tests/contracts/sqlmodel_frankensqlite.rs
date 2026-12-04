@@ -213,11 +213,11 @@ fn memory_tags_can_be_added_and_fetched() -> TestResult {
 
     ensure_equal(&tags.len(), &2, "should have 2 tags")?;
     ensure(
-        tags.contains(&"test".to_string()),
+        tags.iter().any(|tag| tag == "test"),
         "should contain 'test' tag",
     )?;
     ensure(
-        tags.contains(&"gate2".to_string()),
+        tags.iter().any(|tag| tag == "gate2"),
         "should contain 'gate2' tag",
     )?;
 

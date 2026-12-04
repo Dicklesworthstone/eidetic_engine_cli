@@ -416,7 +416,7 @@ fn validate_skill_evidence_bundle(value: &Value) -> Result<ValidatedSkillBundle,
         return Err("source_command_must_be_json".to_string());
     }
     let allowed_formats = sorted_strings(bundle.allowed_input_formats.clone());
-    if !allowed_formats.contains(&"json".to_string()) {
+    if !allowed_formats.iter().any(|entry| entry == "json") {
         return Err("missing_allowed_input_format:json".to_string());
     }
     if bundle.evidence_items.is_empty() {
@@ -1033,7 +1033,8 @@ fn skill_evidence_bundle_propagates_security_and_degraded_state() -> TestResult 
     }
     if !validated
         .trust_classes
-        .contains(&"untrusted_transcript_excerpt".to_string())
+        .iter()
+        .any(|trust_class| trust_class == "untrusted_transcript_excerpt")
     {
         return Err("bundle must propagate item trust classes".to_string());
     }

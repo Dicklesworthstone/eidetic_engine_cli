@@ -1114,340 +1114,348 @@ const DEFAULT_CAPTURE_SUGGEST_MIN_CONFIDENCE: f32 = 0.58;
 
 // clap_derive's generated Subcommand builder chain triggers nightly-2026-12-02's
 // `clippy::large_unopt_stack_frames` in debug builds due to the ~60 CLI variants.
+// Item-level `#[allow]` on `enum Command` does not propagate into the derive-emitted
+// `impl clap::Subcommand for Command`, so scope the allow to a private inline module.
 #[allow(clippy::large_unopt_stack_frames)]
-#[derive(Clone, Debug, PartialEq, Subcommand)]
-pub enum Command {
-    /// Detect and manage coding agent installations.
-    #[command(subcommand)]
-    Agent(AgentCommand),
-    /// Analyze subsystem readiness and diagnostic posture.
-    #[command(subcommand)]
-    Analyze(AnalyzeCommand),
-    /// Agent-oriented documentation for ee commands, contracts, and usage.
-    /// Accepts `robot-docs` as an alias to match cass/bv naming conventions
-    /// that other agent harnesses learn first.
-    #[command(visible_alias = "robot-docs")]
-    AgentDocs(AgentDocsArgs),
-    /// Operation audit timeline and inspection commands.
-    #[command(subcommand)]
-    Audit(AuditCommand),
-    /// Deterministic extractive question answering with citations and honest abstention (ADR 0067).
-    Ask(AskArgs),
-    /// Register and inspect narrow coding artifacts.
-    #[command(subcommand)]
-    Artifact(ArtifactCommand),
-    /// Emit redaction-safe local provenance attestation bundles.
-    #[command(subcommand)]
-    Attest(AttestCommand),
-    /// Diagnose a tool error against the fingerprint recall store (error-recall).
-    DiagnoseError(DiagnoseErrorArgs),
-    /// Create, verify, and inspect local backups.
-    #[command(subcommand)]
-    Backup(BackupCommand),
-    /// Compile docs into reviewable bootstrap candidates.
-    #[command(subcommand)]
-    Bootstrap(BootstrapCommand),
-    /// Report feature availability, commands, and subsystem status.
-    Capabilities,
-    /// Derived cache inspection and explicit prewarm planning.
-    #[command(subcommand)]
-    Cache(CacheCommand),
-    /// Quick posture summary: ready, degraded, or needs attention.
-    Check,
-    /// List, show, and verify certificate records.
-    #[command(subcommand)]
-    Certificate(CertificateCommand),
-    /// Trace causal chains over recorder runs, packs, preflights, tripwires, and procedures.
-    #[command(subcommand)]
-    Causal(CausalCommand),
-    /// Explain likely regression causes from existing structured artifacts.
-    #[command(subcommand)]
-    Regress(RegressCommand),
-    /// Manage and verify executable claims.
-    #[command(subcommand)]
-    Claim(ClaimCommand),
-    /// Soft-deprecated compatibility alias for canonical `ee pack`.
-    #[command(
-        about = "Soft-deprecated compatibility alias for canonical `ee pack`",
-        after_help = "Canonical command: ee pack \"<task>\". This alias runs the same context-pack engine and emits an info-severity deprecated_alias entry in JSON responses; use ee pack in new harnesses, scripts, and docs."
-    )]
-    Context(ContextArgs),
-    /// Retrieve a previously persisted context pack by ID.
-    ///
-    /// Persisted packs are immutable artifacts created during a prior
-    /// `ee pack` invocation. `ee context-show <pack_id>` looks up
-    /// the pack record from the workspace database and renders it in
-    /// the same canonical shape as a fresh `ee pack` response.
-    /// Bead bd-17c65.1.10 (A11).
-    #[command(name = "context-show")]
-    ContextShow(ContextShowArgs),
-    /// Generate shell completion scripts for ee.
-    Completion(CompletionArgs),
-    /// Inspect and update workspace configuration.
-    #[command(subcommand)]
-    Config(ConfigCommand),
-    /// Persist redaction-safe coordination fallback evidence.
-    #[command(subcommand)]
-    Coordination(CoordinationCommand),
-    /// Suggest high-value memories from session evidence without storing them.
-    #[command(subcommand)]
-    Capture(CaptureCommand),
-    /// Review curation proposals without silently mutating memory.
-    #[command(subcommand)]
-    Curate(CurateCommand),
-    /// Run diagnostic commands for trust, quarantine, and streams.
-    #[command(subcommand)]
-    Diag(DiagCommand),
-    /// List, run, and verify executable demos.
-    #[command(subcommand)]
-    Demo(DemoCommand),
-    /// Inspect database state without mutation.
-    #[command(subcommand)]
-    Db(DbCommand),
-    /// Record, list, and revisit durable typed decision memories.
-    #[command(subcommand)]
-    Decide(DecideCommand),
-    /// Manage whether retained imported evidence may enter future retrieval and derivation.
-    #[command(subcommand)]
-    Evidence(evidence::EvidenceCommand),
-    /// Apply or inspect workspace schema migrations.
-    ///
-    /// `ee migrate status` reports the current schema version, the latest
-    /// available version, and any pending migrations. `ee migrate run`
-    /// applies any unapplied migrations idempotently. Exit code 8
-    /// (`migration required`) is returned by other commands when the
-    /// workspace database is behind the binary's schema; this command
-    /// is the canonical surface for resolving that.
-    #[command(subcommand)]
-    Migrate(MigrateCommand),
-    /// Run the optional maintenance daemon in foreground mode.
-    Daemon(DaemonArgs),
-    /// Report localhost HTTP/SSE adapter availability.
-    Serve(ServeArgs),
-    /// Run health checks on workspace and subsystems.
-    Doctor(DoctorArgs),
-    /// Run explicit maintenance jobs without a daemon.
-    #[command(subcommand)]
-    Maintenance(MaintenanceCommand),
-    /// Agent-friendly shorthand for storing an inferred memory note.
-    Note(NoteArgs),
-    /// Run and inspect explicit steward maintenance jobs.
-    #[command(subcommand)]
-    Job(JobCommand),
-    /// Memory economics: utility scores, attention budgets, maintenance debt.
-    #[command(subcommand)]
-    Economy(EconomyCommand),
-    /// Run evaluation scenarios against fixtures.
-    #[command(subcommand)]
-    Eval(EvalCommand),
-    /// Export redacted local memory records as a portable JSONL artifact.
-    Export(ExportArgs),
-    /// Show and manage passive active-memory focus state.
-    #[command(subcommand)]
-    Focus(FocusCommand),
-    /// Session handoff and resume capsules for agent continuity.
-    #[command(subcommand)]
-    Handoff(HandoffCommand),
-    /// Quick health check with overall verdict.
-    Health(HealthArgs),
-    /// Print command help. `ee help <subcommand>` shows that subcommand's help
-    /// (e.g. `ee help memory show`); `ee help` alone shows the top-level help.
-    Help(HelpArgs),
-    /// Generate agent-harness memory-context and advisory helpers.
-    #[command(subcommand)]
-    Hook(HookCommand),
-    /// Graph analytics, snapshots, and export artifacts.
-    #[command(subcommand)]
-    Graph(GraphCommand),
-    /// Initialize an ee workspace with a ready zero-document search index.
-    ///
-    /// Retrieval works without a separate `ee index rebuild` step.
-    Init(InitArgs),
-    /// Import memories and evidence from external sources.
-    #[command(subcommand)]
-    Import(ImportCommand),
-    /// Find memories attached to a path, symbol, command, env var, or schema.
-    Impact(ImpactArgs),
-    /// Agent-safe installation checks and dry-run plans.
-    #[command(subcommand)]
-    Install(InstallCommand),
-    /// Bundle read-only operational insight sections for agents.
-    Insights(insights::InsightsArgs),
-    /// Surface memory contradictions (read-only): list / explain / cluster.
-    #[command(subcommand)]
-    Conflict(conflict::ConflictCommand),
-    /// What-If Memory Sandbox (no durable mutation): remember / import / curate / diff.
-    #[command(subcommand)]
-    Sandbox(sandbox::SandboxCommand),
-    /// Introspect ee's command, schema, and error maps.
-    Introspect,
-    /// Manage search indexes.
-    #[command(subcommand)]
-    Index(IndexCommand),
-    /// Append-only agent observation journal (append, list, show).
-    #[command(subcommand)]
-    Journal(JournalCommand),
-    /// Deterministic cached workspace charter from highest-value memory (ADR 0065).
-    Primer(PrimerArgs),
-    /// Counterfactual memory lab: capture, replay, and counterfactual task episodes.
-    #[command(subcommand)]
-    Lab(LabCommand),
-    /// Active learning agenda, uncertainty sampling, and knowledge gaps.
-    #[command(subcommand)]
-    Learn(LearnCommand),
-    /// Inspect task lens policy overlays.
-    #[command(subcommand)]
-    Lens(LensCommand),
-    /// Manage stored memories (show, list, history).
-    #[command(subcommand)]
-    Memory(MemoryCommand),
-    /// Top-level alias that routes by ID prefix.
-    ///
-    /// `mem_<id>` → `ee memory show <id>`
-    /// (future) `wsp_<id>` → `ee workspace show <id>`, etc.
-    ///
-    /// Bead bd-17c65.6.2 (F2). Reduces verbose `ee memory show mem_xxx`
-    /// to `ee show mem_xxx`.
-    Show(ShowAliasArgs),
-    /// Top-level alias for `ee memory link A B --relation X`.
-    Link(LinkAliasArgs),
-    /// Top-level alias for `ee memory tags <id>`.
-    Tag(TagAliasArgs),
-    /// Top-level alias for `ee memory history <id>`.
-    History(HistoryAliasArgs),
-    /// Inspect the optional MCP adapter manifest.
-    #[command(subcommand)]
-    Mcp(McpCommand),
-    /// Inspect the workspace model registry.
-    #[command(subcommand)]
-    Model(ModelCommand),
-    /// Record feedback, inspect its history, or harvest pending promotion candidates.
-    Outcome(OutcomeArgs),
-    /// Read-only orientation bundle for an agent starting a task.
-    Orient(OrientArgs),
-    /// Review harmful-feedback quarantine rows.
-    #[command(name = "outcome-quarantine", subcommand)]
-    OutcomeQuarantine(OutcomeQuarantineCommand),
-    /// Audit memory confidence calibration and outcome-backed reliability.
-    #[command(subcommand)]
-    Trust(TrustCommand),
-    /// Build, replay, or diff context packs.
-    Pack(PackArgs),
-    /// Compare normalized performance artifacts without mutating state.
-    #[command(subcommand)]
-    Perf(PerfCommand),
-    /// Report pairwise min-cut proximity between two memories.
-    Proximity(ProximityArgs),
-    /// Run, show, or close preflight risk assessments.
-    #[command(subcommand)]
-    Preflight(PreflightCommand),
-    /// Read-only proof-broker admission and status decisions.
-    #[command(subcommand)]
-    Proof(ProofCommand),
-    /// Agent goal planner and command recipe resolver.
-    #[command(subcommand)]
-    Plan(PlanCommand),
-    /// Extract playbook rule candidates from repeated memory evidence.
-    #[command(subcommand)]
-    Playbook(PlaybookCommand),
-    /// Plan and apply host-adaptive operating profile configuration.
-    #[command(subcommand)]
-    Profile(ProfileCommand),
-    /// Manage distilled procedures and skill capsules.
-    #[command(subcommand)]
-    Procedure(ProcedureCommand),
-    /// Code-anchored memory recall: reverse lookup from paths, symbols, or a git diff to anchored memories (ADR 0064).
-    Recall(RecallArgs),
-    /// Reconstruct what was known about a topic at an RFC3339 as-of time.
-    Timeline(TimelineArgs),
-    /// Record agent activity for outcomes and replay.
-    #[command(subcommand)]
-    Recorder(RecorderCommand),
-    /// Attach safe rationale traces to memories, packs, or recorder events.
-    #[command(subcommand)]
-    Rationale(RationaleCommand),
-    /// Create and inspect external reflection request handshakes.
-    #[command(subcommand)]
-    Reflect(ReflectCommand),
-    /// Rehearse EE command sequences in an isolated sandbox.
-    #[command(subcommand)]
-    Rehearse(RehearseCommand),
-    /// Store a new memory.
-    Remember(RememberArgs),
-    /// Where was I — recent sessions, open decisions, queued work, staleness flags.
-    Resume(ResumeArgs),
-    /// Review sessions and propose curation candidates.
-    #[command(subcommand)]
-    Review(ReviewCommand),
-    /// Direct procedural rule management.
-    #[command(subcommand)]
-    Rule(RuleCommand),
-    /// List or export public response schemas.
-    #[command(subcommand)]
-    Schema(SchemaCommand),
-    /// Search indexed memories and sessions.
-    Search(SearchArgs),
-    /// Find memories semantically similar to a selected memory.
-    Similar(SimilarArgs),
-    /// Attach, explain, and run deterministic memory sentinel checks.
-    #[command(subcommand)]
-    Sentinel(SentinelCommand),
-    /// Execute shadowable policy evaluators offline (side-effect-free).
-    #[command(subcommand)]
-    Shadow(ShadowCommand),
-    /// Preview and consent-check outbound mesh sharing.
-    #[command(subcommand)]
-    Share(share::ShareCommand),
-    /// Foreground local mesh operations for peers, status, export/import, and sync-once.
-    #[command(subcommand)]
-    Mesh(mesh::MeshCommand),
-    /// Team confederation over mesh primitives.
-    #[command(subcommand)]
-    Team(team::TeamCommand),
-    /// Classify, compare, link (dry-run), show, or explain task situations.
-    #[command(subcommand)]
-    Situation(SituationCommand),
-    /// Report workspace and subsystem readiness.
-    Status(StatusArgs),
-    /// Subscribe to memory change deltas by cursor or foreground stream.
-    #[command(subcommand)]
-    Subscribe(SubscribeCommand),
-    /// Create or inspect redacted diagnostic support bundles.
-    #[command(subcommand)]
-    Support(SupportCommand),
-    /// Read-only coordination snapshot and preflight recommendations for agent swarms.
-    #[command(subcommand)]
-    Swarm(SwarmCommand),
-    /// Opt-in session-budget ledger planning and diagnostics.
-    #[command(name = "session-budget", subcommand)]
-    SessionBudget(SessionBudgetCommand),
-    /// Durable passive task frames and goal stacks.
-    #[command(name = "task-frame", subcommand)]
-    TaskFrame(TaskFrameCommand),
-    /// List and check tripwires from preflight assessments.
-    #[command(subcommand)]
-    Tripwire(TripwireCommand),
-    /// Record and evaluate verification evidence for closure decisions.
-    #[command(subcommand)]
-    Verify(VerifyCommand),
-    /// Durable verification evidence ingestion and closure guidance.
-    #[command(name = "verification", subcommand)]
-    Verification(VerifyCommand),
-    /// Print the ee version.
-    Version,
-    /// Plan an update without mutating the installation.
-    Update(UpdateArgs),
-    /// Resolve and manage workspace identities and aliases.
-    #[command(subcommand)]
-    Workspace(WorkspaceCommand),
-    /// Manage memory workflow lifecycle groups.
-    #[command(subcommand)]
-    Workflow(WorkflowCommand),
-    /// Explain why a memory was stored, retrieved, or selected.
-    Why(WhyArgs),
-    /// Explain why a memory was NOT selected for a task's context pack.
-    WhyNot(WhyNotArgs),
+mod clap_derived_command {
+    use super::*;
+
+    #[derive(Clone, Debug, PartialEq, Subcommand)]
+    pub enum Command {
+        /// Detect and manage coding agent installations.
+        #[command(subcommand)]
+        Agent(AgentCommand),
+        /// Analyze subsystem readiness and diagnostic posture.
+        #[command(subcommand)]
+        Analyze(AnalyzeCommand),
+        /// Agent-oriented documentation for ee commands, contracts, and usage.
+        /// Accepts `robot-docs` as an alias to match cass/bv naming conventions
+        /// that other agent harnesses learn first.
+        #[command(visible_alias = "robot-docs")]
+        AgentDocs(AgentDocsArgs),
+        /// Operation audit timeline and inspection commands.
+        #[command(subcommand)]
+        Audit(AuditCommand),
+        /// Deterministic extractive question answering with citations and honest abstention (ADR 0067).
+        Ask(AskArgs),
+        /// Register and inspect narrow coding artifacts.
+        #[command(subcommand)]
+        Artifact(ArtifactCommand),
+        /// Emit redaction-safe local provenance attestation bundles.
+        #[command(subcommand)]
+        Attest(AttestCommand),
+        /// Diagnose a tool error against the fingerprint recall store (error-recall).
+        DiagnoseError(DiagnoseErrorArgs),
+        /// Create, verify, and inspect local backups.
+        #[command(subcommand)]
+        Backup(BackupCommand),
+        /// Compile docs into reviewable bootstrap candidates.
+        #[command(subcommand)]
+        Bootstrap(BootstrapCommand),
+        /// Report feature availability, commands, and subsystem status.
+        Capabilities,
+        /// Derived cache inspection and explicit prewarm planning.
+        #[command(subcommand)]
+        Cache(CacheCommand),
+        /// Quick posture summary: ready, degraded, or needs attention.
+        Check,
+        /// List, show, and verify certificate records.
+        #[command(subcommand)]
+        Certificate(CertificateCommand),
+        /// Trace causal chains over recorder runs, packs, preflights, tripwires, and procedures.
+        #[command(subcommand)]
+        Causal(CausalCommand),
+        /// Explain likely regression causes from existing structured artifacts.
+        #[command(subcommand)]
+        Regress(RegressCommand),
+        /// Manage and verify executable claims.
+        #[command(subcommand)]
+        Claim(ClaimCommand),
+        /// Soft-deprecated compatibility alias for canonical `ee pack`.
+        #[command(
+            about = "Soft-deprecated compatibility alias for canonical `ee pack`",
+            after_help = "Canonical command: ee pack \"<task>\". This alias runs the same context-pack engine and emits an info-severity deprecated_alias entry in JSON responses; use ee pack in new harnesses, scripts, and docs."
+        )]
+        Context(ContextArgs),
+        /// Retrieve a previously persisted context pack by ID.
+        ///
+        /// Persisted packs are immutable artifacts created during a prior
+        /// `ee pack` invocation. `ee context-show <pack_id>` looks up
+        /// the pack record from the workspace database and renders it in
+        /// the same canonical shape as a fresh `ee pack` response.
+        /// Bead bd-17c65.1.10 (A11).
+        #[command(name = "context-show")]
+        ContextShow(ContextShowArgs),
+        /// Generate shell completion scripts for ee.
+        Completion(CompletionArgs),
+        /// Inspect and update workspace configuration.
+        #[command(subcommand)]
+        Config(ConfigCommand),
+        /// Persist redaction-safe coordination fallback evidence.
+        #[command(subcommand)]
+        Coordination(CoordinationCommand),
+        /// Suggest high-value memories from session evidence without storing them.
+        #[command(subcommand)]
+        Capture(CaptureCommand),
+        /// Review curation proposals without silently mutating memory.
+        #[command(subcommand)]
+        Curate(CurateCommand),
+        /// Run diagnostic commands for trust, quarantine, and streams.
+        #[command(subcommand)]
+        Diag(DiagCommand),
+        /// List, run, and verify executable demos.
+        #[command(subcommand)]
+        Demo(DemoCommand),
+        /// Inspect database state without mutation.
+        #[command(subcommand)]
+        Db(DbCommand),
+        /// Record, list, and revisit durable typed decision memories.
+        #[command(subcommand)]
+        Decide(DecideCommand),
+        /// Manage whether retained imported evidence may enter future retrieval and derivation.
+        #[command(subcommand)]
+        Evidence(evidence::EvidenceCommand),
+        /// Apply or inspect workspace schema migrations.
+        ///
+        /// `ee migrate status` reports the current schema version, the latest
+        /// available version, and any pending migrations. `ee migrate run`
+        /// applies any unapplied migrations idempotently. Exit code 8
+        /// (`migration required`) is returned by other commands when the
+        /// workspace database is behind the binary's schema; this command
+        /// is the canonical surface for resolving that.
+        #[command(subcommand)]
+        Migrate(MigrateCommand),
+        /// Run the optional maintenance daemon in foreground mode.
+        Daemon(DaemonArgs),
+        /// Report localhost HTTP/SSE adapter availability.
+        Serve(ServeArgs),
+        /// Run health checks on workspace and subsystems.
+        Doctor(DoctorArgs),
+        /// Run explicit maintenance jobs without a daemon.
+        #[command(subcommand)]
+        Maintenance(MaintenanceCommand),
+        /// Agent-friendly shorthand for storing an inferred memory note.
+        Note(NoteArgs),
+        /// Run and inspect explicit steward maintenance jobs.
+        #[command(subcommand)]
+        Job(JobCommand),
+        /// Memory economics: utility scores, attention budgets, maintenance debt.
+        #[command(subcommand)]
+        Economy(EconomyCommand),
+        /// Run evaluation scenarios against fixtures.
+        #[command(subcommand)]
+        Eval(EvalCommand),
+        /// Export redacted local memory records as a portable JSONL artifact.
+        Export(ExportArgs),
+        /// Show and manage passive active-memory focus state.
+        #[command(subcommand)]
+        Focus(FocusCommand),
+        /// Session handoff and resume capsules for agent continuity.
+        #[command(subcommand)]
+        Handoff(HandoffCommand),
+        /// Quick health check with overall verdict.
+        Health(HealthArgs),
+        /// Print command help. `ee help <subcommand>` shows that subcommand's help
+        /// (e.g. `ee help memory show`); `ee help` alone shows the top-level help.
+        Help(HelpArgs),
+        /// Generate agent-harness memory-context and advisory helpers.
+        #[command(subcommand)]
+        Hook(HookCommand),
+        /// Graph analytics, snapshots, and export artifacts.
+        #[command(subcommand)]
+        Graph(GraphCommand),
+        /// Initialize an ee workspace with a ready zero-document search index.
+        ///
+        /// Retrieval works without a separate `ee index rebuild` step.
+        Init(InitArgs),
+        /// Import memories and evidence from external sources.
+        #[command(subcommand)]
+        Import(ImportCommand),
+        /// Find memories attached to a path, symbol, command, env var, or schema.
+        Impact(ImpactArgs),
+        /// Agent-safe installation checks and dry-run plans.
+        #[command(subcommand)]
+        Install(InstallCommand),
+        /// Bundle read-only operational insight sections for agents.
+        Insights(insights::InsightsArgs),
+        /// Surface memory contradictions (read-only): list / explain / cluster.
+        #[command(subcommand)]
+        Conflict(conflict::ConflictCommand),
+        /// What-If Memory Sandbox (no durable mutation): remember / import / curate / diff.
+        #[command(subcommand)]
+        Sandbox(sandbox::SandboxCommand),
+        /// Introspect ee's command, schema, and error maps.
+        Introspect,
+        /// Manage search indexes.
+        #[command(subcommand)]
+        Index(IndexCommand),
+        /// Append-only agent observation journal (append, list, show).
+        #[command(subcommand)]
+        Journal(JournalCommand),
+        /// Deterministic cached workspace charter from highest-value memory (ADR 0065).
+        Primer(PrimerArgs),
+        /// Counterfactual memory lab: capture, replay, and counterfactual task episodes.
+        #[command(subcommand)]
+        Lab(LabCommand),
+        /// Active learning agenda, uncertainty sampling, and knowledge gaps.
+        #[command(subcommand)]
+        Learn(LearnCommand),
+        /// Inspect task lens policy overlays.
+        #[command(subcommand)]
+        Lens(LensCommand),
+        /// Manage stored memories (show, list, history).
+        #[command(subcommand)]
+        Memory(MemoryCommand),
+        /// Top-level alias that routes by ID prefix.
+        ///
+        /// `mem_<id>` → `ee memory show <id>`
+        /// (future) `wsp_<id>` → `ee workspace show <id>`, etc.
+        ///
+        /// Bead bd-17c65.6.2 (F2). Reduces verbose `ee memory show mem_xxx`
+        /// to `ee show mem_xxx`.
+        Show(ShowAliasArgs),
+        /// Top-level alias for `ee memory link A B --relation X`.
+        Link(LinkAliasArgs),
+        /// Top-level alias for `ee memory tags <id>`.
+        Tag(TagAliasArgs),
+        /// Top-level alias for `ee memory history <id>`.
+        History(HistoryAliasArgs),
+        /// Inspect the optional MCP adapter manifest.
+        #[command(subcommand)]
+        Mcp(McpCommand),
+        /// Inspect the workspace model registry.
+        #[command(subcommand)]
+        Model(ModelCommand),
+        /// Record feedback, inspect its history, or harvest pending promotion candidates.
+        Outcome(OutcomeArgs),
+        /// Read-only orientation bundle for an agent starting a task.
+        Orient(OrientArgs),
+        /// Review harmful-feedback quarantine rows.
+        #[command(name = "outcome-quarantine", subcommand)]
+        OutcomeQuarantine(OutcomeQuarantineCommand),
+        /// Audit memory confidence calibration and outcome-backed reliability.
+        #[command(subcommand)]
+        Trust(TrustCommand),
+        /// Build, replay, or diff context packs.
+        Pack(PackArgs),
+        /// Compare normalized performance artifacts without mutating state.
+        #[command(subcommand)]
+        Perf(PerfCommand),
+        /// Report pairwise min-cut proximity between two memories.
+        Proximity(ProximityArgs),
+        /// Run, show, or close preflight risk assessments.
+        #[command(subcommand)]
+        Preflight(PreflightCommand),
+        /// Read-only proof-broker admission and status decisions.
+        #[command(subcommand)]
+        Proof(ProofCommand),
+        /// Agent goal planner and command recipe resolver.
+        #[command(subcommand)]
+        Plan(PlanCommand),
+        /// Extract playbook rule candidates from repeated memory evidence.
+        #[command(subcommand)]
+        Playbook(PlaybookCommand),
+        /// Plan and apply host-adaptive operating profile configuration.
+        #[command(subcommand)]
+        Profile(ProfileCommand),
+        /// Manage distilled procedures and skill capsules.
+        #[command(subcommand)]
+        Procedure(ProcedureCommand),
+        /// Code-anchored memory recall: reverse lookup from paths, symbols, or a git diff to anchored memories (ADR 0064).
+        Recall(RecallArgs),
+        /// Reconstruct what was known about a topic at an RFC3339 as-of time.
+        Timeline(TimelineArgs),
+        /// Record agent activity for outcomes and replay.
+        #[command(subcommand)]
+        Recorder(RecorderCommand),
+        /// Attach safe rationale traces to memories, packs, or recorder events.
+        #[command(subcommand)]
+        Rationale(RationaleCommand),
+        /// Create and inspect external reflection request handshakes.
+        #[command(subcommand)]
+        Reflect(ReflectCommand),
+        /// Rehearse EE command sequences in an isolated sandbox.
+        #[command(subcommand)]
+        Rehearse(RehearseCommand),
+        /// Store a new memory.
+        Remember(RememberArgs),
+        /// Where was I — recent sessions, open decisions, queued work, staleness flags.
+        Resume(ResumeArgs),
+        /// Review sessions and propose curation candidates.
+        #[command(subcommand)]
+        Review(ReviewCommand),
+        /// Direct procedural rule management.
+        #[command(subcommand)]
+        Rule(RuleCommand),
+        /// List or export public response schemas.
+        #[command(subcommand)]
+        Schema(SchemaCommand),
+        /// Search indexed memories and sessions.
+        Search(SearchArgs),
+        /// Find memories semantically similar to a selected memory.
+        Similar(SimilarArgs),
+        /// Attach, explain, and run deterministic memory sentinel checks.
+        #[command(subcommand)]
+        Sentinel(SentinelCommand),
+        /// Execute shadowable policy evaluators offline (side-effect-free).
+        #[command(subcommand)]
+        Shadow(ShadowCommand),
+        /// Preview and consent-check outbound mesh sharing.
+        #[command(subcommand)]
+        Share(share::ShareCommand),
+        /// Foreground local mesh operations for peers, status, export/import, and sync-once.
+        #[command(subcommand)]
+        Mesh(mesh::MeshCommand),
+        /// Team confederation over mesh primitives.
+        #[command(subcommand)]
+        Team(team::TeamCommand),
+        /// Classify, compare, link (dry-run), show, or explain task situations.
+        #[command(subcommand)]
+        Situation(SituationCommand),
+        /// Report workspace and subsystem readiness.
+        Status(StatusArgs),
+        /// Subscribe to memory change deltas by cursor or foreground stream.
+        #[command(subcommand)]
+        Subscribe(SubscribeCommand),
+        /// Create or inspect redacted diagnostic support bundles.
+        #[command(subcommand)]
+        Support(SupportCommand),
+        /// Read-only coordination snapshot and preflight recommendations for agent swarms.
+        #[command(subcommand)]
+        Swarm(SwarmCommand),
+        /// Opt-in session-budget ledger planning and diagnostics.
+        #[command(name = "session-budget", subcommand)]
+        SessionBudget(SessionBudgetCommand),
+        /// Durable passive task frames and goal stacks.
+        #[command(name = "task-frame", subcommand)]
+        TaskFrame(TaskFrameCommand),
+        /// List and check tripwires from preflight assessments.
+        #[command(subcommand)]
+        Tripwire(TripwireCommand),
+        /// Record and evaluate verification evidence for closure decisions.
+        #[command(subcommand)]
+        Verify(VerifyCommand),
+        /// Durable verification evidence ingestion and closure guidance.
+        #[command(name = "verification", subcommand)]
+        Verification(VerifyCommand),
+        /// Print the ee version.
+        Version,
+        /// Plan an update without mutating the installation.
+        Update(UpdateArgs),
+        /// Resolve and manage workspace identities and aliases.
+        #[command(subcommand)]
+        Workspace(WorkspaceCommand),
+        /// Manage memory workflow lifecycle groups.
+        #[command(subcommand)]
+        Workflow(WorkflowCommand),
+        /// Explain why a memory was stored, retrieved, or selected.
+        Why(WhyArgs),
+        /// Explain why a memory was NOT selected for a task's context pack.
+        WhyNot(WhyNotArgs),
+    }
 }
+
+pub use clap_derived_command::Command;
 
 /// Subcommands for `ee cache`.
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
@@ -3700,265 +3708,273 @@ impl From<CompletionShell> for Shell {
     }
 }
 
-/// Arguments for `ee pack`.
 // clap_derive's generated Parser builder chain triggers nightly-2026-12-02's
 // `clippy::large_unopt_stack_frames` in debug builds due to the flag count on `ee pack`.
+// Item-level `#[allow]` on `struct PackArgs` does not propagate into the derive-emitted
+// `impl clap::CommandFactory` / `Parser` blocks, so scope the allow to a private inline module.
 #[allow(clippy::large_unopt_stack_frames)]
-#[derive(Clone, Debug, Parser, PartialEq)]
-#[command(
-    args_conflicts_with_subcommands = true,
-    after_help = "With --json, selected memories live at data.pack.items; omitted memories live at data.pack.skipped (at most 50, listed with a reason each) and data.pack.skippedTotal counts all of them. --no-skipped and the lean profile drop data.pack.skipped; data.pack.skippedTotal stays."
-)]
-pub struct PackArgs {
-    /// Exclude the separate user-global memory store when building this pack.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub no_global: bool,
+mod clap_derived_pack_args {
+    use super::*;
 
-    /// Literal workspace-relative task path for scoped procedural rules; repeat for multiple files.
-    #[arg(long = "task-path", value_name = "PATH", action = ArgAction::Append)]
-    pub task_paths: Vec<String>,
-    /// Prioritize admitted memories related to this local bead. Not supported with pagination cursors.
-    #[arg(long = "bead-id", value_name = "ID", conflicts_with = "cursor")]
-    pub bead_id: Option<String>,
-    /// Emit ee.pack.stream.v1 NDJSON frames for a task query. Requires JSON or JSONL output.
-    #[arg(long, action = ArgAction::SetTrue, requires = "query", conflicts_with_all = ["output", "explain_performance", "explain_gaps", "cursor", "since"])]
-    pub stream: bool,
+    /// Arguments for `ee pack`.
+    #[derive(Clone, Debug, Parser, PartialEq)]
+    #[command(
+        args_conflicts_with_subcommands = true,
+        after_help = "With --json, selected memories live at data.pack.items; omitted memories live at data.pack.skipped (at most 50, listed with a reason each) and data.pack.skippedTotal counts all of them. --no-skipped and the lean profile drop data.pack.skipped; data.pack.skippedTotal stays."
+    )]
+    pub struct PackArgs {
+        /// Exclude the separate user-global memory store when building this pack.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub no_global: bool,
 
-    /// Optional pack subcommand. Omit it to build from `--query-file`.
-    #[command(subcommand)]
-    pub command: Option<PackCommand>,
+        /// Literal workspace-relative task path for scoped procedural rules; repeat for multiple files.
+        #[arg(long = "task-path", value_name = "PATH", action = ArgAction::Append)]
+        pub task_paths: Vec<String>,
+        /// Prioritize admitted memories related to this local bead. Not supported with pagination cursors.
+        #[arg(long = "bead-id", value_name = "ID", conflicts_with = "cursor")]
+        pub bead_id: Option<String>,
+        /// Emit ee.pack.stream.v1 NDJSON frames for a task query. Requires JSON or JSONL output.
+        #[arg(long, action = ArgAction::SetTrue, requires = "query", conflicts_with_all = ["output", "explain_performance", "explain_gaps", "cursor", "since"])]
+        pub stream: bool,
 
-    /// Agent-facing task query for the canonical context-pack surface.
-    #[arg(value_name = "QUERY")]
-    pub query: Option<String>,
+        /// Optional pack subcommand. Omit it to build from `--query-file`.
+        #[command(subcommand)]
+        pub command: Option<PackCommand>,
 
-    /// Reuse a warm workspace daemon for retrieval; fall back to in-process search if unavailable.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub use_daemon: bool,
+        /// Agent-facing task query for the canonical context-pack surface.
+        #[arg(value_name = "QUERY")]
+        pub query: Option<String>,
 
-    /// Explicit daemon socket path. Requires --use-daemon.
-    #[arg(long, value_name = "PATH", requires = "use_daemon")]
-    pub daemon_socket: Option<PathBuf>,
+        /// Reuse a warm workspace daemon for retrieval; fall back to in-process search if unavailable.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub use_daemon: bool,
 
-    /// Raw diagnostic text or file path to fingerprint as an error-recall pack seed.
-    #[arg(long = "error-log", value_name = "TEXT")]
-    pub error_log: Option<String>,
+        /// Explicit daemon socket path. Requires --use-daemon.
+        #[arg(long, value_name = "PATH", requires = "use_daemon")]
+        pub daemon_socket: Option<PathBuf>,
 
-    /// Suppress data.pack.packDna in --explain JSON output.
-    #[arg(long = "no-pack-dna")]
-    pub no_pack_dna: bool,
+        /// Raw diagnostic text or file path to fingerprint as an error-recall pack seed.
+        #[arg(long = "error-log", value_name = "TEXT")]
+        pub error_log: Option<String>,
 
-    /// Path to an `ee.query.v1` JSON query document.
-    #[arg(long, value_name = "PATH")]
-    pub query_file: Option<PathBuf>,
+        /// Suppress data.pack.packDna in --explain JSON output.
+        #[arg(long = "no-pack-dna")]
+        pub no_pack_dna: bool,
 
-    /// Maximum token budget for the context pack. Overrides query-file budget.
-    #[arg(long, short = 't')]
-    pub max_tokens: Option<u32>,
+        /// Path to an `ee.query.v1` JSON query document.
+        #[arg(long, value_name = "PATH")]
+        pub query_file: Option<PathBuf>,
 
-    /// Maximum candidate memories to retrieve before packing. Overrides query-file budget.
-    #[arg(long)]
-    pub candidate_pool: Option<u32>,
+        /// Maximum token budget for the context pack. Overrides query-file budget.
+        #[arg(long, short = 't')]
+        pub max_tokens: Option<u32>,
 
-    /// Caller relevance cutoff (0.0..=1.0) before packing; 0 disables adaptive admission.
-    /// When omitted, uncalibrated local candidates use a query-relative cutoff.
-    #[arg(long, value_name = "FLOAT", value_parser = parse_relevance_floor_arg)]
-    pub relevance_floor: Option<f32>,
+        /// Maximum candidate memories to retrieve before packing. Overrides query-file budget.
+        #[arg(long)]
+        pub candidate_pool: Option<u32>,
 
-    /// Retrieval speed/quality budget. Overrides query-file speed.
-    #[arg(long, value_parser = parse_speed_mode_arg)]
-    pub speed: Option<crate::search::SpeedMode>,
+        /// Caller relevance cutoff (0.0..=1.0) before packing; 0 disables adaptive admission.
+        /// When omitted, uncalibrated local candidates use a query-relative cutoff.
+        #[arg(long, value_name = "FLOAT", value_parser = parse_relevance_floor_arg)]
+        pub relevance_floor: Option<f32>,
 
-    /// Retrieval source to use before packing. Overrides the default hybrid retrieval mode.
-    #[arg(long, value_parser = parse_search_source_mode_arg)]
-    pub source_mode: Option<SearchSourceMode>,
+        /// Retrieval speed/quality budget. Overrides query-file speed.
+        #[arg(long, value_parser = parse_speed_mode_arg)]
+        pub speed: Option<crate::search::SpeedMode>,
 
-    /// Fail instead of falling back when the requested retrieval source is unavailable.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub strict_source_mode: bool,
+        /// Retrieval source to use before packing. Overrides the default hybrid retrieval mode.
+        #[arg(long, value_parser = parse_search_source_mode_arg)]
+        pub source_mode: Option<SearchSourceMode>,
 
-    /// Context profile: compact, balanced, grounding, orientation, thorough, or submodular.
-    #[arg(long, short = 'p')]
-    pub profile: Option<String>,
+        /// Fail instead of falling back when the requested retrieval source is unavailable.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub strict_source_mode: bool,
 
-    /// Boost memories linked to this changed symbol; repeat for multiple selectors.
-    /// Needs a QUERY: the --query-file path has no changed-symbol input.
-    #[arg(long = "changed-symbol", value_name = "SYMBOL", action = ArgAction::Append, requires = "query")]
-    pub changed_symbols: Vec<String>,
+        /// Context profile: compact, balanced, grounding, orientation, thorough, or submodular.
+        #[arg(long, short = 'p')]
+        pub profile: Option<String>,
 
-    /// Derive changed-symbol boosts from the current git workspace diff. Needs a QUERY.
-    #[arg(long = "changed-symbols-from-git", action = ArgAction::SetTrue, requires = "query")]
-    pub changed_symbols_from_git: bool,
+        /// Boost memories linked to this changed symbol; repeat for multiple selectors.
+        /// Needs a QUERY: the --query-file path has no changed-symbol input.
+        #[arg(long = "changed-symbol", value_name = "SYMBOL", action = ArgAction::Append, requires = "query")]
+        pub changed_symbols: Vec<String>,
 
-    /// Pack output profile: lean, standard, or verbose.
-    #[arg(long = "pack-profile", value_enum)]
-    pub pack_profile: Option<PackOutputProfileArg>,
+        /// Derive changed-symbol boosts from the current git workspace diff. Needs a QUERY.
+        #[arg(long = "changed-symbols-from-git", action = ArgAction::SetTrue, requires = "query")]
+        pub changed_symbols_from_git: bool,
 
-    /// Shorthand for `--pack-profile lean`: drop the bulky diagnostic blocks
-    /// (selectionAudit, quality metrics, adaptive-budget detail) and the
-    /// rendered text. Memories, provenance, budget scalars, the advisory
-    /// banner and `degraded[]` are always kept.
-    ///
-    /// Conflicts with `--pack-profile` rather than silently overriding it, so
-    /// `--compact --pack-profile verbose` is a usage error instead of a coin
-    /// flip (bd-pack-compact-mode-ibksx).
-    #[arg(long, action = ArgAction::SetTrue, conflicts_with = "pack_profile")]
-    pub compact: bool,
+        /// Pack output profile: lean, standard, or verbose.
+        #[arg(long = "pack-profile", value_enum)]
+        pub pack_profile: Option<PackOutputProfileArg>,
 
-    /// Resource SLO profile for pack assembly: lean, standard, or swarm_heavy.
-    #[arg(long = "resource-profile", value_parser = parse_pack_resource_profile_arg)]
-    pub resource_profile: Option<PackResourceProfile>,
+        /// Shorthand for `--pack-profile lean`: drop the bulky diagnostic blocks
+        /// (selectionAudit, quality metrics, adaptive-budget detail) and the
+        /// rendered text. Memories, provenance, budget scalars, the advisory
+        /// banner and `degraded[]` are always kept.
+        ///
+        /// Conflicts with `--pack-profile` rather than silently overriding it, so
+        /// `--compact --pack-profile verbose` is a usage error instead of a coin
+        /// flip (bd-pack-compact-mode-ibksx).
+        #[arg(long, action = ArgAction::SetTrue, conflicts_with = "pack_profile")]
+        pub compact: bool,
 
-    /// Disable the coverage-fill pass; accepts --no-coverage-fill=false to override a lean profile.
-    #[arg(long = "no-coverage-fill", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
-    pub no_coverage_fill: Option<bool>,
+        /// Resource SLO profile for pack assembly: lean, standard, or swarm_heavy.
+        #[arg(long = "resource-profile", value_parser = parse_pack_resource_profile_arg)]
+        pub resource_profile: Option<PackResourceProfile>,
 
-    /// Suppress data.pack.text in JSON output.
-    #[arg(long = "no-rendered-text", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
-    pub no_rendered_text: Option<bool>,
+        /// Disable the coverage-fill pass; accepts --no-coverage-fill=false to override a lean profile.
+        #[arg(long = "no-coverage-fill", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
+        pub no_coverage_fill: Option<bool>,
 
-    /// Suppress data.pack.skipped in JSON output.
-    #[arg(long = "no-skipped", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
-    pub no_skipped: Option<bool>,
+        /// Suppress data.pack.text in JSON output.
+        #[arg(long = "no-rendered-text", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
+        pub no_rendered_text: Option<bool>,
 
-    /// Suppress data.pack.meta in JSON output.
-    #[arg(long = "no-meta", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
-    pub no_meta: Option<bool>,
+        /// Suppress data.pack.skipped in JSON output.
+        #[arg(long = "no-skipped", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
+        pub no_skipped: Option<bool>,
 
-    /// Assemble context without writing pack_records, audit rows, or L2 cache entries.
-    #[arg(long = "read-only", alias = "no-persist", action = ArgAction::SetTrue)]
-    pub read_only: bool,
+        /// Suppress data.pack.meta in JSON output.
+        #[arg(long = "no-meta", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
+        pub no_meta: Option<bool>,
 
-    /// Prior pack hash to delta against, or `last` to resolve this agent's
-    /// most recent recorded baseline (requires EE_AGENT_NAME). JSON responses
-    /// only; other formats emit the full pack with a degraded notice.
-    #[arg(long, value_name = "PACK_HASH")]
-    pub since: Option<String>,
+        /// Assemble context without writing pack_records, audit rows, or L2 cache entries.
+        #[arg(long = "read-only", alias = "no-persist", action = ArgAction::SetTrue)]
+        pub read_only: bool,
 
-    /// Maximum serialized delta bytes before falling back to the full pack.
-    /// Includes the trailing line ending; does not limit full-pack responses.
-    #[arg(long = "max-delta-bytes", value_name = "BYTES")]
-    pub max_delta_bytes: Option<u64>,
+        /// Prior pack hash to delta against, or `last` to resolve this agent's
+        /// most recent recorded baseline (requires EE_AGENT_NAME). JSON responses
+        /// only; other formats emit the full pack with a degraded notice.
+        #[arg(long, value_name = "PACK_HASH")]
+        pub since: Option<String>,
 
-    /// Task scope for baseline recording and `--since last` resolution.
-    #[arg(long = "task-key", value_name = "KEY")]
-    pub task_key: Option<String>,
+        /// Maximum serialized delta bytes before falling back to the full pack.
+        /// Includes the trailing line ending; does not limit full-pack responses.
+        #[arg(long = "max-delta-bytes", value_name = "BYTES")]
+        pub max_delta_bytes: Option<u64>,
 
-    /// Skip recording this pack as the agent's `--since last` baseline.
-    #[arg(long = "no-baseline-write", action = ArgAction::SetTrue)]
-    pub no_baseline_write: bool,
+        /// Task scope for baseline recording and `--since last` resolution.
+        #[arg(long = "task-key", value_name = "KEY")]
+        pub task_key: Option<String>,
 
-    /// Exclude sentinel-backed memories unless their latest sentinel checks are fresh and passing.
-    #[arg(long = "require-fresh-sentinels", action = ArgAction::SetTrue)]
-    pub require_fresh_sentinels: bool,
+        /// Skip recording this pack as the agent's `--since last` baseline.
+        #[arg(long = "no-baseline-write", action = ArgAction::SetTrue)]
+        pub no_baseline_write: bool,
 
-    /// Disable level-of-detail tiering and assemble a legacy flat pack.
-    #[arg(long = "no-lod", action = ArgAction::SetTrue)]
-    pub no_lod: bool,
+        /// Exclude sentinel-backed memories unless their latest sentinel checks are fresh and passing.
+        #[arg(long = "require-fresh-sentinels", action = ArgAction::SetTrue)]
+        pub require_fresh_sentinels: bool,
 
-    /// Redacted ee.coordination_snapshot.v1 JSON to embed in the pack.
-    #[arg(long, value_name = "PATH")]
-    pub coordination_snapshot: Option<PathBuf>,
+        /// Disable level-of-detail tiering and assemble a legacy flat pack.
+        #[arg(long = "no-lod", action = ArgAction::SetTrue)]
+        pub no_lod: bool,
 
-    /// Mark coordination sources stale after this many milliseconds.
-    #[arg(long = "coordination-stale-after-ms", value_name = "MS", default_value_t = crate::pack::DEFAULT_COORDINATION_STALE_AFTER_MS)]
-    pub coordination_stale_after_ms: u64,
+        /// Redacted ee.coordination_snapshot.v1 JSON to embed in the pack.
+        #[arg(long, value_name = "PATH")]
+        pub coordination_snapshot: Option<PathBuf>,
 
-    /// Apply a named task lens policy overlay before packing.
-    #[arg(long, value_name = "LENS")]
-    pub lens: Option<String>,
+        /// Mark coordination sources stale after this many milliseconds.
+        #[arg(long = "coordination-stale-after-ms", value_name = "MS", default_value_t = crate::pack::DEFAULT_COORDINATION_STALE_AFTER_MS)]
+        pub coordination_stale_after_ms: u64,
 
-    /// Disable task lens policy overlay even when a caller supplies one.
-    #[arg(long = "no-lens", action = ArgAction::SetTrue)]
-    pub no_lens: bool,
+        /// Apply a named task lens policy overlay before packing.
+        #[arg(long, value_name = "LENS")]
+        pub lens: Option<String>,
 
-    /// Bead bd-17c65.5.2 (E2): include all degraded signals in
-    /// `data.degraded[]` regardless of category (build-time gaps,
-    /// workspace-state, affects-this-response). Default is filtered
-    /// (only affects-this-response).
-    #[arg(long = "include-non-affecting-degradations", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
-    pub include_non_affecting_degradations: Option<bool>,
+        /// Disable task lens policy overlay even when a caller supplies one.
+        #[arg(long = "no-lens", action = ArgAction::SetTrue)]
+        pub no_lens: bool,
 
-    /// Database path. Defaults to <workspace>/.ee/ee.db.
-    #[arg(long, value_name = "PATH")]
-    pub database: Option<PathBuf>,
+        /// Bead bd-17c65.5.2 (E2): include all degraded signals in
+        /// `data.degraded[]` regardless of category (build-time gaps,
+        /// workspace-state, affects-this-response). Default is filtered
+        /// (only affects-this-response).
+        #[arg(long = "include-non-affecting-degradations", num_args = 0..=1, default_missing_value = "true", require_equals = true, value_parser = clap::value_parser!(bool))]
+        pub include_non_affecting_degradations: Option<bool>,
 
-    /// Index directory override. Otherwise use the index beside an explicit
-    /// .ee/ee.db or .ee-campaign/ee.db; other layouts use <workspace>/.ee/index/.
-    #[arg(long, value_name = "PATH")]
-    pub index_dir: Option<PathBuf>,
+        /// Database path. Defaults to <workspace>/.ee/ee.db.
+        #[arg(long, value_name = "PATH")]
+        pub database: Option<PathBuf>,
 
-    /// Write the rendered context pack to a file instead of stdout.
-    #[arg(long, value_name = "PATH")]
-    pub output: Option<PathBuf>,
+        /// Index directory override. Otherwise use the index beside an explicit
+        /// .ee/ee.db or .ee-campaign/ee.db; other layouts use <workspace>/.ee/index/.
+        #[arg(long, value_name = "PATH")]
+        pub index_dir: Option<PathBuf>,
 
-    /// Include pack explanation metadata in JSON output.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub explain: bool,
+        /// Write the rendered context pack to a file instead of stdout.
+        #[arg(long, value_name = "PATH")]
+        pub output: Option<PathBuf>,
 
-    /// Emit task-specific capture-demand gaps instead of the context pack.
-    #[arg(long = "explain-gaps", action = ArgAction::SetTrue)]
-    pub explain_gaps: bool,
+        /// Include pack explanation metadata in JSON output.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub explain: bool,
 
-    /// Emit a redaction-safe query and pack performance report instead of the context pack.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub explain_performance: bool,
+        /// Emit task-specific capture-demand gaps instead of the context pack.
+        #[arg(long = "explain-gaps", action = ArgAction::SetTrue)]
+        pub explain_gaps: bool,
 
-    /// Evaluate validity windows and temporal replay as of this RFC3339 timestamp.
-    #[arg(long, value_name = "RFC3339", value_parser = parse_rfc3339_arg)]
-    pub as_of: Option<chrono::DateTime<chrono::Utc>>,
+        /// Emit a redaction-safe query and pack performance report instead of the context pack.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub explain_performance: bool,
 
-    /// Include memories whose valid_to is before the validity reference time.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub include_expired: bool,
+        /// Evaluate validity windows and temporal replay as of this RFC3339 timestamp.
+        #[arg(long, value_name = "RFC3339", value_parser = parse_rfc3339_arg)]
+        pub as_of: Option<chrono::DateTime<chrono::Utc>>,
 
-    /// Include memories whose valid_from is after the validity reference time.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub include_future: bool,
+        /// Include memories whose valid_to is before the validity reference time.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub include_expired: bool,
 
-    /// Include memories marked with stale validity status when present in index metadata.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub include_stale: bool,
+        /// Include memories whose valid_from is after the validity reference time.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub include_future: bool,
 
-    /// Include tombstoned memories in the pack with lifecycle metadata.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub include_tombstoned: bool,
+        /// Include memories marked with stale validity status when present in index metadata.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub include_stale: bool,
 
-    /// Mesh command mode: off, cache, revisable, or blocking.
-    #[arg(long = "mesh", value_parser = parse_mesh_command_mode_arg, default_value = "off")]
-    pub mesh_mode: MeshCommandMode,
+        /// Include tombstoned memories in the pack with lifecycle metadata.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub include_tombstoned: bool,
 
-    /// Resume a budget-truncated ENVELOPE page sequence from an
-    /// `ee.cursor.v1` continuation cursor (ADR 0063 §3, bd-7lvbg.3). Only
-    /// `data.pack.skipped[]` pages — `data.pack.items[]` are never
-    /// governor-truncated (pack content is governed solely by
-    /// `--max-tokens`). Combine with `--read-only` to avoid persisting a
-    /// new pack row per page.
-    #[arg(long, value_name = "CURSOR")]
-    pub cursor: Option<String>,
+        /// Mesh command mode: off, cache, revisable, or blocking.
+        #[arg(long = "mesh", value_parser = parse_mesh_command_mode_arg, default_value = "off")]
+        pub mesh_mode: MeshCommandMode,
 
-    /// Trust lane to apply before packing memories: self, team, global, workspace, verified, or swarm.
-    /// An explicit value overrides any task-lens scope overlay; omitted keeps lens-then-swarm behavior.
-    #[arg(long, value_parser = parse_memory_scope_arg)]
-    pub memory_scope: Option<MemoryScope>,
+        /// Resume a budget-truncated ENVELOPE page sequence from an
+        /// `ee.cursor.v1` continuation cursor (ADR 0063 §3, bd-7lvbg.3). Only
+        /// `data.pack.skipped[]` pages — `data.pack.items[]` are never
+        /// governor-truncated (pack content is governed solely by
+        /// `--max-tokens`). Combine with `--read-only` to avoid persisting a
+        /// new pack row per page.
+        #[arg(long, value_name = "CURSOR")]
+        pub cursor: Option<String>,
 
-    /// Fail closed when relevant evidence exists outside the requested memory scope.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub strict_scope: bool,
+        /// Trust lane to apply before packing memories: self, team, global, workspace, verified, or swarm.
+        /// An explicit value overrides any task-lens scope overlay; omitted keeps lens-then-swarm behavior.
+        #[arg(long, value_parser = parse_memory_scope_arg)]
+        pub memory_scope: Option<MemoryScope>,
 
-    /// Read-fence mode: eventual, latest, or snapshot:<generation>.
-    #[arg(
+        /// Fail closed when relevant evidence exists outside the requested memory scope.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub strict_scope: bool,
+
+        /// Read-fence mode: eventual, latest, or snapshot:<generation>.
+        #[arg(
         long,
         value_parser = parse_read_fence_arg,
         default_value = "eventual",
         value_name = "MODE"
     )]
-    pub read_fence: crate::core::read_fence::ReadFence,
+        pub read_fence: crate::core::read_fence::ReadFence,
 
-    /// Fail closed when the requested read fence cannot be satisfied before packing.
-    #[arg(long, action = ArgAction::SetTrue)]
-    pub strict_read_fence: bool,
+        /// Fail closed when the requested read fence cannot be satisfied before packing.
+        #[arg(long, action = ArgAction::SetTrue)]
+        pub strict_read_fence: bool,
+    }
 }
+
+pub use clap_derived_pack_args::PackArgs;
 
 /// Pack subcommands: build, replay, diff.
 #[derive(Clone, Debug, PartialEq, Subcommand)]
@@ -79347,7 +79363,8 @@ mod tests {
         )?;
         ensure(
             gate.degraded_codes
-                .contains(&"actionable_queue_timed_out".to_string()),
+                .iter()
+                .any(|code| code == "actionable_queue_timed_out"),
             "gate carries actionable queue timeout degraded code",
         )?;
 

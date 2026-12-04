@@ -540,9 +540,9 @@ fn pre_task_briefing_scenario_produces_actionable_context_with_logged_artifacts(
         .filter_map(|subsystem| subsystem["name"].as_str().map(str::to_owned))
         .collect::<Vec<_>>();
     ensure(
-        subsystem_names.contains(&"runtime".to_string())
-            && subsystem_names.contains(&"storage".to_string())
-            && subsystem_names.contains(&"search".to_string()),
+        subsystem_names.iter().any(|name| name == "runtime")
+            && subsystem_names.iter().any(|name| name == "storage")
+            && subsystem_names.iter().any(|name| name == "search"),
         "capabilities must report runtime/storage/search subsystems",
     )?;
 

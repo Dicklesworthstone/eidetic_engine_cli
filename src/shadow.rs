@@ -4212,7 +4212,8 @@ mod tests {
             assert!(
                 repeated_pressure
                     .reason_codes
-                    .contains(&"repeated_output_budget_pressure".to_string())
+                    .iter()
+                    .any(|code| code == "repeated_output_budget_pressure")
             );
 
             // 4. Recovered SLOs raise confidence to medium but hold profile until cooldown completes

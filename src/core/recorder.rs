@@ -3184,31 +3184,51 @@ mod tests {
     #[test]
     fn detected_redaction_classes_tags_tailscale_metadata_on_self_node_key() {
         let payload = r#"{"selfNodeKey":"nodekey:abcdef","other":"x"}"#;
-        assert!(detected_redaction_classes(payload).contains(&"tailscale_metadata".to_string()));
+        assert!(
+            detected_redaction_classes(payload)
+                .iter()
+                .any(|class| class == "tailscale_metadata")
+        );
     }
 
     #[test]
     fn detected_redaction_classes_tags_tailscale_metadata_on_tailnet_id() {
         let payload = r#"{"tailnetId":"tn_example","other":"x"}"#;
-        assert!(detected_redaction_classes(payload).contains(&"tailscale_metadata".to_string()));
+        assert!(
+            detected_redaction_classes(payload)
+                .iter()
+                .any(|class| class == "tailscale_metadata")
+        );
     }
 
     #[test]
     fn detected_redaction_classes_tags_tailscale_metadata_on_self_tailscale_ip() {
         let payload = r#"{"selfTailscaleIp":"100.64.0.5"}"#;
-        assert!(detected_redaction_classes(payload).contains(&"tailscale_metadata".to_string()));
+        assert!(
+            detected_redaction_classes(payload)
+                .iter()
+                .any(|class| class == "tailscale_metadata")
+        );
     }
 
     #[test]
     fn detected_redaction_classes_tags_tailscale_metadata_on_self_magic_dns_name() {
         let payload = r#"{"selfMagicDnsName":"alpha.tailnet"}"#;
-        assert!(detected_redaction_classes(payload).contains(&"tailscale_metadata".to_string()));
+        assert!(
+            detected_redaction_classes(payload)
+                .iter()
+                .any(|class| class == "tailscale_metadata")
+        );
     }
 
     #[test]
     fn detected_redaction_classes_tags_tailscale_metadata_on_binary_absolute_path() {
         let payload = r#"{"binaryAbsolutePath":"/opt/homebrew/bin/tailscale"}"#;
-        assert!(detected_redaction_classes(payload).contains(&"tailscale_metadata".to_string()));
+        assert!(
+            detected_redaction_classes(payload)
+                .iter()
+                .any(|class| class == "tailscale_metadata")
+        );
     }
 
     #[test]
@@ -3228,7 +3248,11 @@ mod tests {
     #[test]
     fn detected_redaction_classes_does_not_tag_tailscale_metadata_when_absent() {
         let payload = r#"{"workspace":"foo","level":"procedural"}"#;
-        assert!(!detected_redaction_classes(payload).contains(&"tailscale_metadata".to_string()));
+        assert!(
+            !detected_redaction_classes(payload)
+                .iter()
+                .any(|class| class == "tailscale_metadata")
+        );
     }
 
     #[test]
