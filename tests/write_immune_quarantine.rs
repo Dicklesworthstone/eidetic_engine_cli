@@ -348,3 +348,274 @@ fn bridge_does_not_quarantine_an_allow_decision() {
         "an allow decision must not produce a quarantine input"
     );
 }
+
+fn run_isolated_ee_json(
+    iso_root: &std::path::Path,
+    workspace_arg: &str,
+    env_overrides: &[(&str, &str)],
+    args: &[&str],
+) -> Result<serde_json::Value, String> {
+    let mut command = crate::isolated_ee::isolated_ee_command(iso_root)?;
+    command
+        .env_remove("EE_AGENT_NAME")
+        .env_remove("EE_DATABASE_PATH")
+        .env_remove("EE_INDEX_DIR")
+        .env_remove("EE_FORMAT");
+    for (key, value) in env_overrides {
+        command.env(key, value);
+    }
+    let output = command
+        .arg("--workspace")
+        .arg(workspace_arg)
+        .arg("--json")
+        .args(args)
+        .output()
+        .map_err(|error| format!("failed to spawn ee {}: {error}", args.join(" ")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "ee {} failed: {} (code {:?})\nstdout={stdout}\nstderr={stderr}",
+            args.join(" "),
+            output.status,
+            output.status.code(),
+        ));
+    }
+    serde_json::from_slice(&output.stdout).map_err(|error| {
+        format!(
+            "ee {} returned non-JSON stdout: {error}\nstdout={stdout}\nstderr={stderr}",
+            args.join(" ")
+        )
+    })
+}
+
+fn search_contains_doc_id(search_json: &serde_json::Value, expected_id: &str) -> bool {
+    search_json
+        .pointer("/data/results")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry.get("docId").and_then(serde_json::Value::as_str) == Some(expected_id)
+            })
+        })
+}
+
+/// Real-binary cross-process acceptance test for
+/// `bd-write-immune-inert-in-production-qnc87`:
+/// separate `ee remember` child processes for the same `EE_AGENT_NAME` must
+/// share a durable SQLite observation window, trip the advisory hold once the
+/// configured hourly ceiling is exceeded, keep another agent unheld (no global
+/// stall), withhold the held memory from retrieval, and restore it without
+/// recording harmful feedback when `ee outcome quarantine release` approves it.
+#[test]
+fn real_ee_remember_processes_trip_durable_hold_withhold_from_search_and_release_cleanly()
+-> Result<(), String> {
+    let temp = tempfile::tempdir().map_err(|error| format!("tempdir: {error}"))?;
+    let iso_root = temp.path().join("iso");
+    let workspace = temp.path().join("ws");
+    std::fs::create_dir_all(&workspace).map_err(|error| format!("mkdir ws: {error}"))?;
+    let canonical_ws = workspace
+        .canonicalize()
+        .map_err(|error| format!("canonicalize ws: {error}"))?;
+    let ws_arg = canonical_ws.to_str().ok_or("utf8 workspace path")?;
+
+    let _init = run_isolated_ee_json(&iso_root, ws_arg, &[], &["init"])?;
+    std::fs::write(
+        canonical_ws.join(".ee").join("config.toml"),
+        "[feedback]\nwrite_immune_writes_per_hour = 3\n",
+    )
+    .map_err(|error| format!("write config.toml: {error}"))?;
+
+    // 1. First three distinct writes in separate `ee remember` OS processes
+    // stay within the configured ceiling of 3 and must not be held.
+    for index in 1..=3 {
+        let content = format!(
+            "crossprocburst{index} alpha{index} beta{index} gamma{index} delta{index} epsilon{index}"
+        );
+        let remember = run_isolated_ee_json(
+            &iso_root,
+            ws_arg,
+            &[("EE_AGENT_NAME", "burst-agent")],
+            &[
+                "remember", &content, "--level", "semantic", "--kind", "fact",
+            ],
+        )?;
+        if remember.pointer("/data/write_immune_hold").is_some() {
+            return Err(format!(
+                "write {index} within ceiling=3 must not be held: {remember}"
+            ));
+        }
+        let degraded_has_hold = remember
+            .pointer("/degraded")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item["code"] == "write_immune_quarantined")
+            });
+        if degraded_has_hold {
+            return Err(format!(
+                "write {index} within ceiling=3 must not emit write_immune_quarantined: {remember}"
+            ));
+        }
+    }
+
+    // 2. The fourth separate `ee remember` OS process crosses the hourly
+    // ceiling and must emit a durable write_immune_hold + degraded warning.
+    let held_token = "qnc87heldburstsentinel";
+    let held_remember = run_isolated_ee_json(
+        &iso_root,
+        ws_arg,
+        &[("EE_AGENT_NAME", "burst-agent")],
+        &[
+            "remember",
+            &format!("{held_token} omega zeta theta kappa lambda"),
+            "--level",
+            "semantic",
+            "--kind",
+            "fact",
+        ],
+    )?;
+    let held_memory_id = held_remember
+        .pointer("/data/memoryId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("missing held memoryId: {held_remember}"))?
+        .to_owned();
+    let hold = held_remember
+        .pointer("/data/write_immune_hold")
+        .ok_or_else(|| {
+            format!("4th cross-process write must trip write_immune_hold: {held_remember}")
+        })?;
+    let quarantine_id = hold
+        .get("quarantine_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| format!("missing quarantine_id in hold: {hold}"))?
+        .to_owned();
+    if hold.get("source_id").and_then(serde_json::Value::as_str) != Some("burst-agent") {
+        return Err(format!("expected source_id=burst-agent, got: {hold}"));
+    }
+    let reasons = hold
+        .get("reason_codes")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| format!("missing reason_codes in hold: {hold}"))?;
+    if !reasons
+        .iter()
+        .any(|code| code.as_str() == Some("writes_per_window_exceeded"))
+    {
+        return Err(format!(
+            "expected writes_per_window_exceeded in reason_codes: {hold}"
+        ));
+    }
+    let degraded_has_hold = held_remember
+        .pointer("/degraded")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["code"] == "write_immune_quarantined")
+        });
+    if !degraded_has_hold {
+        return Err(format!(
+            "held remember envelope must emit degraded code write_immune_quarantined: {held_remember}"
+        ));
+    }
+
+    // 3. Per-source isolation across real processes: a separate clean agent
+    // must NOT be held when burst-agent is quarantined.
+    let clean_token = "qnc87cleanagentsentinel";
+    let clean_remember = run_isolated_ee_json(
+        &iso_root,
+        ws_arg,
+        &[("EE_AGENT_NAME", "clean-agent")],
+        &[
+            "remember",
+            &format!("{clean_token} distinct verified fact for isolation check"),
+            "--level",
+            "semantic",
+            "--kind",
+            "fact",
+        ],
+    )?;
+    if clean_remember.pointer("/data/write_immune_hold").is_some() {
+        return Err(format!(
+            "clean-agent must never be held by burst-agent's quarantine: {clean_remember}"
+        ));
+    }
+    let clean_memory_id = clean_remember
+        .pointer("/data/memoryId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("missing clean memoryId: {clean_remember}"))?
+        .to_owned();
+
+    // 4. Retrieval withholding: the clean memory is searchable, while the held
+    // memory is withheld until reviewed.
+    let clean_search = run_isolated_ee_json(
+        &iso_root,
+        ws_arg,
+        &[],
+        &["search", clean_token, "--source-mode", "lexical-only"],
+    )?;
+    if !search_contains_doc_id(&clean_search, &clean_memory_id) {
+        return Err(format!(
+            "clean memory {clean_memory_id} must be retrievable before release: {clean_search}"
+        ));
+    }
+    let held_search_before = run_isolated_ee_json(
+        &iso_root,
+        ws_arg,
+        &[],
+        &["search", held_token, "--source-mode", "lexical-only"],
+    )?;
+    if search_contains_doc_id(&held_search_before, &held_memory_id) {
+        return Err(format!(
+            "held memory {held_memory_id} must be withheld from search while pending quarantine: {held_search_before}"
+        ));
+    }
+
+    // 5. Approval via `ee outcome quarantine release <id>` releases the hold
+    // without inserting a harmful feedback event and restores retrieval.
+    let release = run_isolated_ee_json(
+        &iso_root,
+        ws_arg,
+        &[],
+        &["outcome", "quarantine", "release", &quarantine_id],
+    )?;
+    if release
+        .pointer("/data/status")
+        .and_then(serde_json::Value::as_str)
+        != Some("released")
+        || release
+            .pointer("/data/action")
+            .and_then(serde_json::Value::as_str)
+            != Some("release")
+        || release
+            .pointer("/data/changed")
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+        || release
+            .pointer("/data/quarantineId")
+            .and_then(serde_json::Value::as_str)
+            != Some(quarantine_id.as_str())
+        || !release
+            .pointer("/data/feedbackEventId")
+            .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(format!(
+            "unexpected quarantine release response (must release cleanly with null feedbackEventId): {release}"
+        ));
+    }
+
+    let held_search_after = run_isolated_ee_json(
+        &iso_root,
+        ws_arg,
+        &[],
+        &["search", held_token, "--source-mode", "lexical-only"],
+    )?;
+    if !search_contains_doc_id(&held_search_after, &held_memory_id) {
+        return Err(format!(
+            "released memory {held_memory_id} must become retrievable after approval: {held_search_after}"
+        ));
+    }
+    Ok(())
+}
