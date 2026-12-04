@@ -624,6 +624,83 @@ fn pack_profile_from(
         .transpose()
 }
 
+/// Resolve presentation independently from pack construction so changing the
+/// configured format cannot alter selection, token accounting, or pack hashes.
+pub(crate) fn resolve_pack_default_format(
+    workspace_root: &Path,
+) -> Result<crate::output::Renderer, ConfigSurfaceError> {
+    pack_default_format_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn pack_default_format_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<crate::output::Renderer, ConfigSurfaceError> {
+    use crate::output::Renderer;
+
+    let value = merged.values.pack.default_format.as_deref().unwrap_or("markdown");
+    match value {
+        "human" => Ok(Renderer::Human),
+        "json" => Ok(Renderer::Json),
+        "markdown" => Ok(Renderer::Markdown),
+        "toon" => Ok(Renderer::Toon),
+        "jsonl" => Ok(Renderer::Jsonl),
+        "compact" => Ok(Renderer::Compact),
+        "hook" => Ok(Renderer::Hook),
+        _ => Err(ConfigSurfaceError::InvalidValue {
+            key: crate::config::PACK_DEFAULT_FORMAT_KEY,
+            value: value.to_owned(),
+            expected: "one of human, json, markdown, toon, jsonl, compact, or hook",
+        }),
+    }
+}
+
+/// An absent global budget preserves the established per-job policy. Explicit
+/// runner limits are applied by the runner before consulting this setting.
+pub(crate) fn resolve_job_budget_ms(
+    workspace_root: &Path,
+) -> Result<Option<u64>, ConfigSurfaceError> {
+    job_budget_ms_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn job_budget_ms_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<Option<u64>, ConfigSurfaceError> {
+    match merged.values.runtime.job_budget_ms {
+        Some(0) => Err(ConfigSurfaceError::InvalidValue {
+            key: crate::config::RUNTIME_JOB_BUDGET_MS_KEY,
+            value: "0".to_owned(),
+            expected: "a positive integer number of milliseconds",
+        }),
+        value => Ok(value),
+    }
+}
+
+/// Bound import preparation batches while keeping each importer's existing
+/// transaction and checkpoint semantics intact.
+pub(crate) fn resolve_import_batch_size(
+    workspace_root: &Path,
+) -> Result<usize, ConfigSurfaceError> {
+    import_batch_size_from(&merged_workspace_config(workspace_root)?)
+}
+
+fn import_batch_size_from(
+    merged: &crate::config::MergedConfig,
+) -> Result<usize, ConfigSurfaceError> {
+    let value = merged.values.runtime.import_batch_size.unwrap_or(200);
+    if !(1..=crate::config::file::MAX_IMPORT_BATCH_SIZE).contains(&value) {
+        return Err(ConfigSurfaceError::InvalidValue {
+            key: crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            value: value.to_string(),
+            expected: "an integer in the range 1..=10000",
+        });
+    }
+    usize::try_from(value).map_err(|_| ConfigSurfaceError::InvalidValue {
+        key: crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY,
+        value: value.to_string(),
+        expected: "an import batch size representable on this platform",
+    })
+}
+
 /// Harmful-feedback rate limits for one `ee outcome` call: each explicit flag
 /// wins, otherwise the merged `[feedback]` value (environment, project, user,
 /// then the built-in 5 events per source in a 3600-second window). The flags
@@ -1070,6 +1147,7 @@ fn ensure_no_config_symlink_components(
 enum GraphValueKind {
     Bool,
     ScoringFloat,
+    HarmfulWeight,
     UnitFloat,
     PositiveFloat,
     NonNegativeFloat,
@@ -1080,6 +1158,7 @@ enum GraphValueKind {
     UnsignedIntegerMap,
     RerankMode,
     SearchSpeed,
+    PackFormat,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1091,6 +1170,26 @@ struct GraphKeySpec {
 
 fn config_key_spec(key: &str) -> Option<GraphKeySpec> {
     match key {
+        crate::config::PACK_DEFAULT_FORMAT_KEY => Some(GraphKeySpec {
+            key: crate::config::PACK_DEFAULT_FORMAT_KEY,
+            path: &["pack", "default_format"],
+            kind: GraphValueKind::PackFormat,
+        }),
+        crate::config::RUNTIME_JOB_BUDGET_MS_KEY => Some(GraphKeySpec {
+            key: crate::config::RUNTIME_JOB_BUDGET_MS_KEY,
+            path: &["runtime", "job_budget_ms"],
+            kind: GraphValueKind::PositiveInteger,
+        }),
+        crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY => Some(GraphKeySpec {
+            key: crate::config::RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            path: &["runtime", "import_batch_size"],
+            kind: GraphValueKind::PositiveInteger,
+        }),
+        crate::config::CURATION_HARMFUL_WEIGHT_KEY => Some(GraphKeySpec {
+            key: crate::config::CURATION_HARMFUL_WEIGHT_KEY,
+            path: &["curation", "harmful_weight"],
+            kind: GraphValueKind::HarmfulWeight,
+        }),
         crate::config::RUNTIME_EXPLANATION_BUDGET_MS_KEY => Some(GraphKeySpec {
             key: crate::config::RUNTIME_EXPLANATION_BUDGET_MS_KEY,
             path: &["runtime", "explanation_budget_ms"],
@@ -1352,6 +1451,13 @@ impl TomlScalar {
 
 fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, ConfigSurfaceError> {
     match spec.kind {
+        GraphValueKind::HarmfulWeight => {
+            let expected = "a finite number greater than 1.0 and at most 10.0";
+            let value = parse_finite_float(spec, raw, expected)?;
+            ConfigFile::parse(&format!("{} = {}\n", spec.key, toml_edit::value(value)))
+                .map_err(|_| invalid_value(spec, raw, expected))?;
+            Ok(TomlScalar::Float(value))
+        }
         GraphValueKind::ScoringFloat => {
             let expected = match spec.key {
                 SCORING_RECENCY_TAU_DAYS_KEY => "a positive finite number representable as f32",
@@ -1473,6 +1579,20 @@ fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, Config
                 "`fast`, `balanced`, or `thorough`",
             )),
         },
+        GraphValueKind::PackFormat => match raw.trim().to_ascii_lowercase().as_str() {
+            "human" => Ok(TomlScalar::String("human")),
+            "json" => Ok(TomlScalar::String("json")),
+            "jsonl" => Ok(TomlScalar::String("jsonl")),
+            "markdown" => Ok(TomlScalar::String("markdown")),
+            "toon" => Ok(TomlScalar::String("toon")),
+            "compact" => Ok(TomlScalar::String("compact")),
+            "hook" => Ok(TomlScalar::String("hook")),
+            _ => Err(invalid_value(
+                spec,
+                raw,
+                "human, json, jsonl, markdown, toon, compact, or hook",
+            )),
+        },
     }
 }
 
@@ -1573,6 +1693,63 @@ mod tests {
             workspace_root: root.to_path_buf(),
             config_path: None,
         }
+    }
+
+    #[test]
+    fn operational_defaults_set_show_and_runtime_resolution_agree() -> TestResult {
+        let temp = workspace()?;
+        let options = options(temp.path());
+        let path = temp.path().join(".ee/config.toml");
+        let preview = set_config(&options, "pack.default_format", "JSONL", true)
+            .map_err(|error| error.to_string())?;
+        assert!(preview.would_write && !preview.applied);
+        assert!(!path.exists());
+
+        for (key, raw, expected) in [
+            ("pack.default_format", " JSONL ", "jsonl"),
+            ("runtime.job_budget_ms", "750", "750"),
+            ("runtime.import_batch_size", "3", "3"),
+            ("curation.harmful_weight", "4.5", "4.5"),
+        ] {
+            set_config(&options, key, raw, false).map_err(|error| error.to_string())?;
+            let shown = get_config(&options, key).map_err(|error| error.to_string())?;
+            assert_eq!(shown.source, "project");
+            assert_eq!(shown.value, expected);
+        }
+        assert_eq!(
+            super::resolve_job_budget_ms(temp.path()).map_err(|error| error.to_string())?,
+            Some(750)
+        );
+        assert_eq!(
+            super::resolve_import_batch_size(temp.path()).map_err(|error| error.to_string())?,
+            3
+        );
+        assert_eq!(
+            crate::core::outcome::configured_harmful_weight(temp.path())
+                .map_err(|error| error.to_string())?,
+            4.5
+        );
+
+        let before = fs::read(&path).map_err(|error| error.to_string())?;
+        for (key, value) in [
+            ("pack.default_format", "binary"),
+            ("runtime.job_budget_ms", "0"),
+            ("runtime.job_budget_ms", "-1"),
+            ("runtime.import_batch_size", "0"),
+            ("runtime.import_batch_size", "10001"),
+            ("curation.harmful_weight", "1"),
+            ("curation.harmful_weight", "10.01"),
+            ("curation.harmful_weight", "NaN"),
+            ("curation.harmful_weight", "inf"),
+        ] {
+            assert!(set_config(&options, key, value, false).is_err(), "{key}");
+            assert_eq!(fs::read(&path).map_err(|error| error.to_string())?, before);
+        }
+        let preview = set_config(&options, "runtime.import_batch_size", "9", true)
+            .map_err(|error| error.to_string())?;
+        assert!(preview.would_write && !preview.applied);
+        assert_eq!(fs::read(path).map_err(|error| error.to_string())?, before);
+        Ok(())
     }
 
     #[test]

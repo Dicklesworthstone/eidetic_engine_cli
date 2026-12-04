@@ -11,11 +11,24 @@ use std::ffi::OsString;
 /// Merge built-ins, an optional project file and the given variables, with an
 /// empty home so no real user config can leak in.
 fn layered(project: Option<&str>, variables: &[(&str, &str)]) -> crate::config::MergedConfig {
+    layered_with_user(project, None, variables)
+}
+
+fn layered_with_user(
+    project: Option<&str>,
+    user: Option<&str>,
+    variables: &[(&str, &str)],
+) -> crate::config::MergedConfig {
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
     let home = temp.path().join("home");
     fs::create_dir_all(workspace.join(".ee")).unwrap();
     fs::create_dir_all(&home).unwrap();
+    if let Some(contents) = user {
+        let user_dir = home.join(".config/ee");
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::write(user_dir.join("config.toml"), contents).unwrap();
+    }
     if let Some(contents) = project {
         fs::write(workspace.join(".ee/config.toml"), contents).unwrap();
     }
@@ -34,6 +47,45 @@ fn layered(project: Option<&str>, variables: &[(&str, &str)]) -> crate::config::
         &environment,
     )
     .unwrap()
+}
+
+#[test]
+fn advertised_pack_format_reads_project_and_user_layers() {
+    use crate::output::Renderer;
+
+    assert_eq!(pack_default_format_from(&layered(None, &[])).unwrap(), Renderer::Markdown);
+    let user = "[pack]\ndefault_format = \"json\"\n";
+    assert_eq!(
+        pack_default_format_from(&layered_with_user(None, Some(user), &[])).unwrap(),
+        Renderer::Json,
+    );
+    assert_eq!(
+        pack_default_format_from(&layered_with_user(
+            Some("[pack]\ndefault_format = \"human\"\n"),
+            Some(user),
+            &[],
+        ))
+        .unwrap(),
+        Renderer::Human,
+    );
+}
+
+#[test]
+fn advertised_runtime_limits_read_layers_and_preserve_job_policy_by_default() {
+    let defaults = layered(None, &[]);
+    assert_eq!(job_budget_ms_from(&defaults).unwrap(), None);
+    assert_eq!(import_batch_size_from(&defaults).unwrap(), 200);
+    let user = "[runtime]\njob_budget_ms = 12000\nimport_batch_size = 3\n";
+    let merged = layered_with_user(None, Some(user), &[]);
+    assert_eq!(job_budget_ms_from(&merged).unwrap(), Some(12000));
+    assert_eq!(import_batch_size_from(&merged).unwrap(), 3);
+    let merged = layered_with_user(
+        Some("[runtime]\njob_budget_ms = 2\nimport_batch_size = 1\n"),
+        Some(user),
+        &[],
+    );
+    assert_eq!(job_budget_ms_from(&merged).unwrap(), Some(2));
+    assert_eq!(import_batch_size_from(&merged).unwrap(), 1);
 }
 
 #[test]

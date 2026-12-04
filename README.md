@@ -2062,8 +2062,8 @@ database_path = "~/.local/share/ee/ee.db"
 index_dir     = "~/.local/share/ee/indexes"
 
 [runtime]
-job_budget_ms     = 5000             # parsed, not read yet
-import_batch_size = 200              # parsed, not read yet
+# job_budget_ms   = 5000             # optional override; omit to keep per-job budgets
+import_batch_size = 200              # 1..=10000; CASS pages and JSONL prepared write batches
 explanation_budget_ms = 0            # optional why / Pack DNA work; 0 disables
 
 [cass]
@@ -2099,7 +2099,7 @@ query_miss_retention_days = 30        # retained hash-only miss demand for `ee l
 
 [pack]
 default_profile  = "balanced"
-default_format   = "markdown"         # parsed but not yet read; pass --format
+default_format   = "markdown"         # CLI output flags and query-file renderers take precedence
 default_max_tokens = 4000
 adaptive_budget  = false
 mmr_lambda       = 0.75
@@ -2174,6 +2174,25 @@ command_mode = "off"                  # off | cache | revisable | blocking
 # managed by `ee mesh discovery-policy set|allow|deny`, with
 # EE_TAILSCALE_DISCOVERY_MODE / EE_TAILSCALE_RESPOND_MODE as env overrides.
 ```
+
+`pack.default_format` accepts `human`, `json`, `markdown`, `toon`, `jsonl`,
+`compact`, and `hook`. It applies to both `ee pack` and the `ee context` alias.
+Explicit CLI output controls take precedence, followed by the query document's
+renderer, then the configured default. This includes an explicit `--format human`.
+
+`runtime.job_budget_ms` supplies a shared time budget for workspace maintenance
+jobs when `--time-limit-ms` is absent. Leaving it unset preserves the existing
+budget for each job type. These are cooperative limits checked at work boundaries;
+an individual operation can finish after the deadline.
+
+`runtime.import_batch_size` controls the number of transcript lines requested
+per CASS page, subject to the existing CASS safety caps, and the number of prepared
+JSONL writes held in a batch. JSONL still validates the complete input and commits
+all batches together, so changing the batch size cannot leave a partial import.
+
+These settings and `curation.harmful_weight` are available through
+`ee config set`, `ee config get`, and `ee config explain`. Invalid values are
+rejected before the config file is changed.
 
 `curation.harmful_weight` controls the Bayesian learning increment for newly
 accepted harmful memory feedback, including feedback released from quarantine.

@@ -1711,6 +1711,19 @@ impl JobBudgetState {
         self.consumption.entry(resource).or_default().add(amount);
     }
 
+    /// Complete wall-clock accounting without charging time already recorded
+    /// at a handler's cooperative checkpoints a second time.
+    fn record_elapsed(&mut self, elapsed: Duration) {
+        let recorded = self
+            .consumption
+            .get(&ResourceType::TimeMs)
+            .map_or(0, |consumption| consumption.consumed);
+        self.record(
+            ResourceType::TimeMs,
+            millis_to_u64(elapsed).saturating_sub(recorded),
+        );
+    }
+
     /// Check all budgets and return any exceeded actions.
     #[must_use]
     pub fn check_budgets(&self) -> Vec<BudgetViolation> {
@@ -3537,23 +3550,38 @@ impl ManualRunner {
         create_job(&mut self.ledger, job_type, priority, timestamp, context)
     }
 
-    /// CLI limits replace defaults for their resource before work starts.
+    /// Explicit limits replace configured limits, which replace per-job defaults.
     /// Keep `add_budget` additive for callers that need several independent
     /// constraints, such as a soft warning followed by a hard time limit.
-    fn create_run_budget(&self, job_id: &str, job_type: JobType, now: &str) -> JobBudgetState {
+    fn create_run_budget(
+        &self,
+        job_id: &str,
+        job_type: JobType,
+        now: &str,
+    ) -> Result<JobBudgetState, crate::core::config_surface::ConfigSurfaceError> {
+        let time_limit_ms = match self.options.time_limit_ms {
+            Some(limit) => Some(limit),
+            None => self
+                .options
+                .workspace_path
+                .as_deref()
+                .map(crate::core::config_surface::resolve_job_budget_ms)
+                .transpose()?
+                .flatten(),
+        };
         let mut budget = create_job_budget(job_id, job_type, now);
         budget.budgets.retain(|limit| match limit.resource {
-            ResourceType::TimeMs => self.options.time_limit_ms.is_none(),
+            ResourceType::TimeMs => time_limit_ms.is_none(),
             ResourceType::Items => self.options.item_limit.is_none(),
             _ => true,
         });
-        if let Some(time_limit) = self.options.time_limit_ms {
+        if let Some(time_limit) = time_limit_ms {
             budget.add_budget(ResourceBudget::time_limit_ms(time_limit));
         }
         if let Some(item_limit) = self.options.item_limit {
             budget.add_budget(ResourceBudget::item_limit(item_limit));
         }
-        budget
+        Ok(budget)
     }
 
     /// Run a single job by ID.
@@ -3611,9 +3639,33 @@ impl ManualRunner {
 
         job.start(now);
 
-        let mut budget = self.create_run_budget(job_id, job_type, now);
+        let mut budget = match self.create_run_budget(job_id, job_type, now) {
+            Ok(budget) => budget,
+            Err(error) => {
+                let message = error.to_string();
+                let completion_time = chrono::Utc::now().to_rfc3339();
+                let job = self.ledger.get_job_mut(job_id)?;
+                job.fail(&completion_time, &message);
+                return Some(JobRunResult {
+                    job_id: job_id.to_owned(),
+                    job_type,
+                    outcome: RunOutcome::Failed,
+                    duration_ms: job.duration_ms.unwrap_or(0),
+                    items_processed: Some(0),
+                    error: Some(message),
+                    budget_summary: None,
+                    details: None,
+                    dry_run: self.options.dry_run,
+                });
+            }
+        };
 
+        let work_started = Instant::now();
         let (outcome, items, error, details) = self.execute_job_work(job_type, &mut budget);
+        // Every handler contributes truthful wall-clock usage, including jobs
+        // with only coarse checkpoints. A completed atomic write keeps its
+        // successful outcome even if its summary records a budget overrun.
+        budget.record_elapsed(work_started.elapsed());
 
         let completion_time = chrono::Utc::now().to_rfc3339();
         let job = self.ledger.get_job_mut(job_id)?;
@@ -5817,6 +5869,14 @@ impl ManualRunner {
                 })),
             );
         }
+        if let Some(result) = budget_stop_before_mutation(
+            JobType::HealthCheck,
+            budget,
+            0,
+            self.options.dry_run,
+        ) {
+            return result;
+        }
         let Some(database_path) = self.resolve_database_path() else {
             return (
                 RunOutcome::Success,
@@ -5912,6 +5972,14 @@ impl ManualRunner {
             );
         }
 
+        if let Some(result) = budget_stop_before_mutation(
+            JobType::HealthCheck,
+            budget,
+            usize_to_u64(workspaces.len()),
+            self.options.dry_run,
+        ) {
+            return result;
+        }
         (
             RunOutcome::Success,
             Some(usize_to_u64(workspaces.len())),
@@ -6490,6 +6558,15 @@ impl ManualRunner {
         &self,
         budget: &mut JobBudgetState,
     ) -> (RunOutcome, Option<u64>, Option<String>, Option<JsonValue>) {
+        let started = Instant::now();
+        if let Some(result) = budget_stop_before_mutation(
+            JobType::IntegrityCheck,
+            budget,
+            0,
+            self.options.dry_run,
+        ) {
+            return result;
+        }
         let opened = match self.open_workspace_database_for_job(
             "ee.steward.integrity_check.error.v1",
             "integrity_check",
@@ -6498,6 +6575,16 @@ impl ManualRunner {
             Ok(opened) => opened,
             Err(result) => return result,
         };
+        let opened_elapsed_ms = millis_to_u64(started.elapsed());
+        budget.record(ResourceType::TimeMs, opened_elapsed_ms);
+        if let Some(result) = budget_stop_before_mutation(
+            JobType::IntegrityCheck,
+            budget,
+            0,
+            self.options.dry_run,
+        ) {
+            return result;
+        }
         let report = match opened.connection.integrity_report() {
             Ok(report) => report,
             Err(error) => {
@@ -6517,6 +6604,18 @@ impl ManualRunner {
             .saturating_add(u64::from(report.reference_check.issue_count))
             .saturating_add(u64::from(report.needs_migration));
         budget.record(ResourceType::Items, issue_count);
+        budget.record(
+            ResourceType::TimeMs,
+            millis_to_u64(started.elapsed()).saturating_sub(opened_elapsed_ms),
+        );
+        if let Some(result) = budget_stop_before_mutation(
+            JobType::IntegrityCheck,
+            budget,
+            issue_count,
+            self.options.dry_run,
+        ) {
+            return result;
+        }
         let reference_issues = report
             .reference_check
             .issues
@@ -6594,6 +6693,15 @@ impl ManualRunner {
         &self,
         budget: &mut JobBudgetState,
     ) -> (RunOutcome, Option<u64>, Option<String>, Option<JsonValue>) {
+        let started = Instant::now();
+        if let Some(result) = budget_stop_before_mutation(
+            JobType::BackupExport,
+            budget,
+            0,
+            self.options.dry_run,
+        ) {
+            return result;
+        }
         let workspace_path = self.normalized_workspace_path();
         let preflight = match create_backup(&BackupCreateOptions {
             workspace_path: workspace_path.clone(),
@@ -6619,10 +6727,16 @@ impl ManualRunner {
             }
         };
         budget.record(ResourceType::Items, preflight.total_records);
+        let preflight_elapsed_ms = millis_to_u64(started.elapsed());
+        budget.record(ResourceType::TimeMs, preflight_elapsed_ms);
 
         if budget_cancels_before_mutation(budget) {
             return (
-                RunOutcome::Cancelled,
+                if budget_times_out_before_mutation(budget) {
+                    RunOutcome::TimedOut
+                } else {
+                    RunOutcome::Cancelled
+                },
                 Some(preflight.total_records),
                 Some("Budget exceeded before backup export".to_owned()),
                 Some(backup_export_job_details(
@@ -6673,6 +6787,13 @@ impl ManualRunner {
                 );
             }
         };
+        // Backup publication is atomic. Record any overrun after publication
+        // instead of interrupting an in-flight write or reporting a missing
+        // artifact after one has durably completed.
+        budget.record(
+            ResourceType::TimeMs,
+            millis_to_u64(started.elapsed()).saturating_sub(preflight_elapsed_ms),
+        );
         (
             RunOutcome::Success,
             Some(preflight.total_records),
@@ -7299,6 +7420,34 @@ fn budget_times_out_before_mutation(budget: &JobBudgetState) -> bool {
             && limit.on_exceed == BudgetExceedAction::Cancel
             && limit.limit == 0
     })
+}
+
+fn budget_stop_before_mutation(
+    job_type: JobType,
+    budget: &JobBudgetState,
+    items_processed: u64,
+    dry_run: bool,
+) -> Option<JobWorkResult> {
+    if !budget_cancels_before_mutation(budget) {
+        return None;
+    }
+    let timed_out = budget_times_out_before_mutation(budget);
+    Some((
+        if timed_out {
+            RunOutcome::TimedOut
+        } else {
+            RunOutcome::Cancelled
+        },
+        Some(items_processed),
+        Some(format!("Budget exhausted during {}", job_type.as_str())),
+        Some(json!({
+            "schema": "ee.steward.job_cancelled.v1",
+            "jobType": job_type.as_str(),
+            "reason": if timed_out { "time_budget" } else { "resource_budget" },
+            "durableMutation": false,
+            "dryRun": dry_run,
+        })),
+    ))
 }
 
 fn curation_review_job_details(
@@ -12265,8 +12414,9 @@ mod tests {
             ),
         ] {
             let runner = ManualRunner::new(options);
-            let mut budget =
-                runner.create_run_budget("override-budget", job_type, "2026-04-30T12:00:00Z");
+            let mut budget = runner
+                .create_run_budget("override-budget", job_type, "2026-04-30T12:00:00Z")
+                .expect("explicit budget");
             let constraints = budget
                 .budgets
                 .iter()
@@ -12319,8 +12469,9 @@ mod tests {
     fn manual_runner_budget_preserves_defaults_and_honors_zero_and_combined_overrides() {
         let runner = ManualRunner::new(RunnerOptions::new());
         for job_type in JobType::all() {
-            let budget =
-                runner.create_run_budget("default-budget", *job_type, "2026-04-30T12:00:00Z");
+            let budget = runner
+                .create_run_budget("default-budget", *job_type, "2026-04-30T12:00:00Z")
+                .expect("per-job budget");
             let constraints = |budgets: Vec<ResourceBudget>| {
                 budgets
                     .into_iter()
@@ -12340,11 +12491,13 @@ mod tests {
             (RunnerOptions::new().with_item_limit(0), ResourceType::Items),
         ] {
             let runner = ManualRunner::new(options);
-            let budget = runner.create_run_budget(
-                "zero-budget",
-                JobType::EvidenceRescreen,
-                "2026-04-30T12:00:00Z",
-            );
+            let budget = runner
+                .create_run_budget(
+                    "zero-budget",
+                    JobType::EvidenceRescreen,
+                    "2026-04-30T12:00:00Z",
+                )
+                .expect("explicit zero budget");
             assert!(budget_cancels_before_mutation(&budget));
             assert_eq!(budget.remaining(resource), Some(0));
         }
@@ -12354,11 +12507,13 @@ mod tests {
                 .with_time_limit(120_000)
                 .with_item_limit(250),
         );
-        let mut budget = runner.create_run_budget(
-            "combined-budget",
-            JobType::EvidenceRescreen,
-            "2026-04-30T12:00:00Z",
-        );
+        let mut budget = runner
+            .create_run_budget(
+                "combined-budget",
+                JobType::EvidenceRescreen,
+                "2026-04-30T12:00:00Z",
+            )
+            .expect("combined budget");
         assert_eq!(budget.budgets.len(), 2);
         budget.record(ResourceType::TimeMs, 60_001);
         budget.record(ResourceType::Items, 200);
@@ -12367,6 +12522,110 @@ mod tests {
         assert_eq!(budget.remaining(ResourceType::Items), Some(50));
         budget.record(ResourceType::Items, 51);
         assert!(budget_cancels_before_mutation(&budget));
+    }
+
+    #[test]
+    fn elapsed_job_accounting_fills_unrecorded_time_without_double_charging() {
+        let mut budget = JobBudgetState::new("elapsed-budget", "2026-04-30T12:00:00Z");
+        budget.add_budget(ResourceBudget::time_limit_ms(10));
+        budget.record(ResourceType::TimeMs, 4);
+        budget.record(ResourceType::Items, 7);
+        budget.record_elapsed(Duration::from_millis(9));
+        assert_eq!(budget.remaining(ResourceType::TimeMs), Some(1));
+        assert!(budget.summary().violations.is_empty());
+        budget.record_elapsed(Duration::from_millis(11));
+        assert_eq!(budget.summary().violations.len(), 1);
+        assert_eq!(budget.summary().violations[0].consumed, 11);
+        // Keep explicit/virtual consumption if a handler already recorded more
+        // than the enclosing clock observed; completion can never erase usage.
+        budget.record_elapsed(Duration::from_millis(2));
+        assert_eq!(budget.summary().violations[0].consumed, 11);
+        assert_eq!(budget.consumption[&ResourceType::Items].consumed, 7);
+    }
+
+    #[test]
+    fn configured_job_budget_changes_admission_and_explicit_limit_wins() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(directory.path().join(".ee"))
+            .map_err(|error| error.to_string())?;
+        let config = directory.path().join(".ee/config.toml");
+        for limit in [1_u64, 1000] {
+            std::fs::write(&config, format!("[runtime]\njob_budget_ms = {limit}\n"))
+                .map_err(|error| error.to_string())?;
+            let runner = ManualRunner::new(RunnerOptions::new().with_workspace_path(directory.path()));
+            let mut budget = runner
+                .create_run_budget(
+                    "configured-budget",
+                    JobType::HealthCheck,
+                    "2026-04-30T12:00:00Z",
+                )
+                .map_err(|error| error.to_string())?;
+            budget.record(ResourceType::TimeMs, 2);
+            assert_eq!(budget_cancels_before_mutation(&budget), limit == 1);
+            let time_limits = budget
+                .budgets
+                .iter()
+                .filter(|constraint| constraint.resource == ResourceType::TimeMs)
+                .collect::<Vec<_>>();
+            assert_eq!(time_limits.len(), 1);
+            assert_eq!(time_limits[0].limit, limit);
+            let (outcome, _, _, _) = runner.execute_health_check(&mut budget);
+            assert_eq!(
+                outcome,
+                if limit == 1 { RunOutcome::TimedOut } else { RunOutcome::Success },
+            );
+        }
+        std::fs::write(&config, "[runtime]\njob_budget_ms = 1\n")
+            .map_err(|error| error.to_string())?;
+        let configured = ManualRunner::new(RunnerOptions::new().with_workspace_path(directory.path()));
+        for job_type in [JobType::HealthCheck, JobType::IntegrityCheck, JobType::BackupExport] {
+            let mut budget = configured
+                .create_run_budget("configured-handler", job_type, "2026-04-30T12:00:00Z")
+                .map_err(|error| error.to_string())?;
+            budget.record(ResourceType::TimeMs, 2);
+            let (outcome, items, _, details) = configured.execute_job_work(job_type, &mut budget);
+            assert_eq!(outcome, RunOutcome::TimedOut, "{}", job_type.as_str());
+            assert_eq!(items, Some(0));
+            assert_eq!(details.as_ref().map(|value| &value["durableMutation"]), Some(&json!(false)));
+        }
+        let runner = ManualRunner::new(
+            RunnerOptions::new()
+                .with_workspace_path(directory.path())
+                .with_time_limit(1000),
+        );
+        let mut budget = runner
+            .create_run_budget(
+                "explicit-budget",
+                JobType::HealthCheck,
+                "2026-04-30T12:00:00Z",
+            )
+            .map_err(|error| error.to_string())?;
+        budget.record(ResourceType::TimeMs, 2);
+        assert!(!budget_cancels_before_mutation(&budget));
+        assert_eq!(budget.remaining(ResourceType::TimeMs), Some(998));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_configured_job_budget_fails_before_job_work() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(directory.path().join(".ee"))
+            .map_err(|error| error.to_string())?;
+        std::fs::write(
+            directory.path().join(".ee/config.toml"),
+            "[runtime]\njob_budget_ms = 0\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let mut runner = ManualRunner::new(RunnerOptions::new().with_workspace_path(directory.path()));
+        let result = runner.run_job_type(JobType::HealthCheck, None);
+        assert_eq!(result.outcome, RunOutcome::Failed);
+        assert_eq!(result.items_processed, Some(0));
+        assert!(result
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("runtime.job_budget_ms")));
+        assert!(!directory.path().join(".ee/ee.db").exists());
+        Ok(())
     }
 
     #[test]

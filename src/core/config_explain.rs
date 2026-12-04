@@ -32,9 +32,10 @@ use serde_json::{Value, json};
 use crate::config::env_registry::{EmbeddingTrapEnvVar, EnvVar, read_os};
 
 use crate::config::merge::{
-    ConfigValueSource, MESH_ENABLED_KEY, PACK_DEFAULT_MAX_TOKENS_KEY, PACK_MMR_LAMBDA_KEY,
-    RETRIEVAL_STALE_ANCHOR_PENALTY_KEY, SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY,
-    SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
+    CURATION_HARMFUL_WEIGHT_KEY, ConfigValueSource, MESH_ENABLED_KEY, PACK_DEFAULT_FORMAT_KEY,
+    PACK_DEFAULT_MAX_TOKENS_KEY, PACK_MMR_LAMBDA_KEY, RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
+    RUNTIME_IMPORT_BATCH_SIZE_KEY, RUNTIME_JOB_BUDGET_MS_KEY, SEARCH_DEFAULT_SPEED_KEY,
+    SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
     SEARCH_SEMANTIC_WEIGHT_KEY, STORAGE_DATABASE_PATH_KEY,
 };
 
@@ -98,12 +99,32 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
     // Keep sorted by `key`.
     &[
         ConfigKnob {
+            key: CURATION_HARMFUL_WEIGHT_KEY,
+            category: "curation",
+            effect: "Bayesian beta increment for newly accepted harmful memory feedback, including quarantine release. The default is 2.5.",
+            valid_range: "finite number greater than 1.0 and at most 10.0",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Helpful memory observations retain a unit increment. Source-trust ledger weights and rule/procedure lifecycle policies are independent. Backfill preserves audited learning increments, so changing this setting does not reweight past observations.",
+            ),
+        },
+        ConfigKnob {
             key: MESH_ENABLED_KEY,
             category: "mesh",
             effect: "Enables the optional machine-to-machine memory mesh; off by default and never required for local operation.",
             valid_range: "true | false",
             status: ConfigRuntimeStatus::Active,
             caveat: None,
+        },
+        ConfigKnob {
+            key: PACK_DEFAULT_FORMAT_KEY,
+            category: "pack",
+            effect: "Default output renderer for canonical packs and the context alias. The default is markdown.",
+            valid_range: "human | json | markdown | toon | jsonl | compact | hook",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Explicit CLI output controls take precedence, followed by a query document's renderer, then this setting. An explicit human renderer is preserved too.",
+            ),
         },
         ConfigKnob {
             key: PACK_DEFAULT_MAX_TOKENS_KEY,
@@ -130,6 +151,26 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
             valid_range: "0.0 ..= 1.0",
             status: ConfigRuntimeStatus::Active,
             caveat: None,
+        },
+        ConfigKnob {
+            key: RUNTIME_IMPORT_BATCH_SIZE_KEY,
+            category: "runtime",
+            effect: "Bounds CASS transcript request pages and JSONL prepared write batches. The default is 200.",
+            valid_range: "integer in 1..=10000",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "CASS retains its existing page and byte safety caps. JSONL validates the complete input first and writes all batches in one transaction; this setting does not split an import into partial commits.",
+            ),
+        },
+        ConfigKnob {
+            key: RUNTIME_JOB_BUDGET_MS_KEY,
+            category: "runtime",
+            effect: "Optional shared time budget for workspace maintenance jobs, in milliseconds. Omit it to retain each job type's existing default.",
+            valid_range: "positive integer (milliseconds), or unset",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "An explicit --time-limit-ms takes precedence. Limits are checked at cooperative work boundaries; an individual operation can finish after its deadline.",
+            ),
         },
         ConfigKnob {
             key: SEARCH_DEFAULT_SPEED_KEY,
