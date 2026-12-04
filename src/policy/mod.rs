@@ -3849,34 +3849,50 @@ fn looks_like_screaming_public_identifier(candidate: &str) -> bool {
 }
 
 fn next_entropy_candidate(input: &str, mut cursor: usize) -> Option<(usize, usize)> {
-    while cursor < input.len() {
-        let ch = input[cursor..].chars().next()?;
-        if is_entropy_candidate_char(ch) {
-            break;
+    loop {
+        while cursor < input.len() {
+            let ch = input[cursor..].chars().next()?;
+            if is_entropy_candidate_char(ch) {
+                break;
+            }
+            cursor += ch.len_utf8();
         }
-        cursor += ch.len_utf8();
-    }
 
-    if cursor >= input.len() {
-        return None;
-    }
-
-    let token_start = cursor;
-    while cursor < input.len() {
-        let Some(ch) = input[cursor..].chars().next() else {
-            break;
-        };
-        if !is_entropy_candidate_char(ch) {
-            break;
+        if cursor >= input.len() {
+            return None;
         }
-        cursor += ch.len_utf8();
-    }
 
-    let token_end = trim_entropy_candidate_end(input, token_start, cursor);
-    if token_end <= token_start {
-        Some((token_start, cursor))
-    } else {
-        Some((token_start, token_end))
+        let mut token_start = cursor;
+        while cursor < input.len() {
+            let Some(ch) = input[cursor..].chars().next() else {
+                break;
+            };
+            if !is_entropy_candidate_char(ch) {
+                break;
+            }
+            cursor += ch.len_utf8();
+        }
+
+        // Do not fuse a URI scheme's `://` authority separator onto the
+        // following token: doing so turns a 40-hex commit SHA in
+        // `git-sha://<sha>` into a 42-byte non-hex token (`//<sha>`) with a
+        // symbol class, tripping `contains_public_replay_high_entropy` and
+        // breaking production code-anchor provenance bindings.
+        if token_start > 0
+            && input.as_bytes()[token_start - 1] == b':'
+            && input[token_start..cursor].starts_with("//")
+        {
+            token_start += 2;
+            if token_start >= cursor {
+                continue;
+            }
+        }
+
+        let token_end = trim_entropy_candidate_end(input, token_start, cursor);
+        if token_end <= token_start {
+            return Some((token_start, cursor));
+        }
+        return Some((token_start, token_end));
     }
 }
 
@@ -6541,6 +6557,24 @@ mod tests {
         assert!(
             !redact_public_replay_text("https://example.com/public/docs").redacted,
             "ordinary public URLs are not host filesystem paths"
+        );
+        assert!(
+            !redact_public_replay_text("git-sha://a3f89b1c2d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a")
+                .redacted,
+            "40-hex git commit SHAs after a URI separator must not be misclassified as base64 secrets"
+        );
+        assert!(
+            !redact_public_replay_text("http://").redacted,
+            "bare URI scheme separator must terminate cleanly"
+        );
+        assert!(
+            redact_public_replay_text(&format!("https://{mixed_secret}")).redacted,
+            "real high-entropy mixed secrets after a URI separator must remain redacted"
+        );
+        assert!(
+            redact_public_replay_text(&format!("git-sha://{}", "0123456789abcdef".repeat(4)))
+                .redacted,
+            "64-hex secrets after a URI separator must remain redacted"
         );
 
         let credential_hex = "0123456789abcdef".repeat(4);

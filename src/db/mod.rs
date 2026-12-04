@@ -48512,7 +48512,7 @@ mod tests {
                 .is_empty()
         );
         connection.migrate()?;
-        assert!(connection.migrate()?.is_empty());
+        assert!(connection.migrate()?.applied().is_empty());
         for workspace in ["workspace-a", "workspace-b"] {
             connection.insert_workspace(
                 workspace,
