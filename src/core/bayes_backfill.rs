@@ -17,6 +17,8 @@
 //! The CLI wires this into `ee migrate run --bayes-backfill-from-utility`
 //! and `ee migrate run --bayes-backfill-from-feedback-events`.
 
+use std::collections::BTreeMap;
+
 use crate::core::bayes::{BetaPosterior, FeedbackSignal};
 use crate::db::{
     CreateAuditInput, CreateSearchIndexJobInput, DbConnection, SearchIndexJobType, audit_actions,
@@ -33,7 +35,9 @@ pub enum BackfillMode {
     /// `weight = 2.0` matches the default in the N7.1 spec.
     FromUtility { weight_hundredths: u32 },
     /// Replay the workspace's stored feedback events from the
-    /// Jeffreys prior, using `harmful_weight` for each harmful event.
+    /// Jeffreys prior, preserving each event's audited learning increment.
+    /// Older unaudited rows retain their recorded weight, with `harmful_weight`
+    /// as the fallback for an invalid harmful-event weight.
     FromFeedbackEvents,
 }
 
@@ -69,8 +73,9 @@ pub struct BackfillReport {
 
 /// Orchestrate a workspace-wide Bayes-posterior backfill.
 ///
-/// `harmful_weight` is used by the [`BackfillMode::FromFeedbackEvents`]
-/// path; pass [`crate::core::bayes::DEFAULT_HARMFUL_WEIGHT`] for the spec default.
+/// `harmful_weight` is the legacy-row fallback for the
+/// [`BackfillMode::FromFeedbackEvents`] path; pass
+/// [`crate::core::bayes::DEFAULT_HARMFUL_WEIGHT`] for the spec default.
 pub fn backfill_workspace(
     conn: &DbConnection,
     workspace_id: &str,
@@ -163,13 +168,20 @@ fn backfill_memory_in_txn(
         }
         BackfillMode::FromFeedbackEvents => {
             let events = conn.list_feedback_events_for_target("memory", memory_id)?;
+            let applied_weights = audited_feedback_weights(conn, workspace_id, memory_id)?;
             let replay = events.into_iter().map(|event| {
                 let signal = FeedbackSignal::from_signal_str(&event.signal);
-                let weight = backfill_event_weight_or_default(
-                    signal,
-                    f64::from(event.weight),
-                    harmful_weight,
-                );
+                // Ledger weights express source trust, while live memory
+                // learning records its calibrated increment in the audit.
+                // Replaying that increment also preserves past configuration
+                // when the operator changes the weight for future outcomes.
+                let weight = applied_weights.get(&event.id).copied().unwrap_or_else(|| {
+                    backfill_event_weight_or_default(
+                        signal,
+                        f64::from(event.weight),
+                        harmful_weight,
+                    )
+                });
                 (signal, weight)
             });
             Some(BetaPosterior::from_feedback_events(replay))
@@ -233,6 +245,43 @@ fn backfill_memory_in_txn(
 
 fn approx_eq(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-12
+}
+
+fn audited_feedback_weights(
+    conn: &DbConnection,
+    workspace_id: &str,
+    memory_id: &str,
+) -> crate::db::Result<BTreeMap<String, f64>> {
+    let mut weights = BTreeMap::new();
+    let invalid_audit = || crate::db::DbError::MalformedRow {
+        operation: crate::db::DbOperation::Query,
+        message: "Memory feedback has an invalid or duplicate applied-weight audit; refusing to reweight its history."
+            .to_owned(),
+    };
+    for audit in conn.list_audit_by_target("memory", memory_id, None)? {
+        if audit.workspace_id.as_deref() != Some(workspace_id)
+            || audit.action != audit_actions::OUTCOME_BAYES_UPDATE
+        {
+            continue;
+        }
+        let details: serde_json::Value =
+            serde_json::from_str(audit.details.as_deref().ok_or_else(invalid_audit)?)
+                .map_err(|_| invalid_audit())?;
+        let event_id = details
+            .get("feedbackEventId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(invalid_audit)?;
+        let weight = details
+            .get("appliedWeight")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(invalid_audit)?;
+        if weights.insert(event_id.to_owned(), weight).is_some() {
+            return Err(invalid_audit());
+        }
+    }
+    Ok(weights)
 }
 
 fn backfill_event_weight_or_default(
@@ -422,6 +471,57 @@ mod tests {
             BackfillMode::FromFeedbackEvents.audit_source(),
             "backfill_from_feedback_events"
         );
+    }
+
+    #[test]
+    fn replay_refuses_invalid_or_duplicate_applied_weight_audits() -> TestResult {
+        for (details, copies) in [
+            ("not-json".to_owned(), 1_u32),
+            (
+                serde_json::json!({"feedbackEventId": "fb_00000000000000000000000001"})
+                    .to_string(),
+                1,
+            ),
+            (
+                serde_json::json!({
+                    "feedbackEventId": "fb_00000000000000000000000001",
+                    "appliedWeight": -1.0,
+                })
+                .to_string(),
+                1,
+            ),
+            (
+                serde_json::json!({
+                    "feedbackEventId": "fb_00000000000000000000000001",
+                    "appliedWeight": 4.0,
+                })
+                .to_string(),
+                2,
+            ),
+        ] {
+            let fixture = Fixture::new()?;
+            fixture.feedback(1, "harmful", 0.75)?;
+            let connection = DbConnection::open_file(&fixture.database)?;
+            for ordinal in 0..copies {
+                connection.insert_audit(
+                    &format!("audit_{ordinal:026}"),
+                    &CreateAuditInput {
+                        workspace_id: Some(WORKSPACE.to_owned()),
+                        actor: Some("backfill-audit-test".to_owned()),
+                        action: audit_actions::OUTCOME_BAYES_UPDATE.to_owned(),
+                        target_type: Some("memory".to_owned()),
+                        target_id: Some(MEMORY.to_owned()),
+                        details: Some(details.clone()),
+                    },
+                )?;
+            }
+            connection.close()?;
+            let before = fixture.state()?;
+            let error = fixture.run(BackfillMode::FromFeedbackEvents).unwrap_err();
+            assert!(error.to_string().contains("applied-weight audit"), "{error}");
+            assert_eq!(fixture.state()?, before);
+        }
+        Ok(())
     }
 
     #[test]

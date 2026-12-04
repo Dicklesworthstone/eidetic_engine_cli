@@ -376,6 +376,52 @@ pub const DEFAULT_HARMFUL_PER_SOURCE_PER_HOUR: u32 = 5;
 /// Default harmful-feedback burst window in seconds.
 pub const DEFAULT_HARMFUL_BURST_WINDOW_SECONDS: u32 = 3600;
 
+/// Resolve the weight of a newly admitted harmful memory observation.
+/// Existing posteriors and their audited observations retain their original
+/// weights when this setting changes.
+pub(crate) fn configured_harmful_weight(workspace_root: &Path) -> Result<f64, DomainError> {
+    let config = crate::core::config_surface::merged_workspace_config(workspace_root).map_err(
+        |error| DomainError::Configuration {
+            message: format!("Failed to resolve harmful-feedback configuration: {error}"),
+            repair: Some("ee config show --workspace . --json".to_owned()),
+        },
+    )?;
+    let weight = config
+        .values
+        .curation
+        .harmful_weight
+        .unwrap_or(DEFAULT_HARMFUL_WEIGHT);
+    if !weight.is_finite() || weight <= 1.0 || weight > 10.0 {
+        return Err(DomainError::Configuration {
+            message: "curation.harmful_weight must be finite, greater than 1, and at most 10."
+                .to_owned(),
+            repair: Some("Set [curation].harmful_weight = 2.5 in .ee/config.toml.".to_owned()),
+        });
+    }
+    Ok(weight)
+}
+
+fn memory_harmful_weight(
+    connection: &DbConnection,
+    feedback: &CreateFeedbackEventInput,
+) -> Result<f64, DomainError> {
+    if feedback.target_type != "memory" {
+        return Ok(DEFAULT_HARMFUL_WEIGHT);
+    }
+    let workspace = connection
+        .get_workspace(&feedback.workspace_id)
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to resolve feedback workspace configuration: {error}"),
+            repair: Some("ee doctor --json".to_owned()),
+        })?
+        .ok_or_else(|| DomainError::Storage {
+            message: "The memory's workspace is missing before feedback could be applied."
+                .to_owned(),
+            repair: Some("ee doctor --json".to_owned()),
+        })?;
+    configured_harmful_weight(Path::new(&workspace.path))
+}
+
 /// Stable schema for `ee outcome quarantine list` response data.
 pub const OUTCOME_QUARANTINE_LIST_SCHEMA_V1: &str = "ee.outcome.quarantine.list.v1";
 /// Stable schema for `ee outcome quarantine release/reject` response data.
@@ -1210,6 +1256,7 @@ fn record_outcome_inner(
         // Exact receipts above retain their identity after later retirement
         // or evidence withdrawal. A new observation still needs current live
         // admission, under the same writer fence as its ownership and commit.
+        let harmful_weight = memory_harmful_weight(&connection, &feedback_input)?;
         if !options.dry_run && matches!(target_type.as_str(), "rule" | "evidence") {
             resolve_target_workspace(
                 &connection,
@@ -1478,6 +1525,7 @@ fn record_outcome_inner(
                             &event_id,
                             options.actor.as_deref(),
                             explicit_human_promotion,
+                            harmful_weight,
                             id_source,
                         )?;
                         apply_procedure_outcome_in_txn(
@@ -1788,6 +1836,7 @@ fn apply_memory_outcome_in_txn(
     event_id: &str,
     actor: Option<&str>,
     explicit_human_promotion: bool,
+    harmful_weight: f64,
     id_source: &mut OutcomeIdSource<'_>,
 ) -> crate::db::Result<Option<(f32, f32)>> {
     if feedback.target_type != "memory" {
@@ -1827,10 +1876,7 @@ fn apply_memory_outcome_in_txn(
     } else {
         match FeedbackSignal::from_signal_str(&feedback.signal) {
             FeedbackSignal::Helpful => (prior.update_helpful(), 1.0_f64),
-            FeedbackSignal::Harmful => (
-                prior.update_harmful(DEFAULT_HARMFUL_WEIGHT),
-                DEFAULT_HARMFUL_WEIGHT,
-            ),
+            FeedbackSignal::Harmful => (prior.update_harmful(harmful_weight), harmful_weight),
             FeedbackSignal::Neutral => (prior, 0.0),
         }
     };
@@ -1843,7 +1889,7 @@ fn apply_memory_outcome_in_txn(
             prior_beta = prior.beta(),
             posterior_alpha = posterior.alpha(),
             posterior_beta = posterior.beta(),
-            harmful_weight = DEFAULT_HARMFUL_WEIGHT,
+            harmful_weight,
             applied_weight,
             "applying Bayesian posterior outcome update"
         );
@@ -2865,6 +2911,7 @@ pub fn review_feedback_quarantine(
         if !options.reject {
             let (event_id, feedback_input) = quarantined_feedback_event(&row, None)?;
             validate_quarantined_feedback_target(&connection, &feedback_input, &event_id)?;
+            memory_harmful_weight(&connection, &feedback_input)?;
         }
         return Ok(outcome_quarantine_review_report(
             &prepared,
@@ -2890,12 +2937,14 @@ pub fn review_feedback_quarantine(
     }
 
     let (event_id, feedback_input) = quarantined_feedback_event(&row, None)?;
+    let harmful_weight = memory_harmful_weight(&connection, &feedback_input)?;
     let summary = release_feedback_quarantine_audited(
         &connection,
         &row,
         &event_id,
         &feedback_input,
         options.actor,
+        harmful_weight,
     )?;
     let mut report = outcome_quarantine_review_report(&prepared, &quarantine_id, summary);
     complete_released_feedback_proposal(&connection, &row, options.actor, &mut report);
@@ -3624,6 +3673,7 @@ fn release_feedback_quarantine_audited(
     event_id: &str,
     feedback_input: &CreateFeedbackEventInput,
     actor: Option<&str>,
+    harmful_weight: f64,
 ) -> Result<QuarantineReviewSummary<'static>, DomainError> {
     let audit_id = generate_audit_id();
     let details = feedback_quarantine_review_audit_details(row, "released", Some(event_id));
@@ -3654,6 +3704,7 @@ fn release_feedback_quarantine_audited(
                 event_id,
                 actor,
                 false,
+                harmful_weight,
                 &mut OutcomeIdSource::Ambient,
             )?;
             apply_procedure_outcome_in_txn(connection, feedback_input, event_id, actor)?;
@@ -12244,6 +12295,7 @@ mod tests {
                     event_id,
                     &feedback_input,
                     Some("stale-reviewer"),
+                    crate::core::bayes::DEFAULT_HARMFUL_WEIGHT,
                 )
             }
             .map_err(|error| error.message())?;

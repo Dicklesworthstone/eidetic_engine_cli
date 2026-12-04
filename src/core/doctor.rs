@@ -2997,6 +2997,7 @@ fn check_workspace(workspace_path: Option<&Path>) -> CheckResult {
                 Err(
                     ConfigParseError::InvalidType { key, .. }
                     | ConfigParseError::InvalidValue { key, .. }
+                    | ConfigParseError::RetiredKey { key, .. }
                     | ConfigParseError::UnknownKey { key, .. },
                 ) => {
                     // An unknown key or rejected value may be private. Only the

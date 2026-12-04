@@ -2057,13 +2057,11 @@ Full annotated example:
 
 [storage]
 # Parsed but not yet read: workspace commands open <workspace>/.ee/ee.db (or
-# --database) and the index under .ee/index; nothing writes memory.jsonl itself.
+# --database) and the index under .ee/index.
 database_path = "~/.local/share/ee/ee.db"
 index_dir     = "~/.local/share/ee/indexes"
-jsonl_export  = false
 
 [runtime]
-daemon            = false            # parsed, not read yet: start one with `ee daemon`
 job_budget_ms     = 5000             # parsed, not read yet
 import_batch_size = 200              # parsed, not read yet
 explanation_budget_ms = 0            # optional why / Pack DNA work; 0 disables
@@ -2114,8 +2112,7 @@ memory_tier_admission = false
 
 [curation]
 duplicate_similarity = 0.92
-harmful_weight       = 2.5            # parsed, not read yet: harmful feedback weighs a fixed 2.5
-decay_half_life_days = 60             # parsed, not read yet
+harmful_weight       = 2.5            # new harmful memory observations; greater than 1, at most 10
 
 [journal]
 enabled = true
@@ -2154,7 +2151,6 @@ primer_keyword_gate = "keyword"       # keyword | value_only — which matches w
                                       # matches are listed in `keywordGateAdmitted`.
 
 [trust]
-default_class = "agent_assertion"     # parsed, not read yet: manual remember is human_explicit (ADR 0009)
 prompt_injection_guard = true
 
 [graph.memory]
@@ -2178,6 +2174,24 @@ command_mode = "off"                  # off | cache | revisable | blocking
 # managed by `ee mesh discovery-policy set|allow|deny`, with
 # EE_TAILSCALE_DISCOVERY_MODE / EE_TAILSCALE_RESPOND_MODE as env overrides.
 ```
+
+`curation.harmful_weight` controls the Bayesian learning increment for newly
+accepted harmful memory feedback, including feedback released from quarantine.
+Helpful observations still contribute 1, and neutral or zero-weight observations
+do not change the posterior. The feedback ledger's source-trust weights remain
+independent of this increment. Exact retries do not learn twice, and feedback
+backfill preserves each recorded learning increment when the setting changes.
+Older events without an applied-weight audit retain the legacy replay policy.
+
+Four former settings are now rejected with migration guidance because they never
+controlled their advertised behavior:
+
+| Retired key | Replacement |
+|---|---|
+| `storage.jsonl_export` | Export explicitly with `ee export --output-dir <dir>` or `ee backup create`. |
+| `runtime.daemon` | Start with `ee daemon start` and opt into daemon requests with `--use-daemon`. |
+| `curation.decay_half_life_days` | Use `learn.decay.default_half_life_days` or the per-level keys under `[learn.decay]`. |
+| `trust.default_class` | Trust derives from provenance under ADR 0009; manual remember is `human_explicit`. |
 
 Environment variable overrides:
 
