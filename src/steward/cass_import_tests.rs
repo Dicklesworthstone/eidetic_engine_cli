@@ -281,11 +281,9 @@ esac
 
         fn run(&self, options: RunnerOptions) -> JobWorkResult {
             let runner = ManualRunner::new(options);
-            let mut budget = runner.create_run_budget(
-                "cass-fixture",
-                JobType::CassImport,
-                "2026-11-24T00:00:00Z",
-            );
+            let mut budget = runner
+                .create_run_budget("cass-fixture", JobType::CassImport, "2026-11-24T00:00:00Z")
+                .expect("the CASS fixture workspace has no runtime.job_budget_ms override");
             runner.execute_cass_import_with_client(&mut budget, |_| Ok(self.client()))
         }
 
@@ -392,8 +390,9 @@ esac
         let missing = Fixture::new("missing", false)?;
         assert!(validate_cass_import_store(&missing.workspace, None).is_err());
         let runner = ManualRunner::new(missing.options());
-        let mut budget =
-            runner.create_run_budget("missing-store", JobType::CassImport, "2026-11-24T00:00:00Z");
+        let mut budget = runner
+            .create_run_budget("missing-store", JobType::CassImport, "2026-11-24T00:00:00Z")
+            .map_err(|error| error.to_string())?;
         let result = runner.execute_cass_import_with_client(&mut budget, |_| {
             panic!("missing store must fail before executable discovery")
         });
@@ -411,8 +410,9 @@ esac
                 .options()
                 .with_workspace_id("wsp_00000000000000000000009999"),
         );
-        let mut budget =
-            runner.create_run_budget("wrong-binding", JobType::CassImport, "2026-11-24T00:00:00Z");
+        let mut budget = runner
+            .create_run_budget("wrong-binding", JobType::CassImport, "2026-11-24T00:00:00Z")
+            .map_err(|error| error.to_string())?;
         let result = runner.execute_cass_import_with_client(&mut budget, |_| {
             panic!("conflicting workspace must fail before executable discovery")
         });
@@ -430,11 +430,13 @@ esac
         let fixture = Fixture::new("missing-executable", true)?;
         let before = fixture.source_counts()?;
         let runner = ManualRunner::new(fixture.options());
-        let mut budget = runner.create_run_budget(
-            "missing-executable",
-            JobType::CassImport,
-            "2026-11-24T00:00:00Z",
-        );
+        let mut budget = runner
+            .create_run_budget(
+                "missing-executable",
+                JobType::CassImport,
+                "2026-11-24T00:00:00Z",
+            )
+            .map_err(|error| error.to_string())?;
         let result = runner.execute_cass_import_with_client(&mut budget, |_| {
             Ok(CassClient::with_binary(
                 fixture.root.join("missing").join("cass"),

@@ -212,8 +212,7 @@ use crate::core::orient::{
 use crate::core::outcome::{
     CliCancelReason, OutcomeQuarantineListOptions, OutcomeQuarantineListReport,
     OutcomeQuarantineReviewOptions, OutcomeQuarantineReviewReport, OutcomeRecordOptions,
-    cancel_kind_code, cancel_message, list_feedback_quarantine, record_outcome,
-    review_feedback_quarantine,
+    cancel_kind_code, cancel_message, list_feedback_quarantine, review_feedback_quarantine,
 };
 use crate::core::perf_forensics::{
     BUDGET_CHECK_SCHEMA_V1, BudgetCheckReport, COMPARE_RESULT_SCHEMA_V1, CompareReport,
@@ -69816,18 +69815,19 @@ where
     }
     // Resolve configured limits before creating the persistent maintenance
     // lock or writing a job-history row for a request that cannot be admitted.
-    let time_limit_ms = if let Some(limit) = request.time_limit_ms {
-        Some(limit)
-    } else if let Some(workspace_path) = selected_workspace.as_deref() {
-        match crate::core::config_surface::resolve_job_budget_ms(workspace_path) {
+    // An explicit --time-limit-ms wins without reading the configuration.
+    let time_limit_ms = match selected_workspace.as_deref() {
+        Some(workspace_path) => match crate::core::config_surface::resolve_runtime_job_budget_ms(
+            workspace_path,
+            request.time_limit_ms,
+        ) {
             Ok(limit) => limit,
             Err(error) => {
                 let error = config_surface_error_to_domain(error);
                 return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
             }
-        }
-    } else {
-        None
+        },
+        None => request.time_limit_ms,
     };
     let history_path = selected_workspace.as_deref().map(|workspace_path| {
         maintenance_job_history_path(workspace_path, explicit_database.as_deref())
@@ -69915,7 +69915,9 @@ where
         (Some(database), _) => Some(database.to_path_buf()),
         (None, Some(workspace_path)) => match resolve_cli_database_path(workspace_path, None) {
             Ok(path) => Some(path),
-            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+            Err(error) => {
+                return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
+            }
         },
         (None, None) => None,
     };
@@ -69924,7 +69926,14 @@ where
         (None, Some(workspace_path)) => {
             match resolve_cli_index_dir(workspace_path, effective_database.as_deref(), None) {
                 Ok(path) => Some(path),
-                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+                Err(error) => {
+                    return write_domain_error(
+                        &error,
+                        cli.renderer(),
+                        stdout,
+                        &mut std::io::stderr(),
+                    );
+                }
             }
         }
         (None, None) => None,

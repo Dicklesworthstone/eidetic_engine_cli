@@ -37,6 +37,7 @@ use crate::policy::store_auth::{
     StoreAuthError, StoreAuthReadGuard, StoreAuthRoot, workspace_keys_dir,
 };
 
+#[cfg(test)]
 const DEFAULT_DB_FILE: &str = "ee.db";
 const DEFAULT_VIEW_CONTEXT: u32 = 4;
 const PAGED_VIEW_CONTEXT: u32 = 64;
@@ -2929,6 +2930,7 @@ fn persist_session_import_if_absent(
         session,
         spans,
         Some(&test_source_root()),
+        refresh::REFRESH_WRITE_BATCH_ROWS,
     )
 }
 
@@ -3048,7 +3050,10 @@ pub(crate) fn resolve_database_path(
     )
 }
 
-/// The store an import writes; the CLI preflights this exact path (bd-hin8m).
+/// The store an import writes, with the infallible fallback the CLI preflight
+/// used before it switched to `resolve_database_path` (which surfaces a
+/// configuration error instead). Only tests still need the fallback form.
+#[cfg(test)]
 pub(crate) fn database_path(options: &CassImportOptions) -> PathBuf {
     resolve_database_path(options).unwrap_or_else(|_| {
         options.database_path.clone().unwrap_or_else(|| {

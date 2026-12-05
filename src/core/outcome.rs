@@ -33,8 +33,8 @@ use chrono::{DateTime, Datelike, Duration, SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::core::bayes::{
-    BetaPosterior, FeedbackSignal, TrustClassTransition, TrustClassTransitionDirection,
-    trust_class_transition,
+    BetaPosterior, DEFAULT_HARMFUL_WEIGHT, FeedbackSignal, TrustClassTransition,
+    TrustClassTransitionDirection, trust_class_transition,
 };
 use crate::core::sprt::{
     SPRT_ALPHA, SPRT_BETA, SprtDecision, SprtEvaluation, SprtObservation, evaluate_sprt,
@@ -380,26 +380,28 @@ pub const DEFAULT_HARMFUL_BURST_WINDOW_SECONDS: u32 = 3600;
 /// Existing posteriors and their audited observations retain their original
 /// weights when this setting changes.
 pub(crate) fn configured_harmful_weight(workspace_root: &Path) -> Result<f64, DomainError> {
-    let config =
-        crate::core::config_surface::merged_workspace_config(workspace_root).map_err(|error| {
-            DomainError::Configuration {
-                message: format!("Failed to resolve harmful-feedback configuration: {error}"),
-                repair: Some("ee config show --workspace . --json".to_owned()),
+    // The default (2.5) and the 1 < w <= 10 bounds live in config_surface, so
+    // outcomes, regret scoring and `config` agree on one definition.
+    crate::core::config_surface::resolve_curation_harmful_weight(workspace_root).map_err(|error| {
+        match error {
+            crate::core::config_surface::ConfigSurfaceError::InvalidValue { key, .. }
+                if key == crate::config::CURATION_HARMFUL_WEIGHT_KEY =>
+            {
+                DomainError::Configuration {
+                    message:
+                        "curation.harmful_weight must be finite, greater than 1, and at most 10."
+                            .to_owned(),
+                    repair: Some(
+                        "Set [curation].harmful_weight = 2.5 in .ee/config.toml.".to_owned(),
+                    ),
+                }
             }
-        })?;
-    let weight = config
-        .values
-        .curation
-        .harmful_weight
-        .unwrap_or(DEFAULT_HARMFUL_WEIGHT);
-    if !weight.is_finite() || weight <= 1.0 || weight > 10.0 {
-        return Err(DomainError::Configuration {
-            message: "curation.harmful_weight must be finite, greater than 1, and at most 10."
-                .to_owned(),
-            repair: Some("Set [curation].harmful_weight = 2.5 in .ee/config.toml.".to_owned()),
-        });
-    }
-    Ok(weight)
+            other => DomainError::Configuration {
+                message: format!("Failed to resolve harmful-feedback configuration: {other}"),
+                repair: Some("ee config show --workspace . --json".to_owned()),
+            },
+        }
+    })
 }
 
 fn memory_harmful_weight(

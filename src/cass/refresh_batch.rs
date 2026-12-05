@@ -21,7 +21,7 @@ use super::{
 
 // Bound temporary copies independently of the complete retained transcript.
 // The database writer further splits each batch at its SQL parameter limit.
-pub(super) const REFRESH_WRITE_BATCH_ROWS: usize = 128;
+pub(in crate::cass) const REFRESH_WRITE_BATCH_ROWS: usize = 128;
 const REFRESH_PREPARED_HEAP_BYTES: usize = 256 * 1024;
 
 type PreparedRow = (String, CreateEvidenceSpanInput);
@@ -42,28 +42,12 @@ fn record_prepared_batch(rows: &[PreparedRow]) {
     });
 }
 
-/// The first import uses the same bounded preparation as a growing session.
-/// Keep its existing INSERT conflict semantics and write redaction audits only
-/// after all spans, inside the caller's session transaction. No batch commits
-/// independently, and the stored evidence boundary still screens every row.
-#[cfg(test)]
-pub(in crate::cass::import) fn insert_initial_spans(
-    connection: &DbConnection,
-    workspace_id: &str,
-    session: &StoredSession,
-    spans: &[CassViewSpanForImport],
-    source_root: Option<&StoreAuthRoot>,
-) -> Result<EvidenceAdmissionTally, DbError> {
-    insert_initial_spans_with_batch_rows(
-        connection,
-        workspace_id,
-        session,
-        spans,
-        source_root,
-        REFRESH_WRITE_BATCH_ROWS,
-    )
-}
-
+/// The first import uses the same bounded preparation as a growing session,
+/// `max_batch_rows` rows at a time (`runtime.import_batch_size`, default
+/// `REFRESH_WRITE_BATCH_ROWS`). Keep its existing INSERT conflict semantics and
+/// write redaction audits only after all spans, inside the caller's session
+/// transaction. No batch commits independently, and the stored evidence
+/// boundary still screens every row.
 pub(in crate::cass::import) fn insert_initial_spans_with_batch_rows(
     connection: &DbConnection,
     workspace_id: &str,
@@ -93,24 +77,6 @@ pub(in crate::cass::import) fn insert_initial_spans_with_batch_rows(
         max_batch_rows,
     )?;
     Ok(admission)
-}
-
-#[cfg(test)]
-pub(super) fn insert_additions(
-    connection: &DbConnection,
-    workspace_id: &str,
-    session: &StoredSession,
-    additions: &[&CassViewSpanForImport],
-    source_root: Option<&StoreAuthRoot>,
-) -> Result<(Vec<u32>, EvidenceAdmissionTally), DbError> {
-    insert_additions_with_batch_rows(
-        connection,
-        workspace_id,
-        session,
-        additions,
-        source_root,
-        REFRESH_WRITE_BATCH_ROWS,
-    )
 }
 
 pub(super) fn insert_additions_with_batch_rows(
@@ -218,14 +184,6 @@ pub(super) fn insert_audits_with_batch_rows(
         connection.insert_audit_batch_in_current_transaction(chunk)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn insert_audits(
-    connection: &DbConnection,
-    entries: &[(String, CreateAuditInput)],
-) -> Result<(), DbError> {
-    insert_audits_with_batch_rows(connection, entries, REFRESH_WRITE_BATCH_ROWS)
 }
 
 /// Account all owned string/vector capacity in a prepared input. The fixed
