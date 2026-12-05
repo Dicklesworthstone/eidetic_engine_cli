@@ -938,7 +938,7 @@ fn curation_harmful_weight_changes_live_outcome_posterior_and_regret_config() {
                 workspace_id: None,
                 signal: "harmful".to_owned(),
                 weight: None,
-                source_type: "agent".to_owned(),
+                source_type: "agent_inference".to_owned(),
                 source_id: Some("test-agent".to_owned()),
                 reason: Some("proving curation.harmful_weight wiring".to_owned()),
                 evidence_json: None,
