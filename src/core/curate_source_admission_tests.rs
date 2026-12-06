@@ -286,6 +286,156 @@ fn derived_apply_rechecks_authority_after_approval_and_planning() -> TestResult 
 }
 
 #[test]
+fn derived_apply_rechecks_complete_approval_and_ttl_inside_transaction() -> TestResult {
+    for mutation in [
+        "unchanged",
+        "confidence",
+        "source",
+        "trust",
+        "review",
+        "expired",
+    ] {
+        let fixture = SourceFixture::new(0x73_c00)?;
+        validate_curation_candidate(&curate_core::CurateValidateOptions {
+            workspace_path: fixture.directory.path(),
+            database_path: Some(&fixture.database),
+            candidate_id: &fixture.candidate_id,
+            actor: Some("source-authority-test"),
+            dry_run: false,
+        })
+        .map_err(|error| error.message())?;
+        let now = chrono::Utc::now();
+        let planned_at = if mutation == "expired" {
+            // Simulate time spent waiting for the writer fence without sleeping.
+            let expires_at = (now - chrono::Duration::minutes(1)).to_rfc3339();
+            fixture
+                .connection
+                .execute_raw(&format!(
+                    "UPDATE curation_candidates SET ttl_expires_at = '{expires_at}' WHERE id = '{}'",
+                    fixture.candidate_id,
+                ))
+                .map_err(|error| error.to_string())?;
+            (now - chrono::Duration::minutes(2)).to_rfc3339()
+        } else {
+            now.to_rfc3339()
+        };
+        let stored = fixture
+            .connection
+            .get_curation_candidate(&fixture.workspace_id, &fixture.candidate_id)
+            .map_err(|error| error.to_string())?
+            .ok_or("missing candidate")?;
+        let planned = curate_core::evaluate_create_derived_candidate_for_apply(
+            &fixture.connection,
+            &stored,
+            &planned_at,
+            true,
+            &Default::default(),
+        );
+        assert!(planned.should_persist, "{:?}", planned.application.errors);
+        if mutation == "expired" {
+            curate_core::require_apply_candidate_ttl(&stored, &planned_at)
+                .map_err(|error| error.message())?;
+            assert!(
+                curate_core::require_apply_candidate_ttl(
+                    &stored,
+                    stored.ttl_expires_at.as_deref().ok_or("missing TTL")?,
+                )
+                .is_err(),
+                "the expiration instant itself is outside the approval window",
+            );
+            let mut invalid = stored.clone();
+            invalid.ttl_expires_at = Some("not-a-timestamp".to_owned());
+            let error = curate_core::require_apply_candidate_ttl(&invalid, &planned_at)
+                .expect_err("invalid TTL must not authorize persistence");
+            assert!(error.message().contains("candidate TTL is invalid"));
+        }
+        let update = match mutation {
+            "confidence" => Some("confidence = 0.12"),
+            "source" => Some("source_id = 'reflection-result-replaced-after-planning'"),
+            "trust" => Some("proposed_trust_class = 'agent_validated'"),
+            "review" => Some("review_state = 'snoozed'"),
+            _ => None,
+        };
+        if let Some(update) = update {
+            fixture
+                .connection
+                .execute_raw(&format!(
+                    "UPDATE curation_candidates SET {update} WHERE id = '{}'",
+                    fixture.candidate_id,
+                ))
+                .map_err(|error| error.to_string())?;
+        }
+        let candidate_before = fixture
+            .connection
+            .get_curation_candidate(&fixture.workspace_id, &fixture.candidate_id)
+            .map_err(|error| error.to_string())?;
+        let audits_before = fixture
+            .connection
+            .list_audit_entries(Some(&fixture.workspace_id), None)
+            .map_err(|error| error.to_string())?
+            .len();
+        let result = curate_core::persist_candidate_application(
+            &fixture.connection,
+            &fixture.workspace_id,
+            &stored,
+            &planned,
+            None,
+            &planned_at,
+            "source-authority-test",
+        );
+        if mutation == "unchanged" {
+            result.map_err(|error| error.message())?;
+            let candidate = fixture
+                .connection
+                .get_curation_candidate(&fixture.workspace_id, &fixture.candidate_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("applied candidate missing")?;
+            assert_eq!(candidate.status, "applied");
+            assert!(candidate.applied_at.is_some());
+            continue;
+        }
+        let error = result.expect_err("stale approval must not create a durable memory");
+        let expected = if mutation == "expired" {
+            "candidate TTL expired during preparation"
+        } else {
+            "changed after validation"
+        };
+        assert!(
+            error.message().contains(expected),
+            "{mutation}: {}",
+            error.message(),
+        );
+        assert_no_create_derived_apply_side_effects(
+            &fixture.connection,
+            &fixture.workspace_id,
+            &fixture.candidate_id,
+            &fixture.memory_id,
+            &fixture.evidence_id,
+            None,
+            1,
+            mutation,
+        )?;
+        assert_eq!(
+            fixture
+                .connection
+                .get_curation_candidate(&fixture.workspace_id, &fixture.candidate_id)
+                .map_err(|error| error.to_string())?,
+            candidate_before,
+        );
+        assert_eq!(
+            fixture
+                .connection
+                .list_audit_entries(Some(&fixture.workspace_id), None)
+                .map_err(|error| error.to_string())?
+                .len(),
+            audits_before,
+            "failed apply must leave the entire audit ledger untouched: {mutation}",
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn reflection_ingest_rechecks_source_authority_but_preserves_accepted_replays() -> TestResult {
     for posture in ["sealed", "held"] {
         let fixture = SourceFixture::new(0x73_300)?;

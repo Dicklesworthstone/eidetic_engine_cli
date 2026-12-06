@@ -14718,6 +14718,27 @@ fn timestamp_has_expired(expires_at: &str, now_rfc3339: &str) -> Result<bool, St
     Ok(expires <= now)
 }
 
+fn require_apply_candidate_ttl(
+    stored: &StoredCurationCandidate,
+    now_rfc3339: &str,
+) -> Result<(), DomainError> {
+    let Some(expires_at) = stored.ttl_expires_at.as_deref() else {
+        return Ok(());
+    };
+    let reason = match timestamp_has_expired(expires_at, now_rfc3339) {
+        Ok(false) => return Ok(()),
+        Ok(true) => "candidate TTL expired during preparation",
+        Err(_) => "candidate TTL is invalid",
+    };
+    Err(DomainError::Usage {
+        message: format!(
+            "Curation candidate {} is no longer applicable: {reason}; apply rolled back with no mutation.",
+            stored.id
+        ),
+        repair: Some(format!("ee curate show {} --json", stored.id)),
+    })
+}
+
 fn parse_or_current_time(raw: Option<&str>) -> Result<DateTime<Utc>, DomainError> {
     raw.map(str::trim)
         .filter(|value| !value.is_empty())
@@ -15730,6 +15751,9 @@ fn persist_candidate_application_inner(
     applied_at: &str,
     applied_by: &str,
 ) -> Result<String, DomainError> {
+    // Planning may precede a long writer-fence wait. Authorize every branch
+    // below against the clock inside the transaction, not its audit time.
+    require_apply_candidate_ttl(stored, &Utc::now().to_rfc3339())?;
     // The memory row can be unchanged while a concurrent writer changes its
     // seal or review sidecar. Recheck under the writer fence before any writes.
     source_admission::require_procedural_candidate_sources(connection, stored)?;
@@ -16202,13 +16226,7 @@ fn revalidate_generic_candidate_application_in_transaction(
             repair: Some(issue.repair),
         });
     }
-    if let Some(expires_at) = stored.ttl_expires_at.as_deref() {
-        match timestamp_has_expired(expires_at, &Utc::now().to_rfc3339()) {
-            Ok(true) => return Err(stale("candidate TTL expired during preparation")),
-            Ok(false) => {}
-            Err(_) => return Err(stale("candidate TTL is invalid")),
-        }
-    }
+    require_apply_candidate_ttl(stored, &Utc::now().to_rfc3339())?;
     Ok(())
 }
 
@@ -16384,11 +16402,7 @@ fn revalidate_consolidate_absorb_in_transaction(
     if current.status != CandidateStatus::Approved.as_str() {
         return Err(stale("candidate is no longer approved"));
     }
-    if current.source_type != stored.source_type
-        || current.source_id != stored.source_id
-        || current.target_memory_id != stored.target_memory_id
-        || current.proposed_content != stored.proposed_content
-    {
+    if &current != stored {
         return Err(stale("candidate fields changed after approval"));
     }
     let Some(source_id) = current.source_id.as_deref() else {
@@ -16963,12 +16977,7 @@ fn ensure_create_derived_candidate_still_approved(
             repair: Some(format!("ee curate validate {}", stored.id)),
         });
     }
-    if current.candidate_type != CandidateType::CreateDerivedMemory.as_str()
-        || current.derivation_source_refs_json != stored.derivation_source_refs_json
-        || current.derivation_metadata_json != stored.derivation_metadata_json
-        || current.proposed_content != stored.proposed_content
-        || current.proposed_confidence != stored.proposed_confidence
-    {
+    if current.candidate_type != CandidateType::CreateDerivedMemory.as_str() || &current != stored {
         return Err(DomainError::Storage {
             message: format!(
                 "Create-derived curation candidate {} changed after validation.",
@@ -32300,6 +32309,16 @@ mod tests {
                 "edit_survivor",
                 "no longer has byte-identical content",
             ),
+            (
+                0x7F30,
+                "change_candidate_type",
+                "candidate fields changed after approval",
+            ),
+            (
+                0x7F40,
+                "change_candidate_confidence",
+                "candidate fields changed after approval",
+            ),
         ] {
             let tempdir = tempfile::tempdir_in("/tmp").map_err(|error| error.to_string())?;
             let workspace_path = tempdir.path();
@@ -32351,6 +32370,18 @@ mod tests {
                             .map_err(|error| error.to_string())?,
                         "interleave setup must tombstone the target"
                     );
+                }
+                "change_candidate_type" | "change_candidate_confidence" => {
+                    let update = if interleave == "change_candidate_type" {
+                        "candidate_type = 'merge'"
+                    } else {
+                        "confidence = 0.12"
+                    };
+                    connection
+                        .execute_raw(&format!(
+                            "UPDATE curation_candidates SET {update} WHERE id = '{candidate_id}'",
+                        ))
+                        .map_err(|error| error.to_string())?;
                 }
                 _ => {
                     assert!(
