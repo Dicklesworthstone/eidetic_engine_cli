@@ -21471,7 +21471,14 @@ mod tests {
         let index_dir = workspace.join(".ee").join("index");
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
         connection.migrate().map_err(|error| error.to_string())?;
-        let workspace_id = format!("wsp_012345678901234567890123{suffix}");
+        // The workspace id keys the process-global test embedder overrides, so
+        // it must not be shared with a concurrently running test. The stock
+        // `wsp_012345678901234567890123{suffix}` stem gave `…c1` and `…r1`,
+        // which `limited_coalesced_processor_fences_unclaimed_and_post_snapshot_jobs`
+        // and `single_processor_never_stamps_post_snapshot_commit_current` pin
+        // to the hash embedder; whenever one overlapped a test seeded here, the
+        // baseline index was built with one embedder and read with the other.
+        let workspace_id = format!("wsp_healthysessionindex00000{suffix}");
         let memory_id = format!("mem_012345678901234567890123{suffix}");
         let job_id = format!("sidx_012345678901234567890123{suffix}");
         connection
