@@ -5213,12 +5213,18 @@ mod tests {
                 "token_count": 8
             }]
         });
-        // Emit the SAME pretty-printed `{...,"lines":[...],"total_lines":N}`
+        // Emit the SAME multi-line `{...,"lines":[...],"total_lines":N}`
         // envelope that real `cass view --json` produces (the first stdout line
         // is just `{`). Emitting per-line JSONL here — which `cass` never does —
         // previously masked issue #11, where the streaming import parsed each
         // stdout line in isolation and choked on the bare `{`.
-        let mut lines = Vec::with_capacity(view_line_count as usize);
+        //
+        // Answer only the requested window, as `cass view -n <line> -C
+        // <context>` does: lines `line - context ..= line + context`, clamped
+        // to the session. The importer pages through a long session and refuses
+        // a page larger than `runtime.import_batch_size`, so a fake that
+        // returned every line whatever the window no longer stands in for cass.
+        let mut lines = String::new();
         for line_number in 1..=view_line_count {
             let content = json!({
                 "type": "user",
@@ -5227,23 +5233,45 @@ mod tests {
                     "content": format!("index me {line_number}"),
                 }
             });
-            lines.push(json!({
-                "line": line_number,
-                "content": content.to_string(),
-                "highlighted": line_number == 1,
-            }));
+            lines.push_str(
+                &json!({
+                    "line": line_number,
+                    "content": content.to_string(),
+                    "highlighted": line_number == 1,
+                })
+                .to_string(),
+            );
+            lines.push('\n');
         }
-        let view = serde_json::to_string_pretty(&json!({
-            "path": session_path.to_string_lossy(),
-            "target_line": 1,
-            "context": DEFAULT_VIEW_CONTEXT,
-            "lines": lines,
-            "total_lines": view_line_count,
-        }))
-        .map_err(|error| error.to_string())?;
+        let mut lines_path = path.as_os_str().to_owned();
+        lines_path.push(".view-lines.jsonl");
+        fs::write(&lines_path, lines).map_err(|error| error.to_string())?;
+        let session_path_json = serde_json::to_string(&session_path.to_string_lossy())
+            .map_err(|error| error.to_string())?;
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  sessions) cat <<'EE_CASS_SESSIONS'\n{}\nEE_CASS_SESSIONS\n;;\n  view) cat <<'EE_CASS_VIEW'\n{}\nEE_CASS_VIEW\n;;\n  *) printf 'unexpected cass command: %s\\n' \"$1\" >&2; exit 2;;\nesac\n",
-            sessions, view
+            r#"#!/bin/sh
+case "$1" in
+  sessions) cat <<'EE_CASS_SESSIONS'
+{sessions}
+EE_CASS_SESSIONS
+;;
+  view)
+    if [ "$2" != -n ] || [ "$4" != -C ]; then
+      printf 'unexpected cass view arguments: %s\n' "$*" >&2; exit 2
+    fi
+    first=$(($3 - $5)); if [ "$first" -lt 1 ]; then first=1; fi
+    last=$(($3 + $5)); if [ "$last" -gt {view_line_count} ]; then last={view_line_count}; fi
+    cat <<'EE_CASS_VIEW_HEAD'
+{{
+  "path": {session_path_json},
+EE_CASS_VIEW_HEAD
+    printf '  "target_line": %s,\n  "context": %s,\n  "lines": [\n' "$3" "$5"
+    sed -n "$first,$last"p "$0.view-lines.jsonl" | sed '$!s/$/,/'
+    printf '  ],\n  "total_lines": %s\n}}\n' {view_line_count}
+;;
+  *) printf 'unexpected cass command: %s\n' "$1" >&2; exit 2;;
+esac
+"#
         );
         fs::write(path, script).map_err(|error| error.to_string())?;
         let mut permissions = fs::metadata(path)
