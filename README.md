@@ -689,6 +689,7 @@ Current top-level groups:
 | `ee journal distill [--dry-run\|--apply] --json` | Turn repeated or surprising journal entries into reviewable curation candidates; dry-run is the safe default |
 | `ee journal list` / `ee journal show <entry-id>` | Inspect append-only journal entries, truncation/redaction state, and distillation bookkeeping |
 | `ee remember --batch --stdin --json` | Record a JSONL batch of curated memories with independent per-line results and quarantine reporting |
+| `ee remember "<text>" --use-daemon --idempotency-key <key> [--field name=value] --json` | Capture through the warm workspace daemon with durable retry identity and optional typed fields |
 | `ee remember "<text>" --defer-index --json` | Store a workspace memory and leave its index job queued for a daemon or explicit rebuild; also works with git capture and explicit database paths |
 | `ee remember "<text>" --reinforce --json` | Corroborate an existing near-duplicate memory through bounded reinforcement instead of creating a redundant row |
 | `ee decide record "<topic>" --chosen <x> --alternative <y> --rationale "<why>" [--revisit-by <RFC3339\|+ND>]` | Record a decision-kind memory with typed fields and fork protection |
@@ -2390,6 +2391,12 @@ Registry-backed kinds can also carry a typed sidecar with schema
 `Family:`, `Chosen:`, `Command:`, `Condition:`, or `Scope:` from the body.
 Explicit assignments override same-name extracted values. Bare prose stays
 bare; `ee` does not fabricate machine fields.
+
+Typed assignments also work with `ee remember --use-daemon --idempotency-key
+<key>`. Start the workspace daemon with `ee daemon start --workspace . --json`,
+then add those flags to a typed capture. The CLI checks daemon support before
+sending the write. Retry an interrupted request with the same key and fields;
+changing fields under a committed key produces an idempotency conflict.
 
 | Kind | Typed fields |
 |---|---|

@@ -5400,6 +5400,8 @@ struct DaemonWriteParams {
     #[serde(default)]
     idempotency_key: Option<String>,
     #[serde(default)]
+    typed_field_assignments: Vec<String>,
+    #[serde(default)]
     valid_from: Option<String>,
     #[serde(default)]
     valid_to: Option<String>,
@@ -5431,6 +5433,8 @@ impl DaemonWriteParams {
             "agent_name",
             "idempotencyKey",
             "idempotency_key",
+            "typedFieldAssignments",
+            "typed_field_assignments",
             "validFrom",
             "valid_from",
             "validTo",
@@ -5457,7 +5461,7 @@ impl DaemonWriteParams {
         };
         #[allow(clippy::cast_possible_truncation)]
         let confidence = confidence as f32;
-        Ok(Self {
+        let params = Self {
             workspace_path: required_path_any(
                 object,
                 &["workspacePath", "workspace_path", "workspace"],
@@ -5478,6 +5482,16 @@ impl DaemonWriteParams {
                 object,
                 &["idempotencyKey", "idempotency_key"],
             )?)?,
+            typed_field_assignments: match object
+                .get("typedFieldAssignments")
+                .or_else(|| object.get("typed_field_assignments"))
+            {
+                None => Vec::new(),
+                Some(value) => serde_json::from_value(value.clone()).map_err(|_| {
+                    "field `typedFieldAssignments` must be an array of field assignment strings"
+                        .to_owned()
+                })?,
+            },
             valid_from: optional_string_any(object, &["validFrom", "valid_from"])?,
             valid_to: optional_string_any(object, &["validTo", "valid_to"])?,
             dry_run: optional_bool_any(object, &["dryRun", "dry_run"])?.unwrap_or(false),
@@ -5487,7 +5501,19 @@ impl DaemonWriteParams {
                 &["proposeCandidates", "propose_candidates"],
             )?
             .unwrap_or(true),
-        })
+        };
+        params.validate_typed_fields_route()?;
+        Ok(params)
+    }
+
+    fn validate_typed_fields_route(&self) -> Result<(), String> {
+        if !self.typed_field_assignments.is_empty() && self.idempotency_key.is_none() {
+            return Err(
+                "typedFieldAssignments requires idempotencyKey so typed fields use the canonical receipt transaction"
+                    .to_owned(),
+            );
+        }
+        Ok(())
     }
 
     fn normalize_idempotency_key(key: Option<String>) -> Result<Option<String>, String> {
@@ -5564,6 +5590,7 @@ impl DaemonWriteParams {
         }
         params.agent_name = Self::normalize_agent_name(params.agent_name)?;
         params.idempotency_key = Self::normalize_idempotency_key(params.idempotency_key)?;
+        params.validate_typed_fields_route()?;
         Ok(params)
     }
 }
@@ -5873,11 +5900,25 @@ fn daemon_write_result_json(result: crate::core::write_owner::WriteResult) -> se
         }),
         WriteResult::MemoryCommitted { memory } => daemon_committed_memory_json(*memory),
         WriteResult::MemoryRemembered { memory } => daemon_remembered_memory_json(&memory, false),
-        WriteResult::Failed { error } => serde_json::json!({
-            "schema": "ee.daemon.write.v1",
-            "success": false,
-            "error": { "code": error.code(), "message": error.message() },
-        }),
+        WriteResult::Failed { error } => {
+            let mut result = serde_json::json!({
+                "schema": "ee.daemon.write.v1",
+                "success": false,
+                "error": { "code": error.code(), "message": error.message() },
+            });
+            if let crate::models::DomainError::UsageCodeWithDetails {
+                repair,
+                details_json,
+                ..
+            } = &error
+            {
+                result["error"]["repair"] = serde_json::json!(repair);
+                if let Ok(details) = serde_json::from_str::<serde_json::Value>(details_json) {
+                    result["error"]["details"] = details;
+                }
+            }
+            result
+        }
         WriteResult::Shutdown => serde_json::json!({
             "schema": "ee.daemon.write.v1",
             "success": false,
@@ -6208,6 +6249,7 @@ fn execute_keyed_daemon_remember(
                 idempotency_key: Some(idempotency_key),
                 ..RememberWriteControls::default()
             },
+            &params.typed_field_assignments,
             params.agent_name.as_deref(),
         )?;
         let memory_id = match &outcome {
@@ -8142,7 +8184,8 @@ fn daemon_capabilities_result(policy: &DaemonDispatchPolicy) -> serde_json::Valu
         "method_schemas": {
             "ee.daemon.write": {
                 "response": "ee.daemon.write.v1",
-                "idempotency": DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1
+                "idempotency": DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1,
+                "typed_fields": crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2
             },
             "ee.daemon.orient_hook": {
                 "request": DAEMON_ORIENT_HOOK_REQUEST_SCHEMA_V1,
@@ -14321,6 +14364,7 @@ mod tests {
                 workflow_id: (present & 4 != 0).then(|| "workflow-roundtrip".to_owned()),
                 agent_name: (present & 32 != 0).then(|| "caller-roundtrip".to_owned()),
                 idempotency_key: (present & 64 != 0).then(|| "retry-roundtrip".to_owned()),
+                typed_field_assignments: Vec::new(),
                 valid_from: (present & 8 != 0).then(|| "2020-01-01T00:00:00Z".to_owned()),
                 valid_to: (present & 16 != 0).then(|| "2120-01-01T00:00:00Z".to_owned()),
                 dry_run: false,
@@ -15655,6 +15699,7 @@ mod tests {
                     workflow_id: None,
                     agent_name: None,
                     idempotency_key: None,
+                    typed_field_assignments: Vec::new(),
                     valid_from: None,
                     valid_to: None,
                     dry_run: false,
@@ -15704,6 +15749,7 @@ mod tests {
                 workflow_id: None,
                 agent_name: None,
                 idempotency_key: None,
+                typed_field_assignments: Vec::new(),
                 valid_from: None,
                 valid_to: None,
                 dry_run: false,
@@ -15765,6 +15811,7 @@ mod tests {
                     workflow_id: None,
                     agent_name: agent_name.map(str::to_owned),
                     idempotency_key: None,
+                    typed_field_assignments: Vec::new(),
                     valid_from: None,
                     valid_to: None,
                     dry_run: false,
@@ -15941,6 +15988,156 @@ mod tests {
         ] {
             value["idempotencyKey"] = serde_json::json!(invalid);
             assert!(DaemonWriteParams::from_value(&value).is_err());
+        }
+    }
+
+    #[test]
+    fn daemon_typed_fields_require_key_and_strict_assignment_arrays() {
+        let base = serde_json::json!({
+            "workspacePath": "/tmp/daemon-typed-fields",
+            "content": "Record the chosen verification route.",
+            "kind": "decision",
+            "idempotencyKey": "typed-retry",
+        });
+        let assignments = vec!["chosen=remote verification".to_owned()];
+        for field in ["typedFieldAssignments", "typed_field_assignments"] {
+            let mut value = base.clone();
+            value[field] = serde_json::json!(assignments);
+            let params = DaemonWriteParams::from_value(&value).expect("typed RPC request");
+            assert_eq!(params.typed_field_assignments, assignments);
+            assert_eq!(
+                DaemonWriteParams::from_payload(&params.to_payload()).expect("typed actor request"),
+                params
+            );
+            value["idempotencyKey"] = serde_json::Value::Null;
+            assert!(DaemonWriteParams::from_value(&value).is_err());
+            let mut payload = params.to_payload();
+            payload["idempotency_key"] = serde_json::Value::Null;
+            assert!(DaemonWriteParams::from_payload(&payload).is_err());
+        }
+        for malformed in [
+            serde_json::Value::Null,
+            serde_json::json!({"chosen": "remote verification"}),
+            serde_json::json!("chosen=remote verification"),
+            serde_json::json!(["chosen=remote verification", 42]),
+        ] {
+            let mut value = base.clone();
+            value["typedFieldAssignments"] = malformed.clone();
+            assert!(DaemonWriteParams::from_value(&value).is_err());
+            let mut payload = DaemonWriteParams::from_value(&base)
+                .expect("base request")
+                .to_payload();
+            payload["typed_field_assignments"] = malformed;
+            assert!(DaemonWriteParams::from_payload(&payload).is_err());
+        }
+        let capabilities = daemon_capabilities_result(&DaemonDispatchPolicy::default());
+        assert_eq!(
+            capabilities["method_schemas"][METHOD_WRITE]["typed_fields"],
+            crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2
+        );
+    }
+
+    #[test]
+    fn daemon_keyed_typed_fields_survive_preview_commit_and_replay() {
+        let fixture = DaemonRememberReportFixture::new();
+        let mut params = fixture.params("Quasar releases use signed artifact checksums.");
+        params.kind = "decision".to_owned();
+        params.agent_name = Some("structured-memory-caller".to_owned());
+        params.idempotency_key = Some("typed-daemon-retry".to_owned());
+        params.typed_field_assignments = vec![
+            "chosen=signed artifact checksums".to_owned(),
+            "options=unverified artifacts".to_owned(),
+            "options=signed artifact checksums".to_owned(),
+            "rationale=verify before publication".to_owned(),
+        ];
+        params.dry_run = true;
+        let preview = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        assert_eq!(preview["success"], true);
+        assert_eq!(preview["dryRun"], true);
+        assert_eq!(
+            preview["remember"]["data"]["typedFields"]["chosen"],
+            "signed artifact checksums"
+        );
+        fixture.assert_no_source_write();
+
+        params.dry_run = false;
+        let created = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        fixture.assert_committed(&created, &params.content);
+        assert_eq!(created["indexStatus"], "indexed");
+        assert_eq!(
+            created["remember"]["data"]["typedFields"],
+            preview["remember"]["data"]["typedFields"]
+        );
+        assert_eq!(
+            created["remember"]["data"]["producer"]["identity"]["agentName"],
+            "structured-memory-caller"
+        );
+        let memory_id = created["entityId"].as_str().expect("created identity");
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("typed readback");
+        let stored = connection
+            .get_memory_typed_fields_json(memory_id)
+            .expect("read typed sidecar")
+            .expect("typed sidecar persisted");
+        let stored: serde_json::Value = serde_json::from_str(&stored).expect("typed JSON");
+        assert_eq!(
+            stored["schema"],
+            crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2
+        );
+        assert_eq!(stored["fields"], created["remember"]["data"]["typedFields"]);
+        let before = connection
+            .logical_table_digests()
+            .expect("committed source");
+        let replay = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        assert_eq!(replay["success"], true);
+        assert_eq!(replay["outcome"], "already_recorded");
+        assert_eq!(replay["entityId"], memory_id);
+        assert_eq!(replay["indexStatus"], "indexed");
+        assert_eq!(
+            connection.logical_table_digests().expect("replay source"),
+            before
+        );
+
+        params.typed_field_assignments[0] = "chosen=unverified artifacts".to_owned();
+        let conflict = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+        assert_eq!(conflict["success"], false);
+        assert_eq!(
+            conflict["error"]["code"],
+            crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE
+        );
+        assert_eq!(
+            connection.logical_table_digests().expect("conflict source"),
+            before
+        );
+    }
+
+    #[test]
+    fn daemon_keyed_typed_fields_reject_invalid_metadata_without_a_source_write() {
+        let fixture = DaemonRememberReportFixture::new();
+        let mut params = fixture.params("Invalid typed metadata must not leave a memory behind.");
+        params.kind = "decision".to_owned();
+        params.idempotency_key = Some("invalid-typed-fields".to_owned());
+        for (assignment, code) in [
+            (
+                "unknown_field=value",
+                crate::core::memory::TYPED_FIELD_UNKNOWN_CODE,
+            ),
+            (
+                "not-an-assignment",
+                crate::core::memory::TYPED_FIELD_INVALID_CODE,
+            ),
+        ] {
+            params.typed_field_assignments = vec![assignment.to_owned()];
+            let rejected = daemon_write_result_json(execute_keyed_daemon_remember(&params));
+            assert_eq!(rejected["success"], false);
+            assert_eq!(rejected["error"]["code"], code);
+            assert_eq!(
+                rejected["error"]["details"]["schema"],
+                crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2
+            );
+            assert!(rejected["error"]["details"]["validFields"].is_array());
+            assert!(rejected["error"]["repair"].is_string());
+            fixture.assert_no_source_write();
         }
     }
 
@@ -16415,6 +16612,7 @@ mod tests {
                 workflow_id: None,
                 agent_name: None,
                 idempotency_key: None,
+                typed_field_assignments: Vec::new(),
                 valid_from: None,
                 valid_to: None,
                 dry_run: false,

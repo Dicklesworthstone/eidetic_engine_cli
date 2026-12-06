@@ -62052,7 +62052,6 @@ fn validate_remember_daemon_args(args: &RememberArgs) -> Result<&str, DomainErro
         (args.batch, "--batch"),
         (args.stdin, "--stdin"),
         (args.reinforce, "--reinforce"),
-        (!args.typed_field_assignments.is_empty(), "--field"),
         (!args.sentinels.is_empty(), "--sentinel"),
         (!args.revive_when.is_empty(), "--revive-when"),
         (
@@ -62156,6 +62155,7 @@ fn handle_remember_via_daemon<W: Write, E: Write>(
 fn validate_remember_daemon_capabilities(
     capabilities: &serde_json::Value,
     workspace: &Path,
+    require_typed_fields: bool,
 ) -> Result<(), String> {
     use crate::daemon::server::{DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1, METHOD_WRITE};
     let advertises = |field: &str, value: &str| {
@@ -62172,6 +62172,12 @@ fn validate_remember_daemon_capabilities(
             != Some(DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1)
     {
         return Err("endpoint does not advertise durable keyed remember writes".to_owned());
+    }
+    if require_typed_fields
+        && capabilities["method_schemas"][METHOD_WRITE]["typed_fields"].as_str()
+            != Some(crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2)
+    {
+        return Err("endpoint does not advertise typed-field remember writes".to_owned());
     }
     if !capabilities["workspace_path"]
         .as_str()
@@ -62216,9 +62222,10 @@ fn remember_via_daemon_before(
     validate_remember_daemon_capabilities(
         &capabilities.result.unwrap_or(serde_json::Value::Null),
         workspace,
+        !args.typed_field_assignments.is_empty(),
     )
     .map_err(remember_daemon_unavailable)?;
-    let params = serde_json::json!({
+    let mut params = serde_json::json!({
         "workspacePath": workspace,
         "content": args.content,
         "level": args.level,
@@ -62235,6 +62242,9 @@ fn remember_via_daemon_before(
         "proposeCandidates": !args.no_propose_candidates,
         "idempotencyKey": key,
     });
+    if !args.typed_field_assignments.is_empty() {
+        params["typedFieldAssignments"] = serde_json::json!(args.typed_field_assignments);
+    }
     let mut request = DaemonRequest::new(
         format!("remember-{request_id}"),
         agent_id,
@@ -62289,6 +62299,22 @@ fn remember_daemon_write_error(error: &serde_json::Value) -> DomainError {
             message,
             repair: Some("Replay the original request for this key; use a new key only for an intentional separate write.".to_owned()),
             details_json: "{}".to_owned(),
+        },
+        crate::core::memory::TYPED_FIELD_UNKNOWN_CODE
+        | crate::core::memory::TYPED_FIELD_INVALID_CODE => DomainError::UsageCodeWithDetails {
+            code: if code == crate::core::memory::TYPED_FIELD_UNKNOWN_CODE {
+                crate::core::memory::TYPED_FIELD_UNKNOWN_CODE
+            } else {
+                crate::core::memory::TYPED_FIELD_INVALID_CODE
+            },
+            message,
+            repair: error["repair"].as_str().map(str::to_owned),
+            details_json: error
+                .get("details")
+                .filter(|details| details.is_object())
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}))
+                .to_string(),
         },
         "usage" => DomainError::Usage { message, repair },
         "configuration" => DomainError::Configuration { message, repair },
@@ -104300,7 +104326,7 @@ demos:
         let Some(Command::Remember(ref base)) = cli.command else {
             return Err("expected Remember command".to_owned());
         };
-        let cases: [(&str, fn(&mut super::RememberArgs)); 20] = [
+        let cases: [(&str, fn(&mut super::RememberArgs)); 19] = [
             ("--database", |args| {
                 args.database = Some(PathBuf::from("other.db"))
             }),
@@ -104308,10 +104334,6 @@ demos:
             ("--batch", |args| args.batch = true),
             ("--stdin", |args| args.stdin = true),
             ("--reinforce", |args| args.reinforce = true),
-            ("--field", |args| {
-                args.typed_field_assignments
-                    .push("category=release".to_owned())
-            }),
             ("--sentinel", |args| {
                 args.sentinels.push("path_exists:src/lib.rs".to_owned())
             }),
@@ -104378,7 +104400,8 @@ demos:
             "authorization": {"ee.daemon.write": "same_uid_workspace"},
             "method_schemas": {
                 "ee.daemon.write": {
-                    "idempotency": crate::daemon::server::DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1
+                    "idempotency": crate::daemon::server::DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1,
+                    "typed_fields": crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2
                 }
             },
         })
@@ -104739,7 +104762,7 @@ demos:
     #[test]
     fn remember_daemon_negotiates_retry_contract_and_workspace_before_writing() -> TestResult {
         use crate::daemon::protocol::DaemonResponse;
-        for foreign_workspace in [false, true] {
+        for refusal in ["workspace", "idempotency", "typed_fields"] {
             let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
             let workspace = directory
                 .path()
@@ -104749,11 +104772,14 @@ demos:
             let listener = std::os::unix::net::UnixListener::bind(&socket)
                 .map_err(|error| error.to_string())?;
             let mut capabilities = daemon_remember_capabilities_fixture(&workspace);
-            if foreign_workspace {
-                capabilities["workspace_path"] = serde_json::json!(workspace.join("foreign"));
-            } else {
-                capabilities["method_schemas"]["ee.daemon.write"]["idempotency"] =
-                    serde_json::Value::Null;
+            match refusal {
+                "workspace" => {
+                    capabilities["workspace_path"] = serde_json::json!(workspace.join("foreign"));
+                }
+                field => {
+                    capabilities["method_schemas"]["ee.daemon.write"][field] =
+                        serde_json::Value::Null;
+                }
             }
             let peer = spawn_daemon_remember_test_peer(listener, 1, move |request| {
                 Ok(Some(DaemonResponse::ok(
@@ -104763,7 +104789,14 @@ demos:
                     capabilities.clone(),
                 )))
             })?;
-            let cli = daemon_remember_test_cli(&workspace, &socket, "Never send this write")?;
+            let mut cli = daemon_remember_test_cli(&workspace, &socket, "Never send this write")?;
+            if refusal == "typed_fields" {
+                let Some(Command::Remember(ref mut args)) = cli.command else {
+                    return Err("expected Remember command".to_owned());
+                };
+                args.kind = "decision".to_owned();
+                args.typed_field_assignments = vec!["chosen=signed artifacts".to_owned()];
+            }
             let outcome = run_daemon_remember_test_cli(&cli);
             let requests = peer
                 .join()
@@ -104795,8 +104828,7 @@ demos:
 
     #[cfg(all(unix, feature = "lexical-bm25"))]
     #[test]
-    fn remember_daemon_lost_ack_retries_original_identity_and_preserves_search_visibility()
-    -> TestResult {
+    fn remember_daemon_lost_ack_preserves_typed_fields_and_read_only_visibility() -> TestResult {
         use crate::daemon::protocol::DaemonResponse;
         use crate::daemon::server::{METHOD_CAPABILITIES, METHOD_WRITE};
         use crate::db::{CreateWorkspaceInput, DbConnection};
@@ -104828,7 +104860,7 @@ demos:
             std::os::unix::net::UnixListener::bind(&socket).map_err(|error| error.to_string())?;
         let capabilities = daemon_remember_capabilities_fixture(&workspace);
         let mut writes = 0;
-        let peer = spawn_daemon_remember_test_peer(listener, 6, move |request| {
+        let peer = spawn_daemon_remember_test_peer(listener, 10, move |request| {
             if request.method == METHOD_CAPABILITIES {
                 return Ok(Some(DaemonResponse::ok(
                     request.request_id.clone(),
@@ -104860,7 +104892,17 @@ demos:
         })?;
 
         let content = "Quasar release verification requires signed artifact checksums.";
-        let cli = daemon_remember_test_cli(&workspace, &socket, content)?;
+        let mut cli = daemon_remember_test_cli(&workspace, &socket, content)?;
+        let Some(Command::Remember(ref mut args)) = cli.command else {
+            return Err("expected Remember command".to_owned());
+        };
+        args.kind = "decision".to_owned();
+        args.typed_field_assignments = vec![
+            "chosen=signed artifact checksums".to_owned(),
+            "options=unverified artifacts".to_owned(),
+            "options=signed artifact checksums".to_owned(),
+            "rationale=verify before publication".to_owned(),
+        ];
         let outcome = (|| -> TestResult {
             let (first_exit, first) = run_daemon_remember_test_cli(&cli)?;
             ensure_equal(
@@ -104927,6 +104969,49 @@ demos:
                 &serde_json::json!(crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE),
                 "core replay conflict identity survives CLI transport",
             )?;
+            let mut changed_fields = cli.clone();
+            let Some(Command::Remember(ref mut args)) = changed_fields.command else {
+                return Err("expected Remember command".to_owned());
+            };
+            args.typed_field_assignments[0] = "chosen=unverified artifacts".to_owned();
+            let (field_conflict_exit, field_conflict) =
+                run_daemon_remember_test_cli(&changed_fields)?;
+            ensure_equal(
+                &field_conflict_exit,
+                &ProcessExitCode::Usage,
+                "same content with different fields conflicts",
+            )?;
+            ensure_equal(
+                &field_conflict["error"]["code"],
+                &serde_json::json!(crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE),
+                "typed fields participate in the durable request digest",
+            )?;
+            let mut invalid_fields = cli.clone();
+            let Some(Command::Remember(ref mut args)) = invalid_fields.command else {
+                return Err("expected Remember command".to_owned());
+            };
+            args.idempotency_key = Some("capture-invalid".to_owned());
+            args.typed_field_assignments = vec!["unknown_field=value".to_owned()];
+            let (invalid_exit, invalid) = run_daemon_remember_test_cli(&invalid_fields)?;
+            ensure_equal(
+                &invalid_exit,
+                &ProcessExitCode::Usage,
+                "invalid typed metadata is a correctable usage error",
+            )?;
+            ensure_equal(
+                &invalid["error"]["code"],
+                &serde_json::json!(crate::core::memory::TYPED_FIELD_UNKNOWN_CODE),
+                "typed validation identity survives CLI transport",
+            )?;
+            ensure_equal(
+                &invalid["error"]["details"]["schema"],
+                &serde_json::json!(crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2),
+                "typed validation details survive CLI transport",
+            )?;
+            ensure(
+                invalid["error"]["repair"].as_str().is_some(),
+                "typed validation includes a repair hint",
+            )?;
             let connection =
                 DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
             ensure_equal(
@@ -104934,7 +105019,7 @@ demos:
                     .count_table_rows("memories")
                     .map_err(|error| error.to_string())?,
                 &1,
-                "retry and conflict never duplicate the source",
+                "retry, conflicts, and invalid metadata never duplicate the source",
             )?;
             let memory = connection
                 .get_memory(memory_id)
@@ -104945,9 +105030,64 @@ demos:
                 &content,
                 "original content is unchanged",
             )?;
+            let stored_fields = connection
+                .get_memory_typed_fields_json(memory_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("typed sidecar remains committed")?;
+            let stored_fields: serde_json::Value =
+                serde_json::from_str(&stored_fields).map_err(|error| error.to_string())?;
+            ensure_equal(
+                &stored_fields["fields"]["chosen"],
+                &serde_json::json!("signed artifact checksums"),
+                "retries and conflicts preserve the original typed value",
+            )?;
+            ensure_equal(
+                &stored_fields["fields"],
+                &serde_json::json!({
+                    "chosen": "signed artifact checksums",
+                    "options": ["unverified artifacts", "signed artifact checksums"],
+                    "rationale": "verify before publication",
+                }),
+                "retry preserves every committed typed field",
+            )?;
             drop(connection);
 
             let workspace_arg = workspace.to_string_lossy();
+            // A normal search may reconcile indexes. Prove the acknowledged
+            // write is visible to a read-only consumer before search can do so.
+            let (pack_exit, pack_json, pack_stderr) = invoke(&[
+                "ee",
+                "--workspace",
+                workspace_arg.as_ref(),
+                "--json",
+                "pack",
+                "quasar release checksums",
+                "--read-only",
+                "--source-mode",
+                "lexical-only",
+                "--no-global",
+                "--max-tokens",
+                "800",
+                "--no-lod",
+            ]);
+            ensure_equal(
+                &pack_exit,
+                &ProcessExitCode::Success,
+                "immediate read-only pack succeeds",
+            )?;
+            ensure(pack_stderr.is_empty(), "read-only pack JSON stderr")?;
+            let pack: serde_json::Value =
+                serde_json::from_str(&pack_json).map_err(|error| error.to_string())?;
+            ensure(
+                pack["data"]["pack"]["items"]
+                    .as_array()
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["memoryId"].as_str() == Some(memory_id))
+                    }),
+                "the acknowledged typed memory is immediately visible to read-only pack",
+            )?;
             let (search_exit, search_json, search_stderr) = invoke(&[
                 "ee",
                 "--workspace",
@@ -104988,16 +105128,23 @@ demos:
                 .iter()
                 .filter(|request| request.method == METHOD_WRITE)
                 .count(),
-            &3,
+            &5,
             "one wire write per invocation; no invisible fallback or transport retry",
         )?;
-        for request in requests
+        for (request, key) in requests
             .iter()
             .filter(|request| request.method == METHOD_WRITE)
+            .zip([
+                "capture-7",
+                "capture-7",
+                "capture-7",
+                "capture-7",
+                "capture-invalid",
+            ])
         {
             ensure_equal(
                 &request.params["idempotencyKey"],
-                &serde_json::json!("capture-7"),
+                &serde_json::json!(key),
                 "all retries preserve the explicit key",
             )?;
             ensure_equal(

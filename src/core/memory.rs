@@ -9729,17 +9729,19 @@ pub fn remember_memory_with_controls(
 /// Controlled remember for an explicitly attributed caller, such as a daemon
 /// client. An absent caller stays anonymous rather than inheriting the daemon
 /// process's environment. Durable idempotency and replay publication are the
-/// same as for a local controlled write.
+/// same as for a local controlled write, including canonical typed-field
+/// validation and its contribution to the durable retry identity.
 #[cfg(any(unix, test))]
 pub(crate) fn remember_memory_with_controls_for_agent(
     options: &RememberMemoryOptions<'_>,
     controls: &RememberWriteControls<'_>,
+    typed_field_assignments: &[String],
     agent_name: Option<&str>,
 ) -> Result<RememberOutcome, DomainError> {
     let outcome = remember_memory_with_creation_companions_and_batch_session(
         options,
         controls,
-        &[],
+        typed_field_assignments,
         None,
         RememberCreationCompanions::default(),
         None,
@@ -26517,7 +26519,7 @@ mod tests {
         };
         let options = upgrade_remember_options(workspace, content, 0.8, None, false);
         upgrade_created_report(
-            remember_memory_with_controls_for_agent(&options, &controls, agent)
+            remember_memory_with_controls_for_agent(&options, &controls, &[], agent)
                 .map_err(|error| error.message())?,
             "write-immune burst",
         )
@@ -26659,7 +26661,7 @@ mod tests {
             ..RememberWriteControls::default()
         };
         for _ in 1..minimum {
-            let outcome = remember_memory_with_controls_for_agent(&cited, &controls, None)
+            let outcome = remember_memory_with_controls_for_agent(&cited, &controls, &[], None)
                 .map_err(|error| error.message())?;
             let report = upgrade_created_report(outcome, "anonymous cited write")?;
             assert!(report.write_immune_hold.is_none());
@@ -27112,7 +27114,7 @@ mod tests {
             };
             let options = upgrade_remember_options(temp.path(), content, 0.8, None, false);
             let created = upgrade_created_report(
-                remember_memory_with_controls_for_agent(&options, &controls, caller)
+                remember_memory_with_controls_for_agent(&options, &controls, &[], caller)
                     .map_err(|error| error.message())?,
                 "explicit caller",
             )?;
@@ -27141,6 +27143,7 @@ mod tests {
             let replay = remember_memory_with_controls_for_agent(
                 &options,
                 &controls,
+                &[],
                 Some("different-retry-caller"),
             )
             .map_err(|error| error.message())?;
@@ -27161,6 +27164,7 @@ mod tests {
                     ..options
                 },
                 &controls,
+                &[],
                 None,
             )
             .map_err(|error| error.message())?;
@@ -27202,6 +27206,7 @@ mod tests {
                 idempotency_key: Some("no-preview-migration"),
                 ..RememberWriteControls::default()
             },
+            &[],
             Some("preview-caller"),
         );
         assert!(
