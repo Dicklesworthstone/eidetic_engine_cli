@@ -30378,12 +30378,40 @@ fn append_list(out: &mut String, indent: &str, label: &str, values: &[String], e
     }
 }
 
+/// The store a CLI command addresses, honoring `[storage].database_path`.
+///
+/// That override is read from `.ee/config.toml`, and the read refuses a
+/// symlinked `.ee` with a generic config error. With no `--database`, the
+/// default store sits under that same `.ee`, so a symlink on the way to it is
+/// reported as the storage refusal these commands gave before the override
+/// existed (`storage`, exit 3). Both outcomes refuse; only the cause differs.
 fn resolve_cli_database_path(
     workspace_path: &Path,
     explicit: Option<&Path>,
 ) -> Result<PathBuf, DomainError> {
-    crate::core::config_surface::resolve_workspace_database_path(workspace_path, explicit)
-        .map_err(config_surface_error_to_domain)
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, explicit).map_err(
+        |error| {
+            let default_path = workspace_path.join(".ee").join("ee.db");
+            if explicit.is_none()
+                && let Ok(Some(link)) =
+                    crate::core::path_safety::first_existing_symlink_component(&default_path)
+            {
+                return DomainError::Storage {
+                    message: format!(
+                        "Refusing to open database path '{}': path traverses symbolic link '{}'.",
+                        default_path.display(),
+                        link.display()
+                    ),
+                    repair: Some(
+                        "Pass the real workspace directory with --workspace; ee does not \
+                         follow a symlinked `.ee` or database path."
+                            .to_owned(),
+                    ),
+                };
+            }
+            config_surface_error_to_domain(error)
+        },
+    )
 }
 
 fn resolve_cli_index_dir(

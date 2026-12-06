@@ -570,8 +570,16 @@ pub fn init_workspace(options: &InitOptions) -> InitReport {
     // Honor explicit storage overrides (`EE_DATABASE_PATH`, `EE_INDEX_DIR`,
     // `[storage].database_path`, `[storage].index_dir`) while failing closed on
     // boundary escapes or invalid config.
+    //
+    // The project layer is `.ee/config.toml`, and that read refuses a
+    // symlinked `.ee` with a generic config error. When `.ee` itself fails the
+    // init safety check, keep the default paths and let every mode below
+    // report that refusal (`symlink_refused`, and a repair plan that still
+    // lists it). Init fails closed either way; only the reported cause differs.
+    let ee_dir_is_unsafe = init_path_safety_issue(&ee_dir, options.allow_symlink).is_some();
     match crate::core::config_surface::resolve_workspace_database_path(&workspace, None) {
         Ok(resolved) => database_path = resolved,
+        Err(_) if ee_dir_is_unsafe => {}
         Err(error) => {
             record_failed_init_action(
                 &mut actions,
@@ -600,6 +608,7 @@ pub fn init_workspace(options: &InitOptions) -> InitReport {
         None,
     ) {
         Ok(resolved) => index_dir = resolved,
+        Err(_) if ee_dir_is_unsafe => {}
         Err(error) => {
             record_failed_init_action(
                 &mut actions,

@@ -71,7 +71,6 @@ fn db_error_to_domain(error: DbError, context: &str, repair: Option<String>) -> 
 
 pub use crate::models::{MODEL_LIST_SCHEMA_V1, MODEL_STATUS_SCHEMA_V2};
 
-#[cfg(test)]
 const DEFAULT_DB_FILE: &str = "ee.db";
 const RERANK_MODEL_MANIFEST_JSON: &str = include_str!("../data/rerank_model_manifest.json");
 const DEFAULT_RERANK_MODEL_ALIAS: &str = "rerank-default";
@@ -2554,21 +2553,41 @@ fn resolve_workspace_path(path: &Path) -> Result<PathBuf, DomainError> {
     }
 }
 
+/// The database the model commands read, honoring `[storage].database_path`.
+///
+/// That override is read from `.ee/config.toml`, and the read refuses a
+/// symlinked `.ee` with a generic config error. With no database named, the
+/// default store sits under that same `.ee`, so report the store's own symlink
+/// refusal first, as these commands did before the override existed. Both
+/// outcomes are refusals; only the reported cause and repair differ.
+fn resolve_model_database_path(
+    workspace_path: &Path,
+    database_path: Option<&Path>,
+) -> Result<PathBuf, DomainError> {
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, database_path)
+        .map_err(|error| {
+            if database_path.is_none()
+                && let Err(symlink_error) = ensure_no_model_database_symlink_components(
+                    &workspace_path.join(".ee").join(DEFAULT_DB_FILE),
+                )
+            {
+                return symlink_error;
+            }
+            DomainError::Configuration {
+                message: format!("Failed to resolve storage.database_path: {error}"),
+                repair: Some(
+                    "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                        .to_owned(),
+                ),
+            }
+        })
+}
+
 fn resolved_database_path(
     workspace_path: &Path,
     database_path: Option<&Path>,
 ) -> Result<PathBuf, DomainError> {
-    let path = crate::core::config_surface::resolve_workspace_database_path(
-        workspace_path,
-        database_path,
-    )
-    .map_err(|error| DomainError::Configuration {
-        message: format!("Failed to resolve storage.database_path: {error}"),
-        repair: Some(
-            "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
-                .to_owned(),
-        ),
-    })?;
+    let path = resolve_model_database_path(workspace_path, database_path)?;
 
     ensure_no_model_database_symlink_components(&path)?;
     match fs::symlink_metadata(&path) {
@@ -2741,17 +2760,7 @@ fn build_model_lifecycle_report_for_workspace_with_selection(
 ) -> Result<ModelLifecycleReport, DomainError> {
     let workspace_path = resolve_workspace_path(workspace_path)?;
     let database_path = if connection.is_some() {
-        let path = crate::core::config_surface::resolve_workspace_database_path(
-            &workspace_path,
-            database_path,
-        )
-        .map_err(|error| DomainError::Configuration {
-            message: format!("Failed to resolve storage.database_path: {error}"),
-            repair: Some(
-                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
-                    .to_owned(),
-            ),
-        })?;
+        let path = resolve_model_database_path(&workspace_path, database_path)?;
         ensure_no_model_database_symlink_components(&path)?;
         path
     } else {

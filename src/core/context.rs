@@ -2993,12 +2993,17 @@ async fn run_context_pack_attempt(
         ));
     }
 
+    // Storage overrides come from the merged config, so a failure here is a
+    // configuration error like every other `resolved_*` read in this path, not
+    // a usage error: same `configuration` code, exit code and repair.
     let database_path = crate::core::config_surface::resolve_workspace_database_path(
         &options.workspace_path,
         options.database_path.as_deref(),
     )
     .map_err(|error| {
-        ContextPackError::Pack(format!("Failed to resolve storage.database_path: {error}"))
+        ContextPackError::Search(SearchError::Configuration(format!(
+            "Failed to resolve storage.database_path: {error}"
+        )))
     })?;
     if !database_path.exists() {
         return Err(ContextPackError::WorkspaceStoreMissing(database_path));
@@ -3018,7 +3023,9 @@ async fn run_context_pack_attempt(
         options.index_dir.as_deref(),
     )
     .map_err(|error| {
-        ContextPackError::Pack(format!("Failed to resolve storage.index_dir: {error}"))
+        ContextPackError::Search(SearchError::Configuration(format!(
+            "Failed to resolve storage.index_dir: {error}"
+        )))
     })?;
     let search_options = SearchOptions {
         workspace_path: options.workspace_path.clone(),
