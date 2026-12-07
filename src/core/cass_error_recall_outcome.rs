@@ -76,10 +76,20 @@ fn text_failed(text: &str) -> bool {
                 || line.starts_with("error[")
                 || line.starts_with("test result: failed")
                 || line.contains("panicked at")
-                || (line.starts_with("test ") && line.ends_with("failed"))
+                // A per-test row (`test name ... FAILED`). A summary such as
+                // `test result: ok. 3 passed; 0 failed` also ends in "failed"
+                // once lowercased, so summaries are graded by their counters.
+                || (line.starts_with("test ")
+                    && !line.starts_with("test result:")
+                    && line.ends_with("failed"))
                 || (line.starts_with("test result:")
                     && line.split(';').any(|counter| {
-                        let Some(count) = counter.trim().strip_suffix(" failed") else {
+                        let counter = counter.trim();
+                        if counter == "failed" {
+                            // A failed counter without a count is not a zero.
+                            return true;
+                        }
+                        let Some(count) = counter.strip_suffix(" failed") else {
                             return false;
                         };
                         count.is_empty() || count.bytes().any(|byte| byte != b'0')
@@ -712,6 +722,25 @@ mod tests {
             exit_code: Some(0),
             ..output("test result: ok. 21 passed; 0 failed")
         }));
+    }
+
+    #[test]
+    fn libtest_summaries_are_graded_by_counters_not_by_the_per_test_row_rule() {
+        for clean in [
+            "test result: ok. 3 passed; 0 failed",
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+            "running 1 test\ntest store::round_trip ... ok\ntest result: ok. 1 passed; 0 failed",
+        ] {
+            assert!(!text_failed(clean), "{clean}");
+        }
+        for failing in [
+            "test store::round_trip ... FAILED",
+            "test result: ok. 21 passed; 2 failed",
+            "test result: ok. 21 passed; failed",
+            "test result: ok. 21 passed;  FAILED ",
+        ] {
+            assert!(text_failed(failing), "{failing}");
+        }
     }
 
     #[test]
