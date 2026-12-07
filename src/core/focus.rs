@@ -1363,17 +1363,29 @@ fn memory_lookup_if_database_exists(
     workspace_path: &Path,
     memory_ids: &[MemoryId],
 ) -> Option<BTreeMap<String, FocusMemoryAvailability>> {
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path =
+        super::config_surface::resolve_workspace_database_path(workspace_path, None).ok()?;
     ensure_no_symlink_components(&database_path, "read").ok()?;
     if fs::symlink_metadata(&database_path).is_err() {
         return None;
     }
-    let Ok(connection) = DbConnection::open_file(database_path) else {
-        return None;
-    };
+    let connection = DbConnection::open_file_read_only(&database_path).ok()?;
+    connection.begin_read_snapshot().ok()?;
+    let canonical = crate::config::workspace::canonical_workspace_root_or_lexical(workspace_path);
+    let workspace = super::workspace::select_existing_workspace_row(
+        &connection,
+        &super::workspace::stable_workspace_id(&canonical),
+        &[workspace_path, &canonical],
+    )
+    .ok()?;
     let mut lookup = BTreeMap::new();
     for memory_id in memory_ids {
-        if let Ok(Some(memory)) = connection.get_memory(&memory_id.to_string()) {
+        if let Some(memory) = connection.get_memory(&memory_id.to_string()).ok()? {
+            // A configured database can serve several workspaces. A matching
+            // ID alone does not authorize another workspace's focus entry.
+            if workspace.as_ref().map(|row| row.id.as_str()) != Some(memory.workspace_id.as_str()) {
+                continue;
+            }
             let availability = if memory.tombstoned_at.is_some() {
                 FocusMemoryAvailability::Tombstoned
             } else {
@@ -1382,6 +1394,7 @@ fn memory_lookup_if_database_exists(
             lookup.insert(memory_id.to_string(), availability);
         }
     }
+    connection.commit_read_snapshot().ok()?;
     Some(lookup)
 }
 

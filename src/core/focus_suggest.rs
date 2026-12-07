@@ -95,7 +95,12 @@ pub struct FocusSuggestReport {
 /// task frame, etc.).
 pub fn suggest_focus(options: &FocusSuggestOptions) -> Result<FocusSuggestReport, DomainError> {
     let mut degraded: Vec<FocusSuggestDegradation> = Vec::new();
-    let database_path = options.workspace_path.join(".ee").join("ee.db");
+    let database_path =
+        super::config_surface::resolve_workspace_database_path(&options.workspace_path, None)
+            .map_err(|error| DomainError::Configuration {
+                message: format!("Could not resolve the focus database: {error}"),
+                repair: Some("ee config show --json".to_owned()),
+            })?;
 
     if !database_path.exists() {
         degraded.push(FocusSuggestDegradation {
