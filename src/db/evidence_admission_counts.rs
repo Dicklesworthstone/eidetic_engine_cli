@@ -941,10 +941,18 @@ mod tests {
             let id =
                 crate::models::EvidenceId::from_uuid(uuid::Uuid::from_u128(u128::from(sequence)))
                     .to_string();
-            db.execute_for(
-                DbOperation::Execute,
-                "UPDATE evidence_spans SET rowid = ?1 WHERE id = ?2",
-                &[Value::BigInt(rowid), Value::Text(id)],
+            let rowid = if rowid == i64::MIN {
+                "(-9223372036854775807 - 1)".to_owned()
+            } else {
+                rowid.to_string()
+            };
+            // FrankenSQLite cannot move a rowid while the table has UPDATE
+            // triggers. The count sidecar those triggers maintain is rebuilt
+            // from scratch below, so lifting them for the move is invisible.
+            crate::testing::execute_past_update_triggers(
+                &db,
+                "evidence_spans",
+                &format!("UPDATE evidence_spans SET rowid = {rowid} WHERE id = '{id}'"),
             )?;
         }
         assert_eq!(

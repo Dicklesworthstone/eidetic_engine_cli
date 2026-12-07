@@ -886,6 +886,132 @@ pub fn short_socket_tempdir() -> std::io::Result<tempfile::TempDir> {
 }
 
 // ============================================================================
+// Out-of-band storage tampering
+// ============================================================================
+
+/// Run one raw statement past one schema trigger, then reinstall that trigger.
+///
+/// Integrity triggers refuse the rows that tamper-detection tests need to
+/// stage, such as an evidence span rebound to another workspace. Such rows
+/// can still reach a store out of band (a raw file edit, an older writer, a
+/// restored archive), and the reader-side checks under test exist for them.
+/// This drops `trigger`, runs `sql`, and re-executes the trigger's own
+/// compiled `CREATE TRIGGER` text read from `sqlite_master`, so the schema is
+/// unchanged afterwards and later writes are guarded as usual. The statements
+/// join the caller's open transaction if there is one.
+///
+/// # Errors
+///
+/// Returns the database error if the trigger is not installed or a statement
+/// fails. A failure after the drop leaves the trigger dropped unless the
+/// caller's transaction rolls back.
+pub fn execute_past_trigger(
+    db: &crate::db::DbConnection,
+    trigger: &str,
+    sql: &str,
+) -> crate::db::Result<()> {
+    let rows = db.query(
+        &format!(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = '{}'",
+            trigger.replace('\'', "''")
+        ),
+        &[],
+    )?;
+    let definition = rows
+        .first()
+        .and_then(|row| row.get(0).and_then(|value| value.as_str()))
+        .map(str::to_owned)
+        .ok_or_else(|| crate::db::DbError::MalformedRow {
+            operation: crate::db::DbOperation::Query,
+            message: format!("trigger {trigger} is not installed"),
+        })?;
+    db.execute_raw(&format!("DROP TRIGGER {trigger}"))?;
+    db.execute_raw(sql)?;
+    db.execute_raw(&definition)
+}
+
+/// Run one raw statement with every UPDATE trigger on `table` lifted, then
+/// reinstall each one from its compiled `CREATE TRIGGER` text.
+///
+/// FrankenSQLite does not implement changing a row's rowid while its table
+/// has any UPDATE trigger, so fixtures that place rows at chosen physical
+/// positions (negative, zero, `i64::MIN`/`MAX`) stage them this way. Triggers
+/// on other events stay installed. The lifted triggers do not fire for this
+/// one statement, so derived state they maintain (workspace generations,
+/// count sidecars) is not updated by it: use this only for staging whose
+/// derived state the test rebuilds or never reads. The statements join the
+/// caller's open transaction if there is one.
+///
+/// # Errors
+///
+/// Returns the database error if the trigger catalog cannot be read or a
+/// statement fails. A failure after a drop leaves that trigger dropped unless
+/// the caller's transaction rolls back.
+pub fn execute_past_update_triggers(
+    db: &crate::db::DbConnection,
+    table: &str,
+    sql: &str,
+) -> crate::db::Result<()> {
+    let rows = db.query(
+        &format!(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = '{}' \
+             ORDER BY name",
+            table.replace('\'', "''")
+        ),
+        &[],
+    )?;
+    let mut lifted = Vec::new();
+    for row in &rows {
+        let (Some(name), Some(definition)) = (
+            row.get(0).and_then(|value| value.as_str()),
+            row.get(1).and_then(|value| value.as_str()),
+        ) else {
+            return Err(crate::db::DbError::MalformedRow {
+                operation: crate::db::DbOperation::Query,
+                message: format!("trigger catalog row for {table} lacks a name or definition"),
+            });
+        };
+        if trigger_fires_on_update(definition) {
+            lifted.push((name.to_owned(), definition.to_owned()));
+        }
+    }
+    for (name, _) in &lifted {
+        db.execute_raw(&format!("DROP TRIGGER {name}"))?;
+    }
+    db.execute_raw(sql)?;
+    for (_, definition) in &lifted {
+        db.execute_raw(definition)?;
+    }
+    Ok(())
+}
+
+/// Whether a compiled `CREATE TRIGGER` statement names UPDATE as its event.
+fn trigger_fires_on_update(definition: &str) -> bool {
+    let tokens = definition
+        .split_whitespace()
+        .map(str::to_ascii_uppercase)
+        .collect::<Vec<_>>();
+    let mut header = tokens
+        .iter()
+        .map(String::as_str)
+        .skip_while(|token| *token != "TRIGGER")
+        .skip(1)
+        .peekable();
+    if header.peek() == Some(&"IF") {
+        // IF NOT EXISTS
+        header.nth(2);
+    }
+    // The trigger name.
+    header.next();
+    match header.next() {
+        Some("BEFORE" | "AFTER") => header.next() == Some("UPDATE"),
+        Some("INSTEAD") => header.nth(1) == Some("UPDATE"),
+        Some("UPDATE") => true,
+        _ => false,
+    }
+}
+
+// ============================================================================
 // Test Builders (EE-TST-002)
 // ============================================================================
 
@@ -1581,5 +1707,133 @@ mod tests {
         let hash1 = test_hash(42);
         let hash2 = test_hash(42);
         ensure_equal(&hash1, &hash2, "same seed produces same hash")
+    }
+
+    #[test]
+    fn trigger_event_parser_reads_only_the_trigger_header() -> TestResult {
+        for (definition, fires) in [
+            (
+                "CREATE TRIGGER audit_log_no_update\nBEFORE UPDATE ON audit_log\nBEGIN SELECT 1; END",
+                true,
+            ),
+            (
+                "CREATE TRIGGER IF NOT EXISTS t AFTER UPDATE OF a, b ON x BEGIN SELECT 1; END",
+                true,
+            ),
+            (
+                "create trigger v_edit instead of update on v begin select 1; end",
+                true,
+            ),
+            ("CREATE TRIGGER t UPDATE ON x BEGIN SELECT 1; END", true),
+            (
+                "CREATE TRIGGER trg_x_update AFTER INSERT ON x BEGIN UPDATE y SET a = 1; END",
+                false,
+            ),
+            (
+                "CREATE TRIGGER t BEFORE DELETE ON x BEGIN UPDATE y SET a = 1; END",
+                false,
+            ),
+        ] {
+            ensure_equal(&trigger_fires_on_update(definition), &fires, definition)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trigger_staging_changes_the_row_and_restores_every_guard() -> TestResult {
+        let db = crate::db::DbConnection::open_memory().map_err(|error| error.to_string())?;
+        db.migrate().map_err(|error| error.to_string())?;
+        let id = crate::db::generate_audit_id();
+        db.insert_audit(
+            &id,
+            &crate::db::CreateAuditInput {
+                workspace_id: None,
+                actor: None,
+                action: "memory.update".to_owned(),
+                target_type: None,
+                target_id: None,
+                details: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let catalog = |db: &crate::db::DbConnection| {
+            db.query(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' ORDER BY name",
+                &[],
+            )
+            .map(|rows| {
+                rows.iter()
+                    .map(|row| {
+                        (
+                            row.get(0)
+                                .and_then(|value| value.as_str())
+                                .map(str::to_owned),
+                            row.get(1)
+                                .and_then(|value| value.as_str())
+                                .map(str::to_owned),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|error| error.to_string())
+        };
+        let scalar = |db: &crate::db::DbConnection, sql: &str| {
+            db.query(sql, &[])
+                .map_err(|error| error.to_string())?
+                .first()
+                .and_then(|row| row.get(0))
+                .and_then(|value| value.as_i64())
+                .ok_or_else(|| format!("no integer from {sql}"))
+        };
+        let before = catalog(&db)?;
+        ensure(!before.is_empty(), "migrated schema installs triggers")?;
+        let edit = format!("UPDATE audit_log SET actor = 'staged' WHERE id = '{id}'");
+        ensure(
+            db.execute_raw(&edit).is_err(),
+            "audit_log refuses the edit before staging",
+        )?;
+
+        execute_past_trigger(&db, "audit_log_no_update", &edit)
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &scalar(
+                &db,
+                &format!("SELECT COUNT(*) FROM audit_log WHERE id = '{id}' AND actor = 'staged'"),
+            )?,
+            &1,
+            "named-trigger staging applied the edit",
+        )?;
+        ensure_equal(
+            &catalog(&db)?,
+            &before,
+            "trigger catalog after named staging",
+        )?;
+
+        execute_past_update_triggers(
+            &db,
+            "audit_log",
+            &format!("UPDATE audit_log SET rowid = -9 WHERE id = '{id}'"),
+        )
+        .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &scalar(
+                &db,
+                &format!("SELECT rowid FROM audit_log WHERE id = '{id}'"),
+            )?,
+            &-9,
+            "table-wide staging moved the row",
+        )?;
+        ensure_equal(
+            &catalog(&db)?,
+            &before,
+            "trigger catalog after table staging",
+        )?;
+        ensure(
+            db.execute_raw(&format!(
+                "UPDATE audit_log SET actor = 'unguarded' WHERE id = '{id}'"
+            ))
+            .is_err(),
+            "audit_log still refuses an ordinary edit after staging",
+        )
     }
 }

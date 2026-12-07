@@ -239,24 +239,37 @@ mod tests {
         let db = fixture();
         let own = memory(&db, 1, OWN);
         let first = audit(&db, None, Some(&own));
-        db.execute_raw(&format!(
-            "UPDATE audit_log SET rowid = {} WHERE id = '{first}'",
-            i64::MIN
-        ))
+        // FrankenSQLite cannot move a rowid while UPDATE triggers exist, and
+        // audit_log's append-only trigger refuses the move in any engine, so
+        // the physical placement is staged past audit_log's UPDATE triggers.
+        crate::testing::execute_past_update_triggers(
+            &db,
+            "audit_log",
+            &format!(
+                "UPDATE audit_log SET rowid = {} WHERE id = '{first}'",
+                i64::MIN
+            ),
+        )
         .unwrap();
         assert_parity(&db);
         assert!(read(&db, OWN).is_err());
-        db.execute_raw(&format!(
-            "UPDATE audit_log SET rowid = 0 WHERE id = '{first}'"
-        ))
+        crate::testing::execute_past_update_triggers(
+            &db,
+            "audit_log",
+            &format!("UPDATE audit_log SET rowid = 0 WHERE id = '{first}'"),
+        )
         .unwrap();
         assert_eq!(read(&db, OWN).unwrap(), 0);
         assert_parity(&db);
         let second = audit(&db, Some(OWN), None);
-        db.execute_raw(&format!(
-            "UPDATE audit_log SET rowid = {} WHERE id = '{second}'",
-            i64::MAX
-        ))
+        crate::testing::execute_past_update_triggers(
+            &db,
+            "audit_log",
+            &format!(
+                "UPDATE audit_log SET rowid = {} WHERE id = '{second}'",
+                i64::MAX
+            ),
+        )
         .unwrap();
         assert_parity(&db);
         assert_eq!(read(&db, OWN).unwrap(), i64::MAX as u64);

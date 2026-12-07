@@ -6187,12 +6187,14 @@ mod tests {
         // Backdate only this isolated fixture after exercising the real writer.
         // Explicit memory times can then prove strict ordering without either
         // wall-clock races or a future-created memory being hidden on reads.
-        connection
-            .execute_raw(
-                "UPDATE audit_log SET timestamp = '2020-01-01T00:00:00Z' \
-                 WHERE action = 'search.miss_recorded'",
-            )
-            .map_err(|error| error.to_string())?;
+        // audit_log is append-only, so the backdate goes past that trigger.
+        crate::testing::execute_past_trigger(
+            &connection,
+            "audit_log_no_update",
+            "UPDATE audit_log SET timestamp = '2020-01-01T00:00:00Z' \
+             WHERE action = 'search.miss_recorded'",
+        )
+        .map_err(|error| error.to_string())?;
         let upgraded = show_gaps_with_connection(&options, Some(&connection))
             .map_err(|error| error.to_string())?;
         assert_eq!(upgraded.cluster_count, 1);

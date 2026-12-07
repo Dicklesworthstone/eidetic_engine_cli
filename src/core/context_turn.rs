@@ -1291,13 +1291,16 @@ mod tests {
                                 },
                             )
                             .unwrap();
-                        fixture
-                            .db
-                            .execute(
-                                "UPDATE evidence_spans SET workspace_id = ?1 WHERE id = ?2",
-                                &[SqlValue::Text(foreign), SqlValue::Text(overlap)],
-                            )
-                            .unwrap();
+                        // The schema refuses this rebinding; stage it as
+                        // out-of-band tampering, as a raw file edit would.
+                        crate::testing::execute_past_trigger(
+                            &fixture.db,
+                            "trg_evidence_spans_workspace_integrity_update",
+                            &format!(
+                                "UPDATE evidence_spans SET workspace_id = '{foreign}' WHERE id = '{overlap}'"
+                            ),
+                        )
+                        .unwrap();
                     }
                 }
             }
@@ -1347,13 +1350,16 @@ mod tests {
                             },
                         )
                         .unwrap();
-                    fixture
-                        .db
-                        .execute(
-                            "UPDATE evidence_spans SET workspace_id = ?1 WHERE id = ?2",
-                            &[SqlValue::Text(foreign), SqlValue::Text(target.clone())],
-                        )
-                        .unwrap();
+                    // The schema refuses this rebinding; stage it as
+                    // out-of-band tampering, as a raw file edit would.
+                    crate::testing::execute_past_trigger(
+                        &fixture.db,
+                        "trg_evidence_spans_workspace_integrity_update",
+                        &format!(
+                            "UPDATE evidence_spans SET workspace_id = '{foreign}' WHERE id = '{target}'"
+                        ),
+                    )
+                    .unwrap();
                 }
                 "metadata_risk" => {
                     fixture.db.execute("UPDATE evidence_spans SET metadata_json = ?1 WHERE id = ?2", &[

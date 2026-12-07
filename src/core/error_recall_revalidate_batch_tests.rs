@@ -250,10 +250,15 @@ fn owner_batch_preserves_exact_scope_and_refuses_missing_foreign_or_aliased_fail
     let fixture = Fixture::new(true)?;
     fixture.historical(Some(CASS_ERROR_RECALL_ACTOR), &fixture.failure)?;
     let other = append_episode(&fixture, 10)?;
-    fixture.db.execute_raw(&format!(
-        "UPDATE evidence_spans SET workspace_id = '{OTHER}' WHERE id = '{}'",
-        other.failure
-    ))?;
+    // The schema refuses this rebinding; stage it as out-of-band tampering.
+    crate::testing::execute_past_trigger(
+        &fixture.db,
+        "trg_evidence_spans_workspace_integrity_update",
+        &format!(
+            "UPDATE evidence_spans SET workspace_id = '{OTHER}' WHERE id = '{}'",
+            other.failure
+        ),
+    )?;
     let foreign = evidence_id(101);
     let missing = evidence_id(102);
     let alias = evidence_id(103);

@@ -600,12 +600,18 @@ fn paged_artifact_and_rule_sources_match_complete_rows_and_all_sidecars() {
                         ("artifacts", paged_artifact_id(0), paged_artifact_id(1)),
                         ("procedural_rules", paged_rule_id(0), paged_rule_id(1)),
                     ] {
-                        fixture.db.execute_raw(&format!(
-                            "UPDATE {table} SET rowid = -9 WHERE id = '{first}'"
-                        ))?;
-                        fixture.db.execute_raw(&format!(
-                            "UPDATE {table} SET rowid = 0 WHERE id = '{second}'"
-                        ))?;
+                        // FrankenSQLite cannot move a rowid while the table
+                        // has UPDATE triggers; the visitors compare rows only.
+                        crate::testing::execute_past_update_triggers(
+                            &fixture.db,
+                            table,
+                            &format!("UPDATE {table} SET rowid = -9 WHERE id = '{first}'"),
+                        )?;
+                        crate::testing::execute_past_update_triggers(
+                            &fixture.db,
+                            table,
+                            &format!("UPDATE {table} SET rowid = 0 WHERE id = '{second}'"),
+                        )?;
                     }
                 }
                 Ok(())
