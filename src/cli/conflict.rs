@@ -148,30 +148,31 @@ pub struct ConflictExplainArgs {
 #[derive(Clone, Debug, Eq, PartialEq, Args)]
 pub struct ConflictClusterArgs {}
 
-fn open_workspace_db(workspace: &Path) -> Result<DbConnection, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
+fn open_workspace_db(workspace: &Path) -> Result<(DbConnection, std::path::PathBuf), DomainError> {
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path_or_domain(workspace, None)?;
     if !database_path.exists() {
         return Err(DomainError::Storage {
             message: format!("No workspace database at {}.", database_path.display()),
             repair: Some("ee init --workspace . --json".to_owned()),
         });
     }
-    DbConnection::open_file_read_only(&database_path).map_err(|error| DomainError::Storage {
-        message: format!("Failed to open workspace database: {error}"),
-        repair: Some("ee doctor --workspace . --json".to_owned()),
-    })
+    let connection = DbConnection::open_file_read_only(&database_path).map_err(|error| {
+        DomainError::Storage {
+            message: format!("Failed to open workspace database: {error}"),
+            repair: Some("ee doctor --workspace . --json".to_owned()),
+        }
+    })?;
+    Ok((connection, database_path))
 }
 
 /// Build the full read-only conflict surface for a workspace.
 pub fn build_conflict_surface(workspace: &Path) -> Result<ConflictSurface, DomainError> {
-    let connection = open_workspace_db(workspace)?;
+    let (connection, database_path) = open_workspace_db(workspace)?;
     let snapshot =
         ConflictReadSnapshot::begin(&connection).map_err(|_| conflict_snapshot_error())?;
-    let binding = crate::core::workspace::addressed_workspace_row(
-        &connection,
-        workspace,
-        &workspace.join(".ee").join("ee.db"),
-    )?;
+    let binding =
+        crate::core::workspace::addressed_workspace_row(&connection, workspace, &database_path)?;
     let config = ContradictionDetectionConfig::default();
     let surface = binding.map_or_else(
         || ConflictSurface::empty(config),

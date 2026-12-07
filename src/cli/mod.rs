@@ -10973,7 +10973,7 @@ pub struct CurateProposeDerivedArgs {
 /// Arguments for `ee curate candidates`.
 #[derive(Clone, Debug, Parser, PartialEq)]
 pub struct CurateCandidatesArgs {
-    /// Optional candidate action type: consolidate, promote, deprecate, supersede, tombstone, merge, split, retract, or rule.
+    /// Optional candidate action type: consolidate, promote, deprecate, supersede, tombstone, merge, split, retract, rule, procedure, create_derived_memory, or revalidate.
     #[arg(long = "type", value_name = "TYPE")]
     pub candidate_type: Option<String>,
 
@@ -14716,12 +14716,14 @@ where
             handle_capture_suggest(&cli, args, stdout, stderr)
         }
         Some(Command::Db(ref db_cmd)) => match db_cmd {
-            DbCommand::Status(args) => handle_db_status(&cli, args, stdout),
-            DbCommand::Inspect(args) => handle_db_inspect(&cli, args, stdout),
-            DbCommand::Check(args) => handle_db_check(&cli, args, stdout),
-            DbCommand::CheckIntegrity(args) => handle_db_check_integrity(&cli, args, stdout),
-            DbCommand::Reindex(args) => handle_db_reindex(&cli, args, stdout),
-            DbCommand::Migrations(args) => handle_db_migrations(&cli, args, stdout),
+            DbCommand::Status(args) => handle_db_status(&cli, args, stdout, stderr),
+            DbCommand::Inspect(args) => handle_db_inspect(&cli, args, stdout, stderr),
+            DbCommand::Check(args) => handle_db_check(&cli, args, stdout, stderr),
+            DbCommand::CheckIntegrity(args) => {
+                handle_db_check_integrity(&cli, args, stdout, stderr)
+            }
+            DbCommand::Reindex(args) => handle_db_reindex(&cli, args, stdout, stderr),
+            DbCommand::Migrations(args) => handle_db_migrations(&cli, args, stdout, stderr),
         },
         Some(Command::Migrate(ref migrate_cmd)) => match migrate_cmd {
             MigrateCommand::Status(args) => handle_migrate_status(&cli, args, stdout, stderr),
@@ -19937,7 +19939,10 @@ where
         }
     };
 
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path = match resolve_cli_database_path(workspace, None) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     if args.propose {
         let report = match crate::core::curate::propose_conflict_resolution(
             workspace,
@@ -22178,7 +22183,6 @@ fn collect_hotset_retrieval_provenance(
         HotsetSourceRecord, HotsetSourceStatus, PrewarmSignal, PrewarmSignalSource,
     };
 
-    let database_path = options.workspace_path.join(".ee").join("ee.db");
     let unavailable = |message: String| {
         (
             Vec::new(),
@@ -22192,6 +22196,10 @@ fn collect_hotset_retrieval_provenance(
             ),
             None,
         )
+    };
+    let database_path = match resolve_cli_database_path(&options.workspace_path, None) {
+        Ok(path) => path,
+        Err(error) => return unavailable(error.to_string()),
     };
     let connection = match crate::db::DbConnection::open_file_read_only(&database_path) {
         Ok(connection) => connection,
@@ -23474,17 +23482,19 @@ where
 ///
 /// Use for diagnostic surfaces (`ee diag artifacts --json`, `ee diag
 /// build-admission --json`) that have migrated to the v2 envelope while still
-/// emitting the same inner `data` schema. Behavior is otherwise identical to
-/// `workspace_response_json`.
+/// emitting the same inner `data` schema. Mirrors normalized `data.degraded`
+/// entries into the top-level envelope `degraded` array.
 fn workspace_response_json_v2<T>(report: &T) -> String
 where
     T: serde::Serialize,
 {
+    let data = serde_json::to_value(report).unwrap_or(serde_json::Value::Null);
+    let degraded = top_level_degraded_from_data(&data);
     serde_json::json!({
         "schema": crate::models::RESPONSE_SCHEMA_V2,
         "success": true,
-        "data": report,
-        "degraded": [],
+        "data": data,
+        "degraded": degraded,
     })
     .to_string()
 }
@@ -23635,7 +23645,9 @@ fn governor_params_for_hash(args: &[OsString]) -> Vec<String> {
 /// later resume against a written workspace reports as `cursor_stale` —
 /// the conservative direction.
 fn governed_db_generation(workspace_root: &Path) -> u64 {
-    let database_path = workspace_root.join(".ee").join("ee.db");
+    let Ok(database_path) = resolve_cli_database_path(workspace_root, None) else {
+        return 0;
+    };
     if !database_path.exists() {
         return 0;
     }
@@ -25736,13 +25748,7 @@ async fn publish_cass_import_index(
         Some(&database_path),
         None,
     )
-    .unwrap_or_else(|_| {
-        crate::config::workspace::resolve_store_index_dir(
-            &workspace_path,
-            Some(&database_path),
-            None,
-        )
-    });
+    .map_err(|error| format!("failed to resolve storage.index_dir: {error}"))?;
     let connection = DbConnection::open_file(&database_path)
         .map_err(|error| format!("failed to reopen the committed import database: {error}"))?;
     let workspace_id = resolve_database_workspace_id(&connection, &workspace_path)
@@ -28315,9 +28321,7 @@ fn open_workspace_database_for_write_at(
     workspace: PathBuf,
     database: Option<&Path>,
 ) -> Result<(crate::db::DbConnection, String, PathBuf), DomainError> {
-    let database_path = database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace, database)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -28396,9 +28400,7 @@ fn open_preflight_memory_database_for_read(
     workspace: &Path,
     database: Option<&Path>,
 ) -> Result<(crate::db::DbConnection, String), DomainError> {
-    let database_path = database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(workspace, database)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -30399,6 +30401,25 @@ fn resolve_cli_index_dir(
     .map_err(config_surface_error_to_domain)
 }
 
+fn canonical_or_parent_lexical(path: &Path) -> PathBuf {
+    if let Ok(canonical) = crate::util::canonicalize_path(path) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canonical_parent) = crate::util::canonicalize_path(parent)
+    {
+        return canonical_parent.join(name);
+    }
+    crate::config::workspace::canonical_workspace_root_or_lexical(path)
+}
+
+fn daemon_matches_default_store_path(actual: &Path, workspace: &Path, leaf: &str) -> bool {
+    let expected = crate::config::workspace::canonical_workspace_root_or_lexical(workspace)
+        .join(".ee")
+        .join(leaf);
+    canonical_or_parent_lexical(actual) == canonical_or_parent_lexical(&expected)
+}
+
 fn config_surface_error_to_domain(error: ConfigSurfaceError) -> DomainError {
     match error {
         ConfigSurfaceError::RetiredKey { key, migration } => DomainError::Configuration {
@@ -31864,9 +31885,7 @@ fn open_recorder_database(
     database: Option<&Path>,
 ) -> Result<crate::db::DbConnection, DomainError> {
     let workspace_path = cli.resolve_workspace();
-    let database_path = database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace_path, database)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -32278,10 +32297,12 @@ where
     use crate::db::DbConnection;
 
     let (workspace_path, _) = resolve_local_workspace_for_cli(cli, args.workspace.as_deref());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -32377,10 +32398,12 @@ where
     use crate::models::{RationaleTrace, RationaleTraceKind};
 
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -32541,10 +32564,12 @@ where
     E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -32617,10 +32642,12 @@ where
     E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -32976,6 +33003,7 @@ where
         consumer_depth: args.consumer_depth,
         consumer_entry_limit: args.consumer_entry_limit,
         now_unix_seconds: current_unix_seconds(),
+        home_override: None,
     });
 
     match cli.renderer() {
@@ -32987,6 +33015,12 @@ where
                 report.summary.over_budget_roots,
                 report.summary.expired_roots
             );
+            for degradation in &report.degraded {
+                out.push_str(&format!(
+                    "\n{}: {}\nNext: {}\n",
+                    degradation.severity, degradation.message, degradation.repair
+                ));
+            }
             for action in &report.actions {
                 if action.kind.as_str() != "keep" {
                     out.push_str(&format!(
@@ -34806,8 +34840,15 @@ where
     W: Write,
     E: Write,
 {
-    let mut options = ProvenanceHealthOptions::new(cli.resolve_workspace());
-    options.database_path = args.database.clone();
+    let workspace_path = cli.resolve_workspace();
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
+    let mut options = ProvenanceHealthOptions::new(workspace_path);
+    options.database_path = Some(database_path);
     options.limit = args.limit;
 
     let report = match generate_provenance_health_report(options) {
@@ -34845,8 +34886,15 @@ where
     W: Write,
     E: Write,
 {
-    let mut options = TrustReportOptions::new(cli.resolve_workspace());
-    options.database_path = args.database.clone();
+    let workspace_path = cli.resolve_workspace();
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
+    let mut options = TrustReportOptions::new(workspace_path);
+    options.database_path = Some(database_path);
     options.bucket_count = args.bucket_count;
     options.leaderboard_limit = args.leaderboard_limit;
     options.pack_item_limit = args.pack_item_limit;
@@ -35315,10 +35363,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -35702,10 +35752,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -35824,10 +35876,13 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let source_database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let source_database_path = match resolve_cli_database_path(&workspace, args.database.as_deref())
+    {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     if !source_database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&source_database_path);
         return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
@@ -36042,10 +36097,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -36196,10 +36253,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -36336,10 +36395,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -36554,10 +36615,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -36718,10 +36781,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -36818,10 +36883,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -37080,10 +37147,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -37512,7 +37581,12 @@ where
             );
         }
     };
-    let database_path = canonical_path.join(".ee").join("ee.db");
+    let database_path = match resolve_cli_database_path(&canonical_path, None) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     if !database_path.exists() {
         // A lookup miss is an addressing failure, never a mandate to create
         // state: canonical storeless identity (exact looked-for path, nearby
@@ -39409,10 +39483,12 @@ where
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
 
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -39485,10 +39561,12 @@ where
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
 
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -39628,10 +39706,12 @@ where
     };
 
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
         return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
@@ -39818,10 +39898,12 @@ where
     }
 
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -40356,10 +40438,12 @@ where
     }
 
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -40662,10 +40746,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -40817,10 +40903,12 @@ where
     E: Write,
 {
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -42488,11 +42576,13 @@ where
     // local store. An explicit local database still binds source identity to
     // this workspace; it is never mistaken for the authoritative global store.
     let workspace = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .as_ref()
-        .map(|path| resolve_cli_workspace_path(path))
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let explicit_database = args.database.as_deref().map(resolve_cli_workspace_path);
+    let database_path = match resolve_cli_database_path(&workspace, explicit_database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     let source_workspace_id = if !args.dry_run && database_path.exists() {
         let bound = crate::db::DbConnection::open_file_read_only(&database_path)
             .map_err(|_| DomainError::Storage {
@@ -42971,10 +43061,12 @@ where
     E: Write,
 {
     let workspace = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -44018,10 +44110,12 @@ where
     E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         // A lookup miss is an addressing failure, never a mandate to create
@@ -44210,11 +44304,26 @@ where
             Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
         },
     };
-    let addressed_database_path = args
-        .database
-        .as_deref()
-        .map(resolve_cli_workspace_path)
-        .unwrap_or_else(|| crate::core::orient::resolved_addressed_database_path(&workspace_path));
+    let addressed_database_path = match args.database.as_deref() {
+        Some(path) => resolve_cli_workspace_path(path),
+        None => {
+            let configured = match resolve_cli_database_path(&workspace_path, None) {
+                Ok(path) => path,
+                Err(domain_error) => {
+                    return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+                }
+            };
+            let canonical_default =
+                crate::config::workspace::canonical_workspace_root_or_lexical(&workspace_path)
+                    .join(".ee")
+                    .join("ee.db");
+            if configured == canonical_default {
+                crate::core::orient::resolved_addressed_database_path(&workspace_path)
+            } else {
+                configured
+            }
+        }
+    };
     if matches!(
         std::fs::symlink_metadata(&addressed_database_path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -44222,13 +44331,23 @@ where
         let domain_error = crate::core::storeless_workspace_error(&addressed_database_path);
         return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
     }
-    let addressed_index_dir = addressed_database_path.parent().map_or_else(
-        || workspace_path.join(".ee").join(DEFAULT_INDEX_SUBDIR),
-        |store_dir| store_dir.join(DEFAULT_INDEX_SUBDIR),
-    );
+    let addressed_index_dir =
+        match resolve_cli_index_dir(&workspace_path, Some(&addressed_database_path), None) {
+            Ok(path) => path,
+            Err(domain_error) => {
+                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+            }
+        };
     if orient_requests_only_ambient_context(cli, args) {
         let mut fallback = None;
-        if args.use_daemon && args.database.is_none() {
+        let uses_default_store =
+            daemon_matches_default_store_path(&addressed_database_path, &workspace_path, "ee.db")
+                && daemon_matches_default_store_path(
+                    &addressed_index_dir,
+                    &workspace_path,
+                    DEFAULT_INDEX_SUBDIR,
+                );
+        if args.use_daemon && args.database.is_none() && uses_default_store {
             use crate::daemon::protocol::{
                 DAEMON_ORIENT_HOOK_REQUEST_SCHEMA_V1, DaemonOrientHookParams, METHOD_ORIENT_HOOK,
             };
@@ -44251,7 +44370,11 @@ where
                 Err(reason) => fallback = Some(reason),
             }
         } else if args.use_daemon {
-            fallback = Some("Explicit --database remains in-process".to_owned());
+            fallback = Some(if args.database.is_some() {
+                "Explicit --database remains in-process".to_owned()
+            } else {
+                "Configured non-default storage path remains in-process".to_owned()
+            });
         }
         return match orient_hook_response(
             &OrientFastContentOptions {
@@ -45383,7 +45506,7 @@ where
         task_paths: args.task_paths.clone(),
         workspace_path: workspace_path.clone(),
         bead_id: args.bead_id.clone(),
-        database_path: Some(resolved_database_path),
+        database_path: Some(resolved_database_path.clone()),
         index_dir: Some(resolved_index_dir),
         query: args.query.clone(),
         speed: args.speed,
@@ -45519,6 +45642,7 @@ where
             context_format,
             args,
             &workspace_path,
+            &resolved_database_path,
             &mut response,
             render_options,
             &mut delta_sink,
@@ -45589,6 +45713,7 @@ where
                 context_format,
                 args,
                 &workspace_path,
+                &resolved_database_path,
                 &mut response,
                 render_options,
                 stdout,
@@ -45625,6 +45750,7 @@ fn maybe_write_context_delta<W, E>(
     requested_format: OutputFormat,
     args: &ContextArgs,
     workspace_path: &Path,
+    database_path: &Path,
     response: &mut ContextResponse,
     render_options: output::ContextJsonRenderOptions,
     stdout: &mut W,
@@ -45654,16 +45780,7 @@ where
     // sessions. Every miss is an honest full-pack fallback.
     let resolved_last_hash;
     let prior_pack_hash = if prior_pack_hash.eq_ignore_ascii_case("last") {
-        let database_path = crate::core::config_surface::resolve_workspace_database_path(
-            workspace_path,
-            args.database.as_deref(),
-        )
-        .unwrap_or_else(|_| {
-            args.database
-                .clone()
-                .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"))
-        });
-        match resolve_last_baseline_hash(&database_path, workspace_path, args.task_key.as_deref()) {
+        match resolve_last_baseline_hash(database_path, workspace_path, args.task_key.as_deref()) {
             Ok(LastBaselineResolution::Resolved(hash)) => {
                 resolved_last_hash = hash;
                 resolved_last_hash.as_str()
@@ -45744,12 +45861,8 @@ where
         return None;
     }
 
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
     let prior = match load_context_delta_prior_snapshot(
-        &database_path,
+        database_path,
         workspace_path,
         prior_pack_hash,
     ) {
@@ -46295,15 +46408,23 @@ where
     ProcessExitCode::Success
 }
 
-fn handle_db_status<W>(cli: &Cli, args: &DbStatusArgs, stdout: &mut W) -> ProcessExitCode
+fn handle_db_status<W, E>(
+    cli: &Cli,
+    args: &DbStatusArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode
 where
     W: Write,
+    E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     let mut report = DbStatusReport {
         database_path: database_path.display().to_string(),
@@ -46664,16 +46785,24 @@ struct DbTableRowCount {
     error: Option<String>,
 }
 
-fn handle_db_inspect<W>(cli: &Cli, args: &DbInspectArgs, stdout: &mut W) -> ProcessExitCode
+fn handle_db_inspect<W, E>(
+    cli: &Cli,
+    args: &DbInspectArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode
 where
     W: Write,
+    E: Write,
 {
     let started = Instant::now();
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     let mut report = DbInspectReport {
         database_path: database_path.display().to_string(),
@@ -47006,46 +47135,59 @@ fn shm_sidecar_path(database_path: &Path) -> PathBuf {
     PathBuf::from(shm)
 }
 
-fn handle_db_check<W>(cli: &Cli, args: &DbCheckArgs, stdout: &mut W) -> ProcessExitCode
+fn handle_db_check<W, E>(
+    cli: &Cli,
+    args: &DbCheckArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode
 where
     W: Write,
+    E: Write,
 {
-    handle_db_check_named(cli, args, stdout, "db check", args.full)
+    handle_db_check_named(cli, args, stdout, stderr, "db check", args.full)
 }
 
-fn handle_db_check_integrity<W>(cli: &Cli, args: &DbCheckArgs, stdout: &mut W) -> ProcessExitCode
+fn handle_db_check_integrity<W, E>(
+    cli: &Cli,
+    args: &DbCheckArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode
 where
     W: Write,
+    E: Write,
 {
-    handle_db_check_named(cli, args, stdout, "db check-integrity", true)
+    handle_db_check_named(cli, args, stdout, stderr, "db check-integrity", true)
 }
 
-fn handle_db_reindex<W>(cli: &Cli, args: &DbReindexArgs, stdout: &mut W) -> ProcessExitCode
+fn handle_db_reindex<W, E>(
+    cli: &Cli,
+    args: &DbReindexArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode
 where
     W: Write,
+    E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = crate::core::config_surface::resolve_workspace_database_path(
-        &workspace_path,
-        args.database.as_deref(),
-    )
-    .unwrap_or_else(|_| {
-        args.database
-            .clone()
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"))
-    });
-    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
+    let index_dir = match resolve_cli_index_dir(
         &workspace_path,
         Some(&database_path),
         args.index_dir.as_deref(),
-    )
-    .unwrap_or_else(|_| {
-        crate::config::workspace::resolve_store_index_dir(
-            &workspace_path,
-            Some(&database_path),
-            args.index_dir.as_deref(),
-        )
-    });
+    ) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     let rebuild_command = if args.database.is_some() || args.index_dir.is_some() {
         format!(
             "ee index rebuild --workspace {} --database {} --index-dir {} --json",
@@ -47300,21 +47442,25 @@ struct DbReindexPendingAction {
     index_families: Vec<String>,
 }
 
-fn handle_db_check_named<W>(
+fn handle_db_check_named<W, E>(
     cli: &Cli,
     args: &DbCheckArgs,
     stdout: &mut W,
+    stderr: &mut E,
     command_name: &'static str,
     full: bool,
 ) -> ProcessExitCode
 where
     W: Write,
+    E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     let check_type = if full {
         "integrity_check"
@@ -47596,15 +47742,23 @@ struct DbCheckReport {
     message: String,
 }
 
-fn handle_db_migrations<W>(cli: &Cli, args: &DbMigrationsArgs, stdout: &mut W) -> ProcessExitCode
+fn handle_db_migrations<W, E>(
+    cli: &Cli,
+    args: &DbMigrationsArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode
 where
     W: Write,
+    E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     let normalized_filter = args.status.trim().to_ascii_lowercase();
     let filter_kind = match normalized_filter.as_str() {
@@ -49332,6 +49486,7 @@ struct PackDiffItem {
     why_hash: Option<String>,
 }
 
+#[cfg(test)]
 fn pack_database_path(cli: &Cli, database: Option<&Path>) -> PathBuf {
     let workspace = cli.resolve_workspace();
     crate::core::config_surface::resolve_workspace_database_path(&workspace, database)
@@ -49344,7 +49499,8 @@ fn open_pack_read_database(
     cli: &Cli,
     database: Option<&Path>,
 ) -> Result<crate::db::DbConnection, DomainError> {
-    let database_path = pack_database_path(cli, database);
+    let workspace = cli.resolve_workspace();
+    let database_path = resolve_cli_database_path(&workspace, database)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -51420,15 +51576,10 @@ fn cli_with_pack_default_format(
     query_renderer: Option<output::Renderer>,
 ) -> Result<Cli, DomainError> {
     let mut resolved = cli.clone();
-    if cli.format != OutputFormat::Human
-        || cli.format_explicit
-        || cli.json
-        || cli.robot
-        || crate::config::read_env_var(crate::config::EnvVar::Format).is_some()
-    {
+    if cli.format != OutputFormat::Human || cli.format_explicit || cli.json || cli.robot {
         return Ok(resolved);
     }
-    let renderer = match query_renderer {
+    let renderer = match output::renderer_requested_by_env().or(query_renderer) {
         Some(renderer) => renderer,
         None => crate::core::config_surface::resolve_pack_default_format(workspace_root)
             .map_err(config_surface_error_to_domain)?,
@@ -51442,8 +51593,9 @@ fn cli_with_pack_default_format(
         output::Renderer::Compact => OutputFormat::Compact,
         output::Renderer::Hook => OutputFormat::Hook,
     };
-    // A configured `human` is an intentional choice too: do not let the
-    // compatibility context renderer replace it with its Markdown fallback.
+    // An env-requested or configured `human` is an intentional choice too:
+    // do not let the compatibility context renderer replace it with its
+    // Markdown fallback.
     resolved.format_explicit = true;
     Ok(resolved)
 }
@@ -51704,10 +51856,23 @@ where
         Ok(surface) => surface,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
+    let workspace_path = cli.resolve_workspace();
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let index_dir = match resolve_cli_index_dir(
+        &workspace_path,
+        Some(&database_path),
+        args.index_dir.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let options = ImpactOptions {
-        workspace_path: cli.resolve_workspace(),
-        database_path: args.database.clone(),
-        index_dir: args.index_dir.clone(),
+        workspace_path,
+        database_path: Some(database_path),
+        index_dir: Some(index_dir),
         surface,
         limit: args.limit,
         speed: args.speed,
@@ -51923,11 +52088,12 @@ where
         return write_domain_error(&error, cli.renderer(), stdout, stderr);
     }
     let workspace_path = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = args
-        .database
-        .as_deref()
-        .map(resolve_cli_workspace_path)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let explicit_database = args.database.as_deref().map(resolve_cli_workspace_path);
+    let database_path =
+        match resolve_cli_database_path(&workspace_path, explicit_database.as_deref()) {
+            Ok(path) => path,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
     if let Err(error) = crate::core::ensure_addressed_database_exists(&database_path) {
         return write_domain_error(&error, cli.renderer(), stdout, stderr);
     }
@@ -53760,10 +53926,7 @@ fn resolve_outcome_pack_item_target(
     }
     let public_pack_id = crate::models::public_pack_id(pack_id);
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace_path, args.database.as_deref())?;
     let connection = crate::db::DbConnection::open_file(&database_path).map_err(|error| {
         DomainError::Storage {
             message: format!("Failed to open database for pack-item resolution: {error}"),
@@ -54086,11 +54249,13 @@ where
         );
     }
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .or_else(|| parent.database.clone())
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(
+        &workspace_path,
+        args.database.as_deref().or(parent.database.as_deref()),
+    ) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     match crate::core::outcome::build_workspace_outcome_trace(
         &workspace_path,
         &database_path,
@@ -54172,10 +54337,10 @@ where
     }
 
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let (harmful_per_source_per_hour, harmful_burst_window_seconds) =
         match outcome_harmful_feedback_limits(&workspace_path, args) {
             Ok(limits) => limits,
@@ -54538,10 +54703,7 @@ fn open_agentsmd_workspace(
     database: Option<&Path>,
 ) -> Result<(crate::db::DbConnection, String, PathBuf), DomainError> {
     let workspace_path = cli.resolve_workspace();
-    let database_path = database.map_or_else(
-        || workspace_path.join(".ee").join("ee.db"),
-        Path::to_path_buf,
-    );
+    let database_path = resolve_cli_database_path(&workspace_path, database)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -54719,10 +54881,10 @@ where
     };
 
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     if !database_path.exists() {
         let error = crate::core::storeless_workspace_error(&database_path);
         return write_domain_error(&error, cli.renderer(), stdout, stderr);
@@ -54870,10 +55032,10 @@ where
     }
 
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
 
     if !database_path.exists() {
         let error = crate::core::storeless_workspace_error(&database_path);
@@ -55031,6 +55193,10 @@ where
         render_recall_markdown,
     };
     let workspace_path = cli.resolve_workspace();
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let query_echo = RecallQueryEcho {
         paths: args.paths.clone(),
         symbols: args.symbols.clone(),
@@ -55042,7 +55208,9 @@ where
         budget_tokens: args.budget_tokens,
     };
     let mut fallback = None;
-    if args.use_daemon && args.database.is_none() {
+    let uses_default_store =
+        daemon_matches_default_store_path(&database_path, &workspace_path, "ee.db");
+    if args.use_daemon && args.database.is_none() && uses_default_store {
         use crate::daemon::protocol::{
             DAEMON_RECALL_REQUEST_SCHEMA_V1, DaemonRecallParams, METHOD_RECALL,
         };
@@ -55065,11 +55233,15 @@ where
             Err(reason) => fallback = Some(reason),
         }
     } else if args.use_daemon {
-        fallback = Some("Explicit --database remains in-process".to_owned());
+        fallback = Some(if args.database.is_some() {
+            "Explicit --database remains in-process".to_owned()
+        } else {
+            "Configured non-default storage path remains in-process".to_owned()
+        });
     }
     let (report, mut degraded) = match recall_for_workspace(
         &workspace_path,
-        args.database.as_deref(),
+        Some(database_path.as_path()),
         &query_echo,
         args.cursor.as_deref(),
     ) {
@@ -55127,10 +55299,10 @@ where
     E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let report = match build_memory_timeline(&MemoryTimelineOptions {
         database_path: &database_path,
         workspace_path: &workspace_path,
@@ -55668,10 +55840,12 @@ where
     E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     let input = match read_verification_evidence_input(args) {
         Ok(input) => input,
         Err(error) => {
@@ -56253,9 +56427,7 @@ fn open_verify_rch_ledger_database_for_read(
     database: Option<&Path>,
 ) -> Result<Option<(DbConnection, String)>, DomainError> {
     let workspace = cli.resolve_workspace();
-    let database_path = database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace, database)?;
     if !database_path.exists() {
         return Ok(None);
     }
@@ -56391,9 +56563,7 @@ fn open_verify_provenance_database(
     database: Option<&Path>,
 ) -> Result<(DbConnection, String, PathBuf), DomainError> {
     let workspace = cli.resolve_workspace();
-    let database_path = database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace, database)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -57441,10 +57611,12 @@ where
     }
 
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     let options = VerificationClosureGuidanceOptions {
         database_path: &database_path,
         bead_id: args.bead_id.as_deref(),
@@ -57863,9 +58035,7 @@ fn open_attest_database_for_workspace_with_mode(
     database: Option<&Path>,
     writable: bool,
 ) -> Result<crate::db::DbConnection, DomainError> {
-    let database_path = database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(workspace_path, database)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -58058,10 +58228,12 @@ where
     }
 
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
@@ -58426,15 +58598,24 @@ where
     E: Write,
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace_path, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     if !database_path.exists() {
         let domain_error = crate::core::storeless_workspace_error(&database_path);
         return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
     }
+
+    let index_dir = match resolve_cli_index_dir(&workspace_path, Some(&database_path), None) {
+        Ok(path) => path,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
 
     let profile = match args.profile.as_deref() {
         Some(profile) => match parse_context_profile(profile) {
@@ -58457,7 +58638,7 @@ where
         workspace_path,
         database_path: Some(database_path),
         bead_id: args.bead_id.clone(),
-        index_dir: None,
+        index_dir: Some(index_dir),
         query: args.task.clone(),
         speed: crate::search::SpeedMode::default(),
         source_mode: SearchSourceMode::Hybrid,
@@ -61235,10 +61416,7 @@ fn sentinel_check_data(
     args: &SentinelCheckArgs,
 ) -> Result<serde_json::Value, DomainError> {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace_path, args.database.as_deref())?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -62131,6 +62309,16 @@ fn handle_remember_via_daemon<W: Write, E: Write>(
         .and_then(|workspace| {
             if !workspace.is_dir() {
                 return Err(remember_daemon_unavailable("workspace is not a directory"));
+            }
+            let database_path = resolve_cli_database_path(&workspace, args.database.as_deref())?;
+            let index_dir = resolve_cli_index_dir(&workspace, Some(&database_path), None)?;
+            if !daemon_matches_default_store_path(&database_path, &workspace, "ee.db")
+                || !daemon_matches_default_store_path(&index_dir, &workspace, DEFAULT_INDEX_SUBDIR)
+            {
+                return Err(DomainError::Usage {
+                    message: "ee remember --use-daemon does not support non-default storage.database_path or storage.index_dir; omit --use-daemon to write to the configured store".to_owned(),
+                    repair: Some("ee remember --help".to_owned()),
+                });
             }
             remember_via_daemon_before(
                 args,
@@ -64024,10 +64212,7 @@ where
 
 fn load_rule_provenance_ego(cli: &Cli, args: &RuleProvenanceArgs) -> Result<String, DomainError> {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace_path, args.database.as_deref())?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -64756,16 +64941,6 @@ where
     ProcessExitCode::Success
 }
 
-fn situation_read_database_path(cli: &Cli, database: Option<&Path>) -> PathBuf {
-    let workspace = cli.resolve_workspace();
-    crate::core::config_surface::resolve_workspace_database_path(&workspace, database)
-        .unwrap_or_else(|_| {
-            database
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| workspace.join(".ee").join("ee.db"))
-        })
-}
-
 fn open_situation_read_database(
     database_path: &Path,
 ) -> Result<crate::db::DbConnection, DomainError> {
@@ -64800,7 +64975,11 @@ where
     W: Write,
     E: Write,
 {
-    let database_path = situation_read_database_path(cli, args.database.as_deref());
+    let workspace = cli.resolve_workspace();
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let connection = match open_situation_read_database(&database_path) {
         Ok(connection) => connection,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
@@ -64842,7 +65021,11 @@ where
     W: Write,
     E: Write,
 {
-    let database_path = situation_read_database_path(cli, args.database.as_deref());
+    let workspace = cli.resolve_workspace();
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let connection = match open_situation_read_database(&database_path) {
         Ok(connection) => connection,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
@@ -64931,7 +65114,12 @@ where
         }
     };
 
-    let store_source = resolve_certificate_store_source(cli, args.manifest.as_deref());
+    let store_source = match resolve_certificate_store_source(cli, args.manifest.as_deref()) {
+        Ok(source) => source,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     let mut options =
         crate::core::certificate::CertificateListOptions::new().with_limit(args.limit);
     options = match store_source {
@@ -64963,13 +65151,18 @@ fn handle_certificate_show<W, E>(
     cli: &Cli,
     args: &CertificateShowArgs,
     stdout: &mut W,
-    _stderr: &mut E,
+    stderr: &mut E,
 ) -> ProcessExitCode
 where
     W: Write,
     E: Write,
 {
-    let store_source = resolve_certificate_store_source(cli, args.manifest.as_deref());
+    let store_source = match resolve_certificate_store_source(cli, args.manifest.as_deref()) {
+        Ok(source) => source,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     let mut options = crate::core::certificate::CertificateLookupOptions::new(&args.certificate_id);
     options = match store_source {
         CertificateStoreSource::Manifest(manifest_path) => {
@@ -64990,13 +65183,18 @@ fn handle_certificate_verify<W, E>(
     cli: &Cli,
     args: &CertificateVerifyArgs,
     stdout: &mut W,
-    _stderr: &mut E,
+    stderr: &mut E,
 ) -> ProcessExitCode
 where
     W: Write,
     E: Write,
 {
-    let store_source = resolve_certificate_store_source(cli, args.manifest.as_deref());
+    let store_source = match resolve_certificate_store_source(cli, args.manifest.as_deref()) {
+        Ok(source) => source,
+        Err(domain_error) => {
+            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+        }
+    };
     let mut options = crate::core::certificate::CertificateLookupOptions::new(&args.certificate_id);
     options = match store_source {
         CertificateStoreSource::Manifest(manifest_path) => {
@@ -65144,20 +65342,22 @@ where
 fn resolve_certificate_store_source(
     cli: &Cli,
     explicit_manifest: Option<&Path>,
-) -> CertificateStoreSource {
+) -> Result<CertificateStoreSource, DomainError> {
     if let Some(manifest_path) = explicit_manifest {
-        return CertificateStoreSource::Manifest(manifest_path.to_path_buf());
+        return Ok(CertificateStoreSource::Manifest(
+            manifest_path.to_path_buf(),
+        ));
     }
 
     let workspace_path = resolve_cli_workspace_path(&cli.resolve_workspace());
     let manifest_path = workspace_path.join(CERTIFICATE_DEFAULT_MANIFEST_FILE);
     if manifest_path.exists() {
-        CertificateStoreSource::Manifest(manifest_path)
+        Ok(CertificateStoreSource::Manifest(manifest_path))
     } else {
-        CertificateStoreSource::Database {
-            database_path: workspace_path.join(".ee").join("ee.db"),
+        Ok(CertificateStoreSource::Database {
+            database_path: resolve_cli_database_path(&workspace_path, None)?,
             workspace_id: crate::core::workspace::bound_workspace_id_from_path(&workspace_path),
-        }
+        })
     }
 }
 
@@ -65895,7 +66095,7 @@ fn merge_optional_arg(
 
 fn open_causal_database(cli: &Cli) -> Result<(crate::db::DbConnection, String), DomainError> {
     let workspace_path = causal_workspace_path(cli)?;
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = resolve_cli_database_path(&workspace_path, None)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -66398,7 +66598,7 @@ fn open_demo_database(
     cli: &Cli,
 ) -> Result<(crate::db::DbConnection, String, PathBuf), DomainError> {
     let workspace = demo_workspace_canonical(cli)?;
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path = resolve_cli_database_path(&workspace, None)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -67681,7 +67881,12 @@ where
     };
 
     if !args.once && !args.dry_run {
-        let database = workspace_path.join(".ee").join("ee.db");
+        let database = match resolve_cli_database_path(&workspace_path, None) {
+            Ok(path) => path,
+            Err(domain_error) => {
+                return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
+            }
+        };
         let _ = crate::mesh::foreground_cli::spawn_team_responder_owner_if_needed(
             &workspace_path,
             &database,
@@ -68063,7 +68268,8 @@ where
 fn daemon_service_workspace(resolved: &Path, require_store: bool) -> Result<PathBuf, DomainError> {
     let workspace = resolve_cli_workspace_path(resolved);
     if require_store {
-        crate::core::ensure_addressed_database_exists(&workspace.join(".ee").join("ee.db"))?;
+        let database_path = resolve_cli_database_path(&workspace, None)?;
+        crate::core::ensure_addressed_database_exists(&database_path)?;
     }
     Ok(workspace)
 }
@@ -69039,9 +69245,12 @@ where
         "steward": steward,
     });
     if let Some(object) = data.as_object_mut() {
-        let database_path = workspace_path.join(".ee").join("ee.db");
-        let team =
-            if let Ok(connection) = crate::db::DbConnection::open_file_read_only(&database_path) {
+        let team = resolve_cli_database_path(&workspace_path, None)
+            .ok()
+            .and_then(|database_path| {
+                crate::db::DbConnection::open_file_read_only(&database_path).ok()
+            })
+            .and_then(|connection| {
                 let workspace_id = bound_cli_workspace_id(&connection, &workspace_path)
                     .unwrap_or_else(|_| crate::core::causal::stable_workspace_id(&workspace_path));
                 crate::mesh::team::inspect_team_health(
@@ -69051,9 +69260,7 @@ where
                 )
                 .ok()
                 .and_then(|report| serde_json::to_value(report).ok())
-            } else {
-                None
-            };
+            });
         object.insert(
             "team".to_owned(),
             team.unwrap_or_else(|| serde_json::json!({"posture": "unavailable"})),
@@ -69813,9 +70020,10 @@ where
             return write_maintenance_response(cli, stdout, false, data);
         }
     }
-    // Resolve configured limits before creating the persistent maintenance
-    // lock or writing a job-history row for a request that cannot be admitted.
-    // An explicit --time-limit-ms wins without reading the configuration.
+    // Resolve configured limits and store paths before creating the persistent
+    // maintenance lock or writing a job-history row for a request that cannot
+    // be admitted. An explicit --time-limit-ms / --database / --index-dir wins
+    // without reading the configuration.
     let time_limit_ms = match selected_workspace.as_deref() {
         Some(workspace_path) => match crate::core::config_surface::resolve_runtime_job_budget_ms(
             workspace_path,
@@ -69829,8 +70037,38 @@ where
         },
         None => request.time_limit_ms,
     };
+    let effective_database = match (request.database, selected_workspace.as_deref()) {
+        (Some(database), _) => Some(database.to_path_buf()),
+        (None, Some(workspace_path)) => match resolve_cli_database_path(workspace_path, None) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
+            }
+        },
+        (None, None) => None,
+    };
+    let effective_index_dir = match (request.index_dir, selected_workspace.as_deref()) {
+        (Some(index_dir), _) => Some(index_dir.to_path_buf()),
+        (None, Some(workspace_path)) => {
+            match resolve_cli_index_dir(workspace_path, effective_database.as_deref(), None) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    return write_domain_error(
+                        &error,
+                        cli.renderer(),
+                        stdout,
+                        &mut std::io::stderr(),
+                    );
+                }
+            }
+        }
+        (None, None) => None,
+    };
+    let effective_history_database = explicit_database
+        .as_deref()
+        .or(effective_database.as_deref());
     let history_path = selected_workspace.as_deref().map(|workspace_path| {
-        maintenance_job_history_path(workspace_path, explicit_database.as_deref())
+        maintenance_job_history_path(workspace_path, effective_history_database)
     });
     let lock_holder = format!(
         "ee-{}-{}",
@@ -69911,33 +70149,6 @@ where
         .with_include_decay_actions(request.include_decay)
         .with_structural_decay(request.structural_decay)
         .with_decay_settings(decay_settings);
-    let effective_database = match (request.database, selected_workspace.as_deref()) {
-        (Some(database), _) => Some(database.to_path_buf()),
-        (None, Some(workspace_path)) => match resolve_cli_database_path(workspace_path, None) {
-            Ok(path) => Some(path),
-            Err(error) => {
-                return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
-            }
-        },
-        (None, None) => None,
-    };
-    let effective_index_dir = match (request.index_dir, selected_workspace.as_deref()) {
-        (Some(index_dir), _) => Some(index_dir.to_path_buf()),
-        (None, Some(workspace_path)) => {
-            match resolve_cli_index_dir(workspace_path, effective_database.as_deref(), None) {
-                Ok(path) => Some(path),
-                Err(error) => {
-                    return write_domain_error(
-                        &error,
-                        cli.renderer(),
-                        stdout,
-                        &mut std::io::stderr(),
-                    );
-                }
-            }
-        }
-        (None, None) => None,
-    };
     if let Some(workspace_path) = selected_workspace.as_ref() {
         runner_options = runner_options.with_workspace_path(workspace_path.clone());
     }
@@ -69989,12 +70200,22 @@ where
         && let Some(history_path) = history_path.as_deref()
     {
         // Only the workspace's own `.ee` may be created here. An explicitly
-        // selected store directory that does not exist means the database
-        // path was wrong, and the job has already failed on it.
+        // selected or configured non-default store directory that does not
+        // exist means the database path was wrong, and the job has already
+        // failed on it.
         let create_store_dir = explicit_database
             .as_deref()
             .and_then(crate::config::workspace::standard_store_dir)
-            .is_none();
+            .is_none()
+            && selected_workspace.as_deref().is_some_and(|workspace_path| {
+                let default_store =
+                    crate::config::workspace::canonical_workspace_root_or_lexical(workspace_path)
+                        .join(".ee");
+                history_path.parent().is_some_and(|parent| {
+                    parent == workspace_path.join(".ee").as_path()
+                        || parent == default_store.as_path()
+                })
+            });
         match append_maintenance_job_history(history_path, &row, create_store_dir) {
             Ok(()) => {
                 history["persisted"] = serde_json::json!(true);
@@ -73376,9 +73597,7 @@ where
 
 fn economy_paths(cli: &Cli, database: Option<&Path>) -> Result<(PathBuf, PathBuf), DomainError> {
     let workspace_path = resolve_cli_workspace_path(&cli.resolve_workspace());
-    let database_path = database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace_path, database)?;
 
     if !database_path.exists() {
         // Canonical storeless identity: exact looked-for path, nearby
@@ -74732,10 +74951,10 @@ where
     E: Write,
 {
     let workspace = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
 
     let state = match parse_optional_tripwire_state(args.state.as_deref()) {
         Ok(state) => state,
@@ -74822,10 +75041,10 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let workspace = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee").join("ee.db"));
+    let database_path = match resolve_cli_database_path(&workspace, args.database.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
 
     let database_path = database_path.exists().then_some(database_path);
     let report = match check_tripwire(&TripwireCheckOptions {
@@ -74908,10 +75127,7 @@ fn revival_sentinel_data_with_connection(
     shared_connection: Option<&DbConnection>,
 ) -> Result<serde_json::Value, DomainError> {
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = resolve_cli_database_path(&workspace_path, args.database.as_deref())?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -77753,6 +77969,429 @@ mod tests {
                 &format!("{label} data command"),
             )?;
         }
+
+        let degraded_report = serde_json::json!({
+            "command": "diag artifacts",
+            "degraded": [{
+                "code": crate::models::degradation::AGENT_MAIL_ARCHIVE_DEGRADED_CODE,
+                "severity": "warning",
+                "message": "Agent Mail archive exceeds retention TTL.",
+                "repair": "Use compress_preserve or ee artifact relocate with a manifest; never delete Agent Mail archive files automatically.",
+                "sources": ["artifact_retention"]
+            }]
+        });
+        let mirrored: serde_json::Value =
+            serde_json::from_str(&super::workspace_response_json_v2(&degraded_report))
+                .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &mirrored["degraded"][0]["code"],
+            &serde_json::json!(crate::models::degradation::AGENT_MAIL_ARCHIVE_DEGRADED_CODE),
+            "workspace_response_json_v2 mirrors data.degraded code",
+        )?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn configured_storage_database_path_reaches_cli_subcommands_and_fails_closed() -> TestResult {
+        let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace_path = tempdir
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|_| tempdir.path().to_path_buf());
+        let workspace = workspace_path.to_string_lossy().into_owned();
+        let ee_dir = workspace_path.join(".ee");
+        fs::create_dir_all(&ee_dir).map_err(|error| error.to_string())?;
+        let config_path = ee_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            "[storage]\ndatabase_path = \".ee/custom-cli.db\"\n",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let (init_exit, _init_stdout, init_stderr) =
+            invoke(&["ee", "--json", "--workspace", &workspace, "init"]);
+        ensure_equal(&init_exit, &ProcessExitCode::Success, "custom-db init exit")?;
+        ensure(init_stderr.is_empty(), "custom-db init stderr clean")?;
+        ensure(
+            ee_dir.join("custom-cli.db").is_file(),
+            "ee init materialized configured .ee/custom-cli.db",
+        )?;
+        ensure(
+            !ee_dir.join("ee.db").exists(),
+            "ee init must not create default .ee/ee.db when storage.database_path is set",
+        )?;
+
+        let (rem_exit, rem_stdout, rem_stderr) = invoke(&[
+            "ee",
+            "--json",
+            "--workspace",
+            &workspace,
+            "remember",
+            "Custom database path sentinel for CLI handler verification.",
+        ]);
+        ensure_equal(
+            &rem_exit,
+            &ProcessExitCode::Success,
+            "custom-db remember exit",
+        )?;
+        ensure(rem_stderr.is_empty(), "custom-db remember stderr clean")?;
+        let remembered: serde_json::Value =
+            serde_json::from_str(&rem_stdout).map_err(|error| error.to_string())?;
+        let memory_id = remembered["data"]["memory_id"]
+            .as_str()
+            .ok_or_else(|| "remember output missing data.memory_id".to_owned())?;
+
+        let (db_status_exit, db_status_stdout, _) =
+            invoke(&["ee", "--json", "--workspace", &workspace, "db", "status"]);
+        ensure_equal(
+            &db_status_exit,
+            &ProcessExitCode::Success,
+            "db status reads configured database",
+        )?;
+        let db_status: serde_json::Value =
+            serde_json::from_str(&db_status_stdout).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &db_status["data"]["report"]["exists"],
+            &serde_json::json!(true),
+            "db status sees configured database exists",
+        )?;
+        ensure(
+            db_status["data"]["report"]["databasePath"]
+                .as_str()
+                .is_some_and(|path| path.ends_with("custom-cli.db")),
+            "db status reports custom-cli.db path",
+        )?;
+
+        let (mig_exit, mig_stdout, _) = invoke(&[
+            "ee",
+            "--json",
+            "--workspace",
+            &workspace,
+            "db",
+            "migrations",
+        ]);
+        ensure_equal(
+            &mig_exit,
+            &ProcessExitCode::Success,
+            "db migrations reads configured database",
+        )?;
+        let mig_json: serde_json::Value =
+            serde_json::from_str(&mig_stdout).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &mig_json["data"]["report"]["exists"],
+            &serde_json::json!(true),
+            "db migrations sees configured database exists",
+        )?;
+
+        for (label, argv) in [
+            (
+                "ask",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "ask",
+                    "custom database path sentinel",
+                    "--read-only",
+                ],
+            ),
+            (
+                "why",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "why",
+                    memory_id,
+                ],
+            ),
+            (
+                "timeline",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "timeline",
+                    "custom",
+                    "--as-of",
+                    "2099-01-01T00:00:00Z",
+                ],
+            ),
+            (
+                "outcome trace",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "outcome",
+                    "trace",
+                    memory_id,
+                ],
+            ),
+            (
+                "primer",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "primer",
+                    "--no-global",
+                    "--no-persist",
+                ],
+            ),
+            (
+                "graph neighborhood",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "graph",
+                    "neighborhood",
+                    memory_id,
+                ],
+            ),
+            (
+                "diag advisory-lock",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "diag",
+                    "advisory-lock",
+                    "--list",
+                ],
+            ),
+            (
+                "conflict list",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "conflict",
+                    "list",
+                ],
+            ),
+            (
+                "certificate list",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "certificate",
+                    "list",
+                ],
+            ),
+            (
+                "tripwire list",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "tripwire",
+                    "list",
+                ],
+            ),
+        ] {
+            let (exit, stdout, stderr) = invoke(&argv);
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::Success,
+                &format!(
+                    "{label} reads configured custom-cli.db (stderr={stderr}, stdout={stdout})"
+                ),
+            )?;
+        }
+
+        // Negative control: invalid [storage].database_path must fail closed
+        // with Configuration across these CLI commands instead of silently
+        // falling back to .ee/ee.db.
+        fs::write(&config_path, "[storage]\ndatabase_path = \"\"\n")
+            .map_err(|error| error.to_string())?;
+        for (label, argv) in [
+            (
+                "db status",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "db",
+                    "status",
+                ],
+            ),
+            (
+                "db migrations",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "db",
+                    "migrations",
+                ],
+            ),
+            (
+                "ask",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "ask",
+                    "custom database path sentinel",
+                    "--read-only",
+                ],
+            ),
+            (
+                "why",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "why",
+                    memory_id,
+                ],
+            ),
+            (
+                "timeline",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "timeline",
+                    "custom",
+                    "--as-of",
+                    "2099-01-01T00:00:00Z",
+                ],
+            ),
+            (
+                "outcome trace",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "outcome",
+                    "trace",
+                    memory_id,
+                ],
+            ),
+            (
+                "primer",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "primer",
+                    "--no-global",
+                    "--no-persist",
+                ],
+            ),
+            (
+                "graph neighborhood",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "graph",
+                    "neighborhood",
+                    memory_id,
+                ],
+            ),
+            (
+                "diag advisory-lock",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "diag",
+                    "advisory-lock",
+                    "--list",
+                ],
+            ),
+            (
+                "conflict list",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "conflict",
+                    "list",
+                ],
+            ),
+            (
+                "certificate list",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "certificate",
+                    "list",
+                ],
+            ),
+            (
+                "tripwire list",
+                vec![
+                    "ee",
+                    "--json",
+                    "--workspace",
+                    workspace.as_str(),
+                    "tripwire",
+                    "list",
+                ],
+            ),
+        ] {
+            let (exit, _stdout, _stderr) = invoke(&argv);
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::Configuration,
+                &format!("{label} fails closed on invalid storage.database_path"),
+            )?;
+        }
+
+        // Advisory contract: `ee preflight check` stays exit-zero when storage
+        // configuration fails and records the gap in `degraded[]`.
+        let (preflight_exit, preflight_stdout, _) = invoke(&[
+            "ee",
+            "--json",
+            "--workspace",
+            &workspace,
+            "preflight",
+            "check",
+            "--cmd",
+            "echo ok",
+        ]);
+        ensure_equal(
+            &preflight_exit,
+            &ProcessExitCode::Success,
+            "preflight check stays exit-zero on storage config failure",
+        )?;
+        let preflight_json: serde_json::Value =
+            serde_json::from_str(&preflight_stdout).map_err(|error| error.to_string())?;
+        ensure(
+            preflight_json["degraded"]
+                .as_array()
+                .is_some_and(|entries| !entries.is_empty()),
+            "preflight check surfaces degraded entry on storage config failure",
+        )?;
 
         Ok(())
     }

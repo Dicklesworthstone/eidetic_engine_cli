@@ -2741,10 +2741,14 @@ where
         }
     } else {
         let workspace_path = cli.resolve_workspace();
-        let database_path = args
-            .database
-            .clone()
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+        let database_path =
+            match crate::core::config_surface::resolve_workspace_database_path_or_domain(
+                &workspace_path,
+                args.database.as_deref(),
+            ) {
+                Ok(path) => path,
+                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+            };
         let result = if database_path.is_file() {
             open_mesh_connection(&database_path).and_then(|connection| {
                 connection.with_write_owner_fence(
@@ -2806,10 +2810,14 @@ where
         }
     } else {
         let workspace_path = cli.resolve_workspace();
-        let database_path = args
-            .database
-            .clone()
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+        let database_path =
+            match crate::core::config_surface::resolve_workspace_database_path_or_domain(
+                &workspace_path,
+                args.database.as_deref(),
+            ) {
+                Ok(path) => path,
+                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+            };
         let result = if database_path.is_file() {
             open_mesh_connection(&database_path).and_then(|connection| {
                 connection.with_write_owner_fence(
@@ -4283,10 +4291,13 @@ where
         return write_domain_error(&error, cli.renderer(), stdout, stderr);
     }
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        args.database.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     if !database_path.is_file() {
         let snapshot = match build_snapshot(cli, args.database.as_deref()) {
             Ok(snapshot) => snapshot,
@@ -4944,9 +4955,10 @@ fn build_snapshot(
     database_override: Option<&Path>,
 ) -> Result<MeshForegroundSnapshot, DomainError> {
     let workspace_path = cli.resolve_workspace();
-    let database_path = database_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        database_override,
+    )?;
     let initialized = database_path.is_file();
     if initialized {
         let connection = open_mesh_connection(&database_path)?;
@@ -4986,9 +4998,10 @@ fn build_snapshot_from_connection(
     connection: &DbConnection,
 ) -> Result<MeshForegroundSnapshot, DomainError> {
     let workspace_path = cli.resolve_workspace();
-    let database_path = database_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        database_override,
+    )?;
     let (_, mode) = mesh_config_for_workspace(&workspace_path)?;
     let (mesh_enabled, _) =
         crate::mesh::foreground_cli::mesh_enabled_for_store(&workspace_path, connection);
@@ -6051,9 +6064,10 @@ where
     H: FnOnce(&DbConnection),
 {
     let workspace_path = cli.resolve_workspace();
-    let database_path = database_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        database_override,
+    )?;
     if !database_path.is_file() {
         return Err(DomainError::Storage {
             message: format!(

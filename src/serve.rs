@@ -1975,7 +1975,10 @@ fn serve_why_payload_json(request: &ServeHttpRequest) -> Result<JsonValue, Domai
                 "GET /v1/why/{memory_id} requires exactly one memory ID path segment.",
             )
         })?;
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        None,
+    )?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }

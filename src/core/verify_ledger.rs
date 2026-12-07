@@ -1251,7 +1251,17 @@ pub fn summarize_rch_verify_ledger_status_for_workspace(
     let Some(workspace_path) = workspace_path else {
         return RchVerifyLedgerStatusReport::not_inspected();
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path =
+        match crate::core::config_surface::resolve_workspace_database_path(workspace_path, None) {
+            Ok(path) => path,
+            Err(_) => {
+                return RchVerifyLedgerStatusReport::unavailable(
+                    "unavailable",
+                    "ee config get storage.database_path",
+                    "Storage database path could not be resolved.",
+                );
+            }
+        };
     if !database_path.exists() {
         return RchVerifyLedgerStatusReport::not_initialized();
     }

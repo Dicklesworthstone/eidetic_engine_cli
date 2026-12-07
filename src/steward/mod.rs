@@ -7083,10 +7083,9 @@ impl ManualRunner {
 
     fn resolve_database_path(&self) -> Option<PathBuf> {
         self.options.database_path.clone().or_else(|| {
-            self.options.workspace_path.as_ref().map(|workspace| {
+            self.options.workspace_path.as_ref().and_then(|workspace| {
                 let normalized = normalize_runner_workspace_path(workspace);
-                crate::core::config_surface::resolve_workspace_database_path(&normalized, None)
-                    .unwrap_or_else(|_| normalized.join(".ee").join("ee.db"))
+                crate::core::config_surface::resolve_workspace_database_path(&normalized, None).ok()
             })
         })
     }
@@ -8472,7 +8471,9 @@ fn background_scheduler_job_types(workspace: &str) -> Vec<JobType> {
 #[cfg_attr(not(test), expect(dead_code, reason = "replaced by durable_scheduler"))]
 fn background_index_jobs_need_processing(workspace: &Path) -> Result<bool, String> {
     let workspace = normalize_runner_workspace_path(workspace);
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path(&workspace, None)
+            .map_err(|error| format!("Failed to resolve background index store path: {error}"))?;
     match fs::symlink_metadata(&database_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("Failed to inspect background index store: {error}")),

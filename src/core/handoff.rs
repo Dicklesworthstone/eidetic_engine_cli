@@ -2184,7 +2184,8 @@ fn record_handoff_insecure_load_audit(
     capsule_bytes: &str,
     capsule_id: &str,
 ) -> Result<String, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path_or_domain(workspace, None)?;
     let conn = open_handoff_audit_connection(workspace, "insecure HMAC bypass")?;
     let audit_id = generate_audit_id();
     let details = serde_json::json!({
@@ -2221,7 +2222,8 @@ fn record_handoff_hmac_verify_failure_audit(
     capsule_id: &str,
     error: &DomainError,
 ) -> Result<String, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path_or_domain(workspace, None)?;
     let conn = open_handoff_audit_connection(workspace, "HMAC verification failure")?;
     let audit_id = generate_audit_id();
     let details = serde_json::json!({
@@ -2261,7 +2263,8 @@ fn record_handoff_hmac_rotate_audit(
     new_hmac_prefix: &str,
     body_sha256: &str,
 ) -> Result<String, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path_or_domain(workspace, None)?;
     let conn = open_handoff_audit_connection(workspace, "HMAC key rotation")?;
     let audit_id = generate_audit_id();
     let details = serde_json::json!({
@@ -2297,7 +2300,8 @@ fn open_handoff_audit_connection(
     workspace: &Path,
     operation: &str,
 ) -> Result<DbConnection, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path_or_domain(workspace, None)?;
     DbConnection::open_file(&database_path)
         .map_err(|error| handoff_audit_storage_error(operation, &database_path, error.to_string()))
 }
@@ -4318,7 +4322,9 @@ pub fn create_handoff(options: &CreateOptions) -> Result<CreateReport, DomainErr
     // body uses templated section placeholders. The hash is computed
     // from the DB file at <workspace>/.ee/ee.db when present;
     // otherwise None (preview-on-empty-workspace path).
-    let db_path = options.workspace.join(".ee").join("ee.db");
+    let db_path =
+        crate::core::config_surface::resolve_workspace_database_path(&options.workspace, None)
+            .unwrap_or_else(|_| options.workspace.join(".ee").join("ee.db"));
     let workspace_state_hash = compute_workspace_state_hash(&db_path);
     let memory_snapshot = compute_capsule_memory_snapshot(&db_path, &created_at);
     if let Some(snapshot) = &memory_snapshot {
@@ -5000,7 +5006,9 @@ fn compute_stale_snapshot_state(
         .get("memory_snapshot")
         .and_then(|v| serde_json::from_value::<CapsuleMemorySnapshot>(v.clone()).ok());
 
-    let db_path = workspace_path.join(".ee").join("ee.db");
+    let db_path =
+        crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+            .unwrap_or_else(|_| workspace_path.join(".ee").join("ee.db"));
     let current = compute_workspace_state_hash(&db_path);
     let computed_at = Utc::now().to_rfc3339();
     let current_snapshot = compute_capsule_memory_snapshot(&db_path, &computed_at);

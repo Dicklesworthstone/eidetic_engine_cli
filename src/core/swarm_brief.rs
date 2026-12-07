@@ -2946,7 +2946,25 @@ impl SwarmBriefSourceAdapter for MemoryDriftSourceAdapter {
     fn collect(&self, options: &SwarmBriefCollectOptions) -> SwarmBriefSourceOutput {
         let source = SwarmBriefSourceKind::MemoryDrift;
         let provenance = SwarmBriefSourceProvenance::local_probe();
-        let database_path = memory_drift_database_path(&options.workspace);
+        let database_path = match memory_drift_database_path(&options.workspace) {
+            Ok(path) => path,
+            Err(error) => {
+                let degradation = SwarmBriefDegradation::warning(
+                    source,
+                    MEMORY_DRIFT_REPORT_UNAVAILABLE_CODE,
+                    format!("Failed to resolve storage.database_path: {error}"),
+                    Some("ee config get storage.database_path".to_string()),
+                );
+                return SwarmBriefSourceOutput {
+                    snapshot: SwarmBriefSourceSnapshot::unavailable(
+                        source,
+                        provenance,
+                        degradation,
+                    ),
+                    contribution: SwarmBriefContribution::None,
+                };
+            }
+        };
         if let Err(error) = validate_memory_drift_database_path(&database_path) {
             let degradation = SwarmBriefDegradation::warning(
                 source,
@@ -3268,8 +3286,10 @@ fn hash_preview(value: &str) -> String {
     preview
 }
 
-fn memory_drift_database_path(workspace: &Path) -> PathBuf {
-    workspace.join(".ee").join("ee.db")
+fn memory_drift_database_path(
+    workspace: &Path,
+) -> Result<PathBuf, crate::core::config_surface::ConfigSurfaceError> {
+    crate::core::config_surface::resolve_workspace_database_path(workspace, None)
 }
 
 fn validate_memory_drift_database_path(database_path: &Path) -> io::Result<()> {
@@ -3648,11 +3668,15 @@ fn attach_knowledge_gaps(
     workspace: &Path,
     shared_connection: Option<&DbConnection>,
 ) {
-    let database_path = workspace.join(".ee").join("ee.db");
     let owned_connection;
     let connection = if let Some(conn) = shared_connection {
         conn
     } else {
+        let Ok(database_path) =
+            crate::core::config_surface::resolve_workspace_database_path(workspace, None)
+        else {
+            return;
+        };
         let Ok(conn) = DbConnection::open_file_read_only(&database_path) else {
             return;
         };

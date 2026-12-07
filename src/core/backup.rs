@@ -2418,7 +2418,7 @@ fn reconcile_derived_recovery_inventory(
 /// backup artifact cannot be created without overwriting existing data.
 pub fn create_backup(options: &BackupCreateOptions) -> Result<BackupCreateReport, DomainError> {
     let workspace_path = normalize_path(&options.workspace_path);
-    let database_path = database_path(options, &workspace_path);
+    let database_path = database_path(options, &workspace_path)?;
     if !database_path.is_file() {
         // Exit-10 storeless-miss contract: an addressed-but-absent store is an
         // addressing miss, not a storage failure.
@@ -13860,11 +13860,21 @@ fn normalized_label(label: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn database_path(options: &BackupCreateOptions, workspace_path: &Path) -> PathBuf {
-    options
-        .database_path
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(WORKSPACE_MARKER).join(DEFAULT_DB_FILE))
+fn database_path(
+    options: &BackupCreateOptions,
+    workspace_path: &Path,
+) -> Result<PathBuf, DomainError> {
+    crate::core::config_surface::resolve_workspace_database_path(
+        workspace_path,
+        options.database_path.as_deref(),
+    )
+    .map_err(|error| DomainError::Configuration {
+        message: format!("Failed to resolve storage.database_path: {error}"),
+        repair: Some(
+            "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                .to_owned(),
+        ),
+    })
 }
 
 fn backup_root(options: &BackupCreateOptions, workspace_path: &Path) -> PathBuf {

@@ -2961,7 +2961,17 @@ pub(crate) fn gather_verification_posture_with_connection(
     let Some(workspace_path) = workspace_path else {
         return VerificationPostureReport::not_inspected();
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path =
+        match crate::core::config_surface::resolve_workspace_database_path(workspace_path, None) {
+            Ok(path) => path,
+            Err(_) => {
+                return VerificationPostureReport::unavailable(
+                    "unavailable",
+                    "verification_ledger_unreadable",
+                    "ee config get storage.database_path",
+                );
+            }
+        };
     if !database_path.exists() {
         return VerificationPostureReport::unavailable(
             "not_initialized",

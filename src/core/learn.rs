@@ -728,7 +728,7 @@ pub fn show_gaps_with_connection(
         .workspace
         .canonicalize()
         .unwrap_or_else(|_| normalize_workspace_path(&options.workspace));
-    let database_path = learning_database_path(None, &canonical_workspace);
+    let database_path = learning_database_path(None, &canonical_workspace)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -2265,7 +2265,7 @@ pub fn observe_experiment(
     }
 
     let database_path =
-        learning_database_path(options.database_path.as_deref(), &options.workspace);
+        learning_database_path(options.database_path.as_deref(), &options.workspace)?;
     let workspace_id = ensure_learning_workspace(
         &database_path,
         &options.workspace,
@@ -2395,7 +2395,7 @@ pub fn close_experiment(options: &LearnCloseOptions) -> Result<LearnCloseReport,
     }
 
     let database_path =
-        learning_database_path(options.database_path.as_deref(), &options.workspace);
+        learning_database_path(options.database_path.as_deref(), &options.workspace)?;
     let workspace_id = ensure_learning_workspace(
         &database_path,
         &options.workspace,
@@ -2441,17 +2441,19 @@ pub fn close_experiment(options: &LearnCloseOptions) -> Result<LearnCloseReport,
     })
 }
 
-fn learning_database_path(database_path: Option<&Path>, workspace: &Path) -> PathBuf {
-    crate::core::config_surface::resolve_workspace_database_path(workspace, database_path)
-        .unwrap_or_else(|_| {
-            database_path.map(Path::to_path_buf).unwrap_or_else(|| {
-                workspace
-                    .canonicalize()
-                    .unwrap_or_else(|_| normalize_workspace_path(workspace))
-                    .join(".ee")
-                    .join("ee.db")
-            })
-        })
+fn learning_database_path(
+    database_path: Option<&Path>,
+    workspace: &Path,
+) -> Result<PathBuf, DomainError> {
+    crate::core::config_surface::resolve_workspace_database_path(workspace, database_path).map_err(
+        |error| DomainError::Configuration {
+            message: format!("Failed to resolve storage.database_path: {error}"),
+            repair: Some(
+                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                    .to_owned(),
+            ),
+        },
+    )
 }
 
 fn ensure_learning_workspace(
@@ -3176,7 +3178,7 @@ fn propose_experiments_with_boundary(
         &snapshot.feedback_events,
     );
     before_persist()?;
-    let database_path = learning_database_path(None, &options.workspace);
+    let database_path = learning_database_path(None, &options.workspace)?;
     let connection =
         DbConnection::open_file(&database_path).map_err(|error| DomainError::Storage {
             message: format!("Failed to open database: {error}"),
@@ -4042,7 +4044,7 @@ fn load_learning_snapshot_with_boundary(
     let canonical_workspace = workspace
         .canonicalize()
         .unwrap_or_else(|_| normalize_workspace_path(workspace));
-    let database_path = learning_database_path(None, &canonical_workspace);
+    let database_path = learning_database_path(None, &canonical_workspace)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }

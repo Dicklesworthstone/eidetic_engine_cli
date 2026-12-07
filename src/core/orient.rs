@@ -444,12 +444,14 @@ pub fn orient_fast_content_with_connection(
 ) -> OrientFastContentReport {
     let pack_options = orient_fast_pack_options(options);
     let mut issues = Vec::new();
-    let database_path = options
-        .database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| options.workspace_path.join(".ee").join("ee.db"));
-    let owned_connection = if shared_connection.is_none() && database_path.exists() {
-        DbConnection::open_file_read_only(&database_path).ok()
+    let owned_connection = if shared_connection.is_none() {
+        crate::core::config_surface::resolve_workspace_database_path(
+            options.workspace_path,
+            options.database_path,
+        )
+        .ok()
+        .filter(|path| path.exists())
+        .and_then(|path| DbConnection::open_file_read_only(&path).ok())
     } else {
         None
     };
@@ -616,10 +618,15 @@ fn orient_fast_relevant_content(
     options: &OrientFastContentOptions<'_>,
     shared_connection: Option<&DbConnection>,
 ) -> Result<(Vec<OrientFastContentItem>, Vec<OrientFastContentIssue>), OrientFastContentIssue> {
-    let database_path = options
-        .database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| options.workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        options.workspace_path,
+        options.database_path,
+    )
+    .map_err(|error| {
+        orient_fast_relevant_unavailable(format!(
+            "Bounded lexical retrieval could not resolve storage.database_path: {error}"
+        ))
+    })?;
     let owned_connection;
     let connection = if let Some(conn) = shared_connection {
         conn
@@ -1604,6 +1611,17 @@ pub fn resolved_addressed_database_path(workspace_path: &Path) -> PathBuf {
         .canonicalize()
         .unwrap_or_else(|_| workspace_path.to_path_buf());
     let default_database = workspace_root.join(".ee").join("ee.db");
+    let canonical_default_database =
+        crate::config::workspace::canonical_workspace_root_or_lexical(workspace_path)
+            .join(".ee")
+            .join("ee.db");
+    if let Ok(configured_database) =
+        crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+        && configured_database != default_database
+        && configured_database != canonical_default_database
+    {
+        return configured_database;
+    }
     let campaign_database = workspace_root.join(".ee-campaign").join("ee.db");
 
     match std::fs::symlink_metadata(&default_database) {
@@ -1665,7 +1683,9 @@ pub fn discover_nearby_stores(
     let workspace_root = workspace_path
         .canonicalize()
         .unwrap_or_else(|_| workspace_path.to_path_buf());
-    let addressed_database = workspace_root.join(".ee").join("ee.db");
+    let addressed_database =
+        crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+            .unwrap_or_else(|_| workspace_root.join(".ee").join("ee.db"));
     discover_nearby_stores_with_registry(workspace_path, &addressed_database, budget, None)
 }
 

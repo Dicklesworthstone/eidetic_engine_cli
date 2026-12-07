@@ -2397,9 +2397,15 @@ fn agent_profile_evidence_json(workspace: &Path) -> String {
     stable_json(&collect_agent_profile_evidence(workspace))
 }
 
+fn support_bundle_database_path(workspace: &Path) -> Option<PathBuf> {
+    crate::core::config_surface::resolve_workspace_database_path(workspace, None).ok()
+}
+
 fn collect_agent_profile_evidence(workspace: &Path) -> Value {
-    let database_path = workspace.join(".ee").join("ee.db");
-    let database_present = support_bundle_database_path_is_regular(&database_path);
+    let database_path = support_bundle_database_path(workspace);
+    let database_present = database_path
+        .as_deref()
+        .is_some_and(support_bundle_database_path_is_regular);
     let mut database = json!({
         "present": database_present,
         "readable": false,
@@ -2412,6 +2418,9 @@ fn collect_agent_profile_evidence(workspace: &Path) -> Value {
     if !database_present {
         return agent_profile_evidence_value("database_missing", database, Vec::new());
     }
+    let Some(database_path) = database_path else {
+        return agent_profile_evidence_value("database_missing", database, Vec::new());
+    };
 
     let Ok(connection) = DbConnection::open_file(&database_path) else {
         return agent_profile_evidence_value("database_unreadable", database, Vec::new());
@@ -2726,8 +2735,10 @@ fn collect_cache_hotset_snapshot(
     workspace: &Path,
     cache_state: &CacheDirectoryState,
 ) -> CacheHotsetSnapshot {
-    let database_path = workspace.join(".ee").join("ee.db");
-    let database_present = support_bundle_database_path_is_regular(&database_path);
+    let database_path = support_bundle_database_path(workspace);
+    let database_present = database_path
+        .as_deref()
+        .is_some_and(support_bundle_database_path_is_regular);
     let mut snapshot = CacheHotsetSnapshot {
         database_present,
         ..CacheHotsetSnapshot::default()
@@ -2736,6 +2747,10 @@ fn collect_cache_hotset_snapshot(
         snapshot.generation = cache_source_generation(&snapshot, cache_state);
         return snapshot;
     }
+    let Some(database_path) = database_path else {
+        snapshot.generation = cache_source_generation(&snapshot, cache_state);
+        return snapshot;
+    };
 
     let Ok(connection) = DbConnection::open_file(&database_path) else {
         snapshot.generation = cache_source_generation(&snapshot, cache_state);
@@ -5111,8 +5126,10 @@ fn unavailable_local_cargo_process_scan_json(reason: &str, detail: Option<&str>)
 }
 
 pub(crate) fn collect_pack_replay_summary(workspace: &Path) -> Value {
-    let database_path = workspace.join(".ee").join("ee.db");
-    let database_present = support_bundle_database_path_is_regular(&database_path);
+    let database_path = support_bundle_database_path(workspace);
+    let database_present = database_path
+        .as_deref()
+        .is_some_and(support_bundle_database_path_is_regular);
     let mut database = json!({
         "present": database_present,
         "readable": false,
@@ -5132,6 +5149,9 @@ pub(crate) fn collect_pack_replay_summary(workspace: &Path) -> Value {
     if !database_present {
         return pack_replay_summary_value("database_missing", database, Vec::new());
     }
+    let Some(database_path) = database_path else {
+        return pack_replay_summary_value("database_missing", database, Vec::new());
+    };
 
     let Ok(connection) = DbConnection::open_file_read_only(&database_path) else {
         return pack_replay_summary_value("database_unreadable", database, Vec::new());
@@ -6384,7 +6404,9 @@ fn support_bundle_workspace_row(
 }
 
 fn collect_audit_entries(workspace: &Path, limit: u32) -> String {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let Some(database_path) = support_bundle_database_path(workspace) else {
+        return "[]".to_string();
+    };
     if !support_bundle_database_path_is_regular(&database_path) {
         return "[]".to_string();
     }
@@ -6427,7 +6449,13 @@ fn memory_drift_summary_json(workspace: &Path, limit: u32) -> String {
 }
 
 fn collect_memory_drift_support_summary(workspace: &Path, limit: u32) -> Value {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let Some(database_path) = support_bundle_database_path(workspace) else {
+        return super::memory_drift::memory_drift_support_summary_unavailable(
+            "database_unavailable",
+            super::memory_drift::MEMORY_DRIFT_REPORT_UNAVAILABLE_CODE,
+            "Memory drift report could not be collected read-only before evidence inspection because the workspace database is missing or unsafe to read.",
+        );
+    };
     if !support_bundle_database_path_is_regular(&database_path) {
         return super::memory_drift::memory_drift_support_summary_unavailable(
             "database_unavailable",
@@ -6469,10 +6497,27 @@ fn memory_drift_support_summary_unavailable_from_report_error(error: &DomainErro
 }
 
 fn collect_verification_evidence_summary(workspace: &Path, limit: u32) -> Value {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path = support_bundle_database_path(workspace);
+    let database_display_path = database_path
+        .as_deref()
+        .and_then(|path| {
+            let canonical_ws =
+                crate::config::workspace::canonical_workspace_root_or_lexical(workspace);
+            path.strip_prefix(&canonical_ws)
+                .or_else(|_| path.strip_prefix(workspace))
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        })
+        .unwrap_or_else(|| {
+            if database_path.is_some() {
+                "<configured>".to_owned()
+            } else {
+                ".ee/ee.db".to_owned()
+            }
+        });
     let mut database = json!({
-        "path": ".ee/ee.db",
-        "present": database_path.exists(),
+        "path": database_display_path,
+        "present": database_path.as_deref().is_some_and(Path::exists),
         "readable": false,
         "workspaceMatched": false,
         "queriedAuditRows": 0,
@@ -6481,6 +6526,9 @@ fn collect_verification_evidence_summary(workspace: &Path, limit: u32) -> Value 
         "summarizedRecordCount": 0,
     });
 
+    let Some(database_path) = database_path else {
+        return verification_evidence_summary_value("database_unavailable", database, Vec::new());
+    };
     if !support_bundle_database_path_is_regular(&database_path) {
         return verification_evidence_summary_value("database_unavailable", database, Vec::new());
     }

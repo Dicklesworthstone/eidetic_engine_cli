@@ -286,9 +286,10 @@ fn with_evidence_store<T>(
     write_boundary: EvidenceWriteBoundary,
     apply: impl Fn(&DbConnection, &str) -> Result<T, DomainError>,
 ) -> Result<T, DomainError> {
-    let database_path = database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee/ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        workspace_path,
+        database_path,
+    )?;
     super::ensure_addressed_database_exists(&database_path)?;
     let connection = if dry_run {
         DbConnection::open_file_read_only(&database_path)

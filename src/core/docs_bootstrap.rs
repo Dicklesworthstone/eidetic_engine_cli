@@ -540,10 +540,10 @@ pub fn apply_docs_bootstrap(
         });
     }
 
-    let database_path = options
-        .database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        workspace_path,
+        options.database_path,
+    )?;
     let mut degraded = run.degraded.clone();
     let mut candidates = Vec::new();
     let mut approved_candidate_ids = Vec::new();

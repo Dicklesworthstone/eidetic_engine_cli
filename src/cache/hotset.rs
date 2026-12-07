@@ -1391,7 +1391,31 @@ pub fn apply_cache_prewarm(
     let byte_cap = options.budget.max_bytes as u64;
     let mut bytes_read_total: u64 = 0;
 
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = match crate::core::config_surface::resolve_workspace_database_path(
+        workspace_path,
+        None,
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            degraded.push(json!({
+                "code": PREWARM_APPLY_STORE_MISSING_CODE,
+                "severity": "medium",
+                "message": format!(
+                    "Cache prewarm --apply abstained: failed to resolve storage.database_path: {error}"
+                ),
+                "repair": "ee config get storage.database_path",
+            }));
+            return (
+                json!({
+                    "status": "abstained",
+                    "classes": {},
+                    "bytesRead": 0,
+                    "byteCap": byte_cap,
+                }),
+                degraded,
+            );
+        }
+    };
     if !database_path.is_file() {
         degraded.push(json!({
             "code": PREWARM_APPLY_STORE_MISSING_CODE,
@@ -1414,7 +1438,18 @@ pub fn apply_cache_prewarm(
     }
 
     // --- search: bounded chunked reads of the index directory ---
-    let index_dir = workspace_path.join(".ee").join("index");
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
+        workspace_path,
+        Some(&database_path),
+        None,
+    )
+    .unwrap_or_else(|_| {
+        crate::config::workspace::resolve_store_index_dir(
+            workspace_path,
+            Some(&database_path),
+            None,
+        )
+    });
     let search_class = if index_dir.is_dir() {
         let mut files_touched = 0u64;
         let mut bytes_read = 0u64;

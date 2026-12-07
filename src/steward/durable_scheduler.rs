@@ -165,7 +165,9 @@ fn select_index_job(
 }
 
 fn index_jobs_need_processing(workspace: &Path) -> Result<bool, String> {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path(workspace, None)
+            .map_err(|error| format!("Resolve background index store path: {error}"))?;
     match std::fs::symlink_metadata(&database_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("Inspect background index store: {error}")),

@@ -1618,7 +1618,11 @@ pub fn analyze_clustering(options: &ClusteringAnalysisOptions) -> ClusteringAnal
     let Some(workspace_path) = resolve_clustering_workspace_path(&options.workspace) else {
         return ClusteringAnalysisReport::no_candidates();
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let Ok(database_path) =
+        crate::core::config_surface::resolve_workspace_database_path(&workspace_path, None)
+    else {
+        return ClusteringAnalysisReport::no_candidates();
+    };
     if !database_path.exists() {
         return ClusteringAnalysisReport::no_candidates();
     }

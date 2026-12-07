@@ -253,21 +253,32 @@ def isolated_env(sandbox_root, extra=None):
     xdg_cache = sandbox_root / "xdg-cache"
     for d in (home, xdg_cfg, xdg_data, xdg_cache):
         d.mkdir(parents=True, exist_ok=True)
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": str(home),
-        "XDG_CONFIG_HOME": str(xdg_cfg),
-        "XDG_DATA_HOME": str(xdg_data),
-        "XDG_CACHE_HOME": str(xdg_cache),
-        "EE_EMBED_DOWNLOAD": "off",
-        "EE_FS_BOUNDARY": str(sandbox_root),
-    }
+    env = dict(
+        PATH=os.environ.get("PATH", "/usr/bin:/bin"),
+        HOME=str(home),
+        XDG_CONFIG_HOME=str(xdg_cfg),
+        XDG_DATA_HOME=str(xdg_data),
+        XDG_CACHE_HOME=str(xdg_cache),
+        EE_EMBED_DOWNLOAD="off",
+        EE_FS_BOUNDARY=str(sandbox_root),
+    )
     if extra:
         env.update(extra)
     return env
 
 
-def run_ee_json(ee_bin, args, env, expected_rc, case_id, arm, surface, workspace, check_fn=None):
+def run_ee_json(
+    ee_bin,
+    args,
+    env,
+    expected_rc,
+    case_id,
+    arm,
+    surface,
+    workspace,
+    check_fn=None,
+    expected_schema=None,
+):
     t0 = time.monotonic()
     proc = subprocess.run([ee_bin, *args], env=env, capture_output=True, text=True)
     elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -277,10 +288,10 @@ def run_ee_json(ee_bin, args, env, expected_rc, case_id, arm, surface, workspace
     # Cross-surface JSON/stderr purity check (bd-p1b4e)
     try:
         parsed = json.loads(proc.stdout)
-        expected_schema = "ee.response.v2" if expected_rc == 0 else "ee.error.v2"
-        if parsed.get("schema") != expected_schema:
+        want_schema = expected_schema or ("ee.response.v2" if expected_rc == 0 else "ee.error.v2")
+        if parsed.get("schema") != want_schema:
             ok = False
-            notes.append(f"schema={parsed.get('schema')} != {expected_schema}")
+            notes.append(f"schema={parsed.get('schema')} != {want_schema}")
     except Exception as exc:
         ok = False
         notes.append(f"stdout not pure JSON: {exc}")
@@ -476,6 +487,39 @@ def run_part2_cli_e2e(ee_bin):
                 ws,
             )
 
+        # Storeless recorder link dry-run preview (rfm-040): must succeed without
+        # creating `.ee` or `.ee/ee.db`.
+        dry_ws = sandbox / "ws_recorder_dry_run"
+        dry_ws.mkdir(parents=True, exist_ok=True)
+        run_ee_json(
+            ee_bin,
+            [
+                "--workspace",
+                str(dry_ws),
+                "--json",
+                "recorder",
+                "link",
+                "add",
+                "run_rc101_dry",
+                "--type",
+                "context_pack",
+                "--artifact-id",
+                "pack_rc101_dry",
+                "--dry-run",
+            ],
+            env,
+            0,
+            "e2e_recorder_link_add_dry_run_storeless",
+            "positive",
+            "cli_e2e_recorder_links",
+            dry_ws,
+            check_fn=lambda j, _: (
+                j.get("data", {}).get("schema") == "ee.recorder.links.v2"
+                and j.get("data", {}).get("dryRun") is True
+                and not (dry_ws / ".ee").exists(),
+                f"schema={j.get('data', {}).get('schema')} dryRun={j.get('data', {}).get('dryRun')} ee_exists={(dry_ws / '.ee').exists()}",
+            ),
+        )
         if run_id and fb_id:
             run_ee_json(
                 ee_bin,
@@ -796,7 +840,11 @@ def run_part2_cli_e2e(ee_bin):
             "cli_e2e_config_98",
             ws,
         )
-        hw_mem_id = ((fresh_mem_json or {}).get("data") or {}).get("memoryId") or ""
+        hw_mem_id = (
+            ((fresh_mem_json or {}).get("data") or {}).get("memoryId")
+            or ((fresh_mem_json or {}).get("data") or {}).get("memory_id")
+            or ""
+        )
         if not hw_mem_id:
             failures.append(("e2e_harmful_weight_mem_id", "missing memoryId for harmful_weight target"))
         else:
@@ -825,6 +873,48 @@ def run_part2_cli_e2e(ee_bin):
                     f"confidence.after={((j.get('data') or {}).get('confidence') or {}).get('after')}",
                 ),
             )
+
+        # Verify EE_DATABASE_PATH / EE_INDEX_DIR redirect + EE_FS_BOUNDARY escape refusal (.98)
+        alt_ws = sandbox / "alt-storage-ws"
+        alt_ws.mkdir(parents=True, exist_ok=True)
+        alt_db = sandbox / "alt-store" / "redirected.db"
+        alt_idx = sandbox / "alt-index"
+        alt_env = dict(
+            env,
+            EE_DATABASE_PATH=str(alt_db),
+            EE_INDEX_DIR=str(alt_idx),
+        )
+        run_ee_json(
+            ee_bin,
+            ["--workspace", str(alt_ws), "--json", "init"],
+            alt_env,
+            0,
+            "e2e_storage_env_redirect_init",
+            "positive",
+            "cli_e2e_config_98",
+            alt_ws,
+            check_fn=lambda j, _: (
+                alt_db.is_file() and alt_idx.is_dir() and not (alt_ws / ".ee" / "ee.db").exists(),
+                f"alt_db={alt_db.is_file()} alt_idx={alt_idx.is_dir()} default_absent={not (alt_ws / '.ee' / 'ee.db').exists()}",
+            ),
+        )
+        escaped_db = sandbox.parent / f"ee-rc101-escape-{os.getpid()}.db"
+        escape_env = dict(env, EE_DATABASE_PATH=str(escaped_db))
+        run_ee_json(
+            ee_bin,
+            ["--workspace", str(alt_ws), "--json", "init"],
+            escape_env,
+            2,
+            "e2e_storage_env_boundary_escape_refused",
+            "negative",
+            "cli_e2e_config_98",
+            alt_ws,
+            check_fn=lambda j, _: (
+                j.get("success") is False and not escaped_db.exists(),
+                f"success={j.get('success')} escaped_db_absent={not escaped_db.exists()}",
+            ),
+            expected_schema="ee.response.v2",
+        )
 
         # 2d. Outcome calibration + learn gaps (zero raw query text persistence)
         run_ee_json(
@@ -869,8 +959,9 @@ def run_part2_cli_e2e(ee_bin):
             "cli_e2e_reconciled_100",
             ws,
             check_fn=lambda j, p: (
-                sentinel_secret not in p.stdout,
-                "verified zero raw missed-query text in learn gaps output",
+                int((j.get("data") or {}).get("scannedMissCount") or 0) >= 1
+                and sentinel_secret not in p.stdout,
+                f"scannedMissCount={(j.get('data') or {}).get('scannedMissCount')} zero_raw_query={sentinel_secret not in p.stdout}",
             ),
         )
 

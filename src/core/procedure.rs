@@ -3926,7 +3926,10 @@ fn open_procedure_store_with_workspace_mode(
         return Ok(None);
     }
     let workspace_path = resolve_workspace_path(workspace)?;
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        None,
+    )?;
     if !database_path.is_file() {
         return Ok(None);
     }

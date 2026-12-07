@@ -3396,7 +3396,18 @@ where
 
 fn lexical_ram_tier_index_path(workspace_path: Option<&Path>) -> PathBuf {
     workspace_path
-        .map(|path| path.join(".ee").join(DEFAULT_INDEX_SUBDIR).join("lexical"))
+        .map(|path| {
+            let database_path =
+                crate::core::config_surface::resolve_workspace_database_path(path, None)
+                    .unwrap_or_else(|_| path.join(".ee").join("ee.db"));
+            crate::core::config_surface::resolve_workspace_index_dir(
+                path,
+                Some(&database_path),
+                None,
+            )
+            .unwrap_or_else(|_| path.join(".ee").join(DEFAULT_INDEX_SUBDIR))
+            .join("lexical")
+        })
         .unwrap_or_else(|| {
             PathBuf::from(".ee")
                 .join(DEFAULT_INDEX_SUBDIR)

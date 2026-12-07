@@ -16,6 +16,7 @@ use serde::ser::{SerializeStruct, Serializer};
 
 use crate::config::env_registry::{EnvVar, is_set, read as read_env_var, read_os};
 use crate::core::degraded_aggregation::{DegradationAggregationInput, aggregate_degraded_entries};
+use crate::models::degradation::AGENT_MAIL_ARCHIVE_DEGRADED_CODE;
 
 pub const ARTIFACT_RETENTION_DIAGNOSTICS_SCHEMA_V1: &str = "ee.artifact_retention.diagnostics.v1";
 pub const BUILD_ADMISSION_DIAGNOSTICS_SCHEMA_V1: &str = "ee.build_admission.diagnostics.v1";
@@ -50,6 +51,7 @@ pub struct ArtifactRetentionOptions {
     pub consumer_depth: usize,
     pub consumer_entry_limit: usize,
     pub now_unix_seconds: u64,
+    pub home_override: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -306,8 +308,7 @@ impl ArtifactRetentionActionKind {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug)]
 pub struct ArtifactRetentionReport {
     pub schema: &'static str,
     pub command: &'static str,
@@ -317,6 +318,61 @@ pub struct ArtifactRetentionReport {
     pub summary: ArtifactRetentionSummary,
     pub roots: Vec<ArtifactRetentionRoot>,
     pub actions: Vec<ArtifactRetentionAction>,
+    pub degraded: Vec<ArtifactRetentionDegradation>,
+}
+
+impl Serialize for ArtifactRetentionReport {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let degraded = artifact_retention_degraded_data_json(&self.degraded);
+        let mut state = serializer.serialize_struct("ArtifactRetentionReport", 9)?;
+        state.serialize_field("schema", &self.schema)?;
+        state.serialize_field("command", &self.command)?;
+        state.serialize_field("sideEffectFree", &self.side_effect_free)?;
+        state.serialize_field("mutationPolicy", &self.mutation_policy)?;
+        state.serialize_field("workspace", &self.workspace)?;
+        state.serialize_field("summary", &self.summary)?;
+        state.serialize_field("roots", &self.roots)?;
+        state.serialize_field("actions", &self.actions)?;
+        state.serialize_field("degraded", &degraded)?;
+        state.end()
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArtifactRetentionDegradation {
+    pub code: &'static str,
+    pub severity: &'static str,
+    pub message: String,
+    pub repair: String,
+}
+
+fn artifact_retention_degraded_data_json(
+    degraded: &[ArtifactRetentionDegradation],
+) -> Vec<serde_json::Value> {
+    aggregate_degraded_entries(degraded.iter().map(|entry| {
+        DegradationAggregationInput::new(
+            "artifact_retention",
+            entry.code,
+            entry.severity,
+            entry.message.clone(),
+            entry.repair.clone(),
+        )
+    }))
+    .into_iter()
+    .map(|entry| {
+        serde_json::json!({
+            "code": entry.code,
+            "severity": entry.severity,
+            "message": entry.message,
+            "repair": entry.repair,
+            "sources": entry.sources,
+        })
+    })
+    .collect()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -531,13 +587,19 @@ pub fn gather_artifact_retention_report(
     options: &ArtifactRetentionOptions,
 ) -> ArtifactRetentionReport {
     let workspace = normalize_path(&options.workspace);
-    let specs = artifact_retention_specs(&workspace);
+    let home = options.home_override.clone().or_else(|| {
+        env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    });
+    let specs = artifact_retention_specs_with_home(&workspace, home.as_deref());
     let j1_log_configured = is_set(EnvVar::TestLogPath);
     let retention_manifest_configured =
         env::var_os("EPIC_RETENTION_MANIFEST").is_some() || is_set(EnvVar::E2eRetentionManifest);
 
     let mut roots = Vec::with_capacity(specs.len());
     let mut actions = Vec::with_capacity(specs.len());
+    let mut degraded = Vec::new();
     let resolved_external = resolve_external_build_root(None, None);
 
     for spec in specs {
@@ -548,6 +610,9 @@ pub fn gather_artifact_retention_report(
             options.consumer_entry_limit.max(1),
             options.now_unix_seconds,
         );
+        if let Some(entry) = evaluate_agent_mail_archive_degraded(&root) {
+            degraded.push(entry);
+        }
         actions.push(artifact_retention_action(
             actions.len(),
             &root,
@@ -596,6 +661,7 @@ pub fn gather_artifact_retention_report(
         summary,
         roots,
         actions,
+        degraded,
     }
 }
 
@@ -1010,7 +1076,9 @@ pub fn current_unix_seconds() -> u64 {
 }
 
 fn root_specs(workspace: &Path) -> Vec<(RootSpec, PathBuf)> {
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
     let tmpdir = env::var_os("TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir);
@@ -1125,7 +1193,10 @@ fn root_specs(workspace: &Path) -> Vec<(RootSpec, PathBuf)> {
     specs
 }
 
-fn artifact_retention_specs(workspace: &Path) -> Vec<ArtifactRetentionRootSpec> {
+fn artifact_retention_specs_with_home(
+    workspace: &Path,
+    home: Option<&Path>,
+) -> Vec<ArtifactRetentionRootSpec> {
     let tmpdir = env::var_os("TMPDIR")
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir);
@@ -1253,7 +1324,62 @@ fn artifact_retention_specs(workspace: &Path) -> Vec<ArtifactRetentionRootSpec> 
         });
     }
 
+    if let Some(home) = home {
+        specs.push(ArtifactRetentionRootSpec {
+            label: "agent_mail_archive",
+            category: "agent_mail_archive",
+            path: home.join(".local/share/mcp_agent_mail"),
+            path_source: "HOME/.local/share/mcp_agent_mail",
+            direct_child_prefixes: &[],
+            retention_reason: "Agent Mail inbox, mailbox git archive, search indexes, backups, doctor bundles, and forensics snapshots",
+            default_ttl_days: Some(30),
+            bead_closeout_required: true,
+            warning_bytes: 512 * MIB,
+            degraded_bytes: 2 * GIB,
+        });
+    }
+
     specs
+}
+
+fn evaluate_agent_mail_archive_degraded(
+    root: &ArtifactRetentionRoot,
+) -> Option<ArtifactRetentionDegradation> {
+    if root.label != "agent_mail_archive" || !root.exists {
+        return None;
+    }
+    let over_budget = root.bytes >= root.budget.degraded_bytes;
+    let past_ttl = root
+        .default_ttl_days
+        .zip(root.age_days)
+        .is_some_and(|(ttl, age)| age >= ttl);
+    let message = match (over_budget, past_ttl) {
+        (false, false) => return None,
+        (true, true) => format!(
+            "Agent Mail archive at {} exceeds the artifact-retention budget ({} bytes >= {} bytes) and TTL ({} days >= {} days).",
+            root.path,
+            root.bytes,
+            root.budget.degraded_bytes,
+            root.age_days.unwrap_or_default(),
+            root.default_ttl_days.unwrap_or_default(),
+        ),
+        (true, false) => format!(
+            "Agent Mail archive at {} exceeds the artifact-retention budget ({} bytes >= {} bytes).",
+            root.path, root.bytes, root.budget.degraded_bytes,
+        ),
+        (false, true) => format!(
+            "Agent Mail archive at {} exceeds the artifact-retention TTL ({} days >= {} days).",
+            root.path,
+            root.age_days.unwrap_or_default(),
+            root.default_ttl_days.unwrap_or_default(),
+        ),
+    };
+    Some(ArtifactRetentionDegradation {
+        code: AGENT_MAIL_ARCHIVE_DEGRADED_CODE,
+        severity: "warning",
+        message,
+        repair: "Use compress_preserve or ee artifact relocate with a manifest; never delete Agent Mail archive files automatically.".to_owned(),
+    })
 }
 
 fn inspect_artifact_retention_root(
@@ -1272,7 +1398,16 @@ fn inspect_artifact_retention_root(
     };
     let scan = if base_exists {
         if spec.direct_child_prefixes.is_empty() {
-            scan_artifact_retention_path(&spec.path, consumer_depth, consumer_entry_limit)
+            // `top_consumers` reads direct children of `spec.path` and then
+            // descends `consumer_depth` levels below each child. Add 1 here so
+            // root totals cover the exact same bounded depth (including
+            // two-level paths such as `mcp_agent_mail/search/index.bin` and
+            // `ee-e2e/<run>/stdout.txt` at the default `consumer_depth = 1`).
+            scan_artifact_retention_path(
+                &spec.path,
+                consumer_depth.saturating_add(1),
+                consumer_entry_limit,
+            )
         } else {
             scan_artifact_retention_matching_children(
                 &spec.path,
@@ -2100,8 +2235,7 @@ fn scan_artifact_retention_matching_children(
             break;
         }
         matched = matched.saturating_add(1);
-        let child_scan =
-            scan_artifact_retention_path(&path, max_depth.saturating_sub(1), entry_limit);
+        let child_scan = scan_artifact_retention_path(&path, max_depth, entry_limit);
         scan.bytes = scan.bytes.saturating_add(child_scan.bytes);
         scan.artifact_count = scan
             .artifact_count
@@ -3700,5 +3834,196 @@ mod tests {
             !suggestion.contains("pid="),
             "classification suggestion must not leak owning-process detail: {suggestion}"
         );
+    }
+
+    #[test]
+    fn artifact_retention_includes_agent_mail_archive_and_flags_ttl_expiry() -> TestResult {
+        let temp_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = temp_dir.path().join("workspace");
+        let fake_home = temp_dir.path().join("home");
+        fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+        fs::create_dir_all(&fake_home).map_err(|error| error.to_string())?;
+
+        let now = current_unix_seconds();
+        let base_options = ArtifactRetentionOptions {
+            workspace: workspace.clone(),
+            workspace_source: "test",
+            top_limit: 5,
+            consumer_depth: 1,
+            consumer_entry_limit: 256,
+            now_unix_seconds: now,
+            home_override: Some(fake_home.clone()),
+        };
+
+        let missing_report = gather_artifact_retention_report(&base_options);
+        let missing_root = missing_report
+            .roots
+            .iter()
+            .find(|root| root.label == "agent_mail_archive")
+            .ok_or_else(|| "missing agent_mail_archive root in report".to_owned())?;
+        ensure(missing_root.exists, false, "missing archive exists")?;
+        ensure(missing_root.posture, "missing", "missing archive posture")?;
+        ensure(
+            missing_root.default_ttl_days,
+            Some(30),
+            "agent_mail_archive ttl",
+        )?;
+        ensure(
+            missing_root.bead_closeout_required,
+            true,
+            "agent_mail_archive closeout required",
+        )?;
+        ensure(
+            missing_root.budget.warning_bytes,
+            512 * MIB,
+            "agent_mail_archive warning budget",
+        )?;
+        ensure(
+            missing_root.budget.degraded_bytes,
+            2 * GIB,
+            "agent_mail_archive degraded budget",
+        )?;
+        ensure(
+            missing_report.degraded.is_empty(),
+            true,
+            "missing archive does not emit agent_mail_archive_degraded",
+        )?;
+
+        let search_dir = fake_home.join(".local/share/mcp_agent_mail/search");
+        fs::create_dir_all(&search_dir).map_err(|error| error.to_string())?;
+        let payload = vec![b'x'; 4096];
+        fs::write(search_dir.join("index.bin"), &payload).map_err(|error| error.to_string())?;
+
+        let fresh_report = gather_artifact_retention_report(&base_options);
+        let fresh_root = fresh_report
+            .roots
+            .iter()
+            .find(|root| root.label == "agent_mail_archive")
+            .ok_or_else(|| "missing fresh agent_mail_archive root".to_owned())?;
+        ensure(fresh_root.exists, true, "fresh archive exists")?;
+        ensure(
+            fresh_root.posture,
+            "retained_for_closeout",
+            "fresh archive posture",
+        )?;
+        ensure(
+            fresh_root.bytes >= payload.len() as u64,
+            true,
+            "default consumer_depth=1 must include nested search/index.bin bytes",
+        )?;
+        ensure(
+            fresh_report.degraded.is_empty(),
+            true,
+            "fresh under-budget archive must not degrade",
+        )?;
+
+        let expired_report = gather_artifact_retention_report(&ArtifactRetentionOptions {
+            now_unix_seconds: now.saturating_add(31 * SECONDS_PER_DAY),
+            ..base_options
+        });
+        let expired_root = expired_report
+            .roots
+            .iter()
+            .find(|root| root.label == "agent_mail_archive")
+            .ok_or_else(|| "missing expired agent_mail_archive root".to_owned())?;
+        ensure(
+            expired_root.posture,
+            "retained_for_closeout",
+            "expired closeout archive keeps retained_for_closeout posture",
+        )?;
+        ensure(
+            expired_report.degraded.len(),
+            1,
+            "expired archive emits one degradation",
+        )?;
+        let entry = &expired_report.degraded[0];
+        ensure(
+            entry.code,
+            AGENT_MAIL_ARCHIVE_DEGRADED_CODE,
+            "expired archive degraded code",
+        )?;
+        ensure(entry.severity, "warning", "expired archive severity")?;
+        ensure(
+            entry.message.contains("Agent Mail archive"),
+            true,
+            "expired archive message mentions Agent Mail archive",
+        )?;
+        ensure(
+            entry.repair.as_str(),
+            "Use compress_preserve or ee artifact relocate with a manifest; never delete Agent Mail archive files automatically.",
+            "expired archive repair string",
+        )?;
+
+        let json = serde_json::to_value(&expired_report).map_err(|error| error.to_string())?;
+        ensure(
+            json["degraded"][0]["code"].as_str(),
+            Some(AGENT_MAIL_ARCHIVE_DEGRADED_CODE),
+            "serialized report degraded code",
+        )?;
+        ensure(
+            json["degraded"][0]["sources"].clone(),
+            serde_json::json!(["artifact_retention"]),
+            "serialized report degraded sources",
+        )
+    }
+
+    #[test]
+    fn artifact_retention_flags_agent_mail_archive_over_degraded_budget() -> TestResult {
+        let make_root = |label: &'static str, bytes: u64| ArtifactRetentionRoot {
+            label,
+            category: label,
+            path: "/home/agent/.local/share/mcp_agent_mail".to_owned(),
+            path_source: "HOME/.local/share/mcp_agent_mail",
+            exists: true,
+            kind: "directory",
+            bytes,
+            artifact_count: 2,
+            measurement: "bounded_recursive_metadata",
+            truncated: false,
+            retention_reason: "Agent Mail archive",
+            default_ttl_days: Some(30),
+            bead_closeout_required: true,
+            budget: ArtifactRetentionBudget {
+                warning_bytes: 512 * MIB,
+                degraded_bytes: 2 * GIB,
+            },
+            latest_modified_unix_seconds: Some(1_779_167_000),
+            age_days: Some(1),
+            contains_retention_manifest: false,
+            posture: "retained_for_closeout",
+            recommended_action: ArtifactRetentionActionKind::Keep,
+            top_consumers: Vec::new(),
+        };
+
+        ensure(
+            evaluate_agent_mail_archive_degraded(&make_root("agent_mail_archive", GIB)).is_none(),
+            true,
+            "under-budget fresh archive must not degrade",
+        )?;
+        ensure(
+            evaluate_agent_mail_archive_degraded(&make_root("support_bundles", 3 * GIB)).is_none(),
+            true,
+            "non-agent-mail root must not emit agent_mail_archive_degraded",
+        )?;
+
+        let degraded =
+            evaluate_agent_mail_archive_degraded(&make_root("agent_mail_archive", 3 * GIB))
+                .ok_or_else(|| "over-budget archive must degrade".to_owned())?;
+        ensure(
+            degraded.code,
+            AGENT_MAIL_ARCHIVE_DEGRADED_CODE,
+            "over-budget degraded code",
+        )?;
+        ensure(degraded.severity, "warning", "over-budget severity")?;
+        ensure(
+            degraded.message.contains("Agent Mail archive") && degraded.message.contains("budget"),
+            true,
+            "over-budget message explains budget",
+        )?;
+        ensure(
+            degraded.repair.contains("manifest"),
+            true,
+            "over-budget repair mentions manifest",
+        )
     }
 }

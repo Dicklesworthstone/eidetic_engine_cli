@@ -2369,10 +2369,10 @@ pub fn close_workflow(
     options: &WorkflowCloseOptions<'_>,
 ) -> Result<WorkflowCloseReport, DomainError> {
     let workspace_path = resolve_workspace_path(options.workspace_path, false)?;
-    let database_path = options
-        .database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        options.database_path,
+    )?;
     let workflow_id = parse_workflow_id(Some(options.workflow_id))?
         .ok_or_else(|| remember_usage_error("workflow id cannot be empty".to_owned()))?;
     let closed_at = Utc::now().to_rfc3339();
@@ -2468,10 +2468,10 @@ pub fn create_workflow(
 ) -> Result<WorkflowCreateReport, DomainError> {
     let workspace_path =
         resolve_memory_write_workspace_path(options.workspace_path, options.dry_run)?;
-    let database_path = options
-        .database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        options.database_path,
+    )?;
     let workflow_id = parse_workflow_id(Some(options.name))?
         .ok_or_else(|| remember_usage_error("workflow name cannot be empty".to_owned()))?;
     let workspace_id = stable_workspace_id(&workspace_path);
@@ -9858,10 +9858,13 @@ fn remember_memory_with_creation_companions_and_batch_session(
         } else {
             resolve_memory_write_workspace_path(options.workspace_path, options.dry_run)?
         };
-        let database_path = options
-            .database_path
-            .map(absolute_path_from_cwd)
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+        let database_path = match options.database_path {
+            Some(path) => absolute_path_from_cwd(path),
+            None => crate::core::config_surface::resolve_workspace_database_path_or_domain(
+                &workspace_path,
+                None,
+            )?,
+        };
         let content_hash = remember_content_hash(&canonical_content);
 
         if database_path.exists() {

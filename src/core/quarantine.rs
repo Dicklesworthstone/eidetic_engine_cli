@@ -181,7 +181,26 @@ impl QuarantineReport {
                 );
             }
         };
-        let database_path = workspace_path.join(".ee").join("ee.db");
+        let database_path = match crate::core::config_surface::resolve_workspace_database_path(
+            &workspace_path,
+            None,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                return Self::gather_with_storage(
+                    Vec::new(),
+                    QuarantineStorageStatus::Unavailable,
+                    Some(workspace_path.display().to_string()),
+                    None,
+                    vec![QuarantineDegradation {
+                        code: "quarantine_workspace_unavailable",
+                        severity: "medium",
+                        message: format!("Failed to resolve storage.database_path: {error}"),
+                        repair: "ee config get storage.database_path",
+                    }],
+                );
+            }
+        };
         match quarantine_database_path_state(&database_path) {
             Ok(QuarantineDatabasePathState::Ready) => {}
             Ok(QuarantineDatabasePathState::Missing) => {

@@ -5,7 +5,6 @@
 //! A filter narrows the addressed workspace and never grants another scope.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::str::FromStr;
 use std::time::Instant;
 
@@ -74,10 +73,10 @@ pub(super) fn poll_memory_deltas(
     let since_cutoff = subscription_cutoff(&options.filter, Utc::now())?;
     let workspace_path = resolve_workspace_path(options.workspace_path)?;
     let requested = stable_workspace_id(&workspace_path);
-    let database_path = options
-        .database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        options.database_path,
+    )?;
     if !database_path.try_exists().map_err(storage_error)? {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }

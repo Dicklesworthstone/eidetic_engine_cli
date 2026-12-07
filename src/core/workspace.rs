@@ -2884,7 +2884,11 @@ pub(crate) fn bound_workspace_id_from_path(workspace_path: &Path) -> String {
         Err(_) => workspace_path.to_path_buf(),
     };
     let requested = stable_workspace_id(&canonical);
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let Ok(database_path) =
+        crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+    else {
+        return requested;
+    };
     if !matches!(crate::util::fs_boundary(), Ok(None))
         && !matches!(first_existing_symlink_component(&database_path), Ok(None))
     {

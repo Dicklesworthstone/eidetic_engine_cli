@@ -1362,9 +1362,10 @@ fn prepare_memory_debt(
     database_path: Option<&Path>,
 ) -> Result<PreparedMemoryDebt, DomainError> {
     let workspace_path = resolve_workspace_path(workspace_path)?;
-    let database_path = database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        database_path,
+    )?;
     Ok(PreparedMemoryDebt {
         workspace_id: workspace::stable_workspace_id(&workspace_path),
         workspace_path,

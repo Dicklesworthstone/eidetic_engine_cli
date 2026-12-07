@@ -2503,10 +2503,10 @@ pub fn adopt_situation_command(
     options: &AdoptSituationCommandOptions<'_>,
 ) -> Result<SituationAdoptReport, crate::models::DomainError> {
     let workspace_path = adopt_resolve_workspace_path(options.workspace_path)?;
-    let database_path = options
-        .database_path
-        .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        options.database_path,
+    )?;
 
     let connection = crate::db::DbConnection::open_file(&database_path).map_err(|error| {
         crate::models::DomainError::Storage {

@@ -5862,10 +5862,10 @@ pub fn run_outcome_calibration(
         .workspace_path
         .canonicalize()
         .map_err(|_| outcome_calibration_usage("workspace must exist"))?;
-    let database = options
-        .database_path
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee/ee.db"));
+    let database = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace,
+        options.database_path.as_deref(),
+    )?;
     if !database.exists() {
         return Err(crate::core::storeless_workspace_error(&database));
     }

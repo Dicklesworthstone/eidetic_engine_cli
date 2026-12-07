@@ -28,6 +28,7 @@ PLAN_MANIFEST="$MANIFEST_DIR/plan.json"
 APPLY_MANIFEST="$MANIFEST_DIR/apply.json"
 RESTORE_MANIFEST="$MANIFEST_DIR/restore.json"
 FAKE_HOME="$WORKSPACE/home"
+EXPIRED_ARCHIVE_HOME="$SCRATCH_ROOT/$RUN_ID/expired-archive-home"
 FAKE_CODEX_LOG_DIR="$FAKE_HOME/.codex/log"
 FAKE_BIN="$WORKSPACE/bin"
 ACTIVE_HARNESS_LOG="$FAKE_CODEX_LOG_DIR/active-open.log"
@@ -66,6 +67,7 @@ mkdir -p "$WORKSPACE/.ee" "$WORKSPACE/tests/audit_artifacts" "$WORKSPACE/target/
     "$WORKSPACE/target/restored" "$DESTINATION" "$MANIFEST_DIR" \
     "$DESTINATION/ee-relocated-artifacts/target/restored" \
     "$FAKE_HOME/.local/share/mcp_agent_mail/messages/2026/05" \
+    "$EXPIRED_ARCHIVE_HOME/.local/share/mcp_agent_mail/search" \
     "$FAKE_CODEX_LOG_DIR" "$FAKE_BIN" "$EXTERNAL_HARNESS_LOG_ROOT"
 printf 'workspace-state\n' > "$WORKSPACE/.ee/ee.db.placeholder"
 printf 'audit-artifact\n' > "$WORKSPACE/tests/audit_artifacts/sample.json"
@@ -80,6 +82,12 @@ printf '{"schema":"ee.test_event.v1","kind":"note"}\n' > "$WORKSPACE/tmp/j1.json
 printf 'scratch\n' > "$WORKSPACE/tmp/sample.tmp"
 printf 'agent-mail-archive-message\n' \
     > "$FAKE_HOME/.local/share/mcp_agent_mail/messages/2026/05/message.md"
+printf 'expired-agent-mail-index\n' \
+    > "$EXPIRED_ARCHIVE_HOME/.local/share/mcp_agent_mail/search/index.bin"
+touch -t 202001010000 \
+    "$EXPIRED_ARCHIVE_HOME/.local/share/mcp_agent_mail/search/index.bin" \
+    "$EXPIRED_ARCHIVE_HOME/.local/share/mcp_agent_mail/search" \
+    "$EXPIRED_ARCHIVE_HOME/.local/share/mcp_agent_mail"
 printf 'restored artifact bytes\n' \
     > "$DESTINATION/ee-relocated-artifacts/target/restored/missing.o"
 make_sparse_harness_log "$ACTIVE_HARNESS_LOG" "active-open"
@@ -172,6 +180,10 @@ artifacts_report="$(CARGO_TARGET_DIR="$WORKSPACE/target" \
     EE_E2E_RETENTION_MANIFEST="$WORKSPACE/tmp/e2e_retention_manifest.json" \
     "$EE_BINARY" --workspace "$WORKSPACE" diag artifacts --json \
     --top-limit 3 --consumer-depth 1 --consumer-entry-limit 100)"
+expired_artifacts_report="$(CARGO_TARGET_DIR="$WORKSPACE/target" \
+    TMPDIR="$WORKSPACE/tmp" \
+    HOME="$EXPIRED_ARCHIVE_HOME" \
+    "$EE_BINARY" --workspace "$WORKSPACE" diag artifacts --json)"
 build_admission_report="$(CARGO_TARGET_DIR="$WORKSPACE/target" \
     TMPDIR="$WORKSPACE/tmp" \
     HOME="$FAKE_HOME" \
@@ -334,8 +346,30 @@ assert_jq "$artifacts_report" '(.data.roots | map(.label) |
     and index("bench_artifacts") != null
     and index("support_bundles") != null
     and index("j1_current_log") != null
-    and index("current_retention_manifest") != null)' "true" \
+    and index("current_retention_manifest") != null
+    and index("agent_mail_archive") != null)' "true" \
     "artifact_retention_expected_roots"
+assert_jq "$artifacts_report" '(.data.roots | any(
+    .label == "agent_mail_archive"
+    and .exists == true
+    and .beadCloseoutRequired == true
+    and .defaultTtlDays == 30
+    and .posture == "retained_for_closeout"))' "true" \
+    "artifact_retention_agent_mail_archive_root"
+assert_jq "$artifacts_report" '(.degraded | map(.code) |
+    index("agent_mail_archive_degraded") == null)' "true" \
+    "artifact_retention_fresh_agent_mail_not_degraded"
+assert_jq "$expired_artifacts_report" '(.data.degraded | any(
+    .code == "agent_mail_archive_degraded"
+    and .severity == "warning"
+    and (.message | contains("Agent Mail archive"))
+    and (.repair | contains("manifest"))))' "true" \
+    "artifact_retention_expired_agent_mail_data_degraded"
+assert_jq "$expired_artifacts_report" '(.degraded | any(
+    .code == "agent_mail_archive_degraded"
+    and .severity == "warning"
+    and (.repair | contains("manifest"))))' "true" \
+    "artifact_retention_expired_agent_mail_envelope_degraded"
 # shellcheck disable=SC2016
 assert_jq "$artifacts_report" '(.data.actions | all(.kind as $kind |
     ["keep", "move_preserve", "compress_preserve", "eligible_for_human_cleanup"]

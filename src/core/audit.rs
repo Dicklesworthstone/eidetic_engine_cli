@@ -409,7 +409,7 @@ fn paginate_timeline<T>(
 /// Show one persisted audit row and a snapshot of its linked target when known.
 pub fn show_operation(options: &AuditShowOptions) -> Result<AuditShowReport, DomainError> {
     let database_path =
-        resolved_database_path(&options.workspace, options.database_path.as_deref());
+        resolved_database_path(&options.workspace, options.database_path.as_deref())?;
     let connection = open_database(&database_path)?;
     let row = connection
         .get_audit(&options.audit_id)
@@ -478,7 +478,7 @@ pub fn verify_audit(options: &AuditVerifyOptions) -> Result<AuditVerifyReport, D
     }
 
     let database_path =
-        resolved_database_path(&options.workspace, options.database_path.as_deref());
+        resolved_database_path(&options.workspace, options.database_path.as_deref())?;
     let connection = open_database(&database_path)?;
     let entries = connection
         .list_audit_entries(None, None)
@@ -679,7 +679,7 @@ fn load_entries(
     workspace: &Path,
     database_path: Option<&Path>,
 ) -> Result<Vec<StoredAuditEntry>, DomainError> {
-    let database_path = resolved_database_path(workspace, database_path);
+    let database_path = resolved_database_path(workspace, database_path)?;
     let connection = open_database(&database_path)?;
     let mut entries = connection
         .list_audit_entries(None, None)
@@ -908,36 +908,23 @@ fn open_database(database_path: &Path) -> Result<DbConnection, DomainError> {
         .map_err(|error| storage_error("Failed to open database", error))
 }
 
-fn resolved_database_path(workspace: &Path, database_path: Option<&Path>) -> PathBuf {
-    crate::core::config_surface::resolve_workspace_database_path(workspace, database_path)
-        .unwrap_or_else(|_| {
-            database_path.map(Path::to_path_buf).unwrap_or_else(|| {
-                // bd-6as5e: RESOLVE THE WORKSPACE BEFORE DERIVING THE STORE PATH.
-                // src/db/mod.rs's ensure_file_database_path_has_no_symlink_components
-                // refuses any database path with a symlink component, so joining an
-                // unresolved workspace made `ee audit timeline` exit 3 with
-                // error.code "storage" on a path that remember, search, index rebuild,
-                // context, status, doctor and learn gaps all accept. Measured on
-                // ee 0.18.0 over a workspace reached through a symlink: seven commands
-                // accepted it and this one refused.
-                //
-                // The guard is right -- a store reached through a symlink is a real
-                // identity hazard -- and the caller is what was wrong. This mirrors
-                // learning_database_path (src/core/learn.rs:2332), which is why
-                // `learn gaps` stopped refusing; `unwrap_or_else` keeps the previous
-                // behaviour when the workspace does not yet exist, so a storeless
-                // workspace still reports its own error rather than a path error.
-                //
-                // An EXPLICIT --database path is deliberately left untouched: that is
-                // the caller's chosen path, and silently resolving it would report a
-                // different file than the one they named.
-                workspace
-                    .canonicalize()
-                    .unwrap_or_else(|_| workspace.to_path_buf())
-                    .join(".ee")
-                    .join("ee.db")
-            })
-        })
+fn resolved_database_path(
+    workspace: &Path,
+    database_path: Option<&Path>,
+) -> Result<PathBuf, DomainError> {
+    // bd-6as5e & .98: resolve_workspace_database_path canonicalizes the
+    // workspace root when present (keeping lexical fallback for missing roots),
+    // honors EE_DATABASE_PATH / [storage].database_path, preserves explicit
+    // --database paths, and fails closed on config or EE_FS_BOUNDARY errors.
+    crate::core::config_surface::resolve_workspace_database_path(workspace, database_path).map_err(
+        |error| DomainError::Configuration {
+            message: format!("Failed to resolve storage.database_path: {error}"),
+            repair: Some(
+                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                    .to_owned(),
+            ),
+        },
+    )
 }
 
 /// Outcome of resolving an optional `--cursor` token against the live
@@ -1040,7 +1027,9 @@ fn timeline_params_hash(
 /// to generation 0, which a later resume against a written workspace
 /// reports as `cursor_stale`.
 fn timeline_db_generation(workspace: &Path, database_path: Option<&Path>) -> u64 {
-    let database_path = resolved_database_path(workspace, database_path);
+    let Ok(database_path) = resolved_database_path(workspace, database_path) else {
+        return 0;
+    };
     if !database_path.exists() {
         return 0;
     }

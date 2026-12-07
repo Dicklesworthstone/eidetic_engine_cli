@@ -277,10 +277,10 @@ pub fn harvest_outcomes(
         .workspace_path
         .canonicalize()
         .map_err(|_| usage("workspace must exist"))?;
-    let database = options
-        .database_path
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee/ee.db"));
+    let database = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace,
+        options.database_path.as_deref(),
+    )?;
     if !database.exists() {
         return Err(crate::core::storeless_workspace_error(&database));
     }

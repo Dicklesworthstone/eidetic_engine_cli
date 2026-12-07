@@ -299,7 +299,8 @@ pub fn check_workspace_permissions(
         0o777
     };
 
-    let db_path = workspace.join(".ee").join("ee.db");
+    let db_path = crate::core::config_surface::resolve_workspace_database_path(workspace, None)
+        .unwrap_or_else(|_| workspace.join(".ee").join("ee.db"));
     checks.push(check_file_permissions(&db_path, max_file_mode, "database"));
 
     let config_path = workspace.join(".ee").join("config.toml");
@@ -309,7 +310,9 @@ pub fn check_workspace_permissions(
         "config",
     ));
 
-    let index_dir = workspace.join(".ee").join("index");
+    let index_dir =
+        crate::core::config_surface::resolve_workspace_index_dir(workspace, Some(&db_path), None)
+            .unwrap_or_else(|_| workspace.join(".ee").join("index"));
     if optional_directory_should_be_checked(&index_dir) {
         checks.push(check_directory_permissions(
             &index_dir,

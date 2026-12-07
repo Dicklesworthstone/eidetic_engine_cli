@@ -7361,12 +7361,17 @@ fn dispatch_context_with_admission(
             "agent-specific memory scopes remain local",
         );
     }
-    policy.read_pools.retain(
-        &options
+    let resolved_context_database = crate::core::config_surface::resolve_workspace_database_path(
+        &options.workspace_path,
+        options.database_path.as_deref(),
+    )
+    .unwrap_or_else(|_| {
+        options
             .database_path
             .clone()
-            .unwrap_or_else(|| options.workspace_path.join(".ee/ee.db")),
-    );
+            .unwrap_or_else(|| options.workspace_path.join(".ee/ee.db"))
+    });
+    policy.read_pools.retain(&resolved_context_database);
     let advisory_workspace_id =
         crate::core::workspace::bound_workspace_id_from_path(&options.workspace_path);
     // Resolve only after the envelope and context paths have been authorized.
@@ -7487,11 +7492,18 @@ fn dispatch_context_with_admission(
     // builder still leaves it null, which made every real context call skip
     // prefetch. The published meta.json generation is the same value the warm
     // lease rechecks, so filling it from disk is not a placeholder.
-    let prefetch_index_dir = crate::config::workspace::resolve_store_index_dir(
+    let prefetch_index_dir = crate::core::config_surface::resolve_workspace_index_dir(
         &options.workspace_path,
-        options.database_path.as_deref(),
+        Some(&resolved_context_database),
         options.index_dir.as_deref(),
-    );
+    )
+    .unwrap_or_else(|_| {
+        crate::config::workspace::resolve_store_index_dir(
+            &options.workspace_path,
+            Some(&resolved_context_database),
+            options.index_dir.as_deref(),
+        )
+    });
     let prefetch_generation = context_response
         .data
         .slo

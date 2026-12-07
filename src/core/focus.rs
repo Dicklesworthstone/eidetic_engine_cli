@@ -1363,7 +1363,8 @@ fn memory_lookup_if_database_exists(
     workspace_path: &Path,
     memory_ids: &[MemoryId],
 ) -> Option<BTreeMap<String, FocusMemoryAvailability>> {
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path(workspace_path, None).ok()?;
     ensure_no_symlink_components(&database_path, "read").ok()?;
     if fs::symlink_metadata(&database_path).is_err() {
         return None;

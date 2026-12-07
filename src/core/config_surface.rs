@@ -893,6 +893,21 @@ pub(crate) fn resolve_workspace_database_path(
     )
 }
 
+pub(crate) fn resolve_workspace_database_path_or_domain(
+    workspace_root: &Path,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, crate::models::DomainError> {
+    resolve_workspace_database_path(workspace_root, explicit).map_err(|error| {
+        crate::models::DomainError::Configuration {
+            message: format!("Failed to resolve storage.database_path: {error}"),
+            repair: Some(
+                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                    .to_owned(),
+            ),
+        }
+    })
+}
+
 fn workspace_database_path_from_with_boundary(
     workspace_root: &Path,
     merged: &crate::config::MergedConfig,

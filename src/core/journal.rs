@@ -667,7 +667,7 @@ pub fn append_journal_entry_with_id(
         repair: Some("ee journal append --help".to_owned()),
     })?;
 
-    let database_path = effective_database_path(&workspace_path, options.database_path);
+    let database_path = effective_database_path(&workspace_path, options.database_path)?;
     let connection = open_journal_database(&database_path)?;
     let requested_workspace_id = stable_workspace_id(&workspace_path);
     let workspace_id = ensure_bound_workspace(
@@ -728,7 +728,7 @@ pub fn journal_report_for_daemon_write(
     prepared: &PreparedJournalDaemonWrite,
 ) -> Result<JournalAppendReport, DomainError> {
     let workspace_path = resolve_workspace_path(options.workspace_path)?;
-    let database_path = effective_database_path(&workspace_path, options.database_path);
+    let database_path = effective_database_path(&workspace_path, options.database_path)?;
     let connection = open_journal_database(&database_path)?;
     let workspace_id = bound_workspace_id_or_hash(
         &connection,
@@ -856,7 +856,7 @@ pub fn append_journal_entries_stdin(
         });
     }
 
-    let database_path = effective_database_path(&workspace_path, options.database_path);
+    let database_path = effective_database_path(&workspace_path, options.database_path)?;
     let connection = open_journal_database(&database_path)?;
     let requested_workspace_id = stable_workspace_id(&workspace_path);
     let workspace_id = ensure_bound_workspace(
@@ -982,7 +982,7 @@ pub fn list_journal_entries(
         return Err(journal_kind_usage_error(kind));
     }
 
-    let database_path = effective_database_path(&workspace_path, options.database_path);
+    let database_path = effective_database_path(&workspace_path, options.database_path)?;
     let connection = open_journal_database(&database_path)?;
     let workspace_id = bound_workspace_id_or_hash(
         &connection,
@@ -1039,7 +1039,7 @@ pub fn show_journal_entry(
         });
     }
 
-    let database_path = effective_database_path(&workspace_path, options.database_path);
+    let database_path = effective_database_path(&workspace_path, options.database_path)?;
     let connection = open_journal_database(&database_path)?;
     let workspace_id = bound_workspace_id_or_hash(
         &connection,
@@ -1671,7 +1671,7 @@ fn distill_journal_entries_with_limit(
     }
     let since = normalize_since_filter(options.since.as_deref())?;
 
-    let database_path = effective_database_path(&workspace_path, options.database_path);
+    let database_path = effective_database_path(&workspace_path, options.database_path)?;
     let connection = open_journal_database(&database_path)?;
     let workspace_id = bound_workspace_id_or_hash(
         &connection,
@@ -2793,12 +2793,17 @@ fn persist_prepared_entry_with_id(
     })
 }
 
-fn effective_database_path(workspace_path: &Path, database_path: Option<&Path>) -> PathBuf {
+fn effective_database_path(
+    workspace_path: &Path,
+    database_path: Option<&Path>,
+) -> Result<PathBuf, DomainError> {
     crate::core::config_surface::resolve_workspace_database_path(workspace_path, database_path)
-        .unwrap_or_else(|_| {
-            database_path
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"))
+        .map_err(|error| DomainError::Configuration {
+            message: format!("Failed to resolve storage.database_path: {error}"),
+            repair: Some(
+                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                    .to_owned(),
+            ),
         })
 }
 

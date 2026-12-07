@@ -1679,10 +1679,11 @@ pub(crate) fn admit_recent_context_memories_with_connection(
         return Ok(Vec::new());
     }
 
-    let database_path = options
-        .database_path
-        .clone()
-        .unwrap_or_else(|| options.workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &options.workspace_path,
+        options.database_path.as_deref(),
+    )
+    .map_err(|error| ContextPackError::Search(SearchError::Configuration(error.to_string())))?;
     if !database_path.exists() {
         return Err(ContextPackError::WorkspaceStoreMissing(database_path));
     }
@@ -9044,7 +9045,11 @@ fn context_pack_l2_database_identity(_options: &ContextPackOptions) -> Result<Ve
 
 #[cfg(unix)]
 fn context_pack_l2_database_identity(options: &ContextPackOptions) -> Result<Vec<u8>, String> {
-    let database_path = options.workspace_path.join(".ee").join("ee.db");
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &options.workspace_path,
+        options.database_path.as_deref(),
+    )
+    .map_err(|error| format!("L2 pack cache could not resolve storage.database_path: {error}"))?;
     let canonical = database_path.canonicalize().map_err(|error| {
         format!(
             "L2 pack cache could not resolve the addressed database {}: {error}",

@@ -1497,9 +1497,9 @@ pub(crate) fn recipe_catalog(
         })
         .collect::<Vec<_>>();
     let workspace = workspace.canonicalize().map_err(recipe_storage_error)?;
-    let path = database
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace.join(".ee/ee.db"));
+    let path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace, database,
+    )?;
     if !path.try_exists().map_err(recipe_storage_error)? {
         if database.is_some() {
             return Err(crate::core::storeless_workspace_error(&path));
@@ -1641,10 +1641,10 @@ pub(crate) fn save_recipe(options: &RecipeSaveOptions) -> Result<JsonValue, Doma
         .workspace_path
         .canonicalize()
         .map_err(recipe_storage_error)?;
-    let database = options
-        .database_path
-        .clone()
-        .unwrap_or_else(|| workspace.join(".ee/ee.db"));
+    let database = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace,
+        options.database_path.as_deref(),
+    )?;
     if !database.try_exists().map_err(recipe_storage_error)? {
         return Err(crate::core::storeless_workspace_error(&database));
     }
@@ -1831,13 +1831,13 @@ fn recommend_with_prepared_embedder(
     // Model preparation can load a large verified local artifact or perform
     // the existing bounded first-use download. Start the retrieval deadline
     // after that cold start, while keeping both phases under one parent Cx.
+    let database = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &options.workspace_path,
+        options.database_path.as_deref(),
+    )?;
     let query_timeout = Duration::from_secs(30);
     let timeout = crate::core::index::EMBEDDING_DOWNLOAD_TIMEOUT + query_timeout;
     crate::core::run_cli_with_cx(timeout, |cx| async move {
-        let database = options
-            .database_path
-            .clone()
-            .unwrap_or_else(|| options.workspace_path.join(".ee/ee.db"));
         let preparation = crate::core::index::prepare_search_embedder_for_workspace(
             &cx,
             &options.workspace_path,

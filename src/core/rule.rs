@@ -3705,9 +3705,10 @@ fn prepare_rule_read(
             },
             other => other,
         })?;
-    let database_path = database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        database_path,
+    )?;
     Ok(PreparedRuleRead {
         workspace_id: stable_workspace_id(&workspace_path),
         workspace_path,
@@ -4494,10 +4495,10 @@ fn rule_update_report(input: RuleUpdateReportInput<'_>) -> RuleUpdateReport {
 
 fn prepare_rule_add(options: &RuleAddOptions<'_>) -> Result<PreparedRuleAdd, DomainError> {
     let workspace_path = resolve_workspace_path(options.workspace_path, options.dry_run)?;
-    let database_path = options
-        .database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        options.database_path,
+    )?;
     let content = MemoryContent::parse(options.content)
         .map_err(|error| rule_usage_error(error.to_string()))?
         .as_str()

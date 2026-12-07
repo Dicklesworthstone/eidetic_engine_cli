@@ -1879,7 +1879,11 @@ fn collect_work_packet_claim_gate_install_freshness() -> SwarmWorkPacketClaimGat
 fn collect_work_packet_ledger_verifier_evidence(
     workspace: &Path,
 ) -> Vec<SwarmNextActionRecentFirstError> {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let Ok(database_path) =
+        crate::core::config_surface::resolve_workspace_database_path(workspace, None)
+    else {
+        return Vec::new();
+    };
     if !database_path.exists() {
         return Vec::new();
     }

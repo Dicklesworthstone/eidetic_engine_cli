@@ -1996,10 +1996,13 @@ where
             }
         };
     if local.body_hex.is_none() {
-        let database = args
-            .database
-            .clone()
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+        let database = match crate::core::config_surface::resolve_workspace_database_path_or_domain(
+            &workspace_path,
+            args.database.as_deref(),
+        ) {
+            Ok(path) => path,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
         let _ = crate::mesh::foreground_cli::fetch_pending_team_bodies_from_paths(
             &workspace_path,
             &database,
@@ -2051,10 +2054,13 @@ where
         }
     };
     if !plan.ran_sync {
-        let database = args
-            .database
-            .clone()
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+        let database = match crate::core::config_surface::resolve_workspace_database_path_or_domain(
+            &workspace_path,
+            args.database.as_deref(),
+        ) {
+            Ok(path) => path,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
         let _ = crate::mesh::foreground_cli::fetch_pending_team_bodies_from_paths(
             &workspace_path,
             &database,
@@ -3142,9 +3148,10 @@ fn open_team_store(
     database: Option<&std::path::Path>,
 ) -> Result<(DbConnection, String), DomainError> {
     let workspace_path = cli.resolve_workspace();
-    let database_path = database
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        database,
+    )?;
     if !database_path.exists() {
         return Err(DomainError::Storage {
             message: format!("Workspace store is missing at {}", database_path.display()),

@@ -377,10 +377,10 @@ impl HealthReport {
 impl HealthScorecardReport {
     pub fn gather(options: &HealthScorecardOptions<'_>) -> Result<Self, DomainError> {
         let workspace_path = options.workspace_path;
-        let database_path = options
-            .database_path
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+        let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+            workspace_path,
+            options.database_path,
+        )?;
         let workspace_id = stable_workspace_id(workspace_path);
         let mut degraded = Vec::new();
 
@@ -1273,7 +1273,20 @@ impl StructuralHealthReport {
             return Self::empty_with_degradation(storage_not_ready_degradation(None));
         };
 
-        let database_path = workspace_path.join(".ee").join("ee.db");
+        let database_path = match crate::core::config_surface::resolve_workspace_database_path(
+            workspace_path,
+            None,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                return Self::empty_with_degradation(StructuralHealthDegradation {
+                    code: "storage_degraded".to_owned(),
+                    severity: "high".to_owned(),
+                    message: format!("Failed to resolve storage.database_path: {error}"),
+                    repair: Some("ee config get storage.database_path".to_owned()),
+                });
+            }
+        };
         if !database_path.exists() {
             return Self::empty_with_degradation(storage_not_ready_degradation(Some(
                 &database_path,

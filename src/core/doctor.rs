@@ -3156,6 +3156,11 @@ fn check_private_state_permissions(
 #[path = "doctor_database_failure.rs"]
 mod database_failure;
 
+fn doctor_database_path(workspace_path: &Path) -> PathBuf {
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+        .unwrap_or_else(|_| workspace_path.join(".ee").join("ee.db"))
+}
+
 fn check_database(workspace_path: Option<&Path>) -> CheckResult {
     let Some(workspace_path) = workspace_path else {
         return CheckResult::warning(
@@ -3164,7 +3169,7 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
             error_codes::DATABASE_NOT_FOUND,
         );
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = doctor_database_path(workspace_path);
     if !database_path.exists() {
         // bd-rnqxs: a missing database beside a surviving index or backups is
         // lost data, so the next step is recovery, never `ee init` over it.
@@ -3299,10 +3304,23 @@ fn database_write_lock_held(workspace_path: &Path) -> std::io::Result<bool> {
     use rustix::fs::{FlockOperation, OFlags, flock};
     use rustix::io::Errno;
 
-    // Canonicalize workspace aliases, but never follow a redirected .ee
+    // Canonicalize workspace aliases, but never follow a redirected store
     // directory or lock leaf. NONBLOCK also prevents a substituted FIFO from
     // turning the inspection itself into a hang.
-    let directory = workspace_path.canonicalize()?.join(".ee");
+    let canonical_workspace = workspace_path.canonicalize()?;
+    let database_path = doctor_database_path(workspace_path);
+    let directory = match database_path.parent() {
+        Some(parent) => {
+            if let Ok(rel) = parent.strip_prefix(workspace_path) {
+                canonical_workspace.join(rel)
+            } else if let Ok(rel) = parent.strip_prefix(&canonical_workspace) {
+                canonical_workspace.join(rel)
+            } else {
+                parent.to_path_buf()
+            }
+        }
+        None => canonical_workspace.join(".ee"),
+    };
     if !std::fs::symlink_metadata(&directory)?.file_type().is_dir() {
         return Err(std::io::Error::other(
             "store directory is not a real directory",
@@ -3360,11 +3378,20 @@ pub(crate) fn prior_data_evidence(workspace_path: &Path) -> Vec<&'static str> {
     let has_entries =
         |path: PathBuf| std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some());
     let mut evidence = Vec::new();
-    if has_entries(crate::config::workspace::resolve_store_index_dir(
+    let database_path = doctor_database_path(workspace_path);
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
         workspace_path,
+        Some(&database_path),
         None,
-        None,
-    )) {
+    )
+    .unwrap_or_else(|_| {
+        crate::config::workspace::resolve_store_index_dir(
+            workspace_path,
+            Some(&database_path),
+            None,
+        )
+    });
+    if has_entries(index_dir) {
         evidence.push("search index");
     }
     if has_entries(workspace_path.join(".ee").join("backups")) {
@@ -3397,7 +3424,7 @@ fn empty_database_message(workspace_path: &Path, database_path: &Path) -> String
 /// A missing database is not reported here; its own checks handle it. Damage
 /// the header cannot show is left to the normal open path.
 pub(crate) fn database_unreadable(workspace_path: &Path) -> Option<(ErrorCode, String)> {
-    unreadable_database_file(&workspace_path.join(".ee").join("ee.db"))
+    unreadable_database_file(&doctor_database_path(workspace_path))
 }
 
 fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)> {
@@ -3897,7 +3924,7 @@ fn check_reranker_posture(workspace_path: Option<&Path>) -> CheckResult {
     let Some(workspace_path) = workspace_path else {
         return reranker_posture_check_result(None, Some("no workspace path"));
     };
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = doctor_database_path(workspace_path);
     if !database_path.is_file() {
         return reranker_posture_check_result(None, Some("workspace database not found"));
     }
@@ -4261,7 +4288,16 @@ fn lexical_ram_tier_config_for_doctor(workspace_path: Option<&Path>) -> LexicalR
 
 fn lexical_ram_tier_index_path(workspace_path: Option<&Path>) -> PathBuf {
     workspace_path
-        .map(|path| path.join(".ee").join(DEFAULT_INDEX_SUBDIR).join("lexical"))
+        .map(|path| {
+            let database_path = doctor_database_path(path);
+            crate::core::config_surface::resolve_workspace_index_dir(
+                path,
+                Some(&database_path),
+                None,
+            )
+            .unwrap_or_else(|_| path.join(".ee").join(DEFAULT_INDEX_SUBDIR))
+            .join("lexical")
+        })
         .unwrap_or_else(|| {
             PathBuf::from(".ee")
                 .join(DEFAULT_INDEX_SUBDIR)
@@ -4290,7 +4326,7 @@ fn check_graph_snapshot(workspace_path: Option<&Path>) -> CheckResult {
             format!("Graph snapshot not inspected: {reason}; see the database check."),
         );
     }
-    let database_path = workspace_path.join(".ee").join("ee.db");
+    let database_path = doctor_database_path(workspace_path);
     if !database_path.is_file() {
         return CheckResult::ok(
             "graph_snapshot",

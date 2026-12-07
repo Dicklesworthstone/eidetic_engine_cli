@@ -413,7 +413,8 @@ pub fn build_diff(
 
 /// Read the baseline `(memory_id, content)` pairs from the workspace, read-only.
 fn baseline_memories(workspace: &Path) -> Result<Vec<(String, String)>, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path_or_domain(workspace, None)?;
     if !database_path.exists() {
         return Ok(Vec::new());
     }

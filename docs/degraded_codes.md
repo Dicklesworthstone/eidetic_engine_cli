@@ -251,10 +251,6 @@ ee agent status --workspace . --only not-a-real-agent --json
 
 **Introduced by:** bd-1zb7k.11.5 (epic P)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** AGENT_MAIL_ARCHIVE_DEGRADED_CODE in src/models/degradation.rs is never used, so ee diag artifacts cannot emit it.
-
 **Trigger.** Agent Mail archive exists but is above the artifact-retention budget or TTL.
 
 **Setup.**
@@ -19850,5 +19846,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:53d302a78bb2ea614196ce4a6d44e22530ea954115a19403d2afe8e95a85ba6b -->
-<!-- degraded-codes-fingerprint body=sha256:62be30a1e1ee605dd7b58282951ba478b804c14be62e8bea533f0ce801e0f732 -->
+<!-- degraded-codes-fingerprint inputs=sha256:5dcf3c7f075a94d5e639fbc5b57baf08c8b898e973e3b60563a47aaa7d8e8e96 -->
+<!-- degraded-codes-fingerprint body=sha256:6f2635dae8654adbf24292ddb995b4f16555e5277d07e0dc096e922b6e54467c -->

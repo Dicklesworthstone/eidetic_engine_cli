@@ -244,10 +244,11 @@ pub fn import_eidetic_legacy_export(
     validate_source_namespace(&options.source_namespace)?;
     let workspace_path =
         crate::config::workspace::canonical_workspace_root_or_lexical(&options.workspace_path);
-    let database_path = options
-        .database_path
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &workspace_path,
+        options.database_path.as_deref(),
+    )
+    .map_err(|error| LegacyExportImportError::Import(JsonlImportError::Configuration(error)))?;
     let database_display =
         crate::config::workspace::canonical_workspace_root_or_lexical(&database_path);
     let source_path = super::canonicalize_existing_source(&options.source_path)

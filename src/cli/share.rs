@@ -88,10 +88,13 @@ where
     };
 
     let workspace_path = cli.resolve_workspace();
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = match crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        args.database.as_deref(),
+    ) {
+        Ok(path) => path,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let connection = match DbConnection::open_file(&database_path) {
         Ok(connection) => connection,
         Err(error) => {
