@@ -16955,6 +16955,8 @@ mod tests {
         ) -> Vec<String> {
             let connection = crate::db::DbConnection::open_file(&self.database_path)
                 .expect("seed write-immune window");
+            let trust_subclass =
+                crate::core::memory_scope::remember_trust_subclass_for_agent("ee remember", agent);
             connection
                 .with_transaction(|| {
                     let mut ids = Vec::new();
@@ -16973,16 +16975,35 @@ mod tests {
                                 importance: 0.5,
                                 provenance_uri: Some("manual://daemon-report".to_owned()),
                                 trust_class: "human_explicit".to_owned(),
-                                trust_subclass:
-                                    crate::core::memory_scope::remember_trust_subclass_for_agent(
-                                        "ee remember",
-                                        agent,
-                                    ),
+                                trust_subclass: trust_subclass.clone(),
                                 tags: Vec::new(),
                                 valid_from: None,
                                 valid_to: None,
                             },
                         )?;
+                        // A producer's write window counts only memories with
+                        // the creation receipt a native `ee remember` writes.
+                        if let Some(producer) = &trust_subclass {
+                            connection.insert_audit(
+                                &crate::db::generate_audit_id(),
+                                &crate::db::CreateAuditInput {
+                                    workspace_id: Some(self.workspace_id.clone()),
+                                    actor: Some("ee remember".to_owned()),
+                                    action: "memory.create".to_owned(),
+                                    target_type: Some("memory".to_owned()),
+                                    target_id: Some(id.clone()),
+                                    details: Some(
+                                        serde_json::json!({
+                                            "schema": "ee.audit.memory_create.v1",
+                                            "command": "ee remember",
+                                            "memoryId": id,
+                                            "trustSubclass": producer,
+                                        })
+                                        .to_string(),
+                                    ),
+                                },
+                            )?;
+                        }
                         ids.push(id);
                     }
                     Ok(ids)
