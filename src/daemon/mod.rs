@@ -58,6 +58,54 @@ pub mod service_install;
 /// agnostic: depends only on the wire types in [`protocol`].
 pub mod metrics;
 
+/// Resolve a daemon-owned storage path without creating its missing suffix.
+/// Existing ancestors must stay inside the canonical workspace, including
+/// after following symlinks. RPC writes and background jobs share this guard.
+pub(crate) fn canonical_planned_storage_path(
+    workspace_path: &Path,
+    path: &Path,
+    field: &str,
+) -> Result<PathBuf, String> {
+    if !path.is_absolute() {
+        return Err(format!("field `{field}` must be an absolute path"));
+    }
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let mut canonical = std::fs::canonicalize(ancestor).map_err(|error| {
+                    format!("field `{field}` could not be canonicalized: {error}")
+                })?;
+                if !canonical.starts_with(workspace_path) {
+                    return Err(format!(
+                        "field `{field}` must remain inside the canonical workspace"
+                    ));
+                }
+                if !suffix.is_empty() && !canonical.is_dir() {
+                    return Err(format!("field `{field}` parent must identify a directory"));
+                }
+                for component in suffix.into_iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let component = ancestor
+                    .file_name()
+                    .ok_or_else(|| format!("field `{field}` has no final path component"))?;
+                suffix.push(component.to_os_string());
+                ancestor = ancestor
+                    .parent()
+                    .ok_or_else(|| format!("field `{field}` has no parent directory"))?;
+            }
+            Err(error) => {
+                return Err(format!("field `{field}` could not be inspected: {error}"));
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 pub mod server;
 

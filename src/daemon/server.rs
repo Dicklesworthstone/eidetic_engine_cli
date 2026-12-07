@@ -5563,8 +5563,8 @@ impl DaemonWriteParams {
         }
     }
 
-    fn database_path(&self) -> PathBuf {
-        self.workspace_path.join(".ee").join("ee.db")
+    fn database_path(&self) -> Result<PathBuf, crate::models::DomainError> {
+        daemon_configured_database_path(&self.workspace_path)
     }
 
     /// `operation_type` tag for the `WriteOperation::Custom` that carries these
@@ -5718,7 +5718,17 @@ fn dispatch_write_preview(request: &DaemonRequest, params: &DaemonWriteParams) -
     if params.idempotency_key.is_some() {
         return daemon_write_response(request, execute_keyed_daemon_remember(params));
     }
-    let result = crate::core::memory::remember_memory(&params.options()).and_then(|mut report| {
+    let result = (|| {
+        let database_path = params.database_path()?;
+        let database_path =
+            admit_daemon_write_storage(&params.workspace_path, &database_path, true)?;
+        let options = crate::core::memory::RememberMemoryOptions {
+            database_path: Some(&database_path),
+            ..params.options()
+        };
+        crate::core::memory::remember_memory(&options)
+    })()
+    .and_then(|mut report| {
         report.producer =
             crate::core::memory::remember_producer_metadata_for_agent(params.agent_name.as_deref());
         let remember =
@@ -6133,19 +6143,19 @@ fn daemon_remembered_memory_json(
 fn preflight_keyed_daemon_remember_ack(
     params: &DaemonWriteParams,
     workspace_path: &Path,
+    database_path: &Path,
     idempotency_key: &str,
 ) -> Result<(), crate::models::DomainError> {
-    let database_path = params.database_path();
     let connection = if params.dry_run && !database_path.exists() {
         None
     } else {
         if !params.dry_run {
-            crate::core::ensure_addressed_database_exists(&database_path)?;
+            crate::core::ensure_addressed_database_exists(database_path)?;
         }
         let connection = if params.dry_run {
-            crate::db::DbConnection::open_file_read_only(&database_path)
+            crate::db::DbConnection::open_file_read_only(database_path)
         } else {
-            crate::db::DbConnection::open_file(&database_path)
+            crate::db::DbConnection::open_file(database_path)
         }
         .map_err(|error| crate::models::DomainError::Storage {
             message: format!("Could not inspect keyed remember acknowledgement: {error}"),
@@ -6225,19 +6235,22 @@ fn execute_keyed_daemon_remember(
                 repair: None,
             }
         })?;
+        let database_path = params.database_path()?;
         if !params.dry_run {
-            crate::core::ensure_addressed_database_exists(&params.database_path())?;
+            crate::core::ensure_addressed_database_exists(&database_path)?;
         }
         let workspace_path = canonical_workspace_path(&params.workspace_path, "workspacePath")
-            .map_err(|message| crate::models::DomainError::Storage {
-                message,
-                repair: None,
-            })?;
-        preflight_keyed_daemon_remember_ack(params, &workspace_path, idempotency_key)?;
-        // The daemon authorizes an exact local store. Do not let the ordinary
-        // CLI workspace search redirect a child preview into an ancestor's
-        // database or reveal an ancestor's idempotency receipt.
-        let database_path = params.database_path();
+            .map_err(daemon_storage_configuration_error)?;
+        let database_path = admit_daemon_write_storage(&workspace_path, &database_path, true)?;
+        preflight_keyed_daemon_remember_ack(
+            params,
+            &workspace_path,
+            &database_path,
+            idempotency_key,
+        )?;
+        // Receipt inspection and execution must use the same configured store.
+        // Pin it explicitly so ancestor discovery or a second config read
+        // cannot redirect the write after admission.
         let options = crate::core::memory::RememberMemoryOptions {
             workspace_path: &workspace_path,
             database_path: Some(&database_path),
@@ -6272,6 +6285,44 @@ fn execute_keyed_daemon_remember(
         // persisted=false: the same explicit key recovers the durable receipt.
         Err(error) => WriteResult::Failed { error },
     }
+}
+
+fn daemon_storage_configuration_error(message: String) -> crate::models::DomainError {
+    crate::models::DomainError::Configuration {
+        message,
+        repair: Some(
+            "Check storage.database_path and storage.index_dir; daemon storage must remain inside its authorized workspace.".to_owned(),
+        ),
+    }
+}
+
+fn daemon_configured_database_path(
+    workspace_path: &Path,
+) -> Result<PathBuf, crate::models::DomainError> {
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+        .map_err(|error| daemon_storage_configuration_error(error.to_string()))
+}
+
+fn admit_daemon_write_storage(
+    workspace_path: &Path,
+    database_path: &Path,
+    include_index: bool,
+) -> Result<PathBuf, crate::models::DomainError> {
+    let workspace = canonical_workspace_path(workspace_path, "workspacePath")
+        .map_err(daemon_storage_configuration_error)?;
+    let database = super::canonical_planned_storage_path(&workspace, database_path, "databasePath")
+        .map_err(daemon_storage_configuration_error)?;
+    if include_index {
+        let index = crate::core::config_surface::resolve_workspace_index_dir(
+            &workspace,
+            Some(&database),
+            None,
+        )
+        .map_err(|error| daemon_storage_configuration_error(error.to_string()))?;
+        super::canonical_planned_storage_path(&workspace, &index, "indexDir")
+            .map_err(daemon_storage_configuration_error)?;
+    }
+    Ok(database)
 }
 
 fn daemon_write_repair_command(workspace_path: &Path, command: &str) -> String {
@@ -6401,8 +6452,8 @@ impl DaemonJournalParams {
         serde_json::from_value(payload.clone()).map_err(|error| error.to_string())
     }
 
-    fn database_path(&self) -> PathBuf {
-        self.workspace_path.join(".ee").join("ee.db")
+    fn database_path(&self) -> Result<PathBuf, crate::models::DomainError> {
+        daemon_configured_database_path(&self.workspace_path)
     }
 
     fn into_create_input(self) -> crate::db::CreateJournalEntryInput {
@@ -6455,8 +6506,8 @@ impl DaemonOutcomeParams {
         serde_json::from_value(payload.clone()).map_err(|error| error.to_string())
     }
 
-    fn database_path(&self) -> PathBuf {
-        self.workspace_path.join(".ee").join("ee.db")
+    fn database_path(&self) -> Result<PathBuf, crate::models::DomainError> {
+        daemon_configured_database_path(&self.workspace_path)
     }
 
     fn into_parts(self) -> (String, crate::db::AuditedFeedbackEventInput, String) {
@@ -6495,11 +6546,19 @@ enum PreparedDaemonTxnBatchEntry {
 }
 
 impl DaemonTxnBatchEntry {
-    fn database_path(&self) -> PathBuf {
+    fn database_path(&self) -> Result<PathBuf, crate::models::DomainError> {
         match self {
             Self::Journal(params) => params.database_path(),
             Self::Outcome(params) => params.database_path(),
             Self::Remember(params) => params.database_path(),
+        }
+    }
+
+    fn workspace_path(&self) -> &Path {
+        match self {
+            Self::Journal(params) => &params.workspace_path,
+            Self::Outcome(params) => &params.workspace_path,
+            Self::Remember(params) => &params.workspace_path,
         }
     }
 }
@@ -6614,20 +6673,7 @@ fn execute_daemon_txn_batch(
                 ),
             });
         }
-        entries.push(entry);
-    }
-    let Some(first) = entries.first() else {
-        return Ok(Vec::new());
-    };
-    let database_path = first.database_path();
-    for entry in &entries {
-        if entry.database_path() != database_path {
-            return Err(crate::models::DomainError::Storage {
-                message: "daemon transaction batch crossed database paths".to_string(),
-                repair: Some("retry the writes separately".to_string()),
-            });
-        }
-        if let DaemonTxnBatchEntry::Remember(params) = entry
+        if let DaemonTxnBatchEntry::Remember(params) = &entry
             && let Some(error) = crate::core::memory::remember_level_kind_cross_wire_error(
                 &params.level,
                 &params.kind,
@@ -6635,12 +6681,33 @@ fn execute_daemon_txn_batch(
         {
             return Err(error);
         }
+        entries.push(entry);
     }
-    // The daemon owns batching, not store creation. Preflight the exact path
-    // before the create-capable database open so a queued write addressed at
-    // a misspelled workspace cannot plant a new store as a side effect
-    // (bd-workspace-miss-init-suggestion-sfjvq).
+    let Some(first) = entries.first() else {
+        return Ok(Vec::new());
+    };
+    let database_path = first.database_path()?;
+    // The daemon owns batching, not store creation. A configured missing store
+    // is an addressing error; never fall back to a populated default database.
     crate::core::ensure_addressed_database_exists(&database_path)?;
+    let database_path = admit_daemon_write_storage(
+        first.workspace_path(),
+        &database_path,
+        matches!(first, DaemonTxnBatchEntry::Remember(_)),
+    )?;
+    for entry in &entries {
+        let selected = admit_daemon_write_storage(
+            entry.workspace_path(),
+            &entry.database_path()?,
+            matches!(entry, DaemonTxnBatchEntry::Remember(_)),
+        )?;
+        if selected != database_path {
+            return Err(crate::models::DomainError::Storage {
+                message: "daemon transaction batch crossed database paths".to_string(),
+                repair: Some("retry the writes separately".to_string()),
+            });
+        }
+    }
     let connection = crate::db::DbConnection::open_file(&database_path).map_err(|error| {
         crate::models::DomainError::Storage {
             message: format!(
@@ -6660,13 +6727,26 @@ fn execute_daemon_txn_batch(
                 prepared_entries.push(PreparedDaemonTxnBatchEntry::Outcome(entry));
             }
             DaemonTxnBatchEntry::Remember(entry) => {
+                let options = crate::core::memory::RememberMemoryOptions {
+                    database_path: Some(&database_path),
+                    ..entry.options()
+                };
                 let write =
                     crate::core::memory::prepare_remember_txn_write_for_connection_with_agent(
                         &connection,
-                        &entry.options(),
+                        &options,
                         true,
                         entry.agent_name.as_deref(),
                     )?;
+                // Preparation captures the index used by post-commit publication.
+                // Recheck that exact destination before admitting durable writes,
+                // including when configuration changed after batch admission.
+                super::canonical_planned_storage_path(
+                    write.workspace_path(),
+                    write.index_dir(),
+                    "indexDir",
+                )
+                .map_err(daemon_storage_configuration_error)?;
                 // Use the longest reachable status so successful publication
                 // cannot grow a boundary-sized acknowledgement after COMMIT.
                 let compact = daemon_compact_committed_memory_json(
@@ -16558,6 +16638,206 @@ mod tests {
         );
     }
 
+    #[test]
+    fn daemon_configured_store_routes_memory_receipts_journal_and_feedback_together() {
+        use crate::core::write_owner::{WriteOperation, WriteResult};
+
+        let mut fixture = DaemonRememberReportFixture::new();
+        let default_database = fixture.redirect_storage();
+        let default_before = fs::read(&default_database).expect("default source before writes");
+        let mut keyed = fixture.params("A configured daemon receipt has one durable source.");
+        keyed.idempotency_key = Some("configured-daemon-retry".to_owned());
+        let created = daemon_write_result_json(execute_keyed_daemon_remember(&keyed));
+        assert_eq!(created["success"], true, "{created}");
+        assert_eq!(created["outcome"], "created");
+        let memory_id = created["entityId"]
+            .as_str()
+            .expect("created memory")
+            .to_owned();
+        let replay = daemon_write_result_json(execute_keyed_daemon_remember(&keyed));
+        assert_eq!(replay["success"], true, "{replay}");
+        assert_eq!(replay["outcome"], "already_recorded");
+        assert_eq!(replay["entityId"], memory_id);
+
+        let journal_id = crate::core::journal::generate_journal_entry_id();
+        let journal = WriteOperation::Custom {
+            operation_type: DaemonJournalParams::ACTOR_OPERATION_TYPE.to_owned(),
+            payload: serde_json::to_value(DaemonJournalParams {
+                workspace_path: fixture.workspace_path.clone(),
+                workspace_id: fixture.workspace_id.clone(),
+                entry_id: Some(journal_id.clone()),
+                agent_name: Some("configured-daemon".to_owned()),
+                session_key: None,
+                kind: "note".to_owned(),
+                source: "manual".to_owned(),
+                body: "This journal belongs to the same configured source.".to_owned(),
+                structured: None,
+                redaction_report: "{}".to_owned(),
+                instruction_risk: "none".to_owned(),
+            })
+            .expect("journal payload"),
+        };
+        let mut feedback_uuid = uuid::Uuid::now_v7().simple().to_string();
+        feedback_uuid.truncate(26);
+        let feedback_id = format!("fb_{feedback_uuid}");
+        let outcome = WriteOperation::Custom {
+            operation_type: DaemonOutcomeParams::ACTOR_OPERATION_TYPE.to_owned(),
+            payload: serde_json::to_value(DaemonOutcomeParams {
+                workspace_path: fixture.workspace_path.clone(),
+                event_id: feedback_id.clone(),
+                workspace_id: fixture.workspace_id.clone(),
+                target_type: "memory".to_owned(),
+                target_id: memory_id.clone(),
+                signal: "helpful".to_owned(),
+                weight: 1.0,
+                source_type: "outcome_observed".to_owned(),
+                source_id: Some("configured-daemon".to_owned()),
+                reason: Some("Keep feedback with its configured memory source.".to_owned()),
+                evidence_json: None,
+                session_id: None,
+                actor: Some("configured-daemon".to_owned()),
+                audit_id: crate::db::generate_audit_id(),
+                details: None,
+            })
+            .expect("feedback payload"),
+        };
+        let results = execute_daemon_write_batch(&[
+            journal,
+            outcome,
+            fixture.operation("An unkeyed neighbor shares the configured transaction."),
+        ])
+        .expect("configured mixed batch");
+        assert_eq!(results.len(), 3);
+        assert!(results.iter().all(WriteResult::is_success), "{results:?}");
+        let connection = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("selected source");
+        assert_eq!(
+            connection
+                .list_memories(&fixture.workspace_id, None, true)
+                .unwrap()
+                .len(),
+            2
+        );
+        let journals = connection
+            .list_journal_entries(
+                &fixture.workspace_id,
+                &crate::db::JournalEntryListFilter {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .expect("selected journals");
+        assert_eq!(journals.len(), 1);
+        assert_eq!(journals[0].entry_id, journal_id);
+        assert!(
+            connection
+                .get_feedback_event(&feedback_id)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            connection
+                .get_remember_idempotency_key(&fixture.workspace_id, "configured-daemon-retry")
+                .unwrap()
+                .unwrap()
+                .memory_id,
+            memory_id
+        );
+        connection.close().expect("close selected source");
+        assert_eq!(fs::read(&default_database).unwrap(), default_before);
+        assert!(!fixture.workspace_path.join(".ee/index").exists());
+        assert!(
+            fixture
+                .workspace_path
+                .join("selected-index/nested")
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn daemon_missing_or_invalid_configured_store_never_falls_back_to_default() {
+        use crate::core::write_owner::WriteResult;
+
+        for (config, missing) in [
+            (
+                "[storage]\ndatabase_path = \"never-created/state/ee.db\"\n",
+                true,
+            ),
+            ("[storage]\ndatabase_path = 42\n", false),
+        ] {
+            let fixture = DaemonRememberReportFixture::new();
+            fixture.seed_recent_memories("Preserve the original source.", None, 1);
+            let before = fs::read(&fixture.database_path).unwrap();
+            fs::write(fixture.workspace_path.join(".ee/config.toml"), config).unwrap();
+            let mut keyed = fixture.params("A missing configured store must refuse the write.");
+            keyed.idempotency_key = Some("missing-configured-key".to_owned());
+            for result in [
+                execute_write_operation(
+                    &fixture.operation("Never write into the default fallback."),
+                ),
+                execute_keyed_daemon_remember(&keyed),
+            ] {
+                let WriteResult::Failed { error } = result else {
+                    panic!("invalid configured source accepted a write: {result:?}");
+                };
+                if missing {
+                    assert!(matches!(
+                        error,
+                        crate::models::DomainError::WorkspaceStoreMissing { .. }
+                    ));
+                } else {
+                    assert!(matches!(
+                        error,
+                        crate::models::DomainError::Configuration { .. }
+                    ));
+                }
+            }
+            assert_eq!(fs::read(&fixture.database_path).unwrap(), before);
+            assert!(!fixture.workspace_path.join("never-created").exists());
+            assert!(!fixture.workspace_path.join(".ee/index").exists());
+        }
+    }
+
+    #[test]
+    fn daemon_configured_database_and_index_cannot_escape_through_symlinks() {
+        use crate::core::write_owner::WriteResult;
+
+        let fixture = DaemonRememberReportFixture::new();
+        let outside = fixture._directory.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("ee.db"), b"outside source must stay untouched").unwrap();
+        std::os::unix::fs::symlink(&outside, fixture.workspace_path.join("escape")).unwrap();
+        let before = fs::read(&fixture.database_path).unwrap();
+        for config in [
+            "[storage]\ndatabase_path = \"escape/ee.db\"\n",
+            "[storage]\nindex_dir = \"escape/missing/index\"\n",
+        ] {
+            fs::write(fixture.workspace_path.join(".ee/config.toml"), config).unwrap();
+            let mut keyed =
+                fixture.params("Configured paths retain the daemon workspace boundary.");
+            keyed.idempotency_key = Some("confined-key".to_owned());
+            for result in [
+                execute_write_operation(&fixture.operation("Reject an escaped source or index.")),
+                execute_keyed_daemon_remember(&keyed),
+            ] {
+                let WriteResult::Failed { error } = result else {
+                    panic!("daemon accepted an escaped configured path: {result:?}");
+                };
+                assert!(matches!(
+                    error,
+                    crate::models::DomainError::Configuration { .. }
+                ));
+                assert!(error.message().contains("inside the canonical workspace"));
+            }
+            assert_eq!(fs::read(&fixture.database_path).unwrap(), before);
+            assert_eq!(
+                fs::read(outside.join("ee.db")).unwrap(),
+                b"outside source must stay untouched"
+            );
+            assert!(!outside.join("missing").exists());
+        }
+    }
+
     struct DaemonRememberReportFixture {
         _directory: tempfile::TempDir,
         _embedder_guard: crate::core::index::TestWorkspaceEmbedderStackGuard,
@@ -16598,6 +16878,32 @@ mod tests {
                 database_path,
                 workspace_id,
             }
+        }
+
+        fn redirect_storage(&mut self) -> PathBuf {
+            let default_database = self.database_path.clone();
+            let selected_directory = self.workspace_path.join("selected-store");
+            fs::create_dir(&selected_directory).expect("selected store directory");
+            let database = selected_directory.join("ee.db");
+            let connection = crate::db::DbConnection::open_file(&database).expect("selected DB");
+            connection.migrate().expect("selected schema");
+            connection
+                .insert_workspace(
+                    &self.workspace_id,
+                    &crate::db::CreateWorkspaceInput {
+                        path: self.workspace_path.display().to_string(),
+                        name: Some("configured daemon source".to_owned()),
+                    },
+                )
+                .expect("selected workspace identity");
+            connection.close().expect("close selected DB");
+            fs::write(
+                self.workspace_path.join(".ee/config.toml"),
+                "[storage]\ndatabase_path = \"selected-store/ee.db\"\nindex_dir = \"selected-index/nested\"\n",
+            )
+            .expect("configured storage");
+            self.database_path = database;
+            default_database
         }
 
         fn params(&self, content: &str) -> DaemonWriteParams {
