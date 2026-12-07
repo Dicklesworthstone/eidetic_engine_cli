@@ -1128,8 +1128,8 @@ mod tests {
                 .map_err(|error| error.to_string())?;
         }
         for (link, target) in [
-            ("link_000000000000000000471001", &graph_denied),
-            ("link_000000000000000000471003", &graph_allowed),
+            ("link_00000000000000000000471001", &graph_denied),
+            ("link_00000000000000000000471003", &graph_allowed),
         ] {
             connection
                 .insert_memory_link(

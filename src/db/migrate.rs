@@ -1935,8 +1935,8 @@ mod tests {
         let shard_b = DbConnection::open_file(shard_root.join(format!("{WSP_B}.db")))
             .map_err(|error| error.to_string())?;
         for (shard, workspace, own_run, foreign_run) in [
-            (&shard_a, WSP_A, "run-a", "run-b"),
-            (&shard_b, WSP_B, "run-b", "run-a"),
+            (&shard_a, WSP_A, "run_alpha", "run_bravo"),
+            (&shard_b, WSP_B, "run_bravo", "run_alpha"),
         ] {
             let runs = shard
                 .list_recorder_runs_for_recovery(workspace)
@@ -1945,12 +1945,12 @@ mod tests {
             assert!(runs.iter().any(|run| run.run_id == own_run));
             assert!(
                 runs.iter()
-                    .any(|run| run.run_id == "run-shared" && run.workspace_id.is_none())
+                    .any(|run| run.run_id == "run_shared" && run.workspace_id.is_none())
             );
             assert!(
                 !runs
                     .iter()
-                    .any(|run| run.run_id == foreign_run || run.run_id == "run-unrelated")
+                    .any(|run| run.run_id == foreign_run || run.run_id == "run_unrelated")
             );
             let links = shard
                 .list_recorder_links_for_recovery(workspace)
@@ -2129,10 +2129,10 @@ mod tests {
 
     fn seed_recorder_link_fanout(conn: &DbConnection) -> TestResult {
         for (run_id, workspace_id) in [
-            ("run-a", Some(WSP_A)),
-            ("run-b", Some(WSP_B)),
-            ("run-shared", None),
-            ("run-unrelated", None),
+            ("run_alpha", Some(WSP_A)),
+            ("run_bravo", Some(WSP_B)),
+            ("run_shared", None),
+            ("run_unrelated", None),
         ] {
             conn.insert_recorder_run(
                 run_id,
@@ -2153,7 +2153,7 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             conn.insert_recorder_event(
-                &format!("evt-{run_id}"),
+                &format!("evt_{run_id}"),
                 &crate::db::CreateRecorderEventInput {
                     run_id: run_id.to_owned(),
                     sequence: 1,
@@ -2174,10 +2174,10 @@ mod tests {
             .map_err(|error| error.to_string())?;
         }
         for (workspace, run, pack) in [
-            (WSP_A, "run-a", PACK_A),
-            (WSP_B, "run-b", PACK_B),
-            (WSP_A, "run-shared", PACK_A),
-            (WSP_B, "run-shared", PACK_B),
+            (WSP_A, "run_alpha", PACK_A),
+            (WSP_B, "run_bravo", PACK_B),
+            (WSP_A, "run_shared", PACK_A),
+            (WSP_B, "run_shared", PACK_B),
         ] {
             conn.insert_recorder_link(&crate::db::StoredRecorderLink {
                 link_id: format!("rlink-{workspace}-{run}"),

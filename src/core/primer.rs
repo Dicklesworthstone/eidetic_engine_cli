@@ -1735,7 +1735,7 @@ mod tests {
         let mut content_hash = blake3::Hasher::new();
         content_hash.update(b"memory_links\0");
         content_hash.update(metrics_json.as_bytes());
-        let snapshot_id = format!("gsnap_{version:026}");
+        let snapshot_id = format!("gsnap_{version:025}");
         connection
             .insert_graph_snapshot(
                 &snapshot_id,

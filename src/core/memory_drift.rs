@@ -5313,7 +5313,7 @@ mod tests {
         path: &str,
         captured_commit: Option<&str>,
     ) -> Result<StoredMemory, String> {
-        let memory_id = crate::testing::mem(memory_id);
+        let memory_id = crate::testing::parseable_mem(memory_id);
         let mut input = recent_pack_test_memory_input(
             workspace_id,
             "Durable guidance whose body contains no code locator.",
@@ -5439,7 +5439,7 @@ mod tests {
         }
 
         fn attach_explicit(&self, seed: &str, paths: &[&str]) -> Result<String, String> {
-            let memory_id = crate::testing::mem(seed);
+            let memory_id = crate::testing::parseable_mem(seed);
             let db = DbConnection::open_file(&self.database).map_err(|error| error.to_string())?;
             db.insert_memory(
                 &memory_id,

@@ -992,6 +992,22 @@ pub fn mem(seed: &str) -> String {
     valid_id("mem", 30, seed)
 }
 
+/// Deterministic memory id that also parses as a typed [`crate::models::MemoryId`].
+///
+/// [`mem`] satisfies the schema CHECK only: its body is lowercase seed text,
+/// not Crockford base32, so every surface that parses a complete memory id
+/// (anchor attachment, `--after-memory` cursors, ...) refuses it. This builder
+/// encodes the first 16 bytes of `blake3(seed)` as a real `MemoryId`, which is
+/// 30 chars with the `mem_` prefix and so satisfies both. The same seed always
+/// yields the same id; ids do not sort in seed order.
+#[must_use]
+pub fn parseable_mem(seed: &str) -> String {
+    let digest = blake3::hash(seed.as_bytes());
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    crate::models::MemoryId::from_uuid(uuid::Uuid::from_bytes(bytes)).to_string()
+}
+
 /// Deterministic, schema-valid import-ledger id (`imp_…`, 30 chars).
 #[must_use]
 pub fn imp(seed: &str) -> String {

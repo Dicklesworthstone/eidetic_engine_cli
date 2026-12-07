@@ -282,7 +282,8 @@ mod store_publication {
                 inherited_redaction_classes: Vec::new(),
             },
         )?;
-        let index_job_id = format!("sidx_{}", uuid::Uuid::now_v7().simple());
+        // The schema requires `sidx_` plus a 26-char payload (31 chars).
+        let index_job_id = format!("sidx_{}", &uuid::Uuid::now_v7().simple().to_string()[..26]);
         db.insert_search_index_job(
             &index_job_id,
             &CreateSearchIndexJobInput {
