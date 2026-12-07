@@ -3608,7 +3608,11 @@ mod tests {
             "items": ["mem_1", "mem_2"],
         });
 
-        let bad_bytes = b"not-a-valid-zstd-dictionary".to_vec();
+        // zstd loads any bytes without the dictionary magic as a raw-content
+        // dictionary, so they are not invalid. A magic header followed by
+        // entropy tables that do not parse is refused by the compressor.
+        let mut bad_bytes = vec![0x37, 0xA4, 0x30, 0xEC];
+        bad_bytes.extend_from_slice(b"not-a-valid-zstd-dictionary");
         let bad_dict = PackL2CompressionDictionary {
             id: format!("zstd_dict_{}", blake3::hash(&bad_bytes).to_hex()),
             byte_hash: blake3_hash(&bad_bytes),
