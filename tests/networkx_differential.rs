@@ -33,6 +33,62 @@ use std::process::{Command, Stdio};
 
 type TestResult<T = ()> = Result<T, String>;
 
+const NETWORKX_PYTHON_ENV: &str = "EE_NETWORKX_PYTHON";
+
+fn resolve_networkx_python_from(override_value: Option<&str>) -> TestResult<String> {
+    match override_value {
+        None => Ok("python3".to_owned()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err(format!(
+                    "{NETWORKX_PYTHON_ENV} is set but empty; pass a Python interpreter path with networkx installed or unset it to use python3"
+                ))
+            } else {
+                Ok(trimmed.to_owned())
+            }
+        }
+    }
+}
+
+#[cfg(feature = "differential-networkx")]
+fn resolve_networkx_python_env() -> TestResult<String> {
+    match std::env::var(NETWORKX_PYTHON_ENV) {
+        Ok(raw) => resolve_networkx_python_from(Some(&raw)),
+        Err(std::env::VarError::NotPresent) => resolve_networkx_python_from(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!(
+            "{NETWORKX_PYTHON_ENV} is set to a non-UTF-8 path; pass a valid UTF-8 Python interpreter path with networkx installed or unset it to use python3"
+        )),
+    }
+}
+
+#[test]
+fn networkx_python_override_resolution_fails_closed_on_empty_value() -> TestResult {
+    let default_py = resolve_networkx_python_from(None)?;
+    if default_py != "python3" {
+        return Err(format!("expected python3 fallback, got `{default_py}`"));
+    }
+    let explicit = resolve_networkx_python_from(Some("  /tmp/nx-venv/bin/python  "))?;
+    if explicit != "/tmp/nx-venv/bin/python" {
+        return Err(format!(
+            "expected trimmed explicit interpreter path, got `{explicit}`"
+        ));
+    }
+    for blank in ["", "   "] {
+        let Err(message) = resolve_networkx_python_from(Some(blank)) else {
+            return Err(format!(
+                "blank {NETWORKX_PYTHON_ENV} value `{blank}` must fail closed"
+            ));
+        };
+        if !message.contains(NETWORKX_PYTHON_ENV) {
+            return Err(format!(
+                "blank override error should name {NETWORKX_PYTHON_ENV}, got `{message}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Fixture {
     nodes: Vec<String>,
@@ -163,22 +219,26 @@ print(json.dumps({
     run_networkx(script, &payload)
 }
 
-/// Runs a NetworkX `script` under python3 with `payload` on stdin and parses
-/// its stdout.
+/// Runs a NetworkX `script` under `EE_NETWORKX_PYTHON` (or `python3`) with
+/// `payload` on stdin and parses its stdout. Fails closed when the interpreter
+/// or `networkx` module is absent; never skips.
 #[cfg(feature = "differential-networkx")]
 fn run_networkx<T: DeserializeOwned>(script: &str, payload: &serde_json::Value) -> TestResult<T> {
-    let mut child = Command::new("python3")
+    let python = resolve_networkx_python_env()?;
+    let mut child = Command::new(&python)
         .arg("-c")
         .arg(script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("failed to spawn python3 for NetworkX differential: {error}"))?;
+        .map_err(|error| {
+            format!("failed to spawn `{python}` for NetworkX differential: {error}")
+        })?;
     child
         .stdin
         .take()
-        .ok_or_else(|| "failed to open python3 stdin".to_owned())?
+        .ok_or_else(|| format!("failed to open `{python}` stdin"))?
         .write_all(payload.to_string().as_bytes())
         .map_err(|error| format!("failed to write NetworkX fixture JSON: {error}"))?;
     let output = child
@@ -186,7 +246,7 @@ fn run_networkx<T: DeserializeOwned>(script: &str, payload: &serde_json::Value) 
         .map_err(|error| format!("failed to wait for NetworkX differential: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "NetworkX differential command failed with status {:?}\nstderr:\n{}",
+            "NetworkX differential command (`{python}`) failed with status {:?}\nstderr:\n{}",
             output.status.code(),
             String::from_utf8_lossy(&output.stderr)
         ));

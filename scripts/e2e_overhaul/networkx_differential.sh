@@ -33,8 +33,22 @@ stop_networkx_watchdog() {
     fi
 }
 
+resolve_networkx_python() {
+    local configured="${EE_NETWORKX_PYTHON-python3}"
+    # Trim leading/trailing ASCII whitespace to match tests/networkx_differential.rs.
+    configured="${configured#"${configured%%[![:space:]]*}"}"
+    configured="${configured%"${configured##*[![:space:]]}"}"
+    if [ -z "$configured" ]; then
+        echo "EE_NETWORKX_PYTHON is set but empty" >&2
+        return 2
+    fi
+    printf '%s\n' "$configured"
+}
+
 preflight_networkx() {
-    python3 - <<'PY'
+    local python_bin
+    python_bin="$(resolve_networkx_python)" || return $?
+    "$python_bin" - <<'PY'
 import networkx as nx
 print(nx.__version__)
 PY
