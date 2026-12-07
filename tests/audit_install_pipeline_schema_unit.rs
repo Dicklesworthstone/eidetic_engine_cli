@@ -742,7 +742,9 @@ fn installer_targets_match_release_matrix() -> TestResult {
             ]);
         }
         Some(policy) => {
-            return Err(format!("audit: unknown installer release trust policy `{policy}`"));
+            return Err(format!(
+                "audit: unknown installer release trust policy `{policy}`"
+            ));
         }
     }
     for required in required_fields {

@@ -45710,9 +45710,7 @@ where
                 ContextResponseSeverity::Info,
                 "`--since last` needs an agent identity, but EE_AGENT_NAME is unset; \
                  emitting the full pack instead.",
-                Some(
-                    "Set EE_AGENT_NAME, or pass an explicit pack hash to --since.".to_string(),
-                ),
+                Some("Set EE_AGENT_NAME, or pass an explicit pack hash to --since.".to_string()),
             );
             return None;
         }

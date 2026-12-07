@@ -1,7 +1,6 @@
 use std::{fs, path::PathBuf};
 
-const MINISIGN_EPOCH2_PUBLIC_KEY: &str =
-    "RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70";
+const MINISIGN_EPOCH2_PUBLIC_KEY: &str = "RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70";
 const HISTORICAL_CERT_IDENTITY: &str = "https://github.com/Dicklesworthstone/eidetic_engine_cli/.github/workflows/release.yml@refs/tags/v0.13.0";
 const HISTORICAL_CERT_ISSUER: &str = "https://token.actions.githubusercontent.com";
 
