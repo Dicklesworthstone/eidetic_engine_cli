@@ -1278,9 +1278,8 @@ pub struct ResumeReport {
     /// Memory-set drift between capsule capture and resume time
     /// (M4 / bd-17c65.13.5). Always present in the resume output even
     /// when no drift is detected — agents inspect `drift_detected` to
-    /// decide whether to refresh. `None` only when the capsule did
-    /// not carry a captured state hash (legacy capsules pre-M3) or
-    /// the current state hash could not be computed (no database).
+    /// decide whether to refresh. `None` only when neither the capsule
+    /// nor the current workspace carries a measurable memory state.
     pub stale_snapshot: Option<StaleSnapshot>,
 }
 
@@ -1305,14 +1304,11 @@ pub struct StaleSnapshot {
     /// captured before M3.
     pub captured_state_hash: Option<String>,
     /// Workspace state hash recomputed at resume time. `None` when
-    /// the workspace database is unavailable (e.g. resuming from a
-    /// capsule against a directory that no longer has `.ee/ee.db`).
+    /// the addressed workspace database or its workspace row is absent.
     pub current_state_hash: Option<String>,
-    /// True when both hashes are available and differ. The honest
-    /// fail-closed default: when either hash is missing, drift is
-    /// reported as `false` — we lack the evidence to claim drift.
-    /// Callers that want strict mode pass `require_fresh: true` and
-    /// inspect the degraded array directly.
+    /// True when hashes differ, only one side has a hash, or a measured
+    /// drift signal is nonzero. Losing a previously measured source
+    /// cannot satisfy `require_fresh: true`.
     pub drift_detected: bool,
     /// Count of new memories created in the workspace after the
     /// capsule's capture timestamp. `None` for legacy capsules or
@@ -2184,8 +2180,8 @@ fn record_handoff_insecure_load_audit(
     capsule_bytes: &str,
     capsule_id: &str,
 ) -> Result<String, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
-    let conn = open_handoff_audit_connection(workspace, "insecure HMAC bypass")?;
+    let database_path = resolve_handoff_database(workspace)?;
+    let conn = open_handoff_audit_connection(&database_path, "insecure HMAC bypass")?;
     let audit_id = generate_audit_id();
     let details = serde_json::json!({
         "schema": "ee.audit.handoff_insecure_load.v1",
@@ -2221,8 +2217,8 @@ fn record_handoff_hmac_verify_failure_audit(
     capsule_id: &str,
     error: &DomainError,
 ) -> Result<String, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
-    let conn = open_handoff_audit_connection(workspace, "HMAC verification failure")?;
+    let database_path = resolve_handoff_database(workspace)?;
+    let conn = open_handoff_audit_connection(&database_path, "HMAC verification failure")?;
     let audit_id = generate_audit_id();
     let details = serde_json::json!({
         "schema": "ee.audit.handoff_hmac_verify_failure.v1",
@@ -2261,8 +2257,8 @@ fn record_handoff_hmac_rotate_audit(
     new_hmac_prefix: &str,
     body_sha256: &str,
 ) -> Result<String, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
-    let conn = open_handoff_audit_connection(workspace, "HMAC key rotation")?;
+    let database_path = resolve_handoff_database(workspace)?;
+    let conn = open_handoff_audit_connection(&database_path, "HMAC key rotation")?;
     let audit_id = generate_audit_id();
     let details = serde_json::json!({
         "schema": "ee.audit.handoff_hmac_rotate.v1",
@@ -2294,12 +2290,24 @@ fn record_handoff_hmac_rotate_audit(
 }
 
 fn open_handoff_audit_connection(
-    workspace: &Path,
+    database_path: &Path,
     operation: &str,
 ) -> Result<DbConnection, DomainError> {
-    let database_path = workspace.join(".ee").join("ee.db");
-    DbConnection::open_file(&database_path)
-        .map_err(|error| handoff_audit_storage_error(operation, &database_path, error.to_string()))
+    super::ensure_addressed_database_exists(database_path)?;
+    DbConnection::open_file(database_path)
+        .map_err(|error| handoff_audit_storage_error(operation, database_path, error.to_string()))
+}
+
+fn resolve_handoff_database(workspace: &Path) -> Result<PathBuf, DomainError> {
+    super::config_surface::resolve_workspace_database_path(workspace, None).map_err(|error| {
+        DomainError::Configuration {
+            message: format!("Could not resolve the handoff database: {error}"),
+            repair: Some(format!(
+                "ee config explain storage.database_path --workspace {} --json",
+                super::shell_quote_repair_arg(&workspace.to_string_lossy()),
+            )),
+        }
+    })
 }
 
 fn handoff_audit_storage_error(
@@ -4311,16 +4319,10 @@ pub fn create_handoff(options: &CreateOptions) -> Result<CreateReport, DomainErr
 
     let created_at = Utc::now().to_rfc3339();
 
-    // Bead bd-1xkxi (M3 follow-up): embed a deterministic
-    // workspace_state_hash so the canonical_content_hash actually
-    // reflects the underlying memory set. Without this, adding a new
-    // memory wouldn't change the capsule hash because the v1 capsule
-    // body uses templated section placeholders. The hash is computed
-    // from the DB file at <workspace>/.ee/ee.db when present;
-    // otherwise None (preview-on-empty-workspace path).
-    let db_path = options.workspace.join(".ee").join("ee.db");
-    let workspace_state_hash = compute_workspace_state_hash(&db_path);
-    let memory_snapshot = compute_capsule_memory_snapshot(&db_path, &created_at);
+    // Bind both fingerprints to one source snapshot. Configured stores can
+    // serve several workspaces, so unrelated rows must not enter a capsule.
+    let (workspace_state_hash, memory_snapshot) =
+        capture_handoff_memory_state(&options.workspace, &created_at)?;
     if let Some(snapshot) = &memory_snapshot {
         tracing::info!(
             event = "handoff_capsule_fingerprint_computed",
@@ -4916,7 +4918,7 @@ pub fn resume_handoff(options: &ResumeOptions) -> Result<ResumeReport, DomainErr
     // `handoff_snapshot_stale` so the agent knows the resumed pack
     // may have drifted from current ground truth. When
     // `require_fresh` is set, drift converts to a hard error.
-    let stale = compute_stale_snapshot_state(&capsule, &options.workspace);
+    let stale = compute_stale_snapshot_state(&capsule, &options.workspace)?;
     let stale_thresholds = handoff_stale_thresholds_for_workspace(&options.workspace);
     if let Some(s) = &stale {
         tracing::info!(
@@ -4983,7 +4985,7 @@ pub fn resume_handoff(options: &ResumeOptions) -> Result<ResumeReport, DomainErr
 fn compute_stale_snapshot_state(
     capsule: &serde_json::Value,
     workspace_path: &Path,
-) -> Option<StaleSnapshot> {
+) -> Result<Option<StaleSnapshot>, DomainError> {
     let captured = capsule
         .get("workspace_state_hash")
         .and_then(|v| v.as_str())
@@ -5000,23 +5002,23 @@ fn compute_stale_snapshot_state(
         .get("memory_snapshot")
         .and_then(|v| serde_json::from_value::<CapsuleMemorySnapshot>(v.clone()).ok());
 
-    let db_path = workspace_path.join(".ee").join("ee.db");
-    let current = compute_workspace_state_hash(&db_path);
     let computed_at = Utc::now().to_rfc3339();
-    let current_snapshot = compute_capsule_memory_snapshot(&db_path, &computed_at);
+    let (current, current_snapshot) = capture_handoff_memory_state(workspace_path, &computed_at)?;
 
     if captured.is_none()
         && current.is_none()
         && captured_snapshot.is_none()
         && current_snapshot.is_none()
     {
-        return None;
+        return Ok(None);
     }
 
-    let hash_drift_detected = match (captured.as_deref(), current.as_deref()) {
-        (Some(a), Some(b)) => a != b,
-        _ => false,
-    };
+    // A previously measured source becoming unavailable cannot prove a
+    // capsule fresh, including when --require-fresh is requested.
+    let hash_drift_detected = captured != current;
+    let source_became_unavailable = (captured.is_some() || captured_snapshot.is_some())
+        && current.is_none()
+        && current_snapshot.is_none();
     let captured_at_time = captured_at.as_deref().and_then(parse_rfc3339_timestamp);
     let computed_at_time = parse_rfc3339_timestamp(&computed_at);
 
@@ -5111,8 +5113,19 @@ fn compute_stale_snapshot_state(
         || memories_expired_since.is_some_and(|count| count > 0)
         || memories_revised_since.is_some_and(|count| count > 0)
         || content_drift_score.is_some_and(|score| score > 0.0);
-    let drift_detected = hash_drift_detected || measured_drift_detected;
+    let drift_detected =
+        hash_drift_detected || measured_drift_detected || source_became_unavailable;
     let mut repair_hints = Vec::new();
+    if source_became_unavailable {
+        repair_hints.push(
+            "Restore the configured workspace database, then refresh: ee handoff create --workspace . --out handoff-refresh.json --json"
+                .to_owned(),
+        );
+    } else if hash_drift_detected {
+        repair_hints.push(
+            "Refresh: ee handoff create --workspace . --out handoff-refresh.json --json".to_owned(),
+        );
+    }
     if memories_added_since.is_some_and(|count| count > 0) {
         repair_hints.push(
             "Refresh: ee handoff create --workspace . --out handoff-refresh.json --json".to_owned(),
@@ -5142,7 +5155,7 @@ fn compute_stale_snapshot_state(
     repair_hints.sort();
     repair_hints.dedup();
 
-    Some(StaleSnapshot {
+    Ok(Some(StaleSnapshot {
         computed_at,
         captured_state_hash: captured,
         current_state_hash: current,
@@ -5152,7 +5165,7 @@ fn compute_stale_snapshot_state(
         memories_revised_since,
         content_drift_score,
         repair_hints,
-    })
+    }))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -5179,6 +5192,15 @@ fn stale_threshold_breach(
     thresholds: &HandoffStaleThresholds,
 ) -> Option<StaleThresholdBreach> {
     let mut breaches = Vec::new();
+    if snapshot.drift_detected && snapshot.current_state_hash.is_none() {
+        breaches.push(StaleThresholdBreach {
+            severity: "high",
+            threshold_field: "source_available",
+            threshold_value: "true".to_owned(),
+            observed_value: "false".to_owned(),
+            repair_hint: "Restore the configured workspace database, then refresh: ee handoff create --workspace . --out handoff-refresh.json --json",
+        });
+    }
     if let Some(observed) = snapshot.memories_added_since
         && observed > thresholds.memories_added
     {
@@ -5247,21 +5269,60 @@ fn parse_rfc3339_timestamp(value: &str) -> Option<DateTime<Utc>> {
         .map(|timestamp| timestamp.with_timezone(&Utc))
 }
 
-fn compute_capsule_memory_snapshot(
-    database_path: &Path,
+fn capture_handoff_memory_state(
+    workspace: &Path,
     captured_at: &str,
-) -> Option<CapsuleMemorySnapshot> {
-    let conn = crate::db::DbConnection::open_file(database_path).ok()?;
-    let workspaces = conn.list_workspaces().ok()?;
-    let mut memories = Vec::new();
-    for workspace in &workspaces {
-        let stored_memories = conn
-            .list_memories_for_retrieval(&workspace.id, None, false)
-            .ok()?;
-        for memory in stored_memories {
-            let tags = conn.get_memory_tags(&memory.id).ok()?;
-            memories.push(snapshot_item_from_memory(&memory, &tags));
+) -> Result<(Option<String>, Option<CapsuleMemorySnapshot>), DomainError> {
+    let database_path = resolve_handoff_database(workspace)?;
+    match fs::symlink_metadata(&database_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(error) => {
+            return Err(handoff_audit_storage_error(
+                "inspect handoff source",
+                &database_path,
+                error.to_string(),
+            ));
         }
+        Ok(_) => {}
+    }
+    let storage_error = |error: crate::db::DbError| {
+        handoff_audit_storage_error(
+            "read handoff source snapshot",
+            &database_path,
+            error.to_string(),
+        )
+    };
+    let connection = DbConnection::open_file_read_only(&database_path).map_err(storage_error)?;
+    connection.begin_read_snapshot().map_err(storage_error)?;
+    let read = || -> Result<_, DomainError> {
+        let row =
+            super::workspace::addressed_workspace_row(&connection, workspace, &database_path)?;
+        let Some(row) = row else {
+            return Ok((None, None));
+        };
+        let hash = workspace_state_hash_in_snapshot(&connection, std::slice::from_ref(&row.id))
+            .map_err(storage_error)?;
+        let snapshot = compute_capsule_memory_snapshot(&connection, &row.id, captured_at)
+            .map_err(storage_error)?;
+        Ok((Some(hash), Some(snapshot)))
+    };
+    let result = read();
+    let release = connection.rollback_read_snapshot().map_err(storage_error);
+    result.and_then(|state| {
+        release?;
+        Ok(state)
+    })
+}
+
+fn compute_capsule_memory_snapshot(
+    conn: &DbConnection,
+    workspace_id: &str,
+    captured_at: &str,
+) -> Result<CapsuleMemorySnapshot, crate::db::DbError> {
+    let mut memories = Vec::new();
+    for memory in conn.list_memories_for_retrieval(workspace_id, None, false)? {
+        let tags = conn.get_memory_tags(&memory.id)?;
+        memories.push(snapshot_item_from_memory(&memory, &tags));
     }
     let mut level_counts = BTreeMap::new();
     for memory in &memories {
@@ -5275,7 +5336,7 @@ fn compute_capsule_memory_snapshot(
     });
     let content_hash_tree_root = memory_snapshot_tree_root(&memories);
     let memory_count = u64::try_from(memories.len()).unwrap_or(u64::MAX);
-    Some(CapsuleMemorySnapshot {
+    Ok(CapsuleMemorySnapshot {
         captured_at: captured_at.to_owned(),
         memory_count,
         level_counts,
@@ -5526,17 +5587,33 @@ pub fn compute_workspace_identity_for_capsule(workspace: &Path) -> WorkspaceIden
 /// will land on the same fingerprint.
 ///
 /// Returns `None` when the DB can't be opened (e.g. the workspace
-/// hasn't been initialized yet) — capsule producers fall back to
-/// embedding only the identity fingerprint in that case.
+/// hasn't been initialized yet). The read never creates or migrates a
+/// database. Capsule producers bind to one workspace using the shared
+/// configured-store snapshot instead of this whole-database helper.
 #[must_use]
 pub fn compute_workspace_state_hash(database_path: &Path) -> Option<String> {
-    let conn = crate::db::DbConnection::open_file(database_path).ok()?;
-    let workspaces = conn.list_workspaces().ok()?;
+    let conn = DbConnection::open_file_read_only(database_path).ok()?;
+    conn.begin_read_snapshot().ok()?;
+    let workspaces = conn
+        .list_workspaces()
+        .ok()?
+        .into_iter()
+        .map(|workspace| workspace.id)
+        .collect::<Vec<_>>();
+    let hash = workspace_state_hash_in_snapshot(&conn, &workspaces).ok()?;
+    conn.rollback_read_snapshot().ok()?;
+    Some(hash)
+}
+
+fn workspace_state_hash_in_snapshot(
+    conn: &DbConnection,
+    workspace_ids: &[String],
+) -> Result<String, crate::db::DbError> {
     let mut projections: Vec<String> = Vec::new();
-    for workspace in &workspaces {
-        let memories = conn.list_memories(&workspace.id, None, false).ok()?;
+    for workspace_id in workspace_ids {
+        let memories = conn.list_memories(workspace_id, None, false)?;
         for memory in memories {
-            let tags = conn.get_memory_tags(&memory.id).ok()?;
+            let tags = conn.get_memory_tags(&memory.id)?;
             let mut tags_sorted: Vec<String> = tags;
             tags_sorted.sort();
             projections.push(format!(
@@ -5551,7 +5628,7 @@ pub fn compute_workspace_state_hash(database_path: &Path) -> Option<String> {
     projections.sort();
     let joined = projections.join("\n");
     let digest = blake3::hash(joined.as_bytes()).to_hex();
-    Some(format!("blake3:{}", &digest.as_str()[..16]))
+    Ok(format!("blake3:{}", &digest.as_str()[..16]))
 }
 
 /// Resolve a [`WorkspaceIdentity`] for a path that the resume-side
@@ -5758,6 +5835,240 @@ mod tests {
         let conn = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
         conn.migrate().map_err(|error| error.to_string())?;
         Ok(conn)
+    }
+
+    fn seed_handoff_workspace(
+        connection: &DbConnection,
+        workspace: &Path,
+        number: u128,
+    ) -> Result<String, String> {
+        let workspace_id = crate::core::workspace::stable_workspace_id(workspace);
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &crate::db::CreateWorkspaceInput {
+                    path: workspace.to_string_lossy().into_owned(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let memory_id =
+            crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(number)).to_string();
+        connection
+            .insert_memory(
+                &memory_id,
+                &crate::db::CreateMemoryInput {
+                    workspace_id,
+                    level: "semantic".to_owned(),
+                    kind: "fact".to_owned(),
+                    content: format!("Workspace handoff evidence {number}"),
+                    workflow_id: None,
+                    confidence: 0.8,
+                    utility: 0.5,
+                    importance: 0.5,
+                    provenance_uri: Some("manual://handoff-tests".to_owned()),
+                    trust_class: "human_explicit".to_owned(),
+                    trust_subclass: None,
+                    tags: vec!["handoff".to_owned()],
+                    valid_from: None,
+                    valid_to: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(memory_id)
+    }
+
+    #[test]
+    fn configured_handoff_snapshot_and_audits_exclude_other_workspaces_and_default_store()
+    -> TestResult {
+        let dir = repo_tempdir()?;
+        let workspace = fs::canonicalize(dir.path()).map_err(|error| error.to_string())?;
+        init_test_audit_db(&workspace)?
+            .close()
+            .map_err(|error| error.to_string())?;
+        let default_database = workspace.join(".ee/ee.db");
+        let default_before = fs::read(&default_database).map_err(|error| error.to_string())?;
+        let database = workspace.join("selected.db");
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let local_id = seed_handoff_workspace(&connection, &workspace, 9101)?;
+        let foreign_id = seed_handoff_workspace(&connection, &workspace.join("foreign"), 9102)?;
+        connection.close().map_err(|error| error.to_string())?;
+        fs::write(
+            workspace.join(".ee/config.toml"),
+            "[storage]\ndatabase_path = 'selected.db'\n",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let capsule_path = create_test_capsule(&workspace, false, None)?;
+        let capsule_bytes = fs::read_to_string(&capsule_path).map_err(|error| error.to_string())?;
+        let capsule: serde_json::Value =
+            serde_json::from_str(&capsule_bytes).map_err(|error| error.to_string())?;
+        let snapshot: CapsuleMemorySnapshot =
+            serde_json::from_value(capsule["memory_snapshot"].clone())
+                .map_err(|error| error.to_string())?;
+        assert_eq!(snapshot.memory_count, 1);
+        assert_eq!(snapshot.memories[0].id, local_id);
+        let state = capture_handoff_memory_state(&workspace, &snapshot.captured_at)
+            .map_err(|error| error.message())?;
+        assert_eq!(state.1, Some(snapshot));
+        assert_eq!(capsule["workspace_state_hash"].as_str(), state.0.as_deref());
+        let options = ResumeOptions {
+            path: capsule_path.clone(),
+            workspace: workspace.clone(),
+            require_fresh: true,
+            ..Default::default()
+        };
+        resume_handoff(&options).map_err(|error| error.message())?;
+
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection
+            .add_memory_tags(&foreign_id, &["foreign-change".to_owned()])
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let after_foreign = resume_handoff(&options).map_err(|error| error.message())?;
+        assert!(
+            after_foreign
+                .stale_snapshot
+                .is_some_and(|state| !state.drift_detected)
+        );
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection
+            .add_memory_tags(&local_id, &["reviewed-change".to_owned()])
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        assert!(matches!(
+            resume_handoff(&options),
+            Err(DomainError::UnsatisfiedDegradedMode { .. })
+        ));
+
+        let audit_id = record_handoff_insecure_load_audit(
+            &workspace,
+            &capsule_path,
+            &capsule_bytes,
+            "configured-handoff",
+        )
+        .map_err(|error| error.message())?;
+        let connection =
+            DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
+        let audits = connection
+            .list_audit_by_action(audit_actions::HANDOFF_INSECURE_LOAD, None)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].id, audit_id);
+        connection.close().map_err(|error| error.to_string())?;
+        assert_eq!(
+            default_before,
+            fs::read(default_database).map_err(|error| error.to_string())?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_configured_handoff_source_is_stale_and_invalid_configuration_never_falls_back()
+    -> TestResult {
+        let dir = repo_tempdir()?;
+        let workspace = fs::canonicalize(dir.path()).map_err(|error| error.to_string())?;
+        let connection = init_test_audit_db(&workspace)?;
+        seed_handoff_workspace(&connection, &workspace, 9201)?;
+        connection.close().map_err(|error| error.to_string())?;
+        let capsule_path = create_test_capsule(&workspace, false, None)?;
+        let database = workspace.join(".ee/ee.db");
+        let before = fs::read(&database).map_err(|error| error.to_string())?;
+        fs::write(
+            workspace.join(".ee/config.toml"),
+            "[storage]\ndatabase_path = 'missing.db'\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let options = ResumeOptions {
+            path: capsule_path,
+            workspace: workspace.clone(),
+            ..Default::default()
+        };
+        let resumed = resume_handoff(&options).map_err(|error| error.message())?;
+        let stale = resumed
+            .stale_snapshot
+            .ok_or("missing stale source report")?;
+        assert!(stale.drift_detected);
+        assert!(stale.captured_state_hash.is_some());
+        assert!(stale.current_state_hash.is_none());
+        assert!(!stale.repair_hints.is_empty());
+        assert!(
+            resumed
+                .degradations
+                .iter()
+                .any(|item| item.code == HANDOFF_SNAPSHOT_STALE_CODE)
+        );
+        assert!(matches!(
+            resume_handoff(&ResumeOptions {
+                require_fresh: true,
+                ..options.clone()
+            }),
+            Err(DomainError::UnsatisfiedDegradedMode { .. })
+        ));
+        assert!(!workspace.join("missing.db").exists());
+
+        // Older producers could capture a snapshot while the separate hash
+        // read failed. That measured source must also remain unavailable.
+        let mut snapshot_only: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(&options.path).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        snapshot_only["workspace_state_hash"] = serde_json::Value::Null;
+        let snapshot_only_state = compute_stale_snapshot_state(&snapshot_only, &workspace)
+            .map_err(|error| error.message())?
+            .ok_or("missing snapshot-only stale report")?;
+        assert!(snapshot_only_state.drift_detected);
+        assert!(snapshot_only_state.captured_state_hash.is_none());
+        assert!(snapshot_only_state.current_state_hash.is_none());
+        assert!(
+            stale_threshold_breach(&snapshot_only_state, &HandoffStaleThresholds::default())
+                .is_some()
+        );
+
+        for configuration in ["[storage]\ndatabase_path = ''\n", "[storage\n"] {
+            fs::write(workspace.join(".ee/config.toml"), configuration)
+                .map_err(|error| error.to_string())?;
+            assert!(matches!(
+                resume_handoff(&options),
+                Err(DomainError::Configuration { .. })
+            ));
+        }
+        assert_eq!(
+            before,
+            fs::read(database).map_err(|error| error.to_string())?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_snapshot_reads_do_not_create_a_store_or_adopt_a_foreign_local_binding() -> TestResult
+    {
+        let dir = repo_tempdir()?;
+        let workspace = fs::canonicalize(dir.path()).map_err(|error| error.to_string())?;
+        fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+        let database = workspace.join(".ee/ee.db");
+        assert!(compute_workspace_state_hash(&database).is_none());
+        assert_eq!(
+            capture_handoff_memory_state(&workspace, "2026-01-01T00:00:00Z")
+                .map_err(|error| error.message())?,
+            (None, None)
+        );
+        assert!(!database.exists());
+
+        let connection = init_test_audit_db(&workspace)?;
+        seed_handoff_workspace(&connection, &workspace.join("foreign"), 9301)?;
+        connection.close().map_err(|error| error.to_string())?;
+        let before = fs::read(&database).map_err(|error| error.to_string())?;
+        assert!(matches!(
+            capture_handoff_memory_state(&workspace, "2026-01-01T00:00:00Z"),
+            Err(DomainError::WorkspaceIdentityMismatch { .. })
+        ));
+        assert_eq!(
+            before,
+            fs::read(database).map_err(|error| error.to_string())?
+        );
+        Ok(())
     }
 
     fn ensure_symlink_error<T: Debug>(result: Result<T, DomainError>, context: &str) -> TestResult {
