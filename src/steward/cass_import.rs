@@ -58,9 +58,11 @@ fn admit_store(workspace_path: &Path, database_path: Option<&Path>) -> Result<Im
     if !workspace_path.is_dir() {
         return Err("CASS import workspace must be an existing directory.".to_owned());
     }
-    let database_path =
-        crate::core::config_surface::resolve_workspace_database_path(workspace_path, database_path)
-            .map_err(|error| format!("CASS import store path could not be resolved: {error}"))?;
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &workspace_path,
+        database_path,
+    )
+    .map_err(|error| format!("CASS import store path could not be resolved: {error}"))?;
     crate::core::ensure_addressed_database_exists(&database_path)
         .map_err(|error| format!("CASS import store is unavailable: {}", error.message()))?;
     let connection = DbConnection::open_file_read_only(&database_path)

@@ -541,7 +541,7 @@ pub fn apply_docs_bootstrap(
     }
 
     let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
-        workspace_path,
+        &workspace_path,
         options.database_path,
     )?;
     let mut degraded = run.degraded.clone();
