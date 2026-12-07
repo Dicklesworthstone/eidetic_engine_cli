@@ -516,27 +516,32 @@ mod tests {
 
     #[test]
     fn cancellation_between_edge_and_endpoint_reads_never_returns_a_pair() {
-        crate::core::run_cli_with_cx(std::time::Duration::from_secs(30), |cx| async move {
-            let f = Fixture::new();
-            let first = f.memory(1, false);
-            let second = f.memory(2, false);
-            let pending = vec![pending_edge(&f, &first, &second, 1)];
-            f.db.begin_read_snapshot().unwrap();
-            let mut reads = 0;
-            let result = endpoints_observed(&f.db, &f.own, &pending, |table| {
-                assert_eq!(table, "memory_links");
-                reads += 1;
-                cx.cancel_with(asupersync::CancelKind::User, Some("cancel endpoint replay"));
-                Ok(())
-            });
-            assert!(result.is_err());
-            assert_eq!(reads, 1);
-            let _uncancelled = asupersync::Cx::set_current(None);
-            assert!(f.db.begin_read_snapshot().is_err());
-            f.db.rollback_read_snapshot().unwrap();
-            assert_eq!(endpoints(&f.db, &f.own, &pending).unwrap().len(), 1);
-        })
-        .unwrap();
+        let (f, pending) =
+            crate::core::run_cli_with_cx(std::time::Duration::from_secs(30), |cx| async move {
+                let f = Fixture::new();
+                let first = f.memory(1, false);
+                let second = f.memory(2, false);
+                let pending = vec![pending_edge(&f, &first, &second, 1)];
+                f.db.begin_read_snapshot().unwrap();
+                let mut reads = 0;
+                let result = endpoints_observed(&f.db, &f.own, &pending, |table| {
+                    assert_eq!(table, "memory_links");
+                    reads += 1;
+                    cx.cancel_with(asupersync::CancelKind::User, Some("cancel endpoint replay"));
+                    Ok(())
+                });
+                assert!(result.is_err());
+                assert_eq!(reads, 1);
+                (f, pending)
+            })
+            .unwrap();
+        // Continue uncancelled once the request's runtime has returned.
+        // `Cx::set_current(None)` pushes no frame, so inside the runtime it
+        // could not hide the cancelled request context.
+        assert!(asupersync::Cx::current().is_none());
+        assert!(f.db.begin_read_snapshot().is_err());
+        f.db.rollback_read_snapshot().unwrap();
+        assert_eq!(endpoints(&f.db, &f.own, &pending).unwrap().len(), 1);
     }
 
     #[test]
