@@ -152,6 +152,19 @@ pub(super) fn decode(text: &str) -> Result<Option<Vec<CanonicalDiagnostic>>, ()>
     if first != HEADER && !first.starts_with("  File \"") {
         return Ok(None);
     }
+    if first != HEADER {
+        // A report that opens on its location line is a standalone parser
+        // failure. The shared Python decoder owns that grammar: one location
+        // without a function, optional source and caret, one summary and
+        // nothing after it. This decoder runs first at every entry point, so
+        // its looser frame rules would admit notes, trailing status lines and
+        // runtime-style locations. As with groups, only the complete validated
+        // report counts.
+        return super::test_coverage::python::decode(text)?
+            .filter(|report| report.failed && !report.diagnostics.is_empty())
+            .map(|report| Some(report.diagnostics))
+            .ok_or(());
+    }
     let mut diagnostics = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut total_frames = 0_usize;
