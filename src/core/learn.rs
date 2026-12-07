@@ -728,7 +728,7 @@ pub fn show_gaps_with_connection(
         .workspace
         .canonicalize()
         .unwrap_or_else(|_| normalize_workspace_path(&options.workspace));
-    let database_path = learning_database_path(None, &canonical_workspace);
+    let database_path = learning_database_path(None, &canonical_workspace)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -2265,7 +2265,7 @@ pub fn observe_experiment(
     }
 
     let database_path =
-        learning_database_path(options.database_path.as_deref(), &options.workspace);
+        learning_database_path(options.database_path.as_deref(), &options.workspace)?;
     let workspace_id = ensure_learning_workspace(
         &database_path,
         &options.workspace,
@@ -2395,7 +2395,7 @@ pub fn close_experiment(options: &LearnCloseOptions) -> Result<LearnCloseReport,
     }
 
     let database_path =
-        learning_database_path(options.database_path.as_deref(), &options.workspace);
+        learning_database_path(options.database_path.as_deref(), &options.workspace)?;
     let workspace_id = ensure_learning_workspace(
         &database_path,
         &options.workspace,
@@ -2441,17 +2441,19 @@ pub fn close_experiment(options: &LearnCloseOptions) -> Result<LearnCloseReport,
     })
 }
 
-fn learning_database_path(database_path: Option<&Path>, workspace: &Path) -> PathBuf {
-    crate::core::config_surface::resolve_workspace_database_path(workspace, database_path)
-        .unwrap_or_else(|_| {
-            database_path.map(Path::to_path_buf).unwrap_or_else(|| {
-                workspace
-                    .canonicalize()
-                    .unwrap_or_else(|_| normalize_workspace_path(workspace))
-                    .join(".ee")
-                    .join("ee.db")
-            })
-        })
+fn learning_database_path(
+    database_path: Option<&Path>,
+    workspace: &Path,
+) -> Result<PathBuf, DomainError> {
+    crate::core::config_surface::resolve_workspace_database_path(workspace, database_path).map_err(
+        |error| DomainError::Configuration {
+            message: format!("failed to resolve learning database: {error}"),
+            repair: Some(format!(
+                "ee config explain storage.database_path --workspace {} --json",
+                super::shell_quote_repair_arg(&workspace.to_string_lossy()),
+            )),
+        },
+    )
 }
 
 fn ensure_learning_workspace(
@@ -3176,7 +3178,7 @@ fn propose_experiments_with_boundary(
         &snapshot.feedback_events,
     );
     before_persist()?;
-    let database_path = learning_database_path(None, &options.workspace);
+    let database_path = learning_database_path(None, &options.workspace)?;
     let connection =
         DbConnection::open_file(&database_path).map_err(|error| DomainError::Storage {
             message: format!("Failed to open database: {error}"),
@@ -4042,7 +4044,7 @@ fn load_learning_snapshot_with_boundary(
     let canonical_workspace = workspace
         .canonicalize()
         .unwrap_or_else(|_| normalize_workspace_path(workspace));
-    let database_path = learning_database_path(None, &canonical_workspace);
+    let database_path = learning_database_path(None, &canonical_workspace)?;
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(&database_path));
     }
@@ -4747,6 +4749,103 @@ mod tests {
                 dry_run: false,
             },
         )
+    }
+
+    #[test]
+    fn invalid_storage_configuration_refuses_learning_reads_and_writes() -> TestResult {
+        let (workspace, database, _) = seed_learning_workspace("ee-learn-invalid-storage")?;
+        let (mut observe, mut close) = atomic_learning_options(workspace.path(), &database);
+        observe.database_path = None;
+        close.database_path = None;
+        let before = fs::read(&database).map_err(|error| error.to_string())?;
+        let repair_prefix = "ee config explain storage.database_path --workspace ";
+
+        for configuration in ["[storage]\ndatabase_path = ''\n", "[storage\n"] {
+            fs::write(workspace.path().join(".ee/config.toml"), configuration)
+                .map_err(|error| error.to_string())?;
+            for (surface, result) in [
+                (
+                    "gaps",
+                    show_gaps(&LearnGapsOptions {
+                        workspace: workspace.path().to_path_buf(),
+                        ..Default::default()
+                    })
+                    .map(|_| ()),
+                ),
+                (
+                    "learning snapshot",
+                    load_learning_snapshot(workspace.path()).map(|_| ()),
+                ),
+                (
+                    "experiment proposal",
+                    propose_experiments(&LearnExperimentProposeOptions {
+                        workspace: workspace.path().to_path_buf(),
+                        ..Default::default()
+                    })
+                    .map(|_| ()),
+                ),
+                ("observation", observe_experiment(&observe).map(|_| ())),
+                ("closure", close_experiment(&close).map(|_| ())),
+            ] {
+                match result {
+                    Err(DomainError::Configuration { repair, .. }) => {
+                        assert!(
+                            repair.as_deref().is_some_and(|repair| {
+                                repair.starts_with(repair_prefix) && repair.ends_with(" --json")
+                            }),
+                            "{surface}: {repair:?}"
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "{surface}: expected configuration refusal, got {other:?}"
+                        ));
+                    }
+                }
+            }
+            assert_eq!(
+                before,
+                fs::read(&database).map_err(|error| error.to_string())?
+            );
+            assert_eq!(
+                learning_database_path(Some(&database), workspace.path())
+                    .map_err(|error| error.message())?,
+                database,
+                "an explicit database keeps the shared resolver's precedence"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_learning_observation_and_closure_leave_default_store_untouched() -> TestResult {
+        let (workspace, default_database, workspace_id) =
+            seed_learning_workspace("ee-learn-configured-storage")?;
+        let database = workspace.path().join(".ee/learning-authority.db");
+        fs::copy(&default_database, &database).map_err(|error| error.to_string())?;
+        let default_before = fs::read(&default_database).map_err(|error| error.to_string())?;
+        fs::write(
+            workspace.path().join(".ee/config.toml"),
+            "[storage]\ndatabase_path = '.ee/learning-authority.db'\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let (mut observe, mut close) = atomic_learning_options(workspace.path(), &database);
+        observe.database_path = None;
+        close.database_path = None;
+
+        let observed = observe_experiment(&observe).map_err(|error| error.message())?;
+        let closed = close_experiment(&close).map_err(|error| error.message())?;
+        assert_eq!(observed.status, "observed");
+        assert_eq!(closed.status, "closed");
+        let snapshot = load_learning_snapshot(workspace.path()).map_err(|error| error.message())?;
+        assert_eq!(snapshot.workspace_id, workspace_id);
+        assert_eq!(snapshot.learning_observations.len(), 2);
+        assert_eq!(snapshot.feedback_events.len(), 2);
+        assert_eq!(
+            default_before,
+            fs::read(&default_database).map_err(|error| error.to_string())?
+        );
+        Ok(())
     }
 
     fn seed_learning_feedback_burst(
