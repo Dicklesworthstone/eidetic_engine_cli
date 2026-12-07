@@ -78277,6 +78277,13 @@ mod tests {
     }
 
     fn propose_cli_procedure(prefix: &str) -> Result<(String, String), String> {
+        propose_cli_procedure_with_evidence(prefix, "ev_release_log")
+    }
+
+    fn propose_cli_procedure_with_evidence(
+        prefix: &str,
+        evidence_id: &str,
+    ) -> Result<(String, String), String> {
         let workspace = init_cli_workspace(prefix)?;
         let (exit, stdout, stderr) = invoke(&[
             "ee",
@@ -78292,7 +78299,7 @@ mod tests {
             "--source-run",
             "run_release_001",
             "--evidence",
-            "ev_release_log",
+            evidence_id,
         ]);
         ensure_equal(&exit, &ProcessExitCode::Success, "procedure propose exit")?;
         ensure(stderr.is_empty(), "procedure propose JSON stderr clean")?;
@@ -87026,12 +87033,15 @@ mod tests {
 
     #[test]
     fn procedure_promote_without_dry_run_persists_when_evidence_threshold_met() -> TestResult {
-        let (workspace, procedure_id) = propose_cli_procedure("ee-procedure-promote-persisted")?;
+        // A bare `ev_` id names a database evidence row (8edab235a), which no
+        // file can stand in for; this test's evidence is a filesystem fixture.
+        let (workspace, procedure_id) =
+            propose_cli_procedure_with_evidence("ee-procedure-promote-persisted", "release_log")?;
         // Durable promotion now gates on real evidence verification, not just the
         // evidence-URI count. Materialize a passing eval-fixture source for the
-        // proposed `evidence://ev_release_log` URI so verification resolves to
+        // proposed `evidence://release_log` URI so verification resolves to
         // `passed` and the procedure can legitimately promote. See bd-d67os.24.
-        write_passing_procedure_evidence(workspace.as_str(), "ev_release_log")?;
+        write_passing_procedure_evidence(workspace.as_str(), "release_log")?;
         let (exit, stdout, stderr) = invoke(&[
             "ee",
             "--json",
