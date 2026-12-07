@@ -796,7 +796,8 @@ fn operator_anchor_penalty_ranks_persisted_code_states_and_abstains_for_history(
     put_anchor_state(&fixture.db, &stale, Symbol, "fresh_symbol", Current);
     put_anchor_state(&fixture.db, &suspect, Path, "src/suspect.rs", Suspect);
     put_anchor_state(&fixture.db, &current, Path, "src/current.rs", Current);
-    put_anchor_state(&fixture.db, &other, EnvVar, "RUST_LOG", Stale);
+    // Env-var anchors name ee settings (`EE_*`); a stale one is not code drift.
+    put_anchor_state(&fixture.db, &other, EnvVar, "EE_LOG", Stale);
 
     let neutral = fixture.search();
     assert_eq!(neutral.results.len(), 4);
