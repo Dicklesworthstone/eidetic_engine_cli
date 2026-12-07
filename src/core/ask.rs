@@ -2026,7 +2026,11 @@ mod tests {
             ),
             ("資料 नमस्ते", "資料 नमस्ते preserved evidence."),
         ] {
-            let prefix = "🦀 Introduction.\n";
+            // A sentence boundary needs an uppercase start (see
+            // `segment_ask_sentences`), and several of these evidence lines
+            // open lowercase or in a caseless script. A paragraph break keeps
+            // the prefix out of the cited span.
+            let prefix = "🦀 Introduction.\n\n";
             let content = format!("{prefix}{evidence}");
             let report = evaluate_ask(
                 &AskRequest {
