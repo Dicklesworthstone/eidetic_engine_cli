@@ -2305,12 +2305,9 @@ mod tests {
                     }
                 })
                 .collect();
-            let builder = super::super::IndexBuilder::new(&live).with_embedder_stack(stack.clone());
-            #[cfg(feature = "lexical-bm25")]
-            let builder = builder.with_tantivy_lexical();
-            builder
-                .add_documents(original.clone())
-                .build(&cx)
+            // Build through ee's path: it writes the stemmed lexical tier that
+            // ee's readers query, which a bare frankensearch build does not.
+            super::super::build_index(&cx, &live, stack.clone(), original.clone())
                 .await
                 .map_err(|error| error.to_string())?;
             DocDigests::new(&stack, &original)
@@ -2361,13 +2358,7 @@ mod tests {
                 assert_reuse_lexical_projection(&cx, &staged, true).await?;
                 assert_reuse_lexical_projection(&cx, &live, false).await?;
             }
-            let builder =
-                super::super::IndexBuilder::new(&rebuilt).with_embedder_stack(stack.clone());
-            #[cfg(feature = "lexical-bm25")]
-            let builder = builder.with_tantivy_lexical();
-            builder
-                .add_documents(current.clone())
-                .build(&cx)
+            super::super::build_index(&cx, &rebuilt, stack.clone(), current.clone())
                 .await
                 .map_err(|error| error.to_string())?;
             assert_eq!(

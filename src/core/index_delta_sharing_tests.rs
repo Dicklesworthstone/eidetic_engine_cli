@@ -82,22 +82,23 @@ fn shared_native_segments_keep_live_and_retained_generations_unchanged() -> Test
         let staged = parent.join("staged");
         let retained = parent.join("retained");
         let stack = super::super::hash_fallback_embedder_stack();
-        super::super::IndexBuilder::new(&live)
-            .with_embedder_stack(stack.clone())
-            .with_tantivy_lexical()
-            .add_documents(
-                (0..24)
-                    .map(|number| {
-                        IndexableDocument::new(
-                            format!("source-{number:02}"),
-                            format!("retainedmarker repair note {number}"),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )
-            .build(&cx)
-            .await
-            .map_err(|error| error.to_string())?;
+        // Build through ee's path: it writes the stemmed lexical tier that
+        // ee's readers query, which a bare frankensearch build does not.
+        super::super::build_index(
+            &cx,
+            &live,
+            stack.clone(),
+            (0..24)
+                .map(|number| {
+                    IndexableDocument::new(
+                        format!("source-{number:02}"),
+                        format!("retainedmarker repair note {number}"),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         // A prior deletion produces a generation-qualified bitset. It is an
         // immutable component too, even though future deletes use new files.
         apply(
