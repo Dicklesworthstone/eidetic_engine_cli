@@ -905,6 +905,7 @@ pub fn short_socket_tempdir() -> std::io::Result<tempfile::TempDir> {
 /// Returns the database error if the trigger is not installed or a statement
 /// fails. A failure after the drop leaves the trigger dropped unless the
 /// caller's transaction rolls back.
+#[cfg(test)]
 pub fn execute_past_trigger(
     db: &crate::db::DbConnection,
     trigger: &str,
@@ -947,6 +948,7 @@ pub fn execute_past_trigger(
 /// Returns the database error if the trigger catalog cannot be read or a
 /// statement fails. A failure after a drop leaves that trigger dropped unless
 /// the caller's transaction rolls back.
+#[cfg(test)]
 pub fn execute_past_update_triggers(
     db: &crate::db::DbConnection,
     table: &str,
@@ -986,6 +988,7 @@ pub fn execute_past_update_triggers(
 }
 
 /// Whether a compiled `CREATE TRIGGER` statement names UPDATE as its event.
+#[cfg(test)]
 fn trigger_fires_on_update(definition: &str) -> bool {
     let tokens = definition
         .split_whitespace()
