@@ -17268,6 +17268,12 @@ mod tests {
         let minimum = crate::core::write_owner::REMEMBER_WRITE_IMMUNE_MIN_WRITES;
         let content = "Retry the upload only after validating the release receipt.";
         let prior = fixture.seed_recent_memories(content, Some("flood-agent"), minimum - 1);
+        // The seeded window carries its own creation receipts, so the rollback
+        // check compares against them: the failed batch adds no audit row.
+        let audits_before = crate::db::DbConnection::open_file_read_only(&fixture.database_path)
+            .expect("inspect seed")
+            .list_audit_entries(Some(&fixture.workspace_id), None)
+            .expect("seeded audits");
         let invalid_outcome = crate::core::write_owner::WriteOperation::Custom {
             operation_type: DaemonOutcomeParams::ACTOR_OPERATION_TYPE.to_owned(),
             payload: serde_json::to_value(DaemonOutcomeParams {
@@ -17310,11 +17316,11 @@ mod tests {
                 .expect("quarantine")
                 .is_empty()
         );
-        assert!(
+        assert_eq!(
             connection
                 .list_audit_entries(Some(&fixture.workspace_id), None)
-                .expect("audits")
-                .is_empty()
+                .expect("audits"),
+            audits_before
         );
         assert!(
             connection
