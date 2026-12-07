@@ -31,10 +31,15 @@ fn snapshot(db: &DbConnection) -> Vec<String> {
     ]
     .into_iter()
     .map(|table| {
+        // Row Debug includes per-query column metadata with a HashMap in
+        // random order; compare ordered (column, value) pairs instead.
         format!(
             "{:?}",
             db.query(&format!("SELECT * FROM {table} ORDER BY 1, 2"), &[])
                 .unwrap()
+                .iter()
+                .map(|row| row.iter().collect::<Vec<_>>())
+                .collect::<Vec<_>>()
         )
     })
     .collect()

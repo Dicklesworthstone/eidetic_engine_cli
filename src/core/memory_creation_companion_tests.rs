@@ -88,6 +88,13 @@ fn source_snapshot(db: &DbConnection) -> Vec<(String, String)> {
         let rows = db
             .query(&format!("SELECT * FROM {table} ORDER BY 1, 2"), &[])
             .unwrap();
+        // Each query builds its own column metadata, whose Debug output
+        // includes a HashMap in per-instance random order. Record ordered
+        // (column, value) pairs, which carry the same names and values.
+        let rows = rows
+            .iter()
+            .map(|row| row.iter().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
         (table.to_owned(), format!("{rows:?}"))
     })
     .collect()
