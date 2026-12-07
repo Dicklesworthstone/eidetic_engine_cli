@@ -86,10 +86,14 @@ fn fragment(root: &Path, documents: &[IndexableDocument]) -> TestResult<Index> {
         stored.add_text(id, &document.id);
         stored.add_text(content, &document.content);
         stored.add_text(title, document.title.as_deref().unwrap_or(""));
-        stored.add_text(
-            metadata,
-            serde_json::to_string(&document.metadata).map_err(|error| error.to_string())?,
-        );
+        // Mirror the frankensearch writer, which stores no metadata field for
+        // an empty map (so it reads back as None, not Some({})).
+        if !document.metadata.is_empty() {
+            stored.add_text(
+                metadata,
+                serde_json::to_string(&document.metadata).map_err(|error| error.to_string())?,
+            );
+        }
         if let Some(ordinal) = ordinal {
             stored.add_u64(ordinal, (documents.len() + position) as u64);
         }
