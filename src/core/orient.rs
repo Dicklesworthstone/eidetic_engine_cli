@@ -2543,12 +2543,8 @@ mod tests {
 
         set_focus(&FocusSetOptions {
             workspace_path: workspace.to_path_buf(),
-            memory_ids: vec![
-                secret_id.clone(),
-                future_id.clone(),
-                out_of_scope_id.clone(),
-            ],
-            focal_memory_id: Some(out_of_scope_id.clone()),
+            memory_ids: vec![secret_id.clone(), future_id.clone()],
+            focal_memory_id: Some(secret_id.clone()),
             pinned_memory_ids: vec![secret_id.clone(), future_id.clone()],
             capacity: 7,
             reason: "Plant ineligible passive-focus candidates.".to_owned(),
@@ -2556,6 +2552,25 @@ mod tests {
             scope: FocusScope::default(),
         })
         .map_err(|error| format!("set focus fixture: {error:?}"))?;
+        // `set_focus` now refuses another workspace's memory, but focus state
+        // written before that check can still name one. Plant that legacy
+        // entry, as the focal item, directly in the stored state.
+        let focus_path = crate::core::focus::focus_state_path(workspace);
+        let mut stored_focus: JsonValue = serde_json::from_str(
+            &std::fs::read_to_string(&focus_path)
+                .map_err(|error| format!("read focus fixture: {error}"))?,
+        )
+        .map_err(|error| format!("parse focus fixture: {error}"))?;
+        let mut legacy_item = stored_focus["items"][0].clone();
+        legacy_item["memoryId"] = JsonValue::from(out_of_scope_id.clone());
+        legacy_item["pinned"] = JsonValue::from(false);
+        stored_focus["items"]
+            .as_array_mut()
+            .ok_or_else(|| "focus fixture items missing".to_owned())?
+            .push(legacy_item);
+        stored_focus["focalMemoryId"] = JsonValue::from(out_of_scope_id.clone());
+        std::fs::write(&focus_path, format!("{stored_focus:#}\n"))
+            .map_err(|error| format!("write legacy focus fixture: {error}"))?;
 
         let index_report = rebuild_index(&IndexRebuildOptions {
             workspace_path: workspace.to_path_buf(),
@@ -2782,8 +2797,12 @@ mod tests {
                 format!("direct lexical provider contains forbidden path {forbidden:?}"),
             )?;
         }
+        // `connection` is already a `&DbConnection` (shared or owned read-only
+        // handle), so the read connection is passed without a borrow.
         ensure(
-            provider.contains("&connection,\n        None,\n        &determinism,\n        None,"),
+            provider.contains(
+                "\n        connection,\n        None,\n        &determinism,\n        None,",
+            ),
             "direct lexical provider must pass no audit connection and no embedder override"
                 .to_owned(),
         )?;
