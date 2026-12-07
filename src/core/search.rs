@@ -8971,7 +8971,8 @@ pub fn run_search(options: &SearchOptions) -> Result<SearchReport, SearchError> 
 /// so installed host models cannot change its results or trigger downloads.
 /// Index compatibility, source-mode, scope, and visibility policies still
 /// run through the canonical search implementation.
-pub(crate) fn run_search_with_embedder(
+#[doc(hidden)]
+pub fn run_search_with_embedder(
     options: &SearchOptions,
     embedder: Arc<dyn crate::search::Embedder>,
 ) -> Result<SearchReport, SearchError> {

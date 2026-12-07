@@ -469,16 +469,17 @@ sentence_hash = "blake3:eef61fcad991088e52c30d62b2402c3e27f6c570257088029fc2f2e0
 classification = "invariant"
 verify = { type = "test", path = "tests/decay_threshold_classification_unit.rs::lifecycle_score_classifies_preserve_demote_and_tombstone" }
 
-# Added by 1fca08bae with no verifying test: the global-lane tests live in
-# src/core/search_global_handoff_tests.rs, none counts model loads, and a test
-# verifier must be under tests/ or scripts/. Deferred to bd-1blfb.
+# Verified by tests/global_store_e2e.rs::global_lane_never_loads_a_second_model
+# (bd-1blfb): exercises strict semantic-only, strict hybrid, best-effort hybrid
+# (compatible and mismatched global vectors), lexical-only, and default-embedder
+# hybrid search while counting process-wide embedder resolutions and loads.
 [[invariant]]
 id = "rfm-037-global-lane-loads-no-second-model"
 readme_section = "Memory Model"
 readme_line_anchor = 2505
 sentence_hash = "blake3:31a857b1db19d160df4e3f69a83cfd810aa46d9c716f87b145a7511c035fad5c"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-1blfb", defer_until = "2027-01-31" }
+verify = { type = "test", path = "tests/global_store_e2e.rs::global_lane_never_loads_a_second_model" }
 
 # The cited test pins that a `contradiction` outcome is classified as harmful
 # feedback. That a harmful update lowers the posterior mean is pinned by

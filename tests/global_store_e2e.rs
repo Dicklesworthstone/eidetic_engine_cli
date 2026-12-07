@@ -1435,3 +1435,448 @@ fn persisting_pack_with_global_memory_records_workspace_ledger() -> TestResult {
     }
     Ok(())
 }
+
+struct CountingSemanticEmbedder {
+    hash: ee::search::HashEmbedder,
+    embeds: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingSemanticEmbedder {
+    fn new(dimension: usize) -> Self {
+        Self {
+            hash: ee::search::HashEmbedder::new(
+                dimension,
+                frankensearch::HashAlgorithm::FnvModular,
+            ),
+            embeds: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn embeds(&self) -> usize {
+        self.embeds.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl ee::search::Embedder for CountingSemanticEmbedder {
+    fn embed<'a>(
+        &'a self,
+        cx: &'a asupersync::Cx,
+        text: &'a str,
+    ) -> frankensearch::SearchFuture<'a, Vec<f32>> {
+        self.embeds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.hash.embed(cx, text)
+    }
+
+    fn identity(
+        &self,
+    ) -> frankensearch::SearchResult<&frankensearch::core::generation::EmbeddingIdentityBundleV1>
+    {
+        self.hash.identity()
+    }
+
+    fn id(&self) -> &str {
+        self.hash.id()
+    }
+
+    fn model_name(&self) -> &str {
+        self.hash.model_name()
+    }
+
+    fn dimension(&self) -> usize {
+        self.hash.dimension()
+    }
+
+    fn is_ready(&self) -> bool {
+        true
+    }
+
+    fn is_semantic(&self) -> bool {
+        true
+    }
+
+    fn category(&self) -> frankensearch::core::traits::ModelCategory {
+        self.hash.category()
+    }
+}
+
+/// Verifies README invariant `rfm-037-global-lane-loads-no-second-model` (bd-1blfb):
+/// "Reading the global lane never loads a second model."
+///
+/// Runs inside a clean child process so process-wide embedder resolution and
+/// model-load telemetry starts at zero without interference from sibling tests,
+/// then exercises:
+/// 1. strict semantic-only & strict hybrid with compatible global vectors;
+/// 2. best-effort hybrid with compatible global vectors;
+/// 3. strict semantic-only, strict hybrid, and best-effort hybrid with
+///    mismatched global vectors (512-dim global vs 256-dim request model);
+/// 4. lexical-only `run_search` (no explicit embedder override); and
+/// 5. a positive control (`run_search` with `Hybrid` and no override, comparing
+///    `no_global = true` vs `no_global = false`) proving the telemetry counters
+///    fire on real workspace resolution while the global lane adds zero extra
+///    model resolutions or loads.
+#[test]
+fn global_lane_never_loads_a_second_model() -> TestResult {
+    const CHILD_MARKER: &str = "EE_TEST_GLOBAL_LANE_SINGLE_MODEL_CHILD";
+    if std::env::var_os(CHILD_MARKER).is_none() {
+        let root_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = std::fs::canonicalize(root_dir.path()).map_err(|error| error.to_string())?;
+        let module_suffix = module_path!()
+            .split_once("::")
+            .map_or("", |(_, suffix)| suffix);
+        let test_filter = if module_suffix.is_empty() {
+            "global_lane_never_loads_a_second_model".to_owned()
+        } else {
+            format!("{module_suffix}::global_lane_never_loads_a_second_model")
+        };
+        let output = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+            .arg("--exact")
+            .arg(&test_filter)
+            .arg("--nocapture")
+            .env(CHILD_MARKER, "1")
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("LOCALAPPDATA", root.join("data"))
+            .env("HOME", root.join("home"))
+            .env("USERPROFILE", root.join("home"))
+            .env("EE_EMBED_DOWNLOAD", "off")
+            .env_remove("EE_WORKSPACE")
+            .env_remove("EE_WORKSPACE_REGISTRY")
+            .env_remove("EE_DATABASE_PATH")
+            .env_remove("EE_INDEX_DIR")
+            .env_remove("EE_EMBED_MODEL_DIR")
+            .env_remove("EE_EMBED_MODEL_PATH")
+            .env_remove("EE_EMBED_BACKEND")
+            .env_remove("EE_EMBED_ENDPOINT")
+            .env_remove("FRANKENSEARCH_MODEL_DIR")
+            .env_remove("EE_OFFLINE")
+            .env_remove("FRANKENSEARCH_OFFLINE")
+            .output()
+            .map_err(|error| format!("failed to spawn isolated child test: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() || !stdout.contains("1 passed") {
+            return Err(format!(
+                "isolated global_lane_never_loads_a_second_model child failed (exit={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status.code()
+            ));
+        }
+        return Ok(());
+    }
+
+    let zero_loads = ee::core::index::EmbedderLoadTelemetry::default();
+    assert_eq!(
+        ee::core::index::embedder_load_telemetry(),
+        zero_loads,
+        "isolated child process must start with zero embedder loads"
+    );
+
+    let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let canonical_temp =
+        std::fs::canonicalize(tempdir.path()).map_err(|error| error.to_string())?;
+    let workspace = canonical_temp.join("workspace");
+    std::fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+
+    let init_report = ee::core::init::init_workspace(&ee::core::init::InitOptions {
+        workspace_path: workspace,
+        dry_run: false,
+        repair_plan: false,
+        force: false,
+        allow_symlink: true,
+        skip_boilerplate: true,
+    });
+    assert_eq!(
+        init_report.status,
+        ee::core::init::InitStatus::Created,
+        "workspace init must succeed: {:?}",
+        init_report.action_errors
+    );
+    std::fs::write(
+        init_report.ee_dir.join("config.toml"),
+        "[memory]\ninclude_global = true\n",
+    )
+    .map_err(|error| error.to_string())?;
+
+    let local_workspace_id = ee::core::workspace::stable_workspace_id(&init_report.workspace);
+    let local_id = "mem_00000000000000000000000101";
+    let local_db =
+        ee::db::DbConnection::open_file(&init_report.database_path).map_err(|e| e.to_string())?;
+    let mut local_input = global_memory_input(
+        &local_workspace_id,
+        "local cobalt single model invariant workspace note",
+    );
+    local_input.tags.clear();
+    local_db
+        .insert_memory(local_id, &local_input)
+        .map_err(|e| e.to_string())?;
+    drop(local_db);
+
+    let global_paths = ee::core::global_store::default_global_store_paths_from_env()?;
+    let (global_db, global_ws_id) =
+        open_or_create_global_store(&global_paths).map_err(|e| e.to_string())?;
+    let global_id = "mem_00000000000000000000000202";
+    global_db
+        .insert_memory(
+            global_id,
+            &global_memory_input(
+                &global_ws_id,
+                "global cobalt single model invariant sentinel",
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+    drop(global_db);
+
+    let model_256 = std::sync::Arc::new(CountingSemanticEmbedder::new(256));
+    let model_512 = std::sync::Arc::new(CountingSemanticEmbedder::new(512));
+
+    let local_rebuild = ee::core::index::rebuild_index_with_embedder(
+        &ee::core::index::IndexRebuildOptions {
+            workspace_path: init_report.workspace.clone(),
+            database_path: Some(init_report.database_path.clone()),
+            index_dir: Some(init_report.index_dir.clone()),
+            dry_run: false,
+        },
+        model_256.clone(),
+    )
+    .map_err(|e| e.to_string())?;
+    assert_eq!(
+        local_rebuild.status,
+        ee::core::index::IndexRebuildStatus::Success
+    );
+
+    let publish_global = |embedder: std::sync::Arc<CountingSemanticEmbedder>| -> TestResult {
+        let report = ee::core::index::rebuild_index_with_embedder(
+            &ee::core::index::IndexRebuildOptions {
+                workspace_path: global_paths.root.clone(),
+                database_path: Some(global_paths.database_path.clone()),
+                index_dir: Some(global_paths.index_dir.clone()),
+                dry_run: false,
+            },
+            embedder,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(report.status, ee::core::index::IndexRebuildStatus::Success);
+        Ok(())
+    };
+    publish_global(model_256.clone())?;
+    assert_eq!(
+        ee::core::index::embedder_load_telemetry(),
+        zero_loads,
+        "explicit-embedder fixture builds must not load process default or registry models"
+    );
+
+    let mut options = ee::core::search::SearchOptions {
+        no_global: false,
+        workspace_path: init_report.workspace.clone(),
+        database_path: Some(init_report.database_path.clone()),
+        index_dir: Some(init_report.index_dir.clone()),
+        query: "global cobalt single model invariant sentinel".to_owned(),
+        limit: 10,
+        speed: ee::search::SpeedMode::Default,
+        explain: false,
+        as_of: None,
+        include_tombstoned: false,
+        include_expired: false,
+        include_future: false,
+        include_stale: false,
+        relevance_floor: Some(0.0),
+        dedup_mode: ee::core::search::SearchDedupMode::DocId,
+        source_mode: ee::core::search::SearchSourceMode::SemanticOnly,
+        strict_source_mode: true,
+        memory_scope: ee::models::MemoryScope::Workspace,
+        strict_scope: false,
+    };
+
+    // Arms 1 & 2: strict semantic-only, strict hybrid, and best-effort hybrid
+    // with compatible 256-dim published global vectors. Every arm must score
+    // the global hit using ONLY the request's own producer and trigger zero
+    // process-default or registry model loads.
+    for (mode, strict) in [
+        (ee::core::search::SearchSourceMode::SemanticOnly, true),
+        (ee::core::search::SearchSourceMode::Hybrid, true),
+        (ee::core::search::SearchSourceMode::Hybrid, false),
+    ] {
+        options.source_mode = mode;
+        options.strict_source_mode = strict;
+        let embeds_before = model_256.embeds();
+        let report = ee::core::search::run_search_with_embedder(&options, model_256.clone())
+            .map_err(|e| format!("mode={mode:?} strict={strict}: {e}"))?;
+        assert_eq!(report.source_mode_applied, mode);
+        assert!(!report.source_mode_fallback);
+        assert!(
+            model_256.embeds() > embeds_before,
+            "request producer must execute query embedding for mode={mode:?} strict={strict}"
+        );
+        let hit = report
+            .results
+            .iter()
+            .find(|hit| hit.doc_id == global_id)
+            .ok_or_else(|| {
+                format!("missing global vector hit for mode={mode:?} strict={strict}")
+            })?;
+        assert!(
+            hit.fast_score.is_some(),
+            "compatible global vector must be scored by the request producer"
+        );
+        assert_eq!(
+            hit.metadata
+                .as_ref()
+                .and_then(|meta| meta.get("storeLane"))
+                .and_then(serde_json::Value::as_str),
+            Some(ee::core::global_store::GLOBAL_PROVENANCE_LANE)
+        );
+        assert_eq!(
+            ee::core::index::embedder_load_telemetry(),
+            zero_loads,
+            "global lane loaded/resolved an extra model under mode={mode:?} strict={strict}"
+        );
+    }
+
+    // Arm 3: advance the global store's source generation so no retained
+    // 256-dim generation can satisfy the new watermark, then republish the
+    // global index with a mismatched 512-dim model. Strict modes must withhold
+    // global hits with `global_index_unavailable`, best-effort hybrid must
+    // downgrade the global lane to lexical with `source_mode_fallback`, and
+    // NONE of them may load a second model.
+    let (global_db_next, global_ws_id_next) =
+        open_or_create_global_store(&global_paths).map_err(|e| e.to_string())?;
+    global_db_next
+        .insert_memory(
+            "mem_00000000000000000000000203",
+            &global_memory_input(
+                &global_ws_id_next,
+                "global cobalt generation bump for mismatched producer arm",
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+    drop(global_db_next);
+    publish_global(model_512.clone())?;
+    let model_512_embeds_after_build = model_512.embeds();
+    assert_eq!(ee::core::index::embedder_load_telemetry(), zero_loads);
+
+    for mode in [
+        ee::core::search::SearchSourceMode::SemanticOnly,
+        ee::core::search::SearchSourceMode::Hybrid,
+    ] {
+        options.source_mode = mode;
+        options.strict_source_mode = true;
+        let report = ee::core::search::run_search_with_embedder(&options, model_256.clone())
+            .map_err(|e| format!("mismatched strict {mode:?}: {e}"))?;
+        assert!(
+            !report.results.iter().any(|hit| hit.doc_id == global_id),
+            "strict {mode:?} must withhold mismatched global vectors"
+        );
+        assert!(
+            report
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "global_index_unavailable"),
+            "strict {mode:?} must emit global_index_unavailable"
+        );
+        assert_eq!(
+            ee::core::index::embedder_load_telemetry(),
+            zero_loads,
+            "strict mismatched global lane must not load a second model"
+        );
+    }
+
+    options.source_mode = ee::core::search::SearchSourceMode::Hybrid;
+    options.strict_source_mode = false;
+    let mismatched_hybrid = ee::core::search::run_search_with_embedder(&options, model_256.clone())
+        .map_err(|e| format!("mismatched best-effort hybrid: {e}"))?;
+    let fallback_hit = mismatched_hybrid
+        .results
+        .iter()
+        .find(|hit| hit.doc_id == global_id)
+        .ok_or("best-effort hybrid must still return mismatched global hit lexically")?;
+    assert!(fallback_hit.lexical_score.is_some());
+    assert!(fallback_hit.fast_score.is_none() && fallback_hit.quality_score.is_none());
+    assert!(
+        mismatched_hybrid
+            .degraded
+            .iter()
+            .any(|entry| entry.code == "source_mode_fallback"),
+        "best-effort hybrid must emit source_mode_fallback for mismatched global vectors"
+    );
+    assert_eq!(model_512.embeds(), model_512_embeds_after_build);
+    assert_eq!(
+        ee::core::index::embedder_load_telemetry(),
+        zero_loads,
+        "best-effort hybrid mismatched global lane must not load a second model"
+    );
+
+    // Arm 4: public lexical-only `run_search` (no explicit embedder override)
+    // must retrieve both local and global memories with zero embedder loads.
+    options.source_mode = ee::core::search::SearchSourceMode::LexicalOnly;
+    options.strict_source_mode = false;
+    options.query = "cobalt single model invariant".to_owned();
+    let lexical = ee::core::search::run_search(&options).map_err(|e| e.to_string())?;
+    assert!(lexical.results.iter().any(|hit| hit.doc_id == local_id));
+    let lexical_global = lexical
+        .results
+        .iter()
+        .find(|hit| hit.doc_id == global_id)
+        .ok_or("lexical-only search must return global hit")?;
+    assert!(lexical_global.lexical_score.is_some());
+    assert!(lexical_global.fast_score.is_none() && lexical_global.quality_score.is_none());
+    assert_eq!(
+        ee::core::index::embedder_load_telemetry(),
+        zero_loads,
+        "lexical-only global search must construct zero embedders"
+    );
+
+    // Arm 5 (positive telemetry control): public `run_search` in Hybrid mode
+    // without an explicit override exercises the real workspace embedder
+    // resolution path. Comparing `no_global = true` vs `no_global = false`
+    // proves the counters fire on workspace resolution and the global lane adds
+    // zero extra workspace-registry resolutions, default initializations, or
+    // disk model loads.
+    options.source_mode = ee::core::search::SearchSourceMode::Hybrid;
+    options.strict_source_mode = false;
+    options.no_global = true;
+    let _workspace_only = ee::core::search::run_search(&options).map_err(|e| e.to_string())?;
+    let after_workspace_only = ee::core::index::embedder_load_telemetry();
+    assert_eq!(
+        after_workspace_only.default_stack_initializations, 1,
+        "positive control: public hybrid search must initialize the process default stack once"
+    );
+    assert!(
+        after_workspace_only.default_stack_accesses >= 1,
+        "positive control: default stack access counter must increment"
+    );
+    let workspace_registry_delta_without_global =
+        after_workspace_only.workspace_registry_resolutions;
+    assert_eq!(
+        workspace_registry_delta_without_global, 1,
+        "positive control: public hybrid search must evaluate the workspace registry once"
+    );
+
+    options.no_global = false;
+    let with_global = ee::core::search::run_search(&options).map_err(|e| e.to_string())?;
+    assert!(
+        with_global
+            .results
+            .iter()
+            .any(|hit| hit.doc_id == global_id),
+        "public hybrid search with global enabled must return global hit"
+    );
+    let after_with_global = ee::core::index::embedder_load_telemetry();
+    assert_eq!(
+        after_with_global.default_stack_initializations,
+        after_workspace_only.default_stack_initializations,
+        "including the global lane must not initialize a second default embedder"
+    );
+    assert_eq!(
+        after_with_global.workspace_registry_resolutions
+            - after_workspace_only.workspace_registry_resolutions,
+        workspace_registry_delta_without_global,
+        "including the global lane must not add an extra workspace registry model resolution"
+    );
+    assert_eq!(
+        after_with_global.model2vec_disk_loads, after_workspace_only.model2vec_disk_loads,
+        "including the global lane must not load a second model from disk"
+    );
+
+    Ok(())
+}

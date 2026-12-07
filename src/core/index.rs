@@ -1989,12 +1989,24 @@ pub fn rebuild_index(
     .map_err(|error| IndexRebuildError::Index(format!("Failed to start index runtime: {error}")))?
 }
 
+#[doc(hidden)]
+pub fn rebuild_index_with_embedder(
+    options: &IndexRebuildOptions,
+    embedder: Arc<dyn crate::search::Embedder>,
+) -> Result<IndexRebuildReport, IndexRebuildError> {
+    let stack = EmbedderStack::from_parts(embedder, None);
+    crate::core::run_cli_with_cx(index_rebuild_timeout(), |cx| async move {
+        rebuild_index_with_cx_control_and_stack(&cx, options, None, Some(stack)).await
+    })
+    .map_err(|error| IndexRebuildError::Index(format!("Failed to start index runtime: {error}")))?
+}
+
 pub(crate) fn rebuild_index_controlled(
     options: &IndexRebuildOptions,
     control: &IndexOperationControl,
 ) -> Result<IndexRebuildReport, IndexRebuildError> {
     crate::core::run_cli_with_cx(control.timeout, |cx| async move {
-        rebuild_index_with_cx_and_control(&cx, options, Some(control)).await
+        rebuild_index_with_cx_control_and_stack(&cx, options, Some(control), None).await
     })
     .map_err(|error| IndexRebuildError::Index(format!("Failed to start index runtime: {error}")))?
 }
@@ -2003,13 +2015,14 @@ pub async fn rebuild_index_with_cx(
     cx: &asupersync::Cx,
     options: &IndexRebuildOptions,
 ) -> Result<IndexRebuildReport, IndexRebuildError> {
-    rebuild_index_with_cx_and_control(cx, options, None).await
+    rebuild_index_with_cx_control_and_stack(cx, options, None, None).await
 }
 
-async fn rebuild_index_with_cx_and_control(
+async fn rebuild_index_with_cx_control_and_stack(
     cx: &asupersync::Cx,
     options: &IndexRebuildOptions,
     control: Option<&IndexOperationControl>,
+    stack_override: Option<EmbedderStack>,
 ) -> Result<IndexRebuildReport, IndexRebuildError> {
     index_operation_checkpoint(cx, control)?;
     let start = Instant::now();
@@ -2106,6 +2119,8 @@ async fn rebuild_index_with_cx_and_control(
     let model_selection = IndexModelSelection::capture(&db, &workspace_id)?;
     let registry_stack = if documents_total == 0 {
         hash_fallback_embedder_stack()
+    } else if let Some(override_stack) = stack_override {
+        prepare_index_embedder_stack(cx, override_stack).await?
     } else {
         prepare_index_embedder_stack(cx, workspace_embedder_stack(&db, &workspace_id)?.0).await?
     };
@@ -8400,6 +8415,41 @@ impl EmbedderStackProvenance {
     }
 }
 
+/// Process-wide counters of real embedder stack accesses, default embedder
+/// initializations, workspace registry model resolutions, and Model2Vec disk
+/// loads (bd-1blfb / rfm-037 verification telemetry).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EmbedderLoadTelemetry {
+    pub default_stack_accesses: u64,
+    pub default_stack_initializations: u64,
+    pub workspace_registry_resolutions: u64,
+    pub model2vec_disk_loads: u64,
+}
+
+static DEFAULT_SEARCH_EMBEDDER_ACCESSES: AtomicU64 = AtomicU64::new(0);
+static DEFAULT_SEARCH_EMBEDDER_INITIALIZATIONS: AtomicU64 = AtomicU64::new(0);
+static WORKSPACE_REGISTRY_EMBEDDER_RESOLUTIONS: AtomicU64 = AtomicU64::new(0);
+static MODEL2VEC_DISK_LOADS: AtomicU64 = AtomicU64::new(0);
+
+#[doc(hidden)]
+#[must_use]
+pub fn embedder_load_telemetry() -> EmbedderLoadTelemetry {
+    EmbedderLoadTelemetry {
+        default_stack_accesses: DEFAULT_SEARCH_EMBEDDER_ACCESSES.load(Ordering::Relaxed),
+        default_stack_initializations: DEFAULT_SEARCH_EMBEDDER_INITIALIZATIONS
+            .load(Ordering::Relaxed),
+        workspace_registry_resolutions: WORKSPACE_REGISTRY_EMBEDDER_RESOLUTIONS
+            .load(Ordering::Relaxed),
+        model2vec_disk_loads: MODEL2VEC_DISK_LOADS.load(Ordering::Relaxed),
+    }
+}
+
+fn get_or_init_default_search_embedder() -> &'static DefaultSearchEmbedder {
+    DEFAULT_SEARCH_EMBEDDER_ACCESSES.fetch_add(1, Ordering::Relaxed);
+    DEFAULT_SEARCH_EMBEDDER.get_or_init(detect_default_search_embedder)
+}
+
 pub(crate) fn default_search_embedder_stack() -> EmbedderStack {
     default_search_embedder_stack_with_provenance().0
 }
@@ -8409,7 +8459,7 @@ pub(crate) fn default_search_embedder_stack() -> EmbedderStack {
 /// Provenance is captured HERE, where the selection that produced the stack is
 /// in hand, and then travels with the stack.
 fn default_search_embedder_stack_with_provenance() -> (EmbedderStack, EmbedderStackProvenance) {
-    let selection = DEFAULT_SEARCH_EMBEDDER.get_or_init(detect_default_search_embedder);
+    let selection = get_or_init_default_search_embedder();
     (
         selection.stack.clone(),
         EmbedderStackProvenance {
@@ -8419,6 +8469,7 @@ fn default_search_embedder_stack_with_provenance() -> (EmbedderStack, EmbedderSt
 }
 
 fn detect_default_search_embedder() -> DefaultSearchEmbedder {
+    DEFAULT_SEARCH_EMBEDDER_INITIALIZATIONS.fetch_add(1, Ordering::Relaxed);
     let started = Instant::now();
     let settings = default_embedder_settings();
     let selection = default_search_embedder_for_settings(&settings);
@@ -8485,6 +8536,7 @@ fn default_search_embedder_for_settings(settings: &EeEmbedderSettings) -> Defaul
     // what made bd-kvltg unanswerable from output alone.
     let mut verified_load_failed = false;
     if let Some(model_dir) = verified_default_model_dir(settings) {
+        MODEL2VEC_DISK_LOADS.fetch_add(1, Ordering::Relaxed);
         match Model2VecEmbedder::load_shared_with_name(&model_dir, POTION_MODEL_NAME) {
             Ok(embedder) => {
                 return DefaultSearchEmbedder::ready(
@@ -8770,6 +8822,7 @@ fn workspace_registry_embedder_selection(
     db: &DbConnection,
     workspace_id: &str,
 ) -> Result<Option<WorkspaceRegistryEmbedderSelection>, DbError> {
+    WORKSPACE_REGISTRY_EMBEDDER_RESOLUTIONS.fetch_add(1, Ordering::Relaxed);
     // An explicit remote backend must reach the remote default resolver even
     // when a local registry entry is usable or would force a hash fallback.
     if configured_embed_backend() == EmbedBackendSelection::Remote {
@@ -9179,6 +9232,7 @@ pub(crate) fn load_model2vec_model(
     model_dir: &Path,
     model: &RegisteredModel2Vec,
 ) -> Result<Model2VecEmbedder, SearchError> {
+    MODEL2VEC_DISK_LOADS.fetch_add(1, Ordering::Relaxed);
     if model2vec_model_name(model) == POTION_MODEL_NAME {
         Model2VecEmbedder::load_with_name(model_dir, POTION_MODEL_NAME)
     } else {
@@ -9190,6 +9244,7 @@ fn load_shared_model2vec_model(
     model_dir: &Path,
     model: &RegisteredModel2Vec,
 ) -> Result<Arc<Model2VecEmbedder>, SearchError> {
+    MODEL2VEC_DISK_LOADS.fetch_add(1, Ordering::Relaxed);
     if model2vec_model_name(model) == POTION_MODEL_NAME {
         Model2VecEmbedder::load_shared_with_name(model_dir, POTION_MODEL_NAME)
     } else {
@@ -9582,6 +9637,7 @@ impl EeLazyModel2VecEmbedder {
     ) -> Result<Arc<dyn crate::search::Embedder>, SearchError> {
         model_initialization_checkpoint(cx, "before local model load")?;
         let destination = potion_model_destination_dir(&self.model_root);
+        MODEL2VEC_DISK_LOADS.fetch_add(1, Ordering::Relaxed);
         if let Ok(embedder) =
             Model2VecEmbedder::load_shared_with_name(&destination, POTION_MODEL_NAME)
         {
@@ -9666,6 +9722,7 @@ impl EeLazyModel2VecEmbedder {
             "ee-managed embedding model download completed"
         );
         model_initialization_checkpoint(cx, "before downloaded model load")?;
+        MODEL2VEC_DISK_LOADS.fetch_add(1, Ordering::Relaxed);
         let embedder = Model2VecEmbedder::load_shared_with_name(&destination, POTION_MODEL_NAME)?;
         model_initialization_checkpoint(cx, "after downloaded model load")?;
         Ok(embedder as Arc<dyn crate::search::Embedder>)
@@ -9731,7 +9788,7 @@ pub(crate) async fn prepare_default_search_embedder(
 ) -> Result<EmbedderPreparation, SearchError> {
     model_initialization_checkpoint(cx, "before default embedder preparation")?;
     let started = Instant::now();
-    let selection = DEFAULT_SEARCH_EMBEDDER.get_or_init(detect_default_search_embedder);
+    let selection = get_or_init_default_search_embedder();
     model_initialization_checkpoint(cx, "after default embedder selection")?;
 
     let fast_embedder = match selection.lazy_model2vec.as_ref() {
