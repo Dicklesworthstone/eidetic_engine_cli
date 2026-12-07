@@ -3509,7 +3509,7 @@ async fn run_context_pack_attempt(
                     ContextResponseSeverity::Medium,
                     format!(
                         "Search index could not satisfy the context request; assembled context from {fallback_count} deterministic lexical memory match{}.",
-                        plural_suffix(fallback_count)
+                        plural_es(fallback_count)
                     ),
                     Some("ee index rebuild --workspace .".to_string()),
                 );
@@ -3521,7 +3521,7 @@ async fn run_context_pack_attempt(
                     ContextResponseSeverity::Medium,
                     format!(
                         "Retrieved {fallback_count} tombstoned memory match{} from the source snapshot using lexical scoring.",
-                        plural_suffix(fallback_count)
+                        plural_es(fallback_count)
                     ),
                     None,
                 );
@@ -6326,8 +6326,37 @@ fn context_public_source_path_boundary(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '?' | '#' | '"' | '\'' | ')' | ']' | '}' | ',' | ';')
 }
 
-const fn plural_suffix(count: usize) -> &'static str {
+/// Plural suffix for `match`.
+const fn plural_es(count: usize) -> &'static str {
     if count == 1 { "" } else { "es" }
+}
+
+/// Plural suffix for `candidate` and `connection`.
+const fn plural_s(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+fn graph_expanded_candidates_message(expanded: usize) -> String {
+    format!(
+        "{expanded} graph-neighborhood candidate{} added to the context candidate pool.",
+        plural_s(expanded)
+    )
+}
+
+fn scope_strict_excluded_message(scope: MemoryScope, excluded: usize) -> String {
+    format!(
+        "Strict memory scope `{}` found {excluded} relevant candidate{} outside the requested trust lane; returning no scoped results.",
+        scope.as_str(),
+        plural_s(excluded),
+    )
+}
+
+fn scope_excluded_message(scope: MemoryScope, excluded: usize) -> String {
+    format!(
+        "Memory scope `{}` excluded {excluded} candidate{} outside the requested trust lane.",
+        scope.as_str(),
+        plural_s(excluded),
+    )
 }
 
 /// Pagination info returned after applying pagination to candidates.
@@ -13059,7 +13088,7 @@ fn push_context_read_pool_degradations(
             format!(
                 "Read pool acquire timeout opened {} ad-hoc read connection{} for this request.",
                 request_ad_hoc_bypass_count,
-                plural_suffix(request_ad_hoc_bypass_count as usize)
+                plural_s(request_ad_hoc_bypass_count as usize)
             ),
             Some("increase storage.read_pool.size".to_string()),
         );
@@ -14350,11 +14379,7 @@ fn apply_graph_hints(
             degraded,
             "context_graph_expanded_candidates",
             ContextResponseSeverity::Low,
-            format!(
-                "{} graph-neighborhood candidate{} added to the context candidate pool.",
-                metrics.expanded_candidates,
-                plural_suffix(metrics.expanded_candidates)
-            ),
+            graph_expanded_candidates_message(metrics.expanded_candidates),
             None,
         );
     }
@@ -15065,11 +15090,7 @@ fn filter_candidates_by_memory_scope(
             degraded,
             "scope_strict_excluded_evidence",
             ContextResponseSeverity::Medium,
-            format!(
-                "Strict memory scope `{}` found {excluded} relevant candidate{} outside the requested trust lane; returning no scoped results.",
-                scope_context.scope.as_str(),
-                plural_suffix(excluded),
-            ),
+            scope_strict_excluded_message(scope_context.scope, excluded),
             Some("Retry without --strict-scope or use --memory-scope swarm.".to_string()),
         );
         scoped.clear();
@@ -15079,11 +15100,7 @@ fn filter_candidates_by_memory_scope(
             degraded,
             "scope_excluded_evidence",
             ContextResponseSeverity::Low,
-            format!(
-                "Memory scope `{}` excluded {excluded} candidate{} outside the requested trust lane.",
-                scope_context.scope.as_str(),
-                plural_suffix(excluded),
-            ),
+            scope_excluded_message(scope_context.scope, excluded),
             Some(
                 "Use --memory-scope swarm to inspect all candidate evidence, or pass --strict-scope to fail closed."
                     .to_string(),

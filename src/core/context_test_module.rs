@@ -11640,6 +11640,48 @@ pub fn unrelated_context() -> u64 {{
     }
 
     #[test]
+    fn context_degradation_counts_pluralize_their_nouns() {
+        let telemetry = |count: u64| {
+            let mut degraded = Vec::new();
+            super::push_context_read_pool_degradations(&mut degraded, &PoolStats::default(), count);
+            degraded.pop().map(|entry| entry.message)
+        };
+        assert_eq!(
+            telemetry(1).as_deref(),
+            Some("Read pool acquire timeout opened 1 ad-hoc read connection for this request.")
+        );
+        assert_eq!(
+            telemetry(2).as_deref(),
+            Some("Read pool acquire timeout opened 2 ad-hoc read connections for this request.")
+        );
+        assert_eq!(
+            super::graph_expanded_candidates_message(1),
+            "1 graph-neighborhood candidate added to the context candidate pool."
+        );
+        assert_eq!(
+            super::graph_expanded_candidates_message(3),
+            "3 graph-neighborhood candidates added to the context candidate pool."
+        );
+        assert_eq!(
+            super::scope_excluded_message(MemoryScope::Team, 1),
+            "Memory scope `team` excluded 1 candidate outside the requested trust lane."
+        );
+        assert_eq!(
+            super::scope_excluded_message(MemoryScope::Team, 2),
+            "Memory scope `team` excluded 2 candidates outside the requested trust lane."
+        );
+        assert_eq!(
+            super::scope_strict_excluded_message(MemoryScope::SelfOnly, 2),
+            format!(
+                "Strict memory scope `{}` found 2 relevant candidates outside the requested trust lane; returning no scoped results.",
+                MemoryScope::SelfOnly.as_str()
+            )
+        );
+        // `match` keeps its own plural.
+        assert_eq!(super::plural_es(2), "es");
+    }
+
+    #[test]
     fn context_read_pool_telemetry_preserves_diagnostics_without_changing_pack_identity()
     -> TestResult {
         let (mut request, draft) = pack_hash_v2_fixture(Vec::new())?;
