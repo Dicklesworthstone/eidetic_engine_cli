@@ -3670,12 +3670,11 @@ fn why_not_filters(
             code: omission.reason.as_str().to_string(),
             passed: false,
             detail: if omission.reason == PackOmissionReason::BelowRelevanceFloor {
-                // Coverage fill also rejects at the candidate filter when a
-                // candidate is below the default floor. Only an omission the
-                // default floor would have admitted can be the elbow's.
+                // Without a caller floor, only the query-relative elbow rejects
+                // below-floor candidates before assembly. Default coverage fill
+                // records its own rejections at selection.
                 if options.relevance_floor.is_none()
                     && omission.rejected_at == PackRejectionStage::CandidateFilter
-                    && omission.relevance.into_inner() >= options.effective_relevance_floor()
                 {
                     format!(
                         "target relevance {:.4} was excluded by the uncalibrated query-relative elbow fallback; see context_filtered_results for the per-source cutoff",
@@ -7372,10 +7371,13 @@ fn assemble_mmr_draft(
                 continue;
             }
             if selection.candidate.relevance.into_inner() < options.effective_relevance_floor() {
+                // Coverage fill is a selection pass. Recording it at the
+                // candidate filter would make it indistinguishable from the
+                // query-relative elbow, which rejects before assembly.
                 scratch.draft.omitted.push(PackOmission::from_candidate_at(
                     &selection.candidate,
                     PackOmissionReason::BelowRelevanceFloor,
-                    PackRejectionStage::CandidateFilter,
+                    PackRejectionStage::Selection,
                     None,
                 ));
                 continue;
@@ -7801,10 +7803,13 @@ fn assemble_mmr_draft_reusing_workspace(
                 continue;
             }
             if selection.candidate.relevance.into_inner() < options.effective_relevance_floor() {
+                // Coverage fill is a selection pass. Recording it at the
+                // candidate filter would make it indistinguishable from the
+                // query-relative elbow, which rejects before assembly.
                 scratch.draft.omitted.push(PackOmission::from_candidate_at(
                     &selection.candidate,
                     PackOmissionReason::BelowRelevanceFloor,
-                    PackRejectionStage::CandidateFilter,
+                    PackRejectionStage::Selection,
                     None,
                 ));
                 continue;
@@ -16338,7 +16343,7 @@ mod tests {
         )?;
         ensure_equal(
             &draft.omitted.first().map(|omission| omission.rejected_at),
-            &Some(PackRejectionStage::CandidateFilter),
+            &Some(PackRejectionStage::Selection),
             "below-floor rejection stage",
         )
     }
@@ -16597,6 +16602,122 @@ mod tests {
         assert!(report.filters_applied.iter().any(|filter| {
             filter.code == "context_filtered_results" && filter.detail.contains("0.3968")
         }));
+        Ok(())
+    }
+
+    #[test]
+    fn why_not_selected_blames_the_elbow_for_its_cut_below_the_default_floor() -> TestResult {
+        // The elbow fits its cutoff per query, so it can drop a candidate that
+        // the default coverage-fill floor would reject too. That floor never
+        // saw the candidate: the elbow removed it before assembly.
+        let target = candidate(1, 0.03, 1.0, 10)?;
+        let selected = candidate(2, 0.9, 1.0, 10)?;
+        let budget = TokenBudget::new(100).map_err(|error| error.to_string())?;
+        let mut draft = assemble_draft_with_profile_and_options(
+            ContextPackProfile::Balanced,
+            "prepare release",
+            budget,
+            vec![selected.clone()],
+            classic_pack_options(),
+        )
+        .map_err(|error| error.to_string())?;
+        // The elbow builds its omissions with its fitted cutoff as the floor.
+        let elbow = PackAssemblyOptions {
+            relevance_floor: Some(0.85),
+            ..PackAssemblyOptions::default()
+        };
+        draft
+            .omitted
+            .extend(elbow.relevance_floor_omission(&target));
+        ensure_equal(&draft.omitted.len(), &1, "elbow omission recorded")?;
+        let report = super::explain_why_not_selected_from_draft(
+            super::WhyNotSelectedInput::new(
+                "prepare release",
+                target.clone(),
+                budget,
+                ContextPackProfile::Balanced,
+                vec![selected, target],
+            )
+            .with_options(classic_pack_options()),
+            draft,
+        )
+        .map_err(|error| error.to_string())?;
+
+        ensure_equal(
+            &report.primary_reason.as_str(),
+            &"omitted_by_score_floor",
+            "score-floor reason",
+        )?;
+        ensure(
+            report.filters_applied.iter().any(|filter| {
+                filter.code == "below_relevance_floor"
+                    && filter.stage == "candidate_filter"
+                    && !filter.passed
+                    && filter.detail.contains("0.0300")
+                    && filter.detail.contains("uncalibrated query-relative elbow")
+                    && !filter.detail.contains("default coverage fill")
+                    && !filter.detail.contains("0.0500")
+            }),
+            "an elbow omission below the default floor must name the elbow",
+        )
+    }
+
+    #[test]
+    fn coverage_fill_records_below_floor_omissions_at_selection_in_every_arena_mode() -> TestResult
+    {
+        // The query-relative elbow and a caller floor reject at the candidate
+        // filter, before assembly. Coverage fill is a selection pass, and its
+        // stage is what lets `why-not` and the context degradation tell the
+        // two apart.
+        let budget = TokenBudget::new(100).map_err(|error| error.to_string())?;
+        let shared_content = "Run cargo fmt --check before release.";
+        for arena_mode in [
+            super::ArenaMode::Disabled,
+            super::ArenaMode::RequestScoped,
+            super::ArenaMode::WorkspaceReuse,
+        ] {
+            let mut workspace = arena_workspace();
+            let draft = assemble_draft_with_profile_and_options_seeded_in_workspace(
+                ContextPackProfile::Balanced,
+                "prepare release",
+                budget,
+                vec![
+                    candidate_with_content(1, 1.0, 0.5, 10, shared_content)?,
+                    candidate_with_content(2, 0.04, 0.5, 10, shared_content)?,
+                ],
+                PackAssemblyOptions {
+                    arena_mode,
+                    ..PackAssemblyOptions::default()
+                },
+                &Deterministic::from_seed(64),
+                &mut workspace,
+            )
+            .map_err(|error| error.to_string())?;
+            if arena_mode == super::ArenaMode::WorkspaceReuse {
+                // Prove the workspace assembler ran rather than its fallback.
+                let stats = workspace.stats();
+                ensure_equal(&stats.fallback_count, &0, "workspace reuse fallback count")?;
+                ensure_equal(
+                    &stats.fresh_scratch_allocations,
+                    &1,
+                    "workspace reuse scratch allocations",
+                )?;
+            }
+            ensure_equal(&draft.items.len(), &1, "below-floor duplicate not filled")?;
+            ensure_equal(
+                &draft
+                    .omitted
+                    .iter()
+                    .map(|omission| (omission.memory_id, omission.reason, omission.rejected_at))
+                    .collect::<Vec<_>>(),
+                &vec![(
+                    memory_id(2),
+                    PackOmissionReason::BelowRelevanceFloor,
+                    PackRejectionStage::Selection,
+                )],
+                &format!("coverage-fill omission under {}", arena_mode.as_str()),
+            )?;
+        }
         Ok(())
     }
 

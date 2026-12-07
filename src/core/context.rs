@@ -4461,26 +4461,11 @@ async fn run_context_pack_attempt(
         .iter()
         .filter(|omission| omission.reason == PackOmissionReason::BelowRelevanceFloor)
         .count();
-    let coverage_fill_below_floor_count = draft
-        .omitted
-        .iter()
-        .filter(|omission| {
-            omission.reason == PackOmissionReason::BelowRelevanceFloor
-                && omission.rejected_at == PackRejectionStage::Selection
-        })
-        .count();
-    if options.relevance_floor.is_none() && coverage_fill_below_floor_count > 0 {
-        push_degradation(
-            &mut degraded,
-            "context_filtered_results",
-            ContextResponseSeverity::Low,
-            format!(
-                "{coverage_fill_below_floor_count} memory candidates omitted by default coverage-fill relevance floor {:.4} (below_relevance_floor).",
-                crate::pack::DEFAULT_COVERAGE_FILL_RELEVANCE_FLOOR,
-            ),
-            None,
-        );
-    }
+    push_coverage_fill_relevance_floor_degradation(
+        &draft.omitted,
+        options.relevance_floor,
+        &mut degraded,
+    );
     let candidate_token_costs_min = draft
         .selection_audit
         .steps
@@ -9350,7 +9335,9 @@ fn context_pack_l2_feature_flags_hash(
     hash_labeled_bytes(&mut hasher, "pack_score_explanation_policy", b"q20_12.v1");
     // Reassemble older packs under full-body lexical admission and consistent
     // per-source heuristics that preserve lexical evidence for the task's subject.
-    hash_labeled_bytes(&mut hasher, "pack_relevance_floor_policy", b"v4");
+    // v5: default coverage fill records its below-floor omissions at selection
+    // and reports them. Older packs recorded them at the candidate filter.
+    hash_labeled_bytes(&mut hasher, "pack_relevance_floor_policy", b"v5");
     // Older selectors and consensus projections erased non-ASCII words.
     // Reassemble cached packs with the Unicode-aware similarity projection.
     hash_labeled_bytes(
@@ -19132,6 +19119,40 @@ fn push_degradation(
     }
 }
 
+/// Report the below-floor omissions made by default coverage fill.
+///
+/// Coverage fill records them at selection. The query-relative elbow and a
+/// caller floor reject at the candidate filter and report their own cutoffs,
+/// so they are not counted here.
+fn push_coverage_fill_relevance_floor_degradation(
+    omitted: &[PackOmission],
+    relevance_floor: Option<f32>,
+    degraded: &mut Vec<ContextResponseDegradation>,
+) {
+    if relevance_floor.is_some() {
+        return;
+    }
+    let count = omitted
+        .iter()
+        .filter(|omission| {
+            omission.reason == PackOmissionReason::BelowRelevanceFloor
+                && omission.rejected_at == PackRejectionStage::Selection
+        })
+        .count();
+    if count > 0 {
+        push_degradation(
+            degraded,
+            "context_filtered_results",
+            ContextResponseSeverity::Low,
+            format!(
+                "{count} memory candidates omitted by default coverage-fill relevance floor {:.4} (below_relevance_floor).",
+                crate::pack::DEFAULT_COVERAGE_FILL_RELEVANCE_FLOOR,
+            ),
+            None,
+        );
+    }
+}
+
 fn apply_context_pack_contradiction_guard(connection: &DbConnection, draft: &mut PackDraft) {
     if draft.items.len() < 2 {
         return;
@@ -19306,6 +19327,68 @@ mod relevance_floor_tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn coverage_fill_floor_degradation_counts_coverage_fill_and_not_the_elbow() {
+        // Default coverage fill drops the duplicate below the 0.05 floor. The
+        // elbow rejects before assembly and reports its own cutoff, so only
+        // the coverage-fill omission is counted here.
+        let mut memories = candidate_set(&[1.0, 0.04, 0.03]).memories;
+        memories[1].content = memories[0].content.clone();
+        let elbow_tail = memories.pop().expect("third fixture memory");
+        let budget = TokenBudget::new(100).expect("fixture budget");
+        let mut draft = crate::pack::assemble_draft_with_profile_and_options(
+            ContextPackProfile::Balanced,
+            "release",
+            budget,
+            memories,
+            crate::pack::PackAssemblyOptions::default(),
+        )
+        .expect("assembled draft");
+        // The elbow builds its omissions with its fitted cutoff as the floor.
+        let elbow = crate::pack::PackAssemblyOptions {
+            relevance_floor: Some(0.85),
+            ..crate::pack::PackAssemblyOptions::default()
+        };
+        draft
+            .omitted
+            .extend(elbow.relevance_floor_omission(&elbow_tail));
+        assert_eq!(
+            draft
+                .omitted
+                .iter()
+                .map(|omission| (omission.memory_id, omission.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    MemoryId::from_uuid(uuid::Uuid::from_u128(2)),
+                    PackOmissionReason::BelowRelevanceFloor,
+                ),
+                (
+                    elbow_tail.memory_id,
+                    PackOmissionReason::BelowRelevanceFloor
+                ),
+            ],
+        );
+
+        let mut degraded = Vec::new();
+        push_coverage_fill_relevance_floor_degradation(&draft.omitted, None, &mut degraded);
+        assert_eq!(degraded.len(), 1);
+        assert_eq!(degraded[0].code, "context_filtered_results");
+        assert_eq!(
+            degraded[0].message,
+            "1 memory candidates omitted by default coverage-fill relevance floor 0.0500 (below_relevance_floor).",
+        );
+
+        // A caller floor replaces the default one, so there is nothing to report.
+        let mut with_caller_floor = Vec::new();
+        push_coverage_fill_relevance_floor_degradation(
+            &draft.omitted,
+            Some(0.0),
+            &mut with_caller_floor,
+        );
+        assert!(with_caller_floor.is_empty());
     }
 
     fn candidate_set(scores: &[f32]) -> CandidateSet {
