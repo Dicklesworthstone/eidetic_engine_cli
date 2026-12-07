@@ -2142,13 +2142,14 @@ mod tests {
                     session_id: None,
                     source_type: "synthetic".to_owned(),
                     source_id: None,
-                    status: "completed".to_owned(),
+                    // Events append only to an open run; it is finished below.
+                    status: "active".to_owned(),
                     started_at: "2026-11-30T00:00:00Z".to_owned(),
-                    ended_at: Some("2026-11-30T00:01:00Z".to_owned()),
-                    event_count: 1,
+                    ended_at: None,
+                    event_count: 0,
                     redacted_count: 0,
                     payload_bytes: 0,
-                    chain_complete: true,
+                    chain_complete: false,
                 },
             )
             .map_err(|error| error.to_string())?;
@@ -2169,6 +2170,18 @@ mod tests {
                     source_span_id: None,
                     source_line_start: None,
                     source_line_end: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            conn.finish_recorder_run(
+                run_id,
+                &crate::db::FinishRecorderRunInput {
+                    status: crate::models::RecorderRunStatus::Completed,
+                    ended_at: "2026-11-30T00:01:00Z".to_owned(),
+                    event_count: 1,
+                    redacted_count: 0,
+                    payload_bytes: 0,
+                    chain_complete: true,
                 },
             )
             .map_err(|error| error.to_string())?;

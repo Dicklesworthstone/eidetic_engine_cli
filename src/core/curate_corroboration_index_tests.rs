@@ -31,6 +31,24 @@ fn span(id: &str, line: u32, text: &str) -> StoredEvidenceSpan {
         "blake3:{}",
         blake3::hash(format!("cass-{id}").as_bytes()).to_hex()
     );
+    // Admission also requires the security metadata the importer writes,
+    // binding every screening field below.
+    let metadata = serde_json::json!({
+        "schema": crate::db::EVIDENCE_SECURITY_METADATA_SCHEMA_V1,
+        "producerKind": "cass_import",
+        "screeningVersion": 1,
+        "securityPolicyEpoch": 1,
+        "secretRedactionStatus": "clean",
+        "redactionClasses": [],
+        "instructionRisk": "none",
+        "searchEligibility": "admitted",
+        "packEligibility": "admitted",
+        "canonicalProvenanceRevision": 1,
+        "canonicalExcerptHash": hash,
+        "upstreamRefHash": upstream,
+        "sourceMetadataHash": null,
+    })
+    .to_string();
     StoredEvidenceSpan {
         id: id.into(),
         workspace_id: session().workspace_id,
@@ -46,7 +64,7 @@ fn span(id: &str, line: u32, text: &str) -> StoredEvidenceSpan {
         excerpt: text.into(),
         reader_projection: None,
         content_hash: hash.clone(),
-        metadata_json: None,
+        metadata_json: Some(metadata),
         producer_kind: "cass_import".into(),
         screening_version: 1,
         secret_redaction_status: "clean".into(),
