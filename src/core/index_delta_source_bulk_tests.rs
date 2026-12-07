@@ -301,8 +301,10 @@ fn memory_pages_preserve_sidecars_history_and_unqueued_global_scope_changes() {
     let edges = [126, 127, 128, 255, 256, 257];
     for ordinal in edges {
         let id = memory_id(ordinal);
+        // Anchor extraction reads code fragments and explicit markers; a bare
+        // path in prose is not an anchor.
         let body = format!(
-            "Updated page-edge source {ordinal}: validate src/page_{ordinal}.rs before committing the repair."
+            "Updated page-edge source {ordinal}: validate `src/page_{ordinal}.rs` before committing the repair."
         );
         fixture
             .db

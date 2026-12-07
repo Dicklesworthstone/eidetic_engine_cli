@@ -66537,7 +66537,9 @@ UPDATE memories
             crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(0x7E61)).to_string();
         let target_id =
             crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(0x7E62)).to_string();
-        let mut input = test_memory_input(workspace_id, "Run cargo fmt in src/release.rs.");
+        // Anchor extraction reads code fragments; a bare path in prose is not
+        // an anchor, so the positive control names its path as inline code.
+        let mut input = test_memory_input(workspace_id, "Run cargo fmt in `src/release.rs`.");
         input.kind = "rule".to_owned();
         input.tags = vec!["release".to_owned(), "scope".to_owned()];
         connection.insert_memory(&source_id, &input)?;
