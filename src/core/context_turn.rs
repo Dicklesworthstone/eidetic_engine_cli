@@ -690,9 +690,27 @@ mod tests {
         fn replace_excerpt(&self, id: &str, record: serde_json::Value) {
             let excerpt = record.to_string();
             let hash = format!("blake3:{}", blake3::hash(excerpt.as_bytes()).to_hex());
+            // The importer also binds the excerpt hash inside the row's
+            // security metadata, and admission requires the two to agree.
+            // Rebind it too, so the row is judged on its new content.
+            let rows = self
+                .db
+                .query(
+                    "SELECT metadata_json FROM evidence_spans WHERE id = ?1",
+                    &[SqlValue::Text(id.to_owned())],
+                )
+                .unwrap();
+            let mut metadata: serde_json::Value = serde_json::from_str(
+                rows[0]
+                    .get(0)
+                    .and_then(SqlValue::as_str)
+                    .expect("imported span carries security metadata"),
+            )
+            .unwrap();
+            metadata["canonicalExcerptHash"] = json!(hash);
             self.db.execute(
-                "UPDATE evidence_spans SET excerpt = ?1, content_hash = ?2, canonical_excerpt_hash = ?2 WHERE id = ?3",
-                &[SqlValue::Text(excerpt), SqlValue::Text(hash), SqlValue::Text(id.to_owned())],
+                "UPDATE evidence_spans SET excerpt = ?1, content_hash = ?2, canonical_excerpt_hash = ?2, metadata_json = ?3 WHERE id = ?4",
+                &[SqlValue::Text(excerpt), SqlValue::Text(hash), SqlValue::Text(metadata.to_string()), SqlValue::Text(id.to_owned())],
             ).unwrap();
         }
 
