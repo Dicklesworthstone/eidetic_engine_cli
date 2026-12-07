@@ -19547,4 +19547,138 @@ mod tests {
         )?;
         ensure_equal(&draft.omitted.len(), &0, "no control omitted as redundant")
     }
+
+    #[test]
+    fn distinct_wording_control_beats_genuinely_redundant_duplicate_under_mmr_and_coverage_fill()
+    -> TestResult {
+        // bd-reality-core-convergence-1azkt.83.2: trace the exact consolidation
+        // fixture texts comparing a genuinely redundant same-kind duplicate
+        // against a distinct wording control and a distinct kind control.
+        let budget =
+            TokenBudget::new(400).map_err(|error| format!("budget rejected: {error:?}"))?;
+        let group_phrase = "Zephyr quill consolidation gate: run cargo fmt --check before release.";
+        let wording_control_phrase =
+            "Zephyr quill consolidation gate: run cargo fmt --check before publishing.";
+
+        let build_candidates = || -> Result<Vec<PackCandidate>, String> {
+            let survivor =
+                candidate_in_section(1, PackSection::Artifacts, 0.90, 0.90, 16, group_phrase)?
+                    .with_diversity_key("semantic:fact:untagged");
+            let same_kind_duplicate =
+                candidate_in_section(2, PackSection::Artifacts, 0.85, 0.40, 16, group_phrase)?
+                    .with_diversity_key("semantic:fact:untagged");
+            let wording_control = candidate_in_section(
+                3,
+                PackSection::Artifacts,
+                0.65,
+                0.40,
+                16,
+                wording_control_phrase,
+            )?
+            .with_diversity_key("semantic:fact:untagged");
+            let kind_control =
+                candidate_in_section(4, PackSection::Decisions, 0.65, 0.40, 16, group_phrase)?
+                    .with_diversity_key("semantic:decision:untagged");
+            Ok(vec![
+                survivor,
+                same_kind_duplicate,
+                wording_control,
+                kind_control,
+            ])
+        };
+
+        let candidates = build_candidates()?;
+        let survivor_sig = CandidateSignature::from(&candidates[0]);
+        ensure_close(
+            candidate_similarity(&candidates[1], &survivor_sig),
+            1.0,
+            "same-kind exact duplicate has full similarity 1.0",
+        )?;
+        let wording_similarity = candidate_similarity(&candidates[2], &survivor_sig);
+        ensure(
+            wording_similarity < 1.0 && wording_similarity >= 0.5,
+            format!("wording control similarity must be in [0.5, 1.0), got {wording_similarity}"),
+        )?;
+        ensure_close(
+            candidate_similarity(&candidates[3], &survivor_sig),
+            0.5,
+            "distinct-kind control similarity is capped at 0.5",
+        )?;
+
+        // Under strict MMR (include_coverage_fill = false), the genuinely
+        // redundant same-kind duplicate is omitted as RedundantCandidate even
+        // though its relevance (0.85) exceeds both controls (0.65), while the
+        // distinct wording control and distinct kind control both select.
+        let strict_options = PackAssemblyOptions {
+            include_coverage_fill: false,
+            ..classic_pack_options()
+        };
+        let strict_draft = assemble_draft_with_profile_and_options(
+            ContextPackProfile::Balanced,
+            "zephyr quill consolidation gate",
+            budget,
+            build_candidates()?,
+            strict_options,
+        )
+        .map_err(|error| format!("strict draft rejected: {error:?}"))?;
+        let strict_ids: Vec<MemoryId> = strict_draft
+            .items
+            .iter()
+            .map(|item| item.memory_id)
+            .collect();
+        ensure_equal(
+            &strict_ids,
+            &vec![memory_id(1), memory_id(4), memory_id(3)],
+            "strict MMR selects survivor, kind control, and wording control while rejecting the same-kind duplicate",
+        )?;
+        ensure_equal(
+            &strict_draft.omitted.len(),
+            &1,
+            "only the genuinely redundant same-kind duplicate is omitted in strict MMR",
+        )?;
+        ensure_equal(
+            &strict_draft.omitted.first().map(|item| item.memory_id),
+            &Some(memory_id(2)),
+            "omitted item is the same-kind duplicate",
+        )?;
+        ensure_equal(
+            &strict_draft.omitted.first().map(|item| item.reason),
+            &Some(PackOmissionReason::RedundantCandidate),
+            "same-kind duplicate is omitted as RedundantCandidate",
+        )?;
+
+        // Under default coverage-fill packing, all three distinct items still
+        // select in StrictMmr ahead of the same-kind duplicate, which is
+        // demoted to CoverageFill.
+        let default_draft = assemble_draft(
+            "zephyr quill consolidation gate",
+            budget,
+            build_candidates()?,
+        )
+        .map_err(|error| format!("default draft rejected: {error:?}"))?;
+        let default_ids: Vec<MemoryId> = default_draft
+            .items
+            .iter()
+            .map(|item| item.memory_id)
+            .collect();
+        ensure_equal(
+            &default_ids,
+            &vec![memory_id(1), memory_id(4), memory_id(3), memory_id(2)],
+            "default packing places all three distinct items in StrictMmr ahead of the CoverageFill duplicate",
+        )?;
+        ensure_equal(
+            &default_draft
+                .items
+                .iter()
+                .map(|item| item.selected_in)
+                .collect::<Vec<_>>(),
+            &vec![
+                PackSelectionPhase::StrictMmr,
+                PackSelectionPhase::StrictMmr,
+                PackSelectionPhase::StrictMmr,
+                PackSelectionPhase::CoverageFill,
+            ],
+            "distinct controls select in StrictMmr while exact duplicate is relegated to CoverageFill",
+        )
+    }
 }

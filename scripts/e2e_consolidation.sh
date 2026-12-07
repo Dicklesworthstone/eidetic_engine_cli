@@ -132,9 +132,10 @@ step "seed duplicates plus near-but-not-eligible controls"
 # every failure reaches the harness counter.
 remember_memory_json() {
     local content="$1" kind="$2" confidence="$3"
+    shift 3
     ee_json remember "$content" --workspace "$WS" \
         --level semantic --kind "$kind" --confidence "$confidence" \
-        --no-propose-candidates --no-auto-link --json
+        --no-propose-candidates --no-auto-link ${@+"$@"} --json
 }
 SURVIVOR_JSON="$(remember_memory_json "$GROUP_PHRASE" fact 0.9)"
 assert_envelope "$SURVIVOR_JSON" "remember survivor"
@@ -145,8 +146,18 @@ DUPLICATE_ID="$(json_scalar "$DUPLICATE_JSON" '.data.memory_id // .data.memoryId
 WORDING_CONTROL_JSON="$(remember_memory_json "$WORDING_CONTROL_PHRASE" fact 0.4)"
 assert_envelope "$WORDING_CONTROL_JSON" "remember wording control"
 WORDING_CONTROL_ID="$(json_scalar "$WORDING_CONTROL_JSON" '.data.memory_id // .data.memoryId // empty')"
-KIND_CONTROL_JSON="$(remember_memory_json "$GROUP_PHRASE" decision 0.4)"
-assert_envelope "$KIND_CONTROL_JSON" "remember kind control"
+
+# Default publication route: inline remember publishes synchronously so index
+# health and generation already agree before any deferred write occurs.
+inline_status="$(ee_json index status --workspace "$WS" --json)"
+assert_jq "$inline_status" '.data.dbGeneration != null and .data.dbGeneration == .data.indexGeneration and .data.health == "ready" and .data.indexDocumentCounts.memories == 3' \
+    "default inline publication route keeps index ready and truthful for 3 memories"
+
+# Explicitly deferred publication route (--defer-index): commits to SQLite and
+# enqueues a durable search_index_job without publishing, leaving index status
+# honestly stale until the workflow coalescer drains it.
+KIND_CONTROL_JSON="$(remember_memory_json "$GROUP_PHRASE" decision 0.4 --defer-index)"
+assert_envelope "$KIND_CONTROL_JSON" "remember kind control (deferred)"
 KIND_CONTROL_ID="$(json_scalar "$KIND_CONTROL_JSON" '.data.memory_id // .data.memoryId // empty')"
 if [ -z "$SURVIVOR_ID" ] || [ -z "$DUPLICATE_ID" ] || [ -z "$WORDING_CONTROL_ID" ] || [ -z "$KIND_CONTROL_ID" ]; then
     assert_eq "missing" "present" "consolidation fixture memory ids created"
@@ -157,7 +168,12 @@ log_event "consolidation_fixture" \
     survivorId "$SURVIVOR_ID" duplicateId "$DUPLICATE_ID" \
     wordingControlId "$WORDING_CONTROL_ID" kindControlId "$KIND_CONTROL_ID"
 
-step "workflow-emitted indexing establishes a truthful baseline"
+step "workflow-emitted indexing reconciles deferred publication to a truthful baseline"
+deferred_status="$(ee_json index status --workspace "$WS" --json)"
+printf '  [INFO] index status after --defer-index: %s\n' \
+    "$(json_scalar "$deferred_status" '{health: .data.health, dbGeneration: .data.dbGeneration, indexGeneration: .data.indexGeneration, memories: .data.indexDocumentCounts.memories} | tojson')"
+assert_jq "$deferred_status" '.data.dbGeneration != null and .data.indexGeneration != null and .data.dbGeneration > .data.indexGeneration and .data.health == "stale" and .data.indexDocumentCounts.memories == 3' \
+    "explicitly deferred publication route leaves index honestly stale until coalesce runs"
 coalesce_out="$(ee_json daemon --workspace "$WS" --foreground --once --job index_coalesce --json)"
 assert_envelope "$coalesce_out" "baseline index_coalesce"
 baseline_status="$(ee_json index status --workspace "$WS" --json)"
@@ -273,15 +289,26 @@ assert_envelope "$verify_out" "audit verify"
 assert_jq "$verify_out" '.data.schema == "ee.audit.verify.v1" and .data.integrity_ok == true' \
     "append-only audit hash chain verifies"
 
-step "workflow job restores a truthful deduplicated index"
-stale_status="$(ee_json index status --workspace "$WS" --json)"
-assert_jq "$stale_status" '.data.dbGeneration > .data.indexGeneration and .data.health == "stale"' \
-    "apply leaves an honestly stale index until the workflow job runs"
+step "apply and workflow job maintain a truthful deduplicated index"
+# bd-reality-core-convergence-1azkt.83.2: since 353c5137a, `curate apply`
+# reconciles its emitted consolidation index job synchronously before returning
+# (`reconcile_curation_index_job`), matching tests/consolidation_maintain_e2e.rs
+# and scripts/e2e_journal_capture.sh (d15d74ee7). Verify that the persisted
+# index is immediately ready with matching generation and the absorbed duplicate
+# removed, and that a subsequent index_coalesce run is an idempotent no-op.
+post_apply_status="$(ee_json index status --workspace "$WS" --json)"
+printf '  [INFO] index status after curate apply: %s\n' \
+    "$(json_scalar "$post_apply_status" '{health: .data.health, dbGeneration: .data.dbGeneration, indexGeneration: .data.indexGeneration, memories: .data.indexDocumentCounts.memories} | tojson')"
+assert_jq "$post_apply_status" '.data.dbGeneration != null and .data.dbGeneration == .data.indexGeneration and .data.health == "ready" and .data.indexDocumentCounts.memories == 3' \
+    "apply publishes its consolidation index job synchronously with truthful ready generation and 3 memories"
+post_apply_gen="$(json_scalar "$post_apply_status" '.data.dbGeneration')"
 post_coalesce="$(ee_json daemon --workspace "$WS" --foreground --once --job index_coalesce --json)"
 assert_envelope "$post_coalesce" "post-apply index_coalesce"
 truthful_status="$(ee_json index status --workspace "$WS" --json)"
-assert_jq "$truthful_status" '.data.dbGeneration == .data.indexGeneration and .data.health == "ready"' \
-    "generation is truthful after the workflow-emitted job"
+assert_jq "$truthful_status" '.data.dbGeneration != null and .data.dbGeneration == .data.indexGeneration and .data.health == "ready"' \
+    "generation remains truthful after the workflow-emitted index_coalesce pass"
+assert_eq "$(json_scalar "$truthful_status" '.data.dbGeneration')" "$post_apply_gen" \
+    "post-apply index_coalesce preserves the already-published generation"
 assert_jq "$truthful_status" '.data.indexDocumentCounts.memories == 3' \
     "per-kind index counts drop the absorbed duplicate exactly once"
 
@@ -348,36 +375,18 @@ assert_num "$(count_pack_id "$SURVIVOR_ID")" -eq 1 \
     "pack contains the consolidated survivor as exactly one item"
 assert_num "$(count_pack_id "$DUPLICATE_ID")" -eq 0 \
     "pack never contains the absorbed duplicate"
-# bd-kcpda. This assertion used to expect the wording control to PACK as one
-# item, and it was wrong about the product rather than finding a bug in it.
-#
-# Measured 2026-10-18 from pack's own telemetry, which this script now prints:
-#     reason=redundant_candidate  rejectedAt=selection
-#     feasible=false  tokens=16  couldFitWithBudget=null
-#
-# That rules out every alternative specifically: not a budget cut (16 tokens
-# against --max-tokens 2000, and couldFitWithBudget is null), not a relevance
-# floor (rejectedAt is `selection`, not admission), not a supersession.
-#
-# THE POLICY, stated because this is a product statement and not a fixture
-# convenience: CONSOLIDATION ELIGIBILITY AND PACK SELECTION ARE DIFFERENT
-# QUESTIONS, and a memory can legitimately pass one and fail the other.
-#   - Consolidation: "...before publishing." differs in MEANING from
-#     "...before release.", so it is correctly NOT absorbed and survives as its
-#     own memory. Step 11 proves search still returns it exactly once.
-#   - Pack selection: given the survivor, it adds no marginal coverage, so
-#     redundancy-aware selection correctly leaves it out.
-# A pack is not a mirror of search. Asserting that every surviving memory packs
-# would require pack to abandon redundancy-aware selection, which is a feature.
-#
-# So the expectation is inverted, and made STRONGER rather than weaker: the old
-# form asserted one number, this asserts the omission AND the recorded reason,
-# so a future change that drops the item for a DIFFERENT reason (a budget cut,
-# a floor, a supersession) still fails here instead of passing quietly.
-assert_num "$(count_pack_id "$WORDING_CONTROL_ID")" -eq 0 \
-    "wording control is not packed: pack selection judges it redundant"
-assert_num "$(count_pack_skip_reason "$WORDING_CONTROL_ID" redundant_candidate)" -eq 1 \
-    "wording control omission is recorded as redundant_candidate at selection"
+# bd-reality-core-convergence-1azkt.83.2: since bb896262b8, pack selection caps
+# exact-content similarity at 0.5 across distinct diversity keys (fact vs
+# decision), so both the survivor and kind control select in StrictMmr (setting
+# coverage_fill_limit=2) and the distinct wording control ("...before publishing."
+# vs "...before release.") packs as its own item rather than tripping the old
+# single-slot coverage-fill cap. Matches tests/consolidation_maintain_e2e.rs
+# (`pack_keeps_controls_distinct`) and src/pack/mod.rs
+# (`exact_content_with_distinct_diversity_keys_survives_strict_mmr_and_preserves_coverage_fill`).
+assert_num "$(count_pack_id "$WORDING_CONTROL_ID")" -eq 1 \
+    "wording control packs as exactly one distinct item"
+assert_num "$(count_pack_skip_reason "$WORDING_CONTROL_ID" redundant_candidate)" -eq 0 \
+    "wording control is not falsely omitted as redundant_candidate"
 assert_num "$(count_pack_id "$KIND_CONTROL_ID")" -eq 1 \
     "kind control packs as exactly one distinct item"
 
