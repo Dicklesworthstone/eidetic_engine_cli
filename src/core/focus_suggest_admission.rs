@@ -524,7 +524,7 @@ mod tests {
             assert!(
                 store
                     .db
-                    .update_feedback_quarantine_status(&hold, "discarded", Some("reviewer"), None,)
+                    .update_feedback_quarantine_status(&hold, "rejected", Some("reviewer"), None,)
                     .unwrap()
             );
         }
@@ -556,7 +556,7 @@ mod tests {
         assert!(
             store
                 .db
-                .update_feedback_quarantine_status(&hold, "discarded", Some("reviewer"), None,)
+                .update_feedback_quarantine_status(&hold, "rejected", Some("reviewer"), None,)
                 .unwrap()
         );
         assert_eq!(

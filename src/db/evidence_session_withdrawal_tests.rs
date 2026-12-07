@@ -68,7 +68,14 @@ fn span(
             end_line: seed,
             start_byte: None,
             end_byte: None,
-            role: Some("assistant".to_owned()),
+            // Admission binds each non-CASS producer to its own role.
+            role: Some(
+                match producer {
+                    EvidenceProducerKind::DocsBootstrap => "docs_bootstrap",
+                    _ => "assistant",
+                }
+                .to_owned(),
+            ),
             content_hash: format!("blake3:{}", blake3::hash(SOURCE.as_bytes())),
             excerpt: SOURCE.to_owned(),
             metadata_json: None,
