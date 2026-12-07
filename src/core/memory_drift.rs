@@ -629,11 +629,16 @@ pub(crate) fn sweep_memory_freshness(
         ),
     })?
     .id;
+    let required_schema = if options.apply {
+        crate::db::V136_REVALIDATE_CANDIDATE_TYPE.version()
+    } else {
+        123
+    };
     if reader
         .schema_version()
         .map_err(freshness_sweep_storage)?
         .unwrap_or(0)
-        < 123
+        < required_schema
     {
         return Err(DomainError::MigrationRequired {
             message: "Freshness maintenance requires the current memory lifecycle schema."
@@ -685,6 +690,8 @@ pub(crate) fn sweep_memory_freshness(
         let mut skipped = Vec::new();
         let mut transitions = Vec::new();
         let mut queued_index_jobs = 0_usize;
+        let mut planned_revalidate_candidates = 0_usize;
+        let mut revalidate_candidate_ids = Vec::new();
         for id in &ids {
             checkpoint()?;
             let memory = db
@@ -704,6 +711,7 @@ pub(crate) fn sweep_memory_freshness(
             let locators = normalized_code_anchor_values(&memory, &sources);
             let bindings = bound_anchor_provenance(&memory, &sources);
             let mut memory_changed = false;
+            let mut memory_transitions = Vec::new();
             for anchor in anchors
                 .iter()
                 .filter(|anchor| anchor.anchor_kind == MemoryAnchorKind::Path)
@@ -805,7 +813,108 @@ pub(crate) fn sweep_memory_freshness(
                     serde_json::from_str(&transition.audit_details_json()).map_err(|_| {
                         freshness_sweep_db_error("Freshness transition could not be encoded.")
                     })?;
+                memory_transitions.push((transition.new_state, transition.reason.clone()));
                 transitions.push(serde_json::json!({"transition": details, "auditId": audit_id}));
+            }
+            if !memory_transitions.is_empty() {
+                let has_active_revalidate = db
+                    .list_curation_candidates(
+                        &workspace,
+                        Some(crate::curate::CandidateType::Revalidate.as_str()),
+                        None,
+                        Some(id),
+                    )?
+                    .into_iter()
+                    .any(|candidate| matches!(candidate.status.as_str(), "pending" | "approved"));
+                if !has_active_revalidate {
+                    planned_revalidate_candidates += 1;
+                    if memory_changed {
+                        let worst_state = memory_transitions
+                            .iter()
+                            .map(|(state, _)| *state)
+                            .max_by_key(|state| state.rank())
+                            .unwrap_or(MemoryAnchorFreshnessState::Suspect);
+                        let unique_reasons: BTreeSet<&str> = memory_transitions
+                            .iter()
+                            .map(|(_, reason)| reason.as_str())
+                            .collect();
+                        let reasons_summary = unique_reasons
+                            .iter()
+                            .copied()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let head_prefix = &head[..head.len().min(12)];
+                        let candidate_id = format!(
+                            "curate_{}",
+                            crate::models::CandidateId::from_uuid(uuid::Uuid::now_v7())
+                                .to_string()
+                                .trim_start_matches("cand_")
+                        );
+                        let confidence = if worst_state == MemoryAnchorFreshnessState::Stale {
+                            0.85_f32
+                        } else {
+                            0.65_f32
+                        };
+                        let reason = format!(
+                            "Code anchor freshness degraded to {} ({}) across {} anchor(s); revalidation review queued.",
+                            worst_state.as_str(),
+                            reasons_summary,
+                            memory_transitions.len(),
+                        );
+                        db.insert_curation_candidate(
+                            &candidate_id,
+                            &crate::db::CreateCurationCandidateInput {
+                                workspace_id: workspace.clone(),
+                                candidate_type: crate::curate::CandidateType::Revalidate
+                                    .as_str()
+                                    .to_owned(),
+                                target_memory_id: Some(id.clone()),
+                                proposed_content: None,
+                                proposed_confidence: None,
+                                proposed_trust_class: None,
+                                source_type: crate::curate::CandidateSource::RuleEngine
+                                    .as_str()
+                                    .to_owned(),
+                                source_id: Some(format!("freshness_sweep:{head_prefix}")),
+                                reason,
+                                confidence,
+                                status: Some("pending".to_owned()),
+                                created_at: Some(detected_at.clone()),
+                                ttl_expires_at: None,
+                                derivation_source_refs_json: None,
+                                derivation_metadata_json: None,
+                            },
+                        )?;
+                        let audit_id = crate::db::generate_audit_id();
+                        let audit_details = serde_json::json!({
+                            "schema": "ee.audit.freshness_revalidate_candidate_create.v1",
+                            "candidateId": candidate_id,
+                            "candidateType": crate::curate::CandidateType::Revalidate.as_str(),
+                            "targetMemoryId": id,
+                            "transitionCount": memory_transitions.len(),
+                            "worstFreshnessState": worst_state.as_str(),
+                            "reasons": unique_reasons.into_iter().collect::<Vec<_>>(),
+                            "headCommitPrefix": head_prefix,
+                        })
+                        .to_string();
+                        db.insert_audit(
+                            &audit_id,
+                            &crate::db::CreateAuditInput {
+                                workspace_id: Some(workspace.clone()),
+                                actor: options
+                                    .actor
+                                    .map(str::to_owned)
+                                    .or_else(|| Some("ee-steward".to_owned())),
+                                action: crate::db::audit_actions::CURATION_CANDIDATE_CREATE
+                                    .to_owned(),
+                                target_type: Some("curation_candidate".to_owned()),
+                                target_id: Some(candidate_id.clone()),
+                                details: Some(audit_details),
+                            },
+                        )?;
+                        revalidate_candidate_ids.push(candidate_id);
+                    }
+                }
             }
             if memory_changed {
                 checkpoint()?;
@@ -845,6 +954,9 @@ pub(crate) fn sweep_memory_freshness(
             "transitionCount": transitions.len(),
             "appliedTransitionCount": if options.apply { transitions.len() } else { 0 },
             "queuedIndexJobCount": queued_index_jobs,
+            "plannedRevalidateCandidateCount": planned_revalidate_candidates,
+            "proposedRevalidateCandidateCount": revalidate_candidate_ids.len(),
+            "revalidateCandidateIds": revalidate_candidate_ids,
             "durableMutation": options.apply && !transitions.is_empty(),
             "nextAfter": next_after,
             "complete": !more && skipped.is_empty(),
@@ -5977,7 +6089,9 @@ mod tests {
         assert_eq!(fixture.report(false, 10)?["transitionCount"], 1);
         assert_eq!(generations(&fixture, &other_workspace)?, before);
         assert_eq!(fixture.report(true, 10)?["appliedTransitionCount"], 1);
-        let after = (before.0 + 1, before.1, before.2 + 1);
+        // +1 from degrade_memory_anchor_freshness and +1 from the V136
+        // curation_candidates insert trigger emitting the revalidate candidate.
+        let after = (before.0 + 2, before.1, before.2 + 2);
         assert_eq!(
             generations(&fixture, &other_workspace)?,
             after,
@@ -7708,6 +7822,188 @@ mod tests {
         assert_eq!(after[0].updated_at, before[0].updated_at);
         db.close().map_err(|error| error.to_string())?;
         assert_eq!(fixture.report(true, 10)?["transitionCount"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn freshness_sweep_emits_deduplicated_revalidate_candidate_and_supports_curate_lifecycle()
+    -> Result<(), String> {
+        let fixture = FreshnessSweepFixture::new()?;
+        let memory = fixture.bind("sweep_revalidate_lifecycle", "src/a.rs")?;
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        let mut second = crate::models::CreateMemoryAnchorInput::from_code_surface(
+            &memory.id,
+            MemoryAnchorKind::Path,
+            "src/b.rs",
+            &fixture.root,
+            "memory.anchors",
+        )
+        .ok_or("second path binding")?;
+        second.anchor.provenance = format!("git-sha://{}", fixture.captured);
+        db.with_transaction(|| {
+            db.attach_memory_code_anchor_sources(&fixture.workspace, &memory.id, &[second])
+        })
+        .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+
+        fs::write(
+            fixture.root.join("src/a.rs"),
+            "pub fn drifted_for_revalidate() {}\n",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let preview = fixture.report(false, 10)?;
+        assert_eq!(preview["transitionCount"], 1);
+        assert_eq!(preview["plannedRevalidateCandidateCount"], 1);
+        assert_eq!(preview["proposedRevalidateCandidateCount"], 0);
+        assert_eq!(
+            preview["revalidateCandidateIds"]
+                .as_array()
+                .map_or(usize::MAX, Vec::len),
+            0
+        );
+
+        let applied = fixture.report(true, 10)?;
+        assert_eq!(applied["appliedTransitionCount"], 1);
+        assert_eq!(applied["plannedRevalidateCandidateCount"], 1);
+        assert_eq!(applied["proposedRevalidateCandidateCount"], 1);
+        let candidate_id = applied["revalidateCandidateIds"][0]
+            .as_str()
+            .ok_or("missing revalidate candidate id")?
+            .to_owned();
+        assert!(candidate_id.starts_with("curate_"));
+
+        let listed = crate::core::curate::list_curation_candidates(
+            &crate::core::curate::CurateCandidatesOptions {
+                workspace_path: &fixture.root,
+                database_path: Some(&fixture.database),
+                candidate_type: Some("revalidate"),
+                status: Some("pending"),
+                target_memory_id: Some(&memory.id),
+                limit: 20,
+                offset: 0,
+                sort: "priority",
+                group_duplicates: false,
+                propose: false,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(listed.candidates.len(), 1);
+        assert_eq!(listed.candidates[0].candidate_id, candidate_id);
+        assert_eq!(listed.candidates[0].candidate_type, "revalidate");
+        assert_eq!(listed.candidates[0].proposal_source, "freshness_sweep");
+        assert_eq!(
+            listed.candidates[0].target_memory_id.as_deref(),
+            Some(memory.id.as_str())
+        );
+
+        // Drifting a second anchor on the same memory while the first
+        // revalidate candidate is still pending must not duplicate candidates.
+        fs::write(
+            fixture.root.join("src/b.rs"),
+            "pub fn second_anchor_drifted() {}\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let second_sweep = fixture.report(true, 10)?;
+        assert_eq!(second_sweep["appliedTransitionCount"], 1);
+        assert_eq!(second_sweep["plannedRevalidateCandidateCount"], 0);
+        assert_eq!(second_sweep["proposedRevalidateCandidateCount"], 0);
+
+        let validated = crate::core::curate::validate_curation_candidate(
+            &crate::core::curate::CurateValidateOptions {
+                workspace_path: &fixture.root,
+                database_path: Some(&fixture.database),
+                candidate_id: &candidate_id,
+                actor: Some("freshness-reviewer"),
+                dry_run: false,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(validated.validation.status, "passed");
+        assert_eq!(validated.validation.decision, "approved");
+        assert_eq!(validated.candidate.status, "approved");
+
+        let apply_report = crate::core::curate::apply_curation_candidate(
+            &crate::core::curate::CurateApplyOptions {
+                workspace_path: &fixture.root,
+                database_path: Some(&fixture.database),
+                candidate_id: &candidate_id,
+                actor: Some("freshness-reviewer"),
+                dry_run: false,
+                allow_tombstone_load_bearing: false,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(apply_report.application.status, "applied");
+        assert_eq!(apply_report.application.decision, "revalidate_memory");
+        assert_eq!(apply_report.candidate.status, "applied");
+        assert!(apply_report.durable_mutation);
+
+        let replay = crate::core::curate::apply_curation_candidate(
+            &crate::core::curate::CurateApplyOptions {
+                workspace_path: &fixture.root,
+                database_path: Some(&fixture.database),
+                candidate_id: &candidate_id,
+                actor: Some("freshness-reviewer"),
+                dry_run: false,
+                allow_tombstone_load_bearing: false,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        assert_eq!(replay.application.status, "already_applied");
+        assert!(!replay.durable_mutation);
+
+        let db = DbConnection::open_file_read_only(&fixture.database)
+            .map_err(|error| error.to_string())?;
+        let stored_memory = db
+            .get_memory(&memory.id)
+            .map_err(|error| error.to_string())?
+            .ok_or("target memory missing after revalidate apply")?;
+        assert_eq!(
+            stored_memory.content, memory.content,
+            "applying a revalidate candidate must preserve memory content"
+        );
+        assert!(stored_memory.tombstoned_at.is_none());
+        let create_audits = db
+            .list_audit_by_action(crate::db::audit_actions::CURATION_CANDIDATE_CREATE, None)
+            .map_err(|error| error.to_string())?;
+        assert!(
+            create_audits
+                .iter()
+                .any(|entry| entry.target_id.as_deref() == Some(candidate_id.as_str())),
+            "revalidate candidate creation must write a curation_candidate.create audit entry"
+        );
+        db.close().map_err(|error| error.to_string())?;
+
+        // Once the first revalidate candidate is applied, a subsequent anchor
+        // drift on the same memory emits a fresh revalidate candidate.
+        let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
+        let mut third = crate::models::CreateMemoryAnchorInput::from_code_surface(
+            &memory.id,
+            MemoryAnchorKind::Path,
+            "src/c.rs",
+            &fixture.root,
+            "memory.anchors",
+        )
+        .ok_or("third path binding")?;
+        third.anchor.provenance = format!("git-sha://{}", fixture.captured);
+        db.with_transaction(|| {
+            db.attach_memory_code_anchor_sources(&fixture.workspace, &memory.id, &[third])
+        })
+        .map_err(|error| error.to_string())?;
+        db.close().map_err(|error| error.to_string())?;
+        fs::write(
+            fixture.root.join("src/c.rs"),
+            "pub fn third_anchor_drifted() {}\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let third_sweep = fixture.report(true, 10)?;
+        assert_eq!(third_sweep["appliedTransitionCount"], 1);
+        assert_eq!(third_sweep["proposedRevalidateCandidateCount"], 1);
+        let second_candidate_id = third_sweep["revalidateCandidateIds"][0]
+            .as_str()
+            .ok_or("missing follow-up revalidate candidate id")?;
+        assert_ne!(second_candidate_id, candidate_id);
         Ok(())
     }
 }

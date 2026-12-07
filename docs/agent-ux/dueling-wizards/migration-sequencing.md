@@ -5,8 +5,8 @@ This registry is the human-facing companion to
 owned by `bd-1n0np.23.1` and enforced by
 `tests/contracts/dueling_wizards_migration_registry.rs`.
 
-The current compiled migration tail in `src/db/mod.rs` is `V135`. The next
-planned allocation starts at `V136`. `V094_MEMORY_ATTEMPT_FAMILY` and
+The current compiled migration tail in `src/db/mod.rs` is `V136`. The next
+planned allocation starts at `V137`. `V094_MEMORY_ATTEMPT_FAMILY` and
 `V095_ATTEMPT_FAMILY_LEDGER` are non-initiative attempt-family migrations
 (bd-multiplicity-aware-trust-p0u7g), and `V096_MEMORY_SENTINEL_POLARITY` is the
 shipped inverse-sentinel migration (bd-wake-on-condition-inverse-sentinel-65uci).
@@ -46,11 +46,11 @@ needed the actual next compiled slot, then moved together again to
 compiled as `V099` and `V100`, then to `V102`-`V104` when the forward-only
 attempt-family immutability repair compiled as `V101`, then to `V105`-`V107`
 when the graph-intelligence projections and the T2.0 origin stream compiled
-as `V102`-`V104`, and now to `V136`-`V138` after the team, curation-repair,
+as `V102`-`V104`, and now to `V137`-`V139` after the team, curation-repair,
 evidence-feedback, native pack-reference, evidence-admission-verdict, native
 pack-rule, pack-guard trigger, evidence reader-projection, bounded admission
-counter, native anti-pattern section, code-anchor source, sentinel-kind, and
-recorder-links migrations compiled through `V135`.
+counter, native anti-pattern section, code-anchor source, sentinel-kind,
+recorder-links, and revalidate-candidate migrations compiled through `V136`.
 This preserves their order and ownership without inserting placeholder migrations. Runtime
 migration versions cannot skip a reservation: the schema-version watermark
 would advance past the hole and make a later migration at that version
@@ -97,7 +97,7 @@ rollback must never be required for ordinary repair. A task that adds durable
 or derived storage must also name the backup/export/restore asset class and the
 boundary migration coverage path before source work starts.
 
-Do not reuse migration numbers. If the compiled tail moves past `V135`, update
+Do not reuse migration numbers. If the compiled tail moves past `V136`, update
 this registry in the same change that adds the runtime migration.
 
 ### V085 legacy-evidence remediation
@@ -223,9 +223,9 @@ does not rewrite either the V088 history record or already canonical rows.
 | `V070` | `typed_memory_kind_sidecar` | implemented | `bd-1n0np.12.1` | Optional validated per-kind memory JSON sidecar fields (landed as `V070_MEMORY_TYPED_FIELDS` on `memories`). |
 | `V071` | `workspace_generations` | implemented | `bd-1n0np.8.2` | Monotonic workspace and derived-asset generation state. |
 | `V072` | `error_fingerprints` | implemented | `bd-1n0np.4.3` | Error fingerprints plus repair, proof, and outcome links (`error_repair_links` landed separately as `V073_ERROR_REPAIR_LINKS`). |
-| `V136` | `attestation_bundles` | not_stored | `bd-1n0np.22.1` | Retired reservation (`bd-5p62d`): canonical `models::attestation::AttestationBundle` and deterministic BLAKE3 hashing landed without a dedicated SQLite table. |
-| `V137` | `query_miss_ledger` | not_stored | `bd-1n0np.6.3` | Retired reservation (`bd-5p62d`): redacted `search.miss_recorded` audit entries landed on `audit_log` without a separate `query_miss_ledger` table. |
-| `V138` | `source_write_stats` | not_stored | `bd-1n0np.8.5` | Retired reservation (`bd-1n0np.23.2` / `bd-5p62d`): per-source write-stream statistics are computed over the write-owner observation deque without a persisted table. |
+| `V137` | `attestation_bundles` | not_stored | `bd-1n0np.22.1` | Retired reservation (`bd-5p62d`): canonical `models::attestation::AttestationBundle` and deterministic BLAKE3 hashing landed without a dedicated SQLite table. |
+| `V138` | `query_miss_ledger` | not_stored | `bd-1n0np.6.3` | Retired reservation (`bd-5p62d`): redacted `search.miss_recorded` audit entries landed on `audit_log` without a separate `query_miss_ledger` table. |
+| `V139` | `source_write_stats` | not_stored | `bd-1n0np.8.5` | Retired reservation (`bd-1n0np.23.2` / `bd-5p62d`): per-source write-stream statistics are computed over the write-owner observation deque without a persisted table. |
 
 `V084_PACK_RECORD_PROFILE_DOMAIN` is covered by the FrankenSQLite regression
 `db::tests::v084_pack_profile_rebuild_preserves_parent_children_indexes_and_order`.
@@ -289,11 +289,18 @@ coverage lives in
 (`recorder_links`) retained independently of immutable event chains and
 authenticated by recorded-history backup/restore and workspace shard migration.
 
+`V136_REVALIDATE_CANDIDATE_TYPE` (bd-49mts) rebuilds `curation_candidates` to
+admit `revalidate` curation candidates emitted by `freshness_sweep` for drifted
+code-anchored memories, preserving all existing candidate rows in `rowid` order,
+all 12 secondary indexes, and all 3 workspace-generation triggers. Upgrade
+coverage lives in
+`db::tests::v136_revalidate_candidate_type_rebuild_preserves_rows_indexes_and_triggers`.
+
 ## Transition Matrix
 
 The manifest's `transitionMatrix` mirrors the allocation table one-for-one.
 This is the implementation gate: `implemented` rows must name the compiled
-migration constant and stay at or behind the current compiled tail (`V135` at
+migration constant and stay at or behind the current compiled tail (`V136` at
 the time of this registry). `planned` rows must stay ahead of the compiled tail,
 name a non-closed `ownerBead` in `.beads/issues.jsonl`, and keep
 `migrationConstant`, `boundaryMigrationEvidence`, and

@@ -10,15 +10,11 @@
 # output is deterministic. Then exercise the read-only `ee memory drift`
 # freshness surface.
 #
-# Surfaces NOT yet wired into the binary under test are CAPABILITY-GUARDED: a
-# missing surface records a visible `log_drop` (the no-silent-cap rule) instead
-# of a false pass, and the assertion activates automatically once the surface
-# exists. Specifically the live anchor-match BOOST re-rank in core/search.rs and
-# the per-pack freshness `symbol_drift` facet are landed only as primitives
-# (query_anchor_match_context / anchor_match_score / freshness_drift_multiplier /
-# MemoryAnchorFreshnessTransition) and are not exposed as observable CLI
-# behavior yet (the live integration is bd-1n0np.3.3/3.7 + the SearchScoringSignals
-# prerequisite), so this script documents them as drops rather than asserting.
+# Surfaces are asserted end-to-end against the real binary: exact-anchor impact
+# lookups, code-quoted search anchor-match boost (`qualityScoring.components.anchorMatch`
+# and `qualityScoring.observedSignals.anchorMatch`), bounded `freshness_sweep`
+# transitions + `revalidate` candidate emission, and per-item `PackFreshnessFacet`
+# preservation in `ee pack` (bd-49mts).
 #
 # NOTE: no `set -e` — the harness assert_* helpers accumulate pass/fail and
 # `harness_summary` decides the exit code, so a single failing assert must not
@@ -118,9 +114,53 @@ assert_eq "$(grep -q 'fn invalid_stale_anchor_penalty_is_neutral_in_recall' "$RE
     "present" "recall unit pins invalid penalty neutrality"
 e2e_log_note "stale_anchor_guard source=src/search/scoring.rs,src/core/recall.rs coverage=default_neutral,opt_in_visible,invalid_penalty,tight_budget,suspect_boundary"
 
-# No-silent-cap: record the anchors+freshness behavior this script does not
-# assert yet, so a green run is not mistaken for full coverage.
-log_drop 1 "anchor-match boost not asserted yet (bd-49mts): it is wired in core/search.rs, and search results report scoring.observedSignals.anchorMatch and scoring.components.anchorMatch; when this script can run, assert a code-quoted anchor query ranks the anchored memory first"
-log_drop 1 "freshness drift not observable in CLI ranking without the steward drift job (bd-49mts): MemoryAnchorFreshnessTransition + freshness_drift_multiplier + stale-anchor recall/scoring tests are pinned; packs already carry a PackFreshnessFacet"
+step "code-quoted anchor query ranks the anchored memory first with anchorMatch boost"
+decoy_out="$(ee_json remember \
+    "General database formatting and envelope review guidelines for repository maintenance." \
+    --workspace "$WS" --level procedural --kind rule --json)"
+assert_jq "$decoy_out" '.success == true' "decoy unanchored memory remember succeeds"
+search_out="$(ee_json search 'Check `src/db/mod.rs` and run `cargo fmt --check`' --workspace "$WS" --no-global --json)"
+assert_jq "$search_out" '.success == true and (.data.results | length) >= 1' \
+    "code-quoted anchor search succeeds and returns results"
+assert_jq "$search_out" ".data.results[0].docId == \"$mem_id\" and .data.results[0].memoryId == \"$mem_id\"" \
+    "code-quoted anchor query ranks anchored memory first"
+assert_jq "$search_out" '.data.results[0].metadata.qualityScoring.observedSignals.anchorMatch == true' \
+    "top search hit observes anchorMatch signal"
+assert_jq "$search_out" '(.data.results[0].metadata.qualityScoring.components.anchorMatch // 0) > 0' \
+    "top search hit receives positive anchorMatch boost component"
+
+step "freshness_sweep drift transition surfaces PackFreshnessFacet and revalidate candidate"
+mkdir -p "$WS/src"
+cat >"$WS/src/anchored_probe.rs" <<'RUST'
+pub fn probe_version() -> &'static str {
+    "probe-v1"
+}
+RUST
+git -C "$WS" init -q
+git -C "$WS" add src/anchored_probe.rs
+git -C "$WS" -c user.name="ee test" -c user.email="ee@example.test" \
+    -c commit.gpgsign=false commit -qm "baseline anchored probe"
+drift_baseline="$(git -C "$WS" rev-parse HEAD)"
+drift_remembered="$(ee_json remember \
+    "Probe helper lives at \`src/anchored_probe.rs\`; check \`probe_version\` before changing anchor serialization." \
+    --workspace "$WS" --source "git-sha://$drift_baseline" --level procedural --kind rule --json)"
+assert_jq "$drift_remembered" '.success == true' "anchored drift probe remember succeeds"
+drift_mem_id="$(printf '%s' "$drift_remembered" | jq -r '.data.memory_id // empty')"
+assert_eq "$([ -n "$drift_mem_id" ] && echo present || echo missing)" "present" \
+    "anchored drift probe returns a memory id"
+cat >"$WS/src/anchored_probe.rs" <<'RUST'
+pub fn probe_version() -> &'static str {
+    "probe-v2-drifted"
+}
+RUST
+sweep_out="$(ee_json job run freshness_sweep --item-limit 500 --workspace "$WS" --json)"
+assert_jq "$sweep_out" '.success == true and .data.results[0].outcome == "success"' \
+    "freshness_sweep succeeds on drifted anchored probe"
+assert_jq "$sweep_out" "(.data.results[0].details.appliedTransitionCount // 0) >= 1 and (.data.results[0].details.proposedRevalidateCandidateCount // 0) >= 1 and any(.data.results[0].details.transitions[]; .transition.memoryId == \"$drift_mem_id\" and .transition.newState == \"stale\")" \
+    "freshness_sweep transitions drifted probe anchor to stale and proposes revalidate candidate"
+pack_out="$(ee_json pack "Review src/anchored_probe.rs probe_version anchor serialization" --workspace "$WS" --no-global --max-tokens 2000 --json)"
+assert_jq "$pack_out" '.success == true' "ee pack succeeds after freshness_sweep"
+assert_jq "$pack_out" "any(.data.pack.items[]; .memoryId == \"$drift_mem_id\" and ((.freshnessFacets // []) | length) >= 1 and any(.freshnessFacets[]; .staleAnchor == true))" \
+    "pack retains drifted probe memory and emits PackFreshnessFacet with staleAnchor=true"
 
 harness_summary

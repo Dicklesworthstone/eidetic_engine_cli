@@ -508,6 +508,8 @@ pub enum CandidateType {
     /// Propose reviewing a predicted contradiction between two memories;
     /// applying records a `contradicts` link that feeds the conflict queue.
     ContradictionReview,
+    /// Prompt operator review of a memory whose code anchors drifted.
+    Revalidate,
 }
 
 impl CandidateType {
@@ -529,11 +531,12 @@ impl CandidateType {
             Self::CreateDerivedMemory => "create_derived_memory",
             Self::LinkProposal => "link_proposal",
             Self::ContradictionReview => "contradiction_review",
+            Self::Revalidate => "revalidate",
         }
     }
 
     #[must_use]
-    pub const fn all() -> [Self; 13] {
+    pub const fn all() -> [Self; 14] {
         [
             Self::Consolidate,
             Self::Promote,
@@ -548,6 +551,7 @@ impl CandidateType {
             Self::AntiPatternProposal,
             Self::Procedure,
             Self::CreateDerivedMemory,
+            Self::Revalidate,
         ]
     }
 }
@@ -574,7 +578,7 @@ impl fmt::Display for ParseCandidateTypeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "unknown candidate type `{}`; expected one of consolidate, promote, deprecate, supersede, tombstone, merge, paraphrase_dedup_proposal, split, retract, rule, anti_pattern_proposal, procedure, create_derived_memory",
+            "unknown candidate type `{}`; expected one of consolidate, promote, deprecate, supersede, tombstone, merge, paraphrase_dedup_proposal, split, retract, rule, anti_pattern_proposal, procedure, create_derived_memory, revalidate",
             self.input
         )
     }
@@ -615,6 +619,7 @@ impl FromStr for CandidateType {
             | "derived-memory" => Ok(Self::CreateDerivedMemory),
             "link_proposal" | "link-proposal" => Ok(Self::LinkProposal),
             "contradiction_review" | "contradiction-review" => Ok(Self::ContradictionReview),
+            "revalidate" => Ok(Self::Revalidate),
             _ => Err(ParseCandidateTypeError {
                 input: input.to_owned(),
             }),
@@ -8932,6 +8937,9 @@ impl CandidateType {
             // explicit typed link, which a later curation can remove — about
             // as reversible as a consolidate.
             Self::LinkProposal | Self::ContradictionReview => 0.3,
+            // Revalidation proposals (bd-49mts): applying records an audited
+            // operator review receipt without rewriting or deleting memory text.
+            Self::Revalidate => 0.1,
         }
     }
 }
@@ -10512,6 +10520,23 @@ Then update src/policy/mod.rs on main."
             CandidateType::from_str("create-derived-memory"),
             Ok(CandidateType::CreateDerivedMemory)
         );
+        assert_eq!(
+            CandidateType::from_str(" Revalidate "),
+            Ok(CandidateType::Revalidate)
+        );
+        assert_eq!(CandidateType::Revalidate.as_str(), "revalidate");
+        assert!(!CandidateType::Revalidate.requires_content());
+        assert!(!CandidateType::Revalidate.forbids_content());
+        assert!(CandidateType::Revalidate.requires_target_memory());
+        let mut revalidate_input = valid_input();
+        revalidate_input.candidate_type = CandidateType::Revalidate;
+        revalidate_input.proposed_content = None;
+        revalidate_input.reason =
+            "Code anchor freshness degraded to stale; inspect and revalidate.".to_owned();
+        let validated = validate_candidate(revalidate_input, "2026-04-29T12:00:00Z", true)
+            .map_err(|error| format!("revalidate candidate validation failed: {error:?}"))?;
+        assert_eq!(validated.candidate_type, CandidateType::Revalidate);
+        assert!(validated.proposed_content.is_none());
         assert_eq!(
             CandidateSource::from_str("agent-inference"),
             Ok(CandidateSource::AgentInference)

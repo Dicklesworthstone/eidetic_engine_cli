@@ -12749,6 +12749,21 @@ fn evaluate_candidate_for_apply(
                 target_after.level = "semantic".to_owned();
             }
         }
+        CandidateType::Revalidate => {
+            if stored.proposed_content.is_some() {
+                warnings.push(validation_issue(
+                    "proposed_content_ignored_for_type",
+                    "Proposed content is ignored for revalidate candidates.",
+                    "Use supersede or consolidate when memory text should change.",
+                ));
+            }
+            push_apply_change(
+                &mut changes,
+                "revalidationReviewed",
+                Some("pending".to_owned()),
+                Some("reviewed".to_owned()),
+            );
+        }
         CandidateType::Rule | CandidateType::AntiPatternProposal | CandidateType::Procedure => {
             let proposed_content = stored.proposed_content.as_deref().map(str::trim);
             match proposed_content.filter(|value| !value.is_empty()) {
@@ -12984,10 +12999,15 @@ fn evaluate_candidate_for_apply(
         );
     }
 
+    let revalidating_memory = candidate_type == CandidateType::Revalidate;
+    let revalidate_mutates_memory = revalidating_memory
+        && (target_after.confidence != target_memory.confidence
+            || target_after.trust_class != target_memory.trust_class);
     if !tombstone_memory
         && rule_create.is_none()
         && procedure_create.is_none()
         && consolidate_absorb.is_none()
+        && (!revalidating_memory || revalidate_mutates_memory)
     {
         memory_update = Some(ApplyMemoryCurationInput {
             workspace_id: stored.workspace_id.clone(),
@@ -13008,6 +13028,8 @@ fn evaluate_candidate_for_apply(
                 "tombstone_memory".to_owned()
             } else if consolidate_absorb.is_some() {
                 "consolidate_absorb".to_owned()
+            } else if revalidating_memory {
+                "revalidate_memory".to_owned()
             } else {
                 "update_memory".to_owned()
             },
@@ -16061,10 +16083,11 @@ fn persist_candidate_application_inner(
         && created_procedure_id.is_none()
         && recipe.is_none()
         && applied_link_id.is_none()
+        && decision.application.decision != "revalidate_memory"
     {
         return Err(DomainError::Storage {
             message: format!(
-                "Curation candidate {} did not mutate target memory {} or apply a rule, procedure, recipe, or link.",
+                "Curation candidate {} did not mutate target memory {} or apply a rule, procedure, recipe, link, or revalidation.",
                 stored.id, target_memory_id
             ),
             repair: Some("ee curate candidates --json".to_owned()),
@@ -17681,6 +17704,10 @@ fn proposal_source_for_candidate(stored: &StoredCurationCandidate) -> String {
         && stored.source_type == CandidateSource::RuleEngine.as_str()
     {
         "mutual_information_dedup".to_owned()
+    } else if stored.candidate_type == CandidateType::Revalidate.as_str()
+        && stored.source_type == CandidateSource::RuleEngine.as_str()
+    {
+        "freshness_sweep".to_owned()
     } else if stored.source_type == CandidateSource::RuleEngine.as_str() {
         "playbook_rule_extraction".to_owned()
     } else if stored.source_type == CandidateSource::AgentInference.as_str()
@@ -17701,6 +17728,7 @@ fn proposed_by_for_candidate(proposal_source: &str) -> String {
         "playbook_rule_extraction" => "rule_engine:v1".to_owned(),
         "embedding_dedup" => "embedding_dedup:v1".to_owned(),
         "mutual_information_dedup" => "mi_dedup:v1".to_owned(),
+        "freshness_sweep" => "freshness_sweep:v1".to_owned(),
         "session_review_proposal" => "review_session:v1".to_owned(),
         "peer_evidence" => "peer_evidence:v1".to_owned(),
         "human_request" => "human".to_owned(),
@@ -17948,6 +17976,9 @@ fn proposed_tags_for_candidate(
         } else {
             tags.insert("mutual-information".to_owned());
         }
+    } else if stored.candidate_type == CandidateType::Revalidate.as_str() {
+        tags.insert("freshness".to_owned());
+        tags.insert("revalidate".to_owned());
     }
     if !member_memory_ids.is_empty() {
         tags.insert("cluster".to_owned());
@@ -18038,9 +18069,10 @@ fn prepare_curate_read(
     database_path: Option<&Path>,
 ) -> Result<PreparedCurateRead, DomainError> {
     let workspace_path = resolve_workspace_path(workspace_path)?;
-    let database_path = database_path
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
+    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        database_path,
+    )?;
     Ok(PreparedCurateRead {
         workspace_id: stable_workspace_id(&workspace_path),
         workspace_path,

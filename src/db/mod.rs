@@ -12307,6 +12307,172 @@ CREATE INDEX idx_recorder_links_artifact
     "blake3:v135_recorder_links_2026_11_30",
 );
 
+/// Rebuilds `curation_candidates` to admit the `revalidate` candidate type
+/// emitted by `freshness_sweep` for drifted code-anchored memories (bd-49mts).
+/// Preserves every row in `rowid` order, recreates all 12 secondary indexes
+/// (V103 + V119), and restores all 3 workspace-generation triggers so derived
+/// asset fences stay synchronized on every insert, update, and delete.
+pub const V136_REVALIDATE_CANDIDATE_TYPE: Migration = Migration::new(
+    136,
+    "revalidate_candidate_type",
+    r#"
+CREATE TABLE curation_candidates_v136_new (
+    id TEXT PRIMARY KEY CHECK (id GLOB 'curate_*' AND length(id) = 33),
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    candidate_type TEXT NOT NULL CHECK (candidate_type IN (
+        'consolidate', 'promote', 'deprecate', 'supersede', 'tombstone',
+        'merge', 'paraphrase_dedup_proposal', 'split', 'retract', 'rule',
+        'anti_pattern_proposal', 'procedure', 'create_derived_memory',
+        'link_proposal', 'contradiction_review', 'revalidate'
+    )),
+    target_memory_id TEXT REFERENCES memories(id) ON DELETE CASCADE,
+    proposed_content TEXT CHECK (proposed_content IS NULL OR length(trim(proposed_content)) > 0),
+    proposed_confidence REAL CHECK (
+        proposed_confidence IS NULL
+        OR (proposed_confidence >= 0.0 AND proposed_confidence <= 1.0)
+    ),
+    proposed_trust_class TEXT CHECK (
+        proposed_trust_class IS NULL OR proposed_trust_class IN (
+            'human_explicit', 'peer_human_attested', 'agent_validated',
+            'agent_assertion', 'cass_evidence', 'legacy_import'
+        )
+    ),
+    source_type TEXT NOT NULL CHECK (source_type IN (
+        'agent_inference', 'rule_engine', 'human_request', 'feedback_event',
+        'contradiction_detected', 'decay_trigger', 'counterfactual_replay'
+    )),
+    source_id TEXT CHECK (source_id IS NULL OR length(trim(source_id)) > 0),
+    reason TEXT NOT NULL CHECK (length(trim(reason)) > 0),
+    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'applied')),
+    created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+    reviewed_at TEXT CHECK (reviewed_at IS NULL OR length(trim(reviewed_at)) > 0),
+    reviewed_by TEXT CHECK (reviewed_by IS NULL OR length(trim(reviewed_by)) > 0),
+    applied_at TEXT CHECK (applied_at IS NULL OR length(trim(applied_at)) > 0),
+    ttl_expires_at TEXT CHECK (ttl_expires_at IS NULL OR length(trim(ttl_expires_at)) > 0),
+    review_state TEXT NOT NULL DEFAULT 'new' CHECK (review_state IN (
+        'new', 'needs_evidence', 'needs_scope', 'duplicate', 'snoozed',
+        'accepted', 'rejected', 'merged', 'superseded', 'expired', 'applied'
+    )),
+    snoozed_until TEXT CHECK (snoozed_until IS NULL OR length(trim(snoozed_until)) > 0),
+    merged_into_candidate_id TEXT CHECK (merged_into_candidate_id IS NULL OR (
+        merged_into_candidate_id GLOB 'curate_*' AND length(merged_into_candidate_id) = 33
+    )),
+    state_entered_at TEXT CHECK (state_entered_at IS NULL OR length(trim(state_entered_at)) > 0),
+    last_action_at TEXT CHECK (last_action_at IS NULL OR length(trim(last_action_at)) > 0),
+    ttl_policy_id TEXT CHECK (ttl_policy_id IS NULL OR length(trim(ttl_policy_id)) > 0),
+    derivation_source_refs_json TEXT CHECK (
+        derivation_source_refs_json IS NULL
+        OR (length(trim(derivation_source_refs_json)) > 0 AND json_valid(derivation_source_refs_json))
+    ),
+    derivation_metadata_json TEXT CHECK (
+        derivation_metadata_json IS NULL
+        OR (length(trim(derivation_metadata_json)) > 0 AND json_valid(derivation_metadata_json))
+    ),
+    CHECK (
+        (candidate_type = 'create_derived_memory'
+            AND target_memory_id IS NULL
+            AND derivation_source_refs_json IS NOT NULL
+            AND derivation_metadata_json IS NOT NULL)
+        OR
+        (candidate_type != 'create_derived_memory'
+            AND target_memory_id IS NOT NULL
+            AND derivation_source_refs_json IS NULL
+            AND derivation_metadata_json IS NULL)
+    )
+);
+
+INSERT INTO curation_candidates_v136_new (
+    id, workspace_id, candidate_type, target_memory_id, proposed_content,
+    proposed_confidence, proposed_trust_class, source_type, source_id, reason,
+    confidence, status, created_at, reviewed_at, reviewed_by, applied_at,
+    ttl_expires_at, review_state, snoozed_until, merged_into_candidate_id,
+    state_entered_at, last_action_at, ttl_policy_id,
+    derivation_source_refs_json, derivation_metadata_json
+)
+SELECT
+    id, workspace_id, candidate_type, target_memory_id, proposed_content,
+    proposed_confidence, proposed_trust_class, source_type, source_id, reason,
+    confidence, status, created_at, reviewed_at, reviewed_by, applied_at,
+    ttl_expires_at, review_state, snoozed_until, merged_into_candidate_id,
+    state_entered_at, last_action_at, ttl_policy_id,
+    derivation_source_refs_json, derivation_metadata_json
+FROM curation_candidates
+ORDER BY rowid;
+
+DROP TABLE curation_candidates;
+ALTER TABLE curation_candidates_v136_new RENAME TO curation_candidates;
+
+CREATE INDEX idx_curation_candidates_v136_workspace ON curation_candidates(workspace_id);
+CREATE INDEX idx_curation_candidates_v136_target
+    ON curation_candidates(target_memory_id)
+    WHERE target_memory_id IS NOT NULL;
+CREATE INDEX idx_curation_candidates_v136_status ON curation_candidates(status);
+CREATE INDEX idx_curation_candidates_v136_type ON curation_candidates(candidate_type);
+CREATE INDEX idx_curation_candidates_v136_created ON curation_candidates(created_at);
+CREATE INDEX idx_curation_candidates_v136_ttl
+    ON curation_candidates(ttl_expires_at)
+    WHERE ttl_expires_at IS NOT NULL;
+CREATE INDEX idx_curation_candidates_v136_review_state ON curation_candidates(review_state);
+CREATE INDEX idx_curation_candidates_v136_snoozed_until
+    ON curation_candidates(snoozed_until)
+    WHERE snoozed_until IS NOT NULL;
+CREATE INDEX idx_curation_candidates_v136_merged_into
+    ON curation_candidates(merged_into_candidate_id)
+    WHERE merged_into_candidate_id IS NOT NULL;
+CREATE INDEX idx_curation_candidates_v136_state_entered
+    ON curation_candidates(state_entered_at)
+    WHERE state_entered_at IS NOT NULL;
+CREATE INDEX idx_curation_candidates_v136_last_action
+    ON curation_candidates(last_action_at)
+    WHERE last_action_at IS NOT NULL;
+CREATE INDEX idx_curation_candidates_v136_ttl_policy
+    ON curation_candidates(ttl_policy_id)
+    WHERE ttl_policy_id IS NOT NULL;
+
+CREATE TRIGGER trg_workspace_generations_curation_candidates_insert
+AFTER INSERT ON curation_candidates
+BEGIN
+    INSERT OR IGNORE INTO workspace_generations (workspace_id, generation, updated_at)
+    VALUES (NEW.workspace_id, 0, NEW.created_at);
+
+    UPDATE workspace_generations
+       SET generation = generation + 1,
+           updated_at = NEW.created_at
+     WHERE workspace_id = NEW.workspace_id;
+END;
+
+CREATE TRIGGER trg_workspace_generations_curation_candidates_update
+AFTER UPDATE ON curation_candidates
+BEGIN
+    INSERT OR IGNORE INTO workspace_generations (workspace_id, generation, updated_at)
+    VALUES (NEW.workspace_id, 0, COALESCE(NEW.last_action_at, NEW.reviewed_at, NEW.applied_at, NEW.created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')));
+
+    UPDATE workspace_generations
+       SET generation = generation + 1,
+           updated_at = COALESCE(NEW.last_action_at, NEW.reviewed_at, NEW.applied_at, NEW.created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     WHERE workspace_id = NEW.workspace_id;
+
+    UPDATE workspace_generations
+       SET generation = generation + 1,
+           updated_at = COALESCE(NEW.last_action_at, NEW.reviewed_at, NEW.applied_at, NEW.created_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+     WHERE workspace_id = OLD.workspace_id
+       AND OLD.workspace_id <> NEW.workspace_id;
+END;
+
+CREATE TRIGGER trg_workspace_generations_curation_candidates_delete
+AFTER DELETE ON curation_candidates
+BEGIN
+    UPDATE workspace_generations
+       SET generation = generation + 1,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE workspace_id = OLD.workspace_id;
+END;
+"#,
+    "blake3:v136_revalidate_candidate_type_2026_12_05",
+);
+
 /// All migrations in version order.
 pub const MIGRATIONS: &[Migration] = &[
     V001_INIT_SCHEMA,
@@ -12444,6 +12610,7 @@ pub const MIGRATIONS: &[Migration] = &[
     V133_MEMORY_CODE_ANCHOR_SOURCES,
     V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE,
     V135_RECORDER_LINKS,
+    V136_REVALIDATE_CANDIDATE_TYPE,
 ];
 
 fn compiled_migration(version: u32) -> Option<&'static Migration> {
@@ -12500,6 +12667,7 @@ fn migration_requires_foreign_key_relaxation(migration: &Migration) -> bool {
         V103_SUGGEST_LINK_CANDIDATE_TYPES.version(),
         V121_EVIDENCE_FEEDBACK_TARGETS.version(),
         V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE.version(),
+        V136_REVALIDATE_CANDIDATE_TYPE.version(),
     ]
     .contains(&migration.version())
 }
@@ -12562,7 +12730,8 @@ impl DbConnection {
                 || migration.version == V096_MEMORY_SENTINEL_POLARITY.version
                 || migration.version == V121_EVIDENCE_FEEDBACK_TARGETS.version
                 || migration.version == V132_PACK_RULE_FAILURE_SECTIONS.version
-                || migration.version == V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE.version;
+                || migration.version == V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE.version
+                || migration.version == V136_REVALIDATE_CANDIDATE_TYPE.version;
             let outcome =
                 if rebuilds_existing_table && matches!(&self.location, DatabaseLocation::File(_)) {
                     self.apply_file_schema_rebuild_migration(migration, &now)?
@@ -49964,6 +50133,137 @@ mod tests {
                 format!("V134 leaves no retired {retired} table"),
             )?;
         }
+        connection.close()?;
+        Ok(())
+    }
+
+    #[test]
+    fn v136_revalidate_candidate_type_rebuild_preserves_rows_indexes_and_triggers() -> TestResult {
+        let connection = DbConnection::open_memory()?;
+        seed_migrations_through(&connection, 135)?;
+        setup_workspace(&connection)?;
+
+        let workspace_id = "wsp_01234567890123456789012345";
+        let memory_id = crate::models::MemoryId::from_uuid(uuid::Uuid::nil()).to_string();
+        let mut memory_input = test_memory_input(
+            workspace_id,
+            "V136 preserves curation candidates while admitting revalidate.",
+        );
+        memory_input.valid_from = Some("2026-12-05T00:00:00Z".to_owned());
+        connection.insert_memory(&memory_id, &memory_input)?;
+
+        let existing_id = "curate_01234567890123456789012345";
+        connection.insert_curation_candidate(
+            existing_id,
+            &CreateCurationCandidateInput {
+                workspace_id: workspace_id.to_owned(),
+                candidate_type: "promote".to_owned(),
+                target_memory_id: Some(memory_id.clone()),
+                proposed_content: None,
+                proposed_confidence: Some(0.9),
+                proposed_trust_class: None,
+                source_type: "human_request".to_owned(),
+                source_id: Some("test://v136-existing".to_owned()),
+                reason: "Existing pre-V136 promote candidate".to_owned(),
+                confidence: 0.9,
+                status: Some("pending".to_owned()),
+                created_at: Some("2026-12-05T00:00:01Z".to_owned()),
+                ttl_expires_at: None,
+                derivation_source_refs_json: None,
+                derivation_metadata_json: None,
+            },
+        )?;
+
+        let revalidate_id = "curate_01234567890123456789012346";
+        let revalidate_input = CreateCurationCandidateInput {
+            workspace_id: workspace_id.to_owned(),
+            candidate_type: "revalidate".to_owned(),
+            target_memory_id: Some(memory_id.clone()),
+            proposed_content: None,
+            proposed_confidence: None,
+            proposed_trust_class: None,
+            source_type: "rule_engine".to_owned(),
+            source_id: Some("freshness_sweep:abc123".to_owned()),
+            reason: "Code anchor freshness degraded to stale; inspect and revalidate.".to_owned(),
+            confidence: 0.85,
+            status: Some("pending".to_owned()),
+            created_at: Some("2026-12-05T00:00:02Z".to_owned()),
+            ttl_expires_at: None,
+            derivation_source_refs_json: None,
+            derivation_metadata_json: None,
+        };
+        ensure(
+            connection
+                .insert_curation_candidate(revalidate_id, &revalidate_input)
+                .is_err(),
+            "the V103 candidate_type CHECK refuses revalidate before V136",
+        )?;
+
+        let migration_result = connection.migrate()?;
+        let expected_applied: Vec<u32> = super::MIGRATIONS
+            .iter()
+            .map(super::Migration::version)
+            .filter(|version| *version > 135)
+            .collect();
+        ensure(
+            migration_result.applied() == expected_applied.as_slice()
+                && expected_applied.first() == Some(&136),
+            "production migrate routing applies V136 and every later migration",
+        )?;
+
+        let existing = connection
+            .get_curation_candidate(workspace_id, existing_id)?
+            .ok_or_else(|| "existing pre-V136 candidate disappeared across rebuild".to_owned())?;
+        ensure_equal(
+            &existing.candidate_type,
+            &"promote".to_owned(),
+            "existing candidate preserved across V136 rebuild",
+        )?;
+
+        let gen_before = connection
+            .get_workspace_generation(workspace_id)?
+            .ok_or_else(|| "workspace generation missing before V136 insert".to_owned())?;
+        connection.insert_curation_candidate(revalidate_id, &revalidate_input)?;
+        let gen_after = connection
+            .get_workspace_generation(workspace_id)?
+            .ok_or_else(|| "workspace generation missing after V136 insert".to_owned())?;
+        ensure_equal(
+            &gen_after,
+            &(gen_before + 1),
+            "V136 insert trigger advances workspace generation",
+        )?;
+
+        let stored = connection
+            .get_curation_candidate(workspace_id, revalidate_id)?
+            .ok_or_else(|| "revalidate candidate missing after V136 insert".to_owned())?;
+        ensure_equal(
+            &stored.candidate_type,
+            &"revalidate".to_owned(),
+            "revalidate candidate stored and decoded after V136",
+        )?;
+
+        let indexes = connection.query(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_curation_candidates_v136_%' ORDER BY name",
+            &[],
+        )?;
+        ensure_equal(
+            &indexes.len(),
+            &12,
+            "all twelve curation_candidates indexes are rebuilt by V136",
+        )?;
+        let triggers = connection.query(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'trg_workspace_generations_curation_candidates_%' ORDER BY name",
+            &[],
+        )?;
+        ensure_equal(
+            &triggers.len(),
+            &3,
+            "all three workspace-generation triggers are restored by V136",
+        )?;
+        ensure(
+            !table_exists(&connection, "curation_candidates_v136_new")?,
+            "V136 leaves no temporary curation_candidates_v136_new table",
+        )?;
         connection.close()?;
         Ok(())
     }
