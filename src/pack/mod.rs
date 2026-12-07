@@ -3670,8 +3670,12 @@ fn why_not_filters(
             code: omission.reason.as_str().to_string(),
             passed: false,
             detail: if omission.reason == PackOmissionReason::BelowRelevanceFloor {
+                // Coverage fill also rejects at the candidate filter when a
+                // candidate is below the default floor. Only an omission the
+                // default floor would have admitted can be the elbow's.
                 if options.relevance_floor.is_none()
                     && omission.rejected_at == PackRejectionStage::CandidateFilter
+                    && omission.relevance.into_inner() >= options.effective_relevance_floor()
                 {
                     format!(
                         "target relevance {:.4} was excluded by the uncalibrated query-relative elbow fallback; see context_filtered_results for the per-source cutoff",
