@@ -5425,7 +5425,7 @@ mod tests {
         path: &str,
         captured_commit: Option<&str>,
     ) -> Result<StoredMemory, String> {
-        let memory_id = crate::testing::mem(memory_id);
+        let memory_id = crate::models::public_memory_id(memory_id);
         let mut input = recent_pack_test_memory_input(
             workspace_id,
             "Durable guidance whose body contains no code locator.",
