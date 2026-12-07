@@ -18444,8 +18444,10 @@ mod tests {
 
         let banner = response.data.advisory_banner();
         ensure_equal(&banner.degradation_count, &1, "retrieval signals only")?;
+        // The renderer writes the banner's own summary as authored, inline
+        // code included; only caller-supplied note messages are escaped.
         ensure(
-            markdown.contains(&escape_markdown_text(&banner.summary)),
+            markdown.contains(&banner.summary),
             format!(
                 "markdown and JSON disagree: {} vs {markdown}",
                 banner.summary
