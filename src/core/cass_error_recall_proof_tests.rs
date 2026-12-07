@@ -616,8 +616,10 @@ fn a_compile_only_success_cannot_resolve_a_runtime_test_failure() {
         &session,
         2,
         "a",
+        // Complete libtest output: since e9a3e7f6e only a whole run can
+        // establish the failed identity and certify its later pass.
         json!({
-            "output":"test round_trip ... FAILED\ntest result: FAILED. 0 passed; 1 failed",
+            "output":"running 1 test\ntest round_trip ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
             "metadata":{"exit_code":101}
         }),
     );
@@ -640,7 +642,7 @@ fn a_compile_only_success_cannot_resolve_a_runtime_test_failure() {
         7,
         "c",
         json!({
-            "output":"test round_trip ... ok\ntest result: ok. 1 passed; 0 failed",
+            "output":"running 1 test\ntest round_trip ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
             "metadata":{"exit_code":0}
         }),
     );
