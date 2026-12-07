@@ -6447,7 +6447,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn daemon_socket_check_is_ok_when_socket_accepts_connection() -> TestResult {
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let temp = crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
         let socket_path = temp.path().join("daemon.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket_path).map_err(|error| {
             format!(

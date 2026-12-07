@@ -13135,7 +13135,7 @@ mod tests {
     fn client_connection_full_backlog_is_bounded() {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
 
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = private_tempdir();
         let socket_path = temp.path().join("backlog.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind backlog fixture");
         rustix::net::listen(&listener, 1).expect("set small real socket backlog");
@@ -13212,7 +13212,7 @@ mod tests {
         use std::io::Write;
 
         for trickle_prefix in [false, true] {
-            let temp = tempfile::tempdir().expect("tempdir");
+            let temp = private_tempdir();
             let socket_path = temp.path().join("trickle.sock");
             let listener = UnixListener::bind(&socket_path).expect("bind trickle fixture");
             let request = DaemonRequest::new(
@@ -13323,7 +13323,7 @@ mod tests {
         request: &DaemonRequest,
         response: DaemonResponse,
     ) -> Result<DaemonResponse, ClientError> {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = private_tempdir();
         let socket_path = temp.path().join("ee-daemon-client-test.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind one-shot daemon socket");
         let worker = thread::spawn(move || {
@@ -19751,7 +19751,7 @@ mod tests {
 
     #[test]
     fn guarded_socket_unlink_removes_owned_socket_and_tolerates_absent_path() {
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = private_tempdir();
         let socket_path = temp.path().join("owned.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind test socket");
         let identity = socket_fixture_identity(&socket_path);
@@ -20453,7 +20453,7 @@ mod tests {
             return;
         }
 
-        let temp = tempfile::tempdir().expect("tempdir");
+        let temp = private_tempdir();
         let socket_path = temp.path().join("foreign-owned.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind fixture socket");
         drop(listener);

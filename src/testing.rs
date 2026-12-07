@@ -861,6 +861,31 @@ pub fn ensure_none<T: std::fmt::Debug>(option: &Option<T>, context: &str) -> Tes
 }
 
 // ============================================================================
+// Unix socket fixtures
+// ============================================================================
+
+/// A fresh temporary directory under the canonical system temp root, for
+/// fixtures that bind a Unix socket.
+///
+/// A socket path must fit `sockaddr_un.sun_path` (108 bytes on Linux, 104 on
+/// macOS, both counting the NUL). `tempfile::tempdir()` lives under `TMPDIR`,
+/// and on remote build workers that is a per-checkout directory whose length
+/// depends on the name of the synced checkout, so a socket bound inside it can
+/// fail with "path must be shorter than SUN_LEN" before the test reaches its
+/// subject. `/tmp` is short on every Unix host. The directory is owner-only
+/// (tempfile's default) and is removed when the guard drops.
+///
+/// # Errors
+///
+/// Returns the I/O error if `/tmp` cannot be resolved or the directory cannot
+/// be created.
+#[cfg(unix)]
+pub fn short_socket_tempdir() -> std::io::Result<tempfile::TempDir> {
+    let root = std::fs::canonicalize("/tmp")?;
+    tempfile::Builder::new().prefix("ee-s-").tempdir_in(root)
+}
+
+// ============================================================================
 // Test Builders (EE-TST-002)
 // ============================================================================
 

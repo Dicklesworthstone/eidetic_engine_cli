@@ -78055,7 +78055,7 @@ mod tests {
     fn daemon_stop_refuses_stale_socket_without_listener() -> TestResult {
         use std::os::unix::net::UnixListener;
 
-        let temp_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let temp_dir = crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
         let socket_path = temp_dir.path().join("stale-daemon.sock");
         let listener = UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
         drop(listener);
@@ -100936,7 +100936,8 @@ mod tests {
                 (true, true, crate::search::SpeedMode::Instant),
                 (true, true, crate::search::SpeedMode::Default),
             ] {
-                let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+                let temp =
+                    crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
                 let socket_path = temp.path().join("global-exclusion.sock");
                 let listener =
                     UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
@@ -101124,7 +101125,8 @@ mod tests {
                     false,
                 ),
             ] {
-                let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+                let temp =
+                    crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
                 let socket_path = temp.path().join("warming-daemon.sock");
                 let listener =
                     UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
@@ -101236,7 +101238,7 @@ mod tests {
             // Legacy daemon compatibility: older daemon rejects `failIfWarming` with
             // `daemon_search_params_invalid`; client falls back to `ee.daemon.capabilities`
             // and reports `DaemonWarming` when `/warm/posture == "warming"`.
-            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let temp = crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
             let socket_path = temp.path().join("legacy-warming-daemon.sock");
             let listener = UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
             listener
@@ -101378,7 +101380,7 @@ mod tests {
                 .map_err(|error| error.to_string())
         }
 
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let temp = crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
         let socket_path = temp.path().join("slow-daemon.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket_path)
             .map_err(|error| error.to_string())?;
@@ -104791,7 +104793,8 @@ demos:
     fn remember_daemon_negotiates_retry_contract_and_workspace_before_writing() -> TestResult {
         use crate::daemon::protocol::DaemonResponse;
         for refusal in ["workspace", "idempotency", "typed_fields"] {
-            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let directory =
+                crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
             let workspace = directory
                 .path()
                 .canonicalize()
@@ -104861,7 +104864,8 @@ demos:
         use crate::daemon::server::{METHOD_CAPABILITIES, METHOD_WRITE};
         use crate::db::{CreateWorkspaceInput, DbConnection};
 
-        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let directory =
+            crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
         let workspace = directory
             .path()
             .canonicalize()
