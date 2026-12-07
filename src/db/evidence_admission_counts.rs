@@ -896,6 +896,16 @@ mod tests {
              ORDER BY workspace_id",
             &params,
         )?;
+        // Row Debug includes per-query column metadata with a HashMap in
+        // random order; compare ordered (column, value) pairs instead.
+        let buckets = buckets
+            .iter()
+            .map(|row| row.iter().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let state = state
+            .iter()
+            .map(|row| row.iter().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
         Ok(format!("{buckets:?}\n{state:?}"))
     }
 
