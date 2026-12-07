@@ -27,19 +27,19 @@
 #   --offline          Skip network preflight checks (use with --artifact-url)
 #   --no-gum           Disable gum formatting even if available
 #   --no-configure     Skip agent integration instructions (still installs binary)
-#   --no-verify        Skip checksum + Sigstore verification (NOT recommended)
+#   --allow-unverified Permit checksum-only install ONLY when the verifier is absent
 #   --require-provenance
-#                       Require SLSA provenance JSON + Sigstore verification
+#                       Require signed SLSA provenance bound to the artifact
 #   --force            Force reinstall even when same version is already present
 #
 # Environment variables (legacy names honored for back-compat):
 #   EE_VERSION         specific version to install (== --version)
 #   EE_INSTALL_DIR     installation directory (== --dest)
-#   EE_SKIP_VERIFY     set to 1 to skip verification (== --no-verify)
+#   EE_SKIP_VERIFY     retired: checksums can no longer be disabled
 #   EE_REQUIRE_PROVENANCE
 #                      set to 1 to require provenance verification
 #   EE_INSTALL_REQUIRE_KEYLESS
-#                      set to 1 to refuse pinned-key fallback verification
+#                      set to 1 for the historical v0.13.0 Sigstore policy only
 #   EE_INSTALL_SEMANTIC_SMOKE
 #                      warn|require: prove Model2Vec + native reranker first use
 #   EE_INSTALL_RERANK_MODEL_URL
@@ -59,15 +59,6 @@ shopt -s lastpipe 2>/dev/null || true
 # Defaults & CLI state
 # ───────────────────────────────────────────────────────────────────────────
 
-# Last resort when the GitHub release API is unusable (degraded, or an
-# unauthenticated rate limit -- measured 2026-08-17: the releases endpoint
-# returned an EMPTY ARRAY to an unauthenticated Windows host while an
-# authenticated query from another machine listed six releases). Pinned to
-# the newest release verified to publish a complete asset matrix, matching
-# install.ps1's $Script:LastKnownGoodTag so the two installers cannot diverge
-# in what they consider known-good.
-EE_LAST_KNOWN_GOOD_TAG="v0.13.0"
-
 OWNER="${OWNER:-Dicklesworthstone}"
 REPO="${REPO:-eidetic_engine_cli}"
 BINARY="ee"
@@ -80,94 +71,25 @@ ARTIFACT_URL="${ARTIFACT_URL:-}"
 CHECKSUM="${CHECKSUM:-}"
 CHECKSUM_URL="${CHECKSUM_URL:-}"
 
-# Sigstore trust anchors are part of the installer security boundary. Do not
-# honor environment overrides here; curl-pipe-bash callers can set env inline.
-#
-# Parallel arrays of (identity_regexp, oidc_issuer) trust pairs. Verification
-# accepts an artifact if ANY pair matches. The first entry is the canonical
-# CI-built identity (release.yml on GitHub Actions); subsequent entries are
-# explicitly enumerated manual-release fallbacks for releases cut while
-# release.yml is throttled, broken, or otherwise unavailable. Manual-release
-# anchors MUST be pinned to a specific maintainer's verified identity + the
-# exact OIDC issuer that maintainer used at signing time; do not relax these
-# to wildcards.
-CERT_IDENTITY_REGEXPS=(
-  "^https://github\.com/${OWNER}/${REPO}/\.github/workflows/release\.yml@refs/tags/v[0-9].*$"
-  '^jeff141421@gmail\.com$'
-)
-CERT_OIDC_ISSUERS=(
-  "https://token.actions.githubusercontent.com"
-  "https://github.com/login/oauth"
-)
-# First entry is also exposed under the legacy single-value names so the
-# informational logs and any downstream consumer that still reads them
-# continue to surface the canonical CI identity.
-CERT_IDENTITY_REGEXP="${CERT_IDENTITY_REGEXPS[0]}"
-CERT_OIDC_ISSUER="${CERT_OIDC_ISSUERS[0]}"
+# Release trust roots are part of the installer security boundary. Do not
+# honor environment overrides here. Pin the complete epoch2 Ed25519 key.
+EE_RELEASE_MINISIGN_PUBLIC_KEY='RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70'
 
-# Long-lived maintainer-controlled signing key for fully-automated manual
-# releases. Embedded here so install.sh is self-contained — no extra
-# network round-trip to fetch the public key, and rotation requires
-# re-rolling install.sh (which lives in the same Release as the signed
-# binaries, so a compromised release cannot silently pin a hostile key).
-#
-# Key generation (one-time, on a maintainer host):
-#   COSIGN_PASSWORD="" cosign generate-key-pair --output-key-prefix=cosign-ee
-#   cp cosign-ee.key ~/.config/ee-signing/cosign-ee.key   # private, 0600
-#   # cosign-ee.pub contents → embedded below + committed to signing/cosign.pub
-#
-# Signing (automated, per release):
-#   COSIGN_PASSWORD="" cosign sign-blob --yes \
-#     --tlog-upload=true \
-#     --key ~/.config/ee-signing/cosign-ee.key \
-#     --bundle <file>.sigstore.json <file>
-EE_RELEASE_SIGNING_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
-MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE35liCkNgYT2g39ERvnWWRuu4zFVJ
-h3VXjvm63PcMNKFcvqq39g3UIGwQMLdNPwkiPHM4lqE2vrQOoAHcRIXf4Q==
------END PUBLIC KEY-----'
+# The only retained Sigstore policy is the identity used by v0.13.0.
+# It cannot authorize another release, a maintainer OAuth identity, or a key.
+HISTORICAL_SIGSTORE_VERSION='v0.13.0'
+HISTORICAL_CERT_IDENTITY='https://github.com/Dicklesworthstone/eidetic_engine_cli/.github/workflows/release.yml@refs/tags/v0.13.0'
+HISTORICAL_CERT_OIDC_ISSUER='https://token.actions.githubusercontent.com'
 
-# Try every supported verification path against $bundle + $payload. Returns
-# 0 on the first success, 1 if no path matched. Order matters: keyless
-# identity-bound certificates first (CI builds and historical device-flow
-# maintainer releases), then the pinned long-lived key as a visible fallback
-# for manual maintainer-cut releases. Stderr is suppressed per attempt so a
-# release signed by one path does not surface the other paths' "no matching
-# certificate" message as a user-facing error. Caller is responsible for the
-# final user-facing failure message.
 verify_blob_against_anchors() {
   local bundle="$1" payload="$2"
-
-  # Path 1..N: keyless identity-bound certs (CI builds + device-flow).
-  local i
-  for i in "${!CERT_IDENTITY_REGEXPS[@]}"; do
-    if cosign verify-blob \
-          --bundle "$bundle" \
-          --insecure-ignore-tlog=false \
-          --certificate-identity-regexp "${CERT_IDENTITY_REGEXPS[$i]}" \
-          --certificate-oidc-issuer "${CERT_OIDC_ISSUERS[$i]}" \
-          "$payload" >/dev/null 2>&1; then
-      return 0
-    fi
-  done
-
-  if [ "$REQUIRE_KEYLESS" = "1" ]; then
-    return 1
-  fi
-
-  # Fallback path: pinned long-lived key for manual maintainer-cut releases.
-  local pubkey_file
-  pubkey_file="$TMP/ee-release-signing-key.pub"
-  printf '%s\n' "$EE_RELEASE_SIGNING_PUBLIC_KEY" > "$pubkey_file"
-  if cosign verify-blob \
-        --bundle "$bundle" \
-        --insecure-ignore-tlog=false \
-        --key "$pubkey_file" \
-        "$payload" >/dev/null 2>&1; then
-    info "Sigstore verified via pinned-key fallback for $(basename "$payload")"
-    return 0
-  fi
-
-  return 1
+  [ "$VERSION" = "$HISTORICAL_SIGSTORE_VERSION" ] || return 1
+  cosign verify-blob \
+    --bundle "$bundle" \
+    --insecure-ignore-tlog=false \
+    --certificate-identity "$HISTORICAL_CERT_IDENTITY" \
+    --certificate-oidc-issuer "$HISTORICAL_CERT_OIDC_ISSUER" \
+    "$payload" >/dev/null
 }
 
 EASY=0
@@ -177,6 +99,7 @@ FROM_SOURCE=0
 NO_GUM=0
 NO_CONFIGURE=0
 NO_CHECKSUM="${EE_SKIP_VERIFY:-0}"
+ALLOW_UNVERIFIED=0
 REQUIRE_PROVENANCE="${EE_REQUIRE_PROVENANCE:-0}"
 REQUIRE_KEYLESS="${EE_INSTALL_REQUIRE_KEYLESS:-0}"
 FORCE_INSTALL=0
@@ -506,7 +429,7 @@ usage() {
 Usage: install.sh [--version vX.Y.Z] [--dest DIR] [--system] [--easy-mode] [--verify] \\
                   [--artifact-url URL] [--checksum HEX] [--checksum-url URL] \\
                   [--from-source] [--quiet] [--offline] [--no-gum] [--no-configure] \\
-                  [--no-verify] [--require-provenance] [--force]
+                  [--allow-unverified] [--require-provenance] [--force]
 
 Options:
   --version vX.Y.Z   Install specific version (default: latest GitHub release)
@@ -514,7 +437,7 @@ Options:
   --system           Install to /usr/local/bin (requires write permission)
   --easy-mode        Persist PATH in zsh/bash startup files, creating the active one if absent
   --verify           Run \`ee --version\` and \`ee doctor --json\` after install
-  --artifact-url URL Override the tarball download URL
+  --artifact-url URL Override the tarball URL (requires --version)
   --checksum HEX     Use this SHA256 instead of fetching <url>.sha256
   --checksum-url URL Fetch SHA256 from this URL instead of <url>.sha256
   --from-source      Build from source via git+cargo instead of downloading
@@ -522,19 +445,19 @@ Options:
   --offline          Skip network preflight checks
   --no-gum           Disable gum formatting even if available
   --no-configure     Skip agent integration instructions (still installs binary)
-  --no-verify        Skip SHA256 + Sigstore verification (NOT recommended)
+  --allow-unverified Permit checksum-only install ONLY when the verifier is absent
   --require-provenance
-                      Require SLSA provenance JSON + Sigstore verification
+                      Require signed SLSA provenance bound to the artifact
   --force            Reinstall even when the same version is already present
 
 Environment variables:
   EE_VERSION         == --version
   EE_INSTALL_DIR     == --dest
-  EE_SKIP_VERIFY=1   == --no-verify
+  EE_SKIP_VERIFY=1   retired: checksums can no longer be disabled
   EE_REQUIRE_PROVENANCE=1
                      == --require-provenance
   EE_INSTALL_REQUIRE_KEYLESS=1
-                     refuse pinned-key fallback; require a keyless Sigstore identity match
+                     require historical v0.13.0 Sigstore verification (only that tag)
   EE_INSTALL_SEMANTIC_SMOKE=warn|require
                      run the Model2Vec + native-reranker first-use smoke; require fails closed
   EE_INSTALL_RERANK_MODEL_URL=URL
@@ -569,6 +492,7 @@ while [ $# -gt 0 ]; do
     --no-gum) NO_GUM=1; shift;;
     --no-configure) NO_CONFIGURE=1; shift;;
     --no-verify) NO_CHECKSUM=1; shift;;
+    --allow-unverified) ALLOW_UNVERIFIED=1; shift;;
     --require-provenance) REQUIRE_PROVENANCE=1; shift;;
     --force) FORCE_INSTALL=1; shift;;
     -h|--help) usage; exit 0;;
@@ -596,13 +520,24 @@ case "$REQUIRE_KEYLESS" in
   *) err "EE_INSTALL_REQUIRE_KEYLESS must be 0 or 1"; exit 2;;
 esac
 
-if [ "$REQUIRE_PROVENANCE" = "1" ] && [ "$NO_CHECKSUM" = "1" ]; then
-  err "--require-provenance cannot be combined with --no-verify / EE_SKIP_VERIFY=1"
+case "$NO_CHECKSUM" in
+  0|1) ;;
+  *) err "EE_SKIP_VERIFY must be 0 or 1"; exit 2;;
+esac
+
+if [ "$NO_CHECKSUM" = "1" ]; then
+  err "--no-verify / EE_SKIP_VERIFY=1 is retired. SHA256 verification is required."
+  err "Use --allow-unverified only when the selected signature verifier is unavailable."
   exit 2
 fi
 
-if [ "$REQUIRE_KEYLESS" = "1" ] && [ "$NO_CHECKSUM" = "1" ]; then
-  err "EE_INSTALL_REQUIRE_KEYLESS=1 cannot be combined with --no-verify / EE_SKIP_VERIFY=1"
+if [ "$ALLOW_UNVERIFIED" = "1" ] && { [ "$REQUIRE_PROVENANCE" = "1" ] || [ "$REQUIRE_KEYLESS" = "1" ]; }; then
+  err "--allow-unverified cannot be combined with --require-provenance or EE_INSTALL_REQUIRE_KEYLESS=1"
+  exit 2
+fi
+
+if [ -n "$ARTIFACT_URL" ] && [ -z "$VERSION" ]; then
+  err "--artifact-url requires --version (or EE_VERSION) to bind the signature to a release."
   exit 2
 fi
 
@@ -766,7 +701,7 @@ detect_platform() {
   case "$ARCH" in
     x86_64|amd64) ARCH="x86_64" ;;
     arm64|aarch64) ARCH="aarch64" ;;
-    *) warn "Unknown arch $ARCH; will fall back to source build if no prebuilt artifact matches" ;;
+    *) warn "Unknown arch $ARCH; use --from-source if no prebuilt artifact matches" ;;
   esac
 
   # WSL gets reported as linux but document the caveat.
@@ -793,8 +728,8 @@ detect_platform() {
   esac
 
   if [ -z "$TARGET" ] && [ "$FROM_SOURCE" -eq 0 ] && [ -z "$ARTIFACT_URL" ]; then
-    warn "No prebuilt artifact for ${OS}/${ARCH}; will build from source"
-    FROM_SOURCE=1
+    err "No prebuilt artifact for ${OS}/${ARCH}. Select --from-source explicitly to build locally."
+    return 1
   fi
 
   info "Platform: ${OS}/${ARCH}${TARGET:+ → $TARGET}"
@@ -932,20 +867,15 @@ EOF
   fi
 
   if [ -z "$tag" ]; then
-    # Last resort: the GitHub release API is unusable (degraded, or an
-    # unauthenticated rate limit -- measured 2026-08-17: the releases
-    # endpoint returned an EMPTY ARRAY to an unauthenticated Windows host
-    # while an authenticated query from another machine listed six
-    # releases). An installer that can only work when api.github.com is
-    # healthy is not robust enough to bootstrap a fresh machine, so fall
-    # through to a pinned tag known to carry a full asset matrix rather
-    # than refusing outright.
-    warn "GitHub release API returned nothing usable."
-    warn "Falling back to pinned last-known-good tag ${EE_LAST_KNOWN_GOOD_TAG}."
-    warn "If that is older than you expect, re-run with --version vX.Y.Z once GitHub recovers."
-    tag="$EE_LAST_KNOWN_GOOD_TAG"
+    err "Could not resolve a release version from GitHub."
+    err "Retry later or select an explicit --version vX.Y.Z; no historical version will be selected automatically."
+    return 1
   fi
 
+  if [ "$tag" = "$HISTORICAL_SIGSTORE_VERSION" ]; then
+    err "Historical $HISTORICAL_SIGSTORE_VERSION must be selected explicitly with --version."
+    return 1
+  fi
   VERSION="$tag"
   info "Resolved latest version: $VERSION"
 }
@@ -965,8 +895,8 @@ set_artifact_url() {
     return 0
   fi
   if [ -z "$TARGET" ]; then
-    FROM_SOURCE=1
-    return 0
+    err "No prebuilt target selected. Use --from-source explicitly to build locally."
+    return 1
   fi
 
   TAR="ee-${TARGET}.tar.xz"
@@ -1257,7 +1187,7 @@ run_install_self_test() {
 }
 
 # ───────────────────────────────────────────────────────────────────────────
-# Checksum + Sigstore
+# Checksum + release signatures
 # ───────────────────────────────────────────────────────────────────────────
 
 file_sha256() {
@@ -1267,7 +1197,7 @@ file_sha256() {
   elif command -v shasum &>/dev/null; then
     shasum -a 256 "$file" | cut -d' ' -f1
   else
-    err "No SHA256 tool found. Install sha256sum or shasum, or set EE_SKIP_VERIFY=1 to bypass verification."
+    err "No SHA256 tool found. Install sha256sum or shasum; SHA256 verification is required."
     return 1
   fi
 }
@@ -1283,7 +1213,6 @@ verify_checksum() {
     err "Expected: $expected"
     err "Got:      $actual"
     err "The downloaded file may be corrupted or tampered with."
-    rm -f "$file"
     return 1
   fi
   ok "Checksum verified: ${actual:0:16}…"
@@ -1326,177 +1255,187 @@ fetch_or_classify_absence() {
   return 1
 }
 
-verify_sigstore_bundle() {
-  local file="$1" artifact_url="$2"
-
-  local bundle_url="${artifact_url}.sigstore.json"
-  local bundle_file
-  bundle_file="$TMP/$(basename "$bundle_url")"
-
-  # Sigstore is best-effort by default: when a release ships without a
-  # `.sigstore.json` bundle, we keep the install moving on the strength
-  # of the always-on sha256 + GitHub Release upload integrity check.
-  # Users who want strict cryptographic-trust enforcement opt in with
-  # `--require-provenance`, which separately requires a signed provenance
-  # bundle and refuses the install when either is missing or invalid.
-  #
-  # Manual maintainer-cut releases (cosign keyless device-flow) are
-  # operationally expensive and were previously the single hardest UX
-  # blocker on the curl|bash path; soft-skipping when a bundle is absent
-  # removes that blocker without weakening the security floor (sha256
-  # mismatch and bundle-present-but-invalid both still abort).
-  info "Fetching sigstore bundle"
-  info "Sigstore bundle: $bundle_url" >&2
-  if ! fetch_or_classify_absence "$bundle_url" "$bundle_file"; then
-    if [ "$REQUIRE_PROVENANCE" = "1" ] || [ "$REQUIRE_KEYLESS" = "1" ]; then
-      if [ "$EE_FETCH_CLASSIFICATION" = "absent" ]; then
-        err "Sigstore bundle does not exist at $bundle_url (HTTP 404)."
-        err "This release genuinely does not publish a signed bundle; strict verification cannot succeed against it."
-      else
-        err "Could not fetch the Sigstore bundle at $bundle_url (network failure, not a confirmed-absent 404)."
-        err "This may be transient rather than evidence the release lacks a signed bundle -- retry, or re-run without --require-provenance."
-      fi
-      err "Strict verification was requested; cannot continue without a signed bundle."
-      return 1
-    fi
-    if [ "$EE_FETCH_CLASSIFICATION" = "absent" ]; then
-      warn "Sigstore bundle not published at $bundle_url; skipping signature verification (sha256 already verified)."
-    else
-      warn "Could not fetch the Sigstore bundle at $bundle_url (network failure, not confirmed absent); skipping signature verification (sha256 already verified)."
-    fi
-    warn "Pass --require-provenance to fail the install when a signed bundle is missing."
-    return 0
-  fi
-
-  if ! command -v cosign &>/dev/null; then
-    if [ "$REQUIRE_KEYLESS" = "1" ]; then
-      err "cosign not found. EE_INSTALL_REQUIRE_KEYLESS=1 requires keyless Sigstore verification."
-      err "Install cosign (https://github.com/sigstore/cosign) or unset EE_INSTALL_REQUIRE_KEYLESS."
-      return 1
-    fi
-    warn "cosign not found; skipping Sigstore signature verification for $file (sha256 already verified)."
-    warn "Install cosign (https://github.com/sigstore/cosign) for cryptographic-trust verification."
-    return 0
-  fi
-
-  info "Sigstore identity regexp: $CERT_IDENTITY_REGEXP" >&2
-  info "Sigstore OIDC issuer: $CERT_OIDC_ISSUER" >&2
-  if ! verify_blob_against_anchors "$bundle_file" "$file"; then
-    err "Sigstore signature verification failed for $file"
-    err "A signed bundle was published for this release but did not verify against any trusted anchor:"
-    local i
-    for i in "${!CERT_IDENTITY_REGEXPS[@]}"; do
-      err "  - identity_regexp='${CERT_IDENTITY_REGEXPS[$i]}' issuer='${CERT_OIDC_ISSUERS[$i]}'"
-    done
-    if [ "$REQUIRE_KEYLESS" = "1" ]; then
-      err "Pinned-key fallback was disabled by EE_INSTALL_REQUIRE_KEYLESS=1."
-    fi
-    err "This is a security signal worth investigating; do not pass --no-verify to bypass."
+verify_minisign_signature() {
+  local file="$1" signature="$2" comment="" expected_comment=""
+  expected_comment="eidetic_engine_cli $VERSION ($(basename "$file"))"
+  # -Q prints the trusted comment only after both signatures verify. Never
+  # inspect the unauthenticated text in the .minisig file to select policy.
+  if ! comment=$(minisign -V -Q -m "$file" -P "$EE_RELEASE_MINISIGN_PUBLIC_KEY" -x "$signature"); then
+    err "Minisign signature verification failed for $file"
     return 1
   fi
-  ok "Sigstore signature verified"
+  if [ "$comment" != "$expected_comment" ]; then
+    err "Minisign signature does not bind the requested release and filename."
+    err "Expected signed comment: $expected_comment"
+    return 1
+  fi
+}
+
+verify_release_signature() {
+  local file="$1" artifact_url="$2" verifier="minisign" extension="minisig"
+  if [ -z "$VERSION" ]; then
+    err "A release version is required for signature verification."
+    return 1
+  fi
+  if [ "$REQUIRE_KEYLESS" = "1" ] && [ "$VERSION" != "$HISTORICAL_SIGSTORE_VERSION" ]; then
+    err "EE_INSTALL_REQUIRE_KEYLESS=1 is supported only for historical $HISTORICAL_SIGSTORE_VERSION."
+    return 1
+  fi
+  if [ "$VERSION" = "$HISTORICAL_SIGSTORE_VERSION" ]; then
+    verifier="cosign"
+    extension="sigstore.json"
+  fi
+
+  if ! command -v "$verifier" >/dev/null 2>&1; then
+    if [ "$ALLOW_UNVERIFIED" = "1" ] && [ "$REQUIRE_PROVENANCE" = "0" ] && [ "$REQUIRE_KEYLESS" = "0" ]; then
+      printf '%s\n' "WARNING: --allow-unverified: $verifier is unavailable; release signature authentication was SKIPPED for $file. SHA256 verification remains required." >&2
+      return 0
+    fi
+    err "$verifier is required to authenticate release $VERSION."
+    if [ "$verifier" = "minisign" ]; then
+      err "Install minisign (macOS: brew install minisign; Debian/Ubuntu: apt install minisign)."
+    else
+      err "Install cosign (https://github.com/sigstore/cosign) for historical v0.13.0 verification."
+    fi
+    err "For an explicitly unauthenticated install, --allow-unverified is available only when the selected verifier is absent."
+    return 1
+  fi
+
+  local signature_url="${artifact_url}.${extension}" signature_file=""
+  signature_file="$TMP/$(basename "$file").${extension}"
+  info "Fetching release signature: $signature_url" >&2
+  if ! fetch_or_classify_absence "$signature_url" "$signature_file"; then
+    if [ "$EE_FETCH_CLASSIFICATION" = "absent" ]; then
+      err "Release signature does not exist at $signature_url (HTTP 404)."
+    else
+      err "Could not fetch release signature at $signature_url (network failure, not a confirmed-absent 404)."
+    fi
+    err "Signature authentication is required; installation cannot continue."
+    return 1
+  fi
+
+  if [ "$verifier" = "cosign" ]; then
+    if ! verify_blob_against_anchors "$signature_file" "$file"; then
+      err "Historical v0.13.0 Sigstore signature verification failed for $file"
+      return 1
+    fi
+    ok "Historical v0.13.0 Sigstore signature verified"
+  else
+    verify_minisign_signature "$file" "$signature_file" || return 1
+    ok "Minisign epoch2 signature and release context verified"
+  fi
 }
 
 verify_provenance_bundle() {
   local file="$1" artifact_url="$2"
   [ "$REQUIRE_PROVENANCE" = "1" ] || return 0
 
-  if ! command -v cosign &>/dev/null; then
-    err "cosign not found. Cannot verify provenance signature."
-    err "Install cosign (https://github.com/sigstore/cosign) or re-run without --require-provenance."
-    return 1
-  fi
   if ! command -v python3 >/dev/null 2>&1; then
     err "python3 not found. Cannot validate SLSA provenance JSON."
-    err "Install python3 or re-run without --require-provenance."
+    err "Install python3 to satisfy --require-provenance."
     return 1
   fi
 
   local provenance_url="${artifact_url%.tar.xz}.provenance.json"
-  if [ "$provenance_url" = "$artifact_url" ]; then
-    provenance_url="${artifact_url}.provenance.json"
-  fi
-  local bundle_url="${provenance_url}.sigstore.json"
-
-  local provenance_file bundle_file artifact_sha artifact_name
+  local provenance_file artifact_sha artifact_name
   provenance_file="$TMP/$(basename "$provenance_url")"
-  bundle_file="$TMP/$(basename "$bundle_url")"
   artifact_name="$(basename "$file")"
 
-  info "Fetching SLSA provenance"
-  info "Provenance: $provenance_url" >&2
+  info "Fetching SLSA provenance: $provenance_url" >&2
   if ! fetch_or_classify_absence "$provenance_url" "$provenance_file"; then
     if [ "$EE_FETCH_CLASSIFICATION" = "absent" ]; then
       err "Provenance JSON does not exist at $provenance_url (HTTP 404)."
-      err "This release genuinely does not publish SLSA provenance for this platform."
+      err "This release does not publish SLSA provenance for this platform."
     else
       err "Could not fetch provenance JSON from $provenance_url (network failure, not a confirmed-absent 404)."
-      err "This may be transient rather than evidence the release lacks provenance -- retry, or re-run without --require-provenance."
-    fi
-    err "Cannot satisfy --require-provenance."
-    return 1
-  fi
-  if ! fetch_or_classify_absence "$bundle_url" "$bundle_file"; then
-    if [ "$EE_FETCH_CLASSIFICATION" = "absent" ]; then
-      err "Provenance Sigstore bundle does not exist at $bundle_url (HTTP 404)."
-      err "This release genuinely does not publish a signed provenance bundle for this platform."
-    else
-      err "Could not fetch the provenance Sigstore bundle at $bundle_url (network failure, not a confirmed-absent 404)."
-      err "This may be transient rather than evidence the release lacks a signed bundle -- retry, or re-run without --require-provenance."
     fi
     err "Cannot satisfy --require-provenance."
     return 1
   fi
 
-  if ! verify_blob_against_anchors "$bundle_file" "$provenance_file"; then
-    err "Provenance Sigstore verification failed for $provenance_file"
-    err "Trusted anchors tried:"
-    local i
-    for i in "${!CERT_IDENTITY_REGEXPS[@]}"; do
-      err "  - identity_regexp='${CERT_IDENTITY_REGEXPS[$i]}' issuer='${CERT_OIDC_ISSUERS[$i]}'"
-    done
-    if [ "$REQUIRE_KEYLESS" = "1" ]; then
-      err "Pinned-key fallback was disabled by EE_INSTALL_REQUIRE_KEYLESS=1."
-    fi
+  # Use the same release-scoped root and authenticated comment as the archive.
+  if ! verify_release_signature "$provenance_file" "$provenance_url"; then
+    err "Provenance signature verification failed"
     return 1
   fi
 
   artifact_sha=$(file_sha256 "$file") || return 1
-  if ! python3 - "$provenance_file" "$artifact_name" "$artifact_sha" <<'PY'
+  if ! python3 - "$provenance_file" "$artifact_name" "$artifact_sha" "$VERSION" <<'PY'
 import json
+import re
 import sys
 
-path, artifact_name, artifact_sha = sys.argv[1:4]
+path, artifact_name, artifact_sha, release_tag = sys.argv[1:5]
 with open(path, "r", encoding="utf-8") as handle:
     data = json.load(handle)
 
-if data.get("predicateType") != "https://slsa.dev/provenance/v1":
-    raise SystemExit("provenance predicateType is not SLSA v1")
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+def object_field(parent, key):
+    value = parent.get(key)
+    require(isinstance(value, dict), f"provenance {key} must be an object")
+    return value
+
+require(isinstance(data, dict), "provenance must be a JSON object")
+require(data.get("_type") == "https://in-toto.io/Statement/v1",
+        "provenance _type is not in-toto Statement v1")
+require(data.get("predicateType") == "https://slsa.dev/provenance/v1",
+        "provenance predicateType is not SLSA v1")
 
 subjects = data.get("subject")
-if not isinstance(subjects, list) or not subjects:
-    raise SystemExit("provenance subject is missing")
+require(isinstance(subjects, list) and len(subjects) == 1,
+        "provenance must have exactly one subject")
 subject = subjects[0]
-if subject.get("name") != artifact_name:
-    raise SystemExit(f"provenance subject {subject.get('name')!r} does not match {artifact_name!r}")
-if subject.get("digest", {}).get("sha256") != artifact_sha:
-    raise SystemExit("provenance subject sha256 does not match downloaded artifact")
+require(isinstance(subject, dict), "provenance subject must be an object")
+require(subject.get("name") == artifact_name, "provenance subject name does not match artifact")
+require(object_field(subject, "digest").get("sha256") == artifact_sha,
+        "provenance subject sha256 does not match downloaded artifact")
 
-dependencies = (
-    data.get("predicate", {})
-    .get("buildDefinition", {})
-    .get("resolvedDependencies", [])
-)
-if not any(dep.get("uri") == "file://Cargo.lock" and dep.get("digest", {}).get("blake3") for dep in dependencies):
-    raise SystemExit("provenance is missing Cargo.lock blake3 dependency")
-if not any(dep.get("digest", {}).get("gitCommit") for dep in dependencies):
-    raise SystemExit("provenance is missing source git commit dependency")
+predicate = object_field(data, "predicate")
+definition = object_field(predicate, "buildDefinition")
+external = object_field(definition, "externalParameters")
+require(external.get("releaseTag") == release_tag, "provenance releaseTag does not match selected release")
+target = re.fullmatch(r"ee-([A-Za-z0-9_-]+)\.tar\.xz", artifact_name)
+require(target is not None, "provenance requires a canonical ee-<target>.tar.xz artifact name")
+require(external.get("target") == target.group(1), "provenance target does not match artifact")
+require(isinstance(definition.get("buildType"), str) and definition["buildType"].strip(),
+        "provenance buildType is missing")
+
+dependencies = definition.get("resolvedDependencies")
+require(isinstance(dependencies, list) and all(isinstance(dep, dict) for dep in dependencies),
+        "provenance resolvedDependencies must be an array of objects")
+source_uri = "git+https://github.com/Dicklesworthstone/eidetic_engine_cli"
+sources = [dep for dep in dependencies if dep.get("uri") == source_uri]
+require(len(sources) == 1, "provenance requires exactly one canonical source dependency")
+source_commit = object_field(sources[0], "digest").get("gitCommit")
+require(isinstance(source_commit, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source_commit),
+        "provenance source gitCommit is not a full hexadecimal commit ID")
+
+locks = [dep for dep in dependencies if dep.get("uri") == "file://Cargo.lock"]
+require(len(locks) == 1, "provenance requires exactly one Cargo.lock dependency")
+lock_digest = object_field(locks[0], "digest").get("blake3")
+require(isinstance(lock_digest, str) and re.fullmatch(r"[0-9a-f]{64}", lock_digest),
+        "provenance Cargo.lock blake3 digest is invalid")
+
+run = object_field(predicate, "runDetails")
+builder = object_field(run, "builder")
+require(isinstance(builder.get("id"), str) and builder["id"].strip(),
+        "provenance builder identity is missing")
+metadata = run.get("metadata", {})
+require(isinstance(metadata, dict), "provenance metadata must be an object")
+if "sourceCommit" in metadata:
+    require(metadata["sourceCommit"] == source_commit, "provenance sourceCommit disagrees with dependency")
+if "sourceRepository" in metadata:
+    require(metadata["sourceRepository"] == "Dicklesworthstone/eidetic_engine_cli",
+            "provenance sourceRepository is not the canonical repository")
 PY
   then
     err "Provenance JSON validation failed"
     return 1
   fi
-  ok "SLSA provenance verified"
+  ok "Signed provenance matches the artifact, release, target, and source metadata"
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -1822,9 +1761,15 @@ if [ "$REQUIRE_PROVENANCE" = "1" ] && [ "$FROM_SOURCE" -eq 1 ]; then
   err "--require-provenance only applies to signed release artifacts, not --from-source builds"
   exit 2
 fi
-if [ "$REQUIRE_KEYLESS" = "1" ] && [ "$FROM_SOURCE" -eq 1 ]; then
-  err "EE_INSTALL_REQUIRE_KEYLESS=1 only applies to signed release artifacts, not --from-source builds"
-  exit 2
+if [ "$REQUIRE_KEYLESS" = "1" ]; then
+  if [ "$FROM_SOURCE" -eq 1 ]; then
+    err "EE_INSTALL_REQUIRE_KEYLESS=1 only applies to signed release artifacts, not --from-source builds"
+    exit 2
+  fi
+  if [ "$VERSION" != "$HISTORICAL_SIGSTORE_VERSION" ]; then
+    err "EE_INSTALL_REQUIRE_KEYLESS=1 is supported only for historical $HISTORICAL_SIGSTORE_VERSION."
+    exit 2
+  fi
 fi
 
 # Ensure the destination dir exists before write-perm check.
@@ -1832,9 +1777,10 @@ mkdir -p "$DEST" 2>/dev/null || true
 
 preflight_checks
 
-# Already-installed short-circuit. Acquisition and locking stay skipped, but
-# idempotent shell integration and explicitly requested verification still run.
+# A normal no-op install may reuse the existing binary. Strict provenance
+# and historical keyless requests must verify fresh release bytes.
 if [ "$FROM_SOURCE" -eq 0 ] && [ "$FORCE_INSTALL" -eq 0 ] && [ -n "$VERSION" ] \
+   && [ "$REQUIRE_PROVENANCE" = "0" ] && [ "$REQUIRE_KEYLESS" = "0" ] \
    && check_installed_version "$VERSION"; then
   ok "$PROJECT_LABEL $VERSION is already installed at $DEST/$BINARY"
   info "Use --force to reinstall"
@@ -1906,16 +1852,9 @@ TMP=$(mktemp -d)
 
 if [ "$FROM_SOURCE" -eq 0 ]; then
   if ! download_release_artifact; then
-    if [ "$REQUIRE_PROVENANCE" = "1" ]; then
-      err "Artifact download failed and --require-provenance forbids source fallback"
-      exit 1
-    fi
-    if [ -n "$ARTIFACT_URL" ] || [ -n "$CHECKSUM" ] || [ -n "$CHECKSUM_URL" ]; then
-      err "Artifact download failed; explicit artifact/checksum inputs forbid automatic retargeting or source fallback"
-      exit 1
-    fi
-    warn "Artifact download failed; falling back to build-from-source"
-    FROM_SOURCE=1
+    err "Artifact download failed. Installation requires a verified release artifact."
+    err "Retry or select another --version; use --from-source explicitly if you intend to build locally."
+    exit 1
   fi
 fi
 
@@ -1949,39 +1888,31 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
   install -m 0755 "$SRC_BIN" "$DEST/$BINARY"
   ok "Installed to $DEST/$BINARY (built from source)"
 else
-  # Checksum + Sigstore verification.
-  if [ "$NO_CHECKSUM" = "1" ]; then
-    warn "Verification skipped (--no-verify / EE_SKIP_VERIFY=1)"
-  else
+  # SHA256 is mandatory, including the explicit missing-verifier opt-out.
+  if [ -z "$CHECKSUM" ]; then
+    [ -z "$CHECKSUM_URL" ] && CHECKSUM_URL="${URL}.sha256"
+    info "Fetching checksum from ${CHECKSUM_URL}"
+    if ! ee_curl "$CHECKSUM_URL" -o "$TMP/checksum.sha256"; then
+      err "Checksum required and could not be fetched."
+      exit 1
+    fi
+    CHECKSUM=$(awk 'NR==1{print $1; exit}' "$TMP/checksum.sha256")
     if [ -z "$CHECKSUM" ]; then
-      [ -z "$CHECKSUM_URL" ] && CHECKSUM_URL="${URL}.sha256"
-      info "Fetching checksum from ${CHECKSUM_URL}"
-      if ! ee_curl "$CHECKSUM_URL" -o "$TMP/checksum.sha256"; then
-        err "Checksum required and could not be fetched."
-        err "Use --no-verify only if you have an out-of-band reason to trust this artifact."
-        exit 1
-      fi
-      # `awk '{print $1}'` on a multi-line file would concatenate first
-      # fields and produce a string that never matches the actual SHA256.
-      # Pin to the first line so a multi-checksum file degrades gracefully.
-      CHECKSUM=$(awk 'NR==1{print $1; exit}' "$TMP/checksum.sha256")
-      if [ -z "$CHECKSUM" ]; then
-        err "Empty checksum file"
-        exit 1
-      fi
-    fi
-    if ! verify_checksum "$TMP/$TAR" "$CHECKSUM"; then
-      err "Installation aborted: checksum verification failed"
+      err "Empty checksum file"
       exit 1
     fi
-    if ! verify_sigstore_bundle "$TMP/$TAR" "$URL"; then
-      err "Installation aborted: Sigstore verification failed"
-      exit 1
-    fi
-    if ! verify_provenance_bundle "$TMP/$TAR" "$URL"; then
-      err "Installation aborted: provenance verification failed"
-      exit 1
-    fi
+  fi
+  if ! verify_checksum "$TMP/$TAR" "$CHECKSUM"; then
+    err "Installation aborted: checksum verification failed"
+    exit 1
+  fi
+  if ! verify_release_signature "$TMP/$TAR" "$URL"; then
+    err "Installation aborted: release signature verification failed"
+    exit 1
+  fi
+  if ! verify_provenance_bundle "$TMP/$TAR" "$URL"; then
+    err "Installation aborted: provenance verification failed"
+    exit 1
   fi
 
   info "Extracting"

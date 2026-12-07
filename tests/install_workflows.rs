@@ -466,9 +466,9 @@ fn installer_retries_compatible_linux_archive_without_crossing_trust_inputs() ->
     )?;
     ensure(
         installer.contains(
-            "explicit artifact/checksum inputs forbid automatic retargeting or source fallback",
-        ),
-        "installer should fail closed when a caller-pinned artifact cannot be downloaded",
+            "Artifact download failed. Installation requires a verified release artifact.",
+        ) && installer.contains("use --from-source explicitly if you intend to build locally."),
+        "installer should fail closed after a failed artifact download without starting a source build",
     )?;
 
     let platform_start = installer

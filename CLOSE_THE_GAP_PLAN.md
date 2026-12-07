@@ -1008,8 +1008,9 @@ test.
 - [ ] Re-enable hosted CI only when it invokes that same manifest, then produce
   one immutable current-SHA green candidate capsule.
 - [ ] Stage native release artifacts privately, verify install/smoke/rollback,
-  checksums, signatures, and SLSA/Sigstore provenance, and require explicit human
-  authorization before publication.
+  checksums, minisign epoch2 signatures, and separately signed build provenance
+  under `docs/security/release-signing.md`; require explicit human authorization
+  before publication. Missing verifier/signature is a default-install failure.
 - [ ] Replace historical performance prose with reproducible current-source raw
   samples, host fingerprint, baseline identity, countermetrics, and enforced
   regression budgets—or demote the claims until that evidence exists.
@@ -1531,12 +1532,21 @@ remaining performance claim has reproducible evidence or has been demoted.
    its blocker or is demoted; one canonical agent journey remains.
 2. Build the hermetic private draft/staging pipeline `.7` from the exact `.19`
    candidate and `.18` effective inputs.
-3. Verify packages/installers/signatures/provenance posture (no SBOM is claimed
-   or generated; DSR release manifests bind git SHA, Cargo.lock hash, and full
-   registry package checksums alongside SHA-256/BLAKE3 digests and minisign
-   signatures) and native or explicitly emulated platform behavior before any
-   public mutation.
-4. Keep the release private on every failure; draft asset mismatch fails rather
+3. Require the `.7` / `.27` artifact set from
+   `docs/security/release-signing.md`: archives and SHA-256 sidecars,
+   per-archive and aggregate `.minisig` signatures under the pinned epoch2
+   Ed25519 key, installers, a signed asset manifest, signed build provenance,
+   and per-target release probes. Staging must bind the exact git SHA,
+   Cargo.lock digest, dependency inputs, target, and artifact digest; a
+   signature alone is not proof of those build claims. No SBOM is claimed or
+   generated. This is the next-release acceptance contract, not a claim that
+   v0.19.0 already contains the missing metadata.
+4. Verify native or explicitly emulated platform behavior and both installers'
+   normal, strict-provenance, explicit opt-out, offline, missing-verifier,
+   missing-signature, wrong-key, and tampered-artifact outcomes before any
+   public mutation. Default installs fail closed; opting out of authentication
+   retains checksum verification and cannot satisfy strict provenance.
+5. Keep the release private on every failure; draft asset mismatch fails rather
    than clobbers.
 
 **Gate:** the exact asset set and release copy are privately verified and no

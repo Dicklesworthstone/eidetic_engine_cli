@@ -4,7 +4,8 @@ param(
     [string] $ArtifactRoot = (Join-Path ([System.IO.Path]::GetTempPath()) "ee-windows-installer-mocked-flow"),
     [string] $LogPath = (Join-Path ([System.IO.Path]::GetTempPath()) "ee-windows-installer-mocked-flow.jsonl"),
     [switch] $ResetLog,
-    [switch] $ExtractionOnly
+    [switch] $ExtractionOnly,
+    [switch] $VerificationOnly
 )
 
 Set-StrictMode -Version Latest
@@ -20,8 +21,8 @@ if ($ResetLog) {
 }
 New-Item -ItemType Directory -Force -Path $ArtifactRoot | Out-Null
 
-if ([string]::IsNullOrWhiteSpace($env:WINDIR)) {
-    throw "windows-installer-mocked-flow-check.ps1 must run on Windows"
+if (-not $VerificationOnly -and [string]::IsNullOrWhiteSpace($env:WINDIR)) {
+    throw "Full installer and extraction checks must run on Windows; use -VerificationOnly for portable real-signature checks."
 }
 
 $scriptHash = ""
@@ -31,7 +32,7 @@ if (Test-Path $installPath) {
 
 $failures = New-Object "System.Collections.Generic.List[string]"
 $originalProcessEnv = @{}
-foreach ($name in @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE", "PATH", "PSModulePath", "EE_REQUIRE_PROVENANCE", "EE_SKIP_VERIFY", "EE_MOCK_COSIGN_LOG", "NO_COLOR")) {
+foreach ($name in @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE", "PATH", "PSModulePath", "EE_REQUIRE_PROVENANCE", "EE_SKIP_VERIFY", "EE_INSTALL_REQUIRE_KEYLESS", "EE_MOCK_COSIGN_LOG", "EE_MOCK_MINISIGN_LOG", "EE_MOCK_VERIFIER_EXIT", "EE_MOCK_RELEASE_TAG", "NO_COLOR")) {
     $originalProcessEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
 $originalUserPath = [Environment]::GetEnvironmentVariable("PATH", "User")
@@ -55,20 +56,19 @@ function Text-Contains {
 
 function Write-FlowEvent {
     param(
-        [Parameter(Mandatory = $true)][string] $ScenarioId,
-        [Parameter(Mandatory = $true)][ValidateSet("pass", "fail")][string] $Result,
-        [Parameter(Mandatory = $true)][int] $ExpectedExitCode,
-        [Parameter(Mandatory = $true)][int] $ActualExitCode,
-        [Parameter(Mandatory = $true)][hashtable] $MockedInputs,
-        [Parameter(Mandatory = $true)][string[]] $RequiredOutput,
-        [Parameter(Mandatory = $true)][string[]] $ForbiddenOutput,
-        [Parameter(Mandatory = $true)][bool] $ExpectedCosignInvocation,
-        [Parameter(Mandatory = $true)][bool] $ActualCosignInvocation,
-        [string] $StdoutArtifact = "",
-        [string] $FirstFailureDiagnosis = ""
+        [string]$ScenarioId,
+        [ValidateSet("pass", "fail")][string]$Result,
+        [int]$ExpectedExitCode,
+        [int]$ActualExitCode,
+        [hashtable]$MockedInputs,
+        [string[]]$RequiredOutput,
+        [string[]]$ForbiddenOutput,
+        [bool]$ExpectedVerifierInvocation,
+        [bool]$ActualVerifierInvocation,
+        [string]$StdoutArtifact = "",
+        [string]$FirstFailureDiagnosis = ""
     )
-
-    $event = [ordered]@{
+    [ordered]@{
         schema = "ee.test_event.v1"
         kind = "windows_installer_mocked_flow"
         bead_id = "bd-3tprq.3"
@@ -76,7 +76,6 @@ function Write-FlowEvent {
         surface = "install_ps1_mocked_verification_flow"
         scenario_id = $ScenarioId
         result = $Result
-        shell = $PSVersionTable.PSEdition
         powershell_version = $PSVersionTable.PSVersion.ToString()
         os = [System.Environment]::OSVersion.VersionString
         script_hash = $scriptHash
@@ -85,15 +84,12 @@ function Write-FlowEvent {
         mocked_inputs = $MockedInputs
         required_output_markers = $RequiredOutput
         forbidden_output_markers = $ForbiddenOutput
-        expected_cosign_invoked = $ExpectedCosignInvocation
-        actual_cosign_invoked = $ActualCosignInvocation
+        expected_verifier_invoked = $ExpectedVerifierInvocation
+        actual_verifier_invoked = $ActualVerifierInvocation
         stdout_artifact = $StdoutArtifact
         first_failure_diagnosis = $FirstFailureDiagnosis
-    }
-    $event | ConvertTo-Json -Compress -Depth 8 | Add-Content -Path $LogPath -Encoding utf8
-    if ($Result -eq "fail") {
-        $failures.Add("${ScenarioId}: $FirstFailureDiagnosis") | Out-Null
-    }
+    } | ConvertTo-Json -Compress -Depth 8 | Add-Content -Path $LogPath -Encoding utf8
+    if ($Result -eq "fail") { $failures.Add("$ScenarioId : $FirstFailureDiagnosis") | Out-Null }
 }
 
 function Find-Python {
@@ -296,6 +292,243 @@ function Invoke-RealExtractionChecks {
     Write-Host "Windows installer actual extraction checks passed (4 scenarios). Log: $LogPath"
 }
 
+function Invoke-RealVerificationChecks {
+    # Exercise the canonical verifier functions without running Main, changing
+    # user PATH, executing a downloaded payload, or requiring a Windows host.
+    # Only the cryptographic fixture key is substituted; the static guard checks
+    # that the production installer embeds signing/minisign-epoch2.pub exactly.
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($installPath, [ref]$tokens, [ref]$parseErrors)
+    if (@($parseErrors).Count -ne 0) { throw "install.ps1 failed to parse" }
+    foreach ($name in @("Test-Sha256", "Get-ReleaseVerifier", "Get-RequiredReleaseProof", "Test-Minisign", "Test-Sigstore", "Test-ReleaseSignature", "Get-ProvenanceField", "Get-ProvenanceString", "Test-ProvenanceDocument", "Test-ReleaseProvenance")) {
+        $definition = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+        }, $true)
+        if ($null -eq $definition) { throw "Missing canonical verification function: $name" }
+        Invoke-Expression $definition.Extent.Text
+    }
+    foreach ($name in @("Script:MinisignPublicKey", "Script:HistoricalSigstoreTag", "Script:CosignIdentity", "Script:CosignOidcIssuer")) {
+        $assignment = $ast.Find({
+            param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+                $node.Left.VariablePath.UserPath -eq $name
+        }, $true)
+        if ($null -eq $assignment) { throw "Missing canonical trust anchor: $name" }
+        Invoke-Expression $assignment.Extent.Text
+    }
+    function Write-Info { param([string]$Message) }
+    function Write-Ok { param([string]$Message) }
+    function Write-ErrorExit { param([string]$Message) throw $Message }
+
+    $minisign = Microsoft.PowerShell.Core\Get-Command minisign -ErrorAction SilentlyContinue
+    if (-not $minisign) { throw "Real minisign is required for -VerificationOnly; put minisign on PATH." }
+    $runRoot = Join-Path $ArtifactRoot ("verification-" + [guid]::NewGuid().ToString("N"))
+    $fixtureRoot = Join-Path $runRoot "served"
+    $downloadRoot = Join-Path $runRoot "downloaded"
+    New-Item -ItemType Directory -Path $fixtureRoot, $downloadRoot | Out-Null
+    $secretKey = Join-Path $runRoot "fixture.key"
+    $publicKey = Join-Path $runRoot "fixture.pub"
+    & $minisign.Source -G -E -W -s $secretKey -p $publicKey | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not generate disposable Ed25519 fixture key" }
+    $Script:MinisignPublicKey = @(Get-Content -LiteralPath $publicKey)[1].Trim()
+    $Script:RequireHistoricalKeyless = $false
+    $AllowUnverified = $false
+    $RequireProvenance = $false
+    $Quiet = $true
+    $versionTag = "v0.20.0"
+    $target = "x86_64-pc-windows-msvc"
+    $archiveName = "ee-$target.tar.xz"
+    $archivePath = Join-Path $downloadRoot $archiveName
+    $payload = [byte[]]@(0, 255, 17, 128, 42, 99, 0, 1, 71, 83)
+    [System.IO.File]::WriteAllBytes($archivePath, $payload)
+    $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $signaturePath = Join-Path $fixtureRoot "$archiveName.minisig"
+    $archiveUrl = "https://fixture.invalid/$archiveName"
+    $Script:PortableVerifierMissing = $false
+    $Script:PortableProofMissing = $false
+    $Script:PortableCosignInvocations = 0
+    $Script:PortableCosignArgs = @()
+    $Script:PortableCaseCount = 0
+
+    function Get-Command {
+        param([string]$Name, [string]$ErrorAction)
+        if ($Script:PortableVerifierMissing -and $Name -in @("minisign", "cosign")) { return $null }
+        return Microsoft.PowerShell.Core\Get-Command -Name $Name -ErrorAction SilentlyContinue
+    }
+    function cosign {
+        param([Parameter(ValueFromRemainingArguments=$true)][string[]]$CosignArgs)
+        $Script:PortableCosignInvocations++
+        $Script:PortableCosignArgs = $CosignArgs
+        $global:LASTEXITCODE = 0
+    }
+    function Invoke-DownloadFile {
+        param([string]$Url, [string]$OutFile)
+        if ($Script:PortableProofMissing) { throw "fixture proof unavailable" }
+        $name = [System.IO.Path]::GetFileName(([Uri]$Url).AbsolutePath)
+        $source = Join-Path $fixtureRoot $name
+        if (-not (Test-Path -LiteralPath $source)) { throw "fixture proof missing: $name" }
+        Copy-Item -LiteralPath $source -Destination $OutFile -Force
+    }
+    function Sign-Fixture {
+        param([string]$PayloadPath, [string]$ProofPath, [string]$Comment)
+        & $minisign.Source -S -W -s $secretKey -m $PayloadPath -x $ProofPath -t $Comment | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not sign disposable fixture" }
+    }
+    function Invoke-VerificationCase {
+        param([string]$Name, [scriptblock]$Action, [string]$ExpectedFailure = "")
+        $observed = ""
+        try { & $Action | Out-Null } catch { $observed = $_.Exception.Message }
+        $passed = if ($ExpectedFailure) { $observed -match $ExpectedFailure } else { -not $observed }
+        $diagnosis = if ($passed) { "" } else { "Expected failure pattern '$ExpectedFailure'; observed '$observed'." }
+        [ordered]@{
+            schema = "ee.test_event.v1"
+            kind = "windows_installer_real_verification"
+            scenario_id = $Name
+            result = if ($passed) { "pass" } else { "fail" }
+            powershell_version = $PSVersionTable.PSVersion.ToString()
+            script_hash = $scriptHash
+            cryptography = "real_minisign_ed25519_disposable_fixture_key"
+            installer_main_invoked = $false
+            observed_error = $observed
+            first_failure_diagnosis = $diagnosis
+        } | ConvertTo-Json -Compress -Depth 5 | Add-Content -Path $LogPath -Encoding utf8
+        $Script:PortableCaseCount++
+        if (-not $passed) { $failures.Add("$Name : $diagnosis") | Out-Null }
+    }
+
+    Sign-Fixture $archivePath $signaturePath "eidetic_engine_cli $versionTag ($archiveName)"
+    Invoke-VerificationCase "wrong_checksum_rejected" {
+        Test-Sha256 $archivePath ("0" * 64)
+    } "Checksum mismatch"
+    Invoke-VerificationCase "checksum_verification_preserves_input" {
+        if (-not (Test-Path -LiteralPath $archivePath)) { throw "Checksum verification deleted the input artifact" }
+        Test-Sha256 $archivePath $archiveHash
+    }
+    Invoke-VerificationCase "valid_archive_signature" {
+        if (-not (Test-ReleaseSignature $archivePath $archiveUrl $versionTag)) { throw "Valid signature was not verified" }
+    }
+    $Script:PortableVerifierMissing = $true
+    Invoke-VerificationCase "missing_verifier_default_refuses" {
+        Test-ReleaseSignature $archivePath $archiveUrl $versionTag
+    } "minisign not found"
+    $AllowUnverified = $true
+    Invoke-VerificationCase "explicit_missing_verifier_exception" {
+        if (Test-ReleaseSignature $archivePath $archiveUrl $versionTag) { throw "Missing verifier was reported as verified" }
+    }
+    $RequireProvenance = $true
+    Invoke-VerificationCase "required_provenance_never_skips_verifier" {
+        Test-ReleaseSignature $archivePath $archiveUrl $versionTag
+    } "minisign not found"
+    $RequireProvenance = $false
+    $Script:PortableVerifierMissing = $false
+    $Script:PortableProofMissing = $true
+    Invoke-VerificationCase "optout_does_not_skip_missing_signature" {
+        Test-ReleaseSignature $archivePath $archiveUrl $versionTag
+    } "Refusing an unverified install"
+    $Script:PortableProofMissing = $false
+    [System.IO.File]::WriteAllBytes($archivePath, [byte[]]@(9, 8, 7, 6))
+    Invoke-VerificationCase "tampered_archive_rejected_with_optout" {
+        Test-ReleaseSignature $archivePath $archiveUrl $versionTag
+    } "Minisign signature verification failed"
+    [System.IO.File]::WriteAllBytes($archivePath, $payload)
+    $AllowUnverified = $false
+    Sign-Fixture $archivePath $signaturePath "eidetic_engine_cli v0.19.0 ($archiveName)"
+    Invoke-VerificationCase "signed_wrong_release_tag_rejected" {
+        Test-ReleaseSignature $archivePath $archiveUrl $versionTag
+    } "trusted comment does not match"
+    Sign-Fixture $archivePath $signaturePath "eidetic_engine_cli $versionTag (another-target.tar.xz)"
+    Invoke-VerificationCase "signed_wrong_artifact_name_rejected" {
+        Test-ReleaseSignature $archivePath $archiveUrl $versionTag
+    } "trusted comment does not match"
+    Sign-Fixture $archivePath $signaturePath "eidetic_engine_cli $versionTag ($archiveName)"
+    $correctKey = $Script:MinisignPublicKey
+    $otherSecretKey = Join-Path $runRoot "other-fixture.key"
+    $otherPublicKey = Join-Path $runRoot "other-fixture.pub"
+    & $minisign.Source -G -E -W -s $otherSecretKey -p $otherPublicKey | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Could not generate wrong-key control" }
+    $Script:MinisignPublicKey = @(Get-Content -LiteralPath $otherPublicKey)[1].Trim()
+    Invoke-VerificationCase "wrong_key_rejected_without_cosign_fallback" {
+        Test-ReleaseSignature $archivePath $archiveUrl $versionTag
+    } "Minisign signature verification failed"
+    $Script:MinisignPublicKey = $correctKey
+    Invoke-VerificationCase "modern_release_never_tries_historical_root" {
+        if ($Script:PortableCosignInvocations -ne 0) { throw "Modern release attempted historical cosign fallback" }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $fixtureRoot "$archiveName.sigstore.json"), "{}", [System.Text.Encoding]::UTF8)
+    Invoke-VerificationCase "historical_root_exact_identity_and_log_policy" {
+        if (-not (Test-ReleaseSignature $archivePath $archiveUrl "v0.13.0")) { throw "Historical path was not selected" }
+        $identityIndex = [Array]::IndexOf($Script:PortableCosignArgs, "--certificate-identity")
+        $issuerIndex = [Array]::IndexOf($Script:PortableCosignArgs, "--certificate-oidc-issuer")
+        if ($identityIndex -lt 0 -or $Script:PortableCosignArgs[$identityIndex + 1] -cne $Script:CosignIdentity -or
+            $issuerIndex -lt 0 -or $Script:PortableCosignArgs[$issuerIndex + 1] -cne $Script:CosignOidcIssuer -or
+            $Script:PortableCosignArgs -notcontains "--insecure-ignore-tlog=false") {
+            throw "Historical verification did not pass the exact certificate identity, issuer, and tlog requirement"
+        }
+    }
+
+    $provenanceName = "ee-$target.provenance.json"
+    $provenancePath = Join-Path $fixtureRoot $provenanceName
+    $validProvenance = [ordered]@{
+        _type = "https://in-toto.io/Statement/v1"
+        predicateType = "https://slsa.dev/provenance/v1"
+        subject = @([ordered]@{ name = $archiveName; digest = @{ sha256 = $archiveHash } })
+        predicate = [ordered]@{
+            buildDefinition = [ordered]@{
+                buildType = "https://example.invalid/fixture-build/v1"
+                externalParameters = @{ releaseTag = $versionTag; target = $target }
+                resolvedDependencies = @(
+                    @{ uri = "git+https://github.com/Dicklesworthstone/eidetic_engine_cli"; digest = @{ gitCommit = ("a" * 40) } },
+                    @{ uri = "file://Cargo.lock"; digest = @{ blake3 = ("b" * 64) } }
+                )
+            }
+            runDetails = @{ builder = @{ id = "https://example.invalid/fixture-builder" }; metadata = @{ sourceRepository = "Dicklesworthstone/eidetic_engine_cli"; sourceCommit = ("a" * 40) } }
+        }
+    }
+    $validJson = $validProvenance | ConvertTo-Json -Depth 12
+    $RequireProvenance = $true
+    $mutations = @(
+        @{ Name = "valid_signed_provenance"; Error = ""; Mutate = { param($doc) } },
+        @{ Name = "wrong_subject_digest"; Error = "subject sha256 does not match"; Mutate = { param($doc) $doc.subject[0].digest.sha256 = "0" * 64 } },
+        @{ Name = "wrong_subject_name"; Error = "subject name does not match"; Mutate = { param($doc) $doc.subject[0].name = "another-target.tar.xz" } },
+        @{ Name = "multiple_subjects"; Error = "exactly one archive subject"; Mutate = { param($doc) $doc.subject = @($doc.subject[0], $doc.subject[0]) } },
+        @{ Name = "wrong_provenance_release"; Error = "releaseTag does not match"; Mutate = { param($doc) $doc.predicate.buildDefinition.externalParameters.releaseTag = "v0.19.0" } },
+        @{ Name = "wrong_provenance_target"; Error = "target does not match"; Mutate = { param($doc) $doc.predicate.buildDefinition.externalParameters.target = "aarch64-apple-darwin" } },
+        @{ Name = "wrong_source_repository"; Error = "exactly one source git commit"; Mutate = { param($doc) $doc.predicate.buildDefinition.resolvedDependencies[0].uri = "git+https://example.invalid/unrelated" } },
+        @{ Name = "malformed_source_commit"; Error = "40- or 64-character commit SHA"; Mutate = { param($doc) $doc.predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit = "untrusted" } },
+        @{ Name = "missing_cargo_lock"; Error = "exactly one Cargo.lock"; Mutate = { param($doc) $doc.predicate.buildDefinition.resolvedDependencies = @($doc.predicate.buildDefinition.resolvedDependencies[0]) } },
+        @{ Name = "duplicate_cargo_lock"; Error = "exactly one Cargo.lock"; Mutate = { param($doc) $doc.predicate.buildDefinition.resolvedDependencies += $doc.predicate.buildDefinition.resolvedDependencies[1] } },
+        @{ Name = "nonobject_dependency"; Error = "contain only objects"; Mutate = { param($doc) $doc.predicate.buildDefinition.resolvedDependencies += "not-an-object" } },
+        @{ Name = "null_metadata"; Error = "metadata must be an object"; Mutate = { param($doc) $doc.predicate.runDetails.metadata = $null } },
+        @{ Name = "missing_builder"; Error = "missing its builder identity"; Mutate = { param($doc) $doc.predicate.runDetails.builder.id = "" } },
+        @{ Name = "mismatched_source_metadata"; Error = "metadata sourceCommit does not match"; Mutate = { param($doc) $doc.predicate.runDetails.metadata.sourceCommit = "c" * 40 } },
+        @{ Name = "array_release_tag_is_not_a_string"; Error = "releaseTag does not match"; Mutate = { param($doc) $doc.predicate.buildDefinition.externalParameters.releaseTag = @($versionTag) } }
+    )
+    foreach ($mutation in $mutations) {
+        $document = $validJson | ConvertFrom-Json
+        & $mutation.Mutate $document
+        [System.IO.File]::WriteAllText($provenancePath, ($document | ConvertTo-Json -Depth 12), [System.Text.Encoding]::UTF8)
+        Sign-Fixture $provenancePath "$provenancePath.minisig" "eidetic_engine_cli $versionTag ($provenanceName)"
+        Invoke-VerificationCase $mutation.Name {
+            Test-ReleaseProvenance $archivePath $archiveUrl $versionTag $target
+        } $mutation.Error
+    }
+    [System.IO.File]::WriteAllText($provenancePath, ("[" + $validJson + "]"), [System.Text.Encoding]::UTF8)
+    Sign-Fixture $provenancePath "$provenancePath.minisig" "eidetic_engine_cli $versionTag ($provenanceName)"
+    Invoke-VerificationCase "signed_root_array_is_not_statement_object" {
+        Test-ReleaseProvenance $archivePath $archiveUrl $versionTag $target
+    } "must be a JSON object"
+    [System.IO.File]::WriteAllText($provenancePath, "{not-json", [System.Text.Encoding]::UTF8)
+    Sign-Fixture $provenancePath "$provenancePath.minisig" "eidetic_engine_cli $versionTag ($provenanceName)"
+    Invoke-VerificationCase "signed_malformed_json" {
+        Test-ReleaseProvenance $archivePath $archiveUrl $versionTag $target
+    } "not valid JSON"
+    if ($failures.Count -gt 0) { throw "Real verification checks failed: $($failures -join '; ')" }
+    Write-Host "Portable Windows verification checks passed ($Script:PortableCaseCount scenarios). Log: $LogPath"
+}
+
 function New-FakeCosign {
     param([Parameter(Mandatory = $true)][string] $ModuleRoot)
 
@@ -334,29 +567,82 @@ Export-ModuleMember -Function cosign
     [System.IO.File]::WriteAllText($manifestPath, $manifestContent, [System.Text.Encoding]::UTF8)
 }
 
-function New-ScenarioFiles {
-    param(
-        [Parameter(Mandatory = $true)][pscustomobject] $BaseArtifact,
-        [Parameter(Mandatory = $true)][string] $ScenarioId,
-        [Parameter(Mandatory = $true)][bool] $BundleAvailable
-    )
+function New-FakeMinisign {
+    param([Parameter(Mandatory=$true)][string]$ModuleRoot)
+    $moduleDir = Join-Path $ModuleRoot "minisign"
+    New-Item -ItemType Directory -Force -Path $moduleDir | Out-Null
+    $moduleContent = @'
+function minisign {
+    param([Parameter(ValueFromRemainingArguments=$true)][string[]]$MinisignArgs)
+    $logPath = [Environment]::GetEnvironmentVariable("EE_MOCK_MINISIGN_LOG", "Process")
+    [System.IO.File]::AppendAllText($logPath, (($MinisignArgs -join " ") + [Environment]::NewLine), [System.Text.Encoding]::UTF8)
+    $global:LASTEXITCODE = [int]$env:EE_MOCK_VERIFIER_EXIT
+    if ($global:LASTEXITCODE -ne 0) { return }
+    $payloadIndex = [Array]::IndexOf($MinisignArgs, "-m")
+    $keyIndex = [Array]::IndexOf($MinisignArgs, "-P")
+    if ($payloadIndex -lt 0 -or $keyIndex -lt 0 -or
+        $MinisignArgs[$keyIndex + 1] -cne "RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70" -or
+        $MinisignArgs -notcontains "-V" -or $MinisignArgs -notcontains "-Q") {
+        $global:LASTEXITCODE = 9
+        return
+    }
+    $name = [System.IO.Path]::GetFileName($MinisignArgs[$payloadIndex + 1])
+    Write-Output "eidetic_engine_cli $env:EE_MOCK_RELEASE_TAG ($name)"
+}
+Export-ModuleMember -Function minisign
+'@
+    $manifestContent = @'
+@{
+    RootModule = 'minisign.psm1'
+    ModuleVersion = '0.0.0'
+    GUID = '547c9557-915c-4420-859a-cee861af4d95'
+    FunctionsToExport = @('minisign')
+    CmdletsToExport = @()
+    VariablesToExport = @()
+    AliasesToExport = @()
+}
+'@
+    [System.IO.File]::WriteAllText((Join-Path $moduleDir "minisign.psm1"), $moduleContent, [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText((Join-Path $moduleDir "minisign.psd1"), $manifestContent, [System.Text.Encoding]::UTF8)
+}
 
-    $root = Join-Path $ArtifactRoot $ScenarioId
+function New-ScenarioFiles {
+    param([pscustomobject]$BaseArtifact, [pscustomobject]$Scenario)
+    $root = Join-Path $ArtifactRoot $Scenario.Id
     New-Item -ItemType Directory -Force -Path $root | Out-Null
     Copy-Item $BaseArtifact.TarballPath (Join-Path $root $BaseArtifact.TarballName) -Force
-    if ($BundleAvailable) {
-        [System.IO.File]::WriteAllText((Join-Path $root "$($BaseArtifact.TarballName).sigstore.json"), '{"mock":"sigstore-bundle"}', [System.Text.Encoding]::UTF8)
+    $extension = if ($Scenario.Version -ceq "v0.13.0") { ".sigstore.json" } else { ".minisig" }
+    if ($Scenario.ProofAvailable) {
+        [System.IO.File]::WriteAllText((Join-Path $root "$($BaseArtifact.TarballName)$extension"), "mock-signature", [System.Text.Encoding]::UTF8)
+    }
+    if ($Scenario.ProvenanceVariant) {
+        $provenance = [ordered]@{
+            _type = "https://in-toto.io/Statement/v1"
+            predicateType = "https://slsa.dev/provenance/v1"
+            subject = @(@{ name = $BaseArtifact.TarballName; digest = @{ sha256 = $BaseArtifact.Checksum } })
+            predicate = @{
+                buildDefinition = @{
+                    buildType = "https://example.invalid/mock-build/v1"
+                    externalParameters = @{ releaseTag = $Scenario.Version; target = "x86_64-pc-windows-msvc" }
+                    resolvedDependencies = @(
+                        @{ uri = "git+https://github.com/Dicklesworthstone/eidetic_engine_cli"; digest = @{ gitCommit = ("a" * 40) } },
+                        @{ uri = "file://Cargo.lock"; digest = @{ blake3 = ("b" * 64) } }
+                    )
+                }
+                runDetails = @{ builder = @{ id = "https://example.invalid/mock-builder" } }
+            }
+        }
+        if ($Scenario.ProvenanceVariant -eq "bad_digest") { $provenance.subject[0].digest.sha256 = "0" * 64 }
+        $provenanceName = "ee-x86_64-pc-windows-msvc.provenance.json"
+        [System.IO.File]::WriteAllText((Join-Path $root $provenanceName), ($provenance | ConvertTo-Json -Depth 12), [System.Text.Encoding]::UTF8)
+        [System.IO.File]::WriteAllText((Join-Path $root "$provenanceName$extension"), "mock-signature", [System.Text.Encoding]::UTF8)
     }
     return $root
 }
 
 function Invoke-MockedScenario {
-    param(
-        [Parameter(Mandatory = $true)][pscustomobject] $Scenario,
-        [Parameter(Mandatory = $true)][pscustomobject] $BaseArtifact
-    )
-
-    $scenarioRoot = New-ScenarioFiles -BaseArtifact $BaseArtifact -ScenarioId $Scenario.Id -BundleAvailable $Scenario.BundleAvailable
+    param([pscustomobject]$Scenario, [pscustomobject]$BaseArtifact)
+    $scenarioRoot = New-ScenarioFiles -BaseArtifact $BaseArtifact -Scenario $Scenario
     $server = $null
     try {
         $server = Start-FixtureServer -Root $scenarioRoot
@@ -366,68 +652,49 @@ function Invoke-MockedScenario {
         $userProfile = Join-Path $scenarioRoot "userprofile"
         $tempRoot = Join-Path $scenarioRoot "tmp"
         New-Item -ItemType Directory -Force -Path $installRoot, $appData, $localAppData, $userProfile, $tempRoot | Out-Null
-        if ($Scenario.AgentMarker) {
-            New-Item -ItemType Directory -Force -Path (Join-Path $userProfile ".codex") | Out-Null
-        }
-
+        if ($Scenario.AgentMarker) { New-Item -ItemType Directory -Force -Path (Join-Path $userProfile ".codex") | Out-Null }
         $mockBin = Join-Path $scenarioRoot "mock-bin"
-        $cosignLog = Join-Path $scenarioRoot "cosign-invocations.txt"
-        if ($Scenario.FakeCosign) {
-            New-FakeCosign -ModuleRoot $mockBin
-        } else {
-            New-Item -ItemType Directory -Force -Path $mockBin | Out-Null
-        }
-
+        New-Item -ItemType Directory -Force -Path $mockBin | Out-Null
+        if ($Scenario.FakeVerifier -eq "minisign") { New-FakeMinisign -ModuleRoot $mockBin }
+        if ($Scenario.FakeVerifier -eq "cosign") { New-FakeCosign -ModuleRoot $mockBin }
+        $verifierLog = Join-Path $scenarioRoot "verifier-invocations.txt"
         $windowsPath = @(
             (Join-Path $env:WINDIR "System32"),
             $env:WINDIR,
             (Join-Path $env:WINDIR "System32\WindowsPowerShell\v1.0"),
             $PSHOME
         ) -join ";"
-        $effectivePath = if ($Scenario.FakeCosign) { "$mockBin;$windowsPath" } else { $windowsPath }
-
         Set-ProcessEnv -Name "APPDATA" -Value $appData
         Set-ProcessEnv -Name "LOCALAPPDATA" -Value $localAppData
         Set-ProcessEnv -Name "TEMP" -Value $tempRoot
         Set-ProcessEnv -Name "TMP" -Value $tempRoot
         Set-ProcessEnv -Name "USERPROFILE" -Value $userProfile
-        Set-ProcessEnv -Name "PATH" -Value $effectivePath
-        if ($Scenario.FakeCosign) {
-            $baseModulePath = [Environment]::GetEnvironmentVariable("PSModulePath", "Process")
-            if ([string]::IsNullOrWhiteSpace($baseModulePath)) {
-                Set-ProcessEnv -Name "PSModulePath" -Value $mockBin
-            } else {
-                Set-ProcessEnv -Name "PSModulePath" -Value "$mockBin;$baseModulePath"
-            }
-        } else {
-            Set-ProcessEnv -Name "PSModulePath" -Value $null
-        }
+        Set-ProcessEnv -Name "PATH" -Value $windowsPath
+        # Only the deliberate verifier fixture and standard PowerShell modules
+        # are discoverable; installed host verifiers must not affect a scenario.
+        $modulePaths = @($mockBin, (Join-Path $PSHOME "Modules"))
+        Set-ProcessEnv -Name "PSModulePath" -Value ($modulePaths -join ";")
         Set-ProcessEnv -Name "NO_COLOR" -Value "1"
-        Set-ProcessEnv -Name "EE_MOCK_COSIGN_LOG" -Value $cosignLog
-        if ($Scenario.EnvRequireProvenance) {
-            Set-ProcessEnv -Name "EE_REQUIRE_PROVENANCE" -Value "1"
-        } else {
-            Set-ProcessEnv -Name "EE_REQUIRE_PROVENANCE" -Value $null
-        }
-        Set-ProcessEnv -Name "EE_SKIP_VERIFY" -Value $null
+        Set-ProcessEnv -Name "EE_MOCK_COSIGN_LOG" -Value $verifierLog
+        Set-ProcessEnv -Name "EE_MOCK_MINISIGN_LOG" -Value $verifierLog
+        Set-ProcessEnv -Name "EE_MOCK_VERIFIER_EXIT" -Value ([string]$Scenario.VerifierExitCode)
+        Set-ProcessEnv -Name "EE_MOCK_RELEASE_TAG" -Value $Scenario.Version
+        Set-ProcessEnv -Name "EE_INSTALL_REQUIRE_KEYLESS" -Value $null
+        Set-ProcessEnv -Name "EE_REQUIRE_PROVENANCE" -Value $(if ($Scenario.EnvRequireProvenance) { "1" } else { $null })
+        Set-ProcessEnv -Name "EE_SKIP_VERIFY" -Value $(if ($Scenario.EnvSkipVerify) { "1" } else { $null })
         [Environment]::SetEnvironmentVariable("PATH", $originalUserPath, "User")
 
-        $artifactUrl = "$($server.BaseUrl)/$($BaseArtifact.TarballName)"
-        $childArgs = @(
-            "-NoProfile",
-            "-ExecutionPolicy", "Bypass",
-            "-File", $installPath,
-            "-Version", "v0.1.0",
-            "-ArtifactUrl", $artifactUrl,
-            "-InstallDir", $installRoot,
-            "-Checksum", $BaseArtifact.Checksum,
-            "-Force",
-            "-Offline"
-        )
+        $artifactName = if ($Scenario.ArtifactMissing) { "missing.tar.xz" } else { $BaseArtifact.TarballName }
+        $artifactUrl = "$($server.BaseUrl)/$artifactName"
+        $checksum = if ($Scenario.BadChecksum) { "0" * 64 } else { $BaseArtifact.Checksum }
+        $childArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $installPath,
+            "-Version", $Scenario.Version, "-ArtifactUrl", $artifactUrl,
+            "-InstallDir", $installRoot, "-Checksum", $checksum, "-Force", "-Offline")
         if ($Scenario.NoVerify) { $childArgs += "-NoVerify" }
+        if ($Scenario.AllowUnverified) { $childArgs += "-AllowUnverified" }
         if ($Scenario.RequireProvenanceSwitch) { $childArgs += "-RequireProvenance" }
         if ($Scenario.NoConfigure) { $childArgs += "-NoConfigure" }
-
+        if ($Scenario.Quiet) { $childArgs += "-Quiet" }
         $powerShellExe = (Get-Process -Id $PID).Path
         $outputObjects = & $powerShellExe @childArgs *>&1
         $exitCode = $LASTEXITCODE
@@ -436,57 +703,52 @@ function Invoke-MockedScenario {
         [System.IO.File]::WriteAllText($stdoutPath, $outputText, [System.Text.Encoding]::UTF8)
 
         $diagnostics = New-Object "System.Collections.Generic.List[string]"
-        if ($exitCode -ne $Scenario.ExpectedExitCode) {
-            $diagnostics.Add("expected exit $($Scenario.ExpectedExitCode), got $exitCode") | Out-Null
-        }
+        if ($exitCode -ne $Scenario.ExpectedExitCode) { $diagnostics.Add("expected exit $($Scenario.ExpectedExitCode), got $exitCode") | Out-Null }
         foreach ($marker in $Scenario.RequiredOutput) {
-            if (-not (Text-Contains -Haystack $outputText -Needle $marker)) {
-                $diagnostics.Add("missing output marker: $marker") | Out-Null
-            }
+            if (-not (Text-Contains $outputText $marker)) { $diagnostics.Add("missing output marker: $marker") | Out-Null }
         }
         foreach ($marker in $Scenario.ForbiddenOutput) {
-            if (Text-Contains -Haystack $outputText -Needle $marker) {
-                $diagnostics.Add("forbidden output marker present: $marker") | Out-Null
+            if (Text-Contains $outputText $marker) { $diagnostics.Add("forbidden output marker present: $marker") | Out-Null }
+        }
+        $actualVerifier = (Test-Path $verifierLog) -and ((Get-Content -Raw -Path $verifierLog).Trim().Length -gt 0)
+        if ($actualVerifier -ne $Scenario.ExpectVerifierInvocation) { $diagnostics.Add("unexpected signature-verifier invocation state: $actualVerifier") | Out-Null }
+        $installed = Test-Path -LiteralPath (Join-Path $installRoot "ee.exe")
+        if ($installed -ne ($Scenario.ExpectedExitCode -eq 0)) { $diagnostics.Add("unexpected installed-binary state: $installed") | Out-Null }
+        $event = @{
+            ScenarioId = $Scenario.Id
+            Result = if ($diagnostics.Count -eq 0) { "pass" } else { "fail" }
+            ExpectedExitCode = $Scenario.ExpectedExitCode
+            ActualExitCode = $exitCode
+            MockedInputs = @{
+                fake_verifier = $Scenario.FakeVerifier
+                signature_available = $Scenario.ProofAvailable
+                allow_unverified = $Scenario.AllowUnverified
+                provenance_variant = $Scenario.ProvenanceVariant
+                external_network = $false
+                local_rust_compile = $false
+                cryptography_mocked = $true
             }
+            RequiredOutput = $Scenario.RequiredOutput
+            ForbiddenOutput = $Scenario.ForbiddenOutput
+            ExpectedVerifierInvocation = $Scenario.ExpectVerifierInvocation
+            ActualVerifierInvocation = $actualVerifier
+            StdoutArtifact = [System.IO.Path]::GetFileName($stdoutPath)
+            FirstFailureDiagnosis = $diagnostics -join "; "
         }
-        $actualCosign = (Test-Path $cosignLog) -and ((Get-Content -Raw -Path $cosignLog).Trim().Length -gt 0)
-        if ($actualCosign -ne $Scenario.ExpectCosignInvocation) {
-            $diagnostics.Add("expected cosign_invoked=$($Scenario.ExpectCosignInvocation), got $actualCosign") | Out-Null
-        }
-        $result = if ($diagnostics.Count -eq 0) { "pass" } else { "fail" }
-        $diagnosis = $diagnostics -join "; "
-        $mockedInputs = @{
-            fake_cosign = [bool] $Scenario.FakeCosign
-            sigstore_bundle = [bool] $Scenario.BundleAvailable
-            no_verify = [bool] $Scenario.NoVerify
-            require_provenance_switch = [bool] $Scenario.RequireProvenanceSwitch
-            require_provenance_env = [bool] $Scenario.EnvRequireProvenance
-            agent_marker = [bool] $Scenario.AgentMarker
-            external_network = $false
-            local_rust_compile = $false
-        }
-        Write-FlowEvent `
-            -ScenarioId $Scenario.Id `
-            -Result $result `
-            -ExpectedExitCode $Scenario.ExpectedExitCode `
-            -ActualExitCode $exitCode `
-            -MockedInputs $mockedInputs `
-            -RequiredOutput $Scenario.RequiredOutput `
-            -ForbiddenOutput $Scenario.ForbiddenOutput `
-            -ExpectedCosignInvocation $Scenario.ExpectCosignInvocation `
-            -ActualCosignInvocation $actualCosign `
-            -StdoutArtifact ([System.IO.Path]::GetFileName($stdoutPath)) `
-            -FirstFailureDiagnosis $diagnosis
+        Write-FlowEvent @event
     } finally {
-        if ($server -and $server.Process -and -not $server.Process.HasExited) {
-            Stop-Process -Id $server.Process.Id -Force -ErrorAction SilentlyContinue
-        }
+        if ($server -and $server.Process -and -not $server.Process.HasExited) { Stop-Process -Id $server.Process.Id -Force -ErrorAction SilentlyContinue }
         Restore-Environment
     }
 }
 
 if (-not (Test-Path $installPath)) {
     throw "install.ps1 is missing from $RepoRoot"
+}
+
+if ($VerificationOnly) {
+    Invoke-RealVerificationChecks
+    exit 0
 }
 
 if ($ExtractionOnly) {
@@ -503,105 +765,100 @@ if ($ExtractionOnly) {
 }
 
 $baseArtifact = New-BaseArtifact
-$scenarios = @(
-    [pscustomobject]@{
-        Id = "default_sha256_no_cosign_warns"
-        FakeCosign = $false
-        BundleAvailable = $false
+function New-FlowScenario {
+    param([string]$Id, [hashtable]$Overrides)
+    $values = @{
+        Id = $Id
+        Version = "v0.20.0"
+        FakeVerifier = ""
+        ProofAvailable = $false
+        VerifierExitCode = 0
         NoVerify = $false
+        EnvSkipVerify = $false
+        AllowUnverified = $false
         RequireProvenanceSwitch = $false
         EnvRequireProvenance = $false
+        ProvenanceVariant = ""
         AgentMarker = $false
         NoConfigure = $true
-        ExpectedExitCode = 0
-        ExpectCosignInvocation = $false
-        RequiredOutput = @("Checksum verified", "cosign not found; skipping Sigstore signature verification", "Installed to")
-        ForbiddenOutput = @("Sigstore signature verified", "Verification skipped")
-    },
-    [pscustomobject]@{
-        Id = "default_cosign_bundle_missing_warns"
-        FakeCosign = $true
-        BundleAvailable = $false
-        NoVerify = $false
-        RequireProvenanceSwitch = $false
-        EnvRequireProvenance = $false
-        AgentMarker = $false
-        NoConfigure = $true
-        ExpectedExitCode = 0
-        ExpectCosignInvocation = $false
-        RequiredOutput = @("Checksum verified", "Sigstore bundle unavailable", "skipping signature verification", "Installed to")
-        ForbiddenOutput = @("Sigstore signature verified")
-    },
-    [pscustomobject]@{
-        Id = "require_provenance_missing_cosign_fails"
-        FakeCosign = $false
-        BundleAvailable = $false
-        NoVerify = $false
-        RequireProvenanceSwitch = $true
-        EnvRequireProvenance = $false
-        AgentMarker = $false
-        NoConfigure = $true
+        Quiet = $false
+        ArtifactMissing = $false
+        BadChecksum = $false
         ExpectedExitCode = 1
-        ExpectCosignInvocation = $false
-        RequiredOutput = @("cosign not found but -RequireProvenance was set")
-        ForbiddenOutput = @("Installed to")
-    },
-    [pscustomobject]@{
-        Id = "env_require_provenance_missing_bundle_fails"
-        FakeCosign = $true
-        BundleAvailable = $false
-        NoVerify = $false
-        RequireProvenanceSwitch = $false
-        EnvRequireProvenance = $true
-        AgentMarker = $false
-        NoConfigure = $true
-        ExpectedExitCode = 1
-        ExpectCosignInvocation = $false
-        RequiredOutput = @("Sigstore bundle unavailable", "required by -RequireProvenance")
-        ForbiddenOutput = @("Installed to")
-    },
-    [pscustomobject]@{
-        Id = "sigstore_success_fake_cosign"
-        FakeCosign = $true
-        BundleAvailable = $true
-        NoVerify = $false
-        RequireProvenanceSwitch = $true
-        EnvRequireProvenance = $false
-        AgentMarker = $false
-        NoConfigure = $true
-        ExpectedExitCode = 0
-        ExpectCosignInvocation = $true
-        RequiredOutput = @("Checksum verified", "Sigstore signature verified", "Installed to")
-        ForbiddenOutput = @("Sigstore bundle unavailable")
-    },
-    [pscustomobject]@{
-        Id = "no_verify_skips_checksum_and_sigstore"
-        FakeCosign = $true
-        BundleAvailable = $false
-        NoVerify = $true
-        RequireProvenanceSwitch = $false
-        EnvRequireProvenance = $false
-        AgentMarker = $false
-        NoConfigure = $true
-        ExpectedExitCode = 0
-        ExpectCosignInvocation = $false
-        RequiredOutput = @("Verification skipped (-NoVerify / EE_SKIP_VERIFY=1)", "Installed to")
-        ForbiddenOutput = @("Checksum verified", "Sigstore signature verified", "Sigstore bundle unavailable")
-    },
-    [pscustomobject]@{
-        Id = "agent_integration_codex_no_other_matches_strict"
-        FakeCosign = $false
-        BundleAvailable = $false
-        NoVerify = $false
-        RequireProvenanceSwitch = $false
-        EnvRequireProvenance = $false
-        AgentMarker = $true
-        NoConfigure = $false
-        ExpectedExitCode = 0
-        ExpectCosignInvocation = $false
-        RequiredOutput = @("Agent integration", "Codex CLI", "Installed to")
-        ForbiddenOutput = @("Installation failed")
+        ExpectVerifierInvocation = $false
+        RequiredOutput = @()
+        ForbiddenOutput = @("Installed to", "Extracting")
     }
+    foreach ($entry in $Overrides.GetEnumerator()) { $values[$entry.Key] = $entry.Value }
+    return [pscustomobject]$values
+}
+$scenarios = @(
+    (New-FlowScenario "default_missing_minisign_refuses" @{
+        RequiredOutput = @("Checksum verified", "minisign not found")
+    }),
+    (New-FlowScenario "default_missing_signature_refuses" @{
+        FakeVerifier = "minisign"; RequiredOutput = @("Minisign signature does not exist", "HTTP 404")
+    }),
+    (New-FlowScenario "default_minisign_signature_verified" @{
+        FakeVerifier = "minisign"; ProofAvailable = $true; ExpectedExitCode = 0; ExpectVerifierInvocation = $true
+        RequiredOutput = @("Checksum verified", "Minisign signature verified", "Installed to"); ForbiddenOutput = @("skips release signature verification")
+    }),
+    (New-FlowScenario "explicit_missing_verifier_exception" @{
+        AllowUnverified = $true; ExpectedExitCode = 0
+        RequiredOutput = @("Checksum verified", "-AllowUnverified skips release signature verification", "Installed to"); ForbiddenOutput = @("Minisign signature verified")
+    }),
+    (New-FlowScenario "quiet_does_not_hide_unverified_warning" @{
+        AllowUnverified = $true; Quiet = $true; ExpectedExitCode = 0
+        RequiredOutput = @("-AllowUnverified skips release signature verification"); ForbiddenOutput = @("Minisign signature verified")
+    }),
+    (New-FlowScenario "optout_does_not_skip_available_verifier" @{
+        FakeVerifier = "minisign"; ProofAvailable = $true; VerifierExitCode = 1; AllowUnverified = $true; ExpectVerifierInvocation = $true
+        RequiredOutput = @("Minisign signature verification failed")
+    }),
+    (New-FlowScenario "optout_does_not_skip_missing_proof" @{
+        FakeVerifier = "minisign"; AllowUnverified = $true
+        RequiredOutput = @("Minisign signature does not exist")
+    }),
+    (New-FlowScenario "required_provenance_rejects_optout" @{
+        AllowUnverified = $true; RequireProvenanceSwitch = $true
+        RequiredOutput = @("-AllowUnverified cannot be combined")
+    }),
+    (New-FlowScenario "required_signed_provenance_validated" @{
+        FakeVerifier = "minisign"; ProofAvailable = $true; RequireProvenanceSwitch = $true; ProvenanceVariant = "valid"
+        ExpectedExitCode = 0; ExpectVerifierInvocation = $true
+        RequiredOutput = @("Signed SLSA provenance verified", "Installed to"); ForbiddenOutput = @("skips release signature verification")
+    }),
+    (New-FlowScenario "signed_wrong_provenance_digest_rejected" @{
+        FakeVerifier = "minisign"; ProofAvailable = $true; RequireProvenanceSwitch = $true; ProvenanceVariant = "bad_digest"; ExpectVerifierInvocation = $true
+        RequiredOutput = @("Provenance subject sha256 does not match")
+    }),
+    (New-FlowScenario "env_required_provenance_missing_json_refuses" @{
+        FakeVerifier = "minisign"; ProofAvailable = $true; EnvRequireProvenance = $true; ExpectVerifierInvocation = $true
+        RequiredOutput = @("SLSA provenance JSON does not exist")
+    }),
+    (New-FlowScenario "removed_noverify_refuses" @{
+        NoVerify = $true; RequiredOutput = @("-NoVerify / EE_SKIP_VERIFY=1 is no longer supported")
+    }),
+    (New-FlowScenario "removed_skip_verify_env_refuses" @{
+        EnvSkipVerify = $true; RequiredOutput = @("-NoVerify / EE_SKIP_VERIFY=1 is no longer supported")
+    }),
+    (New-FlowScenario "explicit_historical_sigstore" @{
+        Version = "v0.13.0"; FakeVerifier = "cosign"; ProofAvailable = $true; ExpectedExitCode = 0; ExpectVerifierInvocation = $true
+        RequiredOutput = @("Historical Sigstore signature verified", "Installed to"); ForbiddenOutput = @("Minisign signature verified")
+    }),
+    (New-FlowScenario "modern_release_never_uses_cosign_fallback" @{
+        FakeVerifier = "cosign"; ProofAvailable = $true; RequiredOutput = @("minisign not found")
+    }),
+    (New-FlowScenario "download_failure_never_builds_from_source" @{
+        ArtifactMissing = $true; RequiredOutput = @("Refusing an automatic source build"); ForbiddenOutput = @("Building ee", "Cloning", "Installed to")
+    }),
+    (New-FlowScenario "checksum_remains_required_under_optout" @{
+        AllowUnverified = $true; BadChecksum = $true; RequiredOutput = @("Checksum mismatch")
+    }),
+    (New-FlowScenario "agent_integration_codex_no_other_matches_strict" @{
+        FakeVerifier = "minisign"; ProofAvailable = $true; AgentMarker = $true; NoConfigure = $false; ExpectedExitCode = 0; ExpectVerifierInvocation = $true
+        RequiredOutput = @("Agent integration", "Codex CLI", "Installed to"); ForbiddenOutput = @("Installation failed")
+    })
 )
 
 try {

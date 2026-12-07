@@ -72,9 +72,10 @@ allow = [
 # Gate mode (bd-2efax). `cargo deny check advisories` now FAILS the build on
 # any open RustSec advisory (vulnerability / unmaintained / unsound) or yanked
 # crate anywhere in the resolved tree — including the `fsqlite`/`frankensearch`
-# path-dep stack and `serde_json`. Sigstore signing (release.yml) proves the
-# binary's provenance; this gate proves the signed tree excluded known-CVE
-# crates, closing the false-assurance gap reviewer-p2-r3 flagged.
+# path-dep stack and `serde_json`. Release archives use the pinned minisign
+# epoch2 key (docs/security/release-signing.md). A signature authenticates the
+# bytes; build provenance and this advisory gate are separate evidence. This
+# gate checks the resolved dependency tree against the available advisory DB.
 #
 # With `version = 2` the deprecated per-class severity fields are removed and
 # every advisory class defaults to `deny`. Time-boxed exceptions go in

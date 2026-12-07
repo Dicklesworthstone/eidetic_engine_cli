@@ -1059,7 +1059,14 @@ doc-governance invariants, and `cargo fmt --check`) execute via
 `.github/workflows/ci-static.yml` (never hosted GitHub Actions). A green static
 run is not "CI restored." Releases are cut by hand with `dsr` / the local
 cross-compile flow (see `docs/` release notes and the `dsr` skill), then
-uploaded. Expected assets per release:
+uploaded only after `.20` authorizes the exact staged candidate and channels.
+The signing decision in `docs/security/release-signing.md` selects the existing
+minisign epoch2 Ed25519 key as the sole root for new releases. Both installers
+pin that key and fail closed when signature verification is unavailable or
+invalid. `--allow-unverified` / `-AllowUnverified` permits only a missing
+verifier, with a visible warning and SHA-256 still required; an available
+verifier always runs. Strict provenance cannot opt out. Required staged assets
+for the next authorized release (distinct from the historical inventory below):
 
 - `ee-{target}.tar.xz`
 - `ee-{target}.tar.xz.sha256`
@@ -1077,31 +1084,41 @@ uploaded. Expected assets per release:
   hand-cut release flow before `gh release upload` (`bd-reality-core-convergence-1azkt.68`).
 - `SHA256SUMS`, and `SHA256SUMS.minisig` since v0.17.0
 - `install.sh`, `install.ps1`
+- `ee-v{version}-manifest.json` and `.minisig`, binding the staged asset set.
+- `ee-{target}.provenance.json` and `.provenance.json.minisig`, authenticated
+  under the same epoch2 key and checked separately by strict provenance mode.
+  Signatures authenticate bytes and claims; they do not independently prove
+  the build inputs, reproducibility, or a SLSA build level.
 
-**Assets this list claimed historically and published releases have never
-carried.** Measured with `gh release view <tag> --json assets` across the four
-most recent releases, so this is an observation of the published artifacts, not
-a reading of the release flow:
+**Historical asset inventory for v0.16.0–v0.19.0.** Measured with
+`gh release view <tag> --json assets` across these four releases; this describes
+the published artifacts, not all releases in the project's history or proof
+that the next-release staging contract is complete:
 
 | asset | v0.19.0 | v0.18.0 | v0.17.0 | v0.16.0 |
 |---|---|---|---|---|
 | `ee-v{version}-manifest.json` | 0 | 0 | 0 | 0 |
 | `*.sigstore.json` | 0 | 0 | 0 | 0 |
+| `*.provenance.json` | 0 | 0 | 0 | 0 |
 | `release-probe-{target}.json` | 0 | 0 | 0 | 0 |
 | `*.minisig` | 7 | 7 | 7 | 0 |
 
-- `ee-v{version}-manifest.json` is **not produced by the hand-cut flow.** Whether
-  to restore it or drop the expectation is the open decision on
-  bd-reality-core-convergence-1azkt.7 / `.27`; this list states what ships today
-  rather than pre-empting that. Nothing in `.github/workflows/release.yml` or
-  `scripts/release*` emits it.
+- `ee-v{version}-manifest.json` is **not produced by the hand-cut flow.**
+  The next-release contract retains a signed manifest under
+  `docs/security/release-signing.md`; producing and validating it remains
+  acceptance for bd-reality-core-convergence-1azkt.7 / `.27`. Its absence from
+  v0.16.0–v0.19.0 is not evidence that the staging work is complete.
 - Because there is no manifest, the previous note that hand-cut releases
   "publish `signed: false` in the manifest" described a field in a file that
-  does not exist. Signing status is visible from whether `.minisig` assets are
-  present, which is how v0.16.0 (none) differs from v0.17.0 and v0.18.0.
-- A Sigstore/SLSA asset has never appeared, consistent with the DSR-only
-  policy and hosted GitHub Actions (including the Actions signing job) being
-  disabled repo-wide.
+  does not exist. v0.16.0 has no `.minisig`; v0.17.0–v0.19.0 publish them.
+  Presence of a signature file alone is not authentication: verify it against
+  the pinned epoch2 public key and the exact signed version/filename context.
+- Historical v0.13.0 carries 12 Sigstore bundles and 6 provenance JSON files.
+  The current installers retain only that exact explicitly requested tag's
+  Actions identity, with transparency-log verification; it is not a fallback
+  for another version. DSR-only policy forbids obtaining that Actions identity
+  for new releases. The historical pinned cosign key and maintainer OAuth
+  identity are not accepted roots for new artifacts.
 
 Homebrew (`Dicklesworthstone/homebrew-tap`) is updated by the disabled
 `update-homebrew` job, so a hand-cut release must also bump the formula by

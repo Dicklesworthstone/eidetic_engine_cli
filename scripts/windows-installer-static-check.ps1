@@ -180,7 +180,11 @@ if (Test-Path $installPath) {
     Assert-True `
         -Assertion "no_verify_parameter_declared" `
         -Condition ($paramNames -contains "NoVerify") `
-        -Diagnosis "install.ps1 param block must declare a NoVerify switch"
+        -Diagnosis "install.ps1 must recognize the removed NoVerify switch so it can print its migration error"
+    Assert-True `
+        -Assertion "allow_unverified_parameter_declared" `
+        -Condition ($paramNames -contains "AllowUnverified") `
+        -Diagnosis "install.ps1 must declare the explicit missing-verifier-only AllowUnverified switch"
     Assert-True `
         -Assertion "ee_require_provenance_env_bridge" `
         -Condition ($installText -match '\$env:EE_REQUIRE_PROVENANCE\s+-eq\s+"1"') `
@@ -190,19 +194,48 @@ if (Test-Path $installPath) {
         -Condition ($installText -match '\$env:EE_SKIP_VERIFY\s+-eq\s+"1"') `
         -Diagnosis "install.ps1 must honor EE_SKIP_VERIFY=1 as the NoVerify policy bridge"
     Assert-True `
-        -Assertion "install_help_pins_noverify_scope" `
+        -Assertion "install_rejects_removed_noverify_scope" `
         -Condition (
-            $installText -match 'Skip SHA256 \+ Sigstore verification' -and
-            $installText -match '-NoVerify / EE_SKIP_VERIFY=1'
+            $installText -match '-NoVerify / EE_SKIP_VERIFY=1 is no longer supported' -and
+            $installText -match 'SHA256 verification cannot be skipped'
         ) `
-        -Diagnosis "install.ps1 help must state that -NoVerify / EE_SKIP_VERIFY=1 skips both SHA256 and Sigstore verification"
+        -Diagnosis "install.ps1 must reject -NoVerify / EE_SKIP_VERIFY=1 and preserve mandatory SHA256 verification"
     Assert-True `
-        -Assertion "install_help_pins_provenance_default" `
+        -Assertion "install_help_pins_signature_default" `
         -Condition (
-            $installText -match 'Sigstore\s+signature verification is opt-in via -RequireProvenance\s+/\s+EE_REQUIRE_PROVENANCE=1' -and
-            $installText -match 'missing bundle or cosign is a warning'
+            $installText -match 'signature verification are required by default' -and
+            $installText -match 'A missing verifier is fatal unless -AllowUnverified is explicitly set'
         ) `
-        -Diagnosis "install.ps1 help must state that Sigstore is opt-in by default and missing bundle/cosign only warns unless provenance is required"
+        -Diagnosis "install.ps1 help must state that release signatures are mandatory and AllowUnverified only permits a missing verifier"
+    $minisignKeyPath = Join-Path $RepoRoot "signing/minisign-epoch2.pub"
+    $keyLines = if (Test-Path $minisignKeyPath) { @(Get-Content -LiteralPath $minisignKeyPath) } else { @() }
+    $committedMinisignKey = if ($keyLines.Count -eq 2) { $keyLines[1].Trim() } else { "" }
+    Assert-True `
+        -Assertion "minisign_epoch2_pin_matches_committed_key" `
+        -Condition (
+            -not [string]::IsNullOrWhiteSpace($committedMinisignKey) -and
+            $installText.Contains('$Script:MinisignPublicKey = "' + $committedMinisignKey + '"')
+        ) `
+        -Diagnosis "install.ps1 must embed the full signing/minisign-epoch2.pub public key"
+    Assert-True `
+        -Assertion "historical_sigstore_identity_is_exact_v0130" `
+        -Condition (
+            $installText.Contains('https://github.com/Dicklesworthstone/eidetic_engine_cli/.github/workflows/release.yml@refs/tags/v0.13.0') -and
+            $installText -match '"--certificate-identity", \$Script:CosignIdentity' -and
+            $installText -match '"--insecure-ignore-tlog=false"' -and
+            $installText -notmatch 'heads/main|certificate-identity-regexp'
+        ) `
+        -Diagnosis "Historical Sigstore verification must pin the exact v0.13.0 Actions identity and enforce transparency logging"
+    Assert-True `
+        -Assertion "required_provenance_validates_signed_json" `
+        -Condition (
+            $installText -match 'function Test-ReleaseProvenance' -and
+            $installText -match 'Test-ReleaseSignature -FilePath \$provenancePath' -and
+            $installText -match 'Test-ProvenanceDocument -ProvenancePath \$provenancePath' -and
+            $installText -match 'Provenance subject sha256 does not match' -and
+            $installText -match 'Provenance releaseTag does not match'
+        ) `
+        -Diagnosis "RequireProvenance must verify and validate a separate signed JSON statement, including artifact digest and release tag"
 
     $badInstallExampleLines = @($installLines | Where-Object {
         $_ -match '(?i)\b(Invoke-WebRequest|Invoke-RestMethod|iwr|irm)\b' -and
@@ -364,9 +397,10 @@ if (Test-Path $readmePath) {
         -Condition (
             $readmeText -match '-RequireProvenance' -and
             $readmeText -match 'EE_REQUIRE_PROVENANCE=1' -and
-            $readmeText -match 'enforce Sigstore signature verification'
+            $readmeText -match '(?i)minisign' -and
+            $readmeText -match '-AllowUnverified'
         ) `
-        -Diagnosis "README Windows installer text must document both -RequireProvenance and EE_REQUIRE_PROVENANCE=1 as Sigstore enforcement paths"
+        -Diagnosis "README must document mandatory minisign signatures, the narrow AllowUnverified exception, and both required-provenance controls"
 }
 
 if (Test-Path $releaseWorkflowPath) {
@@ -414,10 +448,12 @@ if (Test-Path $conformancePath) {
         -Condition (
             $conformanceText -match '-NoVerify' -and
             $conformanceText -match 'EE_SKIP_VERIFY=1' -and
+            $conformanceText -match '-AllowUnverified' -and
+            $conformanceText -match '(?i)minisign' -and
             $conformanceText -match '-RequireProvenance' -and
             $conformanceText -match 'EE_REQUIRE_PROVENANCE=1'
         ) `
-        -Diagnosis "tests/CONFORMANCE.md must name -NoVerify, EE_SKIP_VERIFY=1, -RequireProvenance, and EE_REQUIRE_PROVENANCE=1"
+        -Diagnosis "tests/CONFORMANCE.md must name minisign, AllowUnverified, the removed verification bypasses, and both provenance controls"
     Assert-True `
         -Assertion "conformance_matrix_pins_semantic_smoke_vocabulary" `
         -Condition (

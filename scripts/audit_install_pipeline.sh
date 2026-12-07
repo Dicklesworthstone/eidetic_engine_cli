@@ -560,28 +560,37 @@ installer_asset_contract() {
     local homebrew_template="$REPO_ROOT/scripts/homebrew/ee.rb.template"
     local homebrew_update="$REPO_ROOT/scripts/homebrew/update-formula.sh"
 
-    local installer_examples_use_release_assets unix_musl unix_version_normalized unix_sigstore_hard_fail unix_sigstore_bundle_required unix_sigstore_warns_by_default unix_sha256_tool_required unix_sigstore_identity_bound unix_requires_provenance windows_x64 windows_i686_rejected windows_arm64_rejected windows_version_normalized windows_sha256_default windows_noverify_skips_verification windows_sigstore_hard_fail windows_sigstore_bundle_required windows_sigstore_warns_by_default windows_require_provenance_flag windows_require_provenance_env windows_sigstore_identity_bound homebrew_formula_tests_doctor homebrew_formula_fetches_sha_strictly homebrew_formula_normalizes_version_tag
+    # These source markers inventory the implemented policy. They are not a
+    # cryptographic verification run; release acceptance also needs the real
+    # verifier gate against the exact assets selected for publication.
+    local installer_examples_use_release_assets unix_musl unix_version_normalized
+    local unix_minisign_epoch2_pinned unix_signature_hard_fail unix_signature_required_by_default unix_missing_verifier_optout unix_sha256_tool_required unix_historical_sigstore_bound unix_requires_provenance
+    local windows_x64 windows_i686_rejected windows_arm64_rejected windows_version_normalized
+    local windows_minisign_epoch2_pinned windows_sha256_required windows_noverify_rejected windows_signature_hard_fail windows_signature_required_by_default windows_missing_verifier_optout windows_require_provenance_flag windows_require_provenance_env windows_historical_sigstore_bound
+    local homebrew_formula_tests_doctor homebrew_formula_fetches_sha_strictly homebrew_formula_normalizes_version_tag
     installer_examples_use_release_assets=false
     unix_musl=false
     unix_version_normalized=false
-    unix_sigstore_hard_fail=false
-    unix_sigstore_bundle_required=false
-    unix_sigstore_warns_by_default=false
+    unix_minisign_epoch2_pinned=false
+    unix_signature_hard_fail=false
+    unix_signature_required_by_default=false
+    unix_missing_verifier_optout=false
     unix_sha256_tool_required=false
-    unix_sigstore_identity_bound=false
+    unix_historical_sigstore_bound=false
     unix_requires_provenance=false
     windows_x64=false
     windows_i686_rejected=false
     windows_arm64_rejected=false
     windows_version_normalized=false
-    windows_sha256_default=false
-    windows_noverify_skips_verification=false
-    windows_sigstore_hard_fail=false
-    windows_sigstore_bundle_required=false
-    windows_sigstore_warns_by_default=false
+    windows_minisign_epoch2_pinned=false
+    windows_sha256_required=false
+    windows_noverify_rejected=false
+    windows_signature_hard_fail=false
+    windows_signature_required_by_default=false
+    windows_missing_verifier_optout=false
     windows_require_provenance_flag=false
     windows_require_provenance_env=false
-    windows_sigstore_identity_bound=false
+    windows_historical_sigstore_bound=false
     homebrew_formula_tests_doctor=false
     homebrew_formula_fetches_sha_strictly=false
     homebrew_formula_normalizes_version_tag=false
@@ -603,39 +612,67 @@ installer_asset_contract() {
         unix_version_normalized=true
     fi
     if [ -f "$unix_installer" ] \
-        && grep -qF 'err "Sigstore signature verification failed for $file"' "$unix_installer" 2>/dev/null \
+        && grep -qF "EE_RELEASE_MINISIGN_PUBLIC_KEY='RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70'" "$unix_installer" 2>/dev/null \
+        && grep -qF 'minisign -V -Q -m "$file" -P "$EE_RELEASE_MINISIGN_PUBLIC_KEY" -x "$signature"' "$unix_installer" 2>/dev/null \
+        && grep -qF 'expected_comment="eidetic_engine_cli $VERSION ($(basename "$file"))"' "$unix_installer" 2>/dev/null \
+        && grep -qF 'if [ "$comment" != "$expected_comment" ]; then' "$unix_installer" 2>/dev/null; then
+        unix_minisign_epoch2_pinned=true
+    fi
+    if [ -f "$unix_installer" ] \
+        && grep -qF 'err "Minisign signature verification failed for $file"' "$unix_installer" 2>/dev/null \
+        && grep -qF 'err "Historical v0.13.0 Sigstore signature verification failed for $file"' "$unix_installer" 2>/dev/null \
+        && grep -qF 'verify_minisign_signature "$file" "$signature_file" || return 1' "$unix_installer" 2>/dev/null \
+        && grep -qF 'Installation aborted: release signature verification failed' "$unix_installer" 2>/dev/null \
         && ! grep -qF 'Sigstore verification failed. Proceeding anyway.' "$unix_installer" 2>/dev/null; then
-        unix_sigstore_hard_fail=true
+        unix_signature_hard_fail=true
     fi
     if [ -f "$unix_installer" ] \
-        && grep -qF 'Strict verification was requested; cannot continue without a signed bundle.' "$unix_installer" 2>/dev/null \
-        && grep -qF 'if [ "$REQUIRE_PROVENANCE" = "1" ] || [ "$REQUIRE_KEYLESS" = "1" ]; then' "$unix_installer" 2>/dev/null; then
-        unix_sigstore_bundle_required=true
+        && grep -qF 'ALLOW_UNVERIFIED=0' "$unix_installer" 2>/dev/null \
+        && grep -qF 'verifier="minisign" extension="minisig"' "$unix_installer" 2>/dev/null \
+        && grep -qF 'err "$verifier is required to authenticate release $VERSION."' "$unix_installer" 2>/dev/null \
+        && grep -qF 'Signature authentication is required; installation cannot continue.' "$unix_installer" 2>/dev/null \
+        && grep -qF 'if ! verify_release_signature "$TMP/$TAR" "$URL"; then' "$unix_installer" 2>/dev/null; then
+        unix_signature_required_by_default=true
     fi
     if [ -f "$unix_installer" ] \
-        && (grep -qF 'warn "Sigstore bundle not available at $bundle_url; skipping signature verification (sha256 already verified)."' "$unix_installer" 2>/dev/null \
-            || grep -qF 'warn "Sigstore bundle not published at $bundle_url; skipping signature verification (sha256 already verified)."' "$unix_installer" 2>/dev/null) \
-        && grep -qF 'warn "Pass --require-provenance to fail the install when a signed bundle is missing."' "$unix_installer" 2>/dev/null \
-        && grep -qF 'warn "cosign not found; skipping Sigstore signature verification for $file (sha256 already verified)."' "$unix_installer" 2>/dev/null; then
-        unix_sigstore_warns_by_default=true
+        && grep -qF 'if ! command -v "$verifier" >/dev/null 2>&1; then' "$unix_installer" 2>/dev/null \
+        && grep -qF 'if [ "$ALLOW_UNVERIFIED" = "1" ] && [ "$REQUIRE_PROVENANCE" = "0" ] && [ "$REQUIRE_KEYLESS" = "0" ]; then' "$unix_installer" 2>/dev/null \
+        && grep -qF '"WARNING: --allow-unverified: $verifier is unavailable; release signature authentication was SKIPPED for $file. SHA256 verification remains required." >&2' "$unix_installer" 2>/dev/null \
+        && ! grep -qF 'warn "cosign not found; skipping Sigstore signature verification' "$unix_installer" 2>/dev/null; then
+        unix_missing_verifier_optout=true
     fi
     if [ -f "$unix_installer" ] \
-        && grep -qF 'No SHA256 tool found. Install sha256sum or shasum, or set EE_SKIP_VERIFY=1 to bypass verification.' "$unix_installer" 2>/dev/null \
+        && grep -qF 'No SHA256 tool found. Install sha256sum or shasum; SHA256 verification is required.' "$unix_installer" 2>/dev/null \
+        && grep -qF -- '--no-verify / EE_SKIP_VERIFY=1 is retired. SHA256 verification is required.' "$unix_installer" 2>/dev/null \
+        && grep -qF 'if ! verify_checksum "$TMP/$TAR" "$CHECKSUM"; then' "$unix_installer" 2>/dev/null \
         && ! grep -qF 'skipping checksum verification' "$unix_installer" 2>/dev/null; then
         unix_sha256_tool_required=true
     fi
     if [ -f "$unix_installer" ] \
-        && grep -qF -- '--certificate-identity-regexp "${CERT_IDENTITY_REGEXPS[$i]}"' "$unix_installer" 2>/dev/null \
-        && grep -qF -- '--certificate-oidc-issuer "${CERT_OIDC_ISSUERS[$i]}"' "$unix_installer" 2>/dev/null \
-        && grep -qF 'https://token.actions.githubusercontent.com' "$unix_installer" 2>/dev/null; then
-        unix_sigstore_identity_bound=true
+        && grep -qF "HISTORICAL_SIGSTORE_VERSION='v0.13.0'" "$unix_installer" 2>/dev/null \
+        && grep -qF "HISTORICAL_CERT_IDENTITY='https://github.com/Dicklesworthstone/eidetic_engine_cli/.github/workflows/release.yml@refs/tags/v0.13.0'" "$unix_installer" 2>/dev/null \
+        && grep -qF "HISTORICAL_CERT_OIDC_ISSUER='https://token.actions.githubusercontent.com'" "$unix_installer" 2>/dev/null \
+        && grep -qF '[ "$VERSION" = "$HISTORICAL_SIGSTORE_VERSION" ] || return 1' "$unix_installer" 2>/dev/null \
+        && grep -qF -- '--certificate-identity "$HISTORICAL_CERT_IDENTITY"' "$unix_installer" 2>/dev/null \
+        && grep -qF -- '--certificate-oidc-issuer "$HISTORICAL_CERT_OIDC_ISSUER"' "$unix_installer" 2>/dev/null \
+        && grep -qF -- '--insecure-ignore-tlog=false' "$unix_installer" 2>/dev/null \
+        && grep -qF 'Historical $HISTORICAL_SIGSTORE_VERSION must be selected explicitly with --version.' "$unix_installer" 2>/dev/null \
+        && ! grep -qF -- '--certificate-identity-regexp' "$unix_installer" 2>/dev/null; then
+        unix_historical_sigstore_bound=true
     fi
     if [ -f "$unix_installer" ] \
         && grep -qF -- '--require-provenance' "$unix_installer" 2>/dev/null \
         && grep -qF 'EE_REQUIRE_PROVENANCE=1' "$unix_installer" 2>/dev/null \
         && grep -qF 'verify_provenance_bundle "$TMP/$TAR" "$URL"' "$unix_installer" 2>/dev/null \
+        && grep -qF 'verify_release_signature "$provenance_file" "$provenance_url"' "$unix_installer" 2>/dev/null \
         && grep -qF '.provenance.json' "$unix_installer" 2>/dev/null \
-        && grep -qF 'Cargo.lock blake3 dependency' "$unix_installer" 2>/dev/null; then
+        && grep -qF 'https://in-toto.io/Statement/v1' "$unix_installer" 2>/dev/null \
+        && grep -qF 'https://slsa.dev/provenance/v1' "$unix_installer" 2>/dev/null \
+        && grep -qF 'provenance subject sha256 does not match downloaded artifact' "$unix_installer" 2>/dev/null \
+        && grep -qF 'provenance releaseTag does not match selected release' "$unix_installer" 2>/dev/null \
+        && grep -qF 'provenance target does not match artifact' "$unix_installer" 2>/dev/null \
+        && grep -qF 'provenance requires exactly one canonical source dependency' "$unix_installer" 2>/dev/null \
+        && grep -qF 'provenance requires exactly one Cargo.lock dependency' "$unix_installer" 2>/dev/null; then
         unix_requires_provenance=true
     fi
     if [ -f "$windows_installer" ] && grep -qF '"AMD64" { return "x86_64-pc-windows-msvc" }' "$windows_installer" 2>/dev/null; then
@@ -658,41 +695,56 @@ installer_asset_contract() {
         windows_version_normalized=true
     fi
     if [ -f "$windows_installer" ] \
+        && grep -qF '$Script:MinisignPublicKey = "RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70"' "$windows_installer" 2>/dev/null \
+        && grep -qF 'minisign -V -Q -m $FilePath -P $Script:MinisignPublicKey -x $SignaturePath' "$windows_installer" 2>/dev/null \
+        && grep -qF '$expectedComment = "eidetic_engine_cli $VersionTag ($([System.IO.Path]::GetFileName($FilePath)))"' "$windows_installer" 2>/dev/null \
+        && grep -qF '$trustedComment.Count -ne 1 -or [string]$trustedComment[0] -cne $expectedComment' "$windows_installer" 2>/dev/null; then
+        windows_minisign_epoch2_pinned=true
+    fi
+    if [ -f "$windows_installer" ] \
         && grep -qF 'Test-Sha256 -FilePath $tarballPath -ExpectedHash $Checksum' "$windows_installer" 2>/dev/null \
-        && grep -qF 'Write-ErrorExit "Could not fetch checksum: $($_.Exception.Message)"' "$windows_installer" 2>/dev/null; then
-        windows_sha256_default=true
+        && grep -qF 'Write-ErrorExit "Could not fetch checksum: $($_.Exception.Message)"' "$windows_installer" 2>/dev/null \
+        && ! grep -qF 'Write-Warning2 "Verification skipped' "$windows_installer" 2>/dev/null; then
+        windows_sha256_required=true
     fi
     if [ -f "$windows_installer" ] \
         && grep -qF 'if ($NoVerify) {' "$windows_installer" 2>/dev/null \
-        && grep -qF 'Write-Warning2 "Verification skipped (-NoVerify / EE_SKIP_VERIFY=1)"' "$windows_installer" 2>/dev/null \
-        && grep -qF '} else {' "$windows_installer" 2>/dev/null; then
-        windows_noverify_skips_verification=true
+        && grep -qF 'Write-ErrorExit "-NoVerify / EE_SKIP_VERIFY=1 is no longer supported: SHA256 verification cannot be skipped.' "$windows_installer" 2>/dev/null; then
+        windows_noverify_rejected=true
     fi
     if [ -f "$windows_installer" ] \
-        && grep -qF 'Write-ErrorExit "Sigstore signature verification failed: $output"' "$windows_installer" 2>/dev/null; then
-        windows_sigstore_hard_fail=true
+        && grep -qF 'if ($verificationExitCode -ne 0) {' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Write-ErrorExit "Minisign signature verification failed for' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Write-ErrorExit "Historical Sigstore signature verification failed: $output"' "$windows_installer" 2>/dev/null; then
+        windows_signature_hard_fail=true
     fi
     if [ -f "$windows_installer" ] \
-        && grep -qF 'if ($cosign) {' "$windows_installer" 2>/dev/null \
-        && grep -qF 'Invoke-DownloadFile -Url "$effectiveUrl.sigstore.json" -OutFile $sigstorePath' "$windows_installer" 2>/dev/null \
-        && (grep -qF 'Write-ErrorExit "Sigstore bundle unavailable: $($_.Exception.Message). Cannot verify signature (required by -RequireProvenance)."' "$windows_installer" 2>/dev/null \
-            || grep -qF 'Write-ErrorExit "Sigstore bundle does not exist at $bundleUrl (HTTP 404). This release genuinely does not publish a signed bundle; strict verification cannot succeed against it."' "$windows_installer" 2>/dev/null) \
-        && grep -qF 'if ($RequireProvenance) {' "$windows_installer" 2>/dev/null; then
-        windows_sigstore_bundle_required=true
+        && grep -qF '[switch]$AllowUnverified,' "$windows_installer" 2>/dev/null \
+        && grep -qF '$verifierName = if ($VersionTag -ceq $Script:HistoricalSigstoreTag) { "cosign" } else { "minisign" }' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Write-ErrorExit "$verifierName not found.' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Write-ErrorExit "$Description does not exist at $Url (HTTP 404). Signature verification cannot be skipped."' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Test-ReleaseSignature -FilePath $tarballPath -ArtifactUrl $effectiveUrl -VersionTag $Version' "$windows_installer" 2>/dev/null; then
+        windows_signature_required_by_default=true
     fi
     if [ -f "$windows_installer" ] \
-        && (grep -qF 'Write-Warning2 "Sigstore bundle unavailable: $($_.Exception.Message); skipping signature verification (SHA256 already verified)."' "$windows_installer" 2>/dev/null \
-            || grep -qF 'Write-Warning2 "Sigstore bundle not published at $bundleUrl; skipping signature verification (SHA256 already verified)."' "$windows_installer" 2>/dev/null) \
-        && grep -qF 'Write-Warning2 "Pass -RequireProvenance to fail the install when a signed bundle is missing."' "$windows_installer" 2>/dev/null \
-        && grep -qF 'Write-Warning2 "cosign not found; skipping Sigstore signature verification (SHA256 already verified)."' "$windows_installer" 2>/dev/null \
-        && grep -qF 'Write-Warning2 "Install cosign and pass -RequireProvenance to enforce signature verification."' "$windows_installer" 2>/dev/null; then
-        windows_sigstore_warns_by_default=true
+        && grep -qF 'if ($verifier) { return $verifier }' "$windows_installer" 2>/dev/null \
+        && grep -qF 'if ($AllowUnverified -and -not $RequireProvenance -and -not $Script:RequireHistoricalKeyless) {' "$windows_installer" 2>/dev/null \
+        && grep -qF '[Console]::Error.WriteLine("WARNING: $verifierName not found; -AllowUnverified skips release signature verification. SHA256 is still required, but does not authenticate the publisher.")' "$windows_installer" 2>/dev/null \
+        && ! grep -qF 'Write-Warning2 "cosign not found; skipping Sigstore signature verification' "$windows_installer" 2>/dev/null; then
+        windows_missing_verifier_optout=true
     fi
     if [ -f "$windows_installer" ] \
         && grep -qF '[switch]$RequireProvenance' "$windows_installer" 2>/dev/null \
-        && grep -qF 'cosign not found but -RequireProvenance was set' "$windows_installer" 2>/dev/null \
-        && (grep -qF 'required by -RequireProvenance' "$windows_installer" 2>/dev/null \
-            || grep -qF 'strict verification cannot succeed against it' "$windows_installer" 2>/dev/null); then
+        && grep -qF 'Test-ReleaseSignature -FilePath $provenancePath -ArtifactUrl $provenanceUrl -VersionTag $VersionTag' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Test-ProvenanceDocument -ProvenancePath $provenancePath -TarballPath $TarballPath -VersionTag $VersionTag -Target $Target' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Required provenance was not signature-verified.' "$windows_installer" 2>/dev/null \
+        && grep -qF 'https://in-toto.io/Statement/v1' "$windows_installer" 2>/dev/null \
+        && grep -qF 'https://slsa.dev/provenance/v1' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Provenance subject sha256 does not match the downloaded artifact.' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Provenance releaseTag does not match the requested release.' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Provenance target does not match the downloaded artifact.' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Provenance must name exactly one source git commit dependency for the official repository.' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Provenance must name exactly one Cargo.lock blake3 dependency.' "$windows_installer" 2>/dev/null; then
         windows_require_provenance_flag=true
     fi
     if [ -f "$windows_installer" ] \
@@ -701,10 +753,16 @@ installer_asset_contract() {
         windows_require_provenance_env=true
     fi
     if [ -f "$windows_installer" ] \
-        && grep -qF -- '--certificate-identity-regexp", $Script:CosignIdentityRegexp' "$windows_installer" 2>/dev/null \
+        && grep -qF '$Script:HistoricalSigstoreTag = "v0.13.0"' "$windows_installer" 2>/dev/null \
+        && grep -qF '$Script:CosignIdentity = "https://github.com/Dicklesworthstone/eidetic_engine_cli/.github/workflows/release.yml@refs/tags/v0.13.0"' "$windows_installer" 2>/dev/null \
+        && grep -qF '$Script:CosignOidcIssuer     = "https://token.actions.githubusercontent.com"' "$windows_installer" 2>/dev/null \
+        && grep -qF 'if ($VersionTag -cne $Script:HistoricalSigstoreTag) {' "$windows_installer" 2>/dev/null \
+        && grep -qF -- '--certificate-identity", $Script:CosignIdentity' "$windows_installer" 2>/dev/null \
         && grep -qF -- '--certificate-oidc-issuer",     $Script:CosignOidcIssuer' "$windows_installer" 2>/dev/null \
-        && grep -qF 'https://token.actions.githubusercontent.com' "$windows_installer" 2>/dev/null; then
-        windows_sigstore_identity_bound=true
+        && grep -qF -- '--insecure-ignore-tlog=false' "$windows_installer" 2>/dev/null \
+        && grep -qF 'Refusing to select the historical trust root automatically.' "$windows_installer" 2>/dev/null \
+        && ! grep -qF -- '--certificate-identity-regexp' "$windows_installer" 2>/dev/null; then
+        windows_historical_sigstore_bound=true
     fi
     if [ -f "$homebrew_template" ] \
         && grep -qF 'system "#{bin}/ee", "doctor", "--json"' "$homebrew_template" 2>/dev/null; then
@@ -726,50 +784,57 @@ installer_asset_contract() {
         --argjson installer_examples_use_release_assets "$installer_examples_use_release_assets" \
         --argjson unix_musl "$unix_musl" \
         --argjson unix_version_normalized "$unix_version_normalized" \
-        --argjson unix_sigstore_hard_fail "$unix_sigstore_hard_fail" \
-        --argjson unix_sigstore_bundle_required "$unix_sigstore_bundle_required" \
-        --argjson unix_sigstore_warns_by_default "$unix_sigstore_warns_by_default" \
+        --argjson unix_minisign_epoch2_pinned "$unix_minisign_epoch2_pinned" \
+        --argjson unix_signature_hard_fail "$unix_signature_hard_fail" \
+        --argjson unix_signature_required_by_default "$unix_signature_required_by_default" \
+        --argjson unix_missing_verifier_optout "$unix_missing_verifier_optout" \
         --argjson unix_sha256_tool_required "$unix_sha256_tool_required" \
-        --argjson unix_sigstore_identity_bound "$unix_sigstore_identity_bound" \
+        --argjson unix_historical_sigstore_bound "$unix_historical_sigstore_bound" \
         --argjson unix_requires_provenance "$unix_requires_provenance" \
         --argjson windows_x64 "$windows_x64" \
         --argjson windows_i686_rejected "$windows_i686_rejected" \
         --argjson windows_arm64_rejected "$windows_arm64_rejected" \
         --argjson windows_version_normalized "$windows_version_normalized" \
-        --argjson windows_sha256_default "$windows_sha256_default" \
-        --argjson windows_noverify_skips_verification "$windows_noverify_skips_verification" \
-        --argjson windows_sigstore_hard_fail "$windows_sigstore_hard_fail" \
-        --argjson windows_sigstore_bundle_required "$windows_sigstore_bundle_required" \
-        --argjson windows_sigstore_warns_by_default "$windows_sigstore_warns_by_default" \
+        --argjson windows_minisign_epoch2_pinned "$windows_minisign_epoch2_pinned" \
+        --argjson windows_sha256_required "$windows_sha256_required" \
+        --argjson windows_noverify_rejected "$windows_noverify_rejected" \
+        --argjson windows_signature_hard_fail "$windows_signature_hard_fail" \
+        --argjson windows_signature_required_by_default "$windows_signature_required_by_default" \
+        --argjson windows_missing_verifier_optout "$windows_missing_verifier_optout" \
         --argjson windows_require_provenance_flag "$windows_require_provenance_flag" \
         --argjson windows_require_provenance_env "$windows_require_provenance_env" \
-        --argjson windows_sigstore_identity_bound "$windows_sigstore_identity_bound" \
+        --argjson windows_historical_sigstore_bound "$windows_historical_sigstore_bound" \
         --argjson homebrew_formula_tests_doctor "$homebrew_formula_tests_doctor" \
         --argjson homebrew_formula_fetches_sha_strictly "$homebrew_formula_fetches_sha_strictly" \
         --argjson homebrew_formula_normalizes_version_tag "$homebrew_formula_normalizes_version_tag" \
         '{
             probe_status: "ok",
+            probe_kind: "static_source_inventory",
+            release_trust_policy: "minisign_epoch2_v1",
+            cryptographic_verification_performed: false,
             installer_examples_use_release_assets: $installer_examples_use_release_assets,
             unix_installer_supports_musl_asset: $unix_musl,
             unix_installer_normalizes_version_tag: $unix_version_normalized,
-            unix_installer_fails_on_bad_sigstore: $unix_sigstore_hard_fail,
-            unix_installer_requires_sigstore_bundle_with_cosign: $unix_sigstore_bundle_required,
-            unix_installer_warns_on_missing_sigstore_by_default: $unix_sigstore_warns_by_default,
+            unix_installer_pins_minisign_epoch2: $unix_minisign_epoch2_pinned,
+            unix_installer_fails_on_bad_signature: $unix_signature_hard_fail,
+            unix_installer_requires_signature_by_default: $unix_signature_required_by_default,
+            unix_installer_limits_optout_to_missing_verifier: $unix_missing_verifier_optout,
             unix_installer_requires_sha256_tool: $unix_sha256_tool_required,
-            unix_installer_binds_sigstore_identity: $unix_sigstore_identity_bound,
+            unix_installer_binds_exact_historical_sigstore: $unix_historical_sigstore_bound,
             unix_installer_supports_required_provenance: $unix_requires_provenance,
             windows_installer_supports_x64_asset: $windows_x64,
             windows_installer_rejects_unbuilt_i686: $windows_i686_rejected,
             windows_installer_rejects_unbuilt_arm64: $windows_arm64_rejected,
             windows_installer_normalizes_version_tag: $windows_version_normalized,
-            windows_installer_requires_sha256_by_default: $windows_sha256_default,
-            windows_installer_noverify_skips_verification: $windows_noverify_skips_verification,
-            windows_installer_fails_on_bad_sigstore: $windows_sigstore_hard_fail,
-            windows_installer_requires_sigstore_bundle_with_cosign: $windows_sigstore_bundle_required,
-            windows_installer_warns_on_missing_sigstore_by_default: $windows_sigstore_warns_by_default,
+            windows_installer_pins_minisign_epoch2: $windows_minisign_epoch2_pinned,
+            windows_installer_requires_sha256: $windows_sha256_required,
+            windows_installer_rejects_noverify: $windows_noverify_rejected,
+            windows_installer_fails_on_bad_signature: $windows_signature_hard_fail,
+            windows_installer_requires_signature_by_default: $windows_signature_required_by_default,
+            windows_installer_limits_optout_to_missing_verifier: $windows_missing_verifier_optout,
             windows_installer_supports_required_provenance: $windows_require_provenance_flag,
             windows_installer_honors_required_provenance_env: $windows_require_provenance_env,
-            windows_installer_binds_sigstore_identity: $windows_sigstore_identity_bound,
+            windows_installer_binds_exact_historical_sigstore: $windows_historical_sigstore_bound,
             homebrew_formula_tests_doctor_json: $homebrew_formula_tests_doctor,
             homebrew_formula_fetches_sha_strictly: $homebrew_formula_fetches_sha_strictly,
             homebrew_formula_normalizes_version_tag: $homebrew_formula_normalizes_version_tag,
@@ -777,24 +842,26 @@ installer_asset_contract() {
                 $unix_musl
                 and $installer_examples_use_release_assets
                 and $unix_version_normalized
-                and $unix_sigstore_hard_fail
-                and $unix_sigstore_bundle_required
-                and $unix_sigstore_warns_by_default
+                and $unix_minisign_epoch2_pinned
+                and $unix_signature_hard_fail
+                and $unix_signature_required_by_default
+                and $unix_missing_verifier_optout
                 and $unix_sha256_tool_required
-                and $unix_sigstore_identity_bound
+                and $unix_historical_sigstore_bound
                 and $unix_requires_provenance
                 and $windows_x64
                 and $windows_i686_rejected
                 and $windows_arm64_rejected
                 and $windows_version_normalized
-                and $windows_sha256_default
-                and $windows_noverify_skips_verification
-                and $windows_sigstore_hard_fail
-                and $windows_sigstore_bundle_required
-                and $windows_sigstore_warns_by_default
+                and $windows_minisign_epoch2_pinned
+                and $windows_sha256_required
+                and $windows_noverify_rejected
+                and $windows_signature_hard_fail
+                and $windows_signature_required_by_default
+                and $windows_missing_verifier_optout
                 and $windows_require_provenance_flag
                 and $windows_require_provenance_env
-                and $windows_sigstore_identity_bound
+                and $windows_historical_sigstore_bound
                 and $homebrew_formula_tests_doctor
                 and $homebrew_formula_fetches_sha_strictly
                 and $homebrew_formula_normalizes_version_tag
