@@ -17654,6 +17654,8 @@ pub fn unrelated_context() -> u64 {{
             crate::pack::PACK_HASH_TEXT_FOOTER_PLACEHOLDER,
         );
         request.query = format!("Preserve literal footer evidence {literal_footer}");
+        // A response carries exactly the request that produced its pack.
+        draft.query = request.query.clone();
         let source_content = format!(
             "Keep ee.pack.hash.self.v1 literal in the selected body.{literal_footer}This is source text, not the terminal identity footer."
         );
