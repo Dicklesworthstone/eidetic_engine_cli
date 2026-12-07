@@ -45411,7 +45411,7 @@ where
         task_paths: args.task_paths.clone(),
         workspace_path: workspace_path.clone(),
         bead_id: args.bead_id.clone(),
-        database_path: Some(resolved_database_path),
+        database_path: Some(resolved_database_path.clone()),
         index_dir: Some(resolved_index_dir),
         query: args.query.clone(),
         speed: args.speed,
@@ -45477,6 +45477,28 @@ where
         };
     }
 
+    // A persisted pack advances the agent's baseline during run_pack. Capture
+    // the prior hash now so a normal writable --since last cannot diff itself.
+    let delta_prior = args
+        .since
+        .as_deref()
+        .filter(|_| !args.explain_gaps)
+        .map(|since| {
+            let since = since.trim();
+            ContextDeltaPrior {
+                database_path: &resolved_database_path,
+                workspace_path: &workspace_path,
+                baseline: if since.eq_ignore_ascii_case("last") {
+                    resolve_last_baseline_hash(
+                        &resolved_database_path,
+                        &workspace_path,
+                        args.task_key.as_deref(),
+                    )
+                } else {
+                    Ok(LastBaselineResolution::Resolved(since.to_owned()))
+                },
+            }
+        });
     if args.stream && !args.explain_gaps {
         let request = match context_request_from_options(&options) {
             Ok(request) => request,
@@ -45546,7 +45568,7 @@ where
             context_renderer,
             context_format,
             args,
-            &workspace_path,
+            delta_prior,
             &mut response,
             render_options,
             &mut delta_sink,
@@ -45616,7 +45638,7 @@ where
                 context_renderer,
                 context_format,
                 args,
-                &workspace_path,
+                delta_prior,
                 &mut response,
                 render_options,
                 stdout,
@@ -45648,11 +45670,17 @@ where
 
 const CONTEXT_DELTA_PRIOR_LOOKUP_LIMIT: u32 = 16;
 
+struct ContextDeltaPrior<'a> {
+    database_path: &'a Path,
+    workspace_path: &'a Path,
+    baseline: Result<LastBaselineResolution, String>,
+}
+
 fn maybe_write_context_delta<W, E>(
     renderer: output::Renderer,
     requested_format: OutputFormat,
     args: &ContextArgs,
-    workspace_path: &Path,
+    prior: Option<ContextDeltaPrior<'_>>,
     response: &mut ContextResponse,
     render_options: output::ContextJsonRenderOptions,
     stdout: &mut W,
@@ -45662,84 +45690,60 @@ where
     W: Write,
     E: Write,
 {
-    let prior_pack_hash = args.since.as_deref()?.trim();
-    if prior_pack_hash.is_empty() {
-        push_context_delta_degradation(
-            response,
-            CONTEXT_DELTA_PRIOR_UNKNOWN_CODE,
-            ContextResponseSeverity::Low,
-            "Prior pack hash is empty; emitting the full pack instead.",
-            // bd-n0vkg: route every context_delta_prior_unknown emission
-            // through the fixture-pinned repair string. See
-            // tests/contracts/context_delta_prior_unknown_repair_pinned.rs.
-            Some(CONTEXT_DELTA_PRIOR_UNKNOWN_REPAIR.to_string()),
-        );
-        return None;
-    }
-
-    // bd-7lvbg.6: `--since last` resolves the baseline from the per-agent
-    // ledger instead of making the agent bookkeep pack hashes across
-    // sessions. Every miss is an honest full-pack fallback.
-    let resolved_last_hash;
-    let prior_pack_hash = if prior_pack_hash.eq_ignore_ascii_case("last") {
-        let database_path = crate::core::config_surface::resolve_workspace_database_path(
-            workspace_path,
-            args.database.as_deref(),
-        )
-        .unwrap_or_else(|_| {
-            args.database
-                .clone()
-                .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"))
-        });
-        match resolve_last_baseline_hash(&database_path, workspace_path, args.task_key.as_deref()) {
-            Ok(LastBaselineResolution::Resolved(hash)) => {
-                resolved_last_hash = hash;
-                resolved_last_hash.as_str()
-            }
-            Ok(LastBaselineResolution::NoAgentIdentity) => {
-                push_context_delta_degradation(
-                    response,
-                    CONTEXT_DELTA_NO_BASELINE_CODE,
-                    ContextResponseSeverity::Info,
-                    "`--since last` needs an agent identity, but EE_AGENT_NAME is unset; \
-                     emitting the full pack instead.",
-                    Some(
-                        "Set EE_AGENT_NAME, or pass an explicit pack hash to --since.".to_string(),
-                    ),
-                );
-                return None;
-            }
-            Ok(LastBaselineResolution::NoBaseline) => {
-                push_context_delta_degradation(
-                    response,
-                    CONTEXT_DELTA_NO_BASELINE_CODE,
-                    ContextResponseSeverity::Info,
-                    "No recorded pack baseline exists for this agent in this workspace; \
-                     emitting the full pack instead.",
-                    Some(
-                        "Run one persisted pack first (a non --read-only pack records the \
-                         baseline automatically), or pass an explicit pack hash to --since."
-                            .to_string(),
-                    ),
-                );
-                return None;
-            }
-            Err(error) => {
-                push_context_delta_degradation(
-                    response,
-                    CONTEXT_DELTA_NO_BASELINE_CODE,
-                    ContextResponseSeverity::Info,
-                    format!(
-                        "The pack baseline ledger could not be read: {error}; emitting the \
-                         full pack instead."
-                    ),
-                    Some("Pass an explicit pack hash to --since, or run ee doctor.".to_string()),
-                );
-                return None;
-            }
+    let prior = prior?;
+    let prior_pack_hash = match prior.baseline {
+        Ok(LastBaselineResolution::Resolved(hash)) if hash.is_empty() => {
+            push_context_delta_degradation(
+                response,
+                CONTEXT_DELTA_PRIOR_UNKNOWN_CODE,
+                ContextResponseSeverity::Low,
+                "Prior pack hash is empty; emitting the full pack instead.",
+                Some(CONTEXT_DELTA_PRIOR_UNKNOWN_REPAIR.to_string()),
+            );
+            return None;
         }
-    } else {
-        prior_pack_hash
+        Ok(LastBaselineResolution::Resolved(hash)) => hash,
+        Ok(LastBaselineResolution::NoAgentIdentity) => {
+            push_context_delta_degradation(
+                response,
+                CONTEXT_DELTA_NO_BASELINE_CODE,
+                ContextResponseSeverity::Info,
+                "`--since last` needs an agent identity, but EE_AGENT_NAME is unset; \
+                 emitting the full pack instead.",
+                Some(
+                    "Set EE_AGENT_NAME, or pass an explicit pack hash to --since.".to_string(),
+                ),
+            );
+            return None;
+        }
+        Ok(LastBaselineResolution::NoBaseline) => {
+            push_context_delta_degradation(
+                response,
+                CONTEXT_DELTA_NO_BASELINE_CODE,
+                ContextResponseSeverity::Info,
+                "No recorded pack baseline exists for this agent in this workspace; \
+                 emitting the full pack instead.",
+                Some(
+                    "Run one persisted pack first (a non --read-only pack records the \
+                     baseline automatically), or pass an explicit pack hash to --since."
+                        .to_string(),
+                ),
+            );
+            return None;
+        }
+        Err(error) => {
+            push_context_delta_degradation(
+                response,
+                CONTEXT_DELTA_NO_BASELINE_CODE,
+                ContextResponseSeverity::Info,
+                format!(
+                    "The pack baseline ledger could not be read: {error}; emitting the \
+                     full pack instead."
+                ),
+                Some("Pass an explicit pack hash to --since, or run ee doctor.".to_string()),
+            );
+            return None;
+        }
     };
 
     // bd-7lvbg.6: markdown gets a real delta rendering (added in full,
@@ -45772,14 +45776,10 @@ where
         return None;
     }
 
-    let database_path = args
-        .database
-        .clone()
-        .unwrap_or_else(|| workspace_path.join(".ee").join("ee.db"));
     let prior = match load_context_delta_prior_snapshot(
-        &database_path,
-        workspace_path,
-        prior_pack_hash,
+        prior.database_path,
+        prior.workspace_path,
+        &prior_pack_hash,
     ) {
         Ok(Some(prior)) => prior,
         Ok(None) => {
