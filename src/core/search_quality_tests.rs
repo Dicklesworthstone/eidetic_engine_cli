@@ -234,6 +234,19 @@ impl Fixture {
     }
 
     fn publish_index(&self) -> crate::core::index::TestWorkspaceEmbedderStackGuard {
+        self.publish_index_reporting(crate::core::index::IndexRebuildStatus::Success)
+    }
+
+    /// An empty store still publishes a complete generation; the rebuild
+    /// reports it as `no_documents`.
+    fn publish_empty_index(&self) -> crate::core::index::TestWorkspaceEmbedderStackGuard {
+        self.publish_index_reporting(crate::core::index::IndexRebuildStatus::NoDocuments)
+    }
+
+    fn publish_index_reporting(
+        &self,
+        status: crate::core::index::IndexRebuildStatus,
+    ) -> crate::core::index::TestWorkspaceEmbedderStackGuard {
         let guard = crate::core::index::install_test_hash_workspace_embedder(&self.workspace);
         let report = crate::core::index::rebuild_index(&crate::core::index::IndexRebuildOptions {
             workspace_path: self.root.clone(),
@@ -242,10 +255,7 @@ impl Fixture {
             dry_run: false,
         })
         .unwrap();
-        assert_eq!(
-            report.status,
-            crate::core::index::IndexRebuildStatus::Success
-        );
+        assert_eq!(report.status, status);
         guard
     }
 }
@@ -2200,7 +2210,7 @@ fn filtered_collection_reports_a_real_candidate_ceiling_without_claiming_absence
 fn empty_search_with_memory_filters_keeps_empty_result_diagnostics() {
     let fixture = Fixture::new();
     let options = fixture.options();
-    let _embedder = fixture.publish_index();
+    let _embedder = fixture.publish_empty_index();
     fixture.db.close().unwrap();
     let fields = [TypedMemoryFieldFilter::parse("family=target-cache").unwrap()];
     let run = run_search_with_performance_and_filters(&options, Some("failure"), &fields).unwrap();
