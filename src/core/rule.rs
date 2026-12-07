@@ -8020,6 +8020,8 @@ mod tests {
             let before = index_files(&workspace_index)?;
             ensure(!before.is_empty(), "default index was published")?;
             let store_dir = temp.path().join("alternate").join(store_marker);
+            // Writes refuse an address whose store directory does not exist.
+            fs::create_dir_all(&store_dir).map_err(|error| error.to_string())?;
             let database = store_dir.join("ee.db");
             let added = create_rule(
                 Some(&database),
