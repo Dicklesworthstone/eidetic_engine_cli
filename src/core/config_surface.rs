@@ -31,7 +31,8 @@ use crate::config::{
     GRAPH_WITNESSES_ALGORITHM_TTL_DAYS_KEY, GRAPH_WITNESSES_RETENTION_DAYS_KEY,
     MEMORY_INCLUDE_GLOBAL_KEY, MEMORY_PARTICIPATE_KEY, PACK_CANDIDATE_POOL_KEY,
     PACK_MMR_LAMBDA_KEY, PathExpander, RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
-    RUNTIME_IMPORT_BATCH_SIZE_KEY, SCORING_CANDIDATE_MULTIPLIER_KEY, SCORING_CONFIDENCE_FLOOR_KEY,
+    RUNTIME_IMPORT_BATCH_SIZE_KEY, SCORING_ANCHOR_MATCH_BIAS_CAP_KEY,
+    SCORING_CANDIDATE_MULTIPLIER_KEY, SCORING_CONFIDENCE_FLOOR_KEY,
     SCORING_ESTABLISHED_MULTIPLIER_KEY, SCORING_HARMFUL_PENALTY_FLOOR_KEY,
     SCORING_HARMFUL_PENALTY_PER_HIT_KEY, SCORING_RECENCY_TAU_DAYS_KEY,
     SCORING_SCOPE_MATCH_BONUS_KEY, SCORING_UTILITY_FLOOR_KEY, SEARCH_DEFAULT_SPEED_KEY,
@@ -1479,6 +1480,11 @@ fn config_key_spec(key: &str) -> Option<GraphKeySpec> {
             path: &["scoring", "established_multiplier"],
             kind: GraphValueKind::ScoringFloat,
         }),
+        SCORING_ANCHOR_MATCH_BIAS_CAP_KEY => Some(GraphKeySpec {
+            key: SCORING_ANCHOR_MATCH_BIAS_CAP_KEY,
+            path: &["scoring", "anchor_match_bias_cap"],
+            kind: GraphValueKind::ScoringFloat,
+        }),
         PACK_CANDIDATE_POOL_KEY => Some(GraphKeySpec {
             key: PACK_CANDIDATE_POOL_KEY,
             path: &["pack", "candidate_pool"],
@@ -1702,6 +1708,7 @@ fn parse_graph_value(spec: GraphKeySpec, raw: &str) -> Result<TomlScalar, Config
                 SCORING_RECENCY_TAU_DAYS_KEY => "a positive finite number representable as f32",
                 SCORING_SCOPE_MATCH_BONUS_KEY => "a finite number in the range 1.0..=2.0",
                 SCORING_ESTABLISHED_MULTIPLIER_KEY => "a finite number in the range 0.0..=2.0",
+                SCORING_ANCHOR_MATCH_BIAS_CAP_KEY => "a finite number in the range 0.0..=0.08",
                 _ => "a finite number in the range 0.0..=1.0",
             };
             let value = parse_finite_float(spec, raw, expected)?;
@@ -2788,7 +2795,7 @@ cache_results = 120
         fs::create_dir_all(temp.path().join(".ee")).map_err(|error| error.to_string())?;
         fs::write(&path, "# Keep this comment\n[search]\nrerank = \"off\"\n")
             .map_err(|error| error.to_string())?;
-        for (key, value) in [
+        let settings = [
             ("scoring.recency_tau_days", "90"),
             ("scoring.confidence_floor", "0.25"),
             ("scoring.utility_floor", "0.75"),
@@ -2797,7 +2804,9 @@ cache_results = 120
             ("scoring.scope_match_bonus", "1.5"),
             ("scoring.candidate_multiplier", "0.75"),
             ("scoring.established_multiplier", "1.25"),
-        ] {
+            ("scoring.anchor_match_bias_cap", "0.05"),
+        ];
+        for (key, value) in settings {
             let before = fs::read(&path).map_err(|error| error.to_string())?;
             let dry = set_config(&options, key, value, true)
                 .map_err(|error| format!("dry-run {key}: {error}"))?;
@@ -2819,9 +2828,13 @@ cache_results = 120
             }
         }
         let shown = show_config(&options, Some("scoring.*")).map_err(|error| error.to_string())?;
-        if shown.entries.len() != 8 || shown.entries.iter().any(|entry| entry.source != "project") {
+        if shown.entries.len() != settings.len()
+            || shown.entries.iter().any(|entry| {
+                entry.source != "project" || !settings.iter().any(|(key, _)| *key == entry.key)
+            })
+        {
             return Err(format!(
-                "scoring show must expose all eight project settings: {shown:?}"
+                "scoring show must expose every scoring setting as a project setting: {shown:?}"
             ));
         }
         let contents = fs::read_to_string(&path).map_err(|error| error.to_string())?;
@@ -2847,6 +2860,8 @@ cache_results = 120
             ("scoring.scope_match_bonus", "2.1"),
             ("scoring.candidate_multiplier", "1.1"),
             ("scoring.established_multiplier", "2.1"),
+            ("scoring.anchor_match_bias_cap", "-0.01"),
+            ("scoring.anchor_match_bias_cap", "0.09"),
             (
                 "scoring.confidence_floor",
                 "0.5\n[search]\nrerank = \"off\"",
