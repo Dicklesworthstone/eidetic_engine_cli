@@ -1457,6 +1457,8 @@ mod tests {
     fn read_only_semantic_pack_names_cold_daemon_fallback_without_writes() -> TestResult {
         let (mut options, workspace_id, memory_id, _guard) = daemon_pack_retrieval_fixture()?;
         options.source_mode = crate::core::search::SearchSourceMode::Hybrid;
+        // The fixture reads at Instant speed, which is lexical-only.
+        options.speed = crate::search::SpeedMode::Default;
         let database = options.database_path.as_ref().ok_or("fixture database")?;
         // Snapshot the registry before the pack runs so the post-condition below can be
         // differential. Whether a real embed model is installed on the host is not this
@@ -1987,9 +1989,11 @@ mod tests {
         }
 
         let (mut options, workspace_id, memory_id, _guard) = daemon_pack_retrieval_fixture()?;
-        // Instant intentionally skips automatic index repair; this fixture
-        // exercises the ordinary read-only versus writable reconciliation path.
+        // Instant and lexical-only reads intentionally skip automatic index
+        // repair; this fixture exercises the ordinary read-only versus writable
+        // reconciliation path.
         options.speed = crate::search::SpeedMode::Default;
+        options.source_mode = crate::core::search::SearchSourceMode::Hybrid;
         let database = options.database_path.clone().ok_or("fixture database")?;
         let index_dir = options.workspace_path.join(".ee").join("index");
         let job_id = {
