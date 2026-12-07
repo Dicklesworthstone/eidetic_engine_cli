@@ -68,8 +68,30 @@ fn unittest_report(results: &[(&str, &str)]) -> String {
     let failed = counts.contains_key("failures")
         || counts.contains_key("errors")
         || counts.contains_key("unexpected successes");
+    // CPython's TextTestResult.printErrors: a blank line, every error block,
+    // every failure block (each with its traceback), then the unexpected
+    // successes under one separator, before the run footer.
+    text.push('\n');
+    for (flavour, label) in [("ERROR", "ERROR"), ("FAIL", "FAIL")] {
+        for (node, outcome) in results {
+            if *outcome == label {
+                text.push_str(&format!(
+                    "======================================================================\n{flavour}: {node}\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/workspace/tests/test_parser.py\", line 12, in test_existing\n    self.assertEqual(parse(SOURCE), EXPECTED)\nAssertionError: parser mismatch\n\n"
+                ));
+            }
+        }
+    }
+    let unexpected = results
+        .iter()
+        .filter(|(_, outcome)| *outcome == "unexpected success")
+        .map(|(node, _)| format!("UNEXPECTED SUCCESS: {node}\n"))
+        .collect::<String>();
+    if !unexpected.is_empty() {
+        text.push_str("======================================================================\n");
+        text.push_str(&unexpected);
+    }
     text.push_str(&format!(
-        "\n----------------------------------------------------------------------\nRan {} tests in 0.001s\n\n{}",
+        "----------------------------------------------------------------------\nRan {} tests in 0.001s\n\n{}",
         results.len(),
         if failed { "FAILED" } else { "OK" }
     ));

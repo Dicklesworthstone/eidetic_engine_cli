@@ -149,7 +149,9 @@ fn unittest_report(rows: &[(&str, &str)]) -> String {
         }
     }
     let failed = counts.contains_key("failures") || counts.contains_key("unexpected successes");
-    text.push_str(&format!("\n----------------------------------------------------------------------\nRan {} tests in 0.001s\n\n{}", rows.len(), if failed { "FAILED" } else { "OK" }));
+    text.push('\n');
+    text.push_str(&unittest_details(rows));
+    text.push_str(&format!("----------------------------------------------------------------------\nRan {} tests in 0.001s\n\n{}", rows.len(), if failed { "FAILED" } else { "OK" }));
     if !counts.is_empty() {
         let counts = counts
             .iter()
@@ -159,6 +161,30 @@ fn unittest_report(rows: &[(&str, &str)]) -> String {
         text.push_str(&format!(" ({counts})"));
     }
     text.push('\n');
+    text
+}
+
+/// The detail section CPython's TextTestResult.printErrors writes between the
+/// progress rows and the run footer: one block per failure, each with its
+/// traceback, then the unexpected successes under a single separator.
+fn unittest_details(rows: &[(&str, &str)]) -> String {
+    let mut text = String::new();
+    for (name, status) in rows {
+        if *status == "failed" {
+            text.push_str(&format!(
+                "======================================================================\nFAIL: {name} (tests.test_cache.Cache.{name})\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/workspace/tests/test_cache.py\", line 9, in {name}\n    self.assertEqual(read(key), write(key))\nAssertionError: cache mismatch\n\n"
+            ));
+        }
+    }
+    let unexpected = rows
+        .iter()
+        .filter(|(_, status)| *status == "xpassed")
+        .map(|(name, _)| format!("UNEXPECTED SUCCESS: {name} (tests.test_cache.Cache.{name})\n"))
+        .collect::<String>();
+    if !unexpected.is_empty() {
+        text.push_str("======================================================================\n");
+        text.push_str(&unexpected);
+    }
     text
 }
 
