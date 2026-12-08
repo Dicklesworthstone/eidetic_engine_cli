@@ -7882,7 +7882,7 @@ mod tests {
                 target_memory_id: Some(&memory.id),
                 limit: 20,
                 offset: 0,
-                sort: "priority",
+                sort: "review_state",
                 group_duplicates: false,
                 propose: false,
             },
