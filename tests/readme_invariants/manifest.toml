@@ -536,43 +536,46 @@ verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", de
 # Unit coverage lives in src/core/jsonl_import.rs:
 # configured_jsonl_batches_preserve_cross_batch_links_and_idempotency and
 # one_record_jsonl_batches_still_reject_late_invalid_records_before_writes.
-# Runtime execution and a tests/ black-box anchor remain on .98.
+# .98 wired and verified the config contract; the tests/ black-box E2E anchor
+# is tracked on companion E2E bead .101.
 [[invariant]]
 id = "rfm-042-configured-jsonl-batches-preserve-atomic-import"
 readme_section = "Configuration"
 readme_line_anchor = 2191
 sentence_hash = "blake3:461006e320abfe9aff7f79ade8cfdfba3aa4008c5f2e7bf110bda203a0a5df8d"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.98", defer_until = "2027-01-31" }
+verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
 
 # src/core/outcome_atomic_learning_tests.rs pins current configured weight at
 # quarantine release and exact retry/backfill preservation. This manifest
-# requires tests/ or scripts/ paths, so its black-box anchor remains on .98.
+# requires tests/ or scripts/ paths, so its black-box E2E anchor is tracked on
+# companion E2E bead .101 after .98 closed.
 [[invariant]]
 id = "rfm-043-configured-harmful-feedback-includes-quarantine-release"
 readme_section = "Configuration"
 readme_line_anchor = 2198
 sentence_hash = "blake3:c37c87949662c34c80a31ccb5ed9fc4cd396109d73316b069edc3086190be695"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.98", defer_until = "2027-01-31" }
+verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
 
 # src/core/bayes_backfill.rs pins positive, zero and neutral unaudited rows;
 # src/core/outcome_atomic_learning_tests.rs pins audited calibrated increments.
+# Black-box tests/ anchor is tracked on companion E2E bead .101 after .98 closed.
 [[invariant]]
 id = "rfm-044-unaudited-feedback-retains-legacy-replay-policy"
 readme_section = "Configuration"
 readme_line_anchor = 2203
 sentence_hash = "blake3:8c77040a8bbfec45ca619535321d17982f800dd13d3a2a1f7d1de828036e227e"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.98", defer_until = "2027-01-31" }
+verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
 
-# src/config/file.rs exercises table, dotted and inline retired keys with
-# actionable migration hints; maintenance CLI admission also rejects them
-# before creating locks, history or stores. Runtime verification stays on .98.
+# Verified by tests/e2e_config_unknown_key.rs::retired_config_keys_return_migration_guidance_across_cli_and_file
+# (pinned nightly-2026-12-02 lane at 90860943e) plus src/config/file.rs unit
+# coverage for table, dotted, and inline retired keys with migration hints.
 [[invariant]]
 id = "rfm-045-retired-no-op-settings-require-migration"
 readme_section = "Configuration"
 readme_line_anchor = 2205
 sentence_hash = "blake3:69832e431614cc1cf503985cb99de371f2249c867e6a0237a9c89307df95f2f9"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.98", defer_until = "2027-01-31" }
+verify = { type = "test", path = "tests/e2e_config_unknown_key.rs::retired_config_keys_return_migration_guidance_across_cli_and_file" }
