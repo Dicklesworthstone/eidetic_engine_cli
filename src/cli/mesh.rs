@@ -5,13 +5,18 @@ mod auto_enrollment_write;
 mod peer_identity;
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use asupersync::{Cx, Outcome};
 use clap::{ArgAction, Parser, Subcommand, ValueEnum};
+#[cfg(unix)]
+use rustix::fs::{FlockOperation, flock};
+#[cfg(unix)]
+use rustix::io::Errno;
 use serde::Serialize;
 use serde_json::json;
 use toml_edit::{Array, DocumentMut, Item, Value, value};
@@ -33,7 +38,8 @@ use crate::mesh::audit::{
 };
 use crate::mesh::auto_enrollment::{
     AutoEnrollmentCandidate, AutoEnrollmentInput, AutoEnrollmentOptions, AutoEnrollmentResult,
-    AutoEnrollmentSyncOnceMode, ExistingAutoEnrollmentPeer, plan_auto_enrollment,
+    AutoEnrollmentSyncOnceMode, ExistingAutoEnrollmentPeer, blocked_concurrent_attempt_result,
+    plan_auto_enrollment,
 };
 use crate::mesh::auto_enrollment_safety::{
     emit_safety_snapshot_audit, update_materialization_outcome,
@@ -3158,6 +3164,190 @@ fn write_mesh_status_json_with_autodiscovery<W: Write>(
     write_stdout(stdout, &(json.to_string() + "\n"))
 }
 
+const MESH_AUTO_ENROLL_LOCK_FILE: &str = "mesh-auto-enroll.lock";
+
+static MESH_AUTO_ENROLL_PROCESS_GATES: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+
+#[derive(Debug)]
+struct MeshAutoEnrollLock {
+    _file: Option<File>,
+    process_gate_path: PathBuf,
+}
+
+impl Drop for MeshAutoEnrollLock {
+    fn drop(&mut self) {
+        // Release the OS-level flock before clearing the in-process gate so a
+        // sibling thread cannot race past the gate while the fd is still open.
+        self._file.take();
+        let mut active = mesh_auto_enroll_process_gates()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(&self.process_gate_path);
+    }
+}
+
+#[derive(Debug)]
+enum MeshAutoEnrollLockError {
+    Busy,
+    OpenFailed(String),
+}
+
+fn mesh_auto_enroll_process_gates() -> &'static Mutex<BTreeSet<PathBuf>> {
+    MESH_AUTO_ENROLL_PROCESS_GATES.get_or_init(|| Mutex::new(BTreeSet::new()))
+}
+
+fn mesh_auto_enroll_lock_path(snapshot: &MeshForegroundSnapshot, workspace_path: &Path) -> PathBuf {
+    let lock_dir = Path::new(&snapshot.database_path)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(workspace_path);
+    lock_dir.join(MESH_AUTO_ENROLL_LOCK_FILE)
+}
+
+fn try_acquire_mesh_auto_enroll_lock(
+    lock_path: &Path,
+) -> Result<MeshAutoEnrollLock, MeshAutoEnrollLockError> {
+    let gate_key = crate::util::path_with_canonical_process_temp_prefix(lock_path);
+    if let Some(symlink_path) =
+        crate::core::path_safety::first_existing_symlink_component(lock_path).map_err(|error| {
+            MeshAutoEnrollLockError::OpenFailed(format!(
+                "Failed to inspect auto-enrollment lock path '{}': {error}",
+                lock_path.display()
+            ))
+        })?
+    {
+        return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+            "Refusing to open auto-enrollment lock '{}': path traverses symbolic link '{}'",
+            lock_path.display(),
+            symlink_path.display()
+        )));
+    }
+    {
+        let mut active = mesh_auto_enroll_process_gates()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !active.insert(gate_key.clone()) {
+            return Err(MeshAutoEnrollLockError::Busy);
+        }
+    }
+    let release_gate = |key: &PathBuf| {
+        let mut active = mesh_auto_enroll_process_gates()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(key);
+    };
+
+    if let Some(parent) = lock_path.parent()
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        release_gate(&gate_key);
+        return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+            "Failed to create auto-enrollment lock directory '{}': {error}",
+            parent.display()
+        )));
+    }
+    match crate::core::path_safety::first_existing_symlink_component(lock_path) {
+        Ok(Some(symlink_path)) => {
+            release_gate(&gate_key);
+            return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+                "Refusing to open auto-enrollment lock '{}': path traverses symbolic link '{}'",
+                lock_path.display(),
+                symlink_path.display()
+            )));
+        }
+        Err(error) => {
+            release_gate(&gate_key);
+            return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+                "Failed to inspect auto-enrollment lock path '{}': {error}",
+                lock_path.display()
+            )));
+        }
+        Ok(None) => {}
+    }
+    match fs::symlink_metadata(lock_path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => {
+            release_gate(&gate_key);
+            return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+                "Refusing to open auto-enrollment lock '{}': path is not a regular file",
+                lock_path.display()
+            )));
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) => {}
+        Err(error) => {
+            release_gate(&gate_key);
+            return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+                "Failed to inspect auto-enrollment lock '{}': {error}",
+                lock_path.display()
+            )));
+        }
+    }
+
+    let mut open_options = OpenOptions::new();
+    open_options
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true);
+    configure_mesh_auto_enroll_lock_options(&mut open_options);
+    let file = match open_options.open(lock_path) {
+        Ok(file) => file,
+        Err(error) => {
+            release_gate(&gate_key);
+            return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+                "Failed to open auto-enrollment lock '{}': {error}",
+                lock_path.display()
+            )));
+        }
+    };
+
+    #[cfg(unix)]
+    if let Err(error) = flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        drop(file);
+        release_gate(&gate_key);
+        if error == Errno::WOULDBLOCK || error == Errno::AGAIN {
+            return Err(MeshAutoEnrollLockError::Busy);
+        }
+        return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+            "Failed to lock auto-enrollment lock '{}': {error}",
+            lock_path.display()
+        )));
+    }
+
+    Ok(MeshAutoEnrollLock {
+        _file: Some(file),
+        process_gate_path: gate_key,
+    })
+}
+
+#[cfg(all(unix, not(any(target_os = "espidf", target_os = "horizon"))))]
+fn configure_mesh_auto_enroll_lock_options(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    options.custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+}
+
+#[cfg(not(all(unix, not(any(target_os = "espidf", target_os = "horizon")))))]
+fn configure_mesh_auto_enroll_lock_options(_options: &mut OpenOptions) {}
+
+fn policy_excluded_peer_count(report: &TailscaleAutodiscoveryReport) -> usize {
+    report
+        .skipped_peers
+        .iter()
+        .filter(|peer| {
+            report.self_node_key.as_deref() != Some(peer.node_key.as_str())
+                && matches!(
+                    peer.reason.as_str(),
+                    "denied_by_policy" | "no_discovery_consent"
+                )
+        })
+        .count()
+}
+
 fn handle_mesh_auto_enroll<W, E>(
     cli: &Cli,
     args: &MeshAutoEnrollArgs,
@@ -3173,6 +3363,49 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let workspace_path = cli.resolve_workspace();
+    let options = AutoEnrollmentOptions {
+        dry_run: args.dry_run,
+        explain: args.explain,
+        replace_manual_with_auto: args.replace_manual_with_auto,
+        include_overrides: args.include.clone(),
+        exclude_overrides: args.exclude.clone(),
+        explain_skip: args.explain_skip.clone(),
+        sync_once: AutoEnrollmentSyncOnceMode::DeferredToCaller,
+        ..AutoEnrollmentOptions::default()
+    };
+    let lock_path = mesh_auto_enroll_lock_path(&snapshot, &workspace_path);
+    let _auto_enroll_lock = match try_acquire_mesh_auto_enroll_lock(&lock_path) {
+        Ok(lock) => lock,
+        Err(MeshAutoEnrollLockError::Busy) => {
+            let report = blocked_concurrent_attempt_result(
+                &snapshot.workspace_id,
+                &snapshot.workspace_path,
+                &options,
+            );
+            let degraded = report
+                .degraded
+                .iter()
+                .map(|item| json!(item))
+                .collect::<Vec<_>>();
+            return write_mesh_report_with_degraded(
+                cli,
+                &report,
+                &render_mesh_auto_enroll_human(&report),
+                &degraded,
+                stdout,
+            );
+        }
+        Err(MeshAutoEnrollLockError::OpenFailed(message)) => {
+            let error = DomainError::Storage {
+                message,
+                repair: Some(
+                    "Check workspace `.ee` directory permissions and ensure no symlink sits on `mesh-auto-enroll.lock`."
+                        .to_owned(),
+                ),
+            };
+            return write_domain_error(&error, cli.renderer(), stdout, stderr);
+        }
+    };
     let local = gather_mesh_status_tailscale_local_report(snapshot.mesh_enabled);
     let discovery = build_tailscale_autodiscovery_report_from_local(cli, &snapshot, local.as_ref());
     let existing_peers = match auto_enrollment_existing_peers(&snapshot) {
@@ -3193,17 +3426,9 @@ where
             local.as_ref(),
             &snapshot.workspace_id,
         ),
+        policy_excluded_peer_count: policy_excluded_peer_count(&discovery),
         existing_peers,
-        options: AutoEnrollmentOptions {
-            dry_run: args.dry_run,
-            explain: args.explain,
-            replace_manual_with_auto: args.replace_manual_with_auto,
-            include_overrides: args.include.clone(),
-            exclude_overrides: args.exclude.clone(),
-            explain_skip: args.explain_skip.clone(),
-            sync_once: AutoEnrollmentSyncOnceMode::DeferredToCaller,
-            ..AutoEnrollmentOptions::default()
-        },
+        options,
     });
 
     let audit_id = match emit_safety_snapshot_audit(
@@ -3282,10 +3507,16 @@ where
         }
     }
 
-    write_mesh_report(
+    let degraded = report
+        .degraded
+        .iter()
+        .map(|item| json!(item))
+        .collect::<Vec<_>>();
+    write_mesh_report_with_degraded(
         cli,
         &report,
         &render_mesh_auto_enroll_human(&report),
+        &degraded,
         stdout,
     )
 }
@@ -10564,5 +10795,172 @@ max_bytes = 1048576
             last_seen_at: "2026-05-20T00:00:00Z".to_owned(),
             policy_summary_json: policy_summary_json.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn policy_excluded_peer_count_ignores_self_and_non_policy_skips() {
+        let report = TailscaleAutodiscoveryReport {
+            schema: crate::mesh::tailscale_autodiscovery::TAILSCALE_AUTODISCOVERY_SCHEMA_V1,
+            tailnet_id: Some("tailnet-alpha".to_owned()),
+            tailnet_display_name: None,
+            self_node_key: Some("nodekey:self".to_owned()),
+            probed_peer_count: 1,
+            eligible_peer_count: 0,
+            ee_capable_peers: Vec::new(),
+            skipped_peers: vec![
+                crate::mesh::tailscale_autodiscovery::TailscaleAutodiscoverySkippedPeer {
+                    node_key: "nodekey:self".to_owned(),
+                    reason: "denied_by_policy".to_owned(),
+                },
+                crate::mesh::tailscale_autodiscovery::TailscaleAutodiscoverySkippedPeer {
+                    node_key: "nodekey:denied".to_owned(),
+                    reason: "denied_by_policy".to_owned(),
+                },
+                crate::mesh::tailscale_autodiscovery::TailscaleAutodiscoverySkippedPeer {
+                    node_key: "nodekey:notag".to_owned(),
+                    reason: "no_discovery_consent".to_owned(),
+                },
+                crate::mesh::tailscale_autodiscovery::TailscaleAutodiscoverySkippedPeer {
+                    node_key: "nodekey:nonee".to_owned(),
+                    reason: "non_ee".to_owned(),
+                },
+            ],
+            degraded: Vec::new(),
+        };
+
+        assert_eq!(policy_excluded_peer_count(&report), 2);
+    }
+
+    #[test]
+    fn handle_mesh_auto_enroll_blanket_exclude_emits_blocked_by_policy_in_envelope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().canonicalize().expect("canonicalize tempdir");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        fs::write(ee_dir.join("config.toml"), "[mesh]\nenabled = false\n").expect("write config");
+        let database = ee_dir.join("ee.db");
+        let connection = DbConnection::open_file(&database).expect("open db");
+        connection.migrate().expect("migrate db");
+        connection
+            .insert_workspace(
+                REPLAY_WORKSPACE_ID,
+                &crate::db::CreateWorkspaceInput {
+                    path: workspace.display().to_string(),
+                    name: Some("auto-enroll policy block".to_owned()),
+                },
+            )
+            .expect("insert workspace");
+        drop(connection);
+
+        let cli = Cli::try_parse_from([
+            "ee",
+            "--workspace",
+            workspace.to_str().expect("utf8 path"),
+            "--json",
+            "mesh",
+            "auto-enroll",
+            "--exclude",
+            "*",
+        ])
+        .expect("parse auto-enroll");
+        let Some(crate::cli::Command::Mesh(MeshCommand::AutoEnroll(ref args))) = cli.command else {
+            panic!("expected MeshCommand::AutoEnroll");
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = handle_mesh_auto_enroll(&cli, args, &mut stdout, &mut stderr);
+        assert_eq!(
+            exit,
+            ProcessExitCode::Success,
+            "stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&stdout).expect("parse auto-enroll json");
+        assert_eq!(envelope["success"], json!(true));
+        assert_eq!(envelope["data"]["outcome"], json!("blocked"));
+        let degraded = envelope["degraded"]
+            .as_array()
+            .expect("top-level degraded array");
+        assert!(degraded.iter().any(|item| {
+            item["code"] == json!("auto_enrollment_blocked_by_policy")
+                && item["severity"] == json!("warning")
+                && item["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("policy"))
+                && item["repair"]
+                    .as_str()
+                    .is_some_and(|repair| repair.contains("policy"))
+        }));
+    }
+
+    #[test]
+    fn handle_mesh_auto_enroll_concurrent_lock_holder_emits_concurrent_attempt_in_envelope() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().canonicalize().expect("canonicalize tempdir");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        fs::write(ee_dir.join("config.toml"), "[mesh]\nenabled = true\n").expect("write config");
+        let database = ee_dir.join("ee.db");
+        let connection = DbConnection::open_file(&database).expect("open db");
+        connection.migrate().expect("migrate db");
+        connection
+            .insert_workspace(
+                REPLAY_WORKSPACE_ID,
+                &crate::db::CreateWorkspaceInput {
+                    path: workspace.display().to_string(),
+                    name: Some("auto-enroll concurrent lock".to_owned()),
+                },
+            )
+            .expect("insert workspace");
+        drop(connection);
+
+        let lock_path = ee_dir.join(MESH_AUTO_ENROLL_LOCK_FILE);
+        let held_lock =
+            try_acquire_mesh_auto_enroll_lock(&lock_path).expect("acquire first auto-enroll lock");
+
+        let cli = Cli::try_parse_from([
+            "ee",
+            "--workspace",
+            workspace.to_str().expect("utf8 path"),
+            "--json",
+            "mesh",
+            "auto-enroll",
+        ])
+        .expect("parse auto-enroll");
+        let Some(crate::cli::Command::Mesh(MeshCommand::AutoEnroll(ref args))) = cli.command else {
+            panic!("expected MeshCommand::AutoEnroll");
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = handle_mesh_auto_enroll(&cli, args, &mut stdout, &mut stderr);
+        assert_eq!(
+            exit,
+            ProcessExitCode::Success,
+            "stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&stdout).expect("parse auto-enroll json");
+        assert_eq!(envelope["success"], json!(true));
+        assert_eq!(envelope["data"]["outcome"], json!("blocked"));
+        let degraded = envelope["degraded"]
+            .as_array()
+            .expect("top-level degraded array");
+        assert!(degraded.iter().any(|item| {
+            item["code"] == json!("auto_enrollment_concurrent_attempt")
+                && item["severity"] == json!("warning")
+                && item["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("concurrent"))
+                && item["repair"]
+                    .as_str()
+                    .is_some_and(|repair| repair.contains("auto-enroll"))
+        }));
+
+        drop(held_lock);
+        let reacquired = try_acquire_mesh_auto_enroll_lock(&lock_path)
+            .expect("lock must be acquirable again after first holder drops");
+        drop(reacquired);
     }
 }

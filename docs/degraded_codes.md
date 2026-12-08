@@ -866,10 +866,6 @@ ee mesh auto-enroll --workspace . --json
 
 **Introduced by:** bd-2e4xa (epic SRR6.46)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** No production code references this code. A peer set that policy excludes entirely is reported as auto_enrollment_no_eligible_peers.
-
 **Trigger.** SRR6.46.3 auto-enrollment ran against a workspace whose IntendedLanePolicy or operator-supplied include/exclude overrides disqualify every discovered peer (all candidates land in an excluded set or the policy decision returns Block for the discovered universe). Auto-enrollment refuses to silently widen the policy; the operator sees the policy block surfaced rather than the absence misread as `_no_eligible_peers`.
 
 **Setup.**
@@ -901,10 +897,6 @@ ee mesh auto-enroll --workspace . --exclude '*' --json
 **Surfaces:** mesh auto-enroll
 
 **Introduced by:** bd-2e4xa (epic SRR6.46)
-
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** No production code references this code. Auto-enrollment takes no advisory lock, so a concurrent attempt is not detected.
 
 **Trigger.** SRR6.46.3 auto-enrollment detected a sibling process already holding the workspace's auto-enrollment advisory lock — typically a parallel `ee mesh auto-enroll` invocation, the SRR6.46.5 daemon job racing the foreground CLI, or a stale lockfile from a prior crashed process. Auto-enrollment refuses to interleave two materialization attempts onto the same workspace; the second caller backs off and surfaces the contention so the operator can serialize the work.
 
@@ -19846,5 +19838,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:5dcf3c7f075a94d5e639fbc5b57baf08c8b898e973e3b60563a47aaa7d8e8e96 -->
-<!-- degraded-codes-fingerprint body=sha256:6f2635dae8654adbf24292ddb995b4f16555e5277d07e0dc096e922b6e54467c -->
+<!-- degraded-codes-fingerprint inputs=sha256:aa70b68525064e3073bf599a763e2cd86334c164d814a2a6c2a8f9e00ec66a55 -->
+<!-- degraded-codes-fingerprint body=sha256:683b3306e6a56275c24688f68e591a804f4d36cfcda4adca3d809d4086b05ab3 -->

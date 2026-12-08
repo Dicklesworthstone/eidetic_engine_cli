@@ -124,6 +124,7 @@ fn plan(
         self_node_key: Some("nodekey:self".to_owned()),
         discovered_peers: candidates,
         tailnet_peers: Vec::new(),
+        policy_excluded_peer_count: 0,
         existing_peers: auto_enrollment_existing_peers(expected).unwrap(),
         options: AutoEnrollmentOptions {
             replace_manual_with_auto: replace,

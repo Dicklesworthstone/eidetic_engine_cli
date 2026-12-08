@@ -87,8 +87,58 @@ pub struct AutoEnrollmentInput {
     pub self_node_key: Option<String>,
     pub discovered_peers: Vec<AutoEnrollmentCandidate>,
     pub tailnet_peers: Vec<AutoEnrollmentCandidate>,
+    pub policy_excluded_peer_count: usize,
     pub existing_peers: Vec<ExistingAutoEnrollmentPeer>,
     pub options: AutoEnrollmentOptions,
+}
+
+/// Construct the structured blocked result returned when another process or
+/// thread already holds the workspace's auto-enrollment advisory lock.
+#[must_use]
+pub fn blocked_concurrent_attempt_result(
+    workspace_id: &str,
+    workspace_path: &str,
+    options: &AutoEnrollmentOptions,
+) -> AutoEnrollmentResult {
+    let trigger_reason = if options.dry_run {
+        TriggerReason::DryRunPreview
+    } else {
+        options.trigger_reason.into()
+    };
+    let summary = compute_summary(&AutoEnrollmentSummaryInput {
+        workspace_id,
+        workspace_path,
+        tailnet_id: "tailnet_unknown",
+        tailnet_display_name: None,
+        intended_peers: Vec::new(),
+        intended_lane_policy: IntendedLanePolicy::conservative_default(),
+        trigger_reason,
+        previous_peer_group_id: None,
+        previous_peer_set_hash: None,
+        materialization_outcome: MaterializationOutcome::AuditOnly,
+    });
+    AutoEnrollmentResult {
+        schema: AUTO_ENROLLMENT_RESULT_SCHEMA_V1,
+        command: "mesh auto-enroll",
+        outcome: AutoEnrollmentOutcome::Blocked.as_str(),
+        peer_group_id: None,
+        peer_set_hash: None,
+        audit_row_id: None,
+        materialized_at: None,
+        lane_policy: AutoEnrollmentLanePolicy::default(),
+        enrollment_outcomes: Vec::new(),
+        overrides_applied: Vec::new(),
+        sync_once_result: AutoEnrollmentSyncOnceResult::default(),
+        explanation: Vec::new(),
+        degraded: vec![AutoEnrollmentDegradation::new(
+            AUTO_ENROLLMENT_CONCURRENT_ATTEMPT_CODE,
+            crate::models::DegradationSeverity::Warning,
+            "concurrent auto-enrollment attempt detected: another process holds this workspace's auto-enrollment lock",
+            "Wait for the active `ee mesh auto-enroll` run to finish, then retry `ee mesh auto-enroll --workspace <path> --json`.",
+        )],
+        safety_summary: summary,
+        materialization: AutoEnrollmentMaterializationPlan::default(),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -391,7 +441,27 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
 
     let exclude_overrides = normalize_node_keys(&input.options.exclude_overrides);
     let mut valid_exclude_overrides = Vec::new();
+    let mut blanket_exclude = false;
+    let mut excluded_candidate_count = 0_usize;
     for node_key in &exclude_overrides {
+        if node_key == "*" {
+            blanket_exclude = true;
+            let removed = !candidates.is_empty();
+            excluded_candidate_count = excluded_candidate_count.saturating_add(candidates.len());
+            candidates.clear();
+            overrides_applied.push(AutoEnrollmentOverride {
+                node_key: node_key.clone(),
+                kind: "exclude",
+                applied: true,
+                reason: if removed {
+                    "blanket exclude policy disqualified every candidate peer for this auto-enrollment run"
+                        .to_owned()
+                } else {
+                    "blanket exclude policy blocked auto-enrollment for this run".to_owned()
+                },
+            });
+            continue;
+        }
         if !is_valid_override_node_key(node_key) {
             push_invalid_override(&mut degraded, node_key);
             overrides_applied.push(AutoEnrollmentOverride {
@@ -404,6 +474,9 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
         }
         valid_exclude_overrides.push(node_key.clone());
         let removed = candidates.remove(node_key).is_some();
+        if removed {
+            excluded_candidate_count = excluded_candidate_count.saturating_add(1);
+        }
         overrides_applied.push(AutoEnrollmentOverride {
             node_key: node_key.clone(),
             kind: "exclude",
@@ -417,6 +490,10 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
     }
 
     let selected = sorted_candidates(candidates);
+    let blocked_by_policy = selected.is_empty()
+        && (blanket_exclude
+            || excluded_candidate_count > 0
+            || input.policy_excluded_peer_count > 0);
     let existing_enabled: Vec<_> = input
         .existing_peers
         .iter()
@@ -463,17 +540,18 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
     } else {
         input.options.trigger_reason.into()
     };
-    let outcome = initial_outcome(
-        &input,
+    let outcome = initial_outcome(&AutoEnrollmentOutcomeInputs {
+        input: &input,
         tailnet_changed,
         node_key_changed,
         missing_fresh_probe,
-        manual_conflict && !input.options.replace_manual_with_auto,
-        selected.is_empty(),
-        !peers_to_revoke.is_empty(),
-        Some(existing_hash.as_str()),
-        &selected,
-    );
+        manual_conflict: manual_conflict && !input.options.replace_manual_with_auto,
+        blocked_by_policy,
+        no_eligible_peers: selected.is_empty(),
+        has_revocations: !peers_to_revoke.is_empty(),
+        existing_hash: Some(existing_hash.as_str()),
+        selected: &selected,
+    });
     let materialization_outcome = match outcome {
         AutoEnrollmentOutcome::DryRun => MaterializationOutcome::DryRun,
         AutoEnrollmentOutcome::AlreadyComplete => MaterializationOutcome::AuditOnly,
@@ -538,15 +616,27 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
         );
     }
     if selected.is_empty() {
-        push_degradation_once(
-            &mut degraded,
-            AutoEnrollmentDegradation::new(
-                AUTO_ENROLLMENT_NO_ELIGIBLE_PEERS_CODE,
-                crate::models::DegradationSeverity::Info,
-                "no eligible ee-capable Tailscale peers were discovered",
-                "Run ee with mesh enabled on another Tailscale machine, or use `--include <node-key>` for a known peer.",
-            ),
-        );
+        if blocked_by_policy && peers_to_revoke.is_empty() {
+            push_degradation_once(
+                &mut degraded,
+                AutoEnrollmentDegradation::new(
+                    AUTO_ENROLLMENT_BLOCKED_BY_POLICY_CODE,
+                    crate::models::DegradationSeverity::Warning,
+                    "auto-enrollment was blocked by policy: every candidate peer was disqualified by discovery policy or --exclude overrides",
+                    "Inspect `ee mesh discovery-policy --workspace <path> --explain --json` to review policy blocks, drop blanket `--exclude` overrides, or pass `--include <node-key>` for a known peer.",
+                ),
+            );
+        } else {
+            push_degradation_once(
+                &mut degraded,
+                AutoEnrollmentDegradation::new(
+                    AUTO_ENROLLMENT_NO_ELIGIBLE_PEERS_CODE,
+                    crate::models::DegradationSeverity::Info,
+                    "no eligible ee-capable Tailscale peers were discovered",
+                    "Run ee with mesh enabled on another Tailscale machine, or use `--include <node-key>` for a known peer.",
+                ),
+            );
+        }
     }
     if manual_migration
         && Some(existing_hash.as_str()) != Some(summary.intended_peer_set_hash.as_str())
@@ -669,42 +759,50 @@ impl AutoEnrollmentOutcome {
     }
 }
 
-fn initial_outcome(
-    input: &AutoEnrollmentInput,
+struct AutoEnrollmentOutcomeInputs<'a> {
+    input: &'a AutoEnrollmentInput,
     tailnet_changed: bool,
     node_key_changed: bool,
     missing_fresh_probe: bool,
     manual_conflict: bool,
+    blocked_by_policy: bool,
     no_eligible_peers: bool,
     has_revocations: bool,
-    existing_hash: Option<&str>,
-    selected: &[AutoEnrollmentCandidate],
-) -> AutoEnrollmentOutcome {
-    if tailnet_changed || node_key_changed || missing_fresh_probe || manual_conflict {
+    existing_hash: Option<&'a str>,
+    selected: &'a [AutoEnrollmentCandidate],
+}
+
+fn initial_outcome(ctx: &AutoEnrollmentOutcomeInputs<'_>) -> AutoEnrollmentOutcome {
+    if ctx.tailnet_changed || ctx.node_key_changed || ctx.missing_fresh_probe || ctx.manual_conflict
+    {
         return AutoEnrollmentOutcome::Blocked;
     }
-    if no_eligible_peers && !has_revocations {
-        return AutoEnrollmentOutcome::NoEligiblePeers;
+    if ctx.no_eligible_peers && !ctx.has_revocations {
+        return if ctx.blocked_by_policy {
+            AutoEnrollmentOutcome::Blocked
+        } else {
+            AutoEnrollmentOutcome::NoEligiblePeers
+        };
     }
     let intended_hash = peer_set_hash_from_candidates(
-        selected.iter().cloned(),
-        &input.workspace_id,
-        &input.workspace_path,
+        ctx.selected.iter().cloned(),
+        &ctx.input.workspace_id,
+        &ctx.input.workspace_path,
     );
     // The historical set hash covers current keys and lanes, not durable
     // device bindings or pending revocations. Equal hashes cannot turn a
     // requested management migration or stable-ID backfill into a no-op.
-    if !has_revocations
-        && stable_bindings_unchanged(input, selected)
-        && existing_hash.is_some()
-        && existing_hash == Some(intended_hash.as_str())
+    if !ctx.has_revocations
+        && stable_bindings_unchanged(ctx.input, ctx.selected)
+        && ctx.existing_hash.is_some()
+        && ctx.existing_hash == Some(intended_hash.as_str())
     {
         return AutoEnrollmentOutcome::AlreadyComplete;
     }
-    if input.options.dry_run {
+    if ctx.input.options.dry_run {
         return AutoEnrollmentOutcome::DryRun;
     }
-    if input.options.explain {
+    if ctx.input.options.explain {
         return AutoEnrollmentOutcome::ExplainOnly;
     }
     AutoEnrollmentOutcome::Materialized
@@ -853,6 +951,7 @@ where
             self_node_key: None,
             discovered_peers: Vec::new(),
             tailnet_peers: Vec::new(),
+            policy_excluded_peer_count: 0,
             existing_peers: Vec::new(),
             options: AutoEnrollmentOptions::default(),
         },
@@ -972,6 +1071,7 @@ mod tests {
             self_node_key: Some("nodekey:self".to_owned()),
             discovered_peers,
             tailnet_peers,
+            policy_excluded_peer_count: 0,
             existing_peers: Vec::new(),
             options: AutoEnrollmentOptions::default(),
         }
@@ -1526,6 +1626,92 @@ mod tests {
         let explain = plan_auto_enrollment(value);
         assert_eq!(explain.outcome, "explained");
         assert!(!explain.materialization.writes_peer_rows);
+    }
+
+    #[test]
+    fn auto_enrollment_blanket_exclude_emits_blocked_by_policy_instead_of_no_eligible_peers() {
+        let mut value = input(Vec::new());
+        value.options.exclude_overrides = vec!["*".to_owned()];
+
+        let result = plan_auto_enrollment(value);
+
+        assert_eq!(result.outcome, "blocked");
+        assert!(!result.materialization.writes_peer_rows);
+        assert!(result.materialization.append_denylist_node_keys.is_empty());
+        assert!(result.degraded.iter().any(|item| {
+            item.code == AUTO_ENROLLMENT_BLOCKED_BY_POLICY_CODE
+                && item.severity == crate::models::DegradationSeverity::Warning
+                && item.message.contains("policy")
+                && item.repair.contains("policy")
+        }));
+        assert!(
+            result
+                .degraded
+                .iter()
+                .all(|item| item.code != AUTO_ENROLLMENT_NO_ELIGIBLE_PEERS_CODE
+                    && item.code != AUTO_ENROLLMENT_INVALID_OVERRIDE_NODE_KEY_CODE)
+        );
+    }
+
+    #[test]
+    fn auto_enrollment_all_peers_excluded_by_discovery_policy_emits_blocked_by_policy() {
+        let mut value = input(Vec::new());
+        value.policy_excluded_peer_count = 2;
+
+        let result = plan_auto_enrollment(value);
+
+        assert_eq!(result.outcome, "blocked");
+        assert!(!result.materialization.writes_peer_rows);
+        assert!(result.degraded.iter().any(|item| {
+            item.code == AUTO_ENROLLMENT_BLOCKED_BY_POLICY_CODE
+                && item.severity == crate::models::DegradationSeverity::Warning
+        }));
+        assert!(
+            result
+                .degraded
+                .iter()
+                .all(|item| item.code != AUTO_ENROLLMENT_NO_ELIGIBLE_PEERS_CODE)
+        );
+    }
+
+    #[test]
+    fn auto_enrollment_all_discovered_peers_excluded_by_override_emits_blocked_by_policy() {
+        let mut value = input(vec![candidate(VALID_NODE_KEY_ALPHA)]);
+        value.options.exclude_overrides = vec![VALID_NODE_KEY_ALPHA.to_owned()];
+
+        let result = plan_auto_enrollment(value);
+
+        assert_eq!(result.outcome, "blocked");
+        assert!(!result.materialization.writes_peer_rows);
+        assert!(result.degraded.iter().any(|item| {
+            item.code == AUTO_ENROLLMENT_BLOCKED_BY_POLICY_CODE
+                && item.severity == crate::models::DegradationSeverity::Warning
+        }));
+        assert!(
+            result
+                .degraded
+                .iter()
+                .all(|item| item.code != AUTO_ENROLLMENT_NO_ELIGIBLE_PEERS_CODE)
+        );
+    }
+
+    #[test]
+    fn auto_enrollment_blocked_concurrent_attempt_emits_warning_and_writes_nothing() {
+        let result = blocked_concurrent_attempt_result(
+            "wsp_alpha",
+            "/workspace/alpha",
+            &AutoEnrollmentOptions::default(),
+        );
+
+        assert_eq!(result.outcome, "blocked");
+        assert!(!result.materialization.writes_peer_rows);
+        assert!(!result.materialization.sync_once_after_materialization);
+        assert!(result.degraded.iter().any(|item| {
+            item.code == AUTO_ENROLLMENT_CONCURRENT_ATTEMPT_CODE
+                && item.severity == crate::models::DegradationSeverity::Warning
+                && item.message.contains("concurrent")
+                && item.repair.contains("auto-enroll")
+        }));
     }
 
     fn manual_peer(node_key: &str) -> ExistingAutoEnrollmentPeer {
