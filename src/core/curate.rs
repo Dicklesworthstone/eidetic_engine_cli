@@ -14620,7 +14620,8 @@ fn require_memory_update_target_authority(
                 | CandidateType::ParaphraseDedupProposal
                 | CandidateType::Split
                 | CandidateType::Promote
-                | CandidateType::Deprecate)
+                | CandidateType::Deprecate
+                | CandidateType::Revalidate)
         )
     {
         return Ok(());
@@ -30096,6 +30097,7 @@ mod tests {
             "split",
             "promote",
             "deprecate",
+            "revalidate",
         ];
         for (condition, expected) in [
             ("target_superseded", "is superseded"),
@@ -30131,8 +30133,11 @@ mod tests {
                         source_id: "fb_01234567890123456789012345",
                         candidate_type: kind,
                         status: Some("approved"),
-                        proposed_content: (!matches!(*kind, "promote" | "deprecate"))
-                            .then_some("Verify the signed artifact before deployment."),
+                        proposed_content: (!matches!(
+                            *kind,
+                            "promote" | "deprecate" | "revalidate"
+                        ))
+                        .then_some("Verify the signed artifact before deployment."),
                     },
                 )?;
             }
