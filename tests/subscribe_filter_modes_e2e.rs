@@ -59,6 +59,7 @@ fn run_ee(workspace: &E2eWorkspace, phase: &str, args: &[&str]) -> Result<Output
     let temp = tempfile::tempdir().map_err(|error| format!("isolated tempdir: {error}"))?;
     let output = crate::isolated_ee::isolated_ee_command(temp.path())?
         .args(args)
+        .env_remove("EE_AGENT_NAME")
         .output()
         .map_err(|error| format!("failed to run ee {}: {error}", args.join(" ")))?;
     workspace.log(

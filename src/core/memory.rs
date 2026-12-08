@@ -942,6 +942,23 @@ enum RememberWriteOrigin {
     SandboxImport,
 }
 
+fn remember_initial_trust_class(
+    origin: RememberWriteOrigin,
+    agent_name: Option<&str>,
+) -> TrustClass {
+    // An attributed agent assertion does not become human evidence merely
+    // because it was submitted through the manual remember surface. Keep
+    // anonymous manual capture's existing convention; absence of attribution
+    // is not an authenticated human attestation.
+    if origin == RememberWriteOrigin::SandboxImport
+        || agent_name.is_some_and(|agent| !agent.trim().is_empty())
+    {
+        TrustClass::AgentAssertion
+    } else {
+        TrustClass::HumanExplicit
+    }
+}
+
 /// [`remember_memory`] with search-index publication optionally deferred.
 /// The source transaction enqueues the job; a batch drain, daemon, or explicit
 /// rebuild publishes the source later.
@@ -1907,16 +1924,7 @@ fn remember_memory_outcome_inner_with_store_and_batch_session(
         .as_ref()
         .map(|_| id_source.next_audit_id());
     let index_job_id = id_source.next_search_index_job_id();
-    // External artifacts always enter as assertions. Existing manual writes
-    // retain ADR 0009's human_explicit posture; registered-agent attempt-family
-    // writes keep their existing multiplicity-aware assertion posture.
-    let trust_class = if origin == RememberWriteOrigin::SandboxImport
-        || (prepared.attempt_family.is_some() && agent_name.is_some())
-    {
-        TrustClass::AgentAssertion
-    } else {
-        TrustClass::HumanExplicit
-    };
+    let trust_class = remember_initial_trust_class(origin, agent_name.as_deref());
     let memory_input = CreateMemoryInput {
         workspace_id: prepared.workspace_id.clone(),
         level: prepared.level.as_str().to_owned(),
@@ -5348,20 +5356,9 @@ fn build_prepared_remember_txn_write(
         utility: UnitScore::neutral().into_inner(),
         importance: UnitScore::neutral().into_inner(),
         provenance_uri: prepared.provenance_uri.clone(),
-        trust_class: if prepared.attempt_family.is_some() && agent_name.is_some() {
-            // bd-multiplicity-aware-trust-p0u7g: an attempt-family write from
-            // a registered agent identity (the same actor signal
-            // remember_trust_subclass records) is an agent fan-out record and
-            // enters at agent_assertion — the class the promotion gate holds
-            // it at until every declared sibling slot is recorded. Human
-            // --family writes keep ADR 0009's human_explicit posture; their
-            // multiplicity still surfaces through reporting and ranking
-            // discounts. The actor signal, never the flag alone, decides the
-            // class.
-            TrustClass::AgentAssertion.as_str().to_owned()
-        } else {
-            TrustClass::HumanExplicit.as_str().to_owned()
-        },
+        trust_class: remember_initial_trust_class(RememberWriteOrigin::Manual, agent_name)
+            .as_str()
+            .to_owned(),
         trust_subclass: super::memory_scope::remember_trust_subclass_for_agent(
             "ee remember",
             agent_name,
@@ -27136,6 +27133,20 @@ mod tests {
                     "ee remember",
                     caller
                 )
+            );
+            assert_eq!(
+                stored.trust_class,
+                if caller.is_some() {
+                    "agent_assertion"
+                } else {
+                    "human_explicit"
+                },
+                "named ordinary writes must not inherit human trust without an attempt family"
+            );
+            assert_eq!(
+                super::super::memory_scope::is_verified_memory(&stored),
+                caller.is_none(),
+                "new agent assertions need validation before verified-scope admission"
             );
             let before = connection
                 .logical_table_digests()

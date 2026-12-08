@@ -17420,7 +17420,19 @@ mod tests {
                 .find(|memory| &memory.id == memory_id)
                 .expect("caller memory");
             assert_eq!(stored.content, content);
-            assert_eq!(stored.trust_class, "human_explicit");
+            assert_eq!(
+                stored.trust_class,
+                if caller.is_some() {
+                    "agent_assertion"
+                } else {
+                    "human_explicit"
+                }
+            );
+            assert_eq!(
+                crate::core::memory_scope::is_verified_memory(stored),
+                caller.is_none(),
+                "a named daemon caller is not human-authorized evidence"
+            );
             assert_eq!(memory_producer_agent(stored).as_deref(), caller);
             let audit = audits
                 .iter()
@@ -17436,6 +17448,7 @@ mod tests {
                 details["trustSubclass"],
                 serde_json::json!(stored.trust_subclass)
             );
+            assert_eq!(details["trustClass"], serde_json::json!(stored.trust_class));
             for reader in callers {
                 let scope = MemoryScopeContext {
                     scope: crate::models::MemoryScope::SelfOnly,
