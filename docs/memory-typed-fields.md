@@ -109,6 +109,37 @@ reinforced write preserves the surviving memory rather than implicitly
 mutating its sidecar. Idempotency identity includes the canonical explicit
 fields, so reusing a key with changed fields is a conflict.
 
+### Capture through a warm daemon
+
+Typed capture can reuse the workspace daemon and its loaded search models.
+After initializing the workspace, start its daemon and supply an explicit retry
+key with the same repeatable `--field` assignments:
+
+```bash
+ee daemon start --workspace . --json
+ee remember "Use remote verification for source changes." --workspace . \
+  --kind decision \
+  --field "chosen=remote verification" \
+  --field "options=local verification" \
+  --field "options=remote verification" \
+  --field "rationale=keep source verification on the shared workers" \
+  --use-daemon --idempotency-key verification-decision-1 --json
+```
+
+The daemon applies the same field registry, bounds, redaction, and atomic
+sidecar persistence as local capture. `--dry-run` returns validated fields
+without recording a memory. An `indexed` acknowledgement means the memory is
+immediately available to read-only packs. A successful capture may instead
+report queued or failed indexing; follow its status and repair guidance before
+relying on indexed retrieval.
+
+The CLI checks typed-field support before sending a write. If a running daemon
+is too old, restart it with the upgraded binary and retry. If the connection
+fails after sending the request, retry the identical command with the same
+`--idempotency-key`; the durable receipt prevents a duplicate memory. Reusing
+that key with different explicit fields is a conflict. A changed capture
+needs its own key.
+
 ## Search Filters
 
 `ee search` accepts `--kind <kind>` plus repeatable typed field filters:

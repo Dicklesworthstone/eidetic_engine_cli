@@ -220,7 +220,17 @@ fn assert_corruption_refused_with_redaction(
             .map(|name| db.count_table_rows(name))
             .collect::<Result<Vec<_>, _>>()
             .map_err(work_history_error)?;
-        db.execute_raw(&sql).map_err(work_history_error)?;
+        if table == "evidence_spans" {
+            // A raw edit of the restored file fires no triggers. Through SQL,
+            // an evidence UPDATE also maintains derived rows: it deletes the
+            // reader projection (V130) and, for eligibility changes, adds an
+            // admission-count bucket (V131). Either would make this a
+            // count-changing corruption, so stage it past the UPDATE triggers.
+            crate::testing::execute_past_update_triggers(&db, "evidence_spans", &sql)
+                .map_err(work_history_error)?;
+        } else {
+            db.execute_raw(&sql).map_err(work_history_error)?;
+        }
         let after = tables
             .iter()
             .map(|name| db.count_table_rows(name))

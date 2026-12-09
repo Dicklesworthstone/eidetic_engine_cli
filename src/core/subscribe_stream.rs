@@ -314,30 +314,42 @@ mod context_tests {
     #[test]
     fn an_explicit_context_reaches_source_reads_and_restores_the_callers_context() {
         crate::core::run_cli_with_cx(Duration::from_secs(10), |cx| async move {
-            let _outside = Cx::set_current(None);
-            assert!(Cx::current().is_none());
-            let options = StreamOptions {
-                poll: SubscribePollOptions::new(Path::new("/tmp/stream-context")),
-                interval: Duration::from_secs(3600),
-                max_events: Some(1),
-            };
-            let mut bytes = Vec::new();
-            let result = run_with(
-                Some(&cx),
-                &options,
-                &mut bytes,
-                |_| {
-                    Cx::current()
-                        .expect("explicit context reaches source adapter")
-                        .cancel_with(asupersync::CancelKind::User, Some("stop source read"));
-                    Err(delivery_error())
-                },
-                |_, _| panic!("failed read must not wait"),
-            );
-            assert!(result.is_err());
-            assert!(cx.checkpoint().is_err());
-            assert!(Cx::current().is_none(), "request context escaped its scope");
-            assert!(bytes.is_empty());
+            // The runtime makes `cx` current on this thread, and
+            // `Cx::set_current(None)` pushes no frame, so it cannot clear it.
+            // A caller without a context is a thread the runtime never entered.
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        assert!(Cx::current().is_none());
+                        let options = StreamOptions {
+                            poll: SubscribePollOptions::new(Path::new("/tmp/stream-context")),
+                            interval: Duration::from_secs(3600),
+                            max_events: Some(1),
+                        };
+                        let mut bytes = Vec::new();
+                        let result = run_with(
+                            Some(&cx),
+                            &options,
+                            &mut bytes,
+                            |_| {
+                                Cx::current()
+                                    .expect("explicit context reaches source adapter")
+                                    .cancel_with(
+                                        asupersync::CancelKind::User,
+                                        Some("stop source read"),
+                                    );
+                                Err(delivery_error())
+                            },
+                            |_, _| panic!("failed read must not wait"),
+                        );
+                        assert!(result.is_err());
+                        assert!(cx.checkpoint().is_err());
+                        assert!(Cx::current().is_none(), "request context escaped its scope");
+                        assert!(bytes.is_empty());
+                    })
+                    .join()
+                    .expect("caller without a context");
+            });
         })
         .expect("runtime");
     }

@@ -70,6 +70,7 @@ fn run_ee_raw(args: &[&str]) -> Result<(JsonValue, Vec<u8>), String> {
         .unwrap_or_else(|| temp.path().to_path_buf());
     let output = Command::new(ee_bin())
         .args(args)
+        .env_remove("EE_AGENT_NAME")
         .env("HOME", iso.join("home"))
         .env("XDG_DATA_HOME", iso.join("xdg-data"))
         .env("XDG_CONFIG_HOME", iso.join("xdg-config"))

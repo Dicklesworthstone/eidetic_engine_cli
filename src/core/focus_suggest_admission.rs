@@ -186,10 +186,14 @@ mod tests {
 
     impl Store {
         fn new() -> Self {
+            Self::at(".ee/ee.db")
+        }
+
+        fn at(database_name: &str) -> Self {
             let root = tempfile::tempdir().unwrap();
             let workspace = root.path().canonicalize().unwrap();
             std::fs::create_dir(workspace.join(".ee")).unwrap();
-            let database = workspace.join(".ee/ee.db");
+            let database = workspace.join(database_name);
             let db = DbConnection::open_file(&database).unwrap();
             db.migrate().unwrap();
             let id = crate::core::workspace::stable_workspace_id(&workspace);
@@ -211,12 +215,16 @@ mod tests {
         }
 
         fn memory(&self, number: u128, body: &str) -> String {
+            self.memory_in(&self.id, number, body)
+        }
+
+        fn memory_in(&self, workspace_id: &str, number: u128, body: &str) -> String {
             let id = MemoryId::from_uuid(uuid::Uuid::from_u128(number)).to_string();
             self.db
                 .insert_memory(
                     &id,
                     &CreateMemoryInput {
-                        workspace_id: self.id.clone(),
+                        workspace_id: workspace_id.to_owned(),
                         level: "procedural".to_owned(),
                         kind: "rule".to_owned(),
                         content: body.to_owned(),
@@ -271,6 +279,106 @@ mod tests {
                 task_frame_id: None,
             }
         }
+    }
+
+    #[test]
+    fn configured_store_drives_focus_selection_and_suggestions_without_default_fallback() {
+        use crate::core::focus::{FocusScope, FocusSetOptions, set_focus};
+
+        let store = Store::at("selected.db");
+        std::fs::write(
+            store.workspace.join(".ee/config.toml"),
+            "[storage]\ndatabase_path = 'selected.db'\n",
+        )
+        .unwrap();
+        let default_database = store.workspace.join(".ee/ee.db");
+        let decoy = DbConnection::open_file(&default_database).unwrap();
+        decoy.migrate().unwrap();
+        let id = store.memory(
+            91,
+            "Review the configured release checklist before publication.",
+        );
+        let recommendations = suggest_focus(&store.options()).unwrap();
+        assert!(!recommendations.recommendations.is_empty());
+        assert!(
+            recommendations
+                .recommendations
+                .iter()
+                .any(|item| item.topic.to_lowercase().contains("configured"))
+        );
+        let options = FocusSetOptions {
+            workspace_path: store.workspace.clone(),
+            memory_ids: vec![id.clone()],
+            focal_memory_id: Some(id.clone()),
+            pinned_memory_ids: Vec::new(),
+            capacity: 2,
+            reason: "Configured source authority".to_owned(),
+            provenance: Vec::new(),
+            scope: FocusScope::default(),
+        };
+        let report = set_focus(&options).unwrap();
+        assert!(report.degraded.is_empty());
+        assert_eq!(report.state.item_count(), 1);
+        assert!(decoy.get_memory(&id).unwrap().is_none());
+        assert!(decoy.list_workspaces().unwrap().is_empty());
+
+        let foreign_workspace = store.workspace.join("foreign");
+        let foreign_id = crate::core::workspace::stable_workspace_id(&foreign_workspace);
+        store
+            .db
+            .insert_workspace(
+                &foreign_id,
+                &CreateWorkspaceInput {
+                    path: foreign_workspace.to_string_lossy().into_owned(),
+                    name: None,
+                },
+            )
+            .unwrap();
+        let foreign_memory = store.memory_in(
+            &foreign_id,
+            92,
+            "Foreign workspace checklist must stay separate.",
+        );
+        let error = set_focus(&FocusSetOptions {
+            memory_ids: vec![foreign_memory.clone()],
+            focal_memory_id: None,
+            ..options
+        })
+        .unwrap_err();
+        assert!(error.message().contains("not active"));
+        assert!(
+            suggest_focus(&store.options())
+                .unwrap()
+                .recommendations
+                .iter()
+                .all(|item| !item.topic.to_lowercase().contains("foreign"))
+        );
+    }
+
+    #[test]
+    fn configured_focus_missing_or_invalid_store_never_reads_default_memories() {
+        let store = Store::new();
+        let id = store.memory(
+            93,
+            "Default-store memory must not replace configured authority.",
+        );
+        let config = store.workspace.join(".ee/config.toml");
+        std::fs::write(&config, "[storage]\ndatabase_path = 'missing.db'\n").unwrap();
+        let report = suggest_focus(&store.options()).unwrap();
+        assert!(report.recommendations.is_empty());
+        assert!(
+            report
+                .degraded
+                .iter()
+                .any(|item| item.code == "workspace_uninitialized")
+        );
+        assert!(!store.workspace.join("missing.db").exists());
+        assert!(store.db.get_memory(&id).unwrap().is_some());
+
+        std::fs::write(&config, "[storage]\ndatabase_path = [\n").unwrap();
+        let error = suggest_focus(&store.options()).unwrap_err();
+        assert!(matches!(error, DomainError::Configuration { .. }));
+        assert!(store.db.get_memory(&id).unwrap().is_some());
     }
 
     #[test]
@@ -416,7 +524,7 @@ mod tests {
             assert!(
                 store
                     .db
-                    .update_feedback_quarantine_status(&hold, "discarded", Some("reviewer"), None,)
+                    .update_feedback_quarantine_status(&hold, "rejected", Some("reviewer"), None,)
                     .unwrap()
             );
         }
@@ -448,7 +556,7 @@ mod tests {
         assert!(
             store
                 .db
-                .update_feedback_quarantine_status(&hold, "discarded", Some("reviewer"), None,)
+                .update_feedback_quarantine_status(&hold, "rejected", Some("reviewer"), None,)
                 .unwrap()
         );
         assert_eq!(

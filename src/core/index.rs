@@ -15136,6 +15136,17 @@ mod tests {
                 strict_scope: false,
             }
         }
+
+        /// A read that may embed. Instant reads are lexical-only, and lexical
+        /// reads never repair the index before reading; both leave publication
+        /// to the indexer.
+        fn semantic_search_options(&self) -> crate::core::search::SearchOptions {
+            crate::core::search::SearchOptions {
+                speed: crate::search::SpeedMode::Default,
+                source_mode: crate::core::search::SearchSourceMode::Hybrid,
+                ..self.search_options()
+            }
+        }
     }
 
     #[test]
@@ -15241,8 +15252,7 @@ mod tests {
         assert!(error.contains("vectors from different embedding backends cannot be mixed"));
         #[cfg(feature = "lexical-bm25")]
         {
-            let mut options = fixture.search_options();
-            options.source_mode = crate::core::search::SearchSourceMode::Hybrid;
+            let options = fixture.semantic_search_options();
             let error = crate::core::search::run_search_with_embedder(&options, mismatch)
                 .expect_err("retrieval must reject a different backend for the same generation");
             assert!(matches!(
@@ -15381,8 +15391,7 @@ mod tests {
             assert!(selected.calls.load(Ordering::Relaxed) > 0);
             #[cfg(feature = "lexical-bm25")]
             {
-                let mut options = fixture.search_options();
-                options.source_mode = crate::core::search::SearchSourceMode::Hybrid;
+                let options = fixture.semantic_search_options();
                 let report =
                     crate::core::search::run_search_with_embedder(&options, selected.clone())
                         .map_err(|error| error.to_string())?;
@@ -15519,7 +15528,7 @@ mod tests {
             None,
         ))?;
         fixture.request("2026-09-22T00:15:00Z")?;
-        let options = fixture.search_options();
+        let options = fixture.semantic_search_options();
         let stack = fixture.stack.borrow().clone();
         crate::core::search::with_test_search_timeouts(Duration::from_secs(120), || {
             crate::core::run_cli_with_cx(Duration::from_secs(120), |cx| async move {
@@ -15635,7 +15644,7 @@ mod tests {
         assert_eq!(status.health, IndexHealth::Stale);
         assert_eq!(status.index_generation, None);
         assert_eq!(status.last_check_error, None);
-        let options = fixture.search_options();
+        let options = fixture.semantic_search_options();
         let stack = fixture.stack.borrow().clone();
         crate::core::search::with_test_search_timeouts(Duration::from_secs(120), || {
             crate::core::run_cli_with_cx(Duration::from_secs(120), |cx| async move {
@@ -21528,7 +21537,14 @@ mod tests {
         let index_dir = workspace.join(".ee").join("index");
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
         connection.migrate().map_err(|error| error.to_string())?;
-        let workspace_id = format!("wsp_012345678901234567890123{suffix}");
+        // The workspace id keys the process-global test embedder overrides, so
+        // it must not be shared with a concurrently running test. The stock
+        // `wsp_012345678901234567890123{suffix}` stem gave `…c1` and `…r1`,
+        // which `limited_coalesced_processor_fences_unclaimed_and_post_snapshot_jobs`
+        // and `single_processor_never_stamps_post_snapshot_commit_current` pin
+        // to the hash embedder; whenever one overlapped a test seeded here, the
+        // baseline index was built with one embedder and read with the other.
+        let workspace_id = format!("wsp_healthysessionindex00000{suffix}");
         let memory_id = format!("mem_012345678901234567890123{suffix}");
         let job_id = format!("sidx_012345678901234567890123{suffix}");
         connection

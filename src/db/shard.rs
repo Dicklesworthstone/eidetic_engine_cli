@@ -921,6 +921,11 @@ pub fn preserve_shard_fanout_source_database(
     })
 }
 
+/// Byte length of a WAL that holds its header and no frames. FrankenSQLite's
+/// TRUNCATE checkpoint leaves the WAL at exactly this length (SQLite truncates
+/// it to zero), and any frame makes the file longer.
+const HEADER_ONLY_WAL_BYTES: u64 = 32;
+
 // A main-file hash cannot bind committed pages living in a WAL, nor prove
 // that a rollback journal need not be replayed. Preserve these files in place
 // for the database engine and require a clean checkpoint before fan-out.
@@ -933,6 +938,8 @@ pub(super) fn ensure_standalone_database(
         let path = PathBuf::from(sidecar);
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+            Ok(meta)
+                if suffix == "-wal" && meta.is_file() && meta.len() == HEADER_ONLY_WAL_BYTES => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Ok(_) => return Err(ShardFanoutPreserveSourceError::SourceRead {
                 path,
@@ -1872,6 +1879,52 @@ mod tests {
             std::fs::read(report.preserved_path).map_err(|error| error.to_string())?,
             original
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_truncate_checkpoint_leaves_a_standalone_database_but_frames_do_not() -> TestResult {
+        let temp = temp_root("ee-shard-standalone")?;
+        let path = temp.path().join("ee.db");
+        let db = DbConnection::open_file(&path).map_err(|error| error.to_string())?;
+        db.execute_raw(
+            "CREATE TABLE standalone_probe (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+        )
+        .map_err(|error| error.to_string())?;
+        db.execute_raw("INSERT INTO standalone_probe (body) VALUES ('committed through the WAL')")
+            .map_err(|error| error.to_string())?;
+        db.wal_checkpoint(crate::db::WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
+        drop(db);
+
+        // The engine keeps the WAL header after TRUNCATE; the remedy the
+        // refusal names must produce a database fan-out accepts.
+        let wal = temp.path().join("ee.db-wal");
+        let wal_len = std::fs::metadata(&wal)
+            .map_err(|error| error.to_string())?
+            .len();
+        assert_eq!(wal_len, super::HEADER_ONLY_WAL_BYTES);
+        super::ensure_standalone_database(&path).map_err(|error| error.to_string())?;
+
+        // One byte past the header is a frame the main-file hash cannot bind.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&wal)
+            .map_err(|error| error.to_string())?;
+        std::io::Write::write_all(&mut file, &[0]).map_err(|error| error.to_string())?;
+        let error = super::ensure_standalone_database(&path).expect_err("WAL frame bytes");
+        assert!(error.to_string().contains("sidecar"), "{error}");
+        file.set_len(super::HEADER_ONLY_WAL_BYTES)
+            .map_err(|error| error.to_string())?;
+        drop(file);
+        super::ensure_standalone_database(&path).map_err(|error| error.to_string())?;
+
+        // The header-only allowance is for the WAL; a rollback journal of the
+        // same length still needs replay.
+        let journal = temp.path().join("ee.db-journal");
+        std::fs::write(&journal, [0_u8; 32]).map_err(|error| error.to_string())?;
+        let error = super::ensure_standalone_database(&path).expect_err("journal bytes");
+        assert!(error.to_string().contains("sidecar"), "{error}");
         Ok(())
     }
 

@@ -4,11 +4,13 @@
 
 .DESCRIPTION
     Downloads and verifies a signed release of ee, then installs it to a
-    user-writable directory (default %LOCALAPPDATA%\ee\bin). Verifies the SHA256
-    checksum by default (skip with -NoVerify / EE_SKIP_VERIFY=1). Sigstore
-    signature verification is opt-in via -RequireProvenance /
-    EE_REQUIRE_PROVENANCE=1; without it a missing bundle or cosign is a warning,
-    matching install.sh.
+    user-writable directory (default %LOCALAPPDATA%\ee\bin). SHA256 and release
+    signature verification are required by default. New releases use the pinned
+    minisign epoch2 key; only the historical v0.13.0 release uses Sigstore.
+    A missing verifier is fatal unless -AllowUnverified is explicitly set.
+    Missing or invalid signatures remain fatal whenever the verifier is present.
+    -RequireProvenance / EE_REQUIRE_PROVENANCE=1 additionally requires a signed
+    SLSA v1 provenance statement bound to the archive, release tag, and target.
 
     Mirrors the structure of the POSIX install.sh: branded header, platform
     detection, preflight checks, atomic locking, download + checksum + signature,
@@ -22,7 +24,7 @@
     Installation directory. Defaults to "$env:LOCALAPPDATA\ee\bin".
 
 .PARAMETER ArtifactUrl
-    Override the tarball download URL.
+    Override the tarball download URL. Requires an explicit Version.
 
 .PARAMETER Checksum
     Use this SHA256 instead of fetching <url>.sha256.
@@ -40,12 +42,19 @@
     Skip agent integration instructions.
 
 .PARAMETER NoVerify
-    Skip SHA256 + Sigstore verification (NOT recommended).
+    Removed: checksum verification cannot be skipped. Use AllowUnverified only
+    to explicitly accept a missing signature verifier.
+
+.PARAMETER AllowUnverified
+    Allow installation only when the selected signature verifier is missing.
+    SHA256 remains mandatory. If a verifier is present, signature verification
+    still runs and any missing or invalid proof fails. Cannot be combined with
+    RequireProvenance or EE_INSTALL_REQUIRE_KEYLESS=1.
 
 .PARAMETER RequireProvenance
-    Require SLSA provenance / Sigstore signature verification: fail the install
-    if cosign is missing or the signed bundle is unavailable. Default off — the
-    SHA256 checksum is still verified unless -NoVerify is also set.
+    Require and validate the separately signed SLSA v1 provenance JSON in addition
+    to the mandatory archive signature. Missing verifier, provenance, signature,
+    or mismatched provenance fields fail the install. Default off.
 
 .PARAMETER Offline
     Skip network preflight checks.
@@ -90,6 +99,7 @@ param(
     [switch]$Quiet,
     [switch]$NoConfigure,
     [switch]$NoVerify,
+    [switch]$AllowUnverified,
     [switch]$RequireProvenance,
     [switch]$Offline,
     [switch]$FromSource
@@ -103,28 +113,19 @@ if (-not $Version    -and $env:EE_VERSION)     { $Version    = $env:EE_VERSION }
 if (-not $InstallDir -and $env:EE_INSTALL_DIR) { $InstallDir = $env:EE_INSTALL_DIR }
 if (-not $NoVerify   -and $env:EE_SKIP_VERIFY -eq "1") { $NoVerify = [switch]::Present }
 if (-not $RequireProvenance -and $env:EE_REQUIRE_PROVENANCE -eq "1") { $RequireProvenance = [switch]::Present }
+$Script:RequireHistoricalKeyless = $env:EE_INSTALL_REQUIRE_KEYLESS -eq "1"
 
 $Script:RepoOwner   = "Dicklesworthstone"
 $Script:RepoName    = "eidetic_engine_cli"
 
-# Pinned last-known-good tag: the newest release VERIFIED to publish an
-# x86_64-pc-windows-msvc asset. Used ONLY when the GitHub release API cannot be
-# read at all -- see Get-LatestVersion.
-#
-# History, because it explains why this pin exists: v0.13.1 originally shipped
-# with ZERO Windows assets, which crashed a real client's install and took down
-# the enclosing setup run. A Windows binary was subsequently built and uploaded
-# to v0.13.1 (tar.xz + .sha256, hash-verified as served), so v0.13.1 now carries
-# one too. The pin stays at v0.13.0 deliberately: it is the release whose FULL
-# five-asset Windows matrix (incl. provenance + sigstore bundles) was verified,
-# and a last-resort fallback should point at the most complete known-good set,
-# not merely the most recent adequate one. Bump only after verifying the target
-# release's Windows assets directly.
-$Script:LastKnownGoodTag = "v0.13.0"
 $Script:BinaryName  = "ee.exe"
 $Script:ProjectName = "ee (Eidetic Engine)"
 
-$Script:CosignIdentityRegexp = "^https://github\.com/$Script:RepoOwner/$Script:RepoName/\.github/workflows/release\.yml@refs/(tags/v[0-9].*|heads/main)$"
+# Trust anchors are part of this installer, never environment overrides or
+# keys fetched beside the artifact. No failed signature may select another root.
+$Script:MinisignPublicKey = "RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70"
+$Script:HistoricalSigstoreTag = "v0.13.0"
+$Script:CosignIdentity = "https://github.com/Dicklesworthstone/eidetic_engine_cli/.github/workflows/release.yml@refs/tags/v0.13.0"
 $Script:CosignOidcIssuer     = "https://token.actions.githubusercontent.com"
 
 # Lock file (atomic via mkdir-equivalent: New-Item -ItemType Directory).
@@ -440,21 +441,9 @@ function Get-LatestVersion {
         return $latestTag
     }
 
-    # Last resort: the GitHub API is unusable (degradation, or an
-    # unauthenticated rate limit -- measured 2026-08-17: the releases endpoint
-    # returned an EMPTY ARRAY from a Windows host while an authenticated query
-    # from another machine listed six releases). An installer that can only work
-    # when api.github.com is healthy is not robust enough to bootstrap a
-    # machine, so fall through to a pinned tag known to carry a full asset
-    # matrix rather than aborting the enclosing setup run.
-    if ($Script:LastKnownGoodTag) {
-        Write-Warning2 "GitHub release API returned nothing usable."
-        Write-Warning2 "Falling back to pinned last-known-good tag $Script:LastKnownGoodTag."
-        Write-Warning2 "If that is older than you expect, re-run with -Version vX.Y.Z once GitHub recovers."
-        return $Script:LastKnownGoodTag
-    }
-
-    Write-ErrorExit "Could not resolve any release carrying $tarballName.`nUse -Version vX.Y.Z to install a specific tag."
+    # An API outage must not select an older release and its historical trust
+    # root. A caller who deliberately wants an old release can name its tag.
+    Write-ErrorExit "Could not resolve any release carrying $tarballName. Refusing an automatic downgrade.`nUse -Version vX.Y.Z to install a specific tag."
 }
 
 function ConvertTo-TagName {
@@ -641,35 +630,244 @@ function Test-Sha256 {
     $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLower()
     $expected = $ExpectedHash.ToLower()
     if ($actual -ne $expected) {
-        Remove-Item $FilePath -ErrorAction SilentlyContinue
         Write-ErrorExit "Checksum mismatch! Expected: $expected, Got: $actual"
     }
     Write-Ok "Checksum verified: $($actual.Substring(0, 16))..."
 }
 
-function Test-Sigstore {
-    param([string]$TarballPath, [string]$BundlePath)
-    $cosign = Get-Command cosign -ErrorAction SilentlyContinue
-    if (-not $cosign) {
-        Write-ErrorExit "cosign not found. Cannot verify Sigstore signature. Install cosign or use -NoVerify to skip."
+function Get-ReleaseVerifier {
+    param([string]$VersionTag)
+    $verifierName = if ($VersionTag -ceq $Script:HistoricalSigstoreTag) { "cosign" } else { "minisign" }
+    $verifier = Get-Command $verifierName -ErrorAction SilentlyContinue
+    if ($verifier) { return $verifier }
+
+    if ($AllowUnverified -and -not $RequireProvenance -and -not $Script:RequireHistoricalKeyless) {
+        # This security warning must survive -Quiet and warning preferences.
+        [Console]::Error.WriteLine("WARNING: $verifierName not found; -AllowUnverified skips release signature verification. SHA256 is still required, but does not authenticate the publisher.")
+        return $null
     }
-    Write-Info "Verifying Sigstore signature..."
-    # `$args` is an automatic variable in PowerShell functions; shadowing it
-    # with a local assignment is legal but error-prone (e.g., under future
-    # CmdletBinding the auto-var would not exist). Use a distinct name and
-    # splat it explicitly.
+    $hint = if ($verifierName -eq "minisign") {
+        "Install minisign from https://jedisct1.github.io/minisign/ and put it on PATH."
+    } else {
+        "Install cosign from https://github.com/sigstore/cosign and put it on PATH."
+    }
+    Write-ErrorExit "$verifierName not found. $hint An explicit -AllowUnverified permits only a missing verifier; it never bypasses an invalid signature or required provenance."
+}
+
+function Get-RequiredReleaseProof {
+    param([string]$Url, [string]$OutFile, [string]$Description)
+    try {
+        Invoke-DownloadFile -Url $Url -OutFile $OutFile
+    } catch {
+        $statusCode = $null
+        if ($_.Exception.PSObject.Properties.Name -contains 'Response' -and $_.Exception.Response) {
+            $response = $_.Exception.Response
+            if ($response.PSObject.Properties.Name -contains 'StatusCode') {
+                $statusCode = [int]$response.StatusCode
+            }
+        }
+        if ($statusCode -eq 404) {
+            Write-ErrorExit "$Description does not exist at $Url (HTTP 404). Signature verification cannot be skipped."
+        }
+        Write-ErrorExit "Could not fetch $Description at $Url ($($_.Exception.Message)); this is not a confirmed-absent 404. Refusing an unverified install."
+    }
+}
+
+function Test-Minisign {
+    param([string]$FilePath, [string]$SignaturePath, [string]$VersionTag)
+    $stderrPath = Join-Path (Split-Path -Parent $SignaturePath) "minisign-verification.stderr.txt"
+    # -Q prints only the authenticated trusted comment. Never parse the raw
+    # signature's comment before verifying both signatures with the pinned key.
+    try {
+        $trustedComment = @(& minisign -V -Q -m $FilePath -P $Script:MinisignPublicKey -x $SignaturePath 2> $stderrPath)
+        $verificationExitCode = $LASTEXITCODE
+    } catch {
+        Write-ErrorExit "Minisign signature verification failed: $($_.Exception.Message)"
+    }
+    if ($verificationExitCode -ne 0) {
+        Write-ErrorExit "Minisign signature verification failed for $([System.IO.Path]::GetFileName($FilePath)). Refusing an unverified install."
+    }
+    $expectedComment = "eidetic_engine_cli $VersionTag ($([System.IO.Path]::GetFileName($FilePath)))"
+    if ($trustedComment.Count -ne 1 -or [string]$trustedComment[0] -cne $expectedComment) {
+        Write-ErrorExit "Minisign trusted comment does not match the requested release tag and artifact: $expectedComment"
+    }
+    Write-Ok "Minisign signature verified (epoch2): $([System.IO.Path]::GetFileName($FilePath))"
+}
+
+function Test-Sigstore {
+    param([string]$FilePath, [string]$BundlePath, [string]$VersionTag)
+    if ($VersionTag -cne $Script:HistoricalSigstoreTag) {
+        Write-ErrorExit "Sigstore is allowed only for the historical release $Script:HistoricalSigstoreTag."
+    }
     $cosignArgs = @(
         "verify-blob",
         "--bundle", $BundlePath,
-        "--certificate-identity-regexp", $Script:CosignIdentityRegexp,
+        "--insecure-ignore-tlog=false",
+        "--certificate-identity", $Script:CosignIdentity,
         "--certificate-oidc-issuer",     $Script:CosignOidcIssuer,
-        $TarballPath
+        $FilePath
     )
     $output = & cosign @cosignArgs 2>&1
     if ($LASTEXITCODE -ne 0) {
-        Write-ErrorExit "Sigstore signature verification failed: $output"
+        Write-ErrorExit "Historical Sigstore signature verification failed: $output"
     }
-    Write-Ok "Sigstore signature verified"
+    Write-Ok "Historical Sigstore signature verified: $VersionTag"
+}
+
+function Test-ReleaseSignature {
+    param([string]$FilePath, [string]$ArtifactUrl, [string]$VersionTag)
+    if (-not (Get-ReleaseVerifier -VersionTag $VersionTag)) { return $false }
+
+    if ($VersionTag -ceq $Script:HistoricalSigstoreTag) {
+        $proofUrl = "$ArtifactUrl.sigstore.json"
+        $proofPath = "$FilePath.sigstore.json"
+        Get-RequiredReleaseProof -Url $proofUrl -OutFile $proofPath -Description "Historical Sigstore bundle"
+        Test-Sigstore -FilePath $FilePath -BundlePath $proofPath -VersionTag $VersionTag
+    } else {
+        $proofUrl = "$ArtifactUrl.minisig"
+        $proofPath = "$FilePath.minisig"
+        Get-RequiredReleaseProof -Url $proofUrl -OutFile $proofPath -Description "Minisign signature"
+        Test-Minisign -FilePath $FilePath -SignaturePath $proofPath -VersionTag $VersionTag
+    }
+    return $true
+}
+
+function Get-ProvenanceField {
+    param([object]$Value, [string]$Name)
+    if ($null -eq $Value) { return $null }
+    $property = $Value.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return ,$property.Value
+}
+
+function Get-ProvenanceString {
+    param([object]$Value, [string]$Name)
+    $field = Get-ProvenanceField $Value $Name
+    if ($field -isnot [string]) { return $null }
+    return $field
+}
+
+function Test-ProvenanceDocument {
+    param([string]$ProvenancePath, [string]$TarballPath, [string]$VersionTag, [string]$Target)
+    try {
+        $jsonText = Get-Content -LiteralPath $ProvenancePath -Raw
+        # PowerShell 5.1 unwraps a top-level one-element JSON array. Reject that
+        # shape before parsing so it cannot impersonate a statement object.
+        if ($jsonText -isnot [string] -or $jsonText.TrimStart([char]0xfeff) -cnotmatch '^\s*\{') {
+            Write-ErrorExit "Provenance must be a JSON object."
+        }
+        $data = $jsonText | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        Write-ErrorExit "Provenance is not valid JSON: $($_.Exception.Message)"
+    }
+    if ((Get-ProvenanceString $data "_type") -cne "https://in-toto.io/Statement/v1") {
+        Write-ErrorExit "Provenance statement type is not in-toto v1."
+    }
+    if ((Get-ProvenanceString $data "predicateType") -cne "https://slsa.dev/provenance/v1") {
+        Write-ErrorExit "Provenance predicateType is not SLSA v1."
+    }
+    $subjects = Get-ProvenanceField $data "subject"
+    if ($subjects -isnot [array] -or $subjects.Count -ne 1) {
+        Write-ErrorExit "Provenance must contain exactly one archive subject."
+    }
+    $artifactName = [System.IO.Path]::GetFileName($TarballPath)
+    if ($artifactName -cne "ee-$Target.tar.xz") {
+        Write-ErrorExit "Provenance target does not match the canonical archive filename."
+    }
+    if ((Get-ProvenanceString $subjects[0] "name") -cne $artifactName) {
+        Write-ErrorExit "Provenance subject name does not match the downloaded artifact."
+    }
+    $actualSha256 = (Get-FileHash -LiteralPath $TarballPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    $subjectDigest = Get-ProvenanceField $subjects[0] "digest"
+    if ((Get-ProvenanceString $subjectDigest "sha256") -cne $actualSha256) {
+        Write-ErrorExit "Provenance subject sha256 does not match the downloaded artifact."
+    }
+
+    $predicate = Get-ProvenanceField $data "predicate"
+    $buildDefinition = Get-ProvenanceField $predicate "buildDefinition"
+    $buildType = Get-ProvenanceField $buildDefinition "buildType"
+    if ($buildType -isnot [string] -or [string]::IsNullOrWhiteSpace($buildType)) {
+        Write-ErrorExit "Provenance is missing its build type."
+    }
+    $parameters = Get-ProvenanceField $buildDefinition "externalParameters"
+    if ((Get-ProvenanceString $parameters "releaseTag") -cne $VersionTag) {
+        Write-ErrorExit "Provenance releaseTag does not match the requested release."
+    }
+    if ((Get-ProvenanceString $parameters "target") -cne $Target) {
+        Write-ErrorExit "Provenance target does not match the downloaded artifact."
+    }
+    $dependencies = Get-ProvenanceField $buildDefinition "resolvedDependencies"
+    if ($dependencies -isnot [array]) {
+        Write-ErrorExit "Provenance resolvedDependencies must be an array."
+    }
+    $sourceCommits = @()
+    $cargoLockCount = 0
+    foreach ($dependency in $dependencies) {
+        if ($dependency -isnot [pscustomobject]) {
+            Write-ErrorExit "Provenance resolvedDependencies must contain only objects."
+        }
+        $uri = Get-ProvenanceString $dependency "uri"
+        $digest = Get-ProvenanceField $dependency "digest"
+        if ($uri -ceq "git+https://github.com/Dicklesworthstone/eidetic_engine_cli") {
+            $sourceCommit = Get-ProvenanceField $digest "gitCommit"
+            if ($sourceCommit -isnot [string] -or $sourceCommit -cnotmatch '^(?:[0-9a-f]{40}|[0-9a-f]{64})$') {
+                Write-ErrorExit "Provenance source gitCommit must be a lowercase 40- or 64-character commit SHA."
+            }
+            $sourceCommits += $sourceCommit
+        }
+        if ($uri -ceq "file://Cargo.lock") {
+            $lockDigest = Get-ProvenanceField $digest "blake3"
+            if ($lockDigest -isnot [string] -or $lockDigest -cnotmatch '^[0-9a-f]{64}$') {
+                Write-ErrorExit "Provenance Cargo.lock blake3 must be a lowercase 64-character digest."
+            }
+            $cargoLockCount++
+        }
+    }
+    if ($sourceCommits.Count -ne 1) {
+        Write-ErrorExit "Provenance must name exactly one source git commit dependency for the official repository."
+    }
+    if ($cargoLockCount -ne 1) {
+        Write-ErrorExit "Provenance must name exactly one Cargo.lock blake3 dependency."
+    }
+    $runDetails = Get-ProvenanceField $predicate "runDetails"
+    $builder = Get-ProvenanceField $runDetails "builder"
+    $builderId = Get-ProvenanceField $builder "id"
+    if ($builderId -isnot [string] -or [string]::IsNullOrWhiteSpace($builderId)) {
+        Write-ErrorExit "Provenance is missing its builder identity."
+    }
+    $metadata = Get-ProvenanceField $runDetails "metadata"
+    if ($null -ne $runDetails.PSObject.Properties["metadata"]) {
+        if ($metadata -isnot [pscustomobject]) {
+            Write-ErrorExit "Provenance metadata must be an object when present."
+        }
+        if ($null -ne $metadata.PSObject.Properties["sourceCommit"] -and
+            (Get-ProvenanceString $metadata "sourceCommit") -cne $sourceCommits[0]) {
+            Write-ErrorExit "Provenance metadata sourceCommit does not match the source dependency."
+        }
+        if ($null -ne $metadata.PSObject.Properties["sourceRepository"] -and
+            (Get-ProvenanceString $metadata "sourceRepository") -cne "Dicklesworthstone/eidetic_engine_cli") {
+            Write-ErrorExit "Provenance metadata sourceRepository does not match the official repository."
+        }
+    }
+    Write-Ok "Signed SLSA provenance verified for $artifactName"
+}
+
+function Test-ReleaseProvenance {
+    param([string]$TarballPath, [string]$ArtifactUrl, [string]$VersionTag, [string]$Target)
+    if (-not $RequireProvenance) { return }
+    $provenanceUrl = if ($ArtifactUrl.EndsWith(".tar.xz", [StringComparison]::Ordinal)) {
+        $ArtifactUrl.Substring(0, $ArtifactUrl.Length - 7) + ".provenance.json"
+    } else {
+        "$ArtifactUrl.provenance.json"
+    }
+    $provenanceName = [System.IO.Path]::GetFileName($TarballPath) -creplace '\.tar\.xz$', '.provenance.json'
+    if ($provenanceName -ceq [System.IO.Path]::GetFileName($TarballPath)) { $provenanceName += ".provenance.json" }
+    $provenancePath = Join-Path (Split-Path -Parent $TarballPath) $provenanceName
+    Get-RequiredReleaseProof -Url $provenanceUrl -OutFile $provenancePath -Description "SLSA provenance JSON"
+    if (-not (Test-ReleaseSignature -FilePath $provenancePath -ArtifactUrl $provenanceUrl -VersionTag $VersionTag)) {
+        Write-ErrorExit "Required provenance was not signature-verified."
+    }
+    Test-ProvenanceDocument -ProvenancePath $provenancePath -TarballPath $TarballPath -VersionTag $VersionTag -Target $Target
 }
 
 # ───────────────────────────────────────────────────────────────────────────
@@ -1052,6 +1250,21 @@ function Show-Summary {
 # ───────────────────────────────────────────────────────────────────────────
 
 function Main {
+    if ($NoVerify) {
+        Write-ErrorExit "-NoVerify / EE_SKIP_VERIFY=1 is no longer supported: SHA256 verification cannot be skipped. Use -AllowUnverified only to explicitly accept a missing signature verifier."
+    }
+    if ($env:EE_INSTALL_REQUIRE_KEYLESS -and $env:EE_INSTALL_REQUIRE_KEYLESS -cnotmatch '^[01]$') {
+        Write-ErrorExit "EE_INSTALL_REQUIRE_KEYLESS must be 0 or 1."
+    }
+    if ($AllowUnverified -and ($RequireProvenance -or $Script:RequireHistoricalKeyless)) {
+        Write-ErrorExit "-AllowUnverified cannot be combined with -RequireProvenance / EE_REQUIRE_PROVENANCE=1 or EE_INSTALL_REQUIRE_KEYLESS=1."
+    }
+    if ($FromSource -and ($RequireProvenance -or $Script:RequireHistoricalKeyless)) {
+        Write-ErrorExit "Required release verification cannot be combined with -FromSource: a source build has no signed release artifact to verify."
+    }
+    if ($ArtifactUrl -and -not $Version -and -not $FromSource) {
+        Write-ErrorExit "-ArtifactUrl requires an explicit -Version to bind the release signature to the requested tag."
+    }
     Write-Header
 
     # Agent scan first (informational only).
@@ -1068,34 +1281,26 @@ function Main {
     }
     Write-Info "Install directory: $InstallDir"
 
-    # Required provenance has no signed release artifact to verify in a source
-    # build, so the two options are mutually exclusive (parity with install.sh).
-    if ($FromSource -and $RequireProvenance) {
-        Write-ErrorExit "-RequireProvenance cannot be combined with -FromSource: a source build has no Sigstore-signed release artifact to verify."
-    }
-
-    # -RequireProvenance enforces signature verification, which -NoVerify
-    # (or EE_SKIP_VERIFY=1) skips; combining them is contradictory (parity
-    # with install.sh).
-    if ($RequireProvenance -and $NoVerify) {
-        Write-ErrorExit "-RequireProvenance cannot be combined with -NoVerify / EE_SKIP_VERIFY=1."
-    }
-
     # Version.
     if ($FromSource) {
         if (-not $Version) { $Version = "" }
     } else {
         if (-not $Version -and -not $ArtifactUrl) {
             $Version = Get-LatestVersion
+            if ($Version -ceq $Script:HistoricalSigstoreTag) {
+                Write-ErrorExit "Historical Sigstore releases require an explicit -Version $Script:HistoricalSigstoreTag. Refusing to select the historical trust root automatically."
+            }
         }
     }
     if ($Version) { $Version = ConvertTo-TagName $Version }
     if ($Version) { Write-Info "Version: $Version" }
+    if ($Script:RequireHistoricalKeyless -and $Version -cne $Script:HistoricalSigstoreTag) {
+        Write-ErrorExit "EE_INSTALL_REQUIRE_KEYLESS=1 is supported only for the historical release $Script:HistoricalSigstoreTag. New releases require minisign epoch2."
+    }
 
     # Asset URL.
     $tarballName  = "ee-$target.tar.xz"
     $sha256Name   = "$tarballName.sha256"
-    $sigstoreName = "$tarballName.sigstore.json"
     $effectiveUrl = if ($ArtifactUrl) {
         $ArtifactUrl
     } elseif ($Version) {
@@ -1114,7 +1319,7 @@ function Main {
 
     # Already-installed short-circuit. Acquisition and locking stay skipped,
     # but idempotent shell integration and explicit verification still run.
-    if (-not $FromSource -and -not $Force -and $Version -and (Test-InstalledVersion -BinaryPath $binaryPath -TargetVersion $Version)) {
+    if (-not $FromSource -and -not $Force -and -not $RequireProvenance -and -not $Script:RequireHistoricalKeyless -and $Version -and (Test-InstalledVersion -BinaryPath $binaryPath -TargetVersion $Version)) {
         Write-Ok "$Script:ProjectName $Version is already installed at $binaryPath"
         Write-Info "Use -Force to reinstall"
         Update-UserPath -Dir $InstallDir
@@ -1135,108 +1340,30 @@ function Main {
             } else {
                 $tarballPath  = Join-Path $tempDir $tarballName
                 $sha256Path   = Join-Path $tempDir $sha256Name
-                $sigstorePath = Join-Path $tempDir $sigstoreName
 
                 Write-Info "Downloading $effectiveUrl"
                 try {
                     Invoke-DownloadFile -Url $effectiveUrl -OutFile $tarballPath
                 } catch {
-                    Write-Warning2 "Artifact download failed: $($_.Exception.Message)"
-                    if ($RequireProvenance) {
-                        Write-ErrorExit "Artifact download failed and -RequireProvenance forbids the source fallback (a source build has no Sigstore-signed release artifact to verify)."
-                    }
-                    Write-Warning2 "Falling back to -FromSource"
-                    Invoke-FromSource -DestDir $InstallDir -BinaryName $Script:BinaryName -VersionTag $Version
-                    Update-UserPath -Dir $InstallDir
-                    Install-Completions -BinaryPath $binaryPath
-                    if ($Verify) { Invoke-SelfTest -BinaryPath $binaryPath }
-                    Invoke-SemanticFirstUseSmoke -BinaryPath $binaryPath -SmokeRoot $tempDir
-                    Show-AgentIntegration -Agents $agents -BinaryPath $binaryPath
-                    Show-Summary -BinaryPath $binaryPath -VersionTag $Version -Target $target
-                    return
+                    Write-ErrorExit "Artifact download failed: $($_.Exception.Message). Refusing an automatic source build. Use -FromSource explicitly if you intend to build from source."
                 }
 
-                if ($NoVerify) {
-                    Write-Warning2 "Verification skipped (-NoVerify / EE_SKIP_VERIFY=1)"
-                } else {
-                    if (-not $Checksum) {
-                        if (-not $ChecksumUrl) { $ChecksumUrl = "$effectiveUrl.sha256" }
-                        Write-Info "Fetching checksum from $ChecksumUrl"
-                        try {
-                            Invoke-DownloadFile -Url $ChecksumUrl -OutFile $sha256Path
-                            $Checksum = ((Get-Content $sha256Path -Raw).Trim() -split "\s+")[0]
-                        } catch {
-                            Write-ErrorExit "Could not fetch checksum: $($_.Exception.Message)"
-                        }
-                    }
-                    Test-Sha256 -FilePath $tarballPath -ExpectedHash $Checksum
-
-                    # Sigstore verification is opt-in (parity with install.sh).
-                    # The SHA256 checksum above is the mandatory integrity gate;
-                    # a missing bundle or cosign is fatal only under
-                    # -RequireProvenance / EE_REQUIRE_PROVENANCE=1.
-                    $cosign = Get-Command cosign -ErrorAction SilentlyContinue
-                    if ($cosign) {
-                        try {
-                            Invoke-DownloadFile -Url "$effectiveUrl.sigstore.json" -OutFile $sigstorePath
-                            Test-Sigstore -TarballPath $tarballPath -BundlePath $sigstorePath
-                        } catch {
-                            # Test-Sigstore's own verification failure calls
-                            # Write-ErrorExit, which does a hard `exit` --
-                            # that terminates the process directly and is
-                            # never caught here, so this catch only ever
-                            # sees a genuine download failure from
-                            # Invoke-DownloadFile. Classify it: a definitive
-                            # HTTP 404 means this release genuinely does not
-                            # publish a bundle; anything else (network
-                            # failure, timeout, DNS failure) is unknown, not
-                            # confirmed absence. v0.13.1 ships with no
-                            # Sigstore/SLSA assets for ANY platform, so
-                            # -RequireProvenance always fails against it --
-                            # but until this fix, that failure read
-                            # identically to a transient network blip, and
-                            # an operator could not tell "this release
-                            # genuinely lacks provenance" from "retry, it
-                            # might just be the network."
-                            #
-                            # A 404 throws Microsoft.PowerShell.Commands.
-                            # HttpResponseException, which HAS a Response
-                            # property (StatusCode readable). A timeout
-                            # throws System.Threading.Tasks.
-                            # TaskCanceledException, which has NO Response
-                            # property at all -- not null, absent -- and
-                            # Set-StrictMode -Version Latest (active for
-                            # this whole script) throws on accessing a
-                            # property that doesn't exist. Confirmed on
-                            # real PowerShell 7.6.3 against a real
-                            # unroutable address. Check the property exists
-                            # before reading it.
-                            $statusCode = $null
-                            if ($_.Exception.PSObject.Properties.Name -contains 'Response' `
-                                    -and $_.Exception.Response -and $_.Exception.Response.StatusCode) {
-                                $statusCode = [int]$_.Exception.Response.StatusCode
-                            }
-                            $bundleUrl = "$effectiveUrl.sigstore.json"
-                            if ($statusCode -eq 404) {
-                                if ($RequireProvenance) {
-                                    Write-ErrorExit "Sigstore bundle does not exist at $bundleUrl (HTTP 404). This release genuinely does not publish a signed bundle; strict verification cannot succeed against it."
-                                }
-                                Write-Warning2 "Sigstore bundle not published at $bundleUrl; skipping signature verification (SHA256 already verified)."
-                            } else {
-                                if ($RequireProvenance) {
-                                    Write-ErrorExit "Could not fetch the Sigstore bundle at $bundleUrl ($($_.Exception.Message)) -- not a confirmed-absent 404. This may be transient rather than evidence the release lacks a signed bundle; retry, or re-run without -RequireProvenance."
-                                }
-                                Write-Warning2 "Could not fetch the Sigstore bundle at $bundleUrl ($($_.Exception.Message)) -- not confirmed absent; skipping signature verification (SHA256 already verified)."
-                            }
-                            Write-Warning2 "Pass -RequireProvenance to fail the install when a signed bundle is missing."
-                        }
-                    } elseif ($RequireProvenance) {
-                        Write-ErrorExit "cosign not found but -RequireProvenance was set. Install cosign to verify the Sigstore signature, or drop -RequireProvenance."
-                    } else {
-                        Write-Warning2 "cosign not found; skipping Sigstore signature verification (SHA256 already verified)."
-                        Write-Warning2 "Install cosign and pass -RequireProvenance to enforce signature verification."
+                if (-not $Checksum) {
+                    if (-not $ChecksumUrl) { $ChecksumUrl = "$effectiveUrl.sha256" }
+                    Write-Info "Fetching checksum from $ChecksumUrl"
+                    try {
+                        Invoke-DownloadFile -Url $ChecksumUrl -OutFile $sha256Path
+                        $Checksum = ((Get-Content $sha256Path -Raw).Trim() -split "\s+")[0]
+                    } catch {
+                        Write-ErrorExit "Could not fetch checksum: $($_.Exception.Message)"
                     }
                 }
+                Test-Sha256 -FilePath $tarballPath -ExpectedHash $Checksum
+                $signatureVerified = Test-ReleaseSignature -FilePath $tarballPath -ArtifactUrl $effectiveUrl -VersionTag $Version
+                if ($RequireProvenance -and -not $signatureVerified) {
+                    Write-ErrorExit "Required archive signature was not verified."
+                }
+                Test-ReleaseProvenance -TarballPath $tarballPath -ArtifactUrl $effectiveUrl -VersionTag $Version -Target $target
 
                 Expand-Tarball -TarballPath $tarballPath -DestDir $InstallDir
 

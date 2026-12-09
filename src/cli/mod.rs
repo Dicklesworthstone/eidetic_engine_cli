@@ -30380,12 +30380,40 @@ fn append_list(out: &mut String, indent: &str, label: &str, values: &[String], e
     }
 }
 
+/// The store a CLI command addresses, honoring `[storage].database_path`.
+///
+/// That override is read from `.ee/config.toml`, and the read refuses a
+/// symlinked `.ee` with a generic config error. With no `--database`, the
+/// default store sits under that same `.ee`, so a symlink on the way to it is
+/// reported as the storage refusal these commands gave before the override
+/// existed (`storage`, exit 3). Both outcomes refuse; only the cause differs.
 fn resolve_cli_database_path(
     workspace_path: &Path,
     explicit: Option<&Path>,
 ) -> Result<PathBuf, DomainError> {
-    crate::core::config_surface::resolve_workspace_database_path(workspace_path, explicit)
-        .map_err(config_surface_error_to_domain)
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, explicit).map_err(
+        |error| {
+            let default_path = workspace_path.join(".ee").join("ee.db");
+            if explicit.is_none()
+                && let Ok(Some(link)) =
+                    crate::core::path_safety::first_existing_symlink_component(&default_path)
+            {
+                return DomainError::Storage {
+                    message: format!(
+                        "Refusing to open database path '{}': path traverses symbolic link '{}'.",
+                        default_path.display(),
+                        link.display()
+                    ),
+                    repair: Some(
+                        "Pass the real workspace directory with --workspace; ee does not \
+                         follow a symlinked `.ee` or database path."
+                            .to_owned(),
+                    ),
+                };
+            }
+            config_surface_error_to_domain(error)
+        },
+    )
 }
 
 fn resolve_cli_index_dir(
@@ -45572,6 +45600,28 @@ where
         };
     }
 
+    // A persisted pack advances the agent's baseline during run_pack. Capture
+    // the prior hash now so a normal writable --since last cannot diff itself.
+    let delta_prior = args
+        .since
+        .as_deref()
+        .filter(|_| !args.explain_gaps)
+        .map(|since| {
+            let since = since.trim();
+            ContextDeltaPrior {
+                database_path: &resolved_database_path,
+                workspace_path: &workspace_path,
+                baseline: if since.eq_ignore_ascii_case("last") {
+                    resolve_last_baseline_hash(
+                        &resolved_database_path,
+                        &workspace_path,
+                        args.task_key.as_deref(),
+                    )
+                } else {
+                    Ok(LastBaselineResolution::Resolved(since.to_owned()))
+                },
+            }
+        });
     if args.stream && !args.explain_gaps {
         let request = match context_request_from_options(&options) {
             Ok(request) => request,
@@ -45641,8 +45691,7 @@ where
             context_renderer,
             context_format,
             args,
-            &workspace_path,
-            &resolved_database_path,
+            delta_prior,
             &mut response,
             render_options,
             &mut delta_sink,
@@ -45712,8 +45761,7 @@ where
                 context_renderer,
                 context_format,
                 args,
-                &workspace_path,
-                &resolved_database_path,
+                delta_prior,
                 &mut response,
                 render_options,
                 stdout,
@@ -45745,12 +45793,17 @@ where
 
 const CONTEXT_DELTA_PRIOR_LOOKUP_LIMIT: u32 = 16;
 
+struct ContextDeltaPrior<'a> {
+    database_path: &'a Path,
+    workspace_path: &'a Path,
+    baseline: Result<LastBaselineResolution, String>,
+}
+
 fn maybe_write_context_delta<W, E>(
     renderer: output::Renderer,
     requested_format: OutputFormat,
     args: &ContextArgs,
-    workspace_path: &Path,
-    database_path: &Path,
+    prior: Option<ContextDeltaPrior<'_>>,
     response: &mut ContextResponse,
     render_options: output::ContextJsonRenderOptions,
     stdout: &mut W,
@@ -45760,75 +45813,58 @@ where
     W: Write,
     E: Write,
 {
-    let prior_pack_hash = args.since.as_deref()?.trim();
-    if prior_pack_hash.is_empty() {
-        push_context_delta_degradation(
-            response,
-            CONTEXT_DELTA_PRIOR_UNKNOWN_CODE,
-            ContextResponseSeverity::Low,
-            "Prior pack hash is empty; emitting the full pack instead.",
-            // bd-n0vkg: route every context_delta_prior_unknown emission
-            // through the fixture-pinned repair string. See
-            // tests/contracts/context_delta_prior_unknown_repair_pinned.rs.
-            Some(CONTEXT_DELTA_PRIOR_UNKNOWN_REPAIR.to_string()),
-        );
-        return None;
-    }
-
-    // bd-7lvbg.6: `--since last` resolves the baseline from the per-agent
-    // ledger instead of making the agent bookkeep pack hashes across
-    // sessions. Every miss is an honest full-pack fallback.
-    let resolved_last_hash;
-    let prior_pack_hash = if prior_pack_hash.eq_ignore_ascii_case("last") {
-        match resolve_last_baseline_hash(database_path, workspace_path, args.task_key.as_deref()) {
-            Ok(LastBaselineResolution::Resolved(hash)) => {
-                resolved_last_hash = hash;
-                resolved_last_hash.as_str()
-            }
-            Ok(LastBaselineResolution::NoAgentIdentity) => {
-                push_context_delta_degradation(
-                    response,
-                    CONTEXT_DELTA_NO_BASELINE_CODE,
-                    ContextResponseSeverity::Info,
-                    "`--since last` needs an agent identity, but EE_AGENT_NAME is unset; \
-                     emitting the full pack instead.",
-                    Some(
-                        "Set EE_AGENT_NAME, or pass an explicit pack hash to --since.".to_string(),
-                    ),
-                );
-                return None;
-            }
-            Ok(LastBaselineResolution::NoBaseline) => {
-                push_context_delta_degradation(
-                    response,
-                    CONTEXT_DELTA_NO_BASELINE_CODE,
-                    ContextResponseSeverity::Info,
-                    "No recorded pack baseline exists for this agent in this workspace; \
-                     emitting the full pack instead.",
-                    Some(
-                        "Run one persisted pack first (a non --read-only pack records the \
-                         baseline automatically), or pass an explicit pack hash to --since."
-                            .to_string(),
-                    ),
-                );
-                return None;
-            }
-            Err(error) => {
-                push_context_delta_degradation(
-                    response,
-                    CONTEXT_DELTA_NO_BASELINE_CODE,
-                    ContextResponseSeverity::Info,
-                    format!(
-                        "The pack baseline ledger could not be read: {error}; emitting the \
-                         full pack instead."
-                    ),
-                    Some("Pass an explicit pack hash to --since, or run ee doctor.".to_string()),
-                );
-                return None;
-            }
+    let prior = prior?;
+    let prior_pack_hash = match prior.baseline {
+        Ok(LastBaselineResolution::Resolved(hash)) if hash.is_empty() => {
+            push_context_delta_degradation(
+                response,
+                CONTEXT_DELTA_PRIOR_UNKNOWN_CODE,
+                ContextResponseSeverity::Low,
+                "Prior pack hash is empty; emitting the full pack instead.",
+                Some(CONTEXT_DELTA_PRIOR_UNKNOWN_REPAIR.to_string()),
+            );
+            return None;
         }
-    } else {
-        prior_pack_hash
+        Ok(LastBaselineResolution::Resolved(hash)) => hash,
+        Ok(LastBaselineResolution::NoAgentIdentity) => {
+            push_context_delta_degradation(
+                response,
+                CONTEXT_DELTA_NO_BASELINE_CODE,
+                ContextResponseSeverity::Info,
+                "`--since last` needs an agent identity, but EE_AGENT_NAME is unset; \
+                 emitting the full pack instead.",
+                Some("Set EE_AGENT_NAME, or pass an explicit pack hash to --since.".to_string()),
+            );
+            return None;
+        }
+        Ok(LastBaselineResolution::NoBaseline) => {
+            push_context_delta_degradation(
+                response,
+                CONTEXT_DELTA_NO_BASELINE_CODE,
+                ContextResponseSeverity::Info,
+                "No recorded pack baseline exists for this agent in this workspace; \
+                 emitting the full pack instead.",
+                Some(
+                    "Run one persisted pack first (a non --read-only pack records the \
+                     baseline automatically), or pass an explicit pack hash to --since."
+                        .to_string(),
+                ),
+            );
+            return None;
+        }
+        Err(error) => {
+            push_context_delta_degradation(
+                response,
+                CONTEXT_DELTA_NO_BASELINE_CODE,
+                ContextResponseSeverity::Info,
+                format!(
+                    "The pack baseline ledger could not be read: {error}; emitting the \
+                     full pack instead."
+                ),
+                Some("Pass an explicit pack hash to --since, or run ee doctor.".to_string()),
+            );
+            return None;
+        }
     };
 
     // bd-7lvbg.6: markdown gets a real delta rendering (added in full,
@@ -45862,9 +45898,9 @@ where
     }
 
     let prior = match load_context_delta_prior_snapshot(
-        database_path,
-        workspace_path,
-        prior_pack_hash,
+        prior.database_path,
+        prior.workspace_path,
+        &prior_pack_hash,
     ) {
         Ok(Some(prior)) => prior,
         Ok(None) => {
@@ -62230,7 +62266,6 @@ fn validate_remember_daemon_args(args: &RememberArgs) -> Result<&str, DomainErro
         (args.batch, "--batch"),
         (args.stdin, "--stdin"),
         (args.reinforce, "--reinforce"),
-        (!args.typed_field_assignments.is_empty(), "--field"),
         (!args.sentinels.is_empty(), "--sentinel"),
         (!args.revive_when.is_empty(), "--revive-when"),
         (
@@ -62310,16 +62345,39 @@ fn handle_remember_via_daemon<W: Write, E: Write>(
             if !workspace.is_dir() {
                 return Err(remember_daemon_unavailable("workspace is not a directory"));
             }
-            let database_path = resolve_cli_database_path(&workspace, args.database.as_deref())?;
-            let index_dir = resolve_cli_index_dir(&workspace, Some(&database_path), None)?;
-            if !daemon_matches_default_store_path(&database_path, &workspace, "ee.db")
-                || !daemon_matches_default_store_path(&index_dir, &workspace, DEFAULT_INDEX_SUBDIR)
+            if crate::config::env_registry::read_os(crate::config::env_registry::EnvVar::DatabasePath)
+                .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+                || crate::config::env_registry::read_os(crate::config::env_registry::EnvVar::IndexDir)
+                    .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
             {
                 return Err(DomainError::Usage {
-                    message: "ee remember --use-daemon does not support non-default storage.database_path or storage.index_dir; omit --use-daemon to write to the configured store".to_owned(),
+                    message: "ee remember --use-daemon does not support EE_DATABASE_PATH or EE_INDEX_DIR overrides; omit --use-daemon to write to an environment-redirected store".to_owned(),
                     repair: Some("ee remember --help".to_owned()),
                 });
             }
+            let database_path = resolve_cli_database_path(&workspace, None)?;
+            let canonical_database = crate::daemon::canonical_planned_storage_path(
+                &workspace,
+                &database_path,
+                "databasePath",
+            )
+            .map_err(|message| DomainError::Configuration {
+                message,
+                repair: Some(
+                    "Check storage.database_path and storage.index_dir; daemon storage must remain inside its authorized workspace."
+                        .to_owned(),
+                ),
+            })?;
+            let index_dir =
+                resolve_cli_index_dir(&workspace, Some(&canonical_database), None)?;
+            crate::daemon::canonical_planned_storage_path(&workspace, &index_dir, "indexDir")
+                .map_err(|message| DomainError::Configuration {
+                    message,
+                    repair: Some(
+                        "Check storage.database_path and storage.index_dir; daemon storage must remain inside its authorized workspace."
+                            .to_owned(),
+                    ),
+                })?;
             remember_via_daemon_before(
                 args,
                 &workspace,
@@ -62344,6 +62402,7 @@ fn handle_remember_via_daemon<W: Write, E: Write>(
 fn validate_remember_daemon_capabilities(
     capabilities: &serde_json::Value,
     workspace: &Path,
+    require_typed_fields: bool,
 ) -> Result<(), String> {
     use crate::daemon::server::{DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1, METHOD_WRITE};
     let advertises = |field: &str, value: &str| {
@@ -62360,6 +62419,12 @@ fn validate_remember_daemon_capabilities(
             != Some(DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1)
     {
         return Err("endpoint does not advertise durable keyed remember writes".to_owned());
+    }
+    if require_typed_fields
+        && capabilities["method_schemas"][METHOD_WRITE]["typed_fields"].as_str()
+            != Some(crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2)
+    {
+        return Err("endpoint does not advertise typed-field remember writes".to_owned());
     }
     if !capabilities["workspace_path"]
         .as_str()
@@ -62404,9 +62469,10 @@ fn remember_via_daemon_before(
     validate_remember_daemon_capabilities(
         &capabilities.result.unwrap_or(serde_json::Value::Null),
         workspace,
+        !args.typed_field_assignments.is_empty(),
     )
     .map_err(remember_daemon_unavailable)?;
-    let params = serde_json::json!({
+    let mut params = serde_json::json!({
         "workspacePath": workspace,
         "content": args.content,
         "level": args.level,
@@ -62423,6 +62489,9 @@ fn remember_via_daemon_before(
         "proposeCandidates": !args.no_propose_candidates,
         "idempotencyKey": key,
     });
+    if !args.typed_field_assignments.is_empty() {
+        params["typedFieldAssignments"] = serde_json::json!(args.typed_field_assignments);
+    }
     let mut request = DaemonRequest::new(
         format!("remember-{request_id}"),
         agent_id,
@@ -62477,6 +62546,22 @@ fn remember_daemon_write_error(error: &serde_json::Value) -> DomainError {
             message,
             repair: Some("Replay the original request for this key; use a new key only for an intentional separate write.".to_owned()),
             details_json: "{}".to_owned(),
+        },
+        crate::core::memory::TYPED_FIELD_UNKNOWN_CODE
+        | crate::core::memory::TYPED_FIELD_INVALID_CODE => DomainError::UsageCodeWithDetails {
+            code: if code == crate::core::memory::TYPED_FIELD_UNKNOWN_CODE {
+                crate::core::memory::TYPED_FIELD_UNKNOWN_CODE
+            } else {
+                crate::core::memory::TYPED_FIELD_INVALID_CODE
+            },
+            message,
+            repair: error["repair"].as_str().map(str::to_owned),
+            details_json: error
+                .get("details")
+                .filter(|details| details.is_object())
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}))
+                .to_string(),
         },
         "usage" => DomainError::Usage { message, repair },
         "configuration" => DomainError::Configuration { message, repair },
@@ -78640,7 +78725,7 @@ mod tests {
     fn daemon_stop_refuses_stale_socket_without_listener() -> TestResult {
         use std::os::unix::net::UnixListener;
 
-        let temp_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let temp_dir = crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
         let socket_path = temp_dir.path().join("stale-daemon.sock");
         let listener = UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
         drop(listener);
@@ -78864,6 +78949,13 @@ mod tests {
     }
 
     fn propose_cli_procedure(prefix: &str) -> Result<(String, String), String> {
+        propose_cli_procedure_with_evidence(prefix, "ev_release_log")
+    }
+
+    fn propose_cli_procedure_with_evidence(
+        prefix: &str,
+        evidence_id: &str,
+    ) -> Result<(String, String), String> {
         let workspace = init_cli_workspace(prefix)?;
         let (exit, stdout, stderr) = invoke(&[
             "ee",
@@ -78879,7 +78971,7 @@ mod tests {
             "--source-run",
             "run_release_001",
             "--evidence",
-            "ev_release_log",
+            evidence_id,
         ]);
         ensure_equal(&exit, &ProcessExitCode::Success, "procedure propose exit")?;
         ensure(stderr.is_empty(), "procedure propose JSON stderr clean")?;
@@ -87613,12 +87705,15 @@ mod tests {
 
     #[test]
     fn procedure_promote_without_dry_run_persists_when_evidence_threshold_met() -> TestResult {
-        let (workspace, procedure_id) = propose_cli_procedure("ee-procedure-promote-persisted")?;
+        // A bare `ev_` id names a database evidence row (8edab235a), which no
+        // file can stand in for; this test's evidence is a filesystem fixture.
+        let (workspace, procedure_id) =
+            propose_cli_procedure_with_evidence("ee-procedure-promote-persisted", "release_log")?;
         // Durable promotion now gates on real evidence verification, not just the
         // evidence-URI count. Materialize a passing eval-fixture source for the
-        // proposed `evidence://ev_release_log` URI so verification resolves to
+        // proposed `evidence://release_log` URI so verification resolves to
         // `passed` and the procedure can legitimately promote. See bd-d67os.24.
-        write_passing_procedure_evidence(workspace.as_str(), "ev_release_log")?;
+        write_passing_procedure_evidence(workspace.as_str(), "release_log")?;
         let (exit, stdout, stderr) = invoke(&[
             "ee",
             "--json",
@@ -101521,7 +101616,8 @@ mod tests {
                 (true, true, crate::search::SpeedMode::Instant),
                 (true, true, crate::search::SpeedMode::Default),
             ] {
-                let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+                let temp =
+                    crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
                 let socket_path = temp.path().join("global-exclusion.sock");
                 let listener =
                     UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
@@ -101709,7 +101805,8 @@ mod tests {
                     false,
                 ),
             ] {
-                let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+                let temp =
+                    crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
                 let socket_path = temp.path().join("warming-daemon.sock");
                 let listener =
                     UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
@@ -101821,7 +101918,7 @@ mod tests {
             // Legacy daemon compatibility: older daemon rejects `failIfWarming` with
             // `daemon_search_params_invalid`; client falls back to `ee.daemon.capabilities`
             // and reports `DaemonWarming` when `/warm/posture == "warming"`.
-            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let temp = crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
             let socket_path = temp.path().join("legacy-warming-daemon.sock");
             let listener = UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
             listener
@@ -101963,7 +102060,7 @@ mod tests {
                 .map_err(|error| error.to_string())
         }
 
-        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let temp = crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
         let socket_path = temp.path().join("slow-daemon.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket_path)
             .map_err(|error| error.to_string())?;
@@ -104939,7 +105036,7 @@ demos:
         let Some(Command::Remember(ref base)) = cli.command else {
             return Err("expected Remember command".to_owned());
         };
-        let cases: [(&str, fn(&mut super::RememberArgs)); 20] = [
+        let cases: [(&str, fn(&mut super::RememberArgs)); 19] = [
             ("--database", |args| {
                 args.database = Some(PathBuf::from("other.db"))
             }),
@@ -104947,10 +105044,6 @@ demos:
             ("--batch", |args| args.batch = true),
             ("--stdin", |args| args.stdin = true),
             ("--reinforce", |args| args.reinforce = true),
-            ("--field", |args| {
-                args.typed_field_assignments
-                    .push("category=release".to_owned())
-            }),
             ("--sentinel", |args| {
                 args.sentinels.push("path_exists:src/lib.rs".to_owned())
             }),
@@ -105017,7 +105110,8 @@ demos:
             "authorization": {"ee.daemon.write": "same_uid_workspace"},
             "method_schemas": {
                 "ee.daemon.write": {
-                    "idempotency": crate::daemon::server::DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1
+                    "idempotency": crate::daemon::server::DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1,
+                    "typed_fields": crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2
                 }
             },
         })
@@ -105378,8 +105472,9 @@ demos:
     #[test]
     fn remember_daemon_negotiates_retry_contract_and_workspace_before_writing() -> TestResult {
         use crate::daemon::protocol::DaemonResponse;
-        for foreign_workspace in [false, true] {
-            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        for refusal in ["workspace", "idempotency", "typed_fields"] {
+            let directory =
+                crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
             let workspace = directory
                 .path()
                 .canonicalize()
@@ -105388,11 +105483,14 @@ demos:
             let listener = std::os::unix::net::UnixListener::bind(&socket)
                 .map_err(|error| error.to_string())?;
             let mut capabilities = daemon_remember_capabilities_fixture(&workspace);
-            if foreign_workspace {
-                capabilities["workspace_path"] = serde_json::json!(workspace.join("foreign"));
-            } else {
-                capabilities["method_schemas"]["ee.daemon.write"]["idempotency"] =
-                    serde_json::Value::Null;
+            match refusal {
+                "workspace" => {
+                    capabilities["workspace_path"] = serde_json::json!(workspace.join("foreign"));
+                }
+                field => {
+                    capabilities["method_schemas"]["ee.daemon.write"][field] =
+                        serde_json::Value::Null;
+                }
             }
             let peer = spawn_daemon_remember_test_peer(listener, 1, move |request| {
                 Ok(Some(DaemonResponse::ok(
@@ -105402,7 +105500,14 @@ demos:
                     capabilities.clone(),
                 )))
             })?;
-            let cli = daemon_remember_test_cli(&workspace, &socket, "Never send this write")?;
+            let mut cli = daemon_remember_test_cli(&workspace, &socket, "Never send this write")?;
+            if refusal == "typed_fields" {
+                let Some(Command::Remember(ref mut args)) = cli.command else {
+                    return Err("expected Remember command".to_owned());
+                };
+                args.kind = "decision".to_owned();
+                args.typed_field_assignments = vec!["chosen=signed artifacts".to_owned()];
+            }
             let outcome = run_daemon_remember_test_cli(&cli);
             let requests = peer
                 .join()
@@ -105434,13 +105539,13 @@ demos:
 
     #[cfg(all(unix, feature = "lexical-bm25"))]
     #[test]
-    fn remember_daemon_lost_ack_retries_original_identity_and_preserves_search_visibility()
-    -> TestResult {
+    fn remember_daemon_lost_ack_preserves_typed_fields_and_read_only_visibility() -> TestResult {
         use crate::daemon::protocol::DaemonResponse;
         use crate::daemon::server::{METHOD_CAPABILITIES, METHOD_WRITE};
         use crate::db::{CreateWorkspaceInput, DbConnection};
 
-        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let directory =
+            crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
         let workspace = directory
             .path()
             .canonicalize()
@@ -105467,7 +105572,7 @@ demos:
             std::os::unix::net::UnixListener::bind(&socket).map_err(|error| error.to_string())?;
         let capabilities = daemon_remember_capabilities_fixture(&workspace);
         let mut writes = 0;
-        let peer = spawn_daemon_remember_test_peer(listener, 6, move |request| {
+        let peer = spawn_daemon_remember_test_peer(listener, 10, move |request| {
             if request.method == METHOD_CAPABILITIES {
                 return Ok(Some(DaemonResponse::ok(
                     request.request_id.clone(),
@@ -105499,7 +105604,17 @@ demos:
         })?;
 
         let content = "Quasar release verification requires signed artifact checksums.";
-        let cli = daemon_remember_test_cli(&workspace, &socket, content)?;
+        let mut cli = daemon_remember_test_cli(&workspace, &socket, content)?;
+        let Some(Command::Remember(ref mut args)) = cli.command else {
+            return Err("expected Remember command".to_owned());
+        };
+        args.kind = "decision".to_owned();
+        args.typed_field_assignments = vec![
+            "chosen=signed artifact checksums".to_owned(),
+            "options=unverified artifacts".to_owned(),
+            "options=signed artifact checksums".to_owned(),
+            "rationale=verify before publication".to_owned(),
+        ];
         let outcome = (|| -> TestResult {
             let (first_exit, first) = run_daemon_remember_test_cli(&cli)?;
             ensure_equal(
@@ -105566,6 +105681,49 @@ demos:
                 &serde_json::json!(crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE),
                 "core replay conflict identity survives CLI transport",
             )?;
+            let mut changed_fields = cli.clone();
+            let Some(Command::Remember(ref mut args)) = changed_fields.command else {
+                return Err("expected Remember command".to_owned());
+            };
+            args.typed_field_assignments[0] = "chosen=unverified artifacts".to_owned();
+            let (field_conflict_exit, field_conflict) =
+                run_daemon_remember_test_cli(&changed_fields)?;
+            ensure_equal(
+                &field_conflict_exit,
+                &ProcessExitCode::Usage,
+                "same content with different fields conflicts",
+            )?;
+            ensure_equal(
+                &field_conflict["error"]["code"],
+                &serde_json::json!(crate::core::memory::REMEMBER_IDEMPOTENCY_CONFLICT_CODE),
+                "typed fields participate in the durable request digest",
+            )?;
+            let mut invalid_fields = cli.clone();
+            let Some(Command::Remember(ref mut args)) = invalid_fields.command else {
+                return Err("expected Remember command".to_owned());
+            };
+            args.idempotency_key = Some("capture-invalid".to_owned());
+            args.typed_field_assignments = vec!["unknown_field=value".to_owned()];
+            let (invalid_exit, invalid) = run_daemon_remember_test_cli(&invalid_fields)?;
+            ensure_equal(
+                &invalid_exit,
+                &ProcessExitCode::Usage,
+                "invalid typed metadata is a correctable usage error",
+            )?;
+            ensure_equal(
+                &invalid["error"]["code"],
+                &serde_json::json!(crate::core::memory::TYPED_FIELD_UNKNOWN_CODE),
+                "typed validation identity survives CLI transport",
+            )?;
+            ensure_equal(
+                &invalid["error"]["details"]["schema"],
+                &serde_json::json!(crate::models::memory::TYPED_MEMORY_FIELDS_SCHEMA_V2),
+                "typed validation details survive CLI transport",
+            )?;
+            ensure(
+                invalid["error"]["repair"].as_str().is_some(),
+                "typed validation includes a repair hint",
+            )?;
             let connection =
                 DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
             ensure_equal(
@@ -105573,7 +105731,7 @@ demos:
                     .count_table_rows("memories")
                     .map_err(|error| error.to_string())?,
                 &1,
-                "retry and conflict never duplicate the source",
+                "retry, conflicts, and invalid metadata never duplicate the source",
             )?;
             let memory = connection
                 .get_memory(memory_id)
@@ -105584,9 +105742,64 @@ demos:
                 &content,
                 "original content is unchanged",
             )?;
+            let stored_fields = connection
+                .get_memory_typed_fields_json(memory_id)
+                .map_err(|error| error.to_string())?
+                .ok_or("typed sidecar remains committed")?;
+            let stored_fields: serde_json::Value =
+                serde_json::from_str(&stored_fields).map_err(|error| error.to_string())?;
+            ensure_equal(
+                &stored_fields["fields"]["chosen"],
+                &serde_json::json!("signed artifact checksums"),
+                "retries and conflicts preserve the original typed value",
+            )?;
+            ensure_equal(
+                &stored_fields["fields"],
+                &serde_json::json!({
+                    "chosen": "signed artifact checksums",
+                    "options": ["unverified artifacts", "signed artifact checksums"],
+                    "rationale": "verify before publication",
+                }),
+                "retry preserves every committed typed field",
+            )?;
             drop(connection);
 
             let workspace_arg = workspace.to_string_lossy();
+            // A normal search may reconcile indexes. Prove the acknowledged
+            // write is visible to a read-only consumer before search can do so.
+            let (pack_exit, pack_json, pack_stderr) = invoke(&[
+                "ee",
+                "--workspace",
+                workspace_arg.as_ref(),
+                "--json",
+                "pack",
+                "quasar release checksums",
+                "--read-only",
+                "--source-mode",
+                "lexical-only",
+                "--no-global",
+                "--max-tokens",
+                "800",
+                "--no-lod",
+            ]);
+            ensure_equal(
+                &pack_exit,
+                &ProcessExitCode::Success,
+                "immediate read-only pack succeeds",
+            )?;
+            ensure(pack_stderr.is_empty(), "read-only pack JSON stderr")?;
+            let pack: serde_json::Value =
+                serde_json::from_str(&pack_json).map_err(|error| error.to_string())?;
+            ensure(
+                pack["data"]["pack"]["items"]
+                    .as_array()
+                    .is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|item| item["memoryId"].as_str() == Some(memory_id))
+                    }),
+                "the acknowledged typed memory is immediately visible to read-only pack",
+            )?;
             let (search_exit, search_json, search_stderr) = invoke(&[
                 "ee",
                 "--workspace",
@@ -105627,16 +105840,23 @@ demos:
                 .iter()
                 .filter(|request| request.method == METHOD_WRITE)
                 .count(),
-            &3,
+            &5,
             "one wire write per invocation; no invisible fallback or transport retry",
         )?;
-        for request in requests
+        for (request, key) in requests
             .iter()
             .filter(|request| request.method == METHOD_WRITE)
+            .zip([
+                "capture-7",
+                "capture-7",
+                "capture-7",
+                "capture-7",
+                "capture-invalid",
+            ])
         {
             ensure_equal(
                 &request.params["idempotencyKey"],
-                &serde_json::json!("capture-7"),
+                &serde_json::json!(key),
                 "all retries preserve the explicit key",
             )?;
             ensure_equal(

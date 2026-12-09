@@ -5301,7 +5301,7 @@ mod tests {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let connection = provenance_fixture_connection(temp.path())?;
         let workspace_id = "wsp_verify_provenance_fixture0";
-        let foreign_workspace = "wsp_verify_foreign_fixture0";
+        let foreign_workspace = "wsp_verify_foreign_fixture0000";
         let memory_id = "mem_00000000000000000000009132";
         connection
             .insert_workspace(
@@ -5373,7 +5373,7 @@ mod tests {
         std::fs::write(workspace.join("surviving.md"), "surviving cited evidence\n")
             .map_err(|error| error.to_string())?;
         let database = workspace.join(".ee/ee.db");
-        let workspace_id = "wsp_provenance_index_recovery";
+        let workspace_id = "wsp_provenance_index_recovery0";
         let memory_id = "mem_00000000000000000000009133";
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
         connection.migrate().map_err(|error| error.to_string())?;

@@ -32,13 +32,18 @@ struct QueuedIndexFixture {
 
 impl QueuedIndexFixture {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_database(".ee/ee.db")
+    }
+
+    fn with_database(relative_path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         use crate::db::{
             CreateMemoryInput, CreateSearchIndexJobInput, CreateWorkspaceInput, SearchIndexJobType,
         };
 
         let (temporary, workspace) = fixture()?;
         std::fs::create_dir_all(workspace.join(".ee"))?;
-        let database = workspace.join(".ee/ee.db");
+        let database = workspace.join(relative_path);
+        std::fs::create_dir_all(database.parent().ok_or("database has no parent")?)?;
         // A rebound store keeps its identity, which need not match its path.
         let workspace_id = crate::models::WorkspaceId::from_uuid(uuid::Uuid::now_v7()).to_string();
         let memory_id = crate::models::MemoryId::from_uuid(uuid::Uuid::now_v7()).to_string();
@@ -189,7 +194,119 @@ fn missing_store_planning_preserves_job_order_scope_and_shared_shutdown_without_
         &shutdown
     ));
     assert!(!workspace.join(".ee").exists());
-    assert!(!index_jobs_need_processing(&workspace)?);
+    assert!(!index_jobs_need_processing(
+        &workspace,
+        &workspace.join(".ee/ee.db")
+    )?);
+    Ok(())
+}
+
+#[test]
+fn configured_queue_and_index_are_pinned_through_durable_publication() -> TestResult {
+    use crate::core::index::{IndexHealth, IndexStatusOptions, get_index_status};
+    use crate::db::CreateWorkspaceInput;
+
+    let fixture = QueuedIndexFixture::with_database("selected-store/ee.db")?;
+    let default_database = fixture.workspace.join(".ee/ee.db");
+    let default_connection = DbConnection::open_file(&default_database)?;
+    default_connection.migrate()?;
+    default_connection.insert_workspace(
+        &fixture.workspace_id,
+        &CreateWorkspaceInput {
+            path: fixture.workspace.to_string_lossy().into_owned(),
+            name: Some("untouched default store".to_owned()),
+        },
+    )?;
+    default_connection.close()?;
+    let original_default = std::fs::read(&default_database)?;
+    std::fs::write(
+        fixture.workspace.join(".ee/config.toml"),
+        "[storage]\ndatabase_path = \"selected-store/ee.db\"\nindex_dir = \"selected-index/nested\"\n",
+    )?;
+    let selected_index = fixture.workspace.join("selected-index/nested");
+    let options = tick_options(&fixture.workspace, Arc::new(AtomicBool::new(false)))?;
+    assert_eq!(
+        options.runner_options.database_path.as_deref(),
+        Some(fixture.database.as_path())
+    );
+    assert_eq!(
+        options.runner_options.index_dir.as_deref(),
+        Some(selected_index.as_path())
+    );
+    assert_eq!(fixture.job()?.status, "pending");
+    assert!(!selected_index.exists(), "planning must stay read-only");
+    let report = run_daemon_foreground_durable(&selected_index_options(&options))?;
+    assert_eq!(report.succeeded, 1);
+    assert_eq!(report.failed, 0);
+    assert_index_tick_journal(&fixture.workspace, &[report], &["success"])?;
+    assert_eq!(fixture.job()?.status, "completed");
+    let status = get_index_status(&IndexStatusOptions {
+        workspace_path: fixture.workspace.clone(),
+        database_path: Some(fixture.database.clone()),
+        index_dir: Some(selected_index.clone()),
+    })?;
+    assert_eq!(status.health, IndexHealth::Ready);
+    assert_eq!(status.index_document_count, Some(1));
+    assert_eq!(status.db_generation, status.index_generation);
+    assert!(selected_index.is_dir());
+    assert!(!fixture.index_path().exists());
+    assert_eq!(std::fs::read(default_database)?, original_default);
+    Ok(())
+}
+
+#[test]
+fn missing_or_invalid_configured_database_never_uses_the_default_queue() -> TestResult {
+    let fixture = QueuedIndexFixture::new()?;
+    let original_default = std::fs::read(&fixture.database)?;
+    let configured_database = fixture.workspace.join("never-created/nested/ee.db");
+    std::fs::write(
+        fixture.workspace.join(".ee/config.toml"),
+        "[storage]\ndatabase_path = \"never-created/nested/ee.db\"\n",
+    )?;
+    let options = tick_options(&fixture.workspace, Arc::new(AtomicBool::new(false)))?;
+    assert_eq!(options.job_types, BACKGROUND_JOBS);
+    assert_eq!(
+        options.runner_options.database_path.as_deref(),
+        Some(configured_database.as_path())
+    );
+    assert!(!fixture.workspace.join("never-created").exists());
+    assert!(!daemon_job_table_path(&fixture.workspace).exists());
+    assert_eq!(fixture.job()?.status, "pending");
+    assert_eq!(std::fs::read(&fixture.database)?, original_default);
+
+    std::fs::write(
+        fixture.workspace.join(".ee/config.toml"),
+        "[storage]\ndatabase_path = 42\n",
+    )?;
+    assert!(tick_options(&fixture.workspace, Arc::new(AtomicBool::new(false))).is_err());
+    assert_eq!(std::fs::read(&fixture.database)?, original_default);
+    assert!(!daemon_job_table_path(&fixture.workspace).exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn configured_background_storage_rejects_symlink_escapes_before_execution() -> TestResult {
+    let fixture = QueuedIndexFixture::new()?;
+    let outside = tempfile::tempdir()?;
+    let outside_database = outside.path().join("ee.db");
+    std::fs::write(&outside_database, b"outside store sentinel")?;
+    std::os::unix::fs::symlink(outside.path(), fixture.workspace.join("escape"))?;
+    let original_default = std::fs::read(&fixture.database)?;
+    for config in [
+        "[storage]\ndatabase_path = \"escape/ee.db\"\n",
+        "[storage]\nindex_dir = \"escape/missing/index\"\n",
+    ] {
+        std::fs::write(fixture.workspace.join(".ee/config.toml"), config)?;
+        let error = tick_options(&fixture.workspace, Arc::new(AtomicBool::new(false)))
+            .err()
+            .ok_or("escaped background storage was accepted")?;
+        assert!(error.contains("inside the canonical workspace"), "{error}");
+        assert_eq!(std::fs::read(&fixture.database)?, original_default);
+        assert_eq!(std::fs::read(&outside_database)?, b"outside store sentinel");
+        assert!(!outside.path().join("missing").exists());
+        assert!(!daemon_job_table_path(&fixture.workspace).exists());
+    }
     Ok(())
 }
 
@@ -370,13 +487,16 @@ fn live_execution_owner_excludes_background_recovery_and_handler_admission() -> 
 fn failed_and_cancelled_index_jobs_remain_actionable_until_completed() -> TestResult {
     let fixture = QueuedIndexFixture::new()?;
     let connection = DbConnection::open_file(&fixture.database)?;
-    assert!(index_jobs_need_processing(&fixture.workspace)?);
+    assert!(index_jobs_need_processing(
+        &fixture.workspace,
+        &fixture.database
+    )?);
 
     assert!(connection.start_search_index_job(&fixture.job_id)?);
     assert!(connection.fail_search_index_job(&fixture.job_id, "fixture publication failure")?);
     connection.close()?;
     assert!(
-        index_jobs_need_processing(&fixture.workspace)?,
+        index_jobs_need_processing(&fixture.workspace, &fixture.database)?,
         "failed work remains actionable because the processor requeues it"
     );
 
@@ -391,7 +511,7 @@ fn failed_and_cancelled_index_jobs_remain_actionable_until_completed() -> TestRe
     assert!(connection.cancel_running_search_index_job(&fixture.job_id)?);
     connection.close()?;
     assert!(
-        index_jobs_need_processing(&fixture.workspace)?,
+        index_jobs_need_processing(&fixture.workspace, &fixture.database)?,
         "cancelled work remains actionable because the processor requeues it"
     );
     assert_eq!(fixture.job()?.status, "cancelled");
@@ -401,7 +521,10 @@ fn failed_and_cancelled_index_jobs_remain_actionable_until_completed() -> TestRe
     assert!(connection.start_search_index_job(&fixture.job_id)?);
     assert!(connection.complete_search_index_job(&fixture.job_id, 1)?);
     connection.close()?;
-    assert!(!index_jobs_need_processing(&fixture.workspace)?);
+    assert!(!index_jobs_need_processing(
+        &fixture.workspace,
+        &fixture.database
+    )?);
     Ok(())
 }
 
@@ -450,7 +573,10 @@ fn repaired_publication_is_retried_by_the_next_durable_tick_and_becomes_searchab
     assert_eq!(job.status, "completed");
     assert_eq!(job.documents_indexed, 1);
     assert!(job.error_message.is_none());
-    assert!(!index_jobs_need_processing(&fixture.workspace)?);
+    assert!(!index_jobs_need_processing(
+        &fixture.workspace,
+        &fixture.database
+    )?);
 
     // Establish publication before a foreground search could repair anything.
     let status = get_index_status(&IndexStatusOptions {
@@ -542,7 +668,10 @@ fn unrepaired_publication_failure_retries_once_per_cadence_without_losing_job_ev
         std::fs::read(fixture.index_path())?,
         b"persistent publication obstruction"
     );
-    assert!(index_jobs_need_processing(&fixture.workspace)?);
+    assert!(index_jobs_need_processing(
+        &fixture.workspace,
+        &fixture.database
+    )?);
     Ok(())
 }
 

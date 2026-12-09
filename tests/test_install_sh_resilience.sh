@@ -1,284 +1,454 @@
 #!/usr/bin/env bash
-# Proof harness for install.sh's GitHub-outage resilience (bd-3usjw, client
-# 429 incident 2026-08-17). Extracts the REAL function bodies out of the
-# shipped install.sh (never a hand-copied paraphrase) and drives them with
-# local stubs -- no network calls, so this cannot repeat the client 429.
-#
-# Grades on explicit assertions, not on this script exiting 0 by accident:
-# every check below prints PASS/FAIL for a specific, named claim, and the
-# script's own exit code is the logical AND of all of them.
-#
-#   1. Asset-matrix fallback: the latest release lacks this platform's
-#      tarball -> resolver selects the newest STABLE release that has it,
-#      warns clearly, and never selects a draft or prerelease even when one
-#      ships the asset and is newer (the exact bug class fixed once already
-#      in install.ps1's Get-LatestVersion).
-#   2. HTTP 429 is retried (not aborted), honours Retry-After when present,
-#      HTTP 503 without Retry-After is retried with backoff, and HTTP 404
-#      fails FAST -- exactly one attempt, no retry -- because retrying
-#      cannot change a 404's answer.
-#
+# Exercise the shipped install.sh functions, not a second implementation.
+# Network calls are stubbed; signature verification uses real minisign.
 # Usage: bash tests/test_install_sh_resilience.sh
-
+# Requires: bash, curl, python3, minisign, tar, and xz.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 INSTALL_SH="$REPO_ROOT/install.sh"
-
+HARNESS_TMP="$(mktemp -d)"
 PASS_COUNT=0
 FAIL_COUNT=0
+CASE_NUMBER=0
+LAST_LOG=""
 
-assert() {
-  local description="$1"
-  local ok="$2"
-  if [ "$ok" -eq 0 ]; then
+assert_result() {
+  local description="$1" status="$2"
+  if [ "$status" -eq 0 ]; then
     printf 'PASS: %s\n' "$description"
     PASS_COUNT=$((PASS_COUNT + 1))
   else
-    printf 'FAIL: %s\n' "$description"
+    printf 'FAIL: %s (evidence: %s)\n' "$description" "$LAST_LOG"
     FAIL_COUNT=$((FAIL_COUNT + 1))
   fi
 }
 
-# ---------------------------------------------------------------------------
-# Extract the real function/constant definitions from install.sh: everything
-# above the `# Main flow` section's top-level, unconditional invocations
-# (print_header, detect_platform, resolve_version, ...) at the bottom of the
-# file. This is the actual shipped code, sourced verbatim -- not a
-# reimplementation that could quietly drift from it.
-#
-# Callable more than once on purpose: Part 1 below deliberately overrides
-# ee_curl as a stub to drive resolve_version, and never restores it. Part 2
-# tests the REAL ee_curl, so it re-sources fresh immediately before running,
-# rather than silently testing Part 1's leftover stub instead of shipped code.
-# ---------------------------------------------------------------------------
+expect_result() {
+  local expected="$1" description="$2" status result=1
+  shift 2
+  CASE_NUMBER=$((CASE_NUMBER + 1))
+  LAST_LOG="$HARNESS_TMP/case-$CASE_NUMBER.log"
+  "$@" > "$LAST_LOG" 2>&1
+  status=$?
+  if [ "$expected" = success ] && [ "$status" -eq 0 ]; then result=0; fi
+  if [ "$expected" = failure ] && [ "$status" -ne 0 ]; then result=0; fi
+  assert_result "$description" "$result"
+}
+
 load_real_install_sh_functions() {
-  local main_flow_line lib_file
-  main_flow_line="$(grep -n '^# Main flow$' "$INSTALL_SH" | head -1 | cut -d: -f1)"
+  local main_flow_line
+  main_flow_line="$(awk '/^# Main flow$/ { print NR; exit }' "$INSTALL_SH")"
   if [ -z "$main_flow_line" ]; then
-    echo "FAIL: could not locate install.sh's main-flow section header ('# Main flow')"
+    echo "FAIL: install.sh main-flow boundary is missing" >&2
     exit 1
   fi
-  lib_file="$(mktemp)"
-  head -n "$((main_flow_line - 1))" "$INSTALL_SH" > "$lib_file"
+  # Source real definitions and default argument validation, without running
+  # top-level installation. This function is always called without arguments.
   # shellcheck disable=SC1090
-  source "$lib_file"
-  rm -f "$lib_file"
+  source <(head -n "$((main_flow_line - 1))" "$INSTALL_SH")
+  set +e
 }
 
 load_real_install_sh_functions
 
-# install.sh's own `set -euo pipefail` (sourced above) now governs this
-# shell too. Drop -e for the rest of this harness: every assertion below is
-# deliberately structured to run a fallible command and grade its exit code
-# itself, which -e would short-circuit on the first failing case.
-set +e
-
-# ===========================================================================
-# PART 1 -- asset-matrix fallback (resolve_version)
-# ===========================================================================
-
-echo
-echo "=== Part 1: asset-matrix fallback ==="
-
-# --- 1a: latest release lacks the asset; an OLDER stable release has it ---
-OWNER="Dicklesworthstone"; REPO="eidetic_engine_cli"
+echo "=== Release discovery ==="
+OWNER="Dicklesworthstone"
+REPO="eidetic_engine_cli"
 TARGET="aarch64-unknown-linux-gnu"
-FROM_SOURCE=0; ARTIFACT_URL=""; VERSION=""
-EE_LAST_KNOWN_GOOD_TAG="v0.13.0"
-
-ee_curl() {
-  for a in "$@"; do
-    case "$a" in
-      *releases/latest)
-        printf '%s' '{"tag_name":"v0.13.1","draft":false,"prerelease":false,"assets":[{"name":"ee-aarch64-apple-darwin.tar.xz"},{"name":"ee-x86_64-unknown-linux-gnu.tar.xz"}]}'
-        return 0
-        ;;
-      *'releases?per_page=20')
-        printf '%s' '[{"tag_name":"v0.13.1","draft":false,"prerelease":false,"assets":[{"name":"ee-aarch64-apple-darwin.tar.xz"},{"name":"ee-x86_64-unknown-linux-gnu.tar.xz"}]},{"tag_name":"v0.14.0-rc1","draft":false,"prerelease":true,"assets":[{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]},{"tag_name":"v0.13.0","draft":false,"prerelease":false,"assets":[{"name":"ee-x86_64-pc-windows-msvc.tar.xz"},{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]}]'
-        return 0
-        ;;
-    esac
-  done
-  return 1
-}
-
-# NOTE: resolve_version must run in THIS shell, not a $(...) subshell --
-# command substitution would run it in a subshell and silently discard its
-# VERSION="$tag" assignment, making every assertion below pass or fail on
-# stale/empty state regardless of what resolve_version actually did.
-RESULT_LOG_FILE_1A="$(mktemp)"
-resolve_version > "$RESULT_LOG_FILE_1A" 2>&1
-RESULT_LOG="$(cat "$RESULT_LOG_FILE_1A")"
-rm -f "$RESULT_LOG_FILE_1A"
-
-[ "$VERSION" = "v0.13.0" ]
-assert "1a: latest (v0.13.1) lacks the aarch64-linux-gnu tarball -> resolver selects v0.13.0 (the newest STABLE release that has it), skipping the newer v0.14.0-rc1 PRERELEASE that also has it" $?
-
-printf '%s' "$RESULT_LOG" | grep -qi "does not include"
-assert "1a: resolver warns clearly that the latest release does not include the platform tarball" $?
-
-printf '%s' "$RESULT_LOG" | grep -qi "v0.14.0-rc1"
-never_selected_prerelease=1
-[ "$VERSION" != "v0.14.0-rc1" ] && never_selected_prerelease=0
-assert "1a: resolved VERSION is never the prerelease v0.14.0-rc1, even though it ships the asset and is newer than the selected v0.13.0" $never_selected_prerelease
-
-# --- 1b: draft release ships the asset; must still be skipped ---
+FALLBACK_TARGET=""
+FROM_SOURCE=0
+ARTIFACT_URL=""
 VERSION=""
+
 ee_curl() {
-  for a in "$@"; do
-    case "$a" in
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
       *releases/latest)
-        printf '%s' '{"tag_name":"v0.12.0","draft":false,"prerelease":false,"assets":[{"name":"ee-aarch64-apple-darwin.tar.xz"}]}'
+        printf '%s' '{"tag_name":"v0.19.0","draft":false,"prerelease":false,"assets":[{"name":"ee-x86_64-unknown-linux-gnu.tar.xz"}]}'
         return 0
         ;;
       *'releases?per_page=20')
-        printf '%s' '[{"tag_name":"v0.14.0-draft","draft":true,"prerelease":false,"assets":[{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]},{"tag_name":"v0.13.0","draft":false,"prerelease":false,"assets":[{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]}]'
+        printf '%s' '[{"tag_name":"v0.20.0-rc1","draft":false,"prerelease":true,"assets":[{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]},{"tag_name":"v0.20.0-draft","draft":true,"prerelease":false,"assets":[{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]},{"tag_name":"v0.18.0","draft":false,"prerelease":false,"assets":[{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]}]'
         return 0
         ;;
     esac
   done
   return 1
 }
-resolve_version >/dev/null 2>&1
-[ "$VERSION" = "v0.13.0" ]
-assert "1b: a DRAFT release shipping the asset is skipped in favor of the newest stable release that has it" $?
 
-# --- 1c: GitHub API entirely unusable -> pinned last-known-good ---
+expect_result success "release discovery finds a stable platform artifact" resolve_version
+discovery_log="$LAST_LOG"
+expect_result success "draft and prerelease artifacts are not selected" test "$VERSION" = "v0.18.0"
+expect_result success "missing latest platform artifact is disclosed" grep -qi 'does not include' "$discovery_log"
+
 VERSION=""
 ee_curl() { return 1; }
-RESULT_LOG_FILE_1C="$(mktemp)"
-resolve_version > "$RESULT_LOG_FILE_1C" 2>&1
-RESULT_LOG="$(cat "$RESULT_LOG_FILE_1C")"
-rm -f "$RESULT_LOG_FILE_1C"
-[ "$VERSION" = "v0.13.0" ]
-assert "1c: GitHub release API entirely unreachable -> falls back to the pinned last-known-good tag (v0.13.0) instead of aborting" $?
-printf '%s' "$RESULT_LOG" | grep -qi "pinned last-known-good"
-assert "1c: fallback to the pinned tag is announced, not silent" $?
+expect_result failure "unavailable release discovery refuses an implicit old release" resolve_version
+discovery_log="$LAST_LOG"
+expect_result success "failed discovery leaves the release version unresolved" test -z "$VERSION"
+expect_result success "failed discovery gives an explicit version selection hint" grep -q -- '--version' "$discovery_log"
 
-# ===========================================================================
-# PART 2 -- HTTP status retry classification (ee_curl)
-# ===========================================================================
+VERSION=""
+ee_curl() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      *releases/latest)
+        printf '%s' '{"tag_name":"v0.13.0","draft":false,"prerelease":false,"assets":[{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]}'
+        return 0
+        ;;
+      *'releases?per_page=20')
+        printf '%s' '[{"tag_name":"v0.13.0","draft":false,"prerelease":false,"assets":[{"name":"ee-aarch64-unknown-linux-gnu.tar.xz"}]}]'
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+expect_result failure "network discovery cannot activate the historical Sigstore exception" resolve_version
+discovery_log="$LAST_LOG"
+expect_result success "rejected historical discovery leaves the version unresolved" test -z "$VERSION"
+expect_result success "historical discovery explains the required explicit selection" grep -q -- '--version' "$discovery_log"
+VERSION="v0.13.0"
+ee_curl() { printf '%s\n' unexpected-network-call > "$HARNESS_TMP/historical-network-call"; return 1; }
+expect_result success "explicit historical selection remains available" resolve_version
+expect_result success "explicit historical selection does not perform discovery" test ! -e "$HARNESS_TMP/historical-network-call"
 
-echo
-echo "=== Part 2: HTTP 429/503/404 retry classification ==="
-
-# Restore the REAL ee_curl -- Part 1 overrode it as a stub and left it
-# overridden (see load_real_install_sh_functions's comment above).
+echo "=== HTTP retry classification ==="
 load_real_install_sh_functions
-set +e
-
-STUB_DIR="$(mktemp -d)"
-CURL_COUNTER_FILE="$(mktemp)"
-
-cat > "$STUB_DIR/curl" <<'STUBEOF'
+STUB_DIR="$HARNESS_TMP/curl-stub"
+CURL_COUNTER_FILE="$HARNESS_TMP/curl-count"
+mkdir -p "$STUB_DIR"
+cat > "$STUB_DIR/curl" <<'STUB'
 #!/usr/bin/env bash
-# Local curl stub for test_install_sh_resilience.sh. Never touches the
-# network; simulates one scripted HTTP status sequence per EE_TEST_SCENARIO.
 set -uo pipefail
-
 count=0
-[ -f "$EE_TEST_CURL_COUNTER_FILE" ] && count="$(cat "$EE_TEST_CURL_COUNTER_FILE")"
+if [ -s "$EE_TEST_CURL_COUNTER_FILE" ]; then count="$(cat "$EE_TEST_CURL_COUNTER_FILE")"; fi
 count=$((count + 1))
 printf '%s' "$count" > "$EE_TEST_CURL_COUNTER_FILE"
-
 hdr_file=""
 out_file=""
-args=("$@")
-i=0
-while [ "$i" -lt "${#args[@]}" ]; do
-  case "${args[$i]}" in
-    -D) i=$((i + 1)); hdr_file="${args[$i]}" ;;
-    -o) i=$((i + 1)); out_file="${args[$i]}" ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -D) hdr_file="$2"; shift 2 ;;
+    -o) out_file="$2"; shift 2 ;;
+    *) shift ;;
   esac
-  i=$((i + 1))
 done
-
 write_status() {
-  local status="$1"; shift
+  local status="$1"
+  shift
   {
     printf 'HTTP/1.1 %s Status\r\n' "$status"
-    for h in "$@"; do printf '%s\r\n' "$h"; done
+    local header
+    for header in "$@"; do printf '%s\r\n' "$header"; done
     printf '\r\n'
   } > "$hdr_file"
 }
-
 succeed() {
   write_status 200
-  if [ -n "$out_file" ]; then printf 'stub-ok-body\n' > "$out_file"; else printf 'stub-ok-body\n'; fi
+  if [ -n "$out_file" ]; then
+    printf 'stub-ok-body\n' > "$out_file"
+  else
+    printf 'stub-ok-body\n'
+  fi
   exit 0
 }
-
 case "$EE_TEST_SCENARIO" in
   429_then_200)
-    if [ "$count" -eq 1 ]; then write_status 429 'Retry-After: 2'; exit 22; else succeed; fi
+    if [ "$count" -eq 1 ]; then write_status 429 'Retry-After: 2'; exit 22; fi
+    succeed
     ;;
-  503_backoff_then_200)
-    if [ "$count" -le 2 ]; then write_status 503; exit 22; else succeed; fi
+  503_then_200)
+    if [ "$count" -le 2 ]; then write_status 503; exit 22; fi
+    succeed
     ;;
-  404_fatal)
-    write_status 404
-    exit 22
-    ;;
-  *)
-    echo "unknown EE_TEST_SCENARIO: $EE_TEST_SCENARIO" >&2
-    exit 99
-    ;;
+  404_fatal) write_status 404; exit 22 ;;
+  *) exit 99 ;;
 esac
-STUBEOF
+STUB
 chmod +x "$STUB_DIR/curl"
 
-run_ee_curl_scenario() {
-  local scenario="$1"
+run_curl_scenario() {
   : > "$CURL_COUNTER_FILE"
-  EE_TEST_SCENARIO="$scenario" EE_TEST_CURL_COUNTER_FILE="$CURL_COUNTER_FILE" \
-    PATH="$STUB_DIR:$PATH" \
-    ee_curl "https://api.github.com/test-endpoint"
+  EE_TEST_SCENARIO="$1" EE_TEST_CURL_COUNTER_FILE="$CURL_COUNTER_FILE" \
+    PATH="$STUB_DIR:$PATH" ee_curl "https://example.invalid/test"
+}
+PROXY_ARGS=()
+start_ts="$(date +%s)"
+expect_result success "HTTP 429 retries and eventually succeeds" run_curl_scenario 429_then_200
+elapsed=$(( $(date +%s) - start_ts ))
+expect_result success "HTTP 429 made two attempts" test "$(cat "$CURL_COUNTER_FILE")" -eq 2
+expect_result success "Retry-After: 2 was honored" test "$elapsed" -ge 2
+expect_result success "HTTP 503 retries with backoff" run_curl_scenario 503_then_200
+expect_result success "HTTP 503 made three attempts" test "$(cat "$CURL_COUNTER_FILE")" -eq 3
+expect_result failure "HTTP 404 fails immediately" run_curl_scenario 404_fatal
+expect_result success "HTTP 404 made exactly one attempt" test "$(cat "$CURL_COUNTER_FILE")" -eq 1
+
+echo "=== Real minisign release signatures and provenance ==="
+# A caller-controlled environment value must not replace the built-in root.
+export EE_RELEASE_MINISIGN_PUBLIC_KEY="untrusted-environment-key"
+load_real_install_sh_functions
+
+run_signature_matrix() {
+  local minisign_bin python_bin crypto artifact_name artifact signature
+  minisign_bin="$(command -v minisign)"
+  python_bin="$(command -v python3)"
+  if [ -z "$minisign_bin" ] || [ -z "$python_bin" ]; then
+    assert_result "real crypto tests require minisign and python3 (no mock-success fallback)" 1
+    return
+  fi
+  crypto="$HARNESS_TMP/crypto"
+  mkdir -p "$crypto/valid" "$crypto/contents" "$crypto/downloads" "$crypto/no-verifier"
+  artifact_name="ee-x86_64-unknown-linux-gnu.tar.xz"
+  artifact="$crypto/valid/$artifact_name"
+  signature="$artifact.minisig"
+  printf '#!/bin/sh\nprintf "ee 0.19.0\\n"\n' > "$crypto/contents/ee"
+  chmod +x "$crypto/contents/ee"
+  if ! tar -cJf "$artifact" -C "$crypto/contents" ee; then
+    assert_result "create a real archive fixture" 1
+    return
+  fi
+
+  generate_test_key() {
+    # Minisign 2 defaults to SLH-DSA; the production epoch2 root is Ed25519.
+    case "$("$minisign_bin" -v 2>&1)" in
+      'minisign 0.'*|'minisign 1.'*)
+        "$minisign_bin" -G -W -p "$1.pub" -s "$1.key"
+        ;;
+      *)
+        "$minisign_bin" -G -E -W -p "$1.pub" -s "$1.key"
+        ;;
+    esac
+  }
+  if ! generate_test_key "$crypto/test" > "$crypto/keygen.log" 2>&1 \
+      || ! generate_test_key "$crypto/other" >> "$crypto/keygen.log" 2>&1; then
+    assert_result "generate temporary Ed25519 fixture keys" 1
+    return
+  fi
+
+  local production_key test_key
+  production_key="$(awk 'NR == 2 { print; exit }' "$REPO_ROOT/signing/minisign-epoch2.pub")"
+  expect_result success "the committed epoch2 root overrides caller-supplied environment values" \
+    test "$EE_RELEASE_MINISIGN_PUBLIC_KEY" = "$production_key"
+  test_key="$(awk 'NR == 2 { print; exit }' "$crypto/test.pub")"
+  # Only the extracted test shell changes the pin. No production environment
+  # override or installer argument can install this temporary fixture key.
+  EE_RELEASE_MINISIGN_PUBLIC_KEY="$test_key"
+  VERSION="v0.19.0"
+  REQUIRE_KEYLESS=0
+  REQUIRE_PROVENANCE=0
+  ALLOW_UNVERIFIED=0
+  QUIET=0
+  TMP="$crypto/downloads"
+
+  sign_fixture() {
+    "$minisign_bin" -S -s "$crypto/test.key" -m "$1" -x "$2" -t "$3" \
+      > "$crypto/sign.log" 2>&1
+  }
+  if ! sign_fixture "$artifact" "$signature" "eidetic_engine_cli $VERSION ($artifact_name)"; then
+    assert_result "sign a real archive fixture" 1
+    return
+  fi
+  expect_result success "a real signature binds the expected key, release, and archive name" \
+    verify_minisign_signature "$artifact" "$signature"
+
+  mkdir -p "$crypto/tampered"
+  cp "$artifact" "$crypto/tampered/$artifact_name"
+  printf 'tampered archive bytes\n' >> "$crypto/tampered/$artifact_name"
+  expect_result success "a replaced checksum alone accepts replaced archive bytes (negative control)" \
+    verify_checksum "$crypto/tampered/$artifact_name" "$(file_sha256 "$crypto/tampered/$artifact_name")"
+  expect_result failure "the unchanged signature rejects those replaced archive bytes" \
+    verify_minisign_signature "$crypto/tampered/$artifact_name" "$signature"
+
+  local tampered_digest
+  tampered_digest="$(file_sha256 "$crypto/tampered/$artifact_name")"
+  expect_result failure "checksum mismatch rejects the staged archive" \
+    verify_checksum "$crypto/tampered/$artifact_name" "$(file_sha256 "$artifact")"
+  expect_result success "checksum failure preserves the staged archive bytes" \
+    test "$(file_sha256 "$crypto/tampered/$artifact_name")" = "$tampered_digest"
+
+  mkdir -p "$crypto/checksum-mismatch"
+  cp "$artifact" "$crypto/checksum-mismatch/$artifact_name"
+  printf '%s  %s\n' "$tampered_digest" "$artifact_name" > "$crypto/checksum-mismatch/$artifact_name.sha256"
+  expect_result failure "the staging gate rejects a mismatched checksum" \
+    bash "$REPO_ROOT/scripts/e2e_release_provenance.sh" --asset-dir "$crypto/checksum-mismatch" --version "$VERSION"
+  local gate_log="$LAST_LOG"
+  expect_result success "the staging gate reports the checksum failure" grep -qi 'Checksum verification FAILED' "$gate_log"
+  expect_result success "the staging gate preserves its input archive on failure" \
+    test "$(file_sha256 "$crypto/checksum-mismatch/$artifact_name")" = "$(file_sha256 "$artifact")"
+
+  if ! "$minisign_bin" -S -s "$crypto/other.key" -m "$artifact" \
+      -x "$crypto/wrong-key.minisig" -t "eidetic_engine_cli $VERSION ($artifact_name)" \
+      > "$crypto/other-sign.log" 2>&1; then
+    assert_result "sign the wrong-key negative control" 1
+    return
+  fi
+  expect_result failure "a valid signature from another key is rejected" \
+    verify_minisign_signature "$artifact" "$crypto/wrong-key.minisig"
+  if ! sign_fixture "$artifact" "$crypto/wrong-version.minisig" "eidetic_engine_cli v0.18.0 ($artifact_name)"; then
+    assert_result "sign the wrong-version negative control" 1
+    return
+  fi
+  expect_result failure "an authenticated comment for another release version is rejected" \
+    verify_minisign_signature "$artifact" "$crypto/wrong-version.minisig"
+  if ! sign_fixture "$artifact" "$crypto/wrong-target.minisig" "eidetic_engine_cli $VERSION (ee-aarch64-apple-darwin.tar.xz)"; then
+    assert_result "sign the wrong-target negative control" 1
+    return
+  fi
+  expect_result failure "an authenticated comment for another archive target is rejected" \
+    verify_minisign_signature "$artifact" "$crypto/wrong-target.minisig"
+
+  # Replace transport only. Successful crypto assertions still run minisign.
+  local fixture_dir="$crypto/valid" fetch_mode="present"
+  fetch_or_classify_absence() {
+    EE_FETCH_CLASSIFICATION="unknown"
+    if [ "$fetch_mode" = "network-error" ]; then return 1; fi
+    if [ "$fetch_mode" = "absent" ] || [ ! -f "$fixture_dir/$(basename "$1")" ]; then
+      EE_FETCH_CLASSIFICATION="absent"
+      return 1
+    fi
+    cp "$fixture_dir/$(basename "$1")" "$2"
+  }
+  local artifact_url="https://example.invalid/releases/$VERSION/$artifact_name"
+  expect_result success "release verification fetches and verifies a real minisign proof" \
+    verify_release_signature "$artifact" "$artifact_url"
+  fetch_mode="absent"
+  ALLOW_UNVERIFIED=1
+  expect_result failure "missing proof is fatal even with --allow-unverified when the verifier exists" \
+    verify_release_signature "$artifact" "$artifact_url"
+  fetch_mode="network-error"
+  expect_result failure "signature download errors cannot trigger checksum-only installation" \
+    verify_release_signature "$artifact" "$artifact_url"
+  fetch_mode="present"
+  fixture_dir="$crypto/tampered"
+  cp "$signature" "$fixture_dir/$artifact_name.minisig"
+  expect_result failure "--allow-unverified never bypasses an invalid signature" \
+    verify_release_signature "$fixture_dir/$artifact_name" "$artifact_url"
+  fixture_dir="$crypto/valid"
+
+  local helper
+  for helper in basename cp cat mktemp awk grep head tail python3; do
+    ln -s "$(command -v "$helper")" "$crypto/no-verifier/$helper"
+  done
+  without_verifier() { PATH="$crypto/no-verifier" "$@"; }
+  ALLOW_UNVERIFIED=0
+  expect_result failure "missing verifier refuses installation by default" \
+    without_verifier verify_release_signature "$artifact" "$artifact_url"
+  ALLOW_UNVERIFIED=1
+  expect_result success "explicit --allow-unverified permits a missing verifier" \
+    without_verifier verify_release_signature "$artifact" "$artifact_url"
+  local optout_log="$LAST_LOG"
+  expect_result success "the exception visibly discloses skipped authentication" \
+    grep -qiE 'unverified|not verified|not authenticated|skipp' "$optout_log"
+  ALLOW_UNVERIFIED=0
+
+  local provenance_name="ee-x86_64-unknown-linux-gnu.provenance.json"
+  make_provenance_fixture() {
+    "$python_bin" - "$artifact" "$2" "$VERSION" "$1" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+artifact, output = map(pathlib.Path, sys.argv[1:3])
+version, mode = sys.argv[3:5]
+source_commit = "a" * 40
+repository = "Dicklesworthstone/eidetic_engine_cli"
+data = {
+    "_type": "https://in-toto.io/Statement/v1",
+    "predicateType": "https://slsa.dev/provenance/v1",
+    "subject": [{"name": artifact.name, "digest": {"sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}}],
+    "predicate": {
+        "buildDefinition": {
+            "buildType": f"https://github.com/{repository}/dsr/v1",
+            "externalParameters": {"releaseTag": version, "target": "x86_64-unknown-linux-gnu"},
+            "resolvedDependencies": [
+                {"uri": f"git+https://github.com/{repository}", "digest": {"gitCommit": source_commit}},
+                {"uri": "file://Cargo.lock", "digest": {"blake3": "b" * 64}},
+            ],
+        },
+        "runDetails": {
+            "builder": {"id": "https://github.com/Dicklesworthstone/doodlestein_self_releaser"},
+            "metadata": {"sourceCommit": source_commit, "sourceRepository": repository},
+        },
+    },
+}
+definition = data["predicate"]["buildDefinition"]
+if mode == "wrong-subject":
+    data["subject"][0]["name"] = "ee-aarch64-apple-darwin.tar.xz"
+elif mode == "wrong-digest":
+    data["subject"][0]["digest"]["sha256"] = "0" * 64
+elif mode == "wrong-tag":
+    definition["externalParameters"]["releaseTag"] = "v0.18.0"
+elif mode == "wrong-target":
+    definition["externalParameters"]["target"] = "aarch64-apple-darwin"
+elif mode == "wrong-source":
+    definition["resolvedDependencies"][0]["uri"] = "git+https://example.invalid/other/repository"
+elif mode == "invalid-source-digest":
+    definition["resolvedDependencies"][0]["digest"]["gitCommit"] = "not-a-git-commit"
+elif mode == "invalid-lock-digest":
+    definition["resolvedDependencies"][1]["digest"]["blake3"] = "not-a-lock-digest"
+elif mode == "multiple-subjects":
+    data["subject"].append(data["subject"][0].copy())
+elif mode == "wrong-statement-type":
+    data["_type"] = "https://example.invalid/Statement/v1"
+elif mode == "missing-builder":
+    data["predicate"]["runDetails"]["builder"]["id"] = ""
+elif mode == "missing-build-type":
+    definition["buildType"] = ""
+elif mode == "contradictory-source":
+    data["predicate"]["runDetails"]["metadata"]["sourceCommit"] = "c" * 40
+elif mode != "valid":
+    raise SystemExit(f"unknown fixture mode: {mode}")
+output.write_text(json.dumps(data), encoding="utf-8")
+PY
+    if [ "$?" -ne 0 ]; then return 1; fi
+    sign_fixture "$2" "$2.minisig" "eidetic_engine_cli $VERSION ($provenance_name)"
+  }
+
+  REQUIRE_PROVENANCE=1
+  if ! make_provenance_fixture valid "$crypto/valid/$provenance_name"; then
+    assert_result "create and sign valid provenance fixture" 1
+    return
+  fi
+  expect_result success "signed provenance binds archive, tag, target, source, and lock digest" \
+    verify_provenance_bundle "$artifact" "$artifact_url"
+  local mode
+  for mode in wrong-subject wrong-digest wrong-tag wrong-target wrong-source \
+      invalid-source-digest invalid-lock-digest multiple-subjects \
+      wrong-statement-type missing-builder missing-build-type contradictory-source; do
+    fixture_dir="$crypto/provenance-$mode"
+    mkdir -p "$fixture_dir"
+    if ! make_provenance_fixture "$mode" "$fixture_dir/$provenance_name"; then
+      assert_result "create and sign provenance negative control: $mode" 1
+      continue
+    fi
+    expect_result failure "correctly signed provenance with $mode is rejected" \
+      verify_provenance_bundle "$artifact" "$artifact_url"
+  done
+  fixture_dir="$crypto/valid"
+  fetch_mode="absent"
+  expect_result failure "strict provenance refuses a missing statement" \
+    verify_provenance_bundle "$artifact" "$artifact_url"
+  fetch_mode="present"
+  expect_result failure "strict provenance refuses a missing verifier" \
+    without_verifier verify_provenance_bundle "$artifact" "$artifact_url"
+  REQUIRE_PROVENANCE=0
 }
 
-# --- 2a: 429 with Retry-After is retried and eventually succeeds ---
-PROXY_ARGS=()
-start_ts=$(date +%s)
-out="$(run_ee_curl_scenario 429_then_200)"
-ee_curl_status=$?
-elapsed=$(( $(date +%s) - start_ts ))
-attempts="$(cat "$CURL_COUNTER_FILE")"
+run_signature_matrix
 
-[ "$ee_curl_status" -eq 0 ] && [ "$out" = "stub-ok-body" ]
-assert "2a: HTTP 429 is retried rather than aborted -- ee_curl succeeds once the stub stops returning 429" $?
+echo "=== Argument safety ==="
+expect_result failure "legacy --no-verify cannot disable checksums" bash "$INSTALL_SH" --no-verify
+expect_result failure "legacy EE_SKIP_VERIFY=1 cannot disable checksums" env EE_SKIP_VERIFY=1 bash "$INSTALL_SH"
+expect_result failure "provenance enforcement cannot be combined with an authentication opt-out" \
+  bash "$INSTALL_SH" --allow-unverified --require-provenance
+expect_result failure "keyless enforcement cannot be combined with an authentication opt-out" \
+  env EE_INSTALL_REQUIRE_KEYLESS=1 bash "$INSTALL_SH" --allow-unverified
 
-[ "$attempts" -eq 2 ]
-assert "2a: exactly 2 attempts were made (1st got 429, 2nd succeeded) -- proves a retry actually fired, not a lucky first try" $?
-
-[ "$elapsed" -ge 2 ]
-assert "2a: Retry-After: 2 was honoured -- ee_curl actually waited (elapsed ${elapsed}s >= 2s) rather than retrying immediately" $?
-
-# --- 2b: 503 with no Retry-After retries with backoff and succeeds ---
-out="$(run_ee_curl_scenario 503_backoff_then_200)"
-ee_curl_status=$?
-attempts="$(cat "$CURL_COUNTER_FILE")"
-
-[ "$ee_curl_status" -eq 0 ] && [ "$out" = "stub-ok-body" ]
-assert "2b: HTTP 503 (no Retry-After) is retried with backoff rather than aborted" $?
-
-[ "$attempts" -eq 3 ]
-assert "2b: exactly 3 attempts were made (2x 503, 3rd succeeded)" $?
-
-# --- 2c: 404 fails FAST -- exactly one attempt, no retry ---
-out="$(run_ee_curl_scenario 404_fatal)"
-ee_curl_status=$?
-attempts="$(cat "$CURL_COUNTER_FILE")"
-
-[ "$ee_curl_status" -ne 0 ]
-assert "2c: HTTP 404 is reported as a failure (ee_curl returns nonzero)" $?
-
-[ "$attempts" -eq 1 ]
-assert "2c: HTTP 404 makes exactly ONE attempt -- retrying was correctly refused because retrying cannot change a 404's answer" $?
-
-rm -rf "$STUB_DIR"
-rm -f "$CURL_COUNTER_FILE"
-
-# ===========================================================================
-echo
-echo "=== Summary: $PASS_COUNT passed, $FAIL_COUNT failed ==="
+printf '=== Summary: %s passed, %s failed ===\n' "$PASS_COUNT" "$FAIL_COUNT"
+printf 'Evidence retained at %s\n' "$HARNESS_TMP"
 [ "$FAIL_COUNT" -eq 0 ]

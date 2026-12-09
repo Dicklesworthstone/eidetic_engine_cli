@@ -48677,12 +48677,21 @@ mod tests {
         let connection = DbConnection::open_memory()?;
         assert!(
             connection
-                .list_recorder_links_filtered("workspace-a", None, None, None, 10)?
+                .list_recorder_links_filtered(
+                    "wsp_recorderlinkscopea00000000",
+                    None,
+                    None,
+                    None,
+                    10
+                )?
                 .is_empty()
         );
         connection.migrate()?;
         assert!(connection.migrate()?.applied().is_empty());
-        for workspace in ["workspace-a", "workspace-b"] {
+        for workspace in [
+            "wsp_recorderlinkscopea00000000",
+            "wsp_recorderlinkscopeb00000000",
+        ] {
             connection.insert_workspace(
                 workspace,
                 &CreateWorkspaceInput {
@@ -48692,9 +48701,9 @@ mod tests {
             )?;
         }
         for (run_id, workspace_id) in [
-            ("run-scoped", Some("workspace-a")),
-            ("run-shared", None),
-            ("run-foreign", Some("workspace-b")),
+            ("run_scoped", Some("wsp_recorderlinkscopea00000000")),
+            ("run_shared", None),
+            ("run_foreign", Some("wsp_recorderlinkscopeb00000000")),
         ] {
             connection.insert_recorder_run(
                 run_id,
@@ -48714,11 +48723,11 @@ mod tests {
                 },
             )?;
         }
-        let before = connection.get_recorder_run("run-scoped")?;
+        let before = connection.get_recorder_run("run_scoped")?;
         let link = super::StoredRecorderLink {
             link_id: "rlink-a".to_owned(),
-            workspace_id: "workspace-a".to_owned(),
-            run_id: "run-scoped".to_owned(),
+            workspace_id: "wsp_recorderlinkscopea00000000".to_owned(),
+            run_id: "run_scoped".to_owned(),
             link_type: "context_pack".to_owned(),
             artifact_id: "pack-a".to_owned(),
             metadata: Some("{\"note\":\"kept\"}".to_owned()),
@@ -48726,20 +48735,30 @@ mod tests {
         };
         connection.insert_recorder_link(&link)?;
         assert_eq!(
-            connection.get_recorder_link("workspace-a", "run-scoped", "context_pack", "pack-a")?,
+            connection.get_recorder_link(
+                "wsp_recorderlinkscopea00000000",
+                "run_scoped",
+                "context_pack",
+                "pack-a"
+            )?,
             Some(link.clone())
         );
         assert!(
             connection
-                .get_recorder_link("workspace-b", "run-scoped", "context_pack", "pack-a")?
+                .get_recorder_link(
+                    "wsp_recorderlinkscopeb00000000",
+                    "run_scoped",
+                    "context_pack",
+                    "pack-a"
+                )?
                 .is_none()
         );
         let mut duplicate = link.clone();
         duplicate.link_id = "rlink-duplicate".to_owned();
         assert!(connection.insert_recorder_link(&duplicate).is_err());
         for (field, value) in [
-            ("run", "run-foreign"),
-            ("run", "run-missing"),
+            ("run", "run_foreign"),
+            ("run", "run_missing"),
             ("type", "unknown"),
             ("metadata", "invalid-json"),
             ("artifact", " "),
@@ -48763,15 +48782,21 @@ mod tests {
         }
         let mut shared = link.clone();
         shared.link_id = "rlink-b".to_owned();
-        shared.run_id = "run-shared".to_owned();
+        shared.run_id = "run_shared".to_owned();
         connection.insert_recorder_link(&shared)?;
         assert_eq!(
-            connection.list_recorder_links_filtered("workspace-a", None, None, None, 1)?,
+            connection.list_recorder_links_filtered(
+                "wsp_recorderlinkscopea00000000",
+                None,
+                None,
+                None,
+                1
+            )?,
             vec![link]
         );
         assert_eq!(
             connection.count_recorder_links_filtered(
-                "workspace-a",
+                "wsp_recorderlinkscopea00000000",
                 None,
                 Some("context_pack"),
                 Some("pack-a")
@@ -48779,11 +48804,16 @@ mod tests {
             2
         );
         assert_eq!(
-            connection.count_recorder_links_filtered("workspace-b", None, None, None)?,
+            connection.count_recorder_links_filtered(
+                "wsp_recorderlinkscopeb00000000",
+                None,
+                None,
+                None
+            )?,
             0
         );
-        assert_eq!(connection.get_recorder_run("run-scoped")?, before);
-        assert!(connection.list_recorder_events("run-scoped")?.is_empty());
+        assert_eq!(connection.get_recorder_run("run_scoped")?, before);
+        assert!(connection.list_recorder_events("run_scoped")?.is_empty());
         Ok(())
     }
 
@@ -65557,6 +65587,12 @@ UPDATE memories
                 "INSERT INTO feedback_events (id, workspace_id, target_type, target_id, signal, weight, source_type, source_id, created_at) VALUES (?1, ?2, 'source', 'task', ?5, ?4, 'outcome_observed', ?3, '2026-01-01T12:30:00Z')",
                 &params,
             )?;
+            // The quarantine ledger only admits the four negative signals
+            // (its CHECK constraint), so the helpful control exists only in
+            // the accepted ledger above.
+            if signal == "helpful" {
+                continue;
+            }
             let mut pending = params;
             pending[0] = Value::Text(format!("fq_{id:026}"));
             db.execute(
@@ -66801,7 +66837,9 @@ UPDATE memories
             crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(0x7E61)).to_string();
         let target_id =
             crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(0x7E62)).to_string();
-        let mut input = test_memory_input(workspace_id, "Run cargo fmt in src/release.rs.");
+        // Anchor extraction reads code fragments; a bare path in prose is not
+        // an anchor, so the positive control names its path as inline code.
+        let mut input = test_memory_input(workspace_id, "Run cargo fmt in `src/release.rs`.");
         input.kind = "rule".to_owned();
         input.tags = vec!["release".to_owned(), "scope".to_owned()];
         connection.insert_memory(&source_id, &input)?;

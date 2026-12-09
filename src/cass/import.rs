@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use blake3;
@@ -1030,6 +1030,7 @@ pub fn import_cass_sessions(
         discover_sessions(client, &workspace_path, options.limit)?,
         options.since,
     )?;
+    validate_session_workspaces(&sessions, &workspace_path)?;
     // CASS is an external producer: its --limit argument is not an enforced
     // import budget. Refuse an oversized positive-limit selection before any
     // store or ledger is created. Preserve the existing upstream-defined
@@ -1525,6 +1526,119 @@ fn discover_sessions(
     parse_sessions_json(outcome.stdout_bytes())
 }
 
+/// CASS intentionally includes sessions recorded in parent or child working
+/// directories. Preserve that contract, but never relabel an unrelated
+/// repository's history with the selected workspace's durable identity.
+/// Legacy producers may omit the optional workspace observation altogether.
+fn validate_session_workspaces(
+    sessions: &[CassSessionInfo],
+    workspace_path: &Path,
+) -> Result<(), CassImportError> {
+    let selected = canonical_cass_workspace_path(workspace_path)?;
+    for session in sessions {
+        let Some(reported) = session.workspace_dir.as_deref() else {
+            continue;
+        };
+        let observed = canonical_reported_workspace(reported)?;
+        if !observed.starts_with(&selected) && !selected.starts_with(&observed) {
+            return Err(CassImportError::InvalidJson {
+                source: "sessions",
+                message: "CASS returned a session outside the requested workspace ancestry"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn canonical_reported_workspace(reported: &str) -> Result<PathBuf, CassImportError> {
+    let reported = Path::new(reported);
+    if !reported.is_absolute() {
+        return Err(CassImportError::InvalidJson {
+            source: "sessions",
+            message: "session workspace must be an absolute path when present".to_owned(),
+        });
+    }
+    canonical_cass_workspace_path(reported)
+}
+
+/// Resolve the existing prefix before normalizing an absent historical suffix.
+/// Falling back to the entire lexical path would hide an existing escape link
+/// in `/selected/link/missing-child` and reject equivalent workspace aliases.
+fn canonical_cass_workspace_path(path: &Path) -> Result<PathBuf, CassImportError> {
+    let unresolved = || CassImportError::InvalidJson {
+        source: "sessions",
+        message: "session workspace could not be resolved without ambiguity".to_owned(),
+    };
+    let boundary = crate::util::fs_boundary().map_err(|_| unresolved())?;
+    let absolute = if let Some(boundary) = &boundary {
+        boundary.ensure_within(path).map_err(|_| unresolved())?
+    } else if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| unresolved())?
+            .join(path)
+    };
+    let resolve_existing = |candidate: &Path| -> Result<Option<PathBuf>, CassImportError> {
+        match crate::util::canonicalize_path(candidate) {
+            Ok(canonical) => Ok(Some(canonical)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                // A dangling symlink is not a missing directory. Do not erase
+                // its unresolved target by appending the link name lexically.
+                match std::fs::symlink_metadata(candidate) {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                    _ => Err(unresolved()),
+                }
+            }
+            Err(_) => Err(unresolved()),
+        }
+    };
+    let mut ancestor = absolute.as_path();
+    let mut suffix: Vec<Component<'_>> = Vec::new();
+    loop {
+        match resolve_existing(ancestor)? {
+            Some(mut canonical) => {
+                for component in suffix.iter().rev() {
+                    match component {
+                        Component::Normal(name) => canonical.push(name),
+                        Component::ParentDir => {
+                            canonical.pop();
+                        }
+                        _ => return Err(unresolved()),
+                    }
+                    // A parent step can cancel a missing directory and enter
+                    // an existing subtree again. Resolve its links rather
+                    // than treating `missing/../escape/child` as all lexical.
+                    if let Some(resolved) = resolve_existing(&canonical)? {
+                        canonical = resolved;
+                    }
+                }
+                if let Some(boundary) = &boundary {
+                    boundary
+                        .ensure_within(&canonical)
+                        .map_err(|_| unresolved())?;
+                }
+                return Ok(canonical);
+            }
+            None => {
+                let component = ancestor.components().next_back().ok_or_else(unresolved)?;
+                if !matches!(component, Component::Normal(_) | Component::ParentDir) {
+                    return Err(unresolved());
+                }
+                suffix.push(component);
+                ancestor = ancestor.parent().ok_or_else(unresolved)?;
+                if boundary
+                    .as_ref()
+                    .is_some_and(|boundary| !ancestor.starts_with(boundary.root()))
+                {
+                    return Err(unresolved());
+                }
+            }
+        }
+    }
+}
+
 /// Parse an `ee import cass --since <duration>` value into a UTC cutoff.
 ///
 /// Supported units are seconds, minutes, hours, days, and weeks. Adjacent
@@ -1896,10 +2010,7 @@ fn parse_sessions_json(input: &[u8]) -> Result<Vec<CassSessionInfo>, CassImportE
         if let Some(agent) = item.get("agent").and_then(JsonValue::as_str) {
             session.agent = agent.parse().unwrap_or(CassAgent::Unknown);
         }
-        session.workspace_dir = item
-            .get("workspace")
-            .and_then(JsonValue::as_str)
-            .map(str::to_string);
+        session.workspace_dir = optional_session_workspace(item)?;
         session.started_at = optional_rfc3339_timestamp(
             item,
             &["started_at", "started"],
@@ -1946,6 +2057,7 @@ fn parse_legacy_search_hits_as_sessions(
         let path = required_string(hit, "source_path", "sessions")?;
         validate_reported_session_path(&path)?;
         let created_at = legacy_hit_created_at_rfc3339(hit)?;
+        let reported_workspace = optional_session_workspace(hit)?;
         let entry = sessions.entry(path.clone()).or_insert_with(|| {
             let mut session = CassSessionInfo::new(path.clone());
             let content_hash = content_hash_for_session(hit, &path);
@@ -1959,11 +2071,19 @@ fn parse_legacy_search_hits_as_sessions(
         if let Some(agent) = hit.get("agent").and_then(JsonValue::as_str) {
             entry.0.agent = agent.parse().unwrap_or(CassAgent::Unknown);
         }
+        if let (Some(previous), Some(reported)) = (
+            entry.0.workspace_dir.as_deref(),
+            reported_workspace.as_deref(),
+        ) && previous != reported
+            && canonical_reported_workspace(previous)? != canonical_reported_workspace(reported)?
+        {
+            return Err(CassImportError::InvalidJson {
+                source: "sessions",
+                message: "CASS returned conflicting workspaces for the same session".to_owned(),
+            });
+        }
         if entry.0.workspace_dir.is_none() {
-            entry.0.workspace_dir = hit
-                .get("workspace")
-                .and_then(JsonValue::as_str)
-                .map(str::to_string);
+            entry.0.workspace_dir = reported_workspace;
         }
         entry.0.message_count = Some(entry.0.message_count.unwrap_or(0).saturating_add(1));
         if let Some(timestamp) = created_at.as_deref() {
@@ -1985,6 +2105,23 @@ fn parse_legacy_search_hits_as_sessions(
         parsed.push(session);
     }
     Ok(parsed)
+}
+
+fn optional_session_workspace(item: &JsonValue) -> Result<Option<String>, CassImportError> {
+    let Some(value) = item.get("workspace").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(workspace) = value.as_str().filter(|workspace| {
+        !workspace.is_empty()
+            && workspace.trim() == *workspace
+            && !workspace.chars().any(char::is_control)
+    }) else {
+        return Err(CassImportError::InvalidJson {
+            source: "sessions",
+            message: "session workspace must be a non-empty path string or null".to_owned(),
+        });
+    };
+    Ok(Some(workspace.to_owned()))
 }
 
 fn legacy_hit_created_at_rfc3339(hit: &JsonValue) -> Result<Option<String>, CassImportError> {
@@ -5076,12 +5213,18 @@ mod tests {
                 "token_count": 8
             }]
         });
-        // Emit the SAME pretty-printed `{...,"lines":[...],"total_lines":N}`
+        // Emit the SAME multi-line `{...,"lines":[...],"total_lines":N}`
         // envelope that real `cass view --json` produces (the first stdout line
         // is just `{`). Emitting per-line JSONL here — which `cass` never does —
         // previously masked issue #11, where the streaming import parsed each
         // stdout line in isolation and choked on the bare `{`.
-        let mut lines = Vec::with_capacity(view_line_count as usize);
+        //
+        // Answer only the requested window, as `cass view -n <line> -C
+        // <context>` does: lines `line - context ..= line + context`, clamped
+        // to the session. The importer pages through a long session and refuses
+        // a page larger than `runtime.import_batch_size`, so a fake that
+        // returned every line whatever the window no longer stands in for cass.
+        let mut lines = String::new();
         for line_number in 1..=view_line_count {
             let content = json!({
                 "type": "user",
@@ -5090,23 +5233,45 @@ mod tests {
                     "content": format!("index me {line_number}"),
                 }
             });
-            lines.push(json!({
-                "line": line_number,
-                "content": content.to_string(),
-                "highlighted": line_number == 1,
-            }));
+            lines.push_str(
+                &json!({
+                    "line": line_number,
+                    "content": content.to_string(),
+                    "highlighted": line_number == 1,
+                })
+                .to_string(),
+            );
+            lines.push('\n');
         }
-        let view = serde_json::to_string_pretty(&json!({
-            "path": session_path.to_string_lossy(),
-            "target_line": 1,
-            "context": DEFAULT_VIEW_CONTEXT,
-            "lines": lines,
-            "total_lines": view_line_count,
-        }))
-        .map_err(|error| error.to_string())?;
+        let mut lines_path = path.as_os_str().to_owned();
+        lines_path.push(".view-lines.jsonl");
+        fs::write(&lines_path, lines).map_err(|error| error.to_string())?;
+        let session_path_json = serde_json::to_string(&session_path.to_string_lossy())
+            .map_err(|error| error.to_string())?;
         let script = format!(
-            "#!/bin/sh\ncase \"$1\" in\n  sessions) cat <<'EE_CASS_SESSIONS'\n{}\nEE_CASS_SESSIONS\n;;\n  view) cat <<'EE_CASS_VIEW'\n{}\nEE_CASS_VIEW\n;;\n  *) printf 'unexpected cass command: %s\\n' \"$1\" >&2; exit 2;;\nesac\n",
-            sessions, view
+            r#"#!/bin/sh
+case "$1" in
+  sessions) cat <<'EE_CASS_SESSIONS'
+{sessions}
+EE_CASS_SESSIONS
+;;
+  view)
+    if [ "$2" != -n ] || [ "$4" != -C ]; then
+      printf 'unexpected cass view arguments: %s\n' "$*" >&2; exit 2
+    fi
+    first=$(($3 - $5)); if [ "$first" -lt 1 ]; then first=1; fi
+    last=$(($3 + $5)); if [ "$last" -gt {view_line_count} ]; then last={view_line_count}; fi
+    cat <<'EE_CASS_VIEW_HEAD'
+{{
+  "path": {session_path_json},
+EE_CASS_VIEW_HEAD
+    printf '  "target_line": %s,\n  "context": %s,\n  "lines": [\n' "$3" "$5"
+    sed -n "$first,$last"p "$0.view-lines.jsonl" | sed '$!s/$/,/'
+    printf '  ],\n  "total_lines": %s\n}}\n' {view_line_count}
+;;
+  *) printf 'unexpected cass command: %s\n' "$1" >&2; exit 2;;
+esac
+"#
         );
         fs::write(path, script).map_err(|error| error.to_string())?;
         let mut permissions = fs::metadata(path)
@@ -7035,6 +7200,176 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn workspace_admission_matches_cass_ancestry_and_normalizes_aliases() -> TestResult {
+        let root = unique_test_dir("workspace-admission")?;
+        let workspace = root.join("workspace");
+        let child = workspace.join("child");
+        let outside = root.join("unrelated");
+        fs::create_dir_all(&child).map_err(|error| error.to_string())?;
+        fs::create_dir_all(outside.join("deep")).map_err(|error| error.to_string())?;
+        let alias = root.join("workspace-alias");
+        std::os::unix::fs::symlink(&workspace, &alias).map_err(|error| error.to_string())?;
+        let escape = workspace.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape).map_err(|error| error.to_string())?;
+        let deep_escape = workspace.join("deep-escape");
+        std::os::unix::fs::symlink(outside.join("deep"), &deep_escape)
+            .map_err(|error| error.to_string())?;
+        let dangling = workspace.join("dangling");
+        std::os::unix::fs::symlink(outside.join("missing-target"), &dangling)
+            .map_err(|error| error.to_string())?;
+        let bounded = crate::util::fs_boundary()
+            .map_err(|error| error.to_string())?
+            .is_some();
+        for observed in [
+            workspace.clone(),
+            workspace.join("."),
+            child,
+            workspace.join("not-created-child"),
+            root.clone(),
+            alias.clone(),
+            alias.join("child"),
+            alias.join("not-created-child"),
+            alias.join("not-created/../not-created-child"),
+            workspace.join("not-created/../child"),
+        ] {
+            let mut session = CassSessionInfo::new("/tmp/session.jsonl");
+            session.workspace_dir = Some(observed.to_string_lossy().into_owned());
+            let admission = validate_session_workspaces(&[session], &workspace);
+            if bounded
+                && observed
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+            {
+                ensure(
+                    admission.is_err(),
+                    "configured filesystem boundary must still refuse parent components",
+                )?;
+            } else {
+                admission.map_err(|error| error.to_string())?;
+            }
+        }
+        validate_session_workspaces(&[CassSessionInfo::new("/tmp/legacy.jsonl")], &workspace)
+            .map_err(|error| error.to_string())?;
+        for observed in [
+            outside,
+            root.join("workspace-other"),
+            workspace.join("..").join("absent-unrelated"),
+            workspace.join("child/../../absent-unrelated"),
+            escape.clone(),
+            escape.join("not-created-child"),
+            escape.join("not-created/../not-created-child"),
+            workspace.join("not-created/../escape/not-created-child"),
+            deep_escape.join("../not-created-child"),
+            dangling.clone(),
+            dangling.join("not-created-child"),
+            PathBuf::from("relative-workspace"),
+        ] {
+            let mut session = CassSessionInfo::new("/tmp/session.jsonl");
+            session.workspace_dir = Some(observed.to_string_lossy().into_owned());
+            ensure(
+                validate_session_workspaces(&[session], &workspace).is_err(),
+                format!("unrelated or ambiguous workspace must be refused: {observed:?}"),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_refuses_mixed_workspace_batches_before_any_capture_or_store() -> TestResult {
+        let root = unique_test_dir("mixed-workspace-import")?;
+        let workspace = root.join("workspace");
+        let binary_dir = root.join("bin");
+        fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+        fs::create_dir_all(&binary_dir).map_err(|error| error.to_string())?;
+        let binary = binary_dir.join("cass");
+        let capture_marker = root.join("capture-attempted");
+        let database = root.join("selected.db");
+        let outside = root.join("foreign-secret-repository");
+        fs::create_dir_all(&outside).map_err(|error| error.to_string())?;
+        let escape = workspace.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape).map_err(|error| error.to_string())?;
+        let write_discovery = |discovery: &JsonValue| -> TestResult {
+            let script = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  sessions) cat <<'EE_CASS_SCOPE'\n{discovery}\nEE_CASS_SCOPE\n;;\n  *) printf 'unexpected capture' > {}; exit 2;;\nesac\n",
+                shell_quote_command_arg(&capture_marker.to_string_lossy()),
+            );
+            fs::write(&binary, script).map_err(|error| error.to_string())?;
+            let mut permissions = fs::metadata(&binary)
+                .map_err(|error| error.to_string())?
+                .permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&binary, permissions).map_err(|error| error.to_string())
+        };
+        let client = CassClient::with_binary(binary.clone()).with_timeout(Duration::from_secs(5));
+        let mut options = CassImportOptions::new(&workspace);
+        options.database_path = Some(database.clone());
+        options.limit = 2;
+        options.include_spans = true;
+        for unrelated in [
+            outside,
+            root.join("workspace-foreign-secret-repository"),
+            workspace.join("../foreign-secret-repository"),
+            escape.join("not-created-child"),
+            workspace.join("not-created/../escape/not-created-child"),
+        ] {
+            for discovery in [
+                json!({"sessions": [
+                    {"path": root.join("source-a.jsonl"), "workspace": workspace},
+                    {"path": root.join("source-b.jsonl"), "workspace": unrelated}
+                ]}),
+                json!({"hits": [
+                    {"source_path": root.join("source-a.jsonl"), "workspace": workspace},
+                    {"source_path": root.join("source-b.jsonl"), "workspace": unrelated}
+                ]}),
+            ] {
+                write_discovery(&discovery)?;
+                for dry_run in [false, true] {
+                    options.dry_run = dry_run;
+                    let error = import_cass_sessions(&client, &options)
+                        .err()
+                        .ok_or_else(|| "mixed workspace batch must be refused".to_owned())?;
+                    ensure(
+                        matches!(
+                            &error,
+                            CassImportError::InvalidJson { source: "sessions", message }
+                                if message.contains("workspace")
+                        ),
+                        "workspace selection must fail at its admission boundary",
+                    )?;
+                    ensure(
+                        !error.to_string().contains("foreign-secret-repository"),
+                        "scope diagnostic must not reveal unrelated source paths",
+                    )?;
+                    ensure(!capture_marker.exists(), "no transcript may be captured")?;
+                    ensure(!database.exists(), "no explicit store may be created")?;
+                    ensure(
+                        !workspace.join(".ee").exists(),
+                        "no store or ledger sidecar may be created",
+                    )?;
+                }
+            }
+        }
+        write_discovery(&json!({"sessions": [
+            {"path": root.join("source-a.jsonl"), "workspace": workspace}
+        ]}))?;
+        options.dry_run = true;
+        let admitted =
+            import_cass_sessions(&client, &options).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &admitted.sessions_discovered,
+            &1,
+            "selected workspace remains usable",
+        )?;
+        ensure(
+            !capture_marker.exists(),
+            "admitted preview stays capture-free",
+        )?;
+        ensure(!database.exists(), "admitted preview stays read-only")
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn import_refuses_oversized_selection_before_store_creation() -> TestResult {
         let root = unique_test_dir("selection-limit")?;
         let workspace = root.join("workspace");
@@ -7102,6 +7437,111 @@ mod tests {
         ensure(
             !workspace.join(".ee").exists(),
             "preview must stay read-only",
+        )
+    }
+
+    #[test]
+    fn sessions_workspace_metadata_validates_both_discovery_shapes() -> TestResult {
+        for workspace in [
+            json!(17),
+            json!(true),
+            json!([]),
+            json!({}),
+            json!(""),
+            json!("   "),
+            json!("/tmp/project\n"),
+            json!("/tmp/project\0child"),
+        ] {
+            for discovery in [
+                json!({"sessions": [{
+                    "path": "/tmp/cass-scope.jsonl", "workspace": workspace
+                }]}),
+                json!({"hits": [{
+                    "source_path": "/tmp/cass-scope.jsonl", "workspace": workspace
+                }]}),
+            ] {
+                let error = parse_sessions_json(discovery.to_string().as_bytes())
+                    .err()
+                    .ok_or_else(|| {
+                        "malformed workspace must not become missing metadata".to_owned()
+                    })?;
+                ensure(
+                    error.to_string().contains("session workspace must be"),
+                    "malformed workspace must have a bounded contract diagnostic",
+                )?;
+            }
+        }
+        for discovery in [
+            json!({"sessions": [{"path": "/tmp/cass-scope.jsonl"}]}),
+            json!({"sessions": [{"path": "/tmp/cass-scope.jsonl", "workspace": null}]}),
+            json!({"hits": [{"source_path": "/tmp/cass-scope.jsonl"}]}),
+            json!({"hits": [{"source_path": "/tmp/cass-scope.jsonl", "workspace": null}]}),
+        ] {
+            let parsed = parse_sessions_json(discovery.to_string().as_bytes())
+                .map_err(|error| error.to_string())?;
+            ensure_equal(&parsed.len(), &1, "legacy session remains discoverable")?;
+            ensure(
+                parsed[0].workspace_dir.is_none(),
+                "missing workspace must remain unobserved",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_hit_workspace_conflicts_cannot_be_hidden_by_deduplication() -> TestResult {
+        let root = unique_test_dir("legacy-workspace-conflicts")?;
+        let selected = root.join("selected-project");
+        let unrelated = root.join("unrelated-project");
+        fs::create_dir_all(&selected).map_err(|error| error.to_string())?;
+        fs::create_dir_all(&unrelated).map_err(|error| error.to_string())?;
+        for workspaces in [[&selected, &unrelated], [&unrelated, &selected]] {
+            let discovery = json!({"hits": [
+                {"source_path": "/tmp/same-session.jsonl", "workspace": workspaces[0]},
+                {"source_path": "/tmp/same-session.jsonl", "workspace": workspaces[1]}
+            ]});
+            let error = parse_sessions_json(discovery.to_string().as_bytes())
+                .err()
+                .ok_or_else(|| "conflicting workspace observations must be refused".to_owned())?;
+            ensure(
+                error.to_string().contains("conflicting workspaces"),
+                "duplicate session conflict must be explicit",
+            )?;
+            ensure(
+                !error.to_string().contains("unrelated-project"),
+                "scope failure must not disclose another repository path",
+            )?;
+        }
+        let discovery = json!({"hits": [
+            {"source_path": "/tmp/same-session.jsonl", "workspace": null},
+            {"source_path": "/tmp/same-session.jsonl", "workspace": selected},
+            {"source_path": "/tmp/same-session.jsonl", "workspace": selected.join(".")}
+        ]});
+        let parsed = parse_sessions_json(discovery.to_string().as_bytes())
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &parsed.len(),
+            &1,
+            "equivalent observations still deduplicate",
+        )?;
+        ensure_equal(
+            &parsed[0].workspace_dir.as_deref(),
+            &selected.to_str(),
+            "first actual workspace observation remains intact",
+        )?;
+        let alias = root.join("selected-alias");
+        std::os::unix::fs::symlink(&selected, &alias).map_err(|error| error.to_string())?;
+        let discovery = json!({"hits": [
+            {"source_path": "/tmp/same-session.jsonl", "workspace": selected.join("missing-child")},
+            {"source_path": "/tmp/same-session.jsonl", "workspace": alias.join("missing-child")}
+        ]});
+        let parsed = parse_sessions_json(discovery.to_string().as_bytes())
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &parsed.len(),
+            &1,
+            "historical missing children through aliases still deduplicate",
         )
     }
 

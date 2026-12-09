@@ -50,7 +50,10 @@ fn ask_withholds_historical_card_without_hiding_the_original_admitted_conversati
 
 #[test]
 fn ask_keeps_current_card_text_citation_revision_and_neutral_evidence_trust() -> TestResult {
-    let fixture = Fixture::new(true)?;
+    // Ask quotes only public evidence bodies. A structured Go card carries an
+    // opaque fingerprint atom that the public replay guard refuses by design,
+    // so the answer-admission fixture is the plain compiler card.
+    let fixture = Fixture::new_public(true)?;
     let card = fixture.current_card()?;
     let before = fixture
         .db
@@ -113,7 +116,7 @@ fn ask_does_not_require_failure_proof_for_ordinary_imported_turns() -> TestResul
 
 #[test]
 fn answer_card_checks_use_caller_snapshot_without_committing_its_mutations() -> TestResult {
-    let fixture = Fixture::new(true)?;
+    let fixture = Fixture::new_public(true)?;
     let card = fixture.current_card()?;
     let transaction: crate::db::Result<()> = fixture.db.with_transaction(|| {
         fixture.db.execute_raw(&format!(
@@ -221,8 +224,11 @@ fn storage_failure_cannot_leave_partially_appended_answer_candidates() -> TestRe
 fn harmful_incident_guidance_is_not_an_answer_candidate_even_after_helpful_reconfirmation()
 -> TestResult {
     use crate::core::incident_card::proof::tests::record_card_feedback;
+    // A plain rustc line is imported with rustc's native code, even when the
+    // shell invocation that emitted it was cargo check.
+    let diagnostic = crate::core::error_recall::from_rustc(Some("E0308"), "mismatched types");
     for target_is_card in [false, true] {
-        let fixture = Fixture::new(true)?;
+        let fixture = Fixture::new_public(true)?;
         let card = fixture.current_card()?;
         let (before, _) = corpus(&fixture, MemoryScope::Workspace)?;
         assert!(
@@ -235,11 +241,11 @@ fn harmful_incident_guidance_is_not_an_answer_candidate_even_after_helpful_recon
         } else {
             &fixture.repair
         };
-        record_card_feedback(&fixture.db, WS, &fixture.diagnostic, target, true)?;
-        record_card_feedback(&fixture.db, WS, &fixture.diagnostic, target, false)?;
+        record_card_feedback(&fixture.db, WS, &diagnostic, target, true)?;
+        record_card_feedback(&fixture.db, WS, &diagnostic, target, false)?;
         let history = fixture
             .db
-            .list_error_repair_links(WS, &fixture.diagnostic.layered_key().key)?;
+            .list_error_repair_links(WS, &diagnostic.layered_key().key)?;
         for scope in [MemoryScope::Workspace, MemoryScope::Swarm] {
             let (candidates, sources) = corpus(&fixture, scope)?;
             assert!(
@@ -268,7 +274,7 @@ fn harmful_incident_guidance_is_not_an_answer_candidate_even_after_helpful_recon
         assert_eq!(
             fixture
                 .db
-                .list_error_repair_links(WS, &fixture.diagnostic.layered_key().key)?,
+                .list_error_repair_links(WS, &diagnostic.layered_key().key)?,
             history
         );
     }
@@ -277,7 +283,7 @@ fn harmful_incident_guidance_is_not_an_answer_candidate_even_after_helpful_recon
 
 #[test]
 fn answer_feedback_failure_never_leaves_partial_card_text_or_native_citations() -> TestResult {
-    let fixture = Fixture::new(true)?;
+    let fixture = Fixture::new_public(true)?;
     fixture.current_card()?;
     fixture
         .db

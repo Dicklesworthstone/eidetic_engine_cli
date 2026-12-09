@@ -375,12 +375,10 @@ fn publish_case(two_tiers: bool, fail_commit: bool) -> TestResult {
         if let Some(expected) = &quality_rows {
             assert_eq!(&tier_rows(&live, true)?, expected);
         }
-        let builder = index::IndexBuilder::new(&reference).with_embedder_stack(stack);
-        #[cfg(feature = "lexical-bm25")]
-        let builder = builder.with_tantivy_lexical();
-        builder
-            .add_documents(current.clone())
-            .build(&cx)
+        // The rebuild oracle takes ee's own build path: a bare frankensearch
+        // IndexBuilder drops a quality tier unless both embedders report
+        // is_semantic(), which hash fixtures do not.
+        index::build_index(&cx, &reference, stack, current.clone())
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(tier_rows(&reference, false)?, fast_rows);

@@ -949,8 +949,6 @@ fn import_jsonl_text_with_policy(
         });
     }
     let workspace_path = normalize_path(&options.workspace_path);
-    let import_batch_size = crate::core::config_surface::resolve_import_batch_size(&workspace_path)
-        .map_err(JsonlImportError::Configuration)?;
     let source_path = normalize_path(&options.source_path);
     let source_id = source_id(&source_path);
 
@@ -1013,6 +1011,12 @@ fn import_jsonl_text_with_policy(
         options.database_path.as_deref(),
     )
     .map_err(JsonlImportError::Configuration)?;
+    // Only the write path batches, so read the batch size here: a dry run, or
+    // an import rejected while validating its source, never reads the
+    // destination's config, and an invalid value still fails before any store
+    // is created.
+    let import_batch_size = crate::core::config_surface::resolve_import_batch_size(&workspace_path)
+        .map_err(JsonlImportError::Configuration)?;
     ensure_database_parent(&database_path)?;
     let connection = DbConnection::open(DatabaseConfig::file(database_path.clone()))?;
     connection.migrate()?;

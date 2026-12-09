@@ -2994,12 +2994,17 @@ async fn run_context_pack_attempt(
         ));
     }
 
+    // Storage overrides come from the merged config, so a failure here is a
+    // configuration error like every other `resolved_*` read in this path, not
+    // a usage error: same `configuration` code, exit code and repair.
     let database_path = crate::core::config_surface::resolve_workspace_database_path(
         &options.workspace_path,
         options.database_path.as_deref(),
     )
     .map_err(|error| {
-        ContextPackError::Pack(format!("Failed to resolve storage.database_path: {error}"))
+        ContextPackError::Search(SearchError::Configuration(format!(
+            "Failed to resolve storage.database_path: {error}"
+        )))
     })?;
     if !database_path.exists() {
         return Err(ContextPackError::WorkspaceStoreMissing(database_path));
@@ -3019,7 +3024,9 @@ async fn run_context_pack_attempt(
         options.index_dir.as_deref(),
     )
     .map_err(|error| {
-        ContextPackError::Pack(format!("Failed to resolve storage.index_dir: {error}"))
+        ContextPackError::Search(SearchError::Configuration(format!(
+            "Failed to resolve storage.index_dir: {error}"
+        )))
     })?;
     let search_options = SearchOptions {
         workspace_path: options.workspace_path.clone(),
@@ -3503,7 +3510,7 @@ async fn run_context_pack_attempt(
                     ContextResponseSeverity::Medium,
                     format!(
                         "Search index could not satisfy the context request; assembled context from {fallback_count} deterministic lexical memory match{}.",
-                        plural_suffix(fallback_count)
+                        plural_es(fallback_count)
                     ),
                     Some("ee index rebuild --workspace .".to_string()),
                 );
@@ -3515,7 +3522,7 @@ async fn run_context_pack_attempt(
                     ContextResponseSeverity::Medium,
                     format!(
                         "Retrieved {fallback_count} tombstoned memory match{} from the source snapshot using lexical scoring.",
-                        plural_suffix(fallback_count)
+                        plural_es(fallback_count)
                     ),
                     None,
                 );
@@ -4455,26 +4462,11 @@ async fn run_context_pack_attempt(
         .iter()
         .filter(|omission| omission.reason == PackOmissionReason::BelowRelevanceFloor)
         .count();
-    let coverage_fill_below_floor_count = draft
-        .omitted
-        .iter()
-        .filter(|omission| {
-            omission.reason == PackOmissionReason::BelowRelevanceFloor
-                && omission.rejected_at == PackRejectionStage::Selection
-        })
-        .count();
-    if options.relevance_floor.is_none() && coverage_fill_below_floor_count > 0 {
-        push_degradation(
-            &mut degraded,
-            "context_filtered_results",
-            ContextResponseSeverity::Low,
-            format!(
-                "{coverage_fill_below_floor_count} memory candidates omitted by default coverage-fill relevance floor {:.4} (below_relevance_floor).",
-                crate::pack::DEFAULT_COVERAGE_FILL_RELEVANCE_FLOOR,
-            ),
-            None,
-        );
-    }
+    push_coverage_fill_relevance_floor_degradation(
+        &draft.omitted,
+        options.relevance_floor,
+        &mut degraded,
+    );
     let candidate_token_costs_min = draft
         .selection_audit
         .steps
@@ -6335,8 +6327,37 @@ fn context_public_source_path_boundary(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '?' | '#' | '"' | '\'' | ')' | ']' | '}' | ',' | ';')
 }
 
-const fn plural_suffix(count: usize) -> &'static str {
+/// Plural suffix for `match`.
+const fn plural_es(count: usize) -> &'static str {
     if count == 1 { "" } else { "es" }
+}
+
+/// Plural suffix for `candidate` and `connection`.
+const fn plural_s(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+fn graph_expanded_candidates_message(expanded: usize) -> String {
+    format!(
+        "{expanded} graph-neighborhood candidate{} added to the context candidate pool.",
+        plural_s(expanded)
+    )
+}
+
+fn scope_strict_excluded_message(scope: MemoryScope, excluded: usize) -> String {
+    format!(
+        "Strict memory scope `{}` found {excluded} relevant candidate{} outside the requested trust lane; returning no scoped results.",
+        scope.as_str(),
+        plural_s(excluded),
+    )
+}
+
+fn scope_excluded_message(scope: MemoryScope, excluded: usize) -> String {
+    format!(
+        "Memory scope `{}` excluded {excluded} candidate{} outside the requested trust lane.",
+        scope.as_str(),
+        plural_s(excluded),
+    )
 }
 
 /// Pagination info returned after applying pagination to candidates.
@@ -9348,7 +9369,9 @@ fn context_pack_l2_feature_flags_hash(
     hash_labeled_bytes(&mut hasher, "pack_score_explanation_policy", b"q20_12.v1");
     // Reassemble older packs under full-body lexical admission and consistent
     // per-source heuristics that preserve lexical evidence for the task's subject.
-    hash_labeled_bytes(&mut hasher, "pack_relevance_floor_policy", b"v4");
+    // v5: default coverage fill records its below-floor omissions at selection
+    // and reports them. Older packs recorded them at the candidate filter.
+    hash_labeled_bytes(&mut hasher, "pack_relevance_floor_policy", b"v5");
     // Older selectors and consensus projections erased non-ASCII words.
     // Reassemble cached packs with the Unicode-aware similarity projection.
     hash_labeled_bytes(
@@ -13070,7 +13093,7 @@ fn push_context_read_pool_degradations(
             format!(
                 "Read pool acquire timeout opened {} ad-hoc read connection{} for this request.",
                 request_ad_hoc_bypass_count,
-                plural_suffix(request_ad_hoc_bypass_count as usize)
+                plural_s(request_ad_hoc_bypass_count as usize)
             ),
             Some("increase storage.read_pool.size".to_string()),
         );
@@ -14361,11 +14384,7 @@ fn apply_graph_hints(
             degraded,
             "context_graph_expanded_candidates",
             ContextResponseSeverity::Low,
-            format!(
-                "{} graph-neighborhood candidate{} added to the context candidate pool.",
-                metrics.expanded_candidates,
-                plural_suffix(metrics.expanded_candidates)
-            ),
+            graph_expanded_candidates_message(metrics.expanded_candidates),
             None,
         );
     }
@@ -15076,11 +15095,7 @@ fn filter_candidates_by_memory_scope(
             degraded,
             "scope_strict_excluded_evidence",
             ContextResponseSeverity::Medium,
-            format!(
-                "Strict memory scope `{}` found {excluded} relevant candidate{} outside the requested trust lane; returning no scoped results.",
-                scope_context.scope.as_str(),
-                plural_suffix(excluded),
-            ),
+            scope_strict_excluded_message(scope_context.scope, excluded),
             Some("Retry without --strict-scope or use --memory-scope swarm.".to_string()),
         );
         scoped.clear();
@@ -15090,11 +15105,7 @@ fn filter_candidates_by_memory_scope(
             degraded,
             "scope_excluded_evidence",
             ContextResponseSeverity::Low,
-            format!(
-                "Memory scope `{}` excluded {excluded} candidate{} outside the requested trust lane.",
-                scope_context.scope.as_str(),
-                plural_suffix(excluded),
-            ),
+            scope_excluded_message(scope_context.scope, excluded),
             Some(
                 "Use --memory-scope swarm to inspect all candidate evidence, or pass --strict-scope to fail closed."
                     .to_string(),
@@ -19130,6 +19141,40 @@ fn push_degradation(
     }
 }
 
+/// Report the below-floor omissions made by default coverage fill.
+///
+/// Coverage fill records them at selection. The query-relative elbow and a
+/// caller floor reject at the candidate filter and report their own cutoffs,
+/// so they are not counted here.
+fn push_coverage_fill_relevance_floor_degradation(
+    omitted: &[PackOmission],
+    relevance_floor: Option<f32>,
+    degraded: &mut Vec<ContextResponseDegradation>,
+) {
+    if relevance_floor.is_some() {
+        return;
+    }
+    let count = omitted
+        .iter()
+        .filter(|omission| {
+            omission.reason == PackOmissionReason::BelowRelevanceFloor
+                && omission.rejected_at == PackRejectionStage::Selection
+        })
+        .count();
+    if count > 0 {
+        push_degradation(
+            degraded,
+            "context_filtered_results",
+            ContextResponseSeverity::Low,
+            format!(
+                "{count} memory candidates omitted by default coverage-fill relevance floor {:.4} (below_relevance_floor).",
+                crate::pack::DEFAULT_COVERAGE_FILL_RELEVANCE_FLOOR,
+            ),
+            None,
+        );
+    }
+}
+
 fn apply_context_pack_contradiction_guard(connection: &DbConnection, draft: &mut PackDraft) {
     if draft.items.len() < 2 {
         return;
@@ -19304,6 +19349,68 @@ mod relevance_floor_tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn coverage_fill_floor_degradation_counts_coverage_fill_and_not_the_elbow() {
+        // Default coverage fill drops the duplicate below the 0.05 floor. The
+        // elbow rejects before assembly and reports its own cutoff, so only
+        // the coverage-fill omission is counted here.
+        let mut memories = candidate_set(&[1.0, 0.04, 0.03]).memories;
+        memories[1].content = memories[0].content.clone();
+        let elbow_tail = memories.pop().expect("third fixture memory");
+        let budget = TokenBudget::new(100).expect("fixture budget");
+        let mut draft = crate::pack::assemble_draft_with_profile_and_options(
+            ContextPackProfile::Balanced,
+            "release",
+            budget,
+            memories,
+            crate::pack::PackAssemblyOptions::default(),
+        )
+        .expect("assembled draft");
+        // The elbow builds its omissions with its fitted cutoff as the floor.
+        let elbow = crate::pack::PackAssemblyOptions {
+            relevance_floor: Some(0.85),
+            ..crate::pack::PackAssemblyOptions::default()
+        };
+        draft
+            .omitted
+            .extend(elbow.relevance_floor_omission(&elbow_tail));
+        assert_eq!(
+            draft
+                .omitted
+                .iter()
+                .map(|omission| (omission.memory_id, omission.reason))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    MemoryId::from_uuid(uuid::Uuid::from_u128(2)),
+                    PackOmissionReason::BelowRelevanceFloor,
+                ),
+                (
+                    elbow_tail.memory_id,
+                    PackOmissionReason::BelowRelevanceFloor
+                ),
+            ],
+        );
+
+        let mut degraded = Vec::new();
+        push_coverage_fill_relevance_floor_degradation(&draft.omitted, None, &mut degraded);
+        assert_eq!(degraded.len(), 1);
+        assert_eq!(degraded[0].code, "context_filtered_results");
+        assert_eq!(
+            degraded[0].message,
+            "1 memory candidates omitted by default coverage-fill relevance floor 0.0500 (below_relevance_floor).",
+        );
+
+        // A caller floor replaces the default one, so there is nothing to report.
+        let mut with_caller_floor = Vec::new();
+        push_coverage_fill_relevance_floor_degradation(
+            &draft.omitted,
+            Some(0.0),
+            &mut with_caller_floor,
+        );
+        assert!(with_caller_floor.is_empty());
     }
 
     fn candidate_set(scores: &[f32]) -> CandidateSet {

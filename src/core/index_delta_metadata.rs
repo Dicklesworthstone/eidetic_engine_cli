@@ -1050,6 +1050,11 @@ mod tests {
             );
             let mut original = documents(2048);
             for (position, document) in original.iter_mut().enumerate() {
+                // The vector index refuses an all-zero embedding. Under the
+                // 256-bucket hash embedder the two tokens of `lesson 842` and
+                // `lesson 1461` share a bucket with opposite signs and cancel;
+                // an odd token count can never cancel to zero.
+                document.content.push_str(" entry");
                 document
                     .metadata
                     .insert("origin".to_owned(), format!("source-{position}"));

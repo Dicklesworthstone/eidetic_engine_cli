@@ -829,6 +829,7 @@ pub(crate) fn sweep_memory_freshness(
                 if !has_active_revalidate {
                     planned_revalidate_candidates += 1;
                     if memory_changed {
+                        checkpoint()?;
                         let worst_state = memory_transitions
                             .iter()
                             .map(|(state, _)| *state)
@@ -5425,7 +5426,7 @@ mod tests {
         path: &str,
         captured_commit: Option<&str>,
     ) -> Result<StoredMemory, String> {
-        let memory_id = crate::models::public_memory_id(memory_id);
+        let memory_id = crate::testing::parseable_mem(memory_id);
         let mut input = recent_pack_test_memory_input(
             workspace_id,
             "Durable guidance whose body contains no code locator.",
@@ -5551,7 +5552,7 @@ mod tests {
         }
 
         fn attach_explicit(&self, seed: &str, paths: &[&str]) -> Result<String, String> {
-            let memory_id = crate::testing::mem(seed);
+            let memory_id = crate::testing::parseable_mem(seed);
             let db = DbConnection::open_file(&self.database).map_err(|error| error.to_string())?;
             db.insert_memory(
                 &memory_id,
@@ -5762,9 +5763,11 @@ mod tests {
         writer.execute_raw(
             "CREATE TRIGGER fixture_change_review AFTER INSERT ON audit_log WHEN NEW.action = 'memory.anchors.revalidate' BEGIN UPDATE memory_code_anchor_sources SET provenance = 'memory.anchors' WHERE memory_id = NEW.target_id; END"
         ).map_err(|e| e.to_string())?;
+        writer.close().map_err(|e| e.to_string())?;
         let before_failed_review = snapshot()?;
         assert!(review(&head, one, false).is_err());
         assert_eq!(snapshot()?, before_failed_review);
+        let writer = DbConnection::open_file(&f.database).map_err(|e| e.to_string())?;
         writer
             .execute_raw("DROP TRIGGER fixture_change_review")
             .map_err(|e| e.to_string())?;

@@ -370,15 +370,33 @@ mod tests {
         let source = session(&db, &target, 1);
         let id = transcript(&db, &target, &source, 1);
         let expected = capture(&db, &target);
-        for mutation in [
-            format!("UPDATE evidence_spans SET workspace_id = '{foreign}' WHERE id = '{id}'"),
-            format!(
-                "UPDATE evidence_spans SET cass_span_id = 'PRIVATE_REPLACEMENT_LOCATOR' WHERE id = '{id}'"
+        for (trigger, mutation) in [
+            // The schema refuses a cross-workspace rebinding outright, so stage
+            // it as out-of-band tampering, which this fence exists to catch.
+            (
+                Some("trg_evidence_spans_workspace_integrity_update"),
+                format!("UPDATE evidence_spans SET workspace_id = '{foreign}' WHERE id = '{id}'"),
             ),
-            format!("UPDATE sessions SET source_path = '/PRIVATE_HOST_PATH' WHERE id = '{source}'"),
+            (
+                None,
+                format!(
+                    "UPDATE evidence_spans SET cass_span_id = 'PRIVATE_REPLACEMENT_LOCATOR' WHERE id = '{id}'"
+                ),
+            ),
+            (
+                None,
+                format!(
+                    "UPDATE sessions SET source_path = '/PRIVATE_HOST_PATH' WHERE id = '{source}'"
+                ),
+            ),
         ] {
             db.execute_raw("BEGIN IMMEDIATE").unwrap();
-            db.execute_raw(&mutation).unwrap();
+            match trigger {
+                Some(trigger) => {
+                    crate::testing::execute_past_trigger(&db, trigger, &mutation).unwrap();
+                }
+                None => db.execute_raw(&mutation).unwrap(),
+            }
             let error = expected.verify_connection(&db).unwrap_err();
             assert!(error.message().contains("content differs"));
             assert!(!error.message().contains("PRIVATE"));

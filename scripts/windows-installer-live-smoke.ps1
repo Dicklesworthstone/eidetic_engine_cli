@@ -30,7 +30,7 @@ New-Item -ItemType Directory -Force -Path $ArtifactRoot | Out-Null
 New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
 
 $originalProcessEnv = @{}
-foreach ($name in @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE", "PATH", "CARGO_HOME", "RUSTUP_HOME", "NO_COLOR", "EE_INSTALL_SEMANTIC_SMOKE")) {
+foreach ($name in @("APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "USERPROFILE", "PATH", "CARGO_HOME", "RUSTUP_HOME", "NO_COLOR", "EE_INSTALL_SEMANTIC_SMOKE", "EE_SKIP_VERIFY", "EE_REQUIRE_PROVENANCE", "EE_INSTALL_REQUIRE_KEYLESS")) {
     $originalProcessEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
 }
 
@@ -152,6 +152,9 @@ try {
     $env:CARGO_HOME = Join-Path $ArtifactRoot "cargo-home-disabled"
     $env:RUSTUP_HOME = Join-Path $ArtifactRoot "rustup-home-disabled"
     $env:NO_COLOR = "1"
+    $env:EE_SKIP_VERIFY = $null
+    $env:EE_REQUIRE_PROVENANCE = $null
+    $env:EE_INSTALL_REQUIRE_KEYLESS = $null
     Remove-RustFromProcessPath
 
     Write-LiveSmokeEvent -Phase "preflight" -Result "pass" -Details @{
@@ -165,6 +168,19 @@ try {
         Fail-Smoke -Phase "resolve_release" -Diagnosis "failed to resolve latest release: $($_.Exception.Message)"
     }
     Write-LiveSmokeEvent -Phase "resolve_release" -Result "pass"
+
+    if ($Version -eq "latest" -and $ResolvedTag -ceq "v0.13.0") {
+        Fail-Smoke -Phase "release_trust_policy" -Diagnosis "Historical Sigstore verification requires an explicit -Version v0.13.0; latest resolution cannot select that root."
+    }
+    $verifierName = if ($ResolvedTag -ceq "v0.13.0") { "cosign" } else { "minisign" }
+    if (-not (Get-Command $verifierName -ErrorAction SilentlyContinue)) {
+        Fail-Smoke -Phase "release_trust_policy" -Diagnosis "$verifierName must be installed before the live smoke. The smoke never opts out of signature verification."
+    }
+    Write-LiveSmokeEvent -Phase "release_trust_policy" -Result "pass" -Details @{
+        verifier = $verifierName
+        allow_unverified = $false
+        release_root = if ($ResolvedTag -ceq "v0.13.0") { "historical_actions_v0130" } else { "minisign_epoch2" }
+    }
 
     $InstallerUrl = "https://github.com/$Repo/releases/download/$ResolvedTag/install.ps1"
     $installerPath = Join-Path $ArtifactRoot "install.ps1"
@@ -207,6 +223,21 @@ try {
         Fail-Smoke -Phase "invoke_installer" -Diagnosis "release installer exited $installerExitCode; tail: $tail" -Details @{
             exit_code = $installerExitCode
         }
+    }
+    $signatureMarker = if ($ResolvedTag -ceq "v0.13.0") {
+        "Historical Sigstore signature verified: v0.13.0"
+    } else {
+        "Minisign signature verified (epoch2): ee-x86_64-pc-windows-msvc.tar.xz"
+    }
+    $installerText = $installerOutput -join "`n"
+    if ($installerText.IndexOf($signatureMarker, [System.StringComparison]::Ordinal) -lt 0 -or
+        $installerText -match 'skips release signature verification|skipping Sigstore signature verification') {
+        Fail-Smoke -Phase "release_signature" -Diagnosis "Published installer did not report successful verification under the selected release root. Older warning-only installers cannot satisfy this smoke."
+    }
+    Write-LiveSmokeEvent -Phase "release_signature" -Result "pass" -Details @{
+        verifier = $verifierName
+        signature_verification_reported = $true
+        allow_unverified = $false
     }
     Write-LiveSmokeEvent -Phase "invoke_installer" -Result "pass" -Details @{
         exit_code = $installerExitCode

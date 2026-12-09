@@ -20,9 +20,8 @@
 #     untouched (the next `--since last` still resolves the old
 #     baseline).
 #
-# Delta-asserting runs use --read-only so they never advance the
-# baseline mid-scenario. Every step logs ee.test_event.v1 events; the
-# harness owns the exit code.
+# Read-only comparisons preserve the baseline. The final writable comparison
+# must return the same prior and advance the baseline for the next invocation.
 #
 # NOTE: no `set -e` — assert_* accumulate and harness_summary decides.
 set -uo pipefail
@@ -45,6 +44,7 @@ now_ms() { python3 -c 'import time; print(int(time.time()*1000))'; }
 QUERY="release workflow clippy gates"
 
 with_temp_workspace WS
+export EE_DATABASE_PATH="$WS/.ee/pack-delta.db"
 
 step "init + seed a small corpus"
 init_out="$(ee_json --workspace "$WS" init --json)"
@@ -72,7 +72,7 @@ added_out="$(ee_json --workspace "$WS" remember \
     "Pack delta added row: clippy gate waivers now require a signed release ticket." \
     --level semantic --kind fact --tags delta,e2e --json)"
 assert_jq "$added_out" '.success == true' "added memory remembered"
-expire_id="$(ee_json --workspace "$WS" memory list --limit 1 --json | jq -r '.data.memories[0].id // empty')"
+expire_id="$(printf '%s' "$pack1" | jq -r '[.data.pack.items[]?.memoryId | select(. != null)][0] // empty')"
 assert_eq "$([ -n "$expire_id" ] && echo present || echo missing)" "present" \
     "found a seeded memory id to expire"
 expire_out="$(ee_json --workspace "$WS" memory expire "$expire_id" --json)"
@@ -138,6 +138,17 @@ assert_eq "$after_prior" "$pack1_hash" \
     "baseline still resolves to pack 1 after a --no-baseline-write pack"
 log_event "pack_delta_no_write" step no_baseline_write cmd "pack --no-baseline-write" exit 0 ms 0 \
     assertion "ledger untouched" prior "${after_prior:0:18}"
+
+step "a writable delta compares against the old baseline and advances it"
+written="$(EE_AGENT_NAME=AgentOne ee_json --workspace "$WS" pack "$QUERY" --max-tokens 2000 --since last --json)"
+assert_json "$written" '.data.priorPackHash' "$pack1_hash" "writable delta uses the previous baseline"
+assert_jq "$written" '.data.newPackHash != .data.priorPackHash and (.data.items.added | length) >= 1' \
+    "writable delta includes the changed corpus"
+new_hash="$(printf '%s' "$written" | jq -r '.data.newPackHash // empty')"
+next="$(EE_AGENT_NAME=AgentOne ee_json --workspace "$WS" pack "$QUERY" --max-tokens 2000 --since last --read-only --json)"
+assert_json "$next" '.data.priorPackHash' "$new_hash" "next comparison uses the newly persisted baseline"
+assert_eq "$([ -f "$EE_DATABASE_PATH" ] && [ ! -e "$WS/.ee/ee.db" ] && echo yes || echo no)" yes \
+    "pack history stays in the configured database"
 
 end_temp_workspace
 harness_summary

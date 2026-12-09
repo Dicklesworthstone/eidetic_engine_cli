@@ -682,32 +682,72 @@ fn installer_targets_match_release_matrix() -> TestResult {
         .as_object()
         .ok_or_else(|| "audit: `installer_assets` is not a JSON object".to_string())?;
 
-    for required in [
+    let mut required_fields = vec![
         "unix_installer_supports_musl_asset",
         "installer_examples_use_release_assets",
         "unix_installer_normalizes_version_tag",
-        "unix_installer_fails_on_bad_sigstore",
-        "unix_installer_requires_sigstore_bundle_with_cosign",
-        "unix_installer_warns_on_missing_sigstore_by_default",
         "unix_installer_requires_sha256_tool",
-        "unix_installer_binds_sigstore_identity",
         "windows_installer_supports_x64_asset",
         "windows_installer_rejects_unbuilt_i686",
         "windows_installer_rejects_unbuilt_arm64",
         "windows_installer_normalizes_version_tag",
-        "windows_installer_requires_sha256_by_default",
-        "windows_installer_noverify_skips_verification",
-        "windows_installer_fails_on_bad_sigstore",
-        "windows_installer_requires_sigstore_bundle_with_cosign",
-        "windows_installer_warns_on_missing_sigstore_by_default",
         "windows_installer_supports_required_provenance",
         "windows_installer_honors_required_provenance_env",
-        "windows_installer_binds_sigstore_identity",
         "homebrew_formula_tests_doctor_json",
         "homebrew_formula_fetches_sha_strictly",
         "homebrew_formula_normalizes_version_tag",
         "installer_targets_match_release_matrix",
-    ] {
+    ];
+    match installer_assets.get("release_trust_policy") {
+        Some(policy) if policy.as_str() == Some("minisign_epoch2_v1") => {
+            ensure(
+                installer_assets.get("probe_kind").and_then(Value::as_str)
+                    == Some("static_source_inventory")
+                    && installer_assets
+                        .get("cryptographic_verification_performed")
+                        .and_then(Value::as_bool)
+                        == Some(false),
+                "audit: installer source inventory must not claim cryptographic verification",
+            )?;
+            required_fields.extend_from_slice(&[
+                "unix_installer_pins_minisign_epoch2",
+                "unix_installer_fails_on_bad_signature",
+                "unix_installer_requires_signature_by_default",
+                "unix_installer_limits_optout_to_missing_verifier",
+                "unix_installer_binds_exact_historical_sigstore",
+                "unix_installer_supports_required_provenance",
+                "windows_installer_pins_minisign_epoch2",
+                "windows_installer_requires_sha256",
+                "windows_installer_rejects_noverify",
+                "windows_installer_fails_on_bad_signature",
+                "windows_installer_requires_signature_by_default",
+                "windows_installer_limits_optout_to_missing_verifier",
+                "windows_installer_binds_exact_historical_sigstore",
+            ]);
+        }
+        None => {
+            // Saved audits describe the policy at their recorded date. Keep
+            // that schema readable without treating it as the current policy.
+            required_fields.extend_from_slice(&[
+                "unix_installer_fails_on_bad_sigstore",
+                "unix_installer_requires_sigstore_bundle_with_cosign",
+                "unix_installer_warns_on_missing_sigstore_by_default",
+                "unix_installer_binds_sigstore_identity",
+                "windows_installer_requires_sha256_by_default",
+                "windows_installer_noverify_skips_verification",
+                "windows_installer_fails_on_bad_sigstore",
+                "windows_installer_requires_sigstore_bundle_with_cosign",
+                "windows_installer_warns_on_missing_sigstore_by_default",
+                "windows_installer_binds_sigstore_identity",
+            ]);
+        }
+        Some(policy) => {
+            return Err(format!(
+                "audit: unknown installer release trust policy `{policy}`"
+            ));
+        }
+    }
+    for required in required_fields {
         let value = installer_assets
             .get(required)
             .ok_or_else(|| format!("audit: installer_assets missing `{required}`"))?;

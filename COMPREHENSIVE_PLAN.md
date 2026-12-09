@@ -2694,7 +2694,11 @@ First-slice cut lines:
 - Optional MCP adapter design doc + skeleton implementation.
 - Performance benchmarks in CI.
 - Cross-platform release builds (Linux x86/aarch64, macOS Intel/Silicon, Windows) modeled after `dcg`'s `dist.yml`.
-- Sigstore signing + checksums.
+- DSR release signing with the pinned minisign epoch2 Ed25519 key + checksums;
+  both installers refuse missing verification by default. The explicit
+  `--allow-unverified` / `-AllowUnverified` opt-out retains checksum checks.
+  Signed build provenance remains a separate requirement for strict mode;
+  see `docs/security/release-signing.md` for the artifact and rotation contract.
 
 **Exit:** new repo init in <1 min; agent instructions can call `ee context`; common failures have clear `doctor` output; binary installable + updatable.
 

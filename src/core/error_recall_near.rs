@@ -514,10 +514,16 @@ mod tests {
             } else {
                 position.to_string()
             };
-            connection.execute_raw(&format!(
-                "UPDATE error_fingerprints SET rowid = {position} WHERE workspace_id = '{WS}' AND fingerprint_key = '{}'",
-                candidate.fingerprint_key,
-            ))?;
+            // FrankenSQLite cannot move a rowid while the table has UPDATE
+            // triggers; this scan reads rows, not the generation they bump.
+            crate::testing::execute_past_update_triggers(
+                &connection,
+                "error_fingerprints",
+                &format!(
+                    "UPDATE error_fingerprints SET rowid = {position} WHERE workspace_id = '{WS}' AND fingerprint_key = '{}'",
+                    candidate.fingerprint_key,
+                ),
+            )?;
             expected.push(candidate);
         }
         let mut pages = Vec::new();

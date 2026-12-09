@@ -3926,10 +3926,15 @@ fn open_procedure_store_with_workspace_mode(
         return Ok(None);
     }
     let workspace_path = resolve_workspace_path(workspace)?;
-    let database_path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
-        &workspace_path,
-        None,
-    )?;
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path(&workspace_path, None)
+            .map_err(|error| DomainError::Configuration {
+                message: format!("failed to resolve procedure database: {error}"),
+                repair: Some(format!(
+                    "ee config explain storage.database_path --workspace {} --json",
+                    super::shell_quote_repair_arg(&workspace_path.to_string_lossy()),
+                )),
+            })?;
     if !database_path.is_file() {
         return Ok(None);
     }
@@ -4566,6 +4571,193 @@ mod tests {
         assert_eq!(report.total_count, 0);
         assert_eq!(report.filtered_count, 0);
         assert!(report.procedures.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn configured_store_owns_procedure_lifecycle_and_native_verification() -> TestResult {
+        let workspace = procedure_store_workspace()?;
+        let decoy = propose_from_promotion_evidence(&workspace, Vec::new(), Vec::new())?;
+        let (default_connection, workspace_id) = procedure_store_connection(&workspace)?;
+        default_connection
+            .close()
+            .map_err(|error| error.to_string())?;
+        let default_database = workspace.join(".ee/ee.db");
+        let default_before = fs::read(&default_database).map_err(|error| error.to_string())?;
+        let database_path = workspace.join(".ee/authority/procedures.db");
+        fs::create_dir_all(workspace.join(".ee/authority")).map_err(|error| error.to_string())?;
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &CreateWorkspaceInput {
+                    path: workspace.display().to_string(),
+                    name: Some("configured procedure store".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let evidence_id = insert_promotion_claim(&connection, &workspace_id, 1701)?;
+        let run_id = "run_configured_procedure";
+        insert_promotion_run(
+            &connection,
+            run_id,
+            Some(&workspace_id),
+            "completed",
+            2,
+            true,
+        )?;
+        connection.close().map_err(|error| error.to_string())?;
+        fs::write(
+            workspace.join(".ee/config.toml"),
+            "[storage]\ndatabase_path = '.ee/authority/procedures.db'\n",
+        )
+        .map_err(|error| error.to_string())?;
+
+        let options = propose_from_promotion_evidence(
+            &workspace,
+            vec![evidence_id.clone(), run_id.to_owned()],
+            Vec::new(),
+        )?;
+        let before_preview = fs::read(&database_path).map_err(|error| error.to_string())?;
+        let listed = list_procedures(&ProcedureListOptions {
+            workspace: workspace.clone(),
+            limit: 10,
+            ..Default::default()
+        })
+        .map_err(|error| error.message())?;
+        assert_eq!(listed.total_count, 1);
+        assert_eq!(listed.procedures[0].procedure_id, options.procedure_id);
+        assert!(matches!(
+            show_procedure(&ProcedureShowOptions {
+                workspace: workspace.clone(),
+                procedure_id: decoy.procedure_id,
+                ..Default::default()
+            }),
+            Err(DomainError::NotFound { .. })
+        ));
+        for (source_kind, source_id) in [
+            ("claim_evidence", evidence_id.as_str()),
+            ("recorder_run", run_id),
+        ] {
+            let verified = verify_procedure(&ProcedureVerifyOptions {
+                workspace: workspace.clone(),
+                procedure_id: options.procedure_id.clone(),
+                source_kind: Some(source_kind.to_owned()),
+                source_ids: vec![source_id.to_owned()],
+                ..Default::default()
+            })
+            .map_err(|error| error.message())?;
+            assert_eq!(verified.overall_result, "passed", "{source_kind}");
+        }
+        let preview = promote_procedure(&ProcedurePromoteOptions {
+            dry_run: true,
+            ..options.clone()
+        })
+        .map_err(|error| error.message())?;
+        assert_eq!(preview.status, "dry_run");
+        assert_eq!(preview.verification.pass_count, 2);
+        assert_eq!(
+            before_preview,
+            fs::read(&database_path).map_err(|error| error.to_string())?
+        );
+
+        let promoted = promote_procedure(&options).map_err(|error| error.message())?;
+        assert_eq!(promoted.status, "promoted");
+        assert_eq!(promoted.to_status, "validated");
+        assert!(promoted.audit.recorded);
+        let exported = export_procedure(&ProcedureExportOptions {
+            workspace: workspace.clone(),
+            procedure_id: options.procedure_id.clone(),
+            format: "json".to_owned(),
+            ..Default::default()
+        })
+        .map_err(|error| error.message())?;
+        assert!(exported.content.contains(&options.procedure_id));
+        assert!(exported.content.contains("validated"));
+        let retired = retire_procedure(&ProcedureRetireOptions {
+            workspace: workspace.clone(),
+            procedure_id: options.procedure_id.clone(),
+            reason: "replaced by a new verified procedure".to_owned(),
+            actor: None,
+        })
+        .map_err(|error| error.message())?;
+        assert_eq!(retired.status, "retired");
+        let shown = show_procedure(&ProcedureShowOptions {
+            workspace,
+            procedure_id: options.procedure_id.clone(),
+            include_steps: true,
+            include_verification: true,
+        })
+        .map_err(|error| error.message())?;
+        assert_eq!(shown.procedure.status, "retired");
+        assert_eq!(shown.history.len(), 3);
+        let connection =
+            DbConnection::open_file_read_only(&database_path).map_err(|error| error.to_string())?;
+        assert_eq!(
+            connection
+                .list_audit_by_target("procedure", &options.procedure_id, None)
+                .map_err(|error| error.to_string())?
+                .len(),
+            3
+        );
+        connection.close().map_err(|error| error.to_string())?;
+        assert_eq!(
+            default_before,
+            fs::read(&default_database).map_err(|error| error.to_string())?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn procedure_store_resolution_never_falls_back_after_invalid_or_missing_configuration()
+    -> TestResult {
+        let workspace = procedure_store_workspace()?;
+        let decoy = propose_from_promotion_evidence(&workspace, Vec::new(), Vec::new())?;
+        let database_path = workspace.join(".ee/ee.db");
+        let before = fs::read(&database_path).map_err(|error| error.to_string())?;
+        for configured_path in ["", ".ee/missing-procedures.db"] {
+            fs::write(
+                workspace.join(".ee/config.toml"),
+                format!("[storage]\ndatabase_path = '{configured_path}'\n"),
+            )
+            .map_err(|error| error.to_string())?;
+            let listed = list_procedures(&ProcedureListOptions {
+                workspace: workspace.clone(),
+                limit: 10,
+                ..Default::default()
+            });
+            let shown = show_procedure(&ProcedureShowOptions {
+                workspace: workspace.clone(),
+                procedure_id: decoy.procedure_id.clone(),
+                ..Default::default()
+            });
+            let proposed = propose_procedure(&ProcedureProposeOptions {
+                workspace: workspace.clone(),
+                title: "Must never reach the default store".to_owned(),
+                ..Default::default()
+            });
+            if configured_path.is_empty() {
+                assert!(matches!(listed, Err(DomainError::Configuration { .. })));
+                assert!(matches!(shown, Err(DomainError::Configuration { .. })));
+                assert!(matches!(proposed, Err(DomainError::Configuration { .. })));
+            } else {
+                assert!(
+                    listed
+                        .map_err(|error| error.message())?
+                        .procedures
+                        .is_empty()
+                );
+                assert!(matches!(shown, Err(DomainError::NotFound { .. })));
+                assert!(matches!(proposed, Err(DomainError::Storage { .. })));
+                assert!(!workspace.join(configured_path).exists());
+            }
+            assert_eq!(
+                before,
+                fs::read(&database_path).map_err(|error| error.to_string())?
+            );
+        }
         Ok(())
     }
 

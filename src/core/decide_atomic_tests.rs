@@ -1278,16 +1278,22 @@ fn reviewed_merge_preserves_both_histories_and_creates_a_conservative_canonical_
     for unrelated in [&source_a, &report.decision.decision.memory_id] {
         let mut corrupt = receipt.clone();
         corrupt["mergedMemoryId"] = json!(unrelated);
-        fixture
-            .db
-            .execute(
-                "UPDATE audit_log SET details = ?1 WHERE id = ?2",
-                &[
-                    Value::Text(corrupt.to_string()),
-                    Value::Text(report.candidate_audit_id.clone().unwrap()),
-                ],
-            )
-            .unwrap();
+        // Out-of-band corruption of a stored receipt: the append-only guard
+        // refuses it through SQL, so stage it past that guard.
+        crate::testing::execute_past_trigger(
+            &fixture.db,
+            "audit_log_no_update",
+            &format!(
+                "UPDATE audit_log SET details = '{}' WHERE id = '{}'",
+                corrupt.to_string().replace('\'', "''"),
+                report
+                    .candidate_audit_id
+                    .clone()
+                    .unwrap()
+                    .replace('\'', "''"),
+            ),
+        )
+        .unwrap();
         let before_refusal = fixture.state();
         assert_eq!(
             crate::core::conflict_proposal::applied_merge_memory_id(&fixture.db, &applied)

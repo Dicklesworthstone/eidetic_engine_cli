@@ -2447,11 +2447,11 @@ fn learning_database_path(
 ) -> Result<PathBuf, DomainError> {
     crate::core::config_surface::resolve_workspace_database_path(workspace, database_path).map_err(
         |error| DomainError::Configuration {
-            message: format!("Failed to resolve storage.database_path: {error}"),
-            repair: Some(
-                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
-                    .to_owned(),
-            ),
+            message: format!("failed to resolve learning database: {error}"),
+            repair: Some(format!(
+                "ee config explain storage.database_path --workspace {} --json",
+                super::shell_quote_repair_arg(&workspace.to_string_lossy()),
+            )),
         },
     )
 }
@@ -4751,6 +4751,103 @@ mod tests {
         )
     }
 
+    #[test]
+    fn invalid_storage_configuration_refuses_learning_reads_and_writes() -> TestResult {
+        let (workspace, database, _) = seed_learning_workspace("ee-learn-invalid-storage")?;
+        let (mut observe, mut close) = atomic_learning_options(workspace.path(), &database);
+        observe.database_path = None;
+        close.database_path = None;
+        let before = fs::read(&database).map_err(|error| error.to_string())?;
+        let repair_prefix = "ee config explain storage.database_path --workspace ";
+
+        for configuration in ["[storage]\ndatabase_path = ''\n", "[storage\n"] {
+            fs::write(workspace.path().join(".ee/config.toml"), configuration)
+                .map_err(|error| error.to_string())?;
+            for (surface, result) in [
+                (
+                    "gaps",
+                    show_gaps(&LearnGapsOptions {
+                        workspace: workspace.path().to_path_buf(),
+                        ..Default::default()
+                    })
+                    .map(|_| ()),
+                ),
+                (
+                    "learning snapshot",
+                    load_learning_snapshot(workspace.path()).map(|_| ()),
+                ),
+                (
+                    "experiment proposal",
+                    propose_experiments(&LearnExperimentProposeOptions {
+                        workspace: workspace.path().to_path_buf(),
+                        ..Default::default()
+                    })
+                    .map(|_| ()),
+                ),
+                ("observation", observe_experiment(&observe).map(|_| ())),
+                ("closure", close_experiment(&close).map(|_| ())),
+            ] {
+                match result {
+                    Err(DomainError::Configuration { repair, .. }) => {
+                        assert!(
+                            repair.as_deref().is_some_and(|repair| {
+                                repair.starts_with(repair_prefix) && repair.ends_with(" --json")
+                            }),
+                            "{surface}: {repair:?}"
+                        );
+                    }
+                    other => {
+                        return Err(format!(
+                            "{surface}: expected configuration refusal, got {other:?}"
+                        ));
+                    }
+                }
+            }
+            assert_eq!(
+                before,
+                fs::read(&database).map_err(|error| error.to_string())?
+            );
+            assert_eq!(
+                learning_database_path(Some(&database), workspace.path())
+                    .map_err(|error| error.message())?,
+                database,
+                "an explicit database keeps the shared resolver's precedence"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn configured_learning_observation_and_closure_leave_default_store_untouched() -> TestResult {
+        let (workspace, default_database, workspace_id) =
+            seed_learning_workspace("ee-learn-configured-storage")?;
+        let database = workspace.path().join(".ee/learning-authority.db");
+        fs::copy(&default_database, &database).map_err(|error| error.to_string())?;
+        let default_before = fs::read(&default_database).map_err(|error| error.to_string())?;
+        fs::write(
+            workspace.path().join(".ee/config.toml"),
+            "[storage]\ndatabase_path = '.ee/learning-authority.db'\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let (mut observe, mut close) = atomic_learning_options(workspace.path(), &database);
+        observe.database_path = None;
+        close.database_path = None;
+
+        let observed = observe_experiment(&observe).map_err(|error| error.message())?;
+        let closed = close_experiment(&close).map_err(|error| error.message())?;
+        assert_eq!(observed.status, "observed");
+        assert_eq!(closed.status, "closed");
+        let snapshot = load_learning_snapshot(workspace.path()).map_err(|error| error.message())?;
+        assert_eq!(snapshot.workspace_id, workspace_id);
+        assert_eq!(snapshot.learning_observations.len(), 2);
+        assert_eq!(snapshot.feedback_events.len(), 2);
+        assert_eq!(
+            default_before,
+            fs::read(&default_database).map_err(|error| error.to_string())?
+        );
+        Ok(())
+    }
+
     fn seed_learning_feedback_burst(
         db: &DbConnection,
         workspace_id: &str,
@@ -6090,12 +6187,14 @@ mod tests {
         // Backdate only this isolated fixture after exercising the real writer.
         // Explicit memory times can then prove strict ordering without either
         // wall-clock races or a future-created memory being hidden on reads.
-        connection
-            .execute_raw(
-                "UPDATE audit_log SET timestamp = '2020-01-01T00:00:00Z' \
-                 WHERE action = 'search.miss_recorded'",
-            )
-            .map_err(|error| error.to_string())?;
+        // audit_log is append-only, so the backdate goes past that trigger.
+        crate::testing::execute_past_trigger(
+            &connection,
+            "audit_log_no_update",
+            "UPDATE audit_log SET timestamp = '2020-01-01T00:00:00Z' \
+             WHERE action = 'search.miss_recorded'",
+        )
+        .map_err(|error| error.to_string())?;
         let upgraded = show_gaps_with_connection(&options, Some(&connection))
             .map_err(|error| error.to_string())?;
         assert_eq!(upgraded.cluster_count, 1);
@@ -6988,9 +7087,11 @@ mod tests {
                 .map_err(|error| error.to_string())?;
             db.execute_raw("CREATE TRIGGER reject_experiment_observation BEFORE INSERT ON learning_observations BEGIN SELECT RAISE(ABORT, 'mandatory observation rejected'); END")
                 .map_err(|error| error.to_string())?;
+            db.close().map_err(|error| error.to_string())?;
             let error =
                 run().expect_err("a mandatory observation failure must reject the whole write");
             assert!(error.message().contains("mandatory observation rejected"));
+            let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
             assert!(
                 db.list_feedback_events(&workspace_id)
                     .map_err(|error| error.to_string())?
@@ -7008,12 +7109,14 @@ mod tests {
             );
             db.execute_raw("DROP TRIGGER reject_experiment_observation")
                 .map_err(|error| error.to_string())?;
+            db.close().map_err(|error| error.to_string())?;
 
             let recorded = run().map_err(|error| error.message())?;
             assert_eq!(
                 recorded["status"],
                 if closing { "closed" } else { "observed" }
             );
+            let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
             let events = db
                 .list_feedback_events(&workspace_id)
                 .map_err(|error| error.to_string())?;
@@ -7319,8 +7422,12 @@ mod tests {
                 actor: Some("learning-reviewer"),
                 dry_run: false,
             };
-            db.execute_raw("CREATE TRIGGER reject_released_observation BEFORE INSERT ON learning_observations BEGIN SELECT RAISE(ABORT, 'released observation rejected'); END").map_err(|error| error.to_string())?;
+            db.close().map_err(|error| error.to_string())?;
+            let ddl = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+            ddl.execute_raw("CREATE TRIGGER reject_released_observation BEFORE INSERT ON learning_observations BEGIN SELECT RAISE(ABORT, 'released observation rejected'); END").map_err(|error| error.to_string())?;
+            ddl.close().map_err(|error| error.to_string())?;
             assert!(review_feedback_quarantine(&review).is_err());
+            let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
             assert_eq!(
                 db.get_feedback_quarantine(quarantine_id)
                     .map_err(|error| error.to_string())?,
@@ -7339,12 +7446,14 @@ mod tests {
             );
             db.execute_raw("DROP TRIGGER reject_released_observation")
                 .map_err(|error| error.to_string())?;
+            db.close().map_err(|error| error.to_string())?;
             assert_eq!(
                 review_feedback_quarantine(&review)
                     .map_err(|error| error.message())?
                     .status,
                 "released"
             );
+            let db = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
             let observations = db
                 .list_learning_observations(&workspace_id, None)
                 .map_err(|error| error.to_string())?;

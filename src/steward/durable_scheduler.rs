@@ -126,12 +126,28 @@ fn tick_options(
     let workspace_text = workspace
         .to_str()
         .ok_or_else(|| "Background workspace is not UTF-8".to_owned())?;
+    // Inspect and execute one selected store/index pair. Resolving only inside
+    // the handlers leaves redirected queues invisible to the scheduler, while
+    // resolving again after inspection can maintain a different store.
+    let database_path =
+        crate::core::config_surface::resolve_workspace_database_path(workspace, None)
+            .map_err(|error| format!("Resolve background database: {error}"))?;
+    let database_path =
+        crate::daemon::canonical_planned_storage_path(workspace, &database_path, "databasePath")?;
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
+        workspace,
+        Some(&database_path),
+        None,
+    )
+    .map_err(|error| format!("Resolve background index: {error}"))?;
+    let index_dir =
+        crate::daemon::canonical_planned_storage_path(workspace, &index_dir, "indexDir")?;
     let mut jobs = BACKGROUND_JOBS.to_vec();
     // Preserve rebuild-on-fallback and deferred queue processing. Do not
     // rebuild every minute or schedule two publications in the same tick.
     match select_index_job(
         crate::core::index::pending_index_rebuild_request(workspace).is_some(),
-        || index_jobs_need_processing(workspace),
+        || index_jobs_need_processing(workspace, &database_path),
     ) {
         Ok(Some(job)) => jobs.push(job),
         Ok(None) => {}
@@ -149,6 +165,8 @@ fn tick_options(
             // work. Cancellation and persistence failures still stop admission.
             continue_on_error: true,
             workspace_path: Some(workspace.to_path_buf()),
+            database_path: Some(database_path),
+            index_dir: Some(index_dir),
             ..RunnerOptions::new().with_cancellation_flag(shutdown)
         },
     })
@@ -164,19 +182,16 @@ fn select_index_job(
     inspect_queue().map(|pending| pending.then_some(JobType::IndexCoalesce))
 }
 
-fn index_jobs_need_processing(workspace: &Path) -> Result<bool, String> {
-    let database_path =
-        crate::core::config_surface::resolve_workspace_database_path(workspace, None)
-            .map_err(|error| format!("Resolve background index store path: {error}"))?;
-    match std::fs::symlink_metadata(&database_path) {
+fn index_jobs_need_processing(workspace: &Path, database_path: &Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(database_path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(format!("Inspect background index store: {error}")),
         Ok(_) => {}
     }
-    let connection = DbConnection::open_file_read_only(&database_path)
+    let connection = DbConnection::open_file_read_only(database_path)
         .map_err(|error| format!("Open background index store: {error}"))?;
     let workspace =
-        crate::core::workspace::addressed_workspace_row(&connection, workspace, &database_path)
+        crate::core::workspace::addressed_workspace_row(&connection, workspace, database_path)
             .map_err(|error| error.message().to_owned())?;
     let Some(workspace) = workspace else {
         return Ok(false);

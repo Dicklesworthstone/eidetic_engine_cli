@@ -14,9 +14,7 @@ use frankensearch::lexical_tantivy::tantivy_crate::{
 
 use super::super::{DocDigests, MAX_LEXICAL_SEGMENTS, apply, copy_generation, plan};
 use super::*;
-use crate::search::{
-    Embedder, EmbedderStack, HashEmbedder, IndexBuilder, IndexableDocument, LexicalRead,
-};
+use crate::search::{Embedder, EmbedderStack, HashEmbedder, IndexableDocument, LexicalRead};
 
 type TestResult<T = ()> = Result<T, String>;
 
@@ -88,10 +86,14 @@ fn fragment(root: &Path, documents: &[IndexableDocument]) -> TestResult<Index> {
         stored.add_text(id, &document.id);
         stored.add_text(content, &document.content);
         stored.add_text(title, document.title.as_deref().unwrap_or(""));
-        stored.add_text(
-            metadata,
-            serde_json::to_string(&document.metadata).map_err(|error| error.to_string())?,
-        );
+        // Mirror the frankensearch writer, which stores no metadata field for
+        // an empty map (so it reads back as None, not Some({})).
+        if !document.metadata.is_empty() {
+            stored.add_text(
+                metadata,
+                serde_json::to_string(&document.metadata).map_err(|error| error.to_string())?,
+            );
+        }
         if let Some(ordinal) = ordinal {
             stored.add_u64(ordinal, (documents.len() + position) as u64);
         }
@@ -311,11 +313,9 @@ fn native_delta_case(change_body: bool) -> TestResult {
         });
         let stack = EmbedderStack::from_parts(observed.clone(), None);
         let original = documents(64);
-        IndexBuilder::new(&live)
-            .with_embedder_stack(stack.clone())
-            .with_tantivy_lexical()
-            .add_documents(original.clone())
-            .build(&cx)
+        // Build through ee's path: it writes the stemmed lexical tier that
+        // ee's readers query, which a bare frankensearch build does not.
+        crate::core::index::build_index(&cx, &live, stack.clone(), original.clone())
             .await
             .map_err(|error| error.to_string())?;
         let lexical = fragment(&live, &original)?;
@@ -364,11 +364,7 @@ fn native_delta_case(change_body: bool) -> TestResult {
                 .len()
                 <= MAX_LEXICAL_SEGMENTS
         );
-        IndexBuilder::new(&rebuilt)
-            .with_embedder_stack(stack)
-            .with_tantivy_lexical()
-            .add_documents(current)
-            .build(&cx)
+        crate::core::index::build_index(&cx, &rebuilt, stack, current)
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(finalized_vectors(&staged)?, finalized_vectors(&rebuilt)?);
@@ -658,11 +654,9 @@ fn bulk_withdrawal_keeps_vector_reuse_and_matches_a_fresh_rebuild() -> TestResul
             });
             let stack = EmbedderStack::from_parts(observed.clone(), None);
             let original = documents(64);
-            IndexBuilder::new(&live)
-                .with_embedder_stack(stack.clone())
-                .with_tantivy_lexical()
-                .add_documents(original.clone())
-                .build(&cx)
+            // Build through ee's path: it writes the stemmed lexical tier
+            // that ee's readers query, which a bare frankensearch build does not.
+            crate::core::index::build_index(&cx, &live, stack.clone(), original.clone())
                 .await
                 .map_err(|error| error.to_string())?;
             DocDigests::new(&stack, &original)
@@ -694,11 +688,7 @@ fn bulk_withdrawal_keeps_vector_reuse_and_matches_a_fresh_rebuild() -> TestResul
             if empty {
                 assert!(finalized_vectors(&staged)?.is_empty());
             } else {
-                IndexBuilder::new(&rebuilt)
-                    .with_embedder_stack(stack)
-                    .with_tantivy_lexical()
-                    .add_documents(current)
-                    .build(&cx)
+                crate::core::index::build_index(&cx, &rebuilt, stack, current)
                     .await
                     .map_err(|error| error.to_string())?;
                 assert_eq!(finalized_vectors(&staged)?, finalized_vectors(&rebuilt)?);
@@ -900,11 +890,9 @@ fn native_bulk_upsert_case(mixed: bool) -> TestResult {
         });
         let stack = EmbedderStack::from_parts(observed.clone(), None);
         let original = documents(MAX_UPSERT_BATCH_DOCUMENTS * 2 + 17);
-        IndexBuilder::new(&live)
-            .with_embedder_stack(stack.clone())
-            .with_tantivy_lexical()
-            .add_documents(original.clone())
-            .build(&cx)
+        // Build through ee's path: it writes the stemmed lexical tier that
+        // ee's readers query, which a bare frankensearch build does not.
+        crate::core::index::build_index(&cx, &live, stack.clone(), original.clone())
             .await
             .map_err(|error| error.to_string())?;
         DocDigests::new(&stack, &original)
@@ -969,11 +957,7 @@ fn native_bulk_upsert_case(mixed: bool) -> TestResult {
                 before[Path::new("vector.fast.idx")]
             );
         }
-        IndexBuilder::new(&rebuilt)
-            .with_embedder_stack(stack)
-            .with_tantivy_lexical()
-            .add_documents(current.clone())
-            .build(&cx)
+        crate::core::index::build_index(&cx, &rebuilt, stack, current.clone())
             .await
             .map_err(|error| error.to_string())?;
         assert_eq!(finalized_vectors(&staged)?, finalized_vectors(&rebuilt)?);

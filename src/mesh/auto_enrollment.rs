@@ -532,6 +532,11 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
         manual_migration,
         !selected.is_empty(),
     );
+    let has_active_revocations = peers_to_revoke.iter().any(|node_key| {
+        existing_enabled
+            .iter()
+            .any(|peer| &peer.node_key == node_key)
+    });
 
     let trigger_reason = if input.options.dry_run {
         TriggerReason::DryRunPreview
@@ -548,6 +553,7 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
         manual_conflict: manual_conflict && !input.options.replace_manual_with_auto,
         blocked_by_policy,
         no_eligible_peers: selected.is_empty(),
+        has_active_revocations,
         has_revocations: !peers_to_revoke.is_empty(),
         existing_hash: Some(existing_hash.as_str()),
         selected: &selected,
@@ -616,7 +622,7 @@ pub fn plan_auto_enrollment(input: AutoEnrollmentInput) -> AutoEnrollmentResult 
         );
     }
     if selected.is_empty() {
-        if blocked_by_policy && peers_to_revoke.is_empty() {
+        if blocked_by_policy && !has_active_revocations {
             push_degradation_once(
                 &mut degraded,
                 AutoEnrollmentDegradation::new(
@@ -767,6 +773,7 @@ struct AutoEnrollmentOutcomeInputs<'a> {
     manual_conflict: bool,
     blocked_by_policy: bool,
     no_eligible_peers: bool,
+    has_active_revocations: bool,
     has_revocations: bool,
     existing_hash: Option<&'a str>,
     selected: &'a [AutoEnrollmentCandidate],
@@ -777,7 +784,7 @@ fn initial_outcome(ctx: &AutoEnrollmentOutcomeInputs<'_>) -> AutoEnrollmentOutco
     {
         return AutoEnrollmentOutcome::Blocked;
     }
-    if ctx.no_eligible_peers && !ctx.has_revocations {
+    if ctx.no_eligible_peers && !ctx.has_active_revocations {
         return if ctx.blocked_by_policy {
             AutoEnrollmentOutcome::Blocked
         } else {

@@ -7704,18 +7704,21 @@ fn lexical_tokens(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// Strip punctuation that only delimits a word. Inline-code backticks are
+/// delimiters too: `` `cargo` `` and `` `src/db/mod.rs` `` name the same
+/// command and path as their bare forms and must score the same.
 fn trim_token(token: &str) -> &str {
     token
         .trim_start_matches(|ch: char| {
             matches!(
                 ch,
-                ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
+                ',' | ';' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}'
             )
         })
         .trim_end_matches(|ch: char| {
             matches!(
                 ch,
-                ',' | ';' | ':' | '.' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}'
+                ',' | ';' | ':' | '.' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}'
             )
         })
 }
@@ -10438,6 +10441,41 @@ Then update src/policy/mod.rs on main."
 
         assert!(concrete.score >= generic.score);
         assert!(concrete.structural_signals.has_inline_command);
+    }
+
+    #[test]
+    fn specificity_score_reads_inline_code_words_like_bare_words() {
+        for (bare, coded) in [
+            (
+                "Run cargo fmt --check before release.",
+                "Run `cargo fmt --check` before release.",
+            ),
+            (
+                "Prefer explicit transactions in src/db/mod.rs for migrations.",
+                "Prefer explicit transactions in `src/db/mod.rs` for migrations.",
+            ),
+        ] {
+            let bare_report = specificity_score(bare);
+            let coded_report = specificity_score(coded);
+            assert_eq!(
+                coded_report.structural_signals.has_technology_name,
+                bare_report.structural_signals.has_technology_name,
+                "{coded}"
+            );
+            assert_eq!(
+                coded_report.structural_signals.has_file_path,
+                bare_report.structural_signals.has_file_path,
+                "{coded}"
+            );
+            assert!(coded_report.score >= bare_report.score, "{coded}");
+            assert_eq!(
+                coded_report.passes_threshold, bare_report.passes_threshold,
+                "{coded}"
+            );
+        }
+        let coded = specificity_score("Run `cargo fmt --check` before release.");
+        assert!(coded.structural_signals.has_technology_name);
+        assert!(coded.passes_threshold, "{coded:?}");
     }
 
     #[test]

@@ -480,7 +480,9 @@ mod tests {
         )?;
         db.upsert_memory_sentinel_spec(&additional)?;
         assert!(prepared.check_source(&db, &original).is_err());
-        db.execute_raw("UPDATE memory_sentinel_specs SET target = 'private-sentinel-target' WHERE polarity = 'gate'")?;
+        // Both gate rows are path_exists probes, so one shared target would
+        // collide on the (memory, kind, target, predicate, polarity) key.
+        db.execute_raw("UPDATE memory_sentinel_specs SET target = 'private-sentinel-target-' || substr(spec_hash, 8, 12) WHERE polarity = 'gate'")?;
         db.close()?;
         for dry_run in [true, false] {
             let mut request = options(&path, &source);

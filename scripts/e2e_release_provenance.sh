@@ -1,146 +1,94 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC2016
-# bd-3usjw.9.1 - release provenance smoke test.
-#
-# Default/static mode validates that the release workflow, installer, README,
-# checklist, and audit script advertise the SLSA provenance contract.
-#
-# Asset-dir mode validates an already-produced release asset directory:
-#   scripts/e2e_release_provenance.sh --asset-dir /path/to/release
-
+# Release signature and provenance gate for a DSR staging directory.
+# Asset-dir mode executes the shipped installer's actual verification helpers.
+# Transport is local; no GitHub Actions service or network access is involved.
 set -euo pipefail
 
 MODE="static"
 ASSET_DIR=""
-VERIFY_SIGNATURE="${VERIFY_SIGNATURE:-auto}"
+RELEASE_VERSION=""
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/e2e_release_provenance.sh [--static] [--asset-dir DIR] [--verify-signature]
+Usage: scripts/e2e_release_provenance.sh [--static]
+       scripts/e2e_release_provenance.sh --asset-dir DIR --version vX.Y.Z [--verify-signature]
 
-Options:
-  --static            Validate in-repo workflow and installer contracts (default)
-  --asset-dir DIR     Validate ee-*.tar.xz assets and provenance files in DIR
-  --verify-signature  Require cosign verification for provenance bundles
+  --static            Check in-repo signing and installer contracts (default)
+  --asset-dir DIR     Verify archives and signed provenance in a staging directory
+  --version vX.Y.Z    Expected release tag, independently supplied by the caller
+  --verify-signature  Explicitly request the always-required signature checks
+
+Asset-dir mode requires the verifier and never falls back to checksum-only
+verification. Public keys and expected versions are not read from the assets.
 EOF
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --static)
-      MODE="static"
-      shift
-      ;;
-    --asset-dir)
-      if [ -z "${2:-}" ] || [[ "${2:-}" == -* ]]; then
-        echo "missing value for --asset-dir" >&2
-        usage >&2
+    --static) MODE="static"; shift ;;
+    --asset-dir|--version)
+      if [ $# -lt 2 ] || [ -z "$2" ] || [[ "$2" == -* ]]; then
+        echo "missing value for $1" >&2
         exit 2
       fi
-      MODE="asset-dir"
-      ASSET_DIR="$2"
+      if [ "$1" = "--asset-dir" ]; then
+        MODE="asset-dir"
+        ASSET_DIR="$2"
+      else
+        RELEASE_VERSION="$2"
+      fi
       shift 2
       ;;
-    --verify-signature)
-      VERIFY_SIGNATURE="required"
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      echo "unknown option: $1" >&2
-      usage >&2
-      exit 2
-      ;;
+    --verify-signature) shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-
 require_contains() {
-  local file="$1"
-  local needle="$2"
-  if ! grep -qF -- "$needle" "$file"; then
-    echo "missing expected provenance marker in $file: $needle" >&2
+  if ! grep -qF -- "$2" "$1"; then
+    echo "missing release-signing contract in $1: $2" >&2
     exit 1
   fi
 }
 
 static_contract() {
-  local workflow="$REPO_ROOT/.github/workflows/release.yml"
   local installer="$REPO_ROOT/install.sh"
-  local readme="$REPO_ROOT/README.md"
-  local checklist="$REPO_ROOT/PUBLISH_CHECKLIST.md"
-  local audit="$REPO_ROOT/scripts/audit_install_pipeline.sh"
-
-  require_contains "$workflow" "name: Generate SLSA provenance"
-  require_contains "$workflow" "https://slsa.dev/provenance/v1"
-  require_contains "$workflow" "b3sum ../Cargo.lock"
-  require_contains "$workflow" 'ee-${{ matrix.target }}.provenance.json'
-  require_contains "$workflow" 'ee-${{ matrix.target }}.provenance.json.sigstore.json'
-  require_contains "$workflow" "Verify Sigstore bundles and provenance"
-  require_contains "$workflow" "missing Cargo.lock blake3 dependency"
-  require_contains "$workflow" "cosign verify-blob"
-
-  require_contains "$installer" "--require-provenance"
+  local windows_installer="$REPO_ROOT/install.ps1"
+  local signing_doc="$REPO_ROOT/docs/security/release-signing.md"
+  local public_key
+  public_key="$(awk 'NR == 2 { print; exit }' "$REPO_ROOT/signing/minisign-epoch2.pub")"
+  if [ -z "$public_key" ]; then
+    echo "missing committed minisign epoch2 public key" >&2
+    exit 1
+  fi
+  require_contains "$installer" "$public_key"
+  require_contains "$windows_installer" "$public_key"
+  require_contains "$installer" '--allow-unverified'
+  require_contains "$windows_installer" 'AllowUnverified'
+  require_contains "$installer" '--require-provenance'
+  require_contains "$windows_installer" 'RequireProvenance'
+  require_contains "$installer" 'verify_release_signature "$TMP/$TAR" "$URL"'
   require_contains "$installer" 'verify_provenance_bundle "$TMP/$TAR" "$URL"'
-  require_contains "$installer" '${artifact_url%.tar.xz}.provenance.json'
-  require_contains "$installer" "provenance subject sha256 does not match downloaded artifact"
-  require_contains "$installer" "provenance is missing Cargo.lock blake3 dependency"
-  require_contains "$installer" "cosign verify-blob"
-
-  # TWO NEEDLES WERE STALE, AND THE README WAS RIGHT (bd-1l32h).
-  #
-  # They demanded the sentence "Pass `--require-provenance` to require both a
-  # verified release signature and a verified SLSA provenance attestation",
-  # removed by 4ee0eb51a. That sentence promised a guarantee current releases
-  # do not have, and the README says so itself at the install table and at the
-  # security posture row:
-  #
-  #   "Releases are cut outside GitHub Actions and ship checksums and a
-  #    manifest without Sigstore bundles or SLSA provenance;
-  #    `--require-provenance` therefore fails by design."
-  #
-  # Confirmed independently: `gh workflow list --all` does not list Release as
-  # active at all. release.yml DOES implement `cosign sign-blob` and SLSA
-  # provenance generation, so the capability is real -- it is simply not the
-  # lane that cuts releases today. So the gate was asserting a promise the
-  # project had deliberately stopped making.
-  #
-  # THIS IS NOT A LOOSENING, which matters because a red needle is exactly the
-  # thing one is tempted to delete. The replacements pin MORE than the
-  # originals: the fail-closed semantics of the flag, the current sentence that
-  # replaced the stale one, and -- new -- the honest disclosure that releases
-  # ship WITHOUT provenance. That last needle reds if anyone quietly starts
-  # claiming releases are signed, which the old needle set could not detect.
-  require_contains "$readme" "always verifies its"
-  require_contains "$readme" '`--require-provenance` for fail-closed signature and SLSA provenance'
-  require_contains "$readme" 'Pass `--require-provenance` to require the SLSA provenance JSON and its Sigstore'
-  require_contains "$readme" '`--require-provenance` therefore fails by design'
-  require_contains "$readme" "missing bundle is reported"
-  # A THIRD STALE NEEDLE, invisible to bd-1l32h because this gate stops at the
-  # first miss. It demanded "Signed release provenance ready" from
-  # PUBLISH_CHECKLIST.md, which now says the opposite on purpose:
-  #
-  #   "do not carry Sigstore bundles or SLSA attestations;
-  #    `--require-provenance` remains unsatisfied.
-  #    Do not describe unsigned metadata as signed provenance."
-  #
-  # Pinning that prohibition is strictly better than pinning the old optimistic
-  # phrase: the gate now reds if anyone DELETES the instruction against calling
-  # unsigned metadata signed, which is the failure actually worth catching here.
-  require_contains "$checklist" "do not carry Sigstore bundles or SLSA attestations"
-  require_contains "$checklist" "Do not describe unsigned metadata as signed provenance"
-  require_contains "$audit" "release_verifies_provenance_before_publish"
-  require_contains "$audit" "unix_installer_supports_required_provenance"
+  require_contains "$installer" 'verify_minisign_signature'
+  require_contains "$installer" 'https://slsa.dev/provenance/v1'
+  require_contains "$installer" '.provenance.json'
+  require_contains "$installer" '.minisig'
+  require_contains "$signing_doc" 'signing/minisign-epoch2.pub'
+  require_contains "$signing_doc" '--allow-unverified'
+  require_contains "$signing_doc" '--require-provenance'
+  require_contains "$REPO_ROOT/README.md" '--allow-unverified'
+  require_contains "$REPO_ROOT/README.md" '--require-provenance'
 }
 
 validate_asset_dir() {
-  local dir="$1"
-  if [ ! -d "$dir" ]; then
-    echo "asset directory not found: $dir" >&2
+  if [ ! -d "$ASSET_DIR" ]; then
+    echo "asset directory not found: $ASSET_DIR" >&2
+    exit 2
+  fi
+  if [[ ! "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+    echo "--asset-dir requires --version vX.Y.Z (the expected release tag)" >&2
     exit 2
   fi
   if ! command -v python3 >/dev/null 2>&1; then
@@ -148,73 +96,57 @@ validate_asset_dir() {
     exit 2
   fi
 
-  shopt -s nullglob
-  local artifacts=("$dir"/ee-*.tar.xz)
-  if [ "${#artifacts[@]}" -eq 0 ]; then
-    echo "no ee-*.tar.xz artifacts found in $dir" >&2
+  local dir main_flow_line
+  dir="$(cd "$ASSET_DIR" && pwd)"
+  main_flow_line="$(awk '/^# Main flow$/ { print NR; exit }' "$REPO_ROOT/install.sh")"
+  if [ -z "$main_flow_line" ]; then
+    echo "cannot locate install.sh's main-flow boundary" >&2
     exit 1
   fi
+  # This function is called without arguments: sourcing cannot interpret the
+  # gate's own flags. Stop before the installer's top-level installation.
+  # shellcheck disable=SC1090
+  source <(head -n "$((main_flow_line - 1))" "$REPO_ROOT/install.sh")
+  VERSION="$RELEASE_VERSION"
+  REQUIRE_PROVENANCE=1
+  ALLOW_UNVERIFIED=0
+  REQUIRE_KEYLESS=0
+  NO_CHECKSUM=0
+  TMP="$(mktemp -d)"
 
-  local artifact provenance bundle
-  for artifact in "${artifacts[@]}"; do
-    provenance="${artifact%.tar.xz}.provenance.json"
-    bundle="${provenance}.sigstore.json"
-    if [ ! -f "$provenance" ]; then
-      echo "missing provenance for $artifact: $provenance" >&2
+  # Replace transport only. Trust roots, authenticated comments, crypto, and
+  # provenance validation remain exactly the installer's implementation.
+  fetch_or_classify_absence() {
+    EE_FETCH_CLASSIFICATION="unknown"
+    if [ ! -f "$1" ]; then
+      EE_FETCH_CLASSIFICATION="absent"
+      return 1
+    fi
+    cp "$1" "$2"
+  }
+
+  local artifact checksum count=0
+  for artifact in "$dir"/ee-*.tar.xz; do
+    if [ ! -f "$artifact" ]; then
+      echo "no ee-*.tar.xz artifacts found in $dir" >&2
       exit 1
     fi
-    if [ ! -f "$bundle" ]; then
-      echo "missing provenance Sigstore bundle for $provenance: $bundle" >&2
+    if [ ! -f "$artifact.sha256" ]; then
+      echo "missing checksum sidecar for $artifact" >&2
       exit 1
     fi
-
-    python3 - "$artifact" "$provenance" <<'PY'
-import hashlib
-import json
-import pathlib
-import sys
-
-artifact = pathlib.Path(sys.argv[1])
-provenance = pathlib.Path(sys.argv[2])
-data = json.loads(provenance.read_text(encoding="utf-8"))
-artifact_sha = hashlib.sha256(artifact.read_bytes()).hexdigest()
-
-if data.get("predicateType") != "https://slsa.dev/provenance/v1":
-    raise SystemExit(f"{provenance}: predicateType is not SLSA v1")
-subjects = data.get("subject")
-if not isinstance(subjects, list) or not subjects:
-    raise SystemExit(f"{provenance}: subject is missing")
-subject = subjects[0]
-if subject.get("name") != artifact.name:
-    raise SystemExit(f"{provenance}: subject name does not match artifact")
-if subject.get("digest", {}).get("sha256") != artifact_sha:
-    raise SystemExit(f"{provenance}: subject sha256 does not match artifact")
-dependencies = data.get("predicate", {}).get("buildDefinition", {}).get("resolvedDependencies", [])
-if not any(dep.get("uri") == "file://Cargo.lock" and dep.get("digest", {}).get("blake3") for dep in dependencies):
-    raise SystemExit(f"{provenance}: missing Cargo.lock blake3 dependency")
-if not any(dep.get("digest", {}).get("gitCommit") for dep in dependencies):
-    raise SystemExit(f"{provenance}: missing source git commit dependency")
-PY
-
-    if command -v cosign >/dev/null 2>&1; then
-      cosign verify-blob \
-        --bundle "$bundle" \
-        --certificate-identity-regexp '^https://github\.com/Dicklesworthstone/eidetic_engine_cli/\.github/workflows/release\.yml@refs/(tags/v[0-9].*|heads/main)$' \
-        --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-        "$provenance"
-    elif [ "$VERIFY_SIGNATURE" = "required" ]; then
-      echo "cosign is required by --verify-signature" >&2
-      exit 2
-    else
-      echo "cosign not found; provenance signature verification skipped for $provenance" >&2
-    fi
+    checksum="$(awk 'NR == 1 { print $1; exit }' "$artifact.sha256")"
+    verify_checksum "$artifact" "$checksum"
+    verify_release_signature "$artifact" "$artifact"
+    verify_provenance_bundle "$artifact" "$artifact"
+    count=$((count + 1))
   done
+  printf 'Verified %s release archives and signed provenance for %s.\n' "$count" "$VERSION"
+  printf 'Verification evidence retained at %s\n' "$TMP"
 }
 
 case "$MODE" in
-  static) static_contract ;;
-  asset-dir) validate_asset_dir "$ASSET_DIR" ;;
+  static) static_contract; echo "release signing static contract passed" ;;
+  asset-dir) validate_asset_dir ;;
   *) echo "invalid mode: $MODE" >&2; exit 2 ;;
 esac
-
-echo "release provenance smoke passed"

@@ -942,6 +942,23 @@ enum RememberWriteOrigin {
     SandboxImport,
 }
 
+fn remember_initial_trust_class(
+    origin: RememberWriteOrigin,
+    agent_name: Option<&str>,
+) -> TrustClass {
+    // An attributed agent assertion does not become human evidence merely
+    // because it was submitted through the manual remember surface. Keep
+    // anonymous manual capture's existing convention; absence of attribution
+    // is not an authenticated human attestation.
+    if origin == RememberWriteOrigin::SandboxImport
+        || agent_name.is_some_and(|agent| !agent.trim().is_empty())
+    {
+        TrustClass::AgentAssertion
+    } else {
+        TrustClass::HumanExplicit
+    }
+}
+
 /// [`remember_memory`] with search-index publication optionally deferred.
 /// The source transaction enqueues the job; a batch drain, daemon, or explicit
 /// rebuild publishes the source later.
@@ -1907,16 +1924,7 @@ fn remember_memory_outcome_inner_with_store_and_batch_session(
         .as_ref()
         .map(|_| id_source.next_audit_id());
     let index_job_id = id_source.next_search_index_job_id();
-    // External artifacts always enter as assertions. Existing manual writes
-    // retain ADR 0009's human_explicit posture; registered-agent attempt-family
-    // writes keep their existing multiplicity-aware assertion posture.
-    let trust_class = if origin == RememberWriteOrigin::SandboxImport
-        || (prepared.attempt_family.is_some() && agent_name.is_some())
-    {
-        TrustClass::AgentAssertion
-    } else {
-        TrustClass::HumanExplicit
-    };
+    let trust_class = remember_initial_trust_class(origin, agent_name.as_deref());
     let memory_input = CreateMemoryInput {
         workspace_id: prepared.workspace_id.clone(),
         level: prepared.level.as_str().to_owned(),
@@ -5348,20 +5356,9 @@ fn build_prepared_remember_txn_write(
         utility: UnitScore::neutral().into_inner(),
         importance: UnitScore::neutral().into_inner(),
         provenance_uri: prepared.provenance_uri.clone(),
-        trust_class: if prepared.attempt_family.is_some() && agent_name.is_some() {
-            // bd-multiplicity-aware-trust-p0u7g: an attempt-family write from
-            // a registered agent identity (the same actor signal
-            // remember_trust_subclass records) is an agent fan-out record and
-            // enters at agent_assertion — the class the promotion gate holds
-            // it at until every declared sibling slot is recorded. Human
-            // --family writes keep ADR 0009's human_explicit posture; their
-            // multiplicity still surfaces through reporting and ranking
-            // discounts. The actor signal, never the flag alone, decides the
-            // class.
-            TrustClass::AgentAssertion.as_str().to_owned()
-        } else {
-            TrustClass::HumanExplicit.as_str().to_owned()
-        },
+        trust_class: remember_initial_trust_class(RememberWriteOrigin::Manual, agent_name)
+            .as_str()
+            .to_owned(),
         trust_subclass: super::memory_scope::remember_trust_subclass_for_agent(
             "ee remember",
             agent_name,
@@ -9729,17 +9726,19 @@ pub fn remember_memory_with_controls(
 /// Controlled remember for an explicitly attributed caller, such as a daemon
 /// client. An absent caller stays anonymous rather than inheriting the daemon
 /// process's environment. Durable idempotency and replay publication are the
-/// same as for a local controlled write.
+/// same as for a local controlled write, including canonical typed-field
+/// validation and its contribution to the durable retry identity.
 #[cfg(any(unix, test))]
 pub(crate) fn remember_memory_with_controls_for_agent(
     options: &RememberMemoryOptions<'_>,
     controls: &RememberWriteControls<'_>,
+    typed_field_assignments: &[String],
     agent_name: Option<&str>,
 ) -> Result<RememberOutcome, DomainError> {
     let outcome = remember_memory_with_creation_companions_and_batch_session(
         options,
         controls,
-        &[],
+        typed_field_assignments,
         None,
         RememberCreationCompanions::default(),
         None,
@@ -26520,7 +26519,7 @@ mod tests {
         };
         let options = upgrade_remember_options(workspace, content, 0.8, None, false);
         upgrade_created_report(
-            remember_memory_with_controls_for_agent(&options, &controls, agent)
+            remember_memory_with_controls_for_agent(&options, &controls, &[], agent)
                 .map_err(|error| error.message())?,
             "write-immune burst",
         )
@@ -26662,7 +26661,7 @@ mod tests {
             ..RememberWriteControls::default()
         };
         for _ in 1..minimum {
-            let outcome = remember_memory_with_controls_for_agent(&cited, &controls, None)
+            let outcome = remember_memory_with_controls_for_agent(&cited, &controls, &[], None)
                 .map_err(|error| error.message())?;
             let report = upgrade_created_report(outcome, "anonymous cited write")?;
             assert!(report.write_immune_hold.is_none());
@@ -27115,7 +27114,7 @@ mod tests {
             };
             let options = upgrade_remember_options(temp.path(), content, 0.8, None, false);
             let created = upgrade_created_report(
-                remember_memory_with_controls_for_agent(&options, &controls, caller)
+                remember_memory_with_controls_for_agent(&options, &controls, &[], caller)
                     .map_err(|error| error.message())?,
                 "explicit caller",
             )?;
@@ -27138,12 +27137,27 @@ mod tests {
                     caller
                 )
             );
+            assert_eq!(
+                stored.trust_class,
+                if caller.is_some() {
+                    "agent_assertion"
+                } else {
+                    "human_explicit"
+                },
+                "named ordinary writes must not inherit human trust without an attempt family"
+            );
+            assert_eq!(
+                super::super::memory_scope::is_verified_memory(&stored),
+                caller.is_none(),
+                "new agent assertions need validation before verified-scope admission"
+            );
             let before = connection
                 .logical_table_digests()
                 .map_err(|error| error.to_string())?;
             let replay = remember_memory_with_controls_for_agent(
                 &options,
                 &controls,
+                &[],
                 Some("different-retry-caller"),
             )
             .map_err(|error| error.message())?;
@@ -27164,6 +27178,7 @@ mod tests {
                     ..options
                 },
                 &controls,
+                &[],
                 None,
             )
             .map_err(|error| error.message())?;
@@ -27205,6 +27220,7 @@ mod tests {
                 idempotency_key: Some("no-preview-migration"),
                 ..RememberWriteControls::default()
             },
+            &[],
             Some("preview-caller"),
         );
         assert!(

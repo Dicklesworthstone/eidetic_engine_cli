@@ -1089,6 +1089,85 @@ fn memory_list_and_show_round_trip_local_provenance_uri() -> TestResult {
 }
 
 #[test]
+fn named_agent_remember_enters_as_assertion_without_attempt_family() -> TestResult {
+    let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = tempdir.path().to_string_lossy().to_string();
+    let init = run_ee(&["--workspace", &workspace, "init", "--json"])?;
+    ensure_equal(
+        &init.status.code(),
+        &Some(EXIT_SUCCESS),
+        "trust fixture init",
+    )?;
+    assert_stderr_empty(&init, "trust fixture init")?;
+
+    let mut memories = Vec::new();
+    for (named_agent, content, expected_class) in [
+        (
+            false,
+            "Operator supplied the release checklist.",
+            "human_explicit",
+        ),
+        (
+            true,
+            "Agent proposed an unvalidated release assumption.",
+            "agent_assertion",
+        ),
+    ] {
+        let args = [
+            "--workspace",
+            &workspace,
+            "remember",
+            content,
+            "--level",
+            "semantic",
+            "--kind",
+            "fact",
+            "--json",
+        ];
+        let remembered = if named_agent {
+            run_ee_as_agent(&args)?
+        } else {
+            run_ee(&args)?
+        };
+        ensure_equal(
+            &remembered.status.code(),
+            &Some(EXIT_SUCCESS),
+            "attributed remember",
+        )?;
+        assert_stderr_empty(&remembered, "attributed remember")?;
+        let remembered = stdout_json(&remembered)?;
+        memories.push((
+            json_str(&remembered, "/data/memory_id", "attributed remember")?.to_owned(),
+            expected_class,
+        ));
+    }
+
+    for (memory_id, expected_class) in memories {
+        let shown = run_ee(&[
+            "--workspace",
+            &workspace,
+            "memory",
+            "show",
+            &memory_id,
+            "--json",
+        ])?;
+        ensure_equal(
+            &shown.status.code(),
+            &Some(EXIT_SUCCESS),
+            "trust memory show",
+        )?;
+        assert_stderr_empty(&shown, "trust memory show")?;
+        let shown = stdout_json(&shown)?;
+        ensure_equal(
+            &json_str(&shown, "/data/memory/trust_class", "trust memory show")?,
+            &expected_class,
+            "ordinary named writes are assertions and do not reclassify existing manual rows",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
 fn context_and_why_report_changed_file_provenance() -> TestResult {
     let tempdir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let workspace = tempdir.path().to_string_lossy().to_string();

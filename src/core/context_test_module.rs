@@ -1128,8 +1128,8 @@ mod tests {
                 .map_err(|error| error.to_string())?;
         }
         for (link, target) in [
-            ("link_000000000000000000471001", &graph_denied),
-            ("link_000000000000000000471003", &graph_allowed),
+            ("link_00000000000000000000471001", &graph_denied),
+            ("link_00000000000000000000471003", &graph_allowed),
         ] {
             connection
                 .insert_memory_link(
@@ -1457,6 +1457,8 @@ mod tests {
     fn read_only_semantic_pack_names_cold_daemon_fallback_without_writes() -> TestResult {
         let (mut options, workspace_id, memory_id, _guard) = daemon_pack_retrieval_fixture()?;
         options.source_mode = crate::core::search::SearchSourceMode::Hybrid;
+        // The fixture reads at Instant speed, which is lexical-only.
+        options.speed = crate::search::SpeedMode::Default;
         let database = options.database_path.as_ref().ok_or("fixture database")?;
         // Snapshot the registry before the pack runs so the post-condition below can be
         // differential. Whether a real embed model is installed on the host is not this
@@ -1987,9 +1989,11 @@ mod tests {
         }
 
         let (mut options, workspace_id, memory_id, _guard) = daemon_pack_retrieval_fixture()?;
-        // Instant intentionally skips automatic index repair; this fixture
-        // exercises the ordinary read-only versus writable reconciliation path.
+        // Instant and lexical-only reads intentionally skip automatic index
+        // repair; this fixture exercises the ordinary read-only versus writable
+        // reconciliation path.
         options.speed = crate::search::SpeedMode::Default;
+        options.source_mode = crate::core::search::SearchSourceMode::Hybrid;
         let database = options.database_path.clone().ok_or("fixture database")?;
         let index_dir = options.workspace_path.join(".ee").join("index");
         let job_id = {
@@ -11636,6 +11640,48 @@ pub fn unrelated_context() -> u64 {{
     }
 
     #[test]
+    fn context_degradation_counts_pluralize_their_nouns() {
+        let telemetry = |count: u64| {
+            let mut degraded = Vec::new();
+            super::push_context_read_pool_degradations(&mut degraded, &PoolStats::default(), count);
+            degraded.pop().map(|entry| entry.message)
+        };
+        assert_eq!(
+            telemetry(1).as_deref(),
+            Some("Read pool acquire timeout opened 1 ad-hoc read connection for this request.")
+        );
+        assert_eq!(
+            telemetry(2).as_deref(),
+            Some("Read pool acquire timeout opened 2 ad-hoc read connections for this request.")
+        );
+        assert_eq!(
+            super::graph_expanded_candidates_message(1),
+            "1 graph-neighborhood candidate added to the context candidate pool."
+        );
+        assert_eq!(
+            super::graph_expanded_candidates_message(3),
+            "3 graph-neighborhood candidates added to the context candidate pool."
+        );
+        assert_eq!(
+            super::scope_excluded_message(MemoryScope::Team, 1),
+            "Memory scope `team` excluded 1 candidate outside the requested trust lane."
+        );
+        assert_eq!(
+            super::scope_excluded_message(MemoryScope::Team, 2),
+            "Memory scope `team` excluded 2 candidates outside the requested trust lane."
+        );
+        assert_eq!(
+            super::scope_strict_excluded_message(MemoryScope::SelfOnly, 2),
+            format!(
+                "Strict memory scope `{}` found 2 relevant candidates outside the requested trust lane; returning no scoped results.",
+                MemoryScope::SelfOnly.as_str()
+            )
+        );
+        // `match` keeps its own plural.
+        assert_eq!(super::plural_es(2), "es");
+    }
+
+    #[test]
     fn context_read_pool_telemetry_preserves_diagnostics_without_changing_pack_identity()
     -> TestResult {
         let (mut request, draft) = pack_hash_v2_fixture(Vec::new())?;
@@ -17650,6 +17696,8 @@ pub fn unrelated_context() -> u64 {{
             crate::pack::PACK_HASH_TEXT_FOOTER_PLACEHOLDER,
         );
         request.query = format!("Preserve literal footer evidence {literal_footer}");
+        // A response carries exactly the request that produced its pack.
+        draft.query = request.query.clone();
         let source_content = format!(
             "Keep ee.pack.hash.self.v1 literal in the selected body.{literal_footer}This is source text, not the terminal identity footer."
         );
