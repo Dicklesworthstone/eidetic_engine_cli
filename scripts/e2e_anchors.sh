@@ -70,9 +70,10 @@ else
     # Anchor identity stays hashed in the surface block (redaction policy).
     assert_jq "$imp_path" '.data.surface.anchorValueHash | startswith("blake3:")' \
         "impact surface carries a hashed anchor identity"
-    # Graph tier degrades honestly (deferred to bd-1n0np.3.4), never fabricates.
-    assert_jq "$imp_path" '.data.phases.graphNeighbors.status == "not_available"' \
-        "graph-neighbors tier is honest-degraded"
+    # Graph tier (shipped in bd-1n0np.3.4) skips honestly when --limit 1 is
+    # already satisfied by exactAnchor, never fabricating extra hits.
+    assert_jq "$imp_path" '.data.phases.graphNeighbors.status == "skipped_limit_filled" and .data.phases.graphNeighbors.resultCount == 0' \
+        "graph-neighbors tier skips cleanly when exactAnchor fills --limit 1"
 
     step "ee impact --command / --schema-id resolve their typed surfaces"
     imp_cmd="$(ee_json impact --command "cargo fmt --check" --workspace "$WS" --json)"
