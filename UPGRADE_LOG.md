@@ -1,5 +1,33 @@
 # Dependency Upgrade Log
 
+## 2026-12-09 — v0.20.0 Franken-stack 0.6/0.5 closure and security dependency refresh
+
+Refreshed direct and transitive crates.io dependencies in `Cargo.toml`, `Cargo.lock`, `fuzz/Cargo.toml`, and `fuzz/Cargo.lock` to the highest coherent single-version Franken-stack closure published on crates.io, synced `franken-stack.lock`, `src/core/doctor.rs` (`DEPENDENCY_CONTRACT_ENTRIES`), and `scripts/audit_install_pipeline.sh`, and resolved three `serde_json` security advisories plus 14 `cargo audit` warnings.
+
+- **Security vulnerability remediation (`cargo audit`: 4 -> 1 vulnerabilities, 18 -> 4 warnings on both `Cargo.lock` and `fuzz/Cargo.lock`):**
+  - `serde_json` `1.0.154 -> 1.0.157` (manifest floor `1.0.149 -> 1.0.157` in both root and `fuzz/Cargo.toml`): clears `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`.
+  - `serde` / `serde_core` / `serde_derive` `1.0.229 -> 1.0.230`: clears 3 yanked-crate warnings.
+  - `pin-project-lite` `0.2.18 -> 0.2.19`: clears 1 yanked-crate warning.
+  - `rustix` `1.1.5 -> 1.1.6` (unlocked by `frankensearch-index 0.5.0`): clears `RUSTSEC-2026-0486` unsound warning.
+  - `tru` `0.2.4 -> 0.3.0` (`features = ["serde"]`): removes unused `vergen-gix` build dependency (~108 `gix-*` build crates removed), clearing all 9 `heapless 0.8.0` unsound warnings (`RUSTSEC-2026-0574`..`0582`).
+- **Coordinated Franken-stack closure (single-version across all 38 Franken-stack crates in both root and `fuzz/Cargo.lock`):**
+  - `asupersync` `=0.5.0 -> =0.6.2` (both `[dependencies]` and `[dev-dependencies]`; `fnx-runtime 0.4.1`'s `asupersync` edge aligned to `0.6.2` so no `0.5.0` copy remains; `asupersync-macros`/`franken-kernel`/`franken-evidence`/`franken-decision` `0.5.0 -> 0.6.0`; `.cargo_vcs_info.json` `a5d23e8dd2c8d776bd02e2da8e38e6296600e84c`).
+  - `fsqlite` (all 17 resolved family crates uniformly) `=0.4.10 -> =0.5.1` (brings strictly passive `immutable=1` opens, live WAL-FEC self-healing, XXH3-128 WAL commit certs, and unifies `fuzz/Cargo.lock` off mixed `0.4.10`/`0.4.12`; `.cargo_vcs_info.json` `545c4ebfd84a3105f634f6ddeac1df51d03381a0`).
+  - `sqlmodel-core` and `sqlmodel-frankensqlite` `=0.5.0 -> =0.6.0` (`.cargo_vcs_info.json` `0afa5707214fa401af262dafee908fbb8febd424`).
+  - `frankensearch` `=0.7.1 -> =0.8.0` (`frankensearch-{core,embed,fusion,index,lexical,storage}` `0.4.0 -> 0.5.0`, `frankensearch-rerank` `0.5.0 -> 0.6.0`; unlocks `arc-swap =1.9.5` and `rustix 1.1.6`; `.cargo_vcs_info.json` `d1b9da15b384f587a0acaca3173756417aa557b4`).
+  - `tru` `=0.2.4 -> =0.3.0` with `default-features = false, features = ["serde"]` (new feature split; `.cargo_vcs_info.json` `c3e84193e46a2034153c20f29a73aed10a108939`).
+  - `franken-agent-detection` `=0.3.8 -> =0.4.1` (`.cargo_vcs_info.json` `0aa31157d399370a2fa19faa0341dc1725324880`).
+  - `fnx-{algorithms,cgse,classes,runtime}` remain `=0.4.1` (already latest).
+- **Compatible direct patches:**
+  - `arc-swap` `=1.9.2 -> =1.9.5`, `fs4` `1.1.0 -> 1.1.1`, `getrandom` `0.4.3 -> 0.4.4`.
+- **Intentionally skipped / upstream-constrained:**
+  - `asupersync 0.7.0` and `fsqlite 0.6.0`: `sqlmodel-frankensqlite 0.6.0`, `frankensearch 0.8.0`, `tru 0.3.0`, `franken-agent-detection 0.4.1`, and `fnx-runtime 0.4.1` all require `asupersync ^0.6.2` / `<0.7` and `fsqlite ^0.5.1`; moving `asupersync` or `fsqlite` ahead of downstream crates would split-brain the stack.
+  - `RUSTSEC-2026-0620` (`curve25519-dalek 4.1.3`): remains solely via `asupersync 0.6.2 -> nkeys 0.4.5 -> ed25519-dalek 2.2.0` (unconditional even in `asupersync 0.7.0`). `ee`'s own signing uses direct `ed25519-dalek 3.0.0 -> curve25519-dalek 5.1.0`.
+  - Remaining 4 `cargo audit` warnings are upstream-unfixable: `chrono 0.4.45` (`RUSTSEC-2026-0543`), `paste 1.0.15` (`RUSTSEC-2024-0436`), `unsafe-libyaml 0.2.11` (`RUSTSEC-2024-0449`), and `lru 0.16.4` (`RUSTSEC-2026-0253`, pinned by `tantivy 0.26.2`).
+  - `roaring` stays `0.11.5`: `0.12.0` introduces `fearless_simd` with reported Windows `x86_64-pc-windows-msvc` compilation risks; deferred to keep the 6-target release matrix stable.
+  - Load-bearing caps retained and verified: `wasm-bindgen-futures >=0.4, <0.4.79` (`bd-iuybr`, blocks transitive `tokio`), `zstd >=0.14.0, <0.14.5` and `zstd-sys >=2.0, <2.2.0` (`tantivy 0.26.2` / `zstd-safe 7.4.1`), and `fnx-* =0.4.1`.
+- **Gates:** `./scripts/check-forbidden-deps.sh --strict-fuzz-lock --json` passed (`root.status = audited`, `fuzz.status = audited`, `capsVerified = true`, 0 forbidden crates); `cargo fmt --check`, remote RCH `cargo clippy --locked --all-targets -- -D warnings`, and contract/core test suites verified against the upgraded stack.
+
 ## 2026-12-01 — toolchain pin nightly-2026-08-31 -> nightly-2026-12-02
 
 `rust-toolchain.toml` now pins `nightly-2026-12-02` (`rustc 1.102.0-nightly (852931e6d 2026-12-01)`). Every `.github/workflows` `toolchain:` input and `RUSTUP_TOOLCHAIN:` assignment moved with it, and cache keys that embedded the old date moved so a new nightly cannot restore objects built by the previous one. `scripts/check-toolchain-pins.sh` reports 84 invocations and 84 pins, and its self-test is 9/9. The self-test fixture still uses `nightly-2026-08-31` as its own sample channel. CHANGELOG history that names `nightly-2026-08-25` was left alone.

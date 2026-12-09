@@ -65,10 +65,16 @@
 # THAN ONE version (576 package entries against 537 names), so a name ->
 # version map is safe only because each of these 12 appears exactly once --
 # check that before extending this check to another package.
-asupersync	78b64636e99fea4ea2d868096576021dd3b8e519
-franken_agent_detection	99ae86cdf8c71c53cec1df5760766038eca20375
+# 2026-12-09: coordinated Franken-stack closure upgrade for v0.20.0 (highest
+# single-version closure published on crates.io): asupersync 0.6.2,
+# frankensqlite 0.5.1, sqlmodel_rust 0.6.0, frankensearch 0.8.0,
+# toon_rust (tru) 0.3.0, franken_agent_detection 0.4.1, and franken_networkx
+# 0.4.1 (unchanged). Each revision below matches `.cargo_vcs_info.json` from
+# the published crates.io archive.
+asupersync	a5d23e8dd2c8d776bd02e2da8e38e6296600e84c
+franken_agent_detection	0aa31157d399370a2fa19faa0341dc1725324880
 franken_networkx	9b566128fc0feedc18b610b77cf5029d84f974fd
-frankensearch	d1cb86e1848309fe39fb7c8c4c4d7356ebd878aa
-frankensqlite	92aeb2b9762f2f38154fde74c4055959c6ebe294
-sqlmodel_rust	12d490b22ce3a82533591b5b39d2318b21da1f0f
-toon_rust	d356b8d344a7d709417c2e381f8b595d237683b9
+frankensearch	d1b9da15b384f587a0acaca3173756417aa557b4
+frankensqlite	545c4ebfd84a3105f634f6ddeac1df51d03381a0
+sqlmodel_rust	0afa5707214fa401af262dafee908fbb8febd424
+toon_rust	c3e84193e46a2034153c20f29a73aed10a108939

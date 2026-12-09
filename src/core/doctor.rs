@@ -4767,12 +4767,12 @@ pub const TOON_DEPENDENCY_CONTRACT: DependencyContractEntry = DependencyContract
     enabled_by_default: true,
     source: DependencySource {
         kind: "registry",
-        version: "0.2.4",
+        version: "0.3.0",
         path: "https://crates.io/crates/tru",
     },
     default_feature_profile: DependencyFeatureProfile {
         default_features: false,
-        features: &[],
+        features: &["serde"],
     },
     optional_feature_profiles: &[],
     blocked_features: &[],
@@ -4793,7 +4793,7 @@ pub const DEPENDENCY_CONTRACT_ENTRIES: &[DependencyContractEntry] = &[
         enabled_by_default: true,
         source: DependencySource {
             kind: "registry",
-            version: "0.5.0",
+            version: "0.6.2",
             path: "https://crates.io/crates/asupersync",
         },
         default_feature_profile: DependencyFeatureProfile {
@@ -4819,7 +4819,7 @@ pub const DEPENDENCY_CONTRACT_ENTRIES: &[DependencyContractEntry] = &[
             "runtime.async_boundary",
         ],
         diagnostic_command: "ee status --json",
-        release_pin_decision: "Version 0.5.0 publishes the capability-checked blocking-pool API used by native reranking; Cargo.lock fixes the selected dependency graph.",
+        release_pin_decision: "Version 0.6.2 preserves the capability-checked blocking-pool API and adds runtime/cancellation/blocking-pool fixes aligned with the Franken-stack 0.6/0.5 closure; Cargo.lock fixes the selected dependency graph.",
     },
     DependencyContractEntry {
         name: "frankensqlite",
@@ -4829,7 +4829,7 @@ pub const DEPENDENCY_CONTRACT_ENTRIES: &[DependencyContractEntry] = &[
         enabled_by_default: true,
         source: DependencySource {
             kind: "registry",
-            version: "0.4.10",
+            version: "0.5.1",
             path: "https://crates.io/crates/fsqlite",
         },
         default_feature_profile: DependencyFeatureProfile {
@@ -4857,7 +4857,7 @@ pub const DEPENDENCY_CONTRACT_ENTRIES: &[DependencyContractEntry] = &[
         enabled_by_default: true,
         source: DependencySource {
             kind: "registry",
-            version: "0.5.0",
+            version: "0.6.0",
             path: "https://crates.io/crates/sqlmodel-frankensqlite",
         },
         default_feature_profile: DependencyFeatureProfile {
@@ -4885,7 +4885,7 @@ pub const DEPENDENCY_CONTRACT_ENTRIES: &[DependencyContractEntry] = &[
         enabled_by_default: true,
         source: DependencySource {
             kind: "registry",
-            version: "0.7.1",
+            version: "0.8.0",
             path: "https://crates.io/crates/frankensearch",
         },
         default_feature_profile: DependencyFeatureProfile {
@@ -5019,7 +5019,7 @@ pub const DEPENDENCY_CONTRACT_ENTRIES: &[DependencyContractEntry] = &[
         enabled_by_default: true,
         source: DependencySource {
             kind: "registry",
-            version: "0.3.8",
+            version: "0.4.1",
             path: "https://crates.io/crates/franken-agent-detection",
         },
         default_feature_profile: DependencyFeatureProfile {

@@ -17,7 +17,7 @@ ee = { package = "eidetic-engine", path = ".." }
 # same exact pin and features as the root crate.
 fnx-runtime = { version = "=0.4.1", default-features = false, features = ["asupersync-integration"] }
 libfuzzer-sys = "0.4"
-serde_json = "1.0.149"
+serde_json = "1.0.157"
 
 [[bin]]
 name = "jsonl_header"
