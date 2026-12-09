@@ -2080,9 +2080,10 @@ mod tests {
         let corrupt_db = corrupt_workspace.join(".ee").join("ee.db");
         let connection = DbConnection::open_file(&corrupt_db).map_err(|error| error.to_string())?;
         connection.migrate().map_err(|error| error.to_string())?;
+        let corrupt_ws_id = "wsp_corruptmeshaudit0000000001";
         connection
             .insert_workspace(
-                "ws_corrupt",
+                corrupt_ws_id,
                 &crate::db::CreateWorkspaceInput {
                     path: corrupt_workspace.display().to_string(),
                     name: Some("corrupt-mesh-audit".to_owned()),
@@ -2095,7 +2096,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let mut forged = crate::mesh::audit::compute_mesh_audit_event(
             &crate::mesh::audit::MeshAuditEventInput {
-                workspace_id: "ws_corrupt".to_owned(),
+                workspace_id: corrupt_ws_id.to_owned(),
                 event_kind: crate::mesh::audit::MeshAuditEventKind::Export,
                 peer_id: Some("peer_1".to_owned()),
                 origin_workspace_id: None,
@@ -2142,9 +2143,10 @@ mod tests {
         let missing_db = missing_workspace.join(".ee").join("ee.db");
         let connection = DbConnection::open_file(&missing_db).map_err(|error| error.to_string())?;
         connection.migrate().map_err(|error| error.to_string())?;
+        let missing_ws_id = "wsp_missingmeshaudit0000000001";
         connection
             .insert_workspace(
-                "ws_missing_mesh_audit",
+                missing_ws_id,
                 &crate::db::CreateWorkspaceInput {
                     path: missing_workspace.display().to_string(),
                     name: Some("missing-mesh-audit".to_owned()),
@@ -2153,7 +2155,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         connection
             .upsert_mesh_peer(&crate::db::UpsertMeshPeerInput {
-                workspace_id: "ws_missing_mesh_audit".to_owned(),
+                workspace_id: missing_ws_id.to_owned(),
                 peer_id: "peer_missing".to_owned(),
                 origin_node_id: "node_missing".to_owned(),
                 display_name: None,
@@ -2164,7 +2166,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         connection
             .upsert_mesh_peer_cursor(&crate::db::UpsertMeshPeerCursorInput {
-                workspace_id: "ws_missing_mesh_audit".to_owned(),
+                workspace_id: missing_ws_id.to_owned(),
                 peer_id: "peer_missing".to_owned(),
                 origin_node_id: "node_missing".to_owned(),
                 origin_workspace_id: "ws_remote".to_owned(),

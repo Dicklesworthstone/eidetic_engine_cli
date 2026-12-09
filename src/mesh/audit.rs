@@ -1039,9 +1039,10 @@ mod tests {
     #[test]
     fn verify_mesh_audit_ledger_detects_missing_ledger_when_mesh_cursors_exist() -> TestResult {
         let connection = fresh_db()?;
+        let missing_ws_id = "wsp_meshmissing000000000000001";
         connection
             .insert_workspace(
-                "ws_mesh_missing",
+                missing_ws_id,
                 &crate::db::CreateWorkspaceInput {
                     path: "/tmp/ws-mesh-missing".to_owned(),
                     name: Some("mesh-missing".to_owned()),
@@ -1050,7 +1051,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         connection
             .upsert_mesh_peer(&crate::db::UpsertMeshPeerInput {
-                workspace_id: "ws_mesh_missing".to_owned(),
+                workspace_id: missing_ws_id.to_owned(),
                 peer_id: "peer_missing_audit".to_owned(),
                 origin_node_id: "node_missing_audit".to_owned(),
                 display_name: Some("peer".to_owned()),
@@ -1061,7 +1062,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         connection
             .upsert_mesh_peer_cursor(&crate::db::UpsertMeshPeerCursorInput {
-                workspace_id: "ws_mesh_missing".to_owned(),
+                workspace_id: missing_ws_id.to_owned(),
                 peer_id: "peer_missing_audit".to_owned(),
                 origin_node_id: "node_missing_audit".to_owned(),
                 origin_workspace_id: "ws_origin".to_owned(),
