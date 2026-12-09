@@ -19723,7 +19723,7 @@ mod tests {
         )?;
         let wording_similarity = candidate_similarity(&candidates[2], &survivor_sig);
         ensure(
-            wording_similarity < 1.0 && wording_similarity >= 0.5,
+            (0.5..1.0).contains(&wording_similarity),
             format!("wording control similarity must be in [0.5, 1.0), got {wording_similarity}"),
         )?;
         ensure_close(
