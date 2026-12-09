@@ -11015,10 +11015,6 @@ printf '%s\n' '<previous-authentic-bearer>' | ee mesh grant peer_example123 --la
 
 **Introduced by:** bd-112qm (epic SRR6)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** No production code references this code. There is no ee mesh audit command, and nothing reads the mesh audit ledger back or checks its hash chain; only compute_mesh_audit_event and append_mesh_audit_event are called.
-
 **Trigger.** A mesh audit event row is present but its canonical event hash or previous-event hash does not match the redaction-safe details payload.
 
 **Setup.**
@@ -11050,10 +11046,6 @@ ee audit verify --workspace . --json
 
 **Introduced by:** bd-112qm (epic SRR6)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** No production code references this code. There is no ee mesh audit command, and nothing reads the mesh audit ledger back or checks its hash chain; only compute_mesh_audit_event and append_mesh_audit_event are called.
-
 **Trigger.** A mesh command or support-bundle projection cannot find any mesh audit ledger rows for a workspace that has mesh export/import state.
 
 **Setup.**
@@ -11067,7 +11059,7 @@ ee mesh export --workspace . --peer <peer-id> --json
 **Invocation.**
 
 ```bash
-ee audit timeline --workspace . --surface mesh --json
+ee audit verify --workspace . --json
 ```
 
 **Expected emission.** Message contains: `mesh audit ledger ... missing`
@@ -19838,5 +19830,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:aa70b68525064e3073bf599a763e2cd86334c164d814a2a6c2a8f9e00ec66a55 -->
-<!-- degraded-codes-fingerprint body=sha256:683b3306e6a56275c24688f68e591a804f4d36cfcda4adca3d809d4086b05ab3 -->
+<!-- degraded-codes-fingerprint inputs=sha256:81813b8b57ca80980c7aac32d3c8a6281fc8ea14cc553f46b3a7d555724054bc -->
+<!-- degraded-codes-fingerprint body=sha256:c13cf56d395d8814a1bc20de1abc9cda377a6c29031d71527d19c75c013f328a -->

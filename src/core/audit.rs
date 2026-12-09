@@ -484,7 +484,22 @@ pub fn verify_audit(options: &AuditVerifyOptions) -> Result<AuditVerifyReport, D
         .list_audit_entries(None, None)
         .map_err(|error| storage_error("Failed to list audit rows", error))?;
 
-    verify_entries(&entries, since, until)
+    let mut report = verify_entries(&entries, since, until)?;
+    let mesh_verification =
+        crate::mesh::audit::verify_mesh_audit_ledger(&connection, &entries, since, until)?;
+    for issue in mesh_verification.issues {
+        if report.first_break.is_none() {
+            report.first_break = issue.audit_id.clone();
+        }
+        report.issues.push(VerificationIssue {
+            code: issue.code.to_owned(),
+            audit_id: issue.audit_id,
+            shard_id: None,
+            message: issue.message,
+        });
+    }
+    report.integrity_ok = report.issues.is_empty();
+    Ok(report)
 }
 
 /// Verify each shard-local audit chain independently.
@@ -2055,6 +2070,127 @@ mod tests {
         if unscoped == scoped {
             return Err("the target filter must change the cursor params hash".to_owned());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verify_audit_flags_corrupt_and_missing_mesh_audit_ledgers() -> TestResult {
+        // 1. Corrupt mesh audit payload (even with a valid outer audit_log row hash)
+        let corrupt_workspace = fixture_workspace("verify-mesh-corrupt")?;
+        let corrupt_db = corrupt_workspace.join(".ee").join("ee.db");
+        let connection = DbConnection::open_file(&corrupt_db).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        connection
+            .insert_workspace(
+                "ws_corrupt",
+                &crate::db::CreateWorkspaceInput {
+                    path: corrupt_workspace.display().to_string(),
+                    name: Some("corrupt-mesh-audit".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let mut details = crate::mesh::audit::MeshAuditDetails::default();
+        details
+            .insert_count("exported_count", 1)
+            .map_err(|error| error.to_string())?;
+        let mut forged = crate::mesh::audit::compute_mesh_audit_event(
+            &crate::mesh::audit::MeshAuditEventInput {
+                workspace_id: "ws_corrupt".to_owned(),
+                event_kind: crate::mesh::audit::MeshAuditEventKind::Export,
+                peer_id: Some("peer_1".to_owned()),
+                origin_workspace_id: None,
+                target_workspace_id: None,
+                workspace_scope: Some("foreground_export".to_owned()),
+                policy_decision_id: None,
+                local_row_refs: Vec::new(),
+                cached_body_refs: Vec::new(),
+                details,
+                previous_event_hash: None,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        forged.event_hash = "blake3:forged_mesh_audit_hash".to_owned();
+        let corrupt_audit_id = crate::mesh::audit::append_mesh_audit_event(
+            &connection,
+            &forged,
+            Some("ee mesh export"),
+        )
+        .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+
+        let corrupt_report = verify_audit(&AuditVerifyOptions {
+            workspace: corrupt_workspace,
+            ..Default::default()
+        })
+        .map_err(|error| error.message())?;
+        assert!(!corrupt_report.integrity_ok);
+        assert_eq!(
+            corrupt_report.first_break.as_deref(),
+            Some(corrupt_audit_id.as_str())
+        );
+        assert!(
+            corrupt_report
+                .issues
+                .iter()
+                .any(|issue| issue.code == crate::mesh::audit::MESH_AUDIT_LEDGER_CORRUPT_CODE),
+            "expected mesh_audit_ledger_corrupt in {:?}",
+            corrupt_report.issues
+        );
+
+        // 2. Persisted mesh export/import state with missing mesh audit ledger
+        let missing_workspace = fixture_workspace("verify-mesh-missing")?;
+        let missing_db = missing_workspace.join(".ee").join("ee.db");
+        let connection = DbConnection::open_file(&missing_db).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        connection
+            .insert_workspace(
+                "ws_missing_mesh_audit",
+                &crate::db::CreateWorkspaceInput {
+                    path: missing_workspace.display().to_string(),
+                    name: Some("missing-mesh-audit".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .upsert_mesh_peer(&crate::db::UpsertMeshPeerInput {
+                workspace_id: "ws_missing_mesh_audit".to_owned(),
+                peer_id: "peer_missing".to_owned(),
+                origin_node_id: "node_missing".to_owned(),
+                display_name: None,
+                policy_summary_json: None,
+                enabled: true,
+                last_seen_at: None,
+            })
+            .map_err(|error| error.to_string())?;
+        connection
+            .upsert_mesh_peer_cursor(&crate::db::UpsertMeshPeerCursorInput {
+                workspace_id: "ws_missing_mesh_audit".to_owned(),
+                peer_id: "peer_missing".to_owned(),
+                origin_node_id: "node_missing".to_owned(),
+                origin_workspace_id: "ws_remote".to_owned(),
+                last_seq: 1,
+                tip_event_hash: Some("blake3:tip".to_owned()),
+                tip_audit_hash: None,
+                status: "current".to_owned(),
+                updated_at: None,
+            })
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+
+        let missing_report = verify_audit(&AuditVerifyOptions {
+            workspace: missing_workspace,
+            ..Default::default()
+        })
+        .map_err(|error| error.message())?;
+        assert!(!missing_report.integrity_ok);
+        assert!(
+            missing_report
+                .issues
+                .iter()
+                .any(|issue| issue.code == crate::mesh::audit::MESH_AUDIT_LEDGER_MISSING_CODE),
+            "expected mesh_audit_ledger_missing in {:?}",
+            missing_report.issues
+        );
         Ok(())
     }
 }

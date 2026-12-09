@@ -34,7 +34,7 @@ use crate::db::{
 };
 use crate::mesh::audit::{
     MeshAuditDetails, MeshAuditEventInput, MeshAuditEventKind, MeshAuditLedgerError,
-    append_mesh_audit_event, compute_mesh_audit_event,
+    append_mesh_audit_event, compute_mesh_audit_event, latest_mesh_audit_event_hash,
 };
 use crate::mesh::auto_enrollment::{
     AutoEnrollmentCandidate, AutoEnrollmentInput, AutoEnrollmentOptions, AutoEnrollmentResult,
@@ -2260,6 +2260,8 @@ fn append_lane_mutation_audit(
             .insert_reference("approval_audit_id", approval_audit_id)
             .map_err(lane_mutation_audit_error)?;
     }
+    let previous_event_hash = latest_mesh_audit_event_hash(connection, workspace_id)
+        .map_err(lane_mutation_audit_error)?;
     let event = compute_mesh_audit_event(&MeshAuditEventInput {
         workspace_id: workspace_id.to_owned(),
         event_kind,
@@ -2271,7 +2273,7 @@ fn append_lane_mutation_audit(
         local_row_refs: Vec::new(),
         cached_body_refs: Vec::new(),
         details,
-        previous_event_hash: None,
+        previous_event_hash,
     })
     .map_err(lane_mutation_audit_error)?;
     append_mesh_audit_event(connection, &event, Some(event_kind.audit_action()))
@@ -3196,18 +3198,33 @@ fn mesh_auto_enroll_process_gates() -> &'static Mutex<BTreeSet<PathBuf>> {
     MESH_AUTO_ENROLL_PROCESS_GATES.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-fn mesh_auto_enroll_lock_path(snapshot: &MeshForegroundSnapshot, workspace_path: &Path) -> PathBuf {
-    let lock_dir = Path::new(&snapshot.database_path)
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(workspace_path);
-    lock_dir.join(MESH_AUTO_ENROLL_LOCK_FILE)
+fn mesh_auto_enroll_lock_path(database_path: &Path, workspace_path: &Path) -> PathBuf {
+    match database_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(MESH_AUTO_ENROLL_LOCK_FILE),
+        Some(_) => Path::new(".").join(MESH_AUTO_ENROLL_LOCK_FILE),
+        None => workspace_path.join(MESH_AUTO_ENROLL_LOCK_FILE),
+    }
+}
+
+fn canonical_mesh_auto_enroll_gate_key(lock_path: &Path) -> PathBuf {
+    let absolute = if lock_path.is_absolute() {
+        lock_path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(lock_path)
+    } else {
+        lock_path.to_path_buf()
+    };
+    if let (Some(parent), Some(file_name)) = (absolute.parent(), absolute.file_name())
+        && let Ok(canonical_parent) = fs::canonicalize(parent)
+    {
+        return canonical_parent.join(file_name);
+    }
+    crate::util::path_with_canonical_process_temp_prefix(&absolute)
 }
 
 fn try_acquire_mesh_auto_enroll_lock(
     lock_path: &Path,
 ) -> Result<MeshAutoEnrollLock, MeshAutoEnrollLockError> {
-    let gate_key = crate::util::path_with_canonical_process_temp_prefix(lock_path);
     if let Some(symlink_path) =
         crate::core::path_safety::first_existing_symlink_component(lock_path).map_err(|error| {
             MeshAutoEnrollLockError::OpenFailed(format!(
@@ -3222,6 +3239,34 @@ fn try_acquire_mesh_auto_enroll_lock(
             symlink_path.display()
         )));
     }
+    if let Some(parent) = lock_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Err(error) = fs::create_dir_all(parent)
+    {
+        return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+            "Failed to create auto-enrollment lock directory '{}': {error}",
+            parent.display()
+        )));
+    }
+    if let Some(symlink_path) =
+        crate::core::path_safety::first_existing_symlink_component(lock_path).map_err(|error| {
+            MeshAutoEnrollLockError::OpenFailed(format!(
+                "Failed to inspect auto-enrollment lock path '{}': {error}",
+                lock_path.display()
+            ))
+        })?
+    {
+        return Err(MeshAutoEnrollLockError::OpenFailed(format!(
+            "Refusing to open auto-enrollment lock '{}': path traverses symbolic link '{}'",
+            lock_path.display(),
+            symlink_path.display()
+        )));
+    }
+    // Compute the canonical process-gate key AFTER the parent directory exists
+    // so an initial caller that creates `.ee` and a concurrent sibling always
+    // derive the exact same canonical key.
+    let gate_key = canonical_mesh_auto_enroll_gate_key(lock_path);
     {
         let mut active = mesh_auto_enroll_process_gates()
             .lock()
@@ -3236,34 +3281,6 @@ fn try_acquire_mesh_auto_enroll_lock(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         active.remove(key);
     };
-
-    if let Some(parent) = lock_path.parent()
-        && let Err(error) = fs::create_dir_all(parent)
-    {
-        release_gate(&gate_key);
-        return Err(MeshAutoEnrollLockError::OpenFailed(format!(
-            "Failed to create auto-enrollment lock directory '{}': {error}",
-            parent.display()
-        )));
-    }
-    match crate::core::path_safety::first_existing_symlink_component(lock_path) {
-        Ok(Some(symlink_path)) => {
-            release_gate(&gate_key);
-            return Err(MeshAutoEnrollLockError::OpenFailed(format!(
-                "Refusing to open auto-enrollment lock '{}': path traverses symbolic link '{}'",
-                lock_path.display(),
-                symlink_path.display()
-            )));
-        }
-        Err(error) => {
-            release_gate(&gate_key);
-            return Err(MeshAutoEnrollLockError::OpenFailed(format!(
-                "Failed to inspect auto-enrollment lock path '{}': {error}",
-                lock_path.display()
-            )));
-        }
-        Ok(None) => {}
-    }
     match fs::symlink_metadata(lock_path) {
         Ok(metadata) if metadata.file_type().is_file() => {}
         Ok(_) => {
@@ -3358,11 +3375,14 @@ where
     W: Write,
     E: Write,
 {
-    let (snapshot, connection) = match open_mesh_peer_store(cli, args.database.as_deref()) {
-        Ok(store) => store,
+    let workspace_path = cli.resolve_workspace();
+    let database_path = match crate::core::config_surface::resolve_workspace_database_path_or_domain(
+        &workspace_path,
+        args.database.as_deref(),
+    ) {
+        Ok(path) => path,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
-    let workspace_path = cli.resolve_workspace();
     let options = AutoEnrollmentOptions {
         dry_run: args.dry_run,
         explain: args.explain,
@@ -3373,38 +3393,56 @@ where
         sync_once: AutoEnrollmentSyncOnceMode::DeferredToCaller,
         ..AutoEnrollmentOptions::default()
     };
-    let lock_path = mesh_auto_enroll_lock_path(&snapshot, &workspace_path);
-    let _auto_enroll_lock = match try_acquire_mesh_auto_enroll_lock(&lock_path) {
-        Ok(lock) => lock,
-        Err(MeshAutoEnrollLockError::Busy) => {
-            let report = blocked_concurrent_attempt_result(
-                &snapshot.workspace_id,
-                &snapshot.workspace_path,
-                &options,
-            );
-            let degraded = report
-                .degraded
-                .iter()
-                .map(|item| json!(item))
-                .collect::<Vec<_>>();
-            return write_mesh_report_with_degraded(
-                cli,
-                &report,
-                &render_mesh_auto_enroll_human(&report),
-                &degraded,
-                stdout,
-            );
+    // Acquire the workspace auto-enrollment advisory lock BEFORE snapshotting
+    // `mesh_peers` so a caller that wins right after a sibling finishes always
+    // plans against the freshly committed peer state (ADR 0038). Skip creating
+    // a lockfile when the workspace store is not yet initialized.
+    let _auto_enroll_lock = if database_path.is_file() {
+        let lock_path = mesh_auto_enroll_lock_path(&database_path, &workspace_path);
+        match try_acquire_mesh_auto_enroll_lock(&lock_path) {
+            Ok(lock) => Some(lock),
+            Err(MeshAutoEnrollLockError::Busy) => {
+                let canonical_workspace = workspace_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| workspace_path.clone());
+                let workspace_id = open_mesh_connection(&database_path)
+                    .and_then(|conn| resolve_mesh_workspace_id(&conn, &workspace_path))
+                    .unwrap_or_else(|_| super::stable_cli_workspace_id(&canonical_workspace));
+                let report = blocked_concurrent_attempt_result(
+                    &workspace_id,
+                    &workspace_path.display().to_string(),
+                    &options,
+                );
+                let degraded = report
+                    .degraded
+                    .iter()
+                    .map(|item| json!(item))
+                    .collect::<Vec<_>>();
+                return write_mesh_report_with_degraded(
+                    cli,
+                    &report,
+                    &render_mesh_auto_enroll_human(&report),
+                    &degraded,
+                    stdout,
+                );
+            }
+            Err(MeshAutoEnrollLockError::OpenFailed(message)) => {
+                let error = DomainError::Storage {
+                    message,
+                    repair: Some(
+                        "Check workspace `.ee` directory permissions and ensure no symlink sits on `mesh-auto-enroll.lock`."
+                            .to_owned(),
+                    ),
+                };
+                return write_domain_error(&error, cli.renderer(), stdout, stderr);
+            }
         }
-        Err(MeshAutoEnrollLockError::OpenFailed(message)) => {
-            let error = DomainError::Storage {
-                message,
-                repair: Some(
-                    "Check workspace `.ee` directory permissions and ensure no symlink sits on `mesh-auto-enroll.lock`."
-                        .to_owned(),
-                ),
-            };
-            return write_domain_error(&error, cli.renderer(), stdout, stderr);
-        }
+    } else {
+        None
+    };
+    let (snapshot, connection) = match open_mesh_peer_store(cli, args.database.as_deref()) {
+        Ok(store) => store,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let local = gather_mesh_status_tailscale_local_report(snapshot.mesh_enabled);
     let discovery = build_tailscale_autodiscovery_report_from_local(cli, &snapshot, local.as_ref());
@@ -4966,6 +5004,8 @@ fn record_mesh_export_secret_scan_audit(
             .map_err(mesh_audit_domain_error)?;
     }
 
+    let previous_event_hash = latest_mesh_audit_event_hash(connection, &snapshot.workspace_id)
+        .map_err(mesh_audit_domain_error)?;
     let event = compute_mesh_audit_event(&MeshAuditEventInput {
         workspace_id: snapshot.workspace_id.clone(),
         event_kind: MeshAuditEventKind::Export,
@@ -4977,7 +5017,7 @@ fn record_mesh_export_secret_scan_audit(
         local_row_refs: Vec::new(),
         cached_body_refs: Vec::new(),
         details,
-        previous_event_hash: None,
+        previous_event_hash,
     })
     .map_err(mesh_audit_domain_error)?;
     let audit_id = append_mesh_audit_event(connection, &event, Some("ee mesh export"))
@@ -6346,6 +6386,9 @@ where
             &bindings,
             &registry,
         )?;
+        if counts.imported_event_count > 0 || counts.imported_cursor_count > 0 {
+            append_mesh_import_summary_audit(&connection, &workspace_id, &counts)?;
+        }
         // Linearize against external atomic config replacement at this final
         // digest read. A replacement completed before this point rolls the
         // transaction back; a later replacement overlaps and follows it.
@@ -6966,6 +7009,65 @@ fn verified_mesh_cursor_tip(
         .then(|| claimed_tip.to_owned())
 }
 
+fn append_mesh_import_summary_audit(
+    connection: &DbConnection,
+    workspace_id: &str,
+    outcome: &MeshImportOutcome,
+) -> Result<(), DomainError> {
+    let mut details = MeshAuditDetails::default();
+    details
+        .insert_count("imported_peer_count", outcome.imported_peer_count as u64)
+        .map_err(mesh_import_summary_audit_error)?;
+    details
+        .insert_count(
+            "imported_cursor_count",
+            outcome.imported_cursor_count as u64,
+        )
+        .map_err(mesh_import_summary_audit_error)?;
+    details
+        .insert_count("imported_event_count", outcome.imported_event_count as u64)
+        .map_err(mesh_import_summary_audit_error)?;
+    details
+        .insert_count("rejected_peer_count", outcome.rejected_peer_count as u64)
+        .map_err(mesh_import_summary_audit_error)?;
+    details
+        .insert_count(
+            "rejected_cursor_count",
+            outcome.rejected_cursor_count as u64,
+        )
+        .map_err(mesh_import_summary_audit_error)?;
+    let event_kind = MeshAuditEventKind::Import;
+    let previous_event_hash = latest_mesh_audit_event_hash(connection, workspace_id)
+        .map_err(mesh_import_summary_audit_error)?;
+    let event = compute_mesh_audit_event(&MeshAuditEventInput {
+        workspace_id: workspace_id.to_owned(),
+        event_kind,
+        peer_id: None,
+        origin_workspace_id: None,
+        target_workspace_id: None,
+        workspace_scope: Some("foreground_import".to_owned()),
+        policy_decision_id: None,
+        local_row_refs: Vec::new(),
+        cached_body_refs: Vec::new(),
+        details,
+        previous_event_hash,
+    })
+    .map_err(mesh_import_summary_audit_error)?;
+    append_mesh_audit_event(connection, &event, Some("ee mesh import"))
+        .map_err(mesh_import_summary_audit_error)?;
+    Ok(())
+}
+
+fn mesh_import_summary_audit_error(error: MeshAuditLedgerError) -> DomainError {
+    DomainError::Storage {
+        message: format!("mesh import audit failed: {error}"),
+        repair: Some(
+            "Run `ee audit verify --json`; the mesh import was rolled back with its audit."
+                .to_owned(),
+        ),
+    }
+}
+
 fn append_mesh_import_control_rejection(
     connection: &DbConnection,
     workspace_id: &str,
@@ -7008,6 +7110,8 @@ fn append_mesh_import_control_rejection(
             .map_err(mesh_import_control_audit_error)?;
     }
     let event_kind = MeshAuditEventKind::Import;
+    let previous_event_hash = latest_mesh_audit_event_hash(connection, workspace_id)
+        .map_err(mesh_import_control_audit_error)?;
     let event = compute_mesh_audit_event(&MeshAuditEventInput {
         workspace_id: workspace_id.to_owned(),
         event_kind,
@@ -7019,7 +7123,7 @@ fn append_mesh_import_control_rejection(
         local_row_refs: Vec::new(),
         cached_body_refs: Vec::new(),
         details,
-        previous_event_hash: None,
+        previous_event_hash,
     })
     .map_err(mesh_import_control_audit_error)?;
     append_mesh_audit_event(connection, &event, Some(event_kind.audit_action()))
@@ -9324,6 +9428,86 @@ max_bytes = 0
                 .is_empty(),
             "index enqueue must roll back"
         );
+        assert!(
+            connection
+                .list_audit_by_action(MeshAuditEventKind::Import.audit_action(), None)
+                .expect("list mesh import audits after rolled-back import")
+                .is_empty(),
+            "mesh import audit rows must roll back with the transaction"
+        );
+    }
+
+    #[test]
+    fn successful_mesh_import_appends_chained_audit_and_passes_verify_audit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("workspace");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        let database_path = ee_dir.join("ee.db");
+        let config_path = ee_dir.join("config.toml");
+        fs::write(&config_path, ADMITTING_REPLAY_CONFIG_TOML).expect("write replay config");
+
+        let connection = DbConnection::open_file(&database_path).expect("open db");
+        connection.migrate().expect("migrate");
+        connection
+            .insert_workspace(
+                REPLAY_WORKSPACE_ID,
+                &crate::db::CreateWorkspaceInput {
+                    path: workspace.display().to_string(),
+                    name: Some("mesh-import-audit".to_owned()),
+                },
+            )
+            .expect("insert workspace");
+        connection
+            .upsert_mesh_peer(&crate::db::UpsertMeshPeerInput {
+                workspace_id: REPLAY_WORKSPACE_ID.to_owned(),
+                peer_id: "peer_mesh_replay_counts".to_owned(),
+                origin_node_id: "node_mesh_replay_counts".to_owned(),
+                display_name: Some("peer".to_owned()),
+                policy_summary_json: None,
+                enabled: true,
+                last_seen_at: None,
+            })
+            .expect("enroll peer");
+        connection.close().expect("close db before import");
+
+        let cli = Cli::try_parse_from([
+            "ee",
+            "--workspace",
+            workspace.to_str().expect("utf8 workspace"),
+            "mesh",
+            "status",
+        ])
+        .expect("parse cli");
+        let artifact = mesh_export_artifact_for_import_counts();
+        let counts = import_mesh_artifact(Some(&database_path), &cli, &artifact)
+            .expect("import mesh artifact");
+        assert_eq!(counts.imported_event_count, 1);
+        assert_eq!(counts.imported_cursor_count, 1);
+
+        let verify_report =
+            crate::core::audit::verify_audit(&crate::core::audit::AuditVerifyOptions {
+                workspace: workspace.clone(),
+                database_path: Some(database_path.clone()),
+                ..Default::default()
+            })
+            .expect("verify_audit");
+        assert!(
+            verify_report.integrity_ok,
+            "successful mesh import must leave audit ledger healthy: {:?}",
+            verify_report.issues
+        );
+        let reopened = DbConnection::open_file(&database_path).expect("reopen db");
+        let import_audits = reopened
+            .list_audit_by_action(MeshAuditEventKind::Import.audit_action(), None)
+            .expect("list import audits");
+        assert_eq!(import_audits.len(), 1);
+        assert!(
+            import_audits[0]
+                .details
+                .as_deref()
+                .is_some_and(|details| details.contains("foreground_import"))
+        );
     }
 
     #[test]
@@ -10961,6 +11145,40 @@ max_bytes = 1048576
         drop(held_lock);
         let reacquired = try_acquire_mesh_auto_enroll_lock(&lock_path)
             .expect("lock must be acquirable again after first holder drops");
+        // Verify non-normalized path aliases collide on the canonical process gate.
+        let alias_path = workspace
+            .join(".ee")
+            .join("..")
+            .join(".ee")
+            .join(MESH_AUTO_ENROLL_LOCK_FILE);
+        assert!(matches!(
+            try_acquire_mesh_auto_enroll_lock(&alias_path),
+            Err(MeshAutoEnrollLockError::Busy)
+        ));
         drop(reacquired);
+        assert_eq!(
+            mesh_auto_enroll_lock_path(Path::new("custom.db"), &workspace),
+            mesh_auto_enroll_lock_path(Path::new("./custom.db"), &workspace)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mesh_auto_enroll_lock_refuses_symlinked_lockfile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().canonicalize().expect("canonicalize tempdir");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        let outside = workspace.join("outside.lock");
+        fs::write(&outside, b"").expect("create outside file");
+        let lock_path = ee_dir.join(MESH_AUTO_ENROLL_LOCK_FILE);
+        std::os::unix::fs::symlink(&outside, &lock_path).expect("create symlink");
+
+        let error = try_acquire_mesh_auto_enroll_lock(&lock_path)
+            .expect_err("symlinked auto-enroll lockfile must be refused");
+        assert!(
+            matches!(error, MeshAutoEnrollLockError::OpenFailed(ref msg) if msg.contains("symbolic link")),
+            "expected symlink refusal, got {error:?}"
+        );
     }
 }

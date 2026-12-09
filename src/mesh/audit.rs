@@ -5,17 +5,19 @@
 //! canonical event hashing, support-bundle projection, and repository adapter
 //! that appends mesh forensics events to the existing `audit_log` chain.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Serialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 
-use crate::db::{CreateAuditInput, DbConnection, generate_audit_id};
+use crate::db::{CreateAuditInput, DbConnection, StoredAuditEntry, generate_audit_id};
 use crate::models::DomainError;
 
 pub const MESH_AUDIT_EVENT_SCHEMA_V1: &str = "ee.mesh.audit_event.v1";
 pub const MESH_AUDIT_SUPPORT_BUNDLE_ENTRY_SCHEMA_V1: &str = "ee.mesh.audit_support_bundle_entry.v1";
 pub const MESH_AUDIT_LEDGER_MISSING_CODE: &str = "mesh_audit_ledger_missing";
 pub const MESH_AUDIT_LEDGER_CORRUPT_CODE: &str = "mesh_audit_ledger_corrupt";
+pub const MESH_AUDIT_LEDGER_REPAIR: &str = "Inspect `ee audit verify --json` and retry the mesh operation after the audit ledger is healthy.";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum MeshAuditEventKind {
@@ -68,7 +70,7 @@ impl MeshAuditEventKind {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeshAuditDetails {
     entries: BTreeMap<String, MeshAuditDetailValue>,
@@ -144,7 +146,7 @@ impl MeshAuditDetails {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum MeshAuditDetailValue {
     Count { value: u64 },
@@ -216,7 +218,9 @@ pub enum MeshAuditLedgerError {
     EmptyField { field: &'static str },
     UnsafeDetail { key: String, reason: &'static str },
     Serialize(serde_json::Error),
+    AuditRead(DomainError),
     AuditWrite(DomainError),
+    CorruptLedger { audit_id: String, reason: String },
 }
 
 impl std::fmt::Display for MeshAuditLedgerError {
@@ -227,8 +231,84 @@ impl std::fmt::Display for MeshAuditLedgerError {
                 write!(formatter, "mesh audit detail {key:?} is unsafe: {reason}")
             }
             Self::Serialize(error) => write!(formatter, "failed to serialize mesh audit: {error}"),
+            Self::AuditRead(error) => write!(formatter, "failed to read mesh audit: {error}"),
             Self::AuditWrite(error) => write!(formatter, "failed to write mesh audit: {error}"),
+            Self::CorruptLedger { audit_id, reason } => {
+                write!(
+                    formatter,
+                    "mesh audit ledger row {audit_id} is corrupt: {reason}"
+                )
+            }
         }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MeshAuditLedgerIssue {
+    pub code: &'static str,
+    pub audit_id: Option<String>,
+    pub message: String,
+    pub repair: &'static str,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MeshAuditLedgerVerification {
+    pub checked_events: usize,
+    pub verified_entries: Vec<MeshAuditSupportBundleEntry>,
+    pub issues: Vec<MeshAuditLedgerIssue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredMeshAuditEvent {
+    schema: String,
+    event_id: String,
+    event_kind: String,
+    action: String,
+    workspace_id: String,
+    #[serde(default)]
+    peer_id: Option<String>,
+    #[serde(default)]
+    origin_workspace_id: Option<String>,
+    #[serde(default)]
+    target_workspace_id: Option<String>,
+    #[serde(default)]
+    workspace_scope: Option<String>,
+    #[serde(default)]
+    policy_decision_id: Option<String>,
+    #[serde(default)]
+    local_row_refs: Vec<String>,
+    #[serde(default)]
+    cached_body_refs: Vec<String>,
+    #[serde(default)]
+    details: MeshAuditDetails,
+    #[serde(default)]
+    previous_event_hash: Option<String>,
+    event_hash: String,
+}
+
+impl StoredMeshAuditEvent {
+    fn into_event(self) -> Result<MeshAuditEvent, String> {
+        if self.schema != MESH_AUDIT_EVENT_SCHEMA_V1 {
+            return Err(format!("unexpected mesh audit schema '{}'", self.schema));
+        }
+        Ok(MeshAuditEvent {
+            schema: MESH_AUDIT_EVENT_SCHEMA_V1,
+            event_id: self.event_id,
+            event_kind: self.event_kind,
+            action: self.action,
+            workspace_id: self.workspace_id,
+            peer_id: self.peer_id,
+            origin_workspace_id: self.origin_workspace_id,
+            target_workspace_id: self.target_workspace_id,
+            workspace_scope: self.workspace_scope,
+            policy_decision_id: self.policy_decision_id,
+            local_row_refs: self.local_row_refs,
+            cached_body_refs: self.cached_body_refs,
+            details: self.details,
+            previous_event_hash: self.previous_event_hash,
+            event_hash: self.event_hash,
+        })
     }
 }
 
@@ -302,7 +382,7 @@ pub fn append_mesh_audit_event(
                 details: Some(details_json),
             },
         )
-        .map_err(|error| MeshAuditLedgerError::AuditWrite(domain_error_from(error)))?;
+        .map_err(|error| MeshAuditLedgerError::AuditWrite(domain_error_from("insert", error)))?;
     Ok(audit_id)
 }
 
@@ -320,6 +400,223 @@ pub fn support_bundle_entry(event: &MeshAuditEvent) -> MeshAuditSupportBundleEnt
         previous_event_hash: event.previous_event_hash.clone(),
         event_hash: event.event_hash.clone(),
     }
+}
+
+/// Return the canonical `event_hash` of the chronologically latest `mesh.audit.*`
+/// row for `workspace_id` so subsequent writes maintain hash-chain continuity.
+///
+/// Fails closed if the latest persisted row is malformed or fails canonical hash
+/// verification, preventing callers from silently forking a new chain over a
+/// corrupt mesh audit ledger.
+pub fn latest_mesh_audit_event_hash(
+    connection: &DbConnection,
+    workspace_id: &str,
+) -> Result<Option<String>, MeshAuditLedgerError> {
+    let mut entries = connection
+        .list_audit_entries(Some(workspace_id), None)
+        .map_err(|error| MeshAuditLedgerError::AuditRead(domain_error_from("read", error)))?;
+    entries.retain(|entry| entry.action.starts_with("mesh.audit."));
+    sort_audit_entries_chronological(&mut entries);
+    let Some(latest) = entries.last() else {
+        return Ok(None);
+    };
+    let event = parse_and_validate_mesh_audit_row(latest).map_err(|reason| {
+        MeshAuditLedgerError::CorruptLedger {
+            audit_id: latest.id.clone(),
+            reason,
+        }
+    })?;
+    Ok(Some(event.event_hash))
+}
+
+/// Verify canonical `ee.mesh.audit_event.v1` hashes, per-workspace
+/// `previous_event_hash` chain continuity, and ledger presence against persisted
+/// mesh export/import state.
+pub fn verify_mesh_audit_ledger(
+    connection: &DbConnection,
+    entries: &[StoredAuditEntry],
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+) -> Result<MeshAuditLedgerVerification, DomainError> {
+    let mut ordered = entries.to_vec();
+    sort_audit_entries_chronological(&mut ordered);
+
+    let mut expected_prev_by_workspace: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut workspaces_with_mesh_audit: BTreeSet<String> = BTreeSet::new();
+    let mut verification = MeshAuditLedgerVerification::default();
+
+    for entry in &ordered {
+        if !entry.action.starts_with("mesh.audit.") {
+            continue;
+        }
+        verification.checked_events = verification.checked_events.saturating_add(1);
+        if let Some(workspace_id) = entry.workspace_id.as_deref() {
+            workspaces_with_mesh_audit.insert(workspace_id.to_owned());
+        }
+        let in_window = entry_within_window(entry, since, until);
+
+        match parse_and_validate_mesh_audit_row(entry) {
+            Ok(event) => {
+                workspaces_with_mesh_audit.insert(event.workspace_id.clone());
+                let expected_prev = expected_prev_by_workspace
+                    .get(&event.workspace_id)
+                    .and_then(Option::as_deref);
+                if event.previous_event_hash.as_deref() != expected_prev {
+                    if in_window {
+                        verification.issues.push(MeshAuditLedgerIssue {
+                            code: MESH_AUDIT_LEDGER_CORRUPT_CODE,
+                            audit_id: Some(entry.id.clone()),
+                            message: format!(
+                                "mesh audit ledger row {} is corrupt: previous_event_hash {:?} does not match expected {:?}",
+                                entry.id, event.previous_event_hash, expected_prev
+                            ),
+                            repair: MESH_AUDIT_LEDGER_REPAIR,
+                        });
+                    }
+                } else if in_window {
+                    verification
+                        .verified_entries
+                        .push(support_bundle_entry(&event));
+                }
+                expected_prev_by_workspace.insert(event.workspace_id, Some(event.event_hash));
+            }
+            Err(reason) => {
+                if in_window {
+                    verification.issues.push(MeshAuditLedgerIssue {
+                        code: MESH_AUDIT_LEDGER_CORRUPT_CODE,
+                        audit_id: Some(entry.id.clone()),
+                        message: format!("mesh audit ledger row {} is corrupt: {reason}", entry.id),
+                        repair: MESH_AUDIT_LEDGER_REPAIR,
+                    });
+                }
+                if let Some(workspace_id) = entry.workspace_id.as_deref() {
+                    expected_prev_by_workspace.insert(workspace_id.to_owned(), None);
+                }
+            }
+        }
+    }
+
+    if since.is_none() && until.is_none() {
+        let workspaces = connection
+            .list_workspaces()
+            .map_err(|error| domain_error_from("read", error))?;
+        for workspace in workspaces {
+            if workspaces_with_mesh_audit.contains(&workspace.id) {
+                continue;
+            }
+            if workspace_has_mesh_export_import_state(connection, &workspace.id)? {
+                verification.issues.push(MeshAuditLedgerIssue {
+                    code: MESH_AUDIT_LEDGER_MISSING_CODE,
+                    audit_id: None,
+                    message: format!(
+                        "mesh audit ledger is missing for workspace {} despite persisted mesh export/import state",
+                        workspace.id
+                    ),
+                    repair: MESH_AUDIT_LEDGER_REPAIR,
+                });
+            }
+        }
+    }
+
+    Ok(verification)
+}
+
+fn sort_audit_entries_chronological(entries: &mut [StoredAuditEntry]) {
+    entries.sort_by(|left, right| {
+        left.timestamp
+            .cmp(&right.timestamp)
+            .then_with(|| left.workspace_id.cmp(&right.workspace_id))
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+fn entry_within_window(
+    entry: &StoredAuditEntry,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+) -> bool {
+    if since.is_none() && until.is_none() {
+        return true;
+    }
+    let Ok(parsed) = DateTime::parse_from_rfc3339(&entry.timestamp) else {
+        return true;
+    };
+    let instant = parsed.with_timezone(&Utc);
+    if let Some(since_bound) = since
+        && instant < since_bound
+    {
+        return false;
+    }
+    if let Some(until_bound) = until
+        && instant > until_bound
+    {
+        return false;
+    }
+    true
+}
+
+fn parse_and_validate_mesh_audit_row(entry: &StoredAuditEntry) -> Result<MeshAuditEvent, String> {
+    let raw_details = entry
+        .details
+        .as_deref()
+        .ok_or_else(|| "missing mesh audit details payload".to_owned())?;
+    let stored: StoredMeshAuditEvent = serde_json::from_str(raw_details)
+        .map_err(|error| format!("invalid mesh audit details JSON: {error}"))?;
+    let event = stored.into_event()?;
+    if event.action != entry.action {
+        return Err(format!(
+            "action '{}' does not match audit row action '{}'",
+            event.action, entry.action
+        ));
+    }
+    if entry.target_id.as_deref() != Some(event.event_id.as_str()) {
+        return Err(format!(
+            "target_id {:?} does not match event_id '{}'",
+            entry.target_id, event.event_id
+        ));
+    }
+    if entry.workspace_id.as_deref() != Some(event.workspace_id.as_str()) {
+        return Err(format!(
+            "workspace_id {:?} does not match payload workspace_id '{}'",
+            entry.workspace_id, event.workspace_id
+        ));
+    }
+    let expected_event_id = compute_event_id(&event);
+    if event.event_id != expected_event_id {
+        return Err(format!(
+            "event_id '{}' does not match canonical '{}'",
+            event.event_id, expected_event_id
+        ));
+    }
+    let expected_event_hash = compute_event_hash(&event);
+    if event.event_hash != expected_event_hash {
+        return Err(format!(
+            "event_hash '{}' does not match canonical '{}'",
+            event.event_hash, expected_event_hash
+        ));
+    }
+    Ok(event)
+}
+
+fn workspace_has_mesh_export_import_state(
+    connection: &DbConnection,
+    workspace_id: &str,
+) -> Result<bool, DomainError> {
+    match connection.list_mesh_peer_cursors(workspace_id) {
+        Ok(cursors) if !cursors.is_empty() => return Ok(true),
+        Ok(_) => {}
+        Err(error) if is_missing_mesh_table_error(&error) => return Ok(false),
+        Err(error) => return Err(domain_error_from("read", error)),
+    }
+    match connection.list_mesh_import_ledger_events_for_workspace(workspace_id) {
+        Ok(events) => Ok(!events.is_empty()),
+        Err(error) if is_missing_mesh_table_error(&error) => Ok(false),
+        Err(error) => Err(domain_error_from("read", error)),
+    }
+}
+
+fn is_missing_mesh_table_error(error: &crate::db::DbError) -> bool {
+    error.to_string().contains("no such table")
 }
 
 fn compute_event_id(event: &MeshAuditEvent) -> String {
@@ -482,13 +779,10 @@ fn looks_secret_like(value: &str) -> bool {
     .any(|needle| lower.contains(needle))
 }
 
-fn domain_error_from<E: std::fmt::Display>(error: E) -> DomainError {
+fn domain_error_from<E: std::fmt::Display>(operation: &str, error: E) -> DomainError {
     DomainError::Storage {
-        message: format!("mesh audit insert failed: {error}"),
-        repair: Some(
-            "Inspect `ee audit verify --json` and retry the mesh operation after the audit ledger is healthy."
-                .to_owned(),
-        ),
+        message: format!("mesh audit {operation} failed: {error}"),
+        repair: Some(MESH_AUDIT_LEDGER_REPAIR.to_owned()),
     }
 }
 
@@ -637,6 +931,159 @@ mod tests {
         assert!(!rendered.contains("representative_body"));
         assert!(!rendered.contains("body_cache_ref_001"));
         assert_eq!(bundle_entry.event_hash, event.event_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_mesh_audit_ledger_passes_valid_chained_events_and_projects_entries() -> TestResult {
+        let connection = fresh_db()?;
+        let first_input = fixture_input().map_err(|error| error.to_string())?;
+        let first = compute_mesh_audit_event(&first_input).map_err(|error| error.to_string())?;
+        append_mesh_audit_event(&connection, &first, Some("ee mesh export"))
+            .map_err(|error| error.to_string())?;
+
+        let latest_hash = latest_mesh_audit_event_hash(&connection, WORKSPACE_ID)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(latest_hash.as_deref(), Some(first.event_hash.as_str()));
+
+        let mut second_input = fixture_input().map_err(|error| error.to_string())?;
+        second_input.event_kind = MeshAuditEventKind::Import;
+        second_input.previous_event_hash = latest_hash;
+        let second = compute_mesh_audit_event(&second_input).map_err(|error| error.to_string())?;
+        append_mesh_audit_event(&connection, &second, Some("ee mesh import"))
+            .map_err(|error| error.to_string())?;
+
+        let entries = connection
+            .list_audit_entries(None, None)
+            .map_err(|error| error.to_string())?;
+        let verification = verify_mesh_audit_ledger(&connection, &entries, None, None)
+            .map_err(|error| error.message())?;
+        assert_eq!(verification.checked_events, 2);
+        assert!(verification.issues.is_empty(), "{:?}", verification.issues);
+        assert_eq!(verification.verified_entries.len(), 2);
+        assert_eq!(
+            verification.verified_entries[1]
+                .previous_event_hash
+                .as_deref(),
+            Some(first.event_hash.as_str())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_mesh_audit_ledger_detects_corrupt_event_hash_and_broken_chain() -> TestResult {
+        let connection = fresh_db()?;
+        let mut forged =
+            compute_mesh_audit_event(&fixture_input().map_err(|error| error.to_string())?)
+                .map_err(|error| error.to_string())?;
+        forged.event_hash = "blake3:forged_tampered_hash".to_owned();
+        let corrupt_audit_id =
+            append_mesh_audit_event(&connection, &forged, Some("ee mesh export"))
+                .map_err(|error| error.to_string())?;
+
+        let entries = connection
+            .list_audit_entries(None, None)
+            .map_err(|error| error.to_string())?;
+        let verification = verify_mesh_audit_ledger(&connection, &entries, None, None)
+            .map_err(|error| error.message())?;
+        assert_eq!(verification.issues.len(), 1);
+        assert_eq!(verification.issues[0].code, MESH_AUDIT_LEDGER_CORRUPT_CODE);
+        assert_eq!(
+            verification.issues[0].audit_id.as_deref(),
+            Some(corrupt_audit_id.as_str())
+        );
+        assert!(verification.issues[0].message.contains("mesh audit ledger"));
+        assert!(verification.issues[0].message.contains("corrupt"));
+        assert_eq!(verification.issues[0].repair, MESH_AUDIT_LEDGER_REPAIR);
+
+        let tip_error = latest_mesh_audit_event_hash(&connection, WORKSPACE_ID)
+            .expect_err("corrupt tip must fail closed");
+        assert!(tip_error.to_string().contains("corrupt"));
+
+        // Separate DB: valid first event followed by a second event whose
+        // previous_event_hash does not match the first event's canonical hash.
+        let chain_conn = fresh_db()?;
+        let first = compute_mesh_audit_event(&fixture_input().map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+        append_mesh_audit_event(&chain_conn, &first, Some("ee mesh export"))
+            .map_err(|error| error.to_string())?;
+        let mut unlinked_input = fixture_input().map_err(|error| error.to_string())?;
+        unlinked_input.event_kind = MeshAuditEventKind::Import;
+        unlinked_input.previous_event_hash = Some("blake3:wrong_predecessor_hash".to_owned());
+        let second =
+            compute_mesh_audit_event(&unlinked_input).map_err(|error| error.to_string())?;
+        let broken_audit_id = append_mesh_audit_event(&chain_conn, &second, Some("ee mesh import"))
+            .map_err(|error| error.to_string())?;
+        let chain_entries = chain_conn
+            .list_audit_entries(None, None)
+            .map_err(|error| error.to_string())?;
+        let chain_verification = verify_mesh_audit_ledger(&chain_conn, &chain_entries, None, None)
+            .map_err(|error| error.message())?;
+        assert_eq!(chain_verification.issues.len(), 1);
+        assert_eq!(
+            chain_verification.issues[0].code,
+            MESH_AUDIT_LEDGER_CORRUPT_CODE
+        );
+        assert_eq!(
+            chain_verification.issues[0].audit_id.as_deref(),
+            Some(broken_audit_id.as_str())
+        );
+        assert!(
+            chain_verification.issues[0]
+                .message
+                .contains("previous_event_hash")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_mesh_audit_ledger_detects_missing_ledger_when_mesh_cursors_exist() -> TestResult {
+        let connection = fresh_db()?;
+        connection
+            .insert_workspace(
+                "ws_mesh_missing",
+                &crate::db::CreateWorkspaceInput {
+                    path: "/tmp/ws-mesh-missing".to_owned(),
+                    name: Some("mesh-missing".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .upsert_mesh_peer(&crate::db::UpsertMeshPeerInput {
+                workspace_id: "ws_mesh_missing".to_owned(),
+                peer_id: "peer_missing_audit".to_owned(),
+                origin_node_id: "node_missing_audit".to_owned(),
+                display_name: Some("peer".to_owned()),
+                policy_summary_json: None,
+                enabled: true,
+                last_seen_at: None,
+            })
+            .map_err(|error| error.to_string())?;
+        connection
+            .upsert_mesh_peer_cursor(&crate::db::UpsertMeshPeerCursorInput {
+                workspace_id: "ws_mesh_missing".to_owned(),
+                peer_id: "peer_missing_audit".to_owned(),
+                origin_node_id: "node_missing_audit".to_owned(),
+                origin_workspace_id: "ws_origin".to_owned(),
+                last_seq: 1,
+                tip_event_hash: Some("blake3:tip".to_owned()),
+                tip_audit_hash: None,
+                status: "current".to_owned(),
+                updated_at: None,
+            })
+            .map_err(|error| error.to_string())?;
+
+        let entries = connection
+            .list_audit_entries(None, None)
+            .map_err(|error| error.to_string())?;
+        let verification = verify_mesh_audit_ledger(&connection, &entries, None, None)
+            .map_err(|error| error.message())?;
+        assert_eq!(verification.checked_events, 0);
+        assert_eq!(verification.issues.len(), 1);
+        assert_eq!(verification.issues[0].code, MESH_AUDIT_LEDGER_MISSING_CODE);
+        assert!(verification.issues[0].message.contains("mesh audit ledger"));
+        assert!(verification.issues[0].message.contains("missing"));
+        assert_eq!(verification.issues[0].repair, MESH_AUDIT_LEDGER_REPAIR);
         Ok(())
     }
 }

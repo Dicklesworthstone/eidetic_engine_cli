@@ -1776,6 +1776,7 @@ fn persist_sync_round_events(
         None => String::new(),
     };
     let mut imported = 0_u32;
+    let mut persisted = 0_u32;
     for event in events {
         let parsed = serde_json::from_str::<serde_json::Value>(&event.payload_json).ok();
         let event_validity = if parsed.is_some() {
@@ -1892,9 +1893,59 @@ fn persist_sync_round_events(
                 imported_at: None,
             })
             .is_ok()
-            && may_append
         {
-            imported = imported.saturating_add(1);
+            persisted = persisted.saturating_add(1);
+            if may_append {
+                imported = imported.saturating_add(1);
+            }
+        }
+    }
+    if persisted > 0 {
+        let mut details = crate::mesh::audit::MeshAuditDetails::default();
+        if let Err(error) = details
+            .insert_count("persisted_event_count", u64::from(persisted))
+            .and_then(|()| details.insert_count("admitted_event_count", u64::from(imported)))
+            .and_then(|()| {
+                details.insert_digest(
+                    "peer_id_hash",
+                    &format!(
+                        "blake3:{}",
+                        blake3::hash(producer_peer_id.as_bytes()).to_hex()
+                    ),
+                )
+            })
+            .and_then(|()| {
+                let previous_event_hash = crate::mesh::audit::latest_mesh_audit_event_hash(
+                    &connection,
+                    snapshot.workspace_id.as_str(),
+                )?;
+                let event = crate::mesh::audit::compute_mesh_audit_event(
+                    &crate::mesh::audit::MeshAuditEventInput {
+                        workspace_id: snapshot.workspace_id.clone(),
+                        event_kind: crate::mesh::audit::MeshAuditEventKind::Import,
+                        peer_id: None,
+                        origin_workspace_id: None,
+                        target_workspace_id: None,
+                        workspace_scope: Some("sync_round_import".to_owned()),
+                        policy_decision_id: None,
+                        local_row_refs: Vec::new(),
+                        cached_body_refs: Vec::new(),
+                        details,
+                        previous_event_hash,
+                    },
+                )?;
+                crate::mesh::audit::append_mesh_audit_event(
+                    &connection,
+                    &event,
+                    Some("ee mesh sync"),
+                )
+            })
+        {
+            tracing::warn!(
+                workspace_id = snapshot.workspace_id.as_str(),
+                error = %error,
+                "failed to append mesh sync import audit event"
+            );
         }
     }
     if let Err(error) = crate::mesh::team::apply_imported_team_port_migrations(

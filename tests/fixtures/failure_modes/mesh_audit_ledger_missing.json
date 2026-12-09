@@ -7,8 +7,6 @@
   },
   "surfaces": ["mesh audit", "support bundle"],
   "severity": "high",
-  "not_yet_emitted": true,
-  "not_yet_emitted_reason": "No production code references this code. There is no ee mesh audit command, and nothing reads the mesh audit ledger back or checks its hash chain; only compute_mesh_audit_event and append_mesh_audit_event are called.",
   "repair_present": true,
   "trigger": {
     "description": "A mesh command or support-bundle projection cannot find any mesh audit ledger rows for a workspace that has mesh export/import state.",
@@ -17,7 +15,7 @@
       "enroll and enable a mesh peer; record its returned opaque peerId as <peer-id>",
       "ee mesh export --workspace . --peer <peer-id> --json"
     ],
-    "invocation": "ee audit timeline --workspace . --surface mesh --json"
+    "invocation": "ee audit verify --workspace . --json"
   },
   "expected_emission": {
     "code": "mesh_audit_ledger_missing",
