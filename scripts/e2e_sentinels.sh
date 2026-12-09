@@ -29,8 +29,9 @@ harness_init "sentinels"
 ee_json() { "$EE_BIN" "$@" || true; }
 
 db_state_hash() {
+    local db_path="${WS_DB:-${EE_DATABASE_PATH:-$WS/.ee/ee.db}}"
     {
-        for path in "$WS/.ee/ee.db" "$WS/.ee/ee.db-wal"; do
+        for path in "$db_path" "$db_path-wal"; do
             if [[ -f "$path" ]]; then
                 shasum -a 256 "$path"
             else
@@ -50,6 +51,10 @@ printf '{"title":"demo.v1","properties":{"memoryId":{"type":"string"}}}\n' \
 step "init workspace"
 init_out="$(ee_json init --workspace "$WS" --json)"
 assert_jq "$init_out" '.success == true' "ee init succeeds"
+WS_DB="$(printf '%s' "$init_out" | jq -r '.data.databasePath // empty')"
+if [[ -z "$WS_DB" ]]; then
+    WS_DB="${EE_DATABASE_PATH:-$WS/.ee/ee.db}"
+fi
 
 step "reject unknown sentinel kinds before memory mutation"
 before_unknown="$(ee_json memory list --workspace "$WS" --json)"
@@ -368,7 +373,7 @@ assert_jq "$why" \
 
 step "shared database checks probe only the addressed workspace"
 with_temp_workspace SECOND_WS
-shared_db="$WS/.ee/ee.db"
+shared_db="$WS_DB"
 printf 'ready\n' >"$SECOND_WS/second-only.marker"
 second_mem="$(ee_json remember "Second workspace release gate" --workspace "$SECOND_WS" \
     --database "$shared_db" --sentinel path_exists:second-only.marker --json)"
@@ -393,16 +398,13 @@ with_temp_workspace BROKEN_REVIVAL_WS
 broken_init="$(ee_json init --workspace "$BROKEN_REVIVAL_WS" --json)"
 assert_jq "$broken_init" '.success == true' \
     "broken-revival fixture workspace initializes"
-# Sabotage the database the commands actually OPEN, which is the
-# workspace-relative one. `with_temp_workspace` exports EE_DATABASE_PATH
-# (scripts/lib/e2e_harness.sh:331) pointing at <ws>/db/ee.db, but nothing on
-# this path reads that variable: `handle_insights` (src/cli/mod.rs:19009) is
-# its only CLI consumer, while `init` and `orient` resolve
-# <workspace>/.ee/ee.db. Aiming at $EE_DATABASE_PATH made the `mv` below fail
-# with "No such file or directory"; the script has no `set -e`, so it carried
-# on, created a directory nothing opens, and left the real database intact --
-# orient then had nothing to degrade about and the assertion could not pass.
-BROKEN_REVIVAL_DB="$BROKEN_REVIVAL_WS/.ee/ee.db"
+# Sabotage the database that `init` and `orient` actually open (honoring
+# `EE_DATABASE_PATH` / `[storage].database_path` per `.98` rather than hardcoding
+# `<workspace>/.ee/ee.db`).
+BROKEN_REVIVAL_DB="$(printf '%s' "$broken_init" | jq -r '.data.databasePath // empty')"
+if [[ -z "$BROKEN_REVIVAL_DB" ]]; then
+    BROKEN_REVIVAL_DB="${EE_DATABASE_PATH:-$BROKEN_REVIVAL_WS/.ee/ee.db}"
+fi
 # Assert the precondition rather than assuming it. This red stayed obscure as
 # long as it did precisely because a silent `mv` failure had quietly converted
 # a product-behavior assertion into a path-spelling one; if the layout drifts

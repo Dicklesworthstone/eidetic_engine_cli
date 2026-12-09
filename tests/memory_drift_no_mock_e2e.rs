@@ -1689,3 +1689,55 @@ fn memory_drift_claim_gate_read_collection_ignores_writer_flock() -> TestResult 
     )?;
     Ok(())
 }
+
+/// bd-49mts / bd-reality-core-convergence-1azkt.100: execute both real-binary
+/// code-anchor and freshness-steward E2E scripts against the compiled `ee`
+/// binary with zero skipped drops and full freshness/revalidate assertions.
+#[cfg(unix)]
+#[test]
+fn e2e_anchors_and_freshness_real_binary_scripts_pass_with_zero_drops() -> TestResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ee_bin = PathBuf::from(env!("CARGO_BIN_EXE_ee"));
+    for script_rel in ["scripts/e2e_anchors.sh", "scripts/e2e_anchors_freshness.sh"] {
+        let temp = tempfile::tempdir().map_err(|error| format!("isolated tempdir: {error}"))?;
+        let e2e_tmp = temp.path().join("tmp");
+        fs::create_dir_all(&e2e_tmp).map_err(|error| format!("create e2e tmpdir: {error}"))?;
+        let output = std::process::Command::new("bash")
+            .arg(manifest_dir.join(script_rel))
+            .current_dir(&manifest_dir)
+            .env_remove("EE_DATABASE_PATH")
+            .env_remove("EE_INDEX_DIR")
+            .env_remove("EE_FS_BOUNDARY")
+            .env_remove("EE_CONFIG_PATH")
+            .env_remove("EE_WORKSPACE")
+            .env_remove("EE_TEST_LOG_PATH")
+            .env("HOME", temp.path().join("home"))
+            .env("XDG_DATA_HOME", temp.path().join("xdg-data"))
+            .env("XDG_CONFIG_HOME", temp.path().join("xdg-config"))
+            .env("EE_E2E_TMPDIR", &e2e_tmp)
+            .env("EE_EMBED_DOWNLOAD", "off")
+            .env("EE_BIN", &ee_bin)
+            .env("EE_BINARY", &ee_bin)
+            .output()
+            .map_err(|error| format!("run {script_rel}: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure(
+            output.status.success(),
+            format!(
+                "{script_rel} failed with status={:?} code={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+                output.status.code(),
+            ),
+        )?;
+        ensure(
+            stderr.contains("0 drops"),
+            format!(
+                "{script_rel} must report zero drops (status={:?} code={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+                output.status.code(),
+            ),
+        )?;
+    }
+    Ok(())
+}

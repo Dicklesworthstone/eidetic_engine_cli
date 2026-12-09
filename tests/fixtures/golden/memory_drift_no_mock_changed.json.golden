@@ -78,7 +78,8 @@
     ],
     "degradedCodes": [
       "memory_drift_source_changed",
-      "search_index_stale"
+      "search_index_stale",
+      "search_live_snapshot_lexical"
     ]
   }
 }

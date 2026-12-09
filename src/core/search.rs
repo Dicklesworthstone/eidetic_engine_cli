@@ -23787,6 +23787,189 @@ mod tests {
     }
 
     #[test]
+    fn similar_live_posture_in_workspace_succeeds_and_rejects_cross_workspace_seeds_without_nested_tx()
+    -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let ws_a = temp.path().join("ws_a");
+        let ws_b = temp.path().join("ws_b");
+        let idx_a = temp.path().join("idx_a");
+        let idx_b = temp.path().join("idx_b");
+        let shared_dir = temp.path().join("shared");
+        std::fs::create_dir_all(&ws_a).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&ws_b).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&idx_a).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&idx_b).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&shared_dir).map_err(|error| error.to_string())?;
+        let database_path = shared_dir.join("ee.db");
+
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let ws_a_id = crate::core::curate::stable_workspace_id(&ws_a);
+        let ws_b_id = crate::core::curate::stable_workspace_id(&ws_b);
+        connection
+            .insert_workspace(
+                &ws_a_id,
+                &CreateWorkspaceInput {
+                    path: ws_a.display().to_string(),
+                    name: Some("similar-live-a".to_string()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .insert_workspace(
+                &ws_b_id,
+                &CreateWorkspaceInput {
+                    path: ws_b.display().to_string(),
+                    name: Some("similar-live-b".to_string()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+
+        let secret_sentinel = "BD831_WS_B_SECRET_TOKEN_cross_workspace_release_runbook";
+        let seed_b_id = "mem_000000000000000000000000b1";
+        let neighbor_b_id = "mem_000000000000000000000000b2";
+        let mem_a_id = "mem_000000000000000000000000a1";
+        let seed_b_content = format!(
+            "Release runbook verification checklist {secret_sentinel} before shipping artifacts."
+        );
+        let neighbor_b_content =
+            "Release runbook verification checklist before shipping artifacts across targets.";
+        let mem_a_content = "Workspace A unrelated design notes.";
+        connection
+            .insert_memory(seed_b_id, &test_memory_input(&ws_b_id, &seed_b_content))
+            .map_err(|error| error.to_string())?;
+        connection
+            .insert_memory(
+                neighbor_b_id,
+                &test_memory_input(&ws_b_id, neighbor_b_content),
+            )
+            .map_err(|error| error.to_string())?;
+        connection
+            .insert_memory(mem_a_id, &test_memory_input(&ws_a_id, mem_a_content))
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+
+        let docs_b = vec![
+            IndexableDocument::new(seed_b_id, seed_b_content),
+            IndexableDocument::new(neighbor_b_id, neighbor_b_content),
+        ];
+        let docs_a = vec![IndexableDocument::new(mem_a_id, mem_a_content)];
+        let build_idx_b = idx_b.clone();
+        let build_idx_a = idx_a.clone();
+        crate::core::run_cli_future(async move {
+            let cx = asupersync::Cx::for_testing();
+            for (dir, docs) in [(build_idx_b, docs_b), (build_idx_a, docs_a)] {
+                let stack = EmbedderStack::from_parts(
+                    Arc::new(HashEmbedder::default_256()) as Arc<dyn Embedder>,
+                    None,
+                );
+                #[cfg(feature = "lexical-bm25")]
+                let lexical_docs = docs.clone();
+                IndexBuilder::new(&dir)
+                    .with_embedder_stack(stack)
+                    .add_documents(docs)
+                    .build(&cx)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                #[cfg(feature = "lexical-bm25")]
+                crate::core::index::build_lexical_tier(&cx, &dir, &lexical_docs)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<(), String>(())
+        })
+        .map_err(|error| error.to_string())??;
+        write_current_index_metadata(&idx_b, 2)?;
+        write_current_index_metadata(&idx_a, 1)?;
+
+        // Exercise the REAL production entrypoint (`run_similar_with_cx`, with
+        // `embedding_posture_override: None`) so `current_embedding_posture_in_current_snapshot`
+        // runs inside the active `RevisionReadSnapshot` without opening a nested
+        // transaction (bd-reality-core-convergence-1azkt.83.1).
+        let pos_options = SimilarOptions {
+            workspace_path: ws_b.clone(),
+            database_path: Some(database_path.clone()),
+            index_dir: Some(idx_b.clone()),
+            memory_id: seed_b_id.to_owned(),
+            limit: 3,
+            min_score: Some(0.0),
+            speed: SpeedMode::Default,
+            explain: false,
+            as_of: None,
+            include_tombstoned: false,
+            include_expired: false,
+            include_future: false,
+            include_stale: false,
+            memory_scope: MemoryScope::Swarm,
+            strict_scope: false,
+        };
+        let similar = crate::core::run_cli_future(async {
+            let cx = asupersync::Cx::for_testing();
+            run_similar_with_cx(&cx, &pos_options).await
+        })
+        .map_err(|error| error.to_string())?
+        .map_err(|error| {
+            format!("valid in-workspace similar must succeed without nested tx: {error}")
+        })?;
+        assert_eq!(similar.target_memory_id, seed_b_id);
+        assert!(
+            similar
+                .report
+                .results
+                .iter()
+                .all(|hit| hit.doc_id != seed_b_id),
+            "seed memory must be excluded from its own neighbor list"
+        );
+
+        for (label, scope, strict_scope) in [
+            ("strict_self", MemoryScope::SelfOnly, true),
+            ("default_swarm", MemoryScope::Swarm, false),
+        ] {
+            let neg_options = SimilarOptions {
+                workspace_path: ws_a.clone(),
+                database_path: Some(database_path.clone()),
+                index_dir: Some(idx_a.clone()),
+                memory_id: seed_b_id.to_owned(),
+                limit: 3,
+                min_score: Some(0.0),
+                speed: SpeedMode::Default,
+                explain: false,
+                as_of: None,
+                include_tombstoned: false,
+                include_expired: false,
+                include_future: false,
+                include_stale: false,
+                memory_scope: scope,
+                strict_scope,
+            };
+            let error = match crate::core::run_cli_future(async {
+                let cx = asupersync::Cx::for_testing();
+                run_similar_with_cx(&cx, &neg_options).await
+            })
+            .map_err(|err| err.to_string())?
+            {
+                Ok(report) => {
+                    return Err(format!(
+                        "cross-workspace similar ({label}) must reject foreign seed, got {report:?}"
+                    ));
+                }
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, SimilarError::MemoryNotFound { ref memory_id } if memory_id == seed_b_id),
+                "cross-workspace similar ({label}) must return MemoryNotFound, got {error:?}"
+            );
+            assert!(
+                !error.to_string().contains(secret_sentinel),
+                "cross-workspace similar ({label}) leaked secret sentinel: {error}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn search_revision_metadata_is_absent_by_default_and_stable_when_revisable() {
         let report = SearchReport {
             index_freshness: None,

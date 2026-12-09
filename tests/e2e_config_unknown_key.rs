@@ -1000,3 +1000,48 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
     )?;
     Ok(())
 }
+
+/// bd-reality-core-convergence-1azkt.101: execute Part 2 (black-box no-mock CLI
+/// E2E covering V135 recorder links + backup/restore, freshness_sweep, .98
+/// wired vs retired config keys, outcome calibration, pack/why --cards,
+/// write_immune hold + whitelist + release, and query_miss_cluster privacy)
+/// against the compiled `ee` binary on remote RCH workers.
+#[cfg(unix)]
+#[test]
+fn e2e_reality_check_convergence_part2_runs_real_binary() -> TestResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ee_bin = PathBuf::from(env!("CARGO_BIN_EXE_ee"));
+    let output = Command::new("bash")
+        .arg(manifest_dir.join("scripts/e2e_reality_check_convergence.sh"))
+        .arg("--e2e-only")
+        .arg("--ee-bin")
+        .arg(&ee_bin)
+        .current_dir(&manifest_dir)
+        .env_remove("EE_DATABASE_PATH")
+        .env_remove("EE_INDEX_DIR")
+        .env_remove("EE_FS_BOUNDARY")
+        .env_remove("EE_CONFIG_PATH")
+        .env_remove("EE_WORKSPACE")
+        .env_remove("EE_TEST_LOG_PATH")
+        .env("EE_EMBED_DOWNLOAD", "off")
+        .output()
+        .map_err(|error| format!("run scripts/e2e_reality_check_convergence.sh: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure(
+        output.status.success(),
+        format!(
+            "scripts/e2e_reality_check_convergence.sh --e2e-only failed with status={:?} code={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
+            output.status.code(),
+        ),
+    )?;
+    ensure(
+        stdout.contains("EE_RC20261202_101_E2E_RC=0"),
+        format!(
+            "missing EE_RC20261202_101_E2E_RC=0 marker (status={:?} code={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
+            output.status.code(),
+        ),
+    )
+}

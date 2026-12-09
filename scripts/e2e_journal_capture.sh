@@ -152,7 +152,6 @@ assert_persisted_redaction() {
 }
 
 with_temp_workspace WS
-JOURNAL_DATABASE_PATH="$WS/.ee/ee.db"
 SESSION="journal-capture-${BASHPID:-$$}"
 CMD="cargo test --lib journal_capture"
 SECRET="sk-proj-journal-capture-raw-secret-0000000000000000"
@@ -160,6 +159,10 @@ SECRET="sk-proj-journal-capture-raw-secret-0000000000000000"
 step "init journal capture workspace"
 init_out="$(ee_json --workspace "$WS" init --json)"
 assert_jq "$init_out" '.success == true' "ee init succeeds"
+JOURNAL_DATABASE_PATH="$(json_value "$init_out" '.data.databasePath // empty')"
+if [ -z "$JOURNAL_DATABASE_PATH" ]; then
+    JOURNAL_DATABASE_PATH="${EE_DATABASE_PATH:-$WS/.ee/ee.db}"
+fi
 
 step "append one hook-style command failure"
 append_out="$(ee_json --workspace "$WS" journal append \

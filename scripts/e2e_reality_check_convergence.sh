@@ -6,12 +6,17 @@
 #
 # Usage:
 #   scripts/e2e_reality_check_convergence.sh --mutation-only [--event-log <path>]
+#   scripts/e2e_reality_check_convergence.sh --e2e-only --ee-bin <path> [--event-log <path>]
 #   scripts/e2e_reality_check_convergence.sh --ee-bin <path> [--event-log <path>]
 #
 # Modes:
 #   --mutation-only   Run Part 1 (all 9 static/hygiene/governance gates and
 #                     their positive+negative mutation self-test arms). Emits
 #                     EE_RC20261202_101_MUTATION_RC=<0|1>.
+#   --e2e-only        Run Part 2 alone (black-box no-mock CLI E2E against
+#                     `--ee-bin`, suitable for git-less/.beads-less remote RCH
+#                     workers when Part 1 runs locally). Emits
+#                     EE_RC20261202_101_E2E_RC=<0|1>.
 #   --ee-bin <path>   Run Part 1 AND Part 2 (black-box no-mock CLI E2E against
 #                     a single compiled nightly-2026-12-02 ee binary covering
 #                     V135 recorder links + backup/restore, freshness_sweep,
@@ -31,6 +36,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 MUTATION_ONLY="false"
+E2E_ONLY="false"
 EE_BIN_ARG="${EE_BIN:-}"
 EVENT_LOG=""
 
@@ -38,6 +44,10 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --mutation-only)
             MUTATION_ONLY="true"
+            shift
+            ;;
+        --e2e-only)
+            E2E_ONLY="true"
             shift
             ;;
         --ee-bin)
@@ -67,7 +77,12 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-exec python3 - "$REPO_ROOT" "$MUTATION_ONLY" "$EE_BIN_ARG" "$EVENT_LOG" <<'PY'
+if [ "$MUTATION_ONLY" = "true" ] && [ "$E2E_ONLY" = "true" ]; then
+    echo "error: --mutation-only and --e2e-only cannot be combined" >&2
+    exit 2
+fi
+
+exec python3 - "$REPO_ROOT" "$MUTATION_ONLY" "$E2E_ONLY" "$EE_BIN_ARG" "$EVENT_LOG" <<'PY'
 import json
 import os
 import pathlib
@@ -78,8 +93,9 @@ import time
 
 REPO_ROOT = pathlib.Path(sys.argv[1]).resolve()
 MUTATION_ONLY = sys.argv[2] == "true"
-EE_BIN = sys.argv[3].strip()
-EVENT_LOG = sys.argv[4].strip()
+E2E_ONLY = sys.argv[3] == "true"
+EE_BIN = sys.argv[4].strip()
+EVENT_LOG = sys.argv[5].strip()
 
 events = []
 failures = []
@@ -236,13 +252,27 @@ def _check_hygiene_json(stdout):
         payload = json.loads(stdout)
     except Exception as exc:
         return False, f"invalid JSON from ci_proof_lane_hygiene.sh: {exc}"
-    highest = payload.get("highestSeverity") or payload.get("highest_severity") or ""
+    summary = payload.get("summary") or {}
+    highest = (
+        summary.get("highestSeverity")
+        or summary.get("highest_severity")
+        or payload.get("highestSeverity")
+        or payload.get("highest_severity")
+        or ""
+    )
     findings = payload.get("findings") or []
-    probe_failed = [f for f in findings if f.get("code") == "surface_probe_failed"]
+    probe_failed = [
+        f
+        for f in findings
+        if f.get("verdict") == "surface_probe_failed"
+        or f.get("code") in ("surface_probe_failed", "proof_lane_surface_probe_missing")
+    ]
     if probe_failed:
         return False, f"surface_probe_failed still present: {probe_failed}"
-    if highest in ("medium", "high", "critical"):
-        return False, f"highestSeverity={highest} must be below medium"
+    if findings and not highest:
+        return False, f"missing summary.highestSeverity with {len(findings)} findings"
+    if highest in ("warning", "medium", "high", "critical"):
+        return False, f"highestSeverity={highest} must be below medium/warning"
     return True, f"highestSeverity={highest or 'none'} findings={len(findings)}"
 
 
@@ -1064,12 +1094,14 @@ def run_part2_cli_e2e(ee_bin):
 
 
 def main():
-    run_part1_mutation_gates()
+    if not E2E_ONLY:
+        run_part1_mutation_gates()
     if MUTATION_ONLY:
         rc = 0 if not failures else 1
         print(f"EE_RC20261202_101_MUTATION_RC={rc}", flush=True)
         sys.exit(rc)
 
+    marker = "EE_RC20261202_101_E2E_RC" if E2E_ONLY else "EE_RC20261202_101_RC"
     if not EE_BIN or not os.path.isfile(EE_BIN) or not os.access(EE_BIN, os.X_OK):
         emit_event(
             "cli_e2e_preflight",
@@ -1081,12 +1113,12 @@ def main():
             f"executable --ee-bin / EE_BIN required for full companion suite (got: {EE_BIN!r}); pass --mutation-only for Part 1 alone",
             REPO_ROOT,
         )
-        print("EE_RC20261202_101_RC=1", flush=True)
+        print(f"{marker}=1", flush=True)
         sys.exit(2)
 
     run_part2_cli_e2e(EE_BIN)
     rc = 0 if not failures else 1
-    print(f"EE_RC20261202_101_RC={rc}", flush=True)
+    print(f"{marker}={rc}", flush=True)
     sys.exit(rc)
 
 
