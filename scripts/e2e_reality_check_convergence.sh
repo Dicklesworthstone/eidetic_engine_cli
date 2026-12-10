@@ -931,6 +931,132 @@ def run_part2_cli_e2e(ee_bin):
                 ),
             )
 
+        # Verify curation.harmful_weight = 4.5 also applies when a quarantined harmful feedback
+        # event is released from quarantine (rfm-043)
+        qhw_ws = sandbox / "quarantine-harmful-weight-ws"
+        qhw_ws.mkdir(parents=True, exist_ok=True)
+        run_ee_json(
+            ee_bin,
+            ["--workspace", str(qhw_ws), "--json", "init"],
+            env,
+            0,
+            "e2e_qhw_init",
+            "positive",
+            "cli_e2e_config_98",
+            qhw_ws,
+        )
+        (qhw_ws / ".ee" / "config.toml").write_text(
+            "[feedback]\nharmful_per_source_per_hour = 1\n\n[curation]\nharmful_weight = 4.5\n",
+            encoding="utf-8",
+        )
+        qhw_ids = []
+        for idx in (1, 2):
+            _, rem = run_ee_json(
+                ee_bin,
+                [
+                    "--workspace",
+                    str(qhw_ws),
+                    "--json",
+                    "remember",
+                    f"rfm043 quarantine release target memory {idx} for harmful weight verification.",
+                    "--level",
+                    "semantic",
+                    "--kind",
+                    "fact",
+                ],
+                env,
+                0,
+                f"e2e_qhw_remember_{idx}",
+                "positive",
+                "cli_e2e_config_98",
+                qhw_ws,
+            )
+            qhw_ids.append(str(((rem or {}).get("data") or {}).get("memoryId") or ""))
+        if all(qhw_ids):
+            run_ee_json(
+                ee_bin,
+                [
+                    "--workspace",
+                    str(qhw_ws),
+                    "--json",
+                    "outcome",
+                    qhw_ids[0],
+                    "--signal",
+                    "harmful",
+                    "--source-id",
+                    "rc101-qhw-source",
+                    "--reason",
+                    "rfm043 fill harmful burst budget",
+                ],
+                env,
+                0,
+                "e2e_qhw_first_harmful_accepted",
+                "positive",
+                "cli_e2e_config_98",
+                qhw_ws,
+            )
+            _, q_out = run_ee_json(
+                ee_bin,
+                [
+                    "--workspace",
+                    str(qhw_ws),
+                    "--json",
+                    "outcome",
+                    qhw_ids[1],
+                    "--signal",
+                    "harmful",
+                    "--source-id",
+                    "rc101-qhw-source",
+                    "--reason",
+                    "rfm043 trigger harmful burst quarantine",
+                ],
+                env,
+                0,
+                "e2e_qhw_second_harmful_quarantined",
+                "negative",
+                "cli_e2e_config_98",
+                qhw_ws,
+                check_fn=lambda j, _: (
+                    (j.get("data") or {}).get("status") == "feedback_quarantined"
+                    and bool(((j.get("data") or {}).get("quarantine") or {}).get("id")),
+                    f"status={(j.get('data') or {}).get('status')} quarantine.id={((j.get('data') or {}).get('quarantine') or {}).get('id')}",
+                ),
+            )
+            qhw_qid = str((((q_out or {}).get("data") or {}).get("quarantine") or {}).get("id") or "")
+            if qhw_qid:
+                run_ee_json(
+                    ee_bin,
+                    ["--workspace", str(qhw_ws), "--json", "outcome", "quarantine", "release", qhw_qid],
+                    env,
+                    0,
+                    "e2e_qhw_quarantine_release_applies_configured_weight",
+                    "positive",
+                    "cli_e2e_config_98",
+                    qhw_ws,
+                    check_fn=lambda j, _: (
+                        (j.get("data") or {}).get("status") == "released"
+                        and bool((j.get("data") or {}).get("feedbackEventId")),
+                        f"status={(j.get('data') or {}).get('status')} feedbackEventId={(j.get('data') or {}).get('feedbackEventId')}",
+                    ),
+                )
+                run_ee_json(
+                    ee_bin,
+                    ["--workspace", str(qhw_ws), "--json", "why", qhw_ids[1]],
+                    env,
+                    0,
+                    "e2e_qhw_released_posterior_honors_harmful_weight",
+                    "positive",
+                    "cli_e2e_config_98",
+                    qhw_ws,
+                    check_fn=lambda j, _: (
+                        isinstance(((j.get("data") or {}).get("bayesPosterior") or {}).get("beta"), (int, float))
+                        and abs(float(j["data"]["bayesPosterior"]["beta"]) - 5.0) < 1e-6,
+                        f"bayesPosterior.beta={((j.get('data') or {}).get('bayesPosterior') or {}).get('beta')}",
+                    ),
+                )
+            else:
+                failures.append(("e2e_qhw_quarantine_id", "2nd harmful outcome missing quarantineId"))
+
         # Verify runtime.import_batch_size = 1 validates the full JSONL input and commits atomically (rfm-042)
         jsonl_ws = sandbox / "jsonl-batch-ws"
         jsonl_ws.mkdir(parents=True, exist_ok=True)
@@ -963,7 +1089,7 @@ def run_part2_cli_e2e(ee_bin):
                 "workspace_path": "/source",
                 "export_scope": "memories",
                 "redaction_level": "none",
-                "record_count": 4,
+                "record_count": 3,
                 "ee_version": "0.20.0",
                 "hostname": None,
                 "export_id": "exp-rc101-batch-001",
