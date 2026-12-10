@@ -129,6 +129,10 @@ const PACK_MIN_P50_SPEEDUP: f64 = 2.0;
 const BENCH_OPERATING_PROFILE: &str = "portable";
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 const BENCH_PACK_PROFILE: &str = "balanced";
+/// The pinned `portable` operating profile caps `--candidate-pool 100` to
+/// `max_candidate_memories = 48` (`src/core/profile.rs`).
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+const BENCH_PORTABLE_CANDIDATE_POOL: u64 = 48;
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 const DAEMON_MAX_RSS_BYTES: u64 = 1_500_000_000;
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -1166,6 +1170,17 @@ fn required_public_daemon_timing_ms(payload: &JsonValue, field: &str) -> f64 {
         })
 }
 
+/// Optional daemon timing phase (e.g. `embedderPreparation` is `null` when the
+/// pre-warmed resident daemon skips `search::embedderPrepare`).
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn optional_public_daemon_timing_ms(payload: &JsonValue, field: &str) -> f64 {
+    match payload.pointer(&format!("/data/daemonTiming/{field}")) {
+        Some(JsonValue::Null) => 0.0,
+        Some(_) => required_public_daemon_timing_ms(payload, field),
+        None => panic!("public daemon timing field {field} absent from daemonTiming: {payload}"),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn run_daemon_deep_timing_probe(
     ee_binary: &Path,
@@ -1246,7 +1261,7 @@ fn run_daemon_deep_timing_probe(
     );
     DaemonDeepTimingObservation {
         daemon_total_ms: required_public_daemon_timing_ms(&payload, "daemonTotal"),
-        embedder_preparation_ms: required_public_daemon_timing_ms(&payload, "embedderPreparation"),
+        embedder_preparation_ms: optional_public_daemon_timing_ms(&payload, "embedderPreparation"),
         index_open_ms: required_public_daemon_timing_ms(&payload, "indexOpen"),
         query_ms: required_public_daemon_timing_ms(&payload, "query"),
         results: rendered.results,
@@ -2479,7 +2494,7 @@ fn assert_pack_performance_report(
     );
     assert_eq!(
         payload.pointer("/data/queryPlan/requestedCandidatePool"),
-        Some(&json!(100))
+        Some(&json!(BENCH_PORTABLE_CANDIDATE_POOL))
     );
     assert_eq!(
         payload.pointer("/data/queryPlan/maxTokens"),
@@ -3066,7 +3081,7 @@ mod pack_benchmark_contracts {
                     "activeProfile": BENCH_OPERATING_PROFILE, "source": "workspace_config",
                 },
                 "queryPlan": {
-                    "profile": BENCH_PACK_PROFILE, "requestedCandidatePool": 100,
+                    "profile": BENCH_PACK_PROFILE, "requestedCandidatePool": BENCH_PORTABLE_CANDIDATE_POOL,
                     "maxTokens": 400, "sourceModeRequested": "hybrid",
                     "sourceModeApplied": "hybrid", "strictSourceMode": true,
                     "fallbackApplied": false,
@@ -3105,6 +3120,25 @@ mod pack_benchmark_contracts {
                 );
             }
         }
+        let null_prep = json!({"data": {"daemonTiming": {"embedderPreparation": null}}});
+        assert_eq!(
+            optional_public_daemon_timing_ms(&null_prep, "embedderPreparation"),
+            0.0
+        );
+        let timed_prep =
+            json!({"data": {"daemonTiming": {"embedderPreparation": {"elapsedMs": 1.25}}}});
+        assert_eq!(
+            optional_public_daemon_timing_ms(&timed_prep, "embedderPreparation"),
+            1.25
+        );
+        let bad_prep =
+            json!({"data": {"daemonTiming": {"embedderPreparation": {"elapsedMs": -1.0}}}});
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _ = optional_public_daemon_timing_ms(&bad_prep, "embedderPreparation");
+            })
+            .is_err()
+        );
     }
 
     #[test]
