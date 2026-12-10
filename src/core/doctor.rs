@@ -18,7 +18,7 @@ use crate::config::{EmbeddingTrapEnvVar, EnvVar, read_env_var, read_env_var_os, 
 use crate::core::agent_detect::{AgentInventoryReport, AgentInventoryStatus};
 use crate::db::{
     CreateMemoryInput, DbConnection, ForeignKeyCheckResult, IntegrityCheckResult,
-    ProvenanceSampleVerificationReport, ReferenceIntegrityReport,
+    ProvenanceSampleVerificationReport, ReferenceIntegrityReport, SqliteMasterRowOrderCheckResult,
     shard::{
         ShardFanoutPosture, ShardFanoutResolverInput, resolve_shard_fanout_status,
         shard_fanout_enabled_from_env_value,
@@ -2063,6 +2063,7 @@ impl IntegrityDiagnosticsReport {
         ));
 
         checks.push(check_sqlite_integrity(&connection));
+        checks.push(check_sqlite_master_row_order(&connection));
         checks.push(check_foreign_keys(&connection));
         match connection.check_reference_integrity() {
             Ok(reference_report) => {
@@ -2366,6 +2367,42 @@ fn check_sqlite_integrity(connection: &DbConnection) -> IntegrityDiagnosticCheck
             Some("ee doctor --json"),
         ),
     }
+}
+
+fn check_sqlite_master_row_order_from_result(
+    result: Result<SqliteMasterRowOrderCheckResult, crate::db::DbError>,
+) -> IntegrityDiagnosticCheck {
+    match result {
+        Ok(SqliteMasterRowOrderCheckResult { passed: true, .. }) => IntegrityDiagnosticCheck::ok(
+            "sqlite_master_row_order",
+            "sqlite_master row order is compatible with stock SQLite.",
+        ),
+        Ok(SqliteMasterRowOrderCheckResult { issues, .. }) => {
+            let preview = issues
+                .iter()
+                .take(3)
+                .map(crate::db::SqliteMasterRowOrderIssue::summary)
+                .collect::<Vec<_>>()
+                .join("; ");
+            IntegrityDiagnosticCheck::warning(
+                "sqlite_master_row_order",
+                format!(
+                    "sqlite_master has {} stock-SQLite compatibility issue(s): {preview}.",
+                    issues.len()
+                ),
+                Some("ee backup create --workspace ."),
+            )
+        }
+        Err(error) => IntegrityDiagnosticCheck::warning(
+            "sqlite_master_row_order",
+            format!("Could not inspect sqlite_master row order: {error}"),
+            Some("ee diag integrity --json"),
+        ),
+    }
+}
+
+fn check_sqlite_master_row_order(connection: &DbConnection) -> IntegrityDiagnosticCheck {
+    check_sqlite_master_row_order_from_result(connection.check_sqlite_master_row_order())
 }
 
 fn check_foreign_keys(connection: &DbConnection) -> IntegrityDiagnosticCheck {
@@ -3228,13 +3265,37 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
                     workspace_path,
                     &database_path,
                 ) {
-                    Ok(Some(_)) => CheckResult::ok(
-                        "database",
-                        format!(
-                            "Database opened and schema is current at {}.",
-                            database_path.display()
+                    Ok(Some(_)) => match connection.check_sqlite_master_row_order() {
+                        Ok(SqliteMasterRowOrderCheckResult {
+                            passed: false,
+                            issues,
+                        }) => {
+                            let preview = issues
+                                .iter()
+                                .take(3)
+                                .map(crate::db::SqliteMasterRowOrderIssue::summary)
+                                .collect::<Vec<_>>()
+                                .join("; ");
+                            let mut check = CheckResult::warning(
+                                "database",
+                                format!(
+                                    "Database opened and schema is current at {}, but sqlite_master has {} stock-SQLite row-order compatibility issue(s): {preview}. Create a backup before rebuilding.",
+                                    database_path.display(),
+                                    issues.len()
+                                ),
+                                error_codes::DATABASE_CORRUPTED,
+                            );
+                            check.repair = Some("ee backup create --workspace .");
+                            check
+                        }
+                        _ => CheckResult::ok(
+                            "database",
+                            format!(
+                                "Database opened and schema is current at {}.",
+                                database_path.display()
+                            ),
                         ),
-                    ),
+                    },
                     Ok(None) => CheckResult::warning(
                         "database",
                         format!(
@@ -7665,6 +7726,14 @@ mod tests {
             IntegrityCanaryStatus::DryRun,
             "dry-run canary status",
         )?;
+        ensure(
+            report.checks.iter().any(|check| {
+                check.name == "sqlite_master_row_order"
+                    && check.severity == IntegrityDiagnosticSeverity::Ok
+            }),
+            true,
+            "sqlite_master_row_order check ok on migrated db",
+        )?;
 
         let connection = crate::db::DbConnection::open_file(&database_path)
             .map_err(|error| error.to_string())?;
@@ -7675,6 +7744,39 @@ mod tests {
                 .is_none(),
             true,
             "dry run did not write canary",
+        )
+    }
+
+    #[test]
+    fn sqlite_master_row_order_diagnostic_warns_with_actionable_repair() -> TestResult {
+        let issues = vec![crate::db::SqliteMasterRowOrderIssue {
+            kind: crate::db::SqliteMasterRowOrderIssueKind::IndexPrecedesTable,
+            name: "idx_curation_candidates_workspace".to_string(),
+            table_name: "curation_candidates_v029".to_string(),
+            index_rowid: 29,
+            table_rowid: Some(216),
+        }];
+        let check = check_sqlite_master_row_order_from_result(Ok(
+            crate::db::SqliteMasterRowOrderCheckResult {
+                passed: false,
+                issues,
+            },
+        ));
+        ensure(
+            check.severity,
+            IntegrityDiagnosticSeverity::Warning,
+            "out-of-order sqlite_master must warn",
+        )?;
+        ensure(
+            check.message.contains("idx_curation_candidates_workspace")
+                && check.message.contains("curation_candidates_v029"),
+            true,
+            "warning message identifies offending index and table",
+        )?;
+        ensure(
+            check.repair,
+            Some("ee backup create --workspace ."),
+            "warning provides runnable backup repair command",
         )
     }
 

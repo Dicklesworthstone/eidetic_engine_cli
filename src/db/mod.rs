@@ -1789,6 +1789,42 @@ impl DbConnection {
         })
     }
 
+    /// Inspect `sqlite_master` rowid ordering and autoindex SQL rows for
+    /// stock-SQLite and FrankenSQLite schema compatibility
+    /// (`bd-store-sqlite-master-row-order-3afo6`).
+    pub fn check_sqlite_master_row_order(&self) -> Result<SqliteMasterRowOrderCheckResult> {
+        let rows = self.query_for(
+            DbOperation::IntegrityCheck,
+            "SELECT rowid, type, name, tbl_name, sql FROM sqlite_master ORDER BY rowid ASC",
+            &[],
+        )?;
+        let mut parsed = Vec::with_capacity(rows.len());
+        for (ordinal, row) in rows.iter().enumerate() {
+            let rowid = row
+                .get(0)
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| i64::try_from(ordinal + 1).unwrap_or(i64::MAX));
+            let row_type = row
+                .get(1)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = row
+                .get(2)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let tbl_name = row
+                .get(3)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let sql = row.get(4).and_then(|v| v.as_str()).map(ToOwned::to_owned);
+            parsed.push((rowid, row_type, name, tbl_name, sql));
+        }
+        Ok(analyze_sqlite_master_rows(&parsed))
+    }
+
     /// Run SQLite PRAGMA foreign_key_check and return violations.
     pub fn check_foreign_keys(&self) -> Result<ForeignKeyCheckResult> {
         let rows = self.query_for(
@@ -3422,6 +3458,127 @@ pub struct ForeignKeyViolation {
 pub struct ForeignKeyCheckResult {
     pub passed: bool,
     pub violations: Vec<ForeignKeyViolation>,
+}
+
+/// Class of `sqlite_master` schema-table compatibility issue detected by
+/// [`DbConnection::check_sqlite_master_row_order`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqliteMasterRowOrderIssueKind {
+    /// An index row precedes its owning table row in `sqlite_master` rowid
+    /// order, causing stock C SQLite's single-pass parser to fail with
+    /// `malformed database schema (...) - no such table`.
+    IndexPrecedesTable,
+    /// A `sqlite_autoindex_*` row carries explicit `CREATE INDEX` SQL, which
+    /// stock SQLite never emits and FrankenSQLite's implicit-index check
+    /// rejects.
+    ExplicitAutoindexSql,
+    /// An index row references a table missing from `sqlite_master`.
+    OrphanIndexTable,
+}
+
+/// Single `sqlite_master` row-order or autoindex compatibility finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteMasterRowOrderIssue {
+    pub kind: SqliteMasterRowOrderIssueKind,
+    pub name: String,
+    pub table_name: String,
+    pub index_rowid: i64,
+    pub table_rowid: Option<i64>,
+}
+
+impl SqliteMasterRowOrderIssue {
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self.kind {
+            SqliteMasterRowOrderIssueKind::IndexPrecedesTable => format!(
+                "index `{}` (rowid {}) precedes table `{}` (rowid {})",
+                self.name,
+                self.index_rowid,
+                self.table_name,
+                self.table_rowid.unwrap_or_default()
+            ),
+            SqliteMasterRowOrderIssueKind::ExplicitAutoindexSql => format!(
+                "autoindex `{}` on table `{}` (rowid {}) carries explicit SQL",
+                self.name, self.table_name, self.index_rowid
+            ),
+            SqliteMasterRowOrderIssueKind::OrphanIndexTable => format!(
+                "index `{}` (rowid {}) references missing table `{}`",
+                self.name, self.index_rowid, self.table_name
+            ),
+        }
+    }
+}
+
+/// Result of inspecting `sqlite_master` row order and autoindex rows
+/// (`bd-store-sqlite-master-row-order-3afo6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteMasterRowOrderCheckResult {
+    pub passed: bool,
+    pub issues: Vec<SqliteMasterRowOrderIssue>,
+}
+
+/// Pure analyzer over `(rowid, type, name, tbl_name, sql)` rows from
+/// `sqlite_master`.
+#[must_use]
+pub fn analyze_sqlite_master_rows(
+    rows: &[(i64, String, String, String, Option<String>)],
+) -> SqliteMasterRowOrderCheckResult {
+    let mut table_rowids: HashMap<String, i64> = HashMap::new();
+    for (rowid, row_type, name, _tbl_name, _sql) in rows {
+        if row_type.eq_ignore_ascii_case("table") {
+            let key = name.to_ascii_lowercase();
+            table_rowids
+                .entry(key)
+                .and_modify(|existing| *existing = (*existing).min(*rowid))
+                .or_insert(*rowid);
+        }
+    }
+
+    let mut issues = Vec::new();
+    for (rowid, row_type, name, tbl_name, sql) in rows {
+        if !row_type.eq_ignore_ascii_case("index") {
+            continue;
+        }
+        let lower_name = name.to_ascii_lowercase();
+        let lower_tbl = tbl_name.to_ascii_lowercase();
+        if lower_name.starts_with("sqlite_autoindex_")
+            && sql.as_deref().is_some_and(|text| !text.trim().is_empty())
+        {
+            issues.push(SqliteMasterRowOrderIssue {
+                kind: SqliteMasterRowOrderIssueKind::ExplicitAutoindexSql,
+                name: name.clone(),
+                table_name: tbl_name.clone(),
+                index_rowid: *rowid,
+                table_rowid: table_rowids.get(&lower_tbl).copied(),
+            });
+        }
+        match table_rowids.get(&lower_tbl).copied() {
+            Some(table_rowid) if *rowid < table_rowid => {
+                issues.push(SqliteMasterRowOrderIssue {
+                    kind: SqliteMasterRowOrderIssueKind::IndexPrecedesTable,
+                    name: name.clone(),
+                    table_name: tbl_name.clone(),
+                    index_rowid: *rowid,
+                    table_rowid: Some(table_rowid),
+                });
+            }
+            None if !lower_tbl.starts_with("sqlite_") => {
+                issues.push(SqliteMasterRowOrderIssue {
+                    kind: SqliteMasterRowOrderIssueKind::OrphanIndexTable,
+                    name: name.clone(),
+                    table_name: tbl_name.clone(),
+                    index_rowid: *rowid,
+                    table_rowid: None,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    SqliteMasterRowOrderCheckResult {
+        passed: issues.is_empty(),
+        issues,
+    }
 }
 
 /// Full database integrity report.
@@ -48771,6 +48928,84 @@ mod tests {
             !super::integrity_issue_is_freelist_accounting_false_positive(
                 "database disk image is malformed: page 30 is corrupt"
             )
+        );
+    }
+
+    #[test]
+    fn sqlite_master_row_order_check_passes_on_migrated_database() -> TestResult {
+        let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let report = connection
+            .check_sqlite_master_row_order()
+            .map_err(|error| error.to_string())?;
+        assert!(
+            report.passed,
+            "freshly migrated ee schema must keep all sqlite_master indexes after their tables: {:?}",
+            report.issues
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sqlite_master_row_order_flags_index_before_table_and_explicit_autoindex() {
+        let rows = vec![
+            (
+                29_i64,
+                "index".to_string(),
+                "idx_curation_candidates_workspace".to_string(),
+                "curation_candidates_v029".to_string(),
+                Some(
+                    "CREATE INDEX idx_curation_candidates_workspace ON curation_candidates_v029(workspace_id)"
+                        .to_string(),
+                ),
+            ),
+            (
+                216_i64,
+                "table".to_string(),
+                "curation_candidates_v029".to_string(),
+                "curation_candidates_v029".to_string(),
+                Some("CREATE TABLE curation_candidates_v029 (id TEXT PRIMARY KEY)".to_string()),
+            ),
+            (
+                217_i64,
+                "index".to_string(),
+                "sqlite_autoindex_curation_candidates_v029_1".to_string(),
+                "curation_candidates_v029".to_string(),
+                None,
+            ),
+            (
+                218_i64,
+                "index".to_string(),
+                "sqlite_autoindex_curation_candidates_1".to_string(),
+                "curation_candidates_v029".to_string(),
+                Some(
+                    "CREATE UNIQUE INDEX sqlite_autoindex_curation_candidates_1 ON curation_candidates_v029(id)"
+                        .to_string(),
+                ),
+            ),
+        ];
+
+        let report = super::analyze_sqlite_master_rows(&rows);
+        assert!(!report.passed);
+        assert_eq!(
+            report.issues.len(),
+            2,
+            "unexpected issues: {:?}",
+            report.issues
+        );
+        assert_eq!(
+            report.issues[0].kind,
+            super::SqliteMasterRowOrderIssueKind::IndexPrecedesTable
+        );
+        assert_eq!(report.issues[0].index_rowid, 29);
+        assert_eq!(report.issues[0].table_rowid, Some(216));
+        assert_eq!(
+            report.issues[1].kind,
+            super::SqliteMasterRowOrderIssueKind::ExplicitAutoindexSql
+        );
+        assert_eq!(
+            report.issues[1].name,
+            "sqlite_autoindex_curation_candidates_1"
         );
     }
 
