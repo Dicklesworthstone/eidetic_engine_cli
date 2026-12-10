@@ -45479,7 +45479,7 @@ where
                 return write_domain_error(&domain_error, context_renderer, stdout, stderr);
             }
         };
-    let resolved_index_dir = match resolve_cli_index_dir(
+    let _resolved_index_dir = match resolve_cli_index_dir(
         &workspace_path,
         Some(&resolved_database_path),
         args.index_dir.as_deref(),
@@ -45534,8 +45534,11 @@ where
         task_paths: args.task_paths.clone(),
         workspace_path: workspace_path.clone(),
         bead_id: args.bead_id.clone(),
-        database_path: Some(resolved_database_path.clone()),
-        index_dir: Some(resolved_index_dir),
+        // Preserve None when the caller did not pass an explicit override so
+        // core::context keeps L2 pack cache eligibility and clean replay args,
+        // while still resolving storage.database_path/index_dir fail-closed.
+        database_path: args.database.clone(),
+        index_dir: args.index_dir.clone(),
         query: args.query.clone(),
         speed: args.speed,
         source_mode: args.source_mode,

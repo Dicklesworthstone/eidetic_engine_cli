@@ -8465,7 +8465,10 @@ fn context_pack_l2_bypass_reason(
     // can address divergent stores that intentionally share a workspace ID and
     // generation, so a canonical path alone is not sufficient authorization
     // to reuse cached content for them.
-    if options.database_path.is_some() {
+    if options.database_path.is_some()
+        || env_var_is_set(EnvVar::DatabasePath)
+        || env_var_is_set(EnvVar::IndexDir)
+    {
         return Some("explicit_database_path");
     }
     if options.source_mode != SearchSourceMode::LexicalOnly {
