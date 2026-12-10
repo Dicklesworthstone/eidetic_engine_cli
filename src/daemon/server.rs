@@ -11126,6 +11126,30 @@ mod tests {
     #[cfg(feature = "lexical-bm25")]
     #[test]
     fn daemon_pack_feedback_handoff_tracks_updates_without_writes() {
+        const CHILD_MARKER: &str = "EIDETIC_TEST_DAEMON_PACK_FEEDBACK_HANDOFF";
+        if std::env::var_os(CHILD_MARKER).is_none() {
+            let root = tempfile::tempdir().expect("isolated cold-embedder process");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("daemon::server::tests::daemon_pack_feedback_handoff_tracks_updates_without_writes")
+                .arg("--nocapture")
+                .env(CHILD_MARKER, "1")
+                .env("HOME", root.path())
+                .env("XDG_DATA_HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path())
+                .env("LOCALAPPDATA", root.path())
+                .env("EE_EMBED_DOWNLOAD", "off")
+                .output()
+                .expect("isolated cold-embedder test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("test result: ok. 1 passed;"));
+            return;
+        }
         use crate::db::{
             CreateFeedbackEventInput, CreateMemoryInput, CreateWorkspaceInput, DbConnection,
         };
@@ -12079,9 +12103,12 @@ mod tests {
             singleflight_search_fixture("Separate feedback authority fixture");
         let (mut other_options, _, _) = singleflight_search_parts(&other_path, "feedback", 5);
         other_options.no_global = true;
-        other_db
-            .execute_raw("ALTER TABLE feedback_events RENAME TO withheld_feedback_events")
-            .expect("withhold ledger without deleting it");
+        crate::core::search::simulate_ddl(
+            &other_db,
+            "ALTER TABLE feedback_events RENAME TO withheld_feedback_events",
+            "daemon-unavailable-witness-withhold",
+        )
+        .expect("withhold ledger without deleting it");
         assert!(other_db.total_workspace_generation().is_ok());
         assert!(daemon_search_singleflight_key(&other_options, None, &[], None).is_none());
         assert!(daemon_pack_search_singleflight_key(&other_options, false, None).is_none());
@@ -12181,9 +12208,12 @@ mod tests {
         );
         #[cfg(feature = "lexical-bm25")]
         assert_global_publication_changes_daemon_keys(&options, &global, &workspace_id, &paths);
-        global
-            .execute_raw("ALTER TABLE feedback_events RENAME TO withheld_feedback_events")
-            .expect("withhold global ledger");
+        crate::core::search::simulate_ddl(
+            &global,
+            "ALTER TABLE feedback_events RENAME TO withheld_feedback_events",
+            "daemon-global-feedback-withhold",
+        )
+        .expect("withhold global ledger");
         assert!(daemon_search_singleflight_key(&options, None, &[], None).is_none());
         assert!(daemon_pack_search_singleflight_key(&options, false, None).is_none());
         assert_eq!(keys(&excluded), excluded_keys);
@@ -12839,9 +12869,12 @@ mod tests {
         other_options.no_global = true;
         assert!(daemon_search_singleflight_key(&other_options, None, &[], None).is_some());
         assert!(daemon_pack_search_singleflight_key(&other_options, false, None).is_some());
-        other_db
-            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO withheld_review_holds")
-            .unwrap();
+        crate::core::search::simulate_ddl(
+            &other_db,
+            "ALTER TABLE feedback_quarantine RENAME TO withheld_review_holds",
+            "daemon-review-holds-withhold",
+        )
+        .unwrap();
         assert!(daemon_search_singleflight_key(&other_options, None, &[], None).is_none());
         assert!(daemon_pack_search_singleflight_key(&other_options, false, None).is_none());
     }
