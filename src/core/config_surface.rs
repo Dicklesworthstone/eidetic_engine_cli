@@ -3552,7 +3552,7 @@ cache_results = 120
         fs::create_dir_all(outside.join(".ee")).map_err(|error| error.to_string())?;
         symlink(outside.join(".ee"), workspace.join(".ee")).map_err(|error| error.to_string())?;
 
-        match resolve_workspace_database_path_or_domain(&workspace, None) {
+        match super::resolve_workspace_database_path_or_domain(&workspace, None) {
             Err(crate::models::DomainError::Storage { message, .. }) => {
                 if !message.contains("symbolic link") {
                     return Err(format!("expected symbolic link message, got: {message}"));

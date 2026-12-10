@@ -1349,29 +1349,23 @@ fn evaluate_agent_mail_archive_degraded(
         return None;
     }
     let over_budget = root.bytes >= root.budget.degraded_bytes;
-    let past_ttl = root
+    let ttl_breach = root
         .default_ttl_days
         .zip(root.age_days)
-        .is_some_and(|(ttl, age)| age >= ttl);
-    let message = match (over_budget, past_ttl) {
-        (false, false) => return None,
-        (true, true) => format!(
-            "Agent Mail archive at {} exceeds the artifact-retention budget ({} bytes >= {} bytes) and TTL ({} days >= {} days).",
-            root.path,
-            root.bytes,
-            root.budget.degraded_bytes,
-            root.age_days.unwrap_or_default(),
-            root.default_ttl_days.unwrap_or_default(),
+        .filter(|(ttl, age)| age >= ttl);
+    let message = match (over_budget, ttl_breach) {
+        (false, None) => return None,
+        (true, Some((ttl, age))) => format!(
+            "Agent Mail archive at {} exceeds the artifact-retention budget ({} bytes >= {} bytes) and TTL ({age} days >= {ttl} days).",
+            root.path, root.bytes, root.budget.degraded_bytes,
         ),
-        (true, false) => format!(
+        (true, None) => format!(
             "Agent Mail archive at {} exceeds the artifact-retention budget ({} bytes >= {} bytes).",
             root.path, root.bytes, root.budget.degraded_bytes,
         ),
-        (false, true) => format!(
-            "Agent Mail archive at {} exceeds the artifact-retention TTL ({} days >= {} days).",
+        (false, Some((ttl, age))) => format!(
+            "Agent Mail archive at {} exceeds the artifact-retention TTL ({age} days >= {ttl} days).",
             root.path,
-            root.age_days.unwrap_or_default(),
-            root.default_ttl_days.unwrap_or_default(),
         ),
     };
     Some(ArtifactRetentionDegradation {
