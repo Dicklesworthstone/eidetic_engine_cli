@@ -339,17 +339,14 @@ pub fn load_discovery_cache(workspace_path: &Path) -> Option<MeshDiscoveryCacheE
     }
 
     let path = ee_dir.join(DISCOVERY_CACHE_FILENAME);
+    let max_read = u64::try_from(DISCOVERY_CACHE_MAX_BYTES).unwrap_or(u64::MAX);
     let file_meta = fs::symlink_metadata(&path).ok()?;
-    if file_meta.file_type().is_symlink()
-        || !file_meta.is_file()
-        || file_meta.len() > DISCOVERY_CACHE_MAX_BYTES as u64
-    {
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() || file_meta.len() > max_read {
         return None;
     }
 
     let file = fs::File::open(&path).ok()?;
     let mut bytes = Vec::new();
-    let max_read = u64::try_from(DISCOVERY_CACHE_MAX_BYTES).unwrap_or(u64::MAX);
     file.take(max_read.saturating_add(1))
         .read_to_end(&mut bytes)
         .ok()?;
@@ -393,7 +390,9 @@ pub fn save_discovery_cache(
             format!("serialize discovery cache entry: {error}"),
         )
     })?;
-    if payload.len() > DISCOVERY_CACHE_MAX_BYTES {
+    // Account for the trailing newline written below so a saved cache can
+    // never exceed `DISCOVERY_CACHE_MAX_BYTES` on reload.
+    if payload.len().saturating_add(1) > DISCOVERY_CACHE_MAX_BYTES {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "discovery cache entry exceeds maximum allowed size",
@@ -433,7 +432,7 @@ pub fn save_discovery_cache(
 }
 
 /// Convert a live Tailscale autodiscovery report into a persisted cache entry
-/// when a concrete `tailnet_id` was observed.
+/// when a concrete `tailnet_id` was observed and discovery was not refused.
 #[must_use]
 pub fn entry_from_autodiscovery(
     workspace_id: &str,
@@ -441,6 +440,11 @@ pub fn entry_from_autodiscovery(
     now_epoch_seconds: u64,
     ttl_seconds: u64,
 ) -> Option<MeshDiscoveryCacheEntry> {
+    if autodiscovery.degraded.iter().any(|item| {
+        item.code == crate::mesh::tailscale_autodiscovery::DISCOVERY_LISTS_UNREADABLE_CODE
+    }) {
+        return None;
+    }
     let tailnet_id = autodiscovery
         .tailnet_id
         .as_deref()

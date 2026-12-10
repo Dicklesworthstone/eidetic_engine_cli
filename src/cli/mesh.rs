@@ -5221,7 +5221,18 @@ where
         ),
         degraded,
     };
-    write_mesh_report(cli, &report, &render_mesh_sync_human(&report), stdout)
+    let envelope_degraded = report
+        .degraded
+        .iter()
+        .map(|item| json!(item))
+        .collect::<Vec<_>>();
+    write_mesh_report_with_degraded(
+        cli,
+        &report,
+        &render_mesh_sync_human(&report),
+        &envelope_degraded,
+        stdout,
+    )
 }
 
 fn mesh_sync_cli_degradations(
@@ -11352,18 +11363,35 @@ max_bytes = 1048576
         );
         let sync_envelope: serde_json::Value =
             serde_json::from_slice(&sync_stdout).expect("parse mesh sync json");
-        let sync_degraded = sync_envelope["degraded"]
-            .as_array()
-            .expect("sync degraded array");
-        assert!(sync_degraded.iter().any(|item| {
-            item["code"] == json!("discovery_cache_stale_due_to_workspace_mismatch")
-                && item["severity"] == json!("info")
-                && item["repair"]
-                    .as_str()
-                    .is_some_and(|rep| rep.contains("ee mesh sync --once"))
-        }));
+        for (label, array) in [
+            (
+                "top-level degraded",
+                sync_envelope["degraded"]
+                    .as_array()
+                    .expect("sync degraded array"),
+            ),
+            (
+                "data.degraded",
+                sync_envelope["data"]["degraded"]
+                    .as_array()
+                    .expect("sync data.degraded array"),
+            ),
+        ] {
+            assert!(
+                array.iter().any(|item| {
+                    item["code"] == json!("discovery_cache_stale_due_to_workspace_mismatch")
+                        && item["severity"] == json!("info")
+                        && item["repair"]
+                            .as_str()
+                            .is_some_and(|rep| rep.contains("ee mesh sync --once"))
+                }),
+                "missing discovery_cache_stale_due_to_workspace_mismatch in {label}: {array:?}"
+            );
+        }
 
-        // 3. Matching workspace entry within TTL reports a cache hit with no mismatch code.
+        // 3. Matching workspace entry within TTL reports a cache hit (when no
+        //    different live tailnet is observed) or tailnet-changed invalidation
+        //    (when a live host tailnet differs), and never workspace mismatch.
         let matching_entry = crate::mesh::discovery_cache::MeshDiscoveryCacheEntry::fresh(
             &workspace_id,
             "tailnet-alpha",
@@ -11381,20 +11409,26 @@ max_bytes = 1048576
         let hit_envelope: serde_json::Value =
             serde_json::from_slice(&hit_stdout).expect("parse hit status json");
         let cache_status = &hit_envelope["data"]["autoEnrollment"]["discoveryCache"];
-        assert!(
-            cache_status["status"] == json!("hit")
-                || cache_status["status"] == json!("refresh_required"),
-            "unexpected discoveryCache status: {cache_status}"
-        );
+        let observed_tailnet = hit_envelope["data"]["autoEnrollment"]["discovery"]["tailnetId"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty());
+        let hit_degraded = hit_envelope["degraded"].as_array().expect("degraded array");
+        if observed_tailnet.is_none() || observed_tailnet == Some("tailnet-alpha") {
+            assert_eq!(cache_status["status"], json!("hit"));
+            assert_eq!(cache_status["hit"], json!(true));
+        } else {
+            assert_eq!(cache_status["status"], json!("refresh_required"));
+            assert_eq!(cache_status["hit"], json!(false));
+            assert!(
+                hit_degraded.iter().any(|item| {
+                    item["code"] == json!("discovery_cache_invalidated_tailnet_changed")
+                }),
+                "expected tailnet-changed degradation when live host tailnet differs: {hit_degraded:?}"
+            );
+        }
         assert!(cache_status["refreshedAt"].is_string());
-        assert!(
-            !hit_envelope["degraded"]
-                .as_array()
-                .expect("degraded array")
-                .iter()
-                .any(
-                    |item| item["code"] == json!("discovery_cache_stale_due_to_workspace_mismatch")
-                )
-        );
+        assert!(!hit_degraded.iter().any(|item| {
+            item["code"] == json!("discovery_cache_stale_due_to_workspace_mismatch")
+        }));
     }
 }

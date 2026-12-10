@@ -819,7 +819,7 @@ impl DoctorMeshAutoEnrollmentReport {
                 },
                 new_peer_count: probe.discovered_peer_count(),
                 stale_peer_count: 0,
-                tailnet_changed: None,
+                tailnet_changed: probe.discovery_cache_tailnet_changed,
                 node_key_changed: None,
                 manual_conflict_present: None,
             },
@@ -845,6 +845,7 @@ struct DoctorMeshAutoEnrollmentProbe {
     discovery_cache_stale_beyond_workspace: Option<bool>,
     discovery_cache_hit: Option<bool>,
     discovery_cache_refreshed_at: Option<String>,
+    discovery_cache_tailnet_changed: Option<bool>,
     discovery_cache_degraded: Option<DoctorMeshAutoEnrollmentDegradation>,
     materialized_peer_group_count: u32,
     materialized_peer_count: u32,
@@ -874,10 +875,11 @@ impl DoctorMeshAutoEnrollmentProbe {
             discovery_cache_stale_beyond_workspace,
             discovery_cache_hit,
             discovery_cache_refreshed_at,
+            discovery_cache_tailnet_changed,
             discovery_cache_degraded,
         ) = if mesh_enabled {
             let ws_path = Path::new(&workspace_path);
-            let workspace_id = crate::core::workspace::stable_workspace_id(ws_path);
+            let workspace_id = crate::core::workspace::bound_workspace_id_from_path(ws_path);
             let now_epoch = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
             let observed_tailnet = tailscale
                 .as_ref()
@@ -888,6 +890,11 @@ impl DoctorMeshAutoEnrollmentProbe {
                 observed_tailnet,
                 now_epoch,
             );
+            let tailnet_changed = matches!(
+                inspection.refresh_reason,
+                Some(crate::mesh::discovery_cache::DiscoveryCacheRefreshReason::TailnetChanged)
+            )
+            .then_some(true);
             let degraded = inspection
                 .degradation
                 .map(|item| DoctorMeshAutoEnrollmentDegradation {
@@ -901,10 +908,11 @@ impl DoctorMeshAutoEnrollmentProbe {
                 inspection.stale_beyond_workspace,
                 inspection.hit,
                 inspection.refreshed_at,
+                tailnet_changed,
                 degraded,
             )
         } else {
-            ("skipped", None, None, None, None)
+            ("skipped", None, None, None, None, None)
         };
 
         Self {
@@ -920,6 +928,7 @@ impl DoctorMeshAutoEnrollmentProbe {
             discovery_cache_stale_beyond_workspace,
             discovery_cache_hit,
             discovery_cache_refreshed_at,
+            discovery_cache_tailnet_changed,
             discovery_cache_degraded,
             materialized_peer_group_count,
             materialized_peer_count,
@@ -5851,6 +5860,7 @@ mod tests {
             discovery_cache_stale_beyond_workspace: Some(true),
             discovery_cache_hit: None,
             discovery_cache_refreshed_at: None,
+            discovery_cache_tailnet_changed: None,
             discovery_cache_degraded: None,
             materialized_peer_group_count: 0,
             materialized_peer_count: 0,
@@ -5873,6 +5883,7 @@ mod tests {
             discovery_cache_stale_beyond_workspace: None,
             discovery_cache_hit: None,
             discovery_cache_refreshed_at: None,
+            discovery_cache_tailnet_changed: None,
             discovery_cache_degraded: None,
             materialized_peer_group_count: 0,
             materialized_peer_count: 0,
@@ -8975,6 +8986,38 @@ mod remote_embedding_endpoint_tests {
             return Err(format!(
                 "expected discovery_cache_stale_due_to_workspace_mismatch in doctor degraded: {:?}",
                 report.degraded
+            ));
+        }
+
+        // Now save a cache entry keyed by the canonical bound workspace_id and
+        // verify doctor does NOT falsely report workspace mismatch.
+        let canonical_workspace_id =
+            crate::core::workspace::bound_workspace_id_from_path(workspace);
+        let matching = crate::mesh::discovery_cache::MeshDiscoveryCacheEntry::fresh(
+            canonical_workspace_id,
+            "tailnet-alpha",
+            now_epoch,
+            300,
+            Vec::new(),
+            Vec::new(),
+        );
+        crate::mesh::discovery_cache::save_discovery_cache(workspace, &matching)
+            .map_err(|error| error.to_string())?;
+        let ok_probe = DoctorMeshAutoEnrollmentProbe::gather(Some(workspace));
+        ensure(
+            ok_probe.discovery_cache_stale_beyond_workspace,
+            Some(false),
+            "canonical bound workspace_id never triggers workspace mismatch",
+        )?;
+        let ok_report = DoctorMeshAutoEnrollmentReport::from_probe(&ok_probe);
+        if ok_report
+            .degraded
+            .iter()
+            .any(|item| item.code == "discovery_cache_stale_due_to_workspace_mismatch")
+        {
+            return Err(format!(
+                "unexpected workspace mismatch in doctor degraded: {:?}",
+                ok_report.degraded
             ));
         }
         Ok(())
