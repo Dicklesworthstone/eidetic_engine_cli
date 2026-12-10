@@ -62381,9 +62381,12 @@ fn handle_remember_via_daemon<W: Write, E: Write>(
                             .to_owned(),
                     ),
                 })?;
+            // Retain the admitted store identity through the acknowledgement:
+            // configured paths are valid, but a reply from another store is not.
             remember_via_daemon_before(
                 args,
                 &workspace,
+                &canonical_database,
                 key,
                 Instant::now() + crate::daemon::DAEMON_DEFAULT_RPC_TIMEOUT,
             )
@@ -62442,6 +62445,7 @@ fn validate_remember_daemon_capabilities(
 fn remember_via_daemon_before(
     args: &RememberArgs,
     workspace: &Path,
+    database_path: &Path,
     key: &str,
     deadline: Instant,
 ) -> Result<(serde_json::Value, String), DomainError> {
@@ -62528,7 +62532,7 @@ fn remember_via_daemon_before(
     if result["success"].as_bool() == Some(false) {
         return Err(remember_daemon_write_error(&result["error"]));
     }
-    remember_daemon_renderings(result, workspace, key, args.dry_run)
+    remember_daemon_renderings(result, workspace, database_path, key, args.dry_run)
         .map_err(remember_daemon_outcome_unknown)
 }
 
@@ -62586,6 +62590,7 @@ fn remember_daemon_path_matches(actual: &str, expected: &Path) -> bool {
 fn remember_daemon_renderings(
     result: serde_json::Value,
     workspace: &Path,
+    database_path: &Path,
     key: &str,
     dry_run: bool,
 ) -> Result<(serde_json::Value, String), String> {
@@ -62678,9 +62683,9 @@ fn remember_daemon_renderings(
             if data[workspace_field].as_str() != Some(workspace_id)
                 || data[dry_field].as_bool() != Some(dry_run)
                 || data[index_field].as_str() != Some(index_status)
-                || !data[database_field].as_str().is_some_and(|path| {
-                    remember_daemon_path_matches(path, &workspace.join(".ee").join("ee.db"))
-                })
+                || !data[database_field]
+                    .as_str()
+                    .is_some_and(|path| remember_daemon_path_matches(path, database_path))
             {
                 return Err(
                     "canonical remember report has a different workspace or index state".to_owned(),
@@ -105263,8 +105268,13 @@ demos:
                     index_status,
                     complete,
                 );
-                let (response, human) =
-                    super::remember_daemon_renderings(result, &workspace, "capture-7", dry_run)?;
+                let (response, human) = super::remember_daemon_renderings(
+                    result,
+                    &workspace,
+                    &workspace.join(".ee/ee.db"),
+                    "capture-7",
+                    dry_run,
+                )?;
                 ensure_equal(
                     &response["success"],
                     &serde_json::json!(true),
@@ -105330,6 +105340,73 @@ demos:
 
     #[cfg(unix)]
     #[test]
+    fn remember_daemon_configured_store_receipts_match_the_admitted_database() -> TestResult {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let database = workspace.join("selected-store/memory.db");
+        for (created, dry_run, index_status) in [
+            (true, false, "indexed"),
+            (true, false, "queued"),
+            (true, false, "failed"),
+            (false, false, "indexed"),
+            (false, false, "queued"),
+            (false, false, "failed"),
+            (true, true, "dry_run_not_queued"),
+            (false, true, "not_applicable"),
+        ] {
+            let mut result =
+                daemon_remember_result_fixture(&workspace, created, dry_run, index_status, true);
+            let database_field = if created {
+                "database_path"
+            } else {
+                "databasePath"
+            };
+            result["remember"]["data"][database_field] = serde_json::json!(&database);
+            let (response, _) = super::remember_daemon_renderings(
+                result.clone(),
+                &workspace,
+                &database,
+                "capture-7",
+                dry_run,
+            )?;
+            ensure_equal(
+                &response["data"][database_field],
+                &serde_json::json!(&database),
+                "created, replay, and preview reports retain the configured database",
+            )?;
+            ensure(
+                super::remember_daemon_renderings(
+                    result.clone(),
+                    &workspace,
+                    &workspace.join(".ee/ee.db"),
+                    "capture-7",
+                    dry_run,
+                )
+                .is_err(),
+                "a configured-store receipt cannot acknowledge a default-store request",
+            )?;
+            result["remember"]["data"][database_field] =
+                serde_json::json!(workspace.join(".ee/ee.db"));
+            ensure(
+                super::remember_daemon_renderings(
+                    result,
+                    &workspace,
+                    &database,
+                    "capture-7",
+                    dry_run,
+                )
+                .is_err(),
+                "a default-store receipt cannot acknowledge a configured-store request",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn remember_daemon_rejects_mismatched_receipts_and_nested_reports() -> TestResult {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = directory
@@ -105377,7 +105454,14 @@ demos:
                 .pointer_mut(pointer)
                 .ok_or("fixture field missing")? = replacement;
             ensure(
-                super::remember_daemon_renderings(changed, &workspace, "capture-7", false).is_err(),
+                super::remember_daemon_renderings(
+                    changed,
+                    &workspace,
+                    &workspace.join(".ee/ee.db"),
+                    "capture-7",
+                    false,
+                )
+                .is_err(),
                 &format!("reject mismatched acknowledgement at {pointer}"),
             )?;
         }
@@ -105573,6 +105657,165 @@ demos:
             )?;
         }
         Ok(())
+    }
+
+    #[cfg(all(unix, feature = "lexical-bm25"))]
+    #[test]
+    fn remember_daemon_configured_store_recovers_after_mismatched_ack() -> TestResult {
+        use crate::daemon::protocol::DaemonResponse;
+        use crate::daemon::server::{METHOD_CAPABILITIES, METHOD_WRITE};
+        use crate::db::{CreateWorkspaceInput, DbConnection};
+
+        let directory =
+            crate::testing::short_socket_tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
+        fs::create_dir_all(workspace.join("selected-store")).map_err(|error| error.to_string())?;
+        fs::write(
+            workspace.join(".ee/config.toml"),
+            "[storage]\ndatabase_path = \"selected-store/memory.db\"\nindex_dir = \"selected-index/nested\"\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let database = workspace.join("selected-store/memory.db");
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let workspace_id = crate::models::WorkspaceId::from_uuid(uuid::Uuid::now_v7()).to_string();
+        connection
+            .insert_workspace(
+                &workspace_id,
+                &CreateWorkspaceInput {
+                    path: workspace.display().to_string(),
+                    name: Some("configured daemon remember fixture".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        let _embedder_guard =
+            crate::core::index::install_test_hash_workspace_embedder(&workspace_id);
+        let socket = workspace.join("remember.sock");
+        let listener =
+            std::os::unix::net::UnixListener::bind(&socket).map_err(|error| error.to_string())?;
+        let capabilities = daemon_remember_capabilities_fixture(&workspace);
+        let wrong_database = workspace.join(".ee/ee.db");
+        let mut writes = 0;
+        let peer = spawn_daemon_remember_test_peer(listener, 6, move |request| {
+            if request.method == METHOD_CAPABILITIES {
+                return Ok(Some(DaemonResponse::ok(
+                    request.request_id.clone(),
+                    request.agent_id.clone(),
+                    request.workspace_id.clone(),
+                    capabilities.clone(),
+                )));
+            }
+            if request.method != METHOD_WRITE {
+                return Err("unexpected configured-store fixture method".to_owned());
+            }
+            writes += 1;
+            // Dispatch real durable writes and keyed replays. Only the second
+            // acknowledgement is changed, after its transaction has completed.
+            let mut response = crate::daemon::server::dispatch(request);
+            if writes == 2 {
+                let database_field = response
+                    .result
+                    .as_mut()
+                    .and_then(|result| result.pointer_mut("/remember/data/databasePath"))
+                    .ok_or("configured replay did not return its canonical report")?;
+                *database_field = serde_json::json!(&wrong_database);
+            }
+            Ok(Some(response))
+        })?;
+        let cli = daemon_remember_test_cli(
+            &workspace,
+            &socket,
+            "Configured memory stores retain the daemon's durable retry identity.",
+        )?;
+        let outcome = (|| -> TestResult {
+            let (created_exit, created) = run_daemon_remember_test_cli(&cli)?;
+            ensure_equal(
+                &created_exit,
+                &ProcessExitCode::Success,
+                "a custom-store write accepts its canonical acknowledgement",
+            )?;
+            ensure_equal(
+                &created["data"]["database_path"],
+                &serde_json::json!(&database),
+                "workspace storage config reaches the daemon report validator",
+            )?;
+            ensure_equal(
+                &created["data"]["persisted"],
+                &serde_json::json!(true),
+                "the daemon committed the original custom-store write",
+            )?;
+
+            let (unknown_exit, unknown) = run_daemon_remember_test_cli(&cli)?;
+            ensure_equal(
+                &unknown_exit,
+                &ProcessExitCode::UnsatisfiedDegradedMode,
+                "a receipt for another store cannot acknowledge the requested write",
+            )?;
+            ensure_equal(
+                &unknown["error"]["code"],
+                &serde_json::json!("daemon_remember_outcome_unknown"),
+                "ambiguous acknowledgement never triggers a local fallback",
+            )?;
+
+            let (retry_exit, retry) = run_daemon_remember_test_cli(&cli)?;
+            ensure_equal(
+                &retry_exit,
+                &ProcessExitCode::Success,
+                "same-key retry recovers the authentic configured-store receipt",
+            )?;
+            ensure_equal(
+                &retry["data"]["status"],
+                &serde_json::json!("already_recorded"),
+                "the original write is recovered",
+            )?;
+            ensure_equal(
+                &retry["data"]["databasePath"],
+                &serde_json::json!(&database),
+                "replay remains bound to the configured database",
+            )?;
+            ensure_equal(
+                &retry["data"]["memoryId"],
+                &created["data"]["memoryId"],
+                "retry retains the original memory identity",
+            )?;
+            ensure_equal(
+                &retry["data"]["persisted"],
+                &serde_json::json!(false),
+                "recovery does not claim another durable write",
+            )?;
+            let connection =
+                DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
+            ensure_equal(
+                &connection
+                    .count_table_rows("memories")
+                    .map_err(|error| error.to_string())?,
+                &1,
+                "all acknowledgements and retries retain exactly one source memory",
+            )?;
+            ensure(
+                !workspace.join(".ee/ee.db").exists(),
+                "no implicit default-store write was attempted",
+            )?;
+            Ok(())
+        })();
+        let requests = peer
+            .join()
+            .map_err(|_| "configured-store daemon fixture panicked".to_owned())?;
+        outcome?;
+        let requests = requests?;
+        ensure_equal(
+            &requests
+                .iter()
+                .filter(|request| request.method == METHOD_WRITE)
+                .count(),
+            &3,
+            "one wire write per invocation with no hidden transport retry",
+        )
     }
 
     #[cfg(all(unix, feature = "lexical-bm25"))]
