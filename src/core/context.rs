@@ -2734,6 +2734,378 @@ pub(crate) fn run_context_pack_with_runtime_and_performance_controlled(
     }
 }
 
+/// Captured pre-persistence assembly artifacts shared across identical
+/// concurrent `ee.daemon.context` requests (bd-daemon-context-coalescing-7uhki).
+///
+/// The leader performs full canonical retrieval, index reconciliation, L2
+/// lookup, ranking, pack assembly, and finalization without writing
+/// `pack_records`, `audit_log`, or L2 cache entries. Each caller (leader and
+/// followers) then finishes its own persistence and audit under its own
+/// deadline and shutdown signal.
+#[derive(Clone, Debug)]
+struct ContextPackCoalescedMeta {
+    non_ledger_memory_ids: BTreeSet<String>,
+    read_snapshot_generation: Option<u64>,
+    database_path: PathBuf,
+    l2_cache_context: Option<ContextPackL2Context>,
+    search_options: SearchOptions,
+    search_audit_facts: Option<crate::core::search::SearchAuditFacts>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ContextPackCoalescedAssembly {
+    pub(crate) run: ContextPackPerformanceRun,
+    meta: Option<ContextPackCoalescedMeta>,
+}
+
+/// Non-search workspace inputs read during canonical context pack assembly,
+/// exposed so `ee.daemon.context` single-flight keys cover every input the pack
+/// reads (bd-daemon-context-coalescing-7uhki).
+#[derive(Clone, Debug)]
+pub(crate) struct ContextPackCoalescingWitnesses {
+    pub(crate) search_options: SearchOptions,
+    pub(crate) graph_generation: Option<u64>,
+    pub(crate) personalization_generation: Option<u64>,
+    pub(crate) runtime_profile_debug: String,
+    pub(crate) focus_state_digest: String,
+    pub(crate) legacy_selection_certificate: bool,
+}
+
+const CONTEXT_COALESCING_FOCUS_STATE_MAX_BYTES: u64 = 256 * 1024;
+
+/// Gather the workspace-level witnesses required to build a sound single-flight
+/// key for `ee.daemon.context`. Returns `None` when any input cannot be
+/// attested cleanly (missing store, live file/anchor freshness required,
+/// symlinked/oversize focus state, or invalid options), causing the request to
+/// run independently without coalescing.
+pub(crate) fn context_pack_coalescing_witnesses(
+    options: &ContextPackOptions,
+) -> Option<ContextPackCoalescingWitnesses> {
+    if options.baseline_write.is_some()
+        || options.bead_id.is_some()
+        || options.changed_symbols_from_git
+        || options.coordination_snapshot_path.is_some()
+        || options.require_fresh_sentinels
+        || options.output_options.include_pack_dna
+    {
+        return None;
+    }
+
+    let runtime_profile = runtime_profile_for_workspace(&options.workspace_path);
+    let RuntimeProfileCappedRequest { request, .. } =
+        context_request_from_options_with_runtime_profile(options, &runtime_profile).ok()?;
+    let effective_filters = context_effective_filters(options);
+    if effective_filters.redaction.requests_bypass() {
+        return None;
+    }
+
+    let database_path = crate::core::config_surface::resolve_workspace_database_path(
+        &options.workspace_path,
+        options.database_path.as_deref(),
+    )
+    .ok()?;
+    if !database_path.is_file() {
+        return None;
+    }
+    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
+        &options.workspace_path,
+        Some(&database_path),
+        options.index_dir.as_deref(),
+    )
+    .ok()?;
+
+    let search_options = SearchOptions {
+        workspace_path: options.workspace_path.clone(),
+        database_path: Some(database_path.clone()),
+        index_dir: Some(index_dir),
+        query: request.query,
+        limit: request.candidate_pool,
+        speed: options.speed,
+        explain: false,
+        as_of: context_validity_reference_time(options, &effective_filters),
+        include_tombstoned: options.include_tombstoned,
+        include_expired: context_include_expired(options, &effective_filters),
+        include_future: context_include_future(options, &effective_filters),
+        include_stale: context_include_stale(options, &effective_filters),
+        relevance_floor: Some(options.relevance_floor.unwrap_or(0.0)),
+        dedup_mode: crate::core::search::SearchDedupMode::DocId,
+        source_mode: options.source_mode,
+        strict_source_mode: options.strict_source_mode,
+        memory_scope: options.memory_scope,
+        no_global: options.no_global,
+        strict_scope: options.strict_scope,
+    };
+    search_options.validate().ok()?;
+
+    let connection = DbConnection::open_file_read_only(&database_path).ok()?;
+    // File-backed evidence and live code anchors inspect workspace files during
+    // assembly independently of SQLite generations; run those independently.
+    if context_pack_l2_requires_live_freshness(&connection) {
+        return None;
+    }
+    let graph_generation = context_pack_l2_graph_generation(&connection).ok()?;
+    let personalization_generation =
+        context_pack_l2_personalization_generation(&connection).ok()?;
+
+    let focus_path = focus_state_path(&options.workspace_path);
+    let focus_state_digest = if context_pack_l2_path_is_definitely_absent(&focus_path) {
+        "absent".to_owned()
+    } else {
+        let metadata = std::fs::symlink_metadata(&focus_path).ok()?;
+        if metadata.file_type().is_symlink()
+            || !metadata.file_type().is_file()
+            || metadata.len() > CONTEXT_COALESCING_FOCUS_STATE_MAX_BYTES
+        {
+            return None;
+        }
+        let bytes = std::fs::read(&focus_path).ok()?;
+        format!("blake3:{}", blake3::hash(&bytes).to_hex())
+    };
+
+    Some(ContextPackCoalescingWitnesses {
+        search_options,
+        graph_generation,
+        personalization_generation,
+        runtime_profile_debug: format!("{runtime_profile:?}"),
+        focus_state_digest,
+        legacy_selection_certificate: env_var_is_set(EnvVar::LegacySelectionCertificate),
+    })
+}
+
+/// Run the canonical context pack assembly path without writing pack records,
+/// audit rows, or L2 cache files so identical concurrent `ee.daemon.context`
+/// requests can share one assembly pass and then finish persistence
+/// independently (bd-daemon-context-coalescing-7uhki).
+pub(crate) fn run_context_pack_coalescible_assembly_controlled(
+    options: &ContextPackOptions,
+    command: &'static str,
+    deadline: Option<Duration>,
+    cancellation_flag: Option<&AtomicBool>,
+    runtime: Option<&asupersync::runtime::Runtime>,
+) -> Result<ContextPackCoalescedAssembly, ContextPackError> {
+    let runtime_timeout = deadline
+        .unwrap_or(Duration::from_secs(60))
+        .max(Duration::from_secs(60));
+    match runtime {
+        Some(runtime) => {
+            crate::core::run_with_runtime_cx(runtime, runtime_timeout, |cx| async move {
+                let mut determinism = Deterministic::from_seed(0);
+                let mut coalesced_meta = None;
+                let run = run_context_pack_attempt(
+                    options,
+                    command,
+                    &mut determinism,
+                    PackRecordPersistence::DeferredToCaller,
+                    ContextPackControl::new(&cx, deadline, cancellation_flag),
+                    None,
+                    None,
+                    ContextPackAttempt {
+                        total_start: Instant::now(),
+                        embedder_resolved_before:
+                            crate::core::index::default_search_embedder_resolved(),
+                        trace: ContextPerformanceTrace::default(),
+                    },
+                    Some(&mut coalesced_meta),
+                )
+                .await?;
+                Ok(ContextPackCoalescedAssembly {
+                    run,
+                    meta: coalesced_meta,
+                })
+            })
+        }
+        None => crate::core::run_cli_with_cx(runtime_timeout, |cx| async move {
+            let mut determinism = Deterministic::from_seed(0);
+            let mut coalesced_meta = None;
+            let run = run_context_pack_attempt(
+                options,
+                command,
+                &mut determinism,
+                PackRecordPersistence::DeferredToCaller,
+                ContextPackControl::new(&cx, deadline, cancellation_flag),
+                None,
+                None,
+                ContextPackAttempt {
+                    total_start: Instant::now(),
+                    embedder_resolved_before: crate::core::index::default_search_embedder_resolved(
+                    ),
+                    trace: ContextPerformanceTrace::default(),
+                },
+                Some(&mut coalesced_meta),
+            )
+            .await?;
+            Ok(ContextPackCoalescedAssembly {
+                run,
+                meta: coalesced_meta,
+            })
+        })
+        .map_err(|error| {
+            ContextPackError::Pack(format!("Failed to start pack runtime: {error}"))
+        })?,
+    }
+}
+
+fn check_coalesced_caller_control(
+    deadline_at: Option<Instant>,
+    cancellation_flag: Option<&AtomicBool>,
+) -> Result<(), ContextPackError> {
+    if cancellation_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(ContextPackError::Cancelled(
+            asupersync::CancelReason::shutdown()
+                .with_message("context pack cancelled by caller shutdown signal"),
+        ));
+    }
+    if let Some(deadline) = deadline_at
+        && Instant::now() >= deadline
+    {
+        return Err(ContextPackError::DeadlineExceeded(
+            asupersync::CancelReason::deadline()
+                .with_message("context pack deadline expired before persistence checkpoint"),
+        ));
+    }
+    Ok(())
+}
+
+/// Complete per-request pack-record persistence, retrieval + pack audit rows,
+/// SLO timing degradations, and (once for the leader/first persister) L2 cache
+/// storage for a coalesced `ee.daemon.context` request
+/// (bd-daemon-context-coalescing-7uhki).
+pub(crate) fn finish_coalesced_context_pack_request(
+    assembly: ContextPackCoalescedAssembly,
+    options: &ContextPackOptions,
+    command: &'static str,
+    allow_l2_store: bool,
+    deadline: Option<Duration>,
+    cancellation_flag: Option<&AtomicBool>,
+) -> Result<ContextPackPerformanceRun, ContextPackError> {
+    let deadline_at = deadline.and_then(|duration| Instant::now().checked_add(duration));
+    check_coalesced_caller_control(deadline_at, cancellation_flag)?;
+
+    let mut run = assembly.run;
+    let Some(meta) = assembly.meta else {
+        // L2 hit: read-only replay has no durable persistence or audit writes.
+        return Ok(run);
+    };
+
+    let mut persist_connection = None;
+    let persist_result = if options.persist_pack {
+        match DbConnection::open_file(&meta.database_path) {
+            Ok(connection) => {
+                let mut pack_persistence = PackPersistenceSubspans::default();
+                if let (Some(audit_facts), Some(search_report)) =
+                    (meta.search_audit_facts.as_ref(), run.search_report.as_ref())
+                {
+                    audit_facts.record_ambient(
+                        &meta.search_options,
+                        &connection,
+                        &search_report.results,
+                        search_report.status,
+                    );
+                }
+                let result = persist_pack_record_measured(
+                    &connection,
+                    &options.workspace_path,
+                    &run.response.data.request,
+                    &run.response.data.pack,
+                    &run.response.data.degraded,
+                    &meta.non_ledger_memory_ids,
+                    options.task_lens.as_ref(),
+                    options.baseline_write.as_ref(),
+                    &mut pack_persistence,
+                )
+                .map_err(|error| error.to_string());
+                persist_connection = Some(connection);
+                result
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    } else {
+        Ok(())
+    };
+
+    check_coalesced_caller_control(deadline_at, cancellation_flag)?;
+    let persist_succeeded = options.persist_pack && persist_result.is_ok();
+    if let Err(persist_error) = persist_result {
+        run.response.data.degraded.retain(|entry| {
+            entry.code != GLOBAL_ITEMS_NOT_PERSISTED_CODE
+                && entry.code != CROSS_SHARD_ITEMS_NOT_PERSISTED_CODE
+        });
+        let (message, repair) = context_pack_persist_failed_message_and_repair(&persist_error);
+        push_degradation(
+            &mut run.response.data.degraded,
+            "context_pack_persist_failed",
+            ContextResponseSeverity::Medium,
+            message,
+            Some(repair),
+        );
+        finalize_context_response(
+            &mut run.response,
+            options.output_options,
+            meta.read_snapshot_generation,
+            options.task_lens.as_ref(),
+        );
+    }
+
+    if let Some(slo) = &run.response.data.slo {
+        run.response.data.degraded.extend(slo.timing_degradations());
+    }
+
+    check_coalesced_caller_control(deadline_at, cancellation_flag)?;
+    if options.persist_pack && persist_succeeded {
+        if let Some(connection) = persist_connection.as_ref() {
+            audit_context_pack_assembly_with_connection(
+                connection,
+                &options.workspace_path,
+                &run.response,
+            );
+        } else {
+            audit_context_pack_assembly(
+                &meta.database_path,
+                &options.workspace_path,
+                &run.response,
+            );
+        }
+    }
+
+    check_coalesced_caller_control(deadline_at, cancellation_flag)?;
+    if allow_l2_store
+        && persist_succeeded
+        && let Some(l2_context) = &meta.l2_cache_context
+        && let Some(connection) = persist_connection.as_ref()
+        && let Some(search_report) = run.search_report.as_ref()
+        && context_pack_l2_database_generation(connection, Some(&l2_context.key_input.workspace_id))
+            .ok()
+            == Some(l2_context.key_input.database_generation)
+        && let Some(stored_key) = context_pack_l2_store_with_mode(
+            l2_context,
+            options,
+            search_report,
+            &mut run.response,
+            false,
+        )
+    {
+        if options.filters.is_empty() {
+            record_spec_pack_ring_from_foreground(
+                l2_context,
+                command,
+                options,
+                &run.response,
+                &stored_key,
+            );
+        }
+        run.l2_store_receipt = Some(ContextPackL2StoreReceipt {
+            key: stored_key,
+            database_generation: l2_context.key_input.database_generation,
+            index_generation: l2_context.key_input.index_generation,
+            graph_generation: l2_context.key_input.graph_generation,
+            personalization_generation: l2_context.key_input.personalization_generation,
+            was_cache_hit: false,
+        });
+    }
+
+    Ok(run)
+}
+
 pub fn run_context_pack_with_performance_seeded(
     options: &ContextPackOptions,
     command: &'static str,
@@ -2823,6 +3195,11 @@ enum PackRecordPersistence {
     /// audit log, baseline ledger, or spec-pack ring, but may write an L2
     /// cache entry when live source generations still match the snapshot.
     SpeculativeL2Only,
+    /// Coalesced daemon context assembly (bd-daemon-context-coalescing-7uhki):
+    /// performs canonical assembly and finalization once without mutating
+    /// SQLite or L2, returning persistence metadata so each coalesced caller
+    /// performs its own durable persistence and audit independently.
+    DeferredToCaller,
 }
 
 #[derive(Clone, Copy)]
@@ -3026,6 +3403,7 @@ async fn run_context_pack_with_performance_inner(
         fast_embedder_override,
         search_provider,
         attempt,
+        None,
     )
     .await
 }
@@ -3040,6 +3418,7 @@ async fn run_context_pack_attempt(
     fast_embedder_override: Option<Arc<dyn crate::search::Embedder>>,
     search_provider: Option<&ContextSearchProvider<'_>>,
     attempt: ContextPackAttempt,
+    coalesced_out: Option<&mut Option<ContextPackCoalescedMeta>>,
 ) -> Result<ContextPackPerformanceRun, ContextPackError> {
     let ContextPackAttempt {
         total_start,
@@ -3354,6 +3733,7 @@ async fn run_context_pack_attempt(
                 embedder_resolved_before,
                 trace,
             },
+            coalesced_out,
         ))
         .await?;
         push_search_degradations(
@@ -3401,7 +3781,13 @@ async fn run_context_pack_attempt(
     // Ordinary packs open their writer before search so retrieval audit and
     // the pack ledger share one connection. Account for that storage setup
     // even when persistence later reuses the writer; it is not retrieval work.
-    let (mut context_write_connection, context_write_connection_open) = if options.persist_pack {
+    // Coalesced assembly defers retrieval audit + pack persistence to each
+    // caller so the shared pass never mutates SQLite.
+    let (mut context_write_connection, context_write_connection_open) = if options.persist_pack
+        && !matches!(
+            pack_record_persistence,
+            PackRecordPersistence::DeferredToCaller
+        ) {
         let connection_open_start = Instant::now();
         let connection = DbConnection::open_file(&database_path).ok();
         (connection, connection_open_start.elapsed())
@@ -3413,6 +3799,7 @@ async fn run_context_pack_attempt(
     let mut search_preloaded_memories = BTreeMap::new();
     let mut search_calibration_identity = None;
     let mut search_fusion_weights = None;
+    let mut search_audit_facts = None;
     let decision_time;
     let mut search_report = if let Some(mut handoff) = remote_search.take() {
         decision_time = handoff.scoring_reference_time();
@@ -3456,6 +3843,7 @@ async fn run_context_pack_attempt(
                 search_fusion_weights = Some(context_search.fusion_weights);
                 search_calibration_identity = context_search.calibration_input_identity;
                 search_preloaded_memories = context_search.preloaded_memories;
+                search_audit_facts = context_search.audit_facts;
                 trace.record_search_subspans(context_search.performance);
                 context_search.report
             }
@@ -4776,6 +5164,47 @@ async fn run_context_pack_attempt(
         read_snapshot_generation,
         options.task_lens.as_ref(),
     );
+    if matches!(
+        pack_record_persistence,
+        PackRecordPersistence::DeferredToCaller
+    ) {
+        if let Some(slot) = coalesced_out {
+            *slot = Some(ContextPackCoalescedMeta {
+                non_ledger_memory_ids,
+                read_snapshot_generation,
+                database_path: database_path.clone(),
+                l2_cache_context,
+                search_options,
+                search_audit_facts,
+            });
+        }
+        trace.record_read_snapshot(&read_snapshot, read_snapshot_generation);
+        trace.record_elapsed("total", total_start);
+        let performance = context_performance_json(
+            command,
+            options,
+            &response.data.request,
+            &search_report,
+            &response.data.pack,
+            &response.data.degraded,
+            &trace,
+            response
+                .data
+                .slo
+                .as_ref()
+                .expect("context response carries pack SLO before performance JSON"),
+        );
+        control.check()?;
+        let search_advisory_snapshot =
+            ContextSearchAdvisorySnapshot::from_search_report(&search_report);
+        return Ok(ContextPackPerformanceRun {
+            response,
+            performance,
+            search_report: Some(search_report),
+            search_advisory_snapshot,
+            l2_store_receipt: None,
+        });
+    }
     let persist_start = Instant::now();
     control.check()?;
     if options.persist_pack {
@@ -4816,7 +5245,8 @@ async fn run_context_pack_attempt(
                     )
                     .map(|_| ())
                     .map_err(|error| error.to_string()),
-                    PackRecordPersistence::SpeculativeL2Only => Ok(()),
+                    PackRecordPersistence::SpeculativeL2Only
+                    | PackRecordPersistence::DeferredToCaller => Ok(()),
                 };
                 persist_connection = Some(connection);
                 result
@@ -4855,7 +5285,8 @@ async fn run_context_pack_attempt(
                             )
                             .map(|_| ())
                             .map_err(|error| error.to_string()),
-                            PackRecordPersistence::SpeculativeL2Only => Ok(()),
+                            PackRecordPersistence::SpeculativeL2Only
+                            | PackRecordPersistence::DeferredToCaller => Ok(()),
                         };
                         persist_connection = Some(connection);
                         result

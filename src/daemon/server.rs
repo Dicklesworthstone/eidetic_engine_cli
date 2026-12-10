@@ -61,10 +61,11 @@ use crate::core::cass_prefetch::{
     GatedPrediction, PrefetchGeneration, RecencyWeightedFrequencyPredictor,
 };
 use crate::core::context::{
-    ContextPackError, ContextPackOptions, ContextPackOutputOptionOverrides,
-    ContextPackOutputOptions, ContextSearchAdvisorySnapshot,
-    attach_context_cached_search_advisories_for_delivery,
-    attach_context_search_advisories_for_delivery,
+    ContextPackCoalescedAssembly, ContextPackError, ContextPackOptions,
+    ContextPackOutputOptionOverrides, ContextPackOutputOptions, ContextPackPerformanceRun,
+    ContextSearchAdvisorySnapshot, attach_context_cached_search_advisories_for_delivery,
+    attach_context_search_advisories_for_delivery, context_pack_coalescing_witnesses,
+    finish_coalesced_context_pack_request, run_context_pack_coalescible_assembly_controlled,
     run_context_pack_with_runtime_and_performance_controlled,
 };
 use crate::core::search::{
@@ -5139,6 +5140,328 @@ fn daemon_pack_search_singleflight_key(
     )
 }
 
+const DAEMON_CONTEXT_SINGLEFLIGHT_RESPONSE_SCHEMA_V1: &str = "ee.daemon.context.pack.v1";
+const DAEMON_CONTEXT_LEADER_DEADLINE_PREFIX: &str = "__ee_daemon_context_leader_deadline__:";
+const DAEMON_CONTEXT_LEADER_SHUTDOWN_PREFIX: &str = "__ee_daemon_context_leader_shutdown__:";
+
+/// Build the single-flight key for one `ee.daemon.context` request, or `None`
+/// when any input the canonical pack reads cannot be attested safely
+/// (bd-daemon-context-coalescing-7uhki).
+///
+/// Two requests share a pre-persistence pack assembly only when they read the
+/// exact same `ContextPackOptions`, workspace store + feedback/quarantine
+/// calibration witness, global store witness, published index/vector witness,
+/// loaded model attestation, graph and personalization generations, runtime
+/// profile, focus state, merged workspace config, and UTC recency minute.
+fn daemon_context_singleflight_key(
+    options: &ContextPackOptions,
+    loaded: Option<&crate::core::index::CachedLocalEmbedder>,
+) -> Option<SingleFlightKey> {
+    let witnesses = context_pack_coalescing_witnesses(options)?;
+    let model = daemon_read_model_witness(&witnesses.search_options, loaded)?;
+    let reference_time = witnesses
+        .search_options
+        .as_of
+        .unwrap_or_else(chrono::Utc::now);
+    let workspace = daemon_search_store_witness(
+        &options.workspace_path,
+        &witnesses.search_options.resolve_database_path(),
+        reference_time,
+    )?;
+    let global = daemon_search_global_witness(&witnesses.search_options, reference_time)?;
+    let index_dir = witnesses.search_options.resolve_index_dir();
+    let (index_generation, publication) = if let Some(model) = model {
+        let publication = crate::core::search::coalescible_index_generation(
+            &index_dir,
+            workspace.generation,
+            Some(model.embedder.as_ref()),
+        )?;
+        (Some(workspace.generation), publication)
+    } else {
+        (
+            crate::core::index::published_index_generation(&index_dir),
+            String::new(),
+        )
+    };
+    let attestation = format!("{:?}", model.map(|loaded| &loaded.attestation));
+    let merged_config = format!(
+        "{:?}",
+        crate::core::config_surface::merged_workspace_config(&options.workspace_path)
+            .ok()?
+            .values
+    );
+    let recency_minute = if witnesses.search_options.as_of.is_some() {
+        "explicit_as_of".to_owned()
+    } else {
+        crate::search::scoring::recency_unix_minute(reference_time).to_string()
+    };
+    let request = format!("{options:?}");
+    let graph_generation = format!("{:?}", witnesses.graph_generation);
+    let personalization_generation = format!("{:?}", witnesses.personalization_generation);
+    let legacy_certificate = if witnesses.legacy_selection_certificate {
+        "true"
+    } else {
+        "false"
+    };
+    let option_pairs = [
+        ("request", request.as_str()),
+        ("workspace_publication", publication.as_str()),
+        ("model", attestation.as_str()),
+        (
+            "workspace_calibration",
+            workspace.calibration_input_identity.as_str(),
+        ),
+        ("global_witness", global.as_str()),
+        ("merged_config", merged_config.as_str()),
+        ("graph_generation", graph_generation.as_str()),
+        (
+            "personalization_generation",
+            personalization_generation.as_str(),
+        ),
+        ("runtime_profile", witnesses.runtime_profile_debug.as_str()),
+        ("focus_state", witnesses.focus_state_digest.as_str()),
+        ("legacy_selection_certificate", legacy_certificate),
+        ("recency_minute", recency_minute.as_str()),
+    ];
+    let workspace_identity = options.workspace_path.to_string_lossy();
+    let mut input = SingleFlightKeyInput::new(
+        SingleFlightSurface::Context,
+        &workspace_identity,
+        workspace.generation,
+        DAEMON_CONTEXT_SINGLEFLIGHT_RESPONSE_SCHEMA_V1,
+    );
+    input.index_generation = index_generation;
+    input.query_text = Some(&options.query);
+    input.source_mode = Some(options.source_mode.as_str());
+    input.option_pairs = &option_pairs;
+    Some(SingleFlightKey::from_input(&input))
+}
+
+fn encode_daemon_context_leader_error(error: ContextPackError) -> String {
+    match error {
+        ContextPackError::DeadlineExceeded(reason) => format!(
+            "{DAEMON_CONTEXT_LEADER_DEADLINE_PREFIX}{}",
+            crate::core::outcome::cancel_message(&reason)
+        ),
+        ContextPackError::Cancelled(reason) => format!(
+            "{DAEMON_CONTEXT_LEADER_SHUTDOWN_PREFIX}{}",
+            crate::core::outcome::cancel_message(&reason)
+        ),
+        other => other.to_string(),
+    }
+}
+
+/// Run one canonical `ee.daemon.context` pack, coalescing identical concurrent
+/// pre-persistence assembly runs (including cold L2 pack-cache misses) when
+/// `coalesce` (`EE_DAEMON_SEARCH_SINGLEFLIGHT`) is enabled
+/// (bd-daemon-context-coalescing-7uhki).
+///
+/// Each request retains its own deadline, shutdown signal, pack record, and
+/// retrieval/pack audit rows; a follower never inherits a leader's deadline
+/// cancellation, and coalescing never alters canonical pack output bytes.
+#[allow(clippy::too_many_arguments)]
+fn run_daemon_context_pack(
+    options: &ContextPackOptions,
+    command: &'static str,
+    context_started: Instant,
+    timeout_ms: Option<u64>,
+    deadline: Duration,
+    shutdown: &AtomicBool,
+    request_runtime: Option<&asupersync::runtime::Runtime>,
+    resolved_database_path: &Path,
+    coalesce: bool,
+) -> Result<(ContextPackPerformanceRun, Vec<&'static str>), ContextPackError> {
+    let loaded = if coalesce && options.source_mode != SearchSourceMode::LexicalOnly {
+        crate::core::index::already_loaded_local_embedder_for_workspace(
+            &options.workspace_path,
+            resolved_database_path,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let key = if coalesce {
+        daemon_context_singleflight_key(options, loaded.as_ref())
+    } else {
+        None
+    };
+    let Some(key) = key else {
+        return run_context_pack_with_runtime_and_performance_controlled(
+            options,
+            command,
+            Some(deadline),
+            Some(shutdown),
+            request_runtime,
+        )
+        .map(|run| (run, Vec::new()));
+    };
+    run_daemon_context_pack_coalesced_with_runner(
+        options,
+        command,
+        context_started,
+        timeout_ms,
+        deadline,
+        shutdown,
+        &key,
+        |key, caller_budget, shutdown, assemble| {
+            crate::core::singleflight::run_daemon_context_coalesced(
+                key,
+                caller_budget,
+                Some(shutdown),
+                assemble,
+            )
+        },
+        |opts, cmd, step_deadline, step_shutdown| {
+            run_context_pack_coalescible_assembly_controlled(
+                opts,
+                cmd,
+                Some(step_deadline),
+                Some(step_shutdown),
+                request_runtime,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_daemon_context_pack_coalesced_with_runner<G, A>(
+    options: &ContextPackOptions,
+    command: &'static str,
+    context_started: Instant,
+    timeout_ms: Option<u64>,
+    deadline: Duration,
+    shutdown: &AtomicBool,
+    key: &SingleFlightKey,
+    join_group: G,
+    assemble: A,
+) -> Result<(ContextPackPerformanceRun, Vec<&'static str>), ContextPackError>
+where
+    G: FnOnce(
+        &SingleFlightKey,
+        Duration,
+        &AtomicBool,
+        Box<dyn FnOnce() -> Result<ContextPackCoalescedAssembly, String> + '_>,
+    ) -> crate::core::singleflight::InterruptibleSingleFlightOutcome<
+        ContextPackCoalescedAssembly,
+    >,
+    A: Fn(
+        &ContextPackOptions,
+        &'static str,
+        Duration,
+        &AtomicBool,
+    ) -> Result<ContextPackCoalescedAssembly, ContextPackError>,
+{
+    use crate::core::singleflight::{
+        InterruptibleSingleFlightOutcome, SINGLEFLIGHT_FOLLOWER_TIMEOUT_CODE, SingleFlightError,
+        SingleFlightRole,
+    };
+
+    let outcome = join_group(
+        key,
+        deadline,
+        shutdown,
+        Box::new(|| {
+            assemble(options, command, deadline, shutdown)
+                .map_err(encode_daemon_context_leader_error)
+        }),
+    );
+
+    let (assembly, allow_l2_store, degraded_codes) = match outcome {
+        InterruptibleSingleFlightOutcome::Completed(shared) => {
+            let allow_l2_store = shared.role == SingleFlightRole::Leader;
+            (shared.value, allow_l2_store, shared.degraded_codes)
+        }
+        InterruptibleSingleFlightOutcome::FollowerShutdown => {
+            return Err(ContextPackError::Cancelled(
+                asupersync::CancelReason::shutdown()
+                    .with_message("ee.daemon.context cancelled by daemon shutdown while waiting"),
+            ));
+        }
+        InterruptibleSingleFlightOutcome::FollowerTimedOut => {
+            if shutdown.load(Ordering::SeqCst) {
+                return Err(ContextPackError::Cancelled(
+                    asupersync::CancelReason::shutdown()
+                        .with_message("ee.daemon.context cancelled by daemon shutdown"),
+                ));
+            }
+            let Some(remaining) = remaining_context_budget(timeout_ms, context_started.elapsed())
+            else {
+                return Err(ContextPackError::DeadlineExceeded(
+                    asupersync::CancelReason::deadline().with_message(
+                        "ee.daemon.context deadline expired while waiting for coalesced pack",
+                    ),
+                ));
+            };
+            let fallback = assemble(options, command, remaining, shutdown)?;
+            (fallback, true, vec![SINGLEFLIGHT_FOLLOWER_TIMEOUT_CODE])
+        }
+        InterruptibleSingleFlightOutcome::Failed(SingleFlightError::LeaderFailed {
+            role,
+            message,
+            ..
+        }) => {
+            if let Some(detail) = message.strip_prefix(DAEMON_CONTEXT_LEADER_DEADLINE_PREFIX) {
+                if role == SingleFlightRole::Leader {
+                    let mut reason = asupersync::CancelReason::deadline();
+                    reason.message = Some(detail.to_owned());
+                    return Err(ContextPackError::DeadlineExceeded(reason));
+                }
+                // A follower must never inherit the leader's caller deadline.
+                if shutdown.load(Ordering::SeqCst) {
+                    return Err(ContextPackError::Cancelled(
+                        asupersync::CancelReason::shutdown()
+                            .with_message("ee.daemon.context cancelled by daemon shutdown"),
+                    ));
+                }
+                let Some(remaining) =
+                    remaining_context_budget(timeout_ms, context_started.elapsed())
+                else {
+                    return Err(ContextPackError::DeadlineExceeded(
+                        asupersync::CancelReason::deadline().with_message(
+                            "ee.daemon.context deadline expired after leader timeout",
+                        ),
+                    ));
+                };
+                let independent = assemble(options, command, remaining, shutdown)?;
+                (independent, true, Vec::new())
+            } else if let Some(detail) = message.strip_prefix(DAEMON_CONTEXT_LEADER_SHUTDOWN_PREFIX)
+            {
+                let mut reason = asupersync::CancelReason::shutdown();
+                reason.message = Some(detail.to_owned());
+                return Err(ContextPackError::Cancelled(reason));
+            } else {
+                return Err(ContextPackError::Pack(message));
+            }
+        }
+        InterruptibleSingleFlightOutcome::Failed(other) => {
+            return Err(ContextPackError::Pack(other.to_string()));
+        }
+    };
+
+    if shutdown.load(Ordering::SeqCst) {
+        return Err(ContextPackError::Cancelled(
+            asupersync::CancelReason::shutdown()
+                .with_message("ee.daemon.context cancelled by daemon shutdown"),
+        ));
+    }
+    let Some(remaining) = remaining_context_budget(timeout_ms, context_started.elapsed()) else {
+        return Err(ContextPackError::DeadlineExceeded(
+            asupersync::CancelReason::deadline()
+                .with_message("ee.daemon.context deadline expired before pack persistence"),
+        ));
+    };
+    let run = finish_coalesced_context_pack_request(
+        assembly,
+        options,
+        command,
+        allow_l2_store,
+        Some(remaining),
+        Some(shutdown),
+    )?;
+    Ok((run, degraded_codes))
+}
+
 /// Model witness shared by ordinary search and pack retrieval. The outer
 /// `None` declines coalescing: no admitted model describes an embedding read
 /// that has not prepared its producer yet. `Some(None)` is a lexical read,
@@ -7546,17 +7869,21 @@ fn dispatch_context_with_admission(
         );
     };
     let execution_started = Instant::now();
-    let context_result = run_context_pack_with_runtime_and_performance_controlled(
+    let context_result = run_daemon_context_pack(
         &options,
         "pack",
-        Some(deadline),
-        Some(shutdown),
+        context_started,
+        params.timeout_ms,
+        deadline,
+        shutdown,
         policy.request_runtime(),
+        &resolved_context_database,
+        crate::core::singleflight::daemon_search_singleflight_enabled(),
     );
     policy
         .adaptive_scheduler
         .observe_execution(tickets.scheduler.as_ref(), execution_started.elapsed());
-    let context_run = match context_result {
+    let (context_run, singleflight_degraded_codes) = match context_result {
         Ok(run) => run,
         Err(ContextPackError::DeadlineExceeded(error)) => {
             return DaemonResponse::err(
@@ -7708,6 +8035,9 @@ fn dispatch_context_with_admission(
     // Runtime contention is transport telemetry, not canonical pack content.
     if backoff_applied {
         response = response.with_degraded(ADAPTIVE_BACKOFF_APPLIED_CODE);
+    }
+    for code in singleflight_degraded_codes {
+        response = response.with_degraded(code);
     }
     if !daemon_response_fits(&response, super::DAEMON_RESPONSE_MAX_BYTES) {
         return DaemonResponse::err(
@@ -20765,5 +21095,724 @@ mod tests {
                 .contains(&crate::daemon::DAEMON_SHUTTING_DOWN_CODE.to_owned()),
             "worker shutdown envelope must surface the code in degraded[]"
         );
+    }
+
+    fn test_coalesce_context_options(
+        workspace: &Path,
+        db_path: Option<PathBuf>,
+        index_dir: Option<PathBuf>,
+        query: &str,
+        persist_pack: bool,
+        cache_json_response: bool,
+    ) -> ContextPackOptions {
+        ContextPackOptions {
+            no_global: true,
+            task_paths: Vec::new(),
+            workspace_path: workspace.to_path_buf(),
+            database_path: db_path,
+            index_dir,
+            query: query.to_owned(),
+            bead_id: None,
+            speed: SpeedMode::Instant,
+            source_mode: SearchSourceMode::LexicalOnly,
+            strict_source_mode: false,
+            filters: QueryFilters::default(),
+            profile: Some(ContextPackProfile::Compact),
+            max_tokens: None,
+            candidate_pool: None,
+            max_results: None,
+            include_tombstoned: false,
+            as_of: Some("2027-01-01T00:00:00Z".parse().expect("as_of")),
+            include_expired: false,
+            include_future: false,
+            include_stale: false,
+            relevance_floor: None,
+            redaction_level: RedactionLevel::default(),
+            memory_scope: MemoryScope::Swarm,
+            strict_scope: false,
+            ppr_weight: None,
+            changed_symbols: Vec::new(),
+            changed_symbols_from_git: false,
+            pagination: None,
+            coordination_snapshot_path: None,
+            coordination_stale_after_ms: DEFAULT_COORDINATION_STALE_AFTER_MS,
+            task_lens: None,
+            require_fresh_sentinels: false,
+            output_options: ContextPackOutputOptions::default()
+                .with_cache_json_response(cache_json_response),
+            persist_pack,
+            baseline_write: None,
+            no_lod: false,
+        }
+    }
+
+    #[test]
+    fn daemon_context_singleflight_key_tracks_options_generations_focus_and_exclusions() {
+        use crate::core::workspace::{ensure_bound_workspace, stable_workspace_id};
+        use crate::db::{CreateMemoryInput, DbConnection};
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempdir.path().canonicalize().expect("canonical workspace");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        let db_path = ee_dir.join("ee.db");
+        let conn = DbConnection::open_file(&db_path).expect("open db");
+        conn.migrate().expect("migrate");
+        let workspace_id = ensure_bound_workspace(
+            &conn,
+            &stable_workspace_id(&workspace),
+            &[workspace.as_path()],
+        )
+        .expect("workspace");
+        let mem_id = crate::models::MemoryId::now().to_string();
+        conn.insert_memory(
+            &mem_id,
+            &CreateMemoryInput {
+                workspace_id: workspace_id.clone(),
+                level: "procedural".to_owned(),
+                kind: "rule".to_owned(),
+                content: "Always run cargo fmt --check before pushing".to_owned(),
+                workflow_id: None,
+                confidence: 0.9,
+                utility: 0.9,
+                importance: 0.8,
+                provenance_uri: None,
+                tags: Vec::new(),
+                trust_class: "human_explicit".to_owned(),
+                trust_subclass: None,
+                valid_from: None,
+                valid_to: None,
+            },
+        )
+        .expect("insert memory");
+
+        let mut base = test_coalesce_context_options(
+            &workspace,
+            Some(db_path.clone()),
+            None,
+            "cargo fmt",
+            true,
+            false,
+        );
+        let key_base = daemon_context_singleflight_key(&base, None)
+            .expect("base lexical context key")
+            .key_hash;
+
+        // Distinct options must produce distinct keys.
+        let mut diff_budget = base.clone();
+        diff_budget.max_tokens = Some(1234);
+        assert_ne!(
+            daemon_context_singleflight_key(&diff_budget, None)
+                .expect("diff budget key")
+                .key_hash,
+            key_base,
+            "max_tokens must be bound into the context singleflight key"
+        );
+
+        let mut diff_persist = base.clone();
+        diff_persist.persist_pack = false;
+        assert_ne!(
+            daemon_context_singleflight_key(&diff_persist, None)
+                .expect("diff persist key")
+                .key_hash,
+            key_base,
+            "persist_pack must be bound into the context singleflight key"
+        );
+
+        // Dynamic/external inputs must decline coalescing.
+        let mut with_baseline = base.clone();
+        with_baseline.baseline_write = Some(crate::core::context::PackBaselineWrite {
+            agent_name: "AgentA".to_owned(),
+            task_key: None,
+        });
+        assert!(daemon_context_singleflight_key(&with_baseline, None).is_none());
+
+        let mut with_git = base.clone();
+        with_git.changed_symbols_from_git = true;
+        assert!(daemon_context_singleflight_key(&with_git, None).is_none());
+
+        let mut with_dna = base.clone();
+        with_dna.output_options.include_pack_dna = true;
+        assert!(daemon_context_singleflight_key(&with_dna, None).is_none());
+
+        // Focus file mutation must change the key.
+        let focus_path = crate::core::focus::focus_state_path(&workspace);
+        if let Some(parent) = focus_path.parent() {
+            fs::create_dir_all(parent).expect("create focus dir");
+        }
+        fs::write(&focus_path, r#"{"focalMemoryId":null}"#).expect("write focus");
+        let key_focus = daemon_context_singleflight_key(&base, None)
+            .expect("focus key")
+            .key_hash;
+        assert_ne!(
+            key_focus, key_base,
+            "focus state file changes must invalidate the context singleflight key"
+        );
+
+        // Workspace config mutation must change the key.
+        fs::write(ee_dir.join("config.toml"), "[pack]\nmmr_lambda = 0.5\n").expect("write cfg");
+        let key_cfg = daemon_context_singleflight_key(&base, None)
+            .expect("config key")
+            .key_hash;
+        assert_ne!(
+            key_cfg, key_focus,
+            "merged workspace config must invalidate the context singleflight key"
+        );
+
+        // Database generation advance must change the key.
+        let mem2 = crate::models::MemoryId::now().to_string();
+        conn.insert_memory(
+            &mem2,
+            &CreateMemoryInput {
+                workspace_id,
+                level: "procedural".to_owned(),
+                kind: "rule".to_owned(),
+                content: "Second memory advances workspace generation".to_owned(),
+                workflow_id: None,
+                confidence: 0.9,
+                utility: 0.9,
+                importance: 0.8,
+                provenance_uri: None,
+                tags: Vec::new(),
+                trust_class: "human_explicit".to_owned(),
+                trust_subclass: None,
+                valid_from: None,
+                valid_to: None,
+            },
+        )
+        .expect("insert second memory");
+        base.max_tokens = None;
+        let key_after_write = daemon_context_singleflight_key(&base, None)
+            .expect("post-write key")
+            .key_hash;
+        assert_ne!(
+            key_after_write, key_cfg,
+            "workspace generation advance must invalidate the context singleflight key"
+        );
+    }
+
+    #[test]
+    fn daemon_context_singleflight_coalesces_concurrent_runs_byte_identically_with_independent_persistence()
+     {
+        use crate::core::index::{IndexRebuildOptions, rebuild_index_with_embedder};
+        use crate::core::singleflight::SingleFlightGroup;
+        use crate::core::workspace::{ensure_bound_workspace, stable_workspace_id};
+        use crate::db::{CreateMemoryInput, DbConnection, audit_actions};
+        use crate::search::HashEmbedder;
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempdir.path().canonicalize().expect("canonical workspace");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        let db_path = ee_dir.join("ee.db");
+        let index_dir = ee_dir.join("index");
+
+        let conn = DbConnection::open_file(&db_path).expect("open db");
+        conn.migrate().expect("migrate");
+        let workspace_id = ensure_bound_workspace(
+            &conn,
+            &stable_workspace_id(&workspace),
+            &[workspace.as_path()],
+        )
+        .expect("workspace");
+        for content in [
+            "Coalesced daemon context must preserve exact canonical output bytes.",
+            "Every coalesced caller records its own pack ledger row and audit entries.",
+        ] {
+            let mem_id = crate::models::MemoryId::now().to_string();
+            conn.insert_memory(
+                &mem_id,
+                &CreateMemoryInput {
+                    workspace_id: workspace_id.clone(),
+                    level: "procedural".to_owned(),
+                    kind: "rule".to_owned(),
+                    content: content.to_owned(),
+                    workflow_id: None,
+                    confidence: 0.92,
+                    utility: 0.9,
+                    importance: 0.85,
+                    provenance_uri: None,
+                    tags: Vec::new(),
+                    trust_class: "human_explicit".to_owned(),
+                    trust_subclass: None,
+                    valid_from: None,
+                    valid_to: None,
+                },
+            )
+            .expect("insert memory");
+        }
+        conn.close().expect("close seed db");
+
+        rebuild_index_with_embedder(
+            &IndexRebuildOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(db_path.clone()),
+                index_dir: Some(index_dir.clone()),
+                dry_run: false,
+            },
+            Arc::new(HashEmbedder::default_256()),
+        )
+        .expect("publish index");
+
+        let options = test_coalesce_context_options(
+            &workspace,
+            None,
+            None,
+            "coalesced daemon context bytes",
+            true,
+            true,
+        );
+
+        // 1. Capture uncoalesced baseline (read-only copy of exact pack bytes).
+        let mut baseline_opts = options.clone();
+        baseline_opts.persist_pack = false;
+        let baseline_run = run_context_pack_with_runtime_and_performance_controlled(
+            &baseline_opts,
+            "pack",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect("baseline pack");
+
+        let key = daemon_context_singleflight_key(&options, None).expect("coalesce key");
+        let group = Arc::new(SingleFlightGroup::<ContextPackCoalescedAssembly>::new());
+        let assembly_calls = Arc::new(AtomicUsize::new(0));
+        let leader_started = Arc::new(Barrier::new(2));
+        let release_leader = Arc::new(Barrier::new(2));
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let g1 = Arc::clone(&group);
+        let calls1 = Arc::clone(&assembly_calls);
+        let start1 = Arc::clone(&leader_started);
+        let rel1 = Arc::clone(&release_leader);
+        let opts1 = options.clone();
+        let key1 = key.clone();
+        let sd1 = Arc::clone(&shutdown);
+        let t1 = thread::spawn(move || {
+            run_daemon_context_pack_coalesced_with_runner(
+                &opts1,
+                "pack",
+                Instant::now(),
+                Some(30_000),
+                Duration::from_secs(30),
+                &sd1,
+                &key1,
+                |k, budget, sd, op| g1.run_interruptible(k, budget, Some(sd), op),
+                |o, cmd, d, sd| {
+                    calls1.fetch_add(1, Ordering::SeqCst);
+                    start1.wait();
+                    rel1.wait();
+                    run_context_pack_coalescible_assembly_controlled(
+                        o,
+                        cmd,
+                        Some(d),
+                        Some(sd),
+                        None,
+                    )
+                },
+            )
+        });
+
+        // Wait until t1 is inside the leader assembly so t2 definitely joins as follower.
+        leader_started.wait();
+
+        let g2 = Arc::clone(&group);
+        let calls2 = Arc::clone(&assembly_calls);
+        let opts2 = options.clone();
+        let key2 = key.clone();
+        let sd2 = Arc::clone(&shutdown);
+        let t2 = thread::spawn(move || {
+            run_daemon_context_pack_coalesced_with_runner(
+                &opts2,
+                "pack",
+                Instant::now(),
+                Some(30_000),
+                Duration::from_secs(30),
+                &sd2,
+                &key2,
+                |k, budget, sd, op| g2.run_interruptible(k, budget, Some(sd), op),
+                |o, cmd, d, sd| {
+                    calls2.fetch_add(1, Ordering::SeqCst);
+                    run_context_pack_coalescible_assembly_controlled(
+                        o,
+                        cmd,
+                        Some(d),
+                        Some(sd),
+                        None,
+                    )
+                },
+            )
+        });
+
+        // Wait briefly until t2 registers as follower before releasing leader.
+        let wait_start = Instant::now();
+        while group
+            .posture(SingleFlightSurface::Context, true, Duration::from_secs(60))
+            .follower_join_count
+            == 0
+            && wait_start.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        release_leader.wait();
+
+        let (run1, degraded1) = t1.join().expect("t1 join").expect("t1 pack");
+        let (run2, degraded2) = t2.join().expect("t2 join").expect("t2 pack");
+
+        assert_eq!(
+            assembly_calls.load(Ordering::SeqCst),
+            1,
+            "identical concurrent ee.daemon.context calls must assemble once"
+        );
+        assert!(degraded1.is_empty());
+        assert!(degraded2.is_empty());
+
+        let normalize_timing = |mut value: serde_json::Value| {
+            if let Some(slo) = value.pointer_mut("/data/pack/slo") {
+                if let Some(actuals) = slo.get_mut("actuals") {
+                    actuals["elapsedMs"] = serde_json::json!(0);
+                }
+                slo["elapsedStatus"] = serde_json::json!("ok");
+                slo["status"] = serde_json::json!("ok");
+            }
+            for ptr in ["/data/degraded", "/degraded"] {
+                if let Some(arr) = value
+                    .pointer_mut(ptr)
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    arr.retain(|entry| {
+                        entry.get("code").and_then(serde_json::Value::as_str)
+                            != Some("pack_assembly_elapsed_over_budget")
+                    });
+                }
+            }
+            value
+        };
+        let render_opts = ContextJsonRenderOptions::from(options.output_options);
+        let json1: serde_json::Value = serde_json::from_str(
+            &render_context_response_json_with_options(&run1.response, render_opts),
+        )
+        .expect("json1");
+        let json2: serde_json::Value = serde_json::from_str(
+            &render_context_response_json_with_options(&run2.response, render_opts),
+        )
+        .expect("json2");
+        let json_base: serde_json::Value = serde_json::from_str(
+            &render_context_response_json_with_options(&baseline_run.response, render_opts),
+        )
+        .expect("json_base");
+
+        assert_eq!(
+            run1.response.data.pack.hash, baseline_run.response.data.pack.hash,
+            "coalesced leader pack hash must match uncoalesced baseline"
+        );
+        assert_eq!(
+            run2.response.data.pack.hash, baseline_run.response.data.pack.hash,
+            "coalesced follower pack hash must match uncoalesced baseline"
+        );
+        assert_eq!(
+            normalize_timing(json1),
+            normalize_timing(json2),
+            "coalesced leader and follower responses must be byte-identical"
+        );
+        assert_eq!(
+            normalize_timing(
+                serde_json::from_str(&render_context_response_json_with_options(
+                    &run1.response,
+                    render_opts
+                ),)
+                .expect("json1 re-parse")
+            ),
+            normalize_timing(json_base),
+            "coalesced response must match uncoalesced canonical output"
+        );
+
+        // Both callers must have persisted their own independent pack record and audit rows.
+        let verify = DbConnection::open_file_read_only(&db_path).expect("verify db");
+        let pack_records = verify
+            .list_pack_records_after(0, 100)
+            .expect("list pack records");
+        assert_eq!(
+            pack_records.len(),
+            2,
+            "both leader and follower must persist their own pack_records row"
+        );
+        let audits = verify
+            .list_audit_entries(Some(&workspace_id), Some(200))
+            .expect("list audits");
+        let pack_assembled_count = audits
+            .iter()
+            .filter(|entry| entry.action == audit_actions::PACK_ASSEMBLED)
+            .count();
+        let search_executed_count = audits
+            .iter()
+            .filter(|entry| entry.action == audit_actions::SEARCH_EXECUTED)
+            .count();
+        assert_eq!(
+            pack_assembled_count, 2,
+            "both leader and follower must write a pack.assembled audit row"
+        );
+        assert_eq!(
+            search_executed_count, 2,
+            "both leader and follower must write a search.executed audit row"
+        );
+        assert!(
+            run1.l2_store_receipt.is_some(),
+            "leader must populate the L2 pack cache on a cold miss"
+        );
+        assert!(
+            run2.l2_store_receipt.is_none(),
+            "follower must not duplicate the L2 write"
+        );
+
+        // Follow-up read-only call should immediately hit the L2 entry populated
+        // by the coalesced leader with the exact same pack hash.
+        let mut ro_opts = options.clone();
+        ro_opts.persist_pack = false;
+        let l2_hit_run = run_context_pack_with_runtime_and_performance_controlled(
+            &ro_opts,
+            "pack",
+            Some(Duration::from_secs(30)),
+            None,
+            None,
+        )
+        .expect("follow-up read-only pack");
+        assert!(
+            l2_hit_run
+                .l2_store_receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.was_cache_hit),
+            "follow-up read-only pack must hit the L2 entry populated by the coalesced leader"
+        );
+        assert_eq!(
+            l2_hit_run.response.data.pack.hash, baseline_run.response.data.pack.hash,
+            "L2 cache hit hash must match baseline"
+        );
+    }
+
+    #[test]
+    fn daemon_context_singleflight_isolates_leader_and_follower_deadlines() {
+        use crate::core::index::{IndexRebuildOptions, rebuild_index_with_embedder};
+        use crate::core::singleflight::SingleFlightGroup;
+        use crate::core::workspace::{ensure_bound_workspace, stable_workspace_id};
+        use crate::db::{CreateMemoryInput, DbConnection};
+        use crate::search::HashEmbedder;
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let workspace = tempdir.path().canonicalize().expect("canonical workspace");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        let db_path = ee_dir.join("ee.db");
+        let index_dir = ee_dir.join("index");
+
+        let conn = DbConnection::open_file(&db_path).expect("open db");
+        conn.migrate().expect("migrate");
+        let workspace_id = ensure_bound_workspace(
+            &conn,
+            &stable_workspace_id(&workspace),
+            &[workspace.as_path()],
+        )
+        .expect("workspace");
+        let mem_id = crate::models::MemoryId::now().to_string();
+        conn.insert_memory(
+            &mem_id,
+            &CreateMemoryInput {
+                workspace_id,
+                level: "procedural".to_owned(),
+                kind: "rule".to_owned(),
+                content: "Deadline isolation keeps leader and follower budgets independent."
+                    .to_owned(),
+                workflow_id: None,
+                confidence: 0.9,
+                utility: 0.9,
+                importance: 0.8,
+                provenance_uri: None,
+                tags: Vec::new(),
+                trust_class: "human_explicit".to_owned(),
+                trust_subclass: None,
+                valid_from: None,
+                valid_to: None,
+            },
+        )
+        .expect("insert memory");
+        conn.close().expect("close db");
+
+        rebuild_index_with_embedder(
+            &IndexRebuildOptions {
+                workspace_path: workspace.clone(),
+                database_path: Some(db_path.clone()),
+                index_dir: Some(index_dir.clone()),
+                dry_run: false,
+            },
+            Arc::new(HashEmbedder::default_256()),
+        )
+        .expect("rebuild index");
+
+        let options = test_coalesce_context_options(
+            &workspace,
+            Some(db_path),
+            Some(index_dir),
+            "deadline isolation",
+            false,
+            false,
+        );
+        let key = daemon_context_singleflight_key(&options, None).expect("key");
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        // Case A: Leader hits its own short deadline; follower with longer budget
+        // MUST NOT inherit the leader's timeout and must assemble cleanly.
+        let group_a = Arc::new(SingleFlightGroup::<ContextPackCoalescedAssembly>::new());
+        let entered_a = Arc::new(Barrier::new(2));
+        let release_a = Arc::new(Barrier::new(2));
+        let calls_a = Arc::new(AtomicUsize::new(0));
+
+        let g_leader = Arc::clone(&group_a);
+        let ent = Arc::clone(&entered_a);
+        let rel = Arc::clone(&release_a);
+        let c_leader = Arc::clone(&calls_a);
+        let o_leader = options.clone();
+        let k_leader = key.clone();
+        let s_leader = Arc::clone(&shutdown);
+        let leader = thread::spawn(move || {
+            run_daemon_context_pack_coalesced_with_runner(
+                &o_leader,
+                "pack",
+                Instant::now(),
+                Some(50),
+                Duration::from_millis(50),
+                &s_leader,
+                &k_leader,
+                |k, budget, sd, op| g_leader.run_interruptible(k, budget, Some(sd), op),
+                |_, _, _, _| {
+                    c_leader.fetch_add(1, Ordering::SeqCst);
+                    ent.wait();
+                    rel.wait();
+                    Err(ContextPackError::DeadlineExceeded(
+                        asupersync::CancelReason::deadline()
+                            .with_message("leader short deadline expired"),
+                    ))
+                },
+            )
+        });
+        entered_a.wait();
+
+        let g_follower = Arc::clone(&group_a);
+        let c_follower = Arc::clone(&calls_a);
+        let o_follower = options.clone();
+        let k_follower = key.clone();
+        let s_follower = Arc::clone(&shutdown);
+        let follower = thread::spawn(move || {
+            run_daemon_context_pack_coalesced_with_runner(
+                &o_follower,
+                "pack",
+                Instant::now(),
+                Some(30_000),
+                Duration::from_secs(30),
+                &s_follower,
+                &k_follower,
+                |k, budget, sd, op| g_follower.run_interruptible(k, budget, Some(sd), op),
+                |o, cmd, d, sd| {
+                    c_follower.fetch_add(1, Ordering::SeqCst);
+                    run_context_pack_coalescible_assembly_controlled(
+                        o,
+                        cmd,
+                        Some(d),
+                        Some(sd),
+                        None,
+                    )
+                },
+            )
+        });
+
+        let wait_a = Instant::now();
+        while group_a
+            .posture(SingleFlightSurface::Context, true, Duration::from_secs(60))
+            .follower_join_count
+            == 0
+            && wait_a.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
+        release_a.wait();
+
+        let leader_res = leader.join().expect("leader join");
+        assert!(
+            matches!(leader_res, Err(ContextPackError::DeadlineExceeded(_))),
+            "short-deadline leader must return DeadlineExceeded"
+        );
+        let (follower_run, _) = follower
+            .join()
+            .expect("follower join")
+            .expect("follower must succeed independently after leader deadline");
+        assert!(
+            !follower_run.response.data.pack.items.is_empty(),
+            "follower independent assembly must produce canonical pack items"
+        );
+        assert_eq!(calls_a.load(Ordering::SeqCst), 2);
+
+        // Case B: Short-deadline follower times out without cancelling the leader.
+        let group_b = Arc::new(SingleFlightGroup::<ContextPackCoalescedAssembly>::new());
+        let entered_b = Arc::new(Barrier::new(2));
+        let release_b = Arc::new(Barrier::new(2));
+
+        let g_leader_b = Arc::clone(&group_b);
+        let ent_b = Arc::clone(&entered_b);
+        let rel_b = Arc::clone(&release_b);
+        let o_leader_b = options.clone();
+        let k_leader_b = key.clone();
+        let s_leader_b = Arc::clone(&shutdown);
+        let leader_b = thread::spawn(move || {
+            run_daemon_context_pack_coalesced_with_runner(
+                &o_leader_b,
+                "pack",
+                Instant::now(),
+                Some(30_000),
+                Duration::from_secs(30),
+                &s_leader_b,
+                &k_leader_b,
+                |k, budget, sd, op| g_leader_b.run_interruptible(k, budget, Some(sd), op),
+                |o, cmd, d, sd| {
+                    ent_b.wait();
+                    rel_b.wait();
+                    run_context_pack_coalescible_assembly_controlled(
+                        o,
+                        cmd,
+                        Some(d),
+                        Some(sd),
+                        None,
+                    )
+                },
+            )
+        });
+        entered_b.wait();
+
+        let follower_b_res = run_daemon_context_pack_coalesced_with_runner(
+            &options,
+            "pack",
+            Instant::now(),
+            Some(40),
+            Duration::from_millis(40),
+            &shutdown,
+            &key,
+            |k, budget, sd, op| group_b.run_interruptible(k, budget, Some(sd), op),
+            |o, cmd, d, sd| {
+                run_context_pack_coalescible_assembly_controlled(o, cmd, Some(d), Some(sd), None)
+            },
+        );
+        assert!(
+            matches!(follower_b_res, Err(ContextPackError::DeadlineExceeded(_))),
+            "short-deadline follower must exit promptly with DeadlineExceeded"
+        );
+        release_b.wait();
+        let (leader_b_run, _) = leader_b
+            .join()
+            .expect("leader_b join")
+            .expect("leader must still succeed unaffected by follower timeout");
+        assert!(!leader_b_run.response.data.pack.items.is_empty());
     }
 }

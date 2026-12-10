@@ -2411,6 +2411,23 @@ pub(crate) struct SearchAuditFacts {
 }
 
 impl SearchAuditFacts {
+    pub(crate) fn record_ambient(
+        &self,
+        options: &SearchOptions,
+        connection: &DbConnection,
+        hits: &[SearchHit],
+        status: SearchStatus,
+    ) {
+        self.record(
+            options,
+            connection,
+            hits,
+            status,
+            &mut SearchAuditIdSource::Ambient,
+            &mut SearchPerformanceTrace::default(),
+        );
+    }
+
     fn record(
         &self,
         options: &SearchOptions,
@@ -2606,6 +2623,7 @@ pub struct ContextSearchReport {
     pub(crate) calibration_input_identity: Option<String>,
     pub preloaded_memories: BTreeMap<String, StoredMemory>,
     pub performance: SearchPerformanceTrace,
+    pub(crate) audit_facts: Option<SearchAuditFacts>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -10361,6 +10379,7 @@ pub(crate) async fn run_context_search_with_prepared_generation(
         calibration_input_identity: run.pack_calibration_identity,
         preloaded_memories,
         performance: run.performance,
+        audit_facts: run.audit_facts,
     })
 }
 

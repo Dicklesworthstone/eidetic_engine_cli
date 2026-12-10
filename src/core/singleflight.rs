@@ -8,7 +8,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{
     Arc, Barrier, Condvar, Mutex, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -65,6 +65,26 @@ static DAEMON_SEARCH_GROUP: OnceLock<SingleFlightGroup<crate::core::search::Sear
 static DAEMON_PACK_SEARCH_GROUP: OnceLock<
     SingleFlightGroup<crate::core::search::PackSearchHandoff>,
 > = OnceLock::new();
+
+/// Daemon `ee.daemon.context` full pre-persistence pack assembly runs
+/// (bd-daemon-context-coalescing-7uhki). Reported together with `pack_search`
+/// under the `context` surface; same flag and follower timeout cap.
+static DAEMON_CONTEXT_GROUP: OnceLock<
+    SingleFlightGroup<crate::core::context::ContextPackCoalescedAssembly>,
+> = OnceLock::new();
+
+const INTERRUPTIBLE_WAIT_SLICE: Duration = Duration::from_millis(25);
+
+/// Outcome of a caller-controlled interruptible single-flight join where the
+/// caller enforces its own shutdown signal and deadline budget rather than
+/// inheriting the leader's cancellation.
+#[derive(Clone, Debug)]
+pub(crate) enum InterruptibleSingleFlightOutcome<T> {
+    Completed(SingleFlightRun<T>),
+    FollowerTimedOut,
+    FollowerShutdown,
+    Failed(SingleFlightError),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SingleFlightRole {
@@ -262,6 +282,92 @@ where
                 }) => Self::run_follower_timeout_fallback(&key_hash, timeout_ms, operation),
                 other => other,
             }
+        }
+    }
+
+    /// Join or lead one single-flight key while honoring an independent
+    /// follower wait budget and shutdown flag. Unlike [`Self::run`], a timed-out
+    /// or shut-down follower returns control to the caller instead of
+    /// unconditionally launching a fallback, so callers enforce their own
+    /// deadlines and cancellation cleanly.
+    pub(crate) fn run_interruptible<F>(
+        &self,
+        key: &SingleFlightKey,
+        follower_wait_timeout: Duration,
+        shutdown: Option<&AtomicBool>,
+        operation: F,
+    ) -> InterruptibleSingleFlightOutcome<T>
+    where
+        F: FnOnce() -> Result<T, String>,
+    {
+        self.record_last_key(key);
+        let key_hash = key.key_hash.clone();
+        let (entry, is_leader) = match self.entry_for(&key_hash) {
+            Ok(pair) => pair,
+            Err(error) => return InterruptibleSingleFlightOutcome::Failed(error),
+        };
+
+        if is_leader {
+            let leader_started = Instant::now();
+
+            struct LeaderGuard<'a, T: Clone> {
+                group: &'a SingleFlightGroup<T>,
+                key_hash: String,
+                entry: Arc<SingleFlightEntry<T>>,
+                leader_started: Instant,
+                completed: bool,
+            }
+
+            impl<T: Clone> Drop for LeaderGuard<'_, T> {
+                fn drop(&mut self) {
+                    if !self.completed {
+                        let _ = self.group.remove_entry(&self.key_hash, &self.entry);
+                        self.group
+                            .counters
+                            .leader_failures
+                            .fetch_add(1, Ordering::SeqCst);
+                        trace_singleflight_checkpoint(
+                            SINGLEFLIGHT_LEADER_FAILED_EVENT,
+                            &self.key_hash,
+                            duration_ms(self.leader_started.elapsed()),
+                            &[SINGLEFLIGHT_LEADER_FAILED_CODE],
+                        );
+                        if let Ok(mut state) = self.entry.state.lock() {
+                            *state =
+                                SingleFlightState::Completed(Err("leader panicked".to_owned()));
+                            self.entry.ready.notify_all();
+                        } else {
+                            self.group
+                                .counters
+                                .state_poisoned
+                                .fetch_add(1, Ordering::SeqCst);
+                            self.entry.ready.notify_all();
+                        }
+                    }
+                }
+            }
+
+            let mut guard = LeaderGuard {
+                group: self,
+                key_hash: key_hash.clone(),
+                entry: Arc::clone(&entry),
+                leader_started,
+                completed: false,
+            };
+
+            let result = operation();
+            let completion = self.complete_leader(&key_hash, &entry, leader_started, result);
+            if !matches!(&completion, Err(SingleFlightError::StatePoisoned { .. })) {
+                guard.completed = true;
+            }
+            match completion {
+                Ok(run) => InterruptibleSingleFlightOutcome::Completed(run),
+                Err(error) => InterruptibleSingleFlightOutcome::Failed(error),
+            }
+        } else {
+            self.counters.follower_joins.fetch_add(1, Ordering::SeqCst);
+            trace_singleflight_checkpoint(SINGLEFLIGHT_FOLLOWER_JOIN_EVENT, &key_hash, 0, &[]);
+            self.wait_for_leader_interruptible(&key_hash, &entry, follower_wait_timeout, shutdown)
         }
     }
 
@@ -504,6 +610,109 @@ where
         }
     }
 
+    fn wait_for_leader_interruptible(
+        &self,
+        key_hash: &str,
+        entry: &SingleFlightEntry<T>,
+        follower_timeout: Duration,
+        shutdown: Option<&AtomicBool>,
+    ) -> InterruptibleSingleFlightOutcome<T> {
+        let started = Instant::now();
+        let Some(deadline) = started.checked_add(follower_timeout) else {
+            self.counters
+                .follower_timeouts
+                .fetch_add(1, Ordering::SeqCst);
+            trace_singleflight_checkpoint(
+                SINGLEFLIGHT_FOLLOWER_TIMEOUT_EVENT,
+                key_hash,
+                0,
+                &[SINGLEFLIGHT_FOLLOWER_TIMEOUT_CODE],
+            );
+            return InterruptibleSingleFlightOutcome::FollowerTimedOut;
+        };
+        let mut state = match entry.state.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                return InterruptibleSingleFlightOutcome::Failed(
+                    SingleFlightError::StatePoisoned {
+                        key_hash: key_hash.to_owned(),
+                    },
+                );
+            }
+        };
+
+        loop {
+            match &*state {
+                SingleFlightState::Pending => {
+                    if shutdown.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                        return InterruptibleSingleFlightOutcome::FollowerShutdown;
+                    }
+                    let remaining = match deadline.checked_duration_since(Instant::now()) {
+                        Some(remaining) if !remaining.is_zero() => remaining,
+                        _ => {
+                            self.counters
+                                .follower_timeouts
+                                .fetch_add(1, Ordering::SeqCst);
+                            trace_singleflight_checkpoint(
+                                SINGLEFLIGHT_FOLLOWER_TIMEOUT_EVENT,
+                                key_hash,
+                                duration_ms(started.elapsed()),
+                                &[SINGLEFLIGHT_FOLLOWER_TIMEOUT_CODE],
+                            );
+                            return InterruptibleSingleFlightOutcome::FollowerTimedOut;
+                        }
+                    };
+                    let slice = if shutdown.is_some() {
+                        remaining.min(INTERRUPTIBLE_WAIT_SLICE)
+                    } else {
+                        remaining
+                    };
+                    let (next_state, _) = match entry.ready.wait_timeout(state, slice) {
+                        Ok(result) => result,
+                        Err(_) => {
+                            return InterruptibleSingleFlightOutcome::Failed(
+                                SingleFlightError::StatePoisoned {
+                                    key_hash: key_hash.to_owned(),
+                                },
+                            );
+                        }
+                    };
+                    state = next_state;
+                }
+                SingleFlightState::Completed(Ok(value)) => {
+                    self.counters.reused_results.fetch_add(1, Ordering::SeqCst);
+                    trace_singleflight_checkpoint(
+                        SINGLEFLIGHT_COALESCED_RESULT_REUSED_EVENT,
+                        key_hash,
+                        duration_ms(started.elapsed()),
+                        &[],
+                    );
+                    return InterruptibleSingleFlightOutcome::Completed(SingleFlightRun {
+                        value: value.clone(),
+                        role: SingleFlightRole::Follower,
+                        shared: true,
+                        degraded_codes: Vec::new(),
+                    });
+                }
+                SingleFlightState::Completed(Err(message)) => {
+                    trace_singleflight_checkpoint(
+                        SINGLEFLIGHT_LEADER_FAILED_EVENT,
+                        key_hash,
+                        duration_ms(started.elapsed()),
+                        &[SINGLEFLIGHT_LEADER_FAILED_CODE],
+                    );
+                    return InterruptibleSingleFlightOutcome::Failed(
+                        SingleFlightError::LeaderFailed {
+                            key_hash: key_hash.to_owned(),
+                            role: SingleFlightRole::Follower,
+                            message: message.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     fn run_follower_timeout_fallback<F>(
         key_hash: &str,
         timeout_ms: u64,
@@ -588,13 +797,61 @@ pub fn singleflight_posture_report() -> SingleFlightPostureReport {
             daemon_search_singleflight_enabled(),
             DAEMON_SEARCH_FOLLOWER_TIMEOUT,
         ),
-        surface_posture(
-            DAEMON_PACK_SEARCH_GROUP.get(),
-            SingleFlightSurface::Context,
-            daemon_search_singleflight_enabled(),
-            DAEMON_SEARCH_FOLLOWER_TIMEOUT,
+        combine_surface_postures(
+            surface_posture(
+                DAEMON_PACK_SEARCH_GROUP.get(),
+                SingleFlightSurface::Context,
+                daemon_search_singleflight_enabled(),
+                DAEMON_SEARCH_FOLLOWER_TIMEOUT,
+            ),
+            surface_posture(
+                DAEMON_CONTEXT_GROUP.get(),
+                SingleFlightSurface::Context,
+                daemon_search_singleflight_enabled(),
+                DAEMON_SEARCH_FOLLOWER_TIMEOUT,
+            ),
         ),
     ])
+}
+
+fn combine_surface_postures(
+    primary: SingleFlightSurfacePosture,
+    secondary: SingleFlightSurfacePosture,
+) -> SingleFlightSurfacePosture {
+    let counters = SingleFlightSurfaceCounters {
+        leader_start_count: primary
+            .leader_start_count
+            .saturating_add(secondary.leader_start_count),
+        completed_leader_count: primary
+            .completed_leader_count
+            .saturating_add(secondary.completed_leader_count),
+        follower_join_count: primary
+            .follower_join_count
+            .saturating_add(secondary.follower_join_count),
+        follower_timeout_count: primary
+            .follower_timeout_count
+            .saturating_add(secondary.follower_timeout_count),
+        leader_failure_count: primary
+            .leader_failure_count
+            .saturating_add(secondary.leader_failure_count),
+        reused_result_count: primary
+            .reused_result_count
+            .saturating_add(secondary.reused_result_count),
+        state_poisoned_count: primary
+            .state_poisoned_count
+            .saturating_add(secondary.state_poisoned_count),
+    };
+    let last_key = secondary.last_key.or(primary.last_key);
+    SingleFlightSurfacePosture::new(
+        primary.surface,
+        primary.configured || secondary.configured,
+        primary
+            .active_leader_count
+            .saturating_add(secondary.active_leader_count),
+        counters,
+        primary.follower_timeout_ms,
+        last_key,
+    )
 }
 
 /// A surface's posture, with zeroed counters until its group first runs.
@@ -663,6 +920,28 @@ where
     DAEMON_PACK_SEARCH_GROUP
         .get_or_init(SingleFlightGroup::new)
         .run(key, DAEMON_SEARCH_FOLLOWER_TIMEOUT, retrieve)
+}
+
+/// Coalesce one `ee.daemon.context` pre-persistence pack assembly run through
+/// the process's context group while keeping each caller's own wait timeout
+/// and shutdown flag isolated (bd-daemon-context-coalescing-7uhki).
+pub(crate) fn run_daemon_context_coalesced<F>(
+    key: &SingleFlightKey,
+    caller_remaining_budget: Duration,
+    shutdown: Option<&AtomicBool>,
+    assemble: F,
+) -> InterruptibleSingleFlightOutcome<crate::core::context::ContextPackCoalescedAssembly>
+where
+    F: FnOnce() -> Result<crate::core::context::ContextPackCoalescedAssembly, String>,
+{
+    DAEMON_CONTEXT_GROUP
+        .get_or_init(SingleFlightGroup::new)
+        .run_interruptible(
+            key,
+            caller_remaining_budget.min(DAEMON_SEARCH_FOLLOWER_TIMEOUT),
+            shutdown,
+            assemble,
+        )
 }
 
 pub fn run_graph_feature_enrichment<F>(
