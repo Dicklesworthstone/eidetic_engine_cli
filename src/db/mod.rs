@@ -2939,6 +2939,16 @@ fn db_error_is_transient_sqlite_contention(error: &DbError) -> bool {
     }
 }
 
+fn is_unique_constraint_conflict(error: &DbError, markers: &[&str]) -> bool {
+    let DbError::SqlModel { source, .. } = error else {
+        return false;
+    };
+    let message = source.to_string();
+    let is_unique = message.contains("UNIQUE constraint failed")
+        || message.contains("PRIMARY KEY constraint failed");
+    is_unique && markers.iter().any(|marker| message.contains(marker))
+}
+
 /// Classify a write-owner flock-gate error message as transient contention.
 ///
 /// `lock_database_write_file` returns `DbError::InvalidPath` with a
@@ -30073,10 +30083,40 @@ impl DbConnection {
     /// Upsert an error fingerprint row (bd-1n0np.4.3 / V072). Idempotent on
     /// (workspace_id, fingerprint_key): re-observing the same failure refreshes
     /// the mutable fields and `updated_at` without duplicating the row.
+    ///
+    /// Uses `UPDATE` followed by `INSERT` (with a single retry on a concurrent
+    /// unique conflict) instead of `INSERT ... ON CONFLICT DO UPDATE` because
+    /// `fsqlite 0.5.1` can fail `INSERT OR IGNORE INTO workspace_generations`
+    /// inside an `AFTER UPDATE` trigger fired from an UPSERT conflict path.
     pub fn upsert_error_fingerprint(&self, fingerprint: &StoredErrorFingerprint) -> Result<()> {
-        self.execute_for(
+        const UPDATE_SQL: &str = "UPDATE error_fingerprints SET tool = ?1, canonical_code = ?2, message_template_signature = ?3, location_shape = ?4, stderr_simhash = ?5, version_hints = ?6, updated_at = ?7 WHERE workspace_id = ?8 AND fingerprint_key = ?9";
+        let update_params = [
+            Value::Text(fingerprint.tool.clone()),
+            fingerprint
+                .canonical_code
+                .as_ref()
+                .map_or(Value::Null, |value| Value::Text(value.clone())),
+            Value::Text(fingerprint.message_template_signature.clone()),
+            fingerprint
+                .location_shape
+                .as_ref()
+                .map_or(Value::Null, |value| Value::Text(value.clone())),
+            Value::Text(fingerprint.stderr_simhash.clone()),
+            fingerprint
+                .version_hints
+                .as_ref()
+                .map_or(Value::Null, |value| Value::Text(value.clone())),
+            Value::Text(fingerprint.updated_at.clone()),
+            Value::Text(fingerprint.workspace_id.clone()),
+            Value::Text(fingerprint.fingerprint_key.clone()),
+        ];
+        if self.execute_for(DbOperation::Execute, UPDATE_SQL, &update_params)? > 0 {
+            return Ok(());
+        }
+
+        let insert_result = self.execute_for(
             DbOperation::Execute,
-            "INSERT INTO error_fingerprints (fingerprint_key, workspace_id, tool, canonical_code, message_template_signature, location_shape, stderr_simhash, version_hints, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) ON CONFLICT(workspace_id, fingerprint_key) DO UPDATE SET tool = excluded.tool, canonical_code = excluded.canonical_code, message_template_signature = excluded.message_template_signature, location_shape = excluded.location_shape, stderr_simhash = excluded.stderr_simhash, version_hints = excluded.version_hints, updated_at = excluded.updated_at",
+            "INSERT INTO error_fingerprints (fingerprint_key, workspace_id, tool, canonical_code, message_template_signature, location_shape, stderr_simhash, version_hints, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             &[
                 Value::Text(fingerprint.fingerprint_key.clone()),
                 Value::Text(fingerprint.workspace_id.clone()),
@@ -30098,8 +30138,18 @@ impl DbConnection {
                 Value::Text(fingerprint.created_at.clone()),
                 Value::Text(fingerprint.updated_at.clone()),
             ],
-        )?;
-        Ok(())
+        );
+        match insert_result {
+            Ok(_) => Ok(()),
+            Err(err) if is_unique_constraint_conflict(&err, &["error_fingerprints"]) => {
+                if self.execute_for(DbOperation::Execute, UPDATE_SQL, &update_params)? > 0 {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Look up a single error fingerprint by its workspace and layered key.
@@ -30171,11 +30221,38 @@ impl DbConnection {
     /// Upsert one error-repair link (bd-uafu0 / V073). Re-observing the same
     /// `(workspace, fingerprint, kind, target, outcome)` refreshes metadata
     /// without duplicating the link.
+    ///
+    /// Uses `UPDATE` followed by `INSERT` (with a single retry on a concurrent
+    /// unique conflict) instead of `INSERT ... ON CONFLICT DO UPDATE` because
+    /// `fsqlite 0.5.1` can fail `INSERT OR IGNORE INTO workspace_generations`
+    /// inside an `AFTER UPDATE` trigger fired from an UPSERT conflict path.
     pub fn upsert_error_repair_link(&self, link: &CreateErrorRepairLinkInput) -> Result<()> {
+        const UPDATE_SQL: &str = "UPDATE error_repair_links SET evidence_ref = ?1, stale_version_warning = ?2, created_by = ?3, updated_at = ?4 WHERE workspace_id = ?5 AND fingerprint_key = ?6 AND link_kind = ?7 AND target_id = ?8 AND outcome = ?9";
         let now = Utc::now().to_rfc3339();
-        self.execute_for(
+        let update_params = [
+            link.evidence_ref
+                .as_ref()
+                .map_or(Value::Null, |value| Value::Text(value.clone())),
+            link.stale_version_warning
+                .as_ref()
+                .map_or(Value::Null, |value| Value::Text(value.clone())),
+            link.created_by
+                .as_ref()
+                .map_or(Value::Null, |value| Value::Text(value.clone())),
+            Value::Text(now.clone()),
+            Value::Text(link.workspace_id.clone()),
+            Value::Text(link.fingerprint_key.clone()),
+            Value::Text(link.link_kind.clone()),
+            Value::Text(link.target_id.clone()),
+            Value::Text(link.outcome.clone()),
+        ];
+        if self.execute_for(DbOperation::Execute, UPDATE_SQL, &update_params)? > 0 {
+            return Ok(());
+        }
+
+        let insert_result = self.execute_for(
             DbOperation::Execute,
-            "INSERT INTO error_repair_links (link_id, workspace_id, fingerprint_key, link_kind, target_id, outcome, evidence_ref, stale_version_warning, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(workspace_id, fingerprint_key, link_kind, target_id, outcome) DO UPDATE SET evidence_ref = excluded.evidence_ref, stale_version_warning = excluded.stale_version_warning, created_by = excluded.created_by, updated_at = excluded.updated_at",
+            "INSERT INTO error_repair_links (link_id, workspace_id, fingerprint_key, link_kind, target_id, outcome, evidence_ref, stale_version_warning, created_by, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             &[
                 Value::Text(link.link_id.clone()),
                 Value::Text(link.workspace_id.clone()),
@@ -30195,8 +30272,23 @@ impl DbConnection {
                 Value::Text(now.clone()),
                 Value::Text(now),
             ],
-        )?;
-        Ok(())
+        );
+        match insert_result {
+            Ok(_) => Ok(()),
+            Err(err)
+                if is_unique_constraint_conflict(
+                    &err,
+                    &["error_repair_links", "idx_error_repair_links_unique"],
+                ) =>
+            {
+                if self.execute_for(DbOperation::Execute, UPDATE_SQL, &update_params)? > 0 {
+                    Ok(())
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Upsert a deterministic batch of error-repair links.
@@ -71661,8 +71753,22 @@ UPDATE memories
         connection.upsert_error_repair_links(&[helpful.clone(), proof])?;
 
         let mut refreshed = helpful;
+        refreshed.link_id = "erl_00000000000000000000000099".to_string();
         refreshed.evidence_ref = Some("rch:proof-2".to_string());
         connection.upsert_error_repair_link(&refreshed)?;
+
+        // Colliding on link_id with a distinct 5-tuple must still fail instead
+        // of silently succeeding.
+        let duplicate_pk = error_repair_link_input(
+            "erl_00000000000000000000000001",
+            "repair",
+            "mem_other_fix",
+            "helpful",
+        );
+        ensure(
+            connection.upsert_error_repair_link(&duplicate_pk).is_err(),
+            "duplicate link_id for distinct 5-tuple must error",
+        )?;
 
         let links =
             connection.list_error_repair_links("wsp_01234567890123456789012345", "rustc:E0277")?;
@@ -71674,6 +71780,11 @@ UPDATE memories
             "proof target",
         )?;
         ensure_equal(&links[1].link_kind.as_str(), &"repair", "repair kind")?;
+        ensure_equal(
+            &links[1].link_id.as_str(),
+            &"erl_00000000000000000000000001",
+            "upsert preserves original link_id",
+        )?;
         ensure_equal(&links[1].outcome.as_str(), &"helpful", "repair outcome")?;
         ensure_equal(
             &links[1].evidence_ref,
