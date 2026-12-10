@@ -534,7 +534,11 @@ fn two_recovery_generations_preserve_membership_why_and_workflow_completion() {
             })
             .unwrap();
             assert_eq!(closed.promoted_count, if generation == 0 { 2 } else { 0 });
-            assert_eq!(closed.audit_ids.len(), closed.promoted_memory_ids.len());
+            assert_eq!(closed.expired_count, if generation == 0 { 1 } else { 0 });
+            assert_eq!(
+                closed.audit_ids.len(),
+                closed.promoted_memory_ids.len() + usize::try_from(closed.expired_count).unwrap()
+            );
             let db = DbConnection::open_file(&restored_path).unwrap();
             for promoted in &closed.promoted_memory_ids {
                 let row = db.get_memory(promoted).unwrap().unwrap();

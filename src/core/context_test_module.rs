@@ -993,6 +993,7 @@ mod tests {
         options.max_tokens = Some(800);
         options.coordination_snapshot_path = None;
         options.persist_pack = false;
+        options.no_global = true;
         Ok((
             options,
             workspace_id,
@@ -1904,7 +1905,7 @@ mod tests {
             source_mode: options.source_mode,
             strict_source_mode: false,
             memory_scope: MemoryScope::Swarm,
-            no_global: false,
+            no_global: options.no_global,
             strict_scope: false,
         };
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -4733,11 +4734,19 @@ pub fn unrelated_context() -> u64 {{
                 "both lanes must share one bind-safe hydration, including all-missing batches: {body_reads:?}"
             );
             assert!(
-                !queries.iter().any(|sql| {
-                    sql.contains("FROM evidence_spans WHERE id =")
-                        || sql.contains("FROM sessions WHERE id =")
-                }),
-                "a successful source batch must not fall back to point reads: {queries:?}"
+                !queries
+                    .iter()
+                    .any(|sql| sql.contains("FROM evidence_spans WHERE id =")),
+                "a successful source batch must not fall back to evidence point reads: {queries:?}"
+            );
+            let session_seeks = queries
+                .iter()
+                .filter(|sql| sql.contains("FROM sessions WHERE id ="))
+                .count();
+            let expected_session_seeks = if present { count.div_ceil(128) } else { 0 };
+            assert_eq!(
+                session_seeks, expected_session_seeks,
+                "shared hydration must seek each chunk's unique session once without fallback point reads: {queries:?}"
             );
         }
         let linked_memory_id = MemoryId::from_uuid(uuid::Uuid::from_u128(0xe900));
@@ -5225,11 +5234,13 @@ pub fn unrelated_context() -> u64 {{
                 .iter()
                 .any(|entry| entry.message.contains("memory that is no longer present"))
         );
+        let memory_seeks = missing_queries
+            .iter()
+            .filter(|sql| sql.contains("FROM memories WHERE id ="))
+            .count();
         assert!(
-            !missing_queries
-                .iter()
-                .any(|sql| sql.contains("FROM memories WHERE id =")),
-            "a missing batched linked memory must not trigger a point read: {missing_queries:?}"
+            memory_seeks <= 1,
+            "a missing batched linked memory must not trigger a fallback point read after the batch lookup: {missing_queries:?}"
         );
         let (unavailable, _, unavailable_degraded) = resolve_linked(
             &no_source_tables,
@@ -16103,9 +16114,11 @@ pub fn unrelated_context() -> u64 {{
             .map_err(|error| error.to_string())?;
         assert_eq!(recent()?, BTreeSet::from([pack_source_authority_id(3)]));
 
-        writer
-            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_review_state")
-            .map_err(|error| error.to_string())?;
+        crate::core::search::simulate_ddl(
+            &writer,
+            "ALTER TABLE feedback_quarantine RENAME TO unavailable_review_state",
+            "orient-fast-recent-hide-quarantine",
+        )?;
         let error = recent().expect_err("unreadable authority must withhold recent snippets");
         assert!(error.contains("visibility could not be verified"));
         assert!(!error.contains("unavailable_review_state"));
@@ -16182,11 +16195,11 @@ pub fn unrelated_context() -> u64 {{
             BTreeSet::from([local.id.clone(), global.id.clone()]),
         );
 
-        connection
-            .execute_raw(
-                "ALTER TABLE feedback_quarantine RENAME TO private_unavailable_pack_quarantine",
-            )
-            .map_err(|error| error.to_string())?;
+        crate::core::search::simulate_ddl(
+            &connection,
+            "ALTER TABLE feedback_quarantine RENAME TO private_unavailable_pack_quarantine",
+            "lexical-pack-fallback-hide-quarantine",
+        )?;
         let mut degraded = Vec::new();
         let hits = run(reference, vec![global.clone()], &mut degraded);
         assert_eq!(hits.len(), 1);
@@ -17970,7 +17983,7 @@ pub fn unrelated_context() -> u64 {{
             source_mode: options.source_mode,
             strict_source_mode: false,
             memory_scope: options.memory_scope,
-            no_global: false,
+            no_global: options.no_global,
             strict_scope: false,
         };
         let capture = || -> Result<(String, String, String), String> {

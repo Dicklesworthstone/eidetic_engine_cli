@@ -28529,12 +28529,12 @@ mod tests {
         let before = connection
             .logical_table_digests()
             .map_err(|error| error.to_string())?;
-        connection
-            .execute_raw(
-                "CREATE TRIGGER test_reinforce_queue_failure BEFORE INSERT ON search_index_jobs \
-                 BEGIN SELECT RAISE(ABORT, 'intentional reinforce queue failure'); END",
-            )
-            .map_err(|error| error.to_string())?;
+        crate::core::search::simulate_ddl(
+            &connection,
+            "CREATE TRIGGER test_reinforce_queue_failure BEFORE INSERT ON search_index_jobs \
+             BEGIN SELECT RAISE(ABORT, 'intentional reinforce queue failure'); END",
+            "reinforce-queue-failure-create-trigger",
+        )?;
         let error = apply_selected_reinforcement_for_test(
             &connection,
             &seed,
@@ -28556,9 +28556,11 @@ mod tests {
             "queue failure rolls back session, evidence, posterior, confidence, provenance, both audits, key and generation",
         );
         observer.close().map_err(|error| error.to_string())?;
-        connection
-            .execute_raw("DROP TRIGGER test_reinforce_queue_failure")
-            .map_err(|error| error.to_string())?;
+        crate::core::search::simulate_ddl(
+            &connection,
+            "DROP TRIGGER test_reinforce_queue_failure",
+            "reinforce-queue-failure-drop-trigger",
+        )?;
         let report = upgrade_reinforced_report(
             apply_selected_reinforcement_for_test(
                 &connection,

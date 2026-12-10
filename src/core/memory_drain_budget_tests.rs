@@ -579,10 +579,12 @@ fn final_remember_verification_keeps_live_job_and_generation_failures_authoritat
         "queued",
         "completed jobs cannot certify metadata from an older source generation"
     );
-    fixture
-        .db
-        .execute_raw("ALTER TABLE search_index_jobs RENAME TO unavailable_index_jobs")
-        .unwrap();
+    crate::core::search::simulate_ddl(
+        &fixture.db,
+        "ALTER TABLE search_index_jobs RENAME TO unavailable_index_jobs",
+        "drain-budget-hide-index-jobs",
+    )
+    .unwrap();
     assert_eq!(verify(&required, "indexed"), "queued");
     assert_eq!(fs::read(metadata_path).unwrap(), metadata);
 }

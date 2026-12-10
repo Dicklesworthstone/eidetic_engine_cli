@@ -1381,7 +1381,10 @@ fn backup_revision_recovery_blocks_same_count_corruption_before_publication() ->
     })
     .expect_err("same-count corruption must prevent publication");
     assert!(
-        failed.message().contains("Restored memory graph"),
+        failed.message().contains("Restored memory graph")
+            || failed
+                .message()
+                .contains("Restored durable content differs for memories"),
         "{}",
         failed.message()
     );

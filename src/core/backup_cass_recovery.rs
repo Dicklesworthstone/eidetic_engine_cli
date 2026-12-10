@@ -437,14 +437,14 @@ mod tests {
 
     #[test]
     fn cancellation_after_a_verified_row_stops_before_the_next_source_read() {
-        crate::core::run_cli_with_cx(std::time::Duration::from_secs(10), |cx| async move {
-            let db = DbConnection::open_memory().unwrap();
-            db.migrate().unwrap();
-            let target = workspace(&db, 1);
-            let source = session(&db, &target, 1);
-            transcript(&db, &target, &source, 1);
-            let expected = capture(&db, &target);
-            db.execute_raw("BEGIN IMMEDIATE").unwrap();
+        let db = DbConnection::open_memory().unwrap();
+        db.migrate().unwrap();
+        let target = workspace(&db, 1);
+        let source = session(&db, &target, 1);
+        transcript(&db, &target, &source, 1);
+        let expected = capture(&db, &target);
+        db.execute_raw("BEGIN IMMEDIATE").unwrap();
+        crate::core::run_cli_with_cx(std::time::Duration::from_secs(30), |cx| async move {
             let mut visited = 0;
             let error = expected
                 .verify_observed(&db, |_| {

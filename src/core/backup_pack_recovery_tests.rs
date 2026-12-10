@@ -271,7 +271,20 @@ fn assert_corruption_refused_with_redaction(
         backup_path: fixture.options.backup_path,
     })
     .map_err(|e| e.message())?;
-    assert_eq!(verified.status, "verified");
+    let expected_status = if redaction == RedactionLevel::Full {
+        "degraded"
+    } else {
+        "verified"
+    };
+    assert_eq!(verified.status, expected_status);
+    assert!(
+        !verified
+            .issues
+            .iter()
+            .any(|issue| issue.severity == "error"),
+        "backup integrity verification must have no blocking errors: {:?}",
+        verified.issues
+    );
     Ok(())
 }
 

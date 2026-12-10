@@ -127,7 +127,10 @@ fn assert_late_primary_change_refused(sql: &str, rewrite_records: bool) -> TestR
     .err()
     .ok_or("published primary records changed after rebuilding")?;
     assert!(
-        error.message().contains("Restored memory graph"),
+        error.message().contains("Restored memory graph")
+            || error
+                .message()
+                .contains("Restored durable content differs for memories"),
         "{}",
         error.message()
     );

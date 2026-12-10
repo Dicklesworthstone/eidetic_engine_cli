@@ -14766,9 +14766,10 @@ mod tests {
         connection.execute_raw(&format!(
             "INSERT INTO agents (id, workspace_id, name, created_at, last_seen_at) VALUES ('agt_00000000000000000000000000', '{workspace_id}', 'backup-agent', '2026-09-01T00:00:00Z', '2026-09-01T00:00:00Z')"
         )).map_err(|e| e.to_string())?;
-        // Unrelated workspace history is outside this recovery point. An
-        // unowned episode, however, cannot silently disappear: no scoped
-        // episode writer can recover it, so the backup must remain partial.
+        // Unrelated workspace history is outside this recovery point. Unowned
+        // task episodes (workspace_id IS NULL) are now recovered as shared task
+        // history, while an unclassified user table with rows must still keep
+        // backup coverage partial and emit a high-severity degradation.
         let other_workspace = WorkspaceId::from_uuid(Uuid::from_u128(99)).to_string();
         connection
             .insert_workspace(
@@ -14802,6 +14803,12 @@ mod tests {
                 },
             )
             .map_err(|e| e.to_string())?;
+        connection
+            .execute_raw("CREATE TABLE uncovered_custom_source (id TEXT PRIMARY KEY)")
+            .map_err(|e| e.to_string())?;
+        connection
+            .execute_raw("INSERT INTO uncovered_custom_source (id) VALUES ('uncovered_1')")
+            .map_err(|e| e.to_string())?;
         connection.close().map_err(|error| error.to_string())?;
 
         let report = create_backup(&BackupCreateOptions {
@@ -14824,7 +14831,18 @@ mod tests {
         )?;
         ensure(
             !report.recovery_inventory.snapshot_coverage_complete,
-            "unowned execution history must keep scoped coverage incomplete",
+            "unclassified non-empty table must keep scoped coverage incomplete",
+        )?;
+        let episode = report
+            .recovery_inventory
+            .entries
+            .iter()
+            .find(|entry| entry.table == "task_episodes")
+            .ok_or_else(|| "recovery inventory omitted task_episodes".to_owned())?;
+        ensure_equal(episode.row_count, 1, "unowned task episode counted")?;
+        ensure(
+            episode.snapshot_covered,
+            "unowned task episode is recovered with workspace history",
         )?;
         let session = report
             .recovery_inventory
@@ -14871,13 +14889,39 @@ mod tests {
         )?;
         ensure(
             report.degraded.iter().any(|entry| {
+                entry.code == "backup_table_inventory_unclassified" && entry.severity == "high"
+            }),
+            format!(
+                "partial backup omitted high unclassified-table degradation: {:?}",
+                report.degraded
+            ),
+        )?;
+        let synthetic_uncovered = recovery_inventory_degradations(&BackupRecoveryInventory {
+            evidence_admission: None,
+            schema_coverage_complete: true,
+            snapshot_coverage_complete: false,
+            uncovered_required_table_count: 0,
+            uncovered_required_row_count: 1,
+            unclassified_table_count: 0,
+            entries: vec![BackupRecoveryInventoryEntry {
+                table: "task_episodes".to_owned(),
+                owner: "learn".to_owned(),
+                disposition: "export_restore_required".to_owned(),
+                coverage: "derived_artifact_restore".to_owned(),
+                row_count: 1,
+                schema_covered: true,
+                snapshot_covered: false,
+            }],
+        });
+        ensure(
+            synthetic_uncovered.iter().any(|entry| {
                 entry.code == "backup_source_rows_not_covered"
                     && entry.severity == "high"
                     && entry.message.contains("task_episodes=1")
             }),
             format!(
-                "partial backup omitted high source-coverage degradation: {:?}",
-                report.degraded
+                "uncovered required rows omitted high degradation: {:?}",
+                synthetic_uncovered
             ),
         )?;
 
@@ -22784,8 +22828,8 @@ mod tests {
         StoredLearningObservation {
             id: format!("lobs_recovery_{n:04}"),
             workspace_id: workspace_id.to_owned(),
-            observation_kind: "experiment_observe".to_owned(),
-            source_type: "experiment".to_owned(),
+            observation_kind: "curation_apply".to_owned(),
+            source_type: "curation".to_owned(),
             source_id: Some(format!("api_key=observation-{n}-secret-canary")),
             target_type: "memory".to_owned(),
             target_id: memory_id.to_owned(),
