@@ -168,7 +168,7 @@ in the same commit, keeping the catalog complete by construction.
 | `mesh_import_cursor_unverified` | mesh import | warning | bd-q8m4s (team-confed) |
 | `mesh_body_fetch_denied_by_policy` | mesh cache, context, mesh status, doctor | medium | bd-nw0v3.1 (SRR6.16) |
 | `mesh_remote_body_unavailable` | mesh cache, context, mesh status, doctor | medium | bd-nw0v3.2 (SRR6.16) |
-| `mesh_cached_body_hash_mismatch` | mesh cache, context, mesh status, doctor | high | bd-nw0v3.3 (SRR6.16) |
+| `mesh_cached_body_hash_mismatch` | mesh status, doctor | high | bd-nw0v3.3 (SRR6.16) |
 | `mesh_secret_export_denied` | mesh export | high | bd-38dqk (SRR6.43) |
 | `mesh_approval_token_invalid` | mesh grant | high | bd-tc-epic-qzk7o.2.2 (TC) |
 | `mesh_approval_token_stale` | mesh grant | warning | bd-tc-epic-qzk7o.2.2 (TC) |

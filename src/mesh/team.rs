@@ -3595,25 +3595,47 @@ pub fn reconcile_team_body_cache(
         let next = match row.cache_status.as_str() {
             "invalidated_pending_purge" => Some("evicted"),
             "staging" => {
-                let present = cache
+                let bytes = cache
                     .as_ref()
-                    .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten())
-                    .is_some();
-                Some(if present {
-                    "available"
-                } else {
-                    "metadata_only"
-                })
+                    .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten());
+                match bytes {
+                    Some(bytes) => {
+                        let mismatched = row.local_body_hash.as_deref().is_some_and(|expected| {
+                            crate::mesh::cache::cached_body_bytes_hash_mismatch(
+                                &row.body_cache_key,
+                                expected,
+                                &bytes,
+                                row.cached_at.as_deref(),
+                            )
+                        });
+                        Some(if mismatched {
+                            "quarantined"
+                        } else {
+                            "available"
+                        })
+                    }
+                    None => Some("metadata_only"),
+                }
             }
             "available" => {
-                let present = cache
+                let bytes = cache
                     .as_ref()
-                    .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten())
-                    .is_some();
-                if workspace_path.is_some() && !present {
-                    Some("metadata_only")
-                } else {
-                    None
+                    .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten());
+                match bytes {
+                    Some(bytes) => row
+                        .local_body_hash
+                        .as_deref()
+                        .is_some_and(|expected| {
+                            crate::mesh::cache::cached_body_bytes_hash_mismatch(
+                                &row.body_cache_key,
+                                expected,
+                                &bytes,
+                                row.cached_at.as_deref(),
+                            )
+                        })
+                        .then_some("quarantined"),
+                    None if workspace_path.is_some() => Some("metadata_only"),
+                    None => None,
                 }
             }
             _ => None,
@@ -13626,6 +13648,20 @@ mod tests {
         .expect("fetch");
         assert_eq!(fetched.cache_status, "metadata_only");
         assert!(fetched.body_hex.is_none());
+
+        let quarantined = reconcile_team_body_cache(
+            &connection,
+            "wsp_persistfixture000000000001",
+            Some(workspace.path()),
+            "2026-08-13T22:05:00Z",
+        )
+        .expect("reconcile substituted body");
+        assert_eq!(quarantined, 1);
+        let row_after = connection
+            .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
+            .expect("read row")
+            .expect("row present");
+        assert_eq!(row_after.cache_status, "quarantined");
     }
 
     #[test]

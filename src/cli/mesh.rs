@@ -2686,6 +2686,39 @@ where
             now_epoch,
         );
         report.apply_discovery_cache_inspection(&inspection);
+        if snapshot.initialized
+            && let Ok(connection) =
+                DbConnection::open_file_read_only(Path::new(&snapshot.database_path))
+        {
+            let body_inspection = crate::mesh::cache::inspect_workspace_cached_body_hashes(
+                &connection,
+                &snapshot.workspace_id,
+                &workspace_path,
+            );
+            if let Some(item) = body_inspection.degradation {
+                let degradation = MeshCliDegradation {
+                    code: item.code,
+                    severity: item.severity,
+                    message: item.message,
+                    repair: item.repair,
+                };
+                if !report
+                    .auto_enrollment
+                    .degraded
+                    .iter()
+                    .any(|existing| existing.code == degradation.code)
+                {
+                    report.auto_enrollment.degraded.push(degradation.clone());
+                }
+                if !report
+                    .degraded
+                    .iter()
+                    .any(|existing| existing.code == degradation.code)
+                {
+                    report.degraded.push(degradation);
+                }
+            }
+        }
     }
     for degradation in discovery_policy.degraded {
         if !report
@@ -11430,5 +11463,94 @@ max_bytes = 1048576
         assert!(!hit_degraded.iter().any(|item| {
             item["code"] == json!("discovery_cache_stale_due_to_workspace_mismatch")
         }));
+    }
+
+    #[test]
+    fn mesh_status_emits_cached_body_hash_mismatch_read_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().canonicalize().expect("canonical workspace");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        fs::write(ee_dir.join("config.toml"), "[mesh]\nenabled = true\n").expect("write config");
+        let db_path = ee_dir.join("ee.db");
+        let db = DbConnection::open_file(&db_path).expect("open db");
+        crate::db::migrations::run_migrations(&db).expect("migrations");
+        let workspace_id = crate::core::workspace::stable_workspace_id(&workspace);
+        db.insert_workspace(
+            &workspace_id,
+            &crate::db::CreateWorkspaceInput {
+                path: workspace.display().to_string(),
+                name: Some("cached-body-status-test".to_owned()),
+            },
+        )
+        .expect("insert workspace");
+        db.upsert_mesh_body_cache_metadata(&crate::db::UpsertMeshBodyCacheMetadataInput {
+            workspace_id,
+            body_cache_key: "body_corrupt_status_01".to_owned(),
+            origin_node_id: "node_peer_01".to_owned(),
+            origin_workspace_id: "wsp_peer_01".to_owned(),
+            logical_memory_id: "mem_peer_01".to_owned(),
+            content_hash: crate::mesh::cache::blake3_content_hash(b"expected peer body"),
+            body_ref_json: None,
+            preview_hash: None,
+            size_bytes: Some(18),
+            cache_status: "quarantined".to_owned(),
+            local_body_hash: Some(crate::mesh::cache::blake3_content_hash(b"tampered body")),
+            cached_at: Some("2026-12-10T00:00:00Z".to_owned()),
+            expires_at: None,
+        })
+        .expect("insert mismatch body row");
+        drop(db);
+
+        let cli = Cli::try_parse_from([
+            "ee",
+            "--workspace",
+            workspace.to_str().expect("utf8 workspace"),
+            "--json",
+            "mesh",
+            "status",
+        ])
+        .expect("parse mesh status");
+        let Some(crate::cli::Command::Mesh(MeshCommand::Status(ref args))) = cli.command else {
+            panic!("expected MeshCommand::Status");
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = handle_mesh_status(&cli, args, &mut stdout, &mut stderr);
+        assert_eq!(
+            exit,
+            ProcessExitCode::Success,
+            "stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&stdout).expect("parse mesh status json");
+        for (label, array) in [
+            (
+                "top-level degraded",
+                envelope["degraded"].as_array().expect("degraded array"),
+            ),
+            (
+                "data.degraded",
+                envelope["data"]["degraded"]
+                    .as_array()
+                    .expect("data.degraded array"),
+            ),
+        ] {
+            assert!(
+                array.iter().any(|item| {
+                    item["code"] == json!("mesh_cached_body_hash_mismatch")
+                        && item["severity"] == json!("high")
+                        && item["message"].as_str().is_some_and(|msg| {
+                            msg.contains("cached body")
+                                && msg.contains("hash")
+                                && msg.contains("mismatch")
+                        })
+                        && item["repair"]
+                            == json!(crate::mesh::cache::MESH_CACHED_BODY_HASH_MISMATCH_REPAIR)
+                }),
+                "missing mesh_cached_body_hash_mismatch in {label}: {array:?}"
+            );
+        }
     }
 }

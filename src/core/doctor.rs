@@ -745,6 +745,13 @@ impl DoctorMeshAutoEnrollmentReport {
         {
             degraded.push(cache_degraded.clone());
         }
+        if let Some(body_degraded) = &probe.cached_body_hash_degraded
+            && !degraded
+                .iter()
+                .any(|existing| existing.code == body_degraded.code)
+        {
+            degraded.push(body_degraded.clone());
+        }
 
         Self {
             schema: DOCTOR_MESH_AUTO_ENROLLMENT_SCHEMA_V1,
@@ -847,6 +854,7 @@ struct DoctorMeshAutoEnrollmentProbe {
     discovery_cache_refreshed_at: Option<String>,
     discovery_cache_tailnet_changed: Option<bool>,
     discovery_cache_degraded: Option<DoctorMeshAutoEnrollmentDegradation>,
+    cached_body_hash_degraded: Option<DoctorMeshAutoEnrollmentDegradation>,
     materialized_peer_group_count: u32,
     materialized_peer_count: u32,
     materialized_peer_group_consistent: Option<bool>,
@@ -877,6 +885,7 @@ impl DoctorMeshAutoEnrollmentProbe {
             discovery_cache_refreshed_at,
             discovery_cache_tailnet_changed,
             discovery_cache_degraded,
+            cached_body_hash_degraded,
         ) = if mesh_enabled {
             let ws_path = Path::new(&workspace_path);
             let workspace_id = crate::core::workspace::bound_workspace_id_from_path(ws_path);
@@ -903,6 +912,7 @@ impl DoctorMeshAutoEnrollmentProbe {
                     message: item.message,
                     repair: Some(item.repair),
                 });
+            let body_degraded = gather_doctor_cached_body_hash_degradation(ws_path, &workspace_id);
             (
                 inspection.status,
                 inspection.stale_beyond_workspace,
@@ -910,9 +920,10 @@ impl DoctorMeshAutoEnrollmentProbe {
                 inspection.refreshed_at,
                 tailnet_changed,
                 degraded,
+                body_degraded,
             )
         } else {
-            ("skipped", None, None, None, None, None)
+            ("skipped", None, None, None, None, None, None)
         };
 
         Self {
@@ -930,6 +941,7 @@ impl DoctorMeshAutoEnrollmentProbe {
             discovery_cache_refreshed_at,
             discovery_cache_tailnet_changed,
             discovery_cache_degraded,
+            cached_body_hash_degraded,
             materialized_peer_group_count,
             materialized_peer_count,
             materialized_peer_group_consistent,
@@ -942,6 +954,29 @@ impl DoctorMeshAutoEnrollmentProbe {
             .as_ref()
             .map_or(0, |report| report.peers.len() as u32)
     }
+}
+
+fn gather_doctor_cached_body_hash_degradation(
+    workspace_path: &Path,
+    workspace_id: &str,
+) -> Option<DoctorMeshAutoEnrollmentDegradation> {
+    let db_path =
+        crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
+            .ok()
+            .filter(|path| path.is_file())?;
+    let connection = DbConnection::open_file_read_only(&db_path).ok()?;
+    let item = crate::mesh::cache::inspect_workspace_cached_body_hashes(
+        &connection,
+        workspace_id,
+        workspace_path,
+    )
+    .degradation?;
+    Some(DoctorMeshAutoEnrollmentDegradation {
+        code: item.code,
+        severity: item.severity.as_str(),
+        message: item.message,
+        repair: Some(item.repair),
+    })
 }
 
 fn doctor_mesh_enabled(workspace_path: Option<&Path>) -> (bool, &'static str) {
@@ -5862,6 +5897,7 @@ mod tests {
             discovery_cache_refreshed_at: None,
             discovery_cache_tailnet_changed: None,
             discovery_cache_degraded: None,
+            cached_body_hash_degraded: None,
             materialized_peer_group_count: 0,
             materialized_peer_count: 0,
             materialized_peer_group_consistent: Some(false),
@@ -5885,6 +5921,7 @@ mod tests {
             discovery_cache_refreshed_at: None,
             discovery_cache_tailnet_changed: None,
             discovery_cache_degraded: None,
+            cached_body_hash_degraded: None,
             materialized_peer_group_count: 0,
             materialized_peer_count: 0,
             materialized_peer_group_consistent: None,
@@ -9018,6 +9055,59 @@ mod remote_embedding_endpoint_tests {
             return Err(format!(
                 "unexpected workspace mismatch in doctor degraded: {:?}",
                 ok_report.degraded
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_mesh_auto_enrollment_emits_cached_body_hash_mismatch() -> TestResult {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = dir.path();
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).map_err(|error| error.to_string())?;
+        fs::write(ee_dir.join("config.toml"), "[mesh]\nenabled = true\n")
+            .map_err(|error| error.to_string())?;
+        let db_path = ee_dir.join("ee.db");
+        let db = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
+        crate::db::migrations::run_migrations(&db).map_err(|error| error.to_string())?;
+        let workspace_id = crate::core::workspace::bound_workspace_id_from_path(workspace);
+        db.insert_workspace(
+            &workspace_id,
+            &crate::db::CreateWorkspaceInput {
+                path: workspace.display().to_string(),
+                name: Some("doctor-body-hash-test".to_owned()),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        db.upsert_mesh_body_cache_metadata(&crate::db::UpsertMeshBodyCacheMetadataInput {
+            workspace_id,
+            body_cache_key: "body_corrupt_doctor_01".to_owned(),
+            origin_node_id: "node_peer_01".to_owned(),
+            origin_workspace_id: "wsp_peer_01".to_owned(),
+            logical_memory_id: "mem_peer_01".to_owned(),
+            content_hash: crate::mesh::cache::blake3_content_hash(b"expected remote body"),
+            body_ref_json: None,
+            preview_hash: None,
+            size_bytes: Some(20),
+            cache_status: "quarantined".to_owned(),
+            local_body_hash: Some(crate::mesh::cache::blake3_content_hash(b"tampered body")),
+            cached_at: Some("2026-12-10T00:00:00Z".to_owned()),
+            expires_at: None,
+        })
+        .map_err(|error| error.to_string())?;
+        drop(db);
+
+        let report = DoctorMeshAutoEnrollmentReport::gather(Some(workspace));
+        if !report.degraded.iter().any(|item| {
+            item.code == "mesh_cached_body_hash_mismatch"
+                && item.severity == "high"
+                && item.repair.as_deref()
+                    == Some(crate::mesh::cache::MESH_CACHED_BODY_HASH_MISMATCH_REPAIR)
+        }) {
+            return Err(format!(
+                "expected mesh_cached_body_hash_mismatch in doctor degraded: {:?}",
+                report.degraded
             ));
         }
         Ok(())

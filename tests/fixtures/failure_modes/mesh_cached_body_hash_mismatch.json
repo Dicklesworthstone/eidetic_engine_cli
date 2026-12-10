@@ -5,19 +5,17 @@
     "bead": "bd-nw0v3.3",
     "epic_letter": "SRR6.16"
   },
-  "surfaces": ["mesh cache", "context", "mesh status", "doctor"],
+  "surfaces": ["mesh status", "doctor"],
   "severity": "high",
-  "not_yet_emitted": true,
-  "not_yet_emitted_reason": "plan_policy_gated_lazy_body_fetch (src/mesh/cache.rs) is called only from its own module's tests, and there is no ee mesh cache command.",
   "repair_present": true,
   "trigger": {
-    "description": "A cached peer body exists locally, but its recorded local body hash differs from the expected remote content hash, so ee quarantines the cached body and reports the mismatch instead of using potentially corrupted or stale peer content.",
+    "description": "A locally cached peer body fails blake3 content-hash verification against its recorded local_body_hash (or a quarantined body-cache row records a local_body_hash that disagrees with its expected content_hash). inspect_workspace_cached_body_hashes delegates to plan_policy_gated_lazy_body_fetch (src/mesh/cache.rs), which recommends QuarantineBody and surfaces mesh_cached_body_hash_mismatch on ee mesh status and ee doctor while reconcile_team_body_cache quarantines tampered cache entries.",
     "setup_commands": [
       "ee init --workspace . --json",
-      "ee mesh import --workspace . --file peer-body-cached-mismatch.json --json",
-      "# corrupt the cached body for body-cache-alpha so its hash no longer matches (no ee subcommand verifies the body cache)"
+      "EE_MESH_ENABLED=1 ee mesh status --workspace . --json",
+      "# corrupt or substitute a cached peer body file under .ee/mesh-body-cache/ so its blake3 hash no longer matches local_body_hash"
     ],
-    "invocation": "ee context 'peer body evidence' --workspace . --memory-scope swarm --json"
+    "invocation": "EE_MESH_ENABLED=1 ee mesh status --workspace . --json"
   },
   "expected_emission": {
     "code": "mesh_cached_body_hash_mismatch",

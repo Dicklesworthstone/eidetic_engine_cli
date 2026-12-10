@@ -11151,28 +11151,24 @@ accept an inbound mesh session
 
 **Severity:** high
 
-**Surfaces:** mesh cache, context, mesh status, doctor
+**Surfaces:** mesh status, doctor
 
 **Introduced by:** bd-nw0v3.3 (epic SRR6.16)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** plan_policy_gated_lazy_body_fetch (src/mesh/cache.rs) is called only from its own module's tests, and there is no ee mesh cache command.
-
-**Trigger.** A cached peer body exists locally, but its recorded local body hash differs from the expected remote content hash, so ee quarantines the cached body and reports the mismatch instead of using potentially corrupted or stale peer content.
+**Trigger.** A locally cached peer body fails blake3 content-hash verification against its recorded local_body_hash (or a quarantined body-cache row records a local_body_hash that disagrees with its expected content_hash). inspect_workspace_cached_body_hashes delegates to plan_policy_gated_lazy_body_fetch (src/mesh/cache.rs), which recommends QuarantineBody and surfaces mesh_cached_body_hash_mismatch on ee mesh status and ee doctor while reconcile_team_body_cache quarantines tampered cache entries.
 
 **Setup.**
 
 ```bash
 ee init --workspace . --json
-ee mesh import --workspace . --file peer-body-cached-mismatch.json --json
-# corrupt the cached body for body-cache-alpha so its hash no longer matches (no ee subcommand verifies the body cache)
+EE_MESH_ENABLED=1 ee mesh status --workspace . --json
+# corrupt or substitute a cached peer body file under .ee/mesh-body-cache/ so its blake3 hash no longer matches local_body_hash
 ```
 
 **Invocation.**
 
 ```bash
-ee context 'peer body evidence' --workspace . --memory-scope swarm --json
+EE_MESH_ENABLED=1 ee mesh status --workspace . --json
 ```
 
 **Expected emission.** Message contains: `cached body ... hash ... mismatch`
@@ -19807,5 +19803,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:4291f4653c0f00e0b7c0adc02d5246121490d8b8f1c0177d2453b79e04ed31e5 -->
-<!-- degraded-codes-fingerprint body=sha256:d29f6d154584b553d080e3c0c7da183d0a64e5122600ce91c173cbfba9ae2d32 -->
+<!-- degraded-codes-fingerprint inputs=sha256:d2c62a310b8c353ba11d4735950904fc2379dd0075e194ccc0cba4a17eff608a -->
+<!-- degraded-codes-fingerprint body=sha256:d851deb396783da01edc50c4de94524c7ff826222248f631b925dba74ce6bca1 -->

@@ -4,10 +4,10 @@
 # Update path: UPDATE_GOLDENS=1 cargo test --test contracts \
 #   mesh_serve_mcp_degraded_code_catalog -- --exact; review the diff.
 #
-# Total codes:                67
-# With failure-mode fixture:  62
-# In docs/degraded_code_taxonomy.md: 66
-# In docs/degraded_codes.md (## header): 62
+# Total codes:                68
+# With failure-mode fixture:  63
+# In docs/degraded_code_taxonomy.md: 67
+# In docs/degraded_codes.md (## header): 63
 #
 # Columns: code | fixture | taxonomy | gen-docs | const | source
 #
@@ -43,6 +43,7 @@ mesh_audit_ledger_corrupt                            ✓         ✓          �
 mesh_audit_ledger_missing                            ✓         ✓          ✓      MESH_AUDIT_LEDGER_MISSING_CODE :: src/mesh/audit.rs
 mesh_body_cache_lifecycle_failed                     ✓         ✓          ✓      MESH_BODY_CACHE_LIFECYCLE_FAILED_CODE :: src/mesh/cache.rs
 mesh_bootstrap_identity_unverified                   ✓         ✓          ✓      MESH_BOOTSTRAP_IDENTITY_UNVERIFIED_CODE :: src/mesh/responder_broker.rs
+mesh_cached_body_hash_mismatch                       ✓         ✓          ✓      MESH_CACHED_BODY_HASH_MISMATCH_CODE :: src/mesh/cache.rs
 mesh_cursor_repair_required                          ✓         ✓          ✓      MESH_CURSOR_REPAIR_REQUIRED_CODE :: src/mesh/anti_entropy_model.rs
 mesh_disabled                                        ✓         ✓          ✓      MESH_DISABLED_POSTURE_CODE :: src/mesh/foreground_cli.rs
 mesh_event_quarantined                               ✓         ✓          ✓      MESH_EVENT_QUARANTINED_CODE :: src/mesh/anti_entropy_model.rs
