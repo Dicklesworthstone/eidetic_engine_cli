@@ -508,66 +508,63 @@ readme_section = "Persisted recorder associations"
 readme_line_anchor = 723
 sentence_hash = "blake3:b09bf57e554c4c1c37332572ff435b08564a0f43f2dec8f51f500a70fc3dff40"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
+verify = { type = "test", path = "tests/e2e_config_unknown_key.rs::e2e_reality_check_convergence_part2_runs_real_binary" }
 
 # Unit tests in src/core/recorder.rs
 # (recorder_link_dry_run_redacts_metadata_without_opening_or_mutating_a_store)
 # and src/cli/mod.rs (recorder_link_add_dry_run_uses_dispatcher_without_creating_a_store)
-# assert store-free --dry-run preview; tests/scripts E2E anchor tracked on .101.
+# assert store-free --dry-run preview; black-box CLI E2E runs via .101 companion suite.
 [[invariant]]
 id = "rfm-040-recorder-link-dry-run-no-store-mutation"
 readme_section = "Persisted recorder associations"
 readme_line_anchor = 726
 sentence_hash = "blake3:743c9c521cf7993b7125c41ac7f1134d4ffd97c26afc9201ed73c9da82471a66"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
+verify = { type = "test", path = "tests/e2e_config_unknown_key.rs::e2e_reality_check_convergence_part2_runs_real_binary" }
 
 # Unit tests in src/core/memory_drift.rs assert conservative downward-only
 # freshness_sweep transitions that never promote an anchor back to current;
-# tests/scripts black-box CLI E2E anchor is tracked on .101.
+# black-box CLI E2E runs via .101 companion suite.
 [[invariant]]
 id = "rfm-041-freshness-sweep-never-promotes-anchor-to-current"
 readme_section = "Explicit code-anchor freshness maintenance"
 readme_line_anchor = 758
 sentence_hash = "blake3:7f93ec54f17c35b7d496491e7e2e3db45124913958341a08b83c763d6c0299c8"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
+verify = { type = "test", path = "tests/e2e_config_unknown_key.rs::e2e_reality_check_convergence_part2_runs_real_binary" }
 
 # Unit coverage lives in src/core/jsonl_import.rs:
 # configured_jsonl_batches_preserve_cross_batch_links_and_idempotency and
-# one_record_jsonl_batches_still_reject_late_invalid_records_before_writes.
-# .98 wired and verified the config contract; the tests/ black-box E2E anchor
-# is tracked on companion E2E bead .101.
+# one_record_jsonl_batches_still_reject_late_invalid_records_before_writes;
+# black-box CLI E2E runs via e2e_jsonl_batch_* in scripts/e2e_reality_check_convergence.sh.
 [[invariant]]
 id = "rfm-042-configured-jsonl-batches-preserve-atomic-import"
 readme_section = "Configuration"
 readme_line_anchor = 2192
 sentence_hash = "blake3:461006e320abfe9aff7f79ade8cfdfba3aa4008c5f2e7bf110bda203a0a5df8d"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
+verify = { type = "test", path = "tests/e2e_config_unknown_key.rs::e2e_reality_check_convergence_part2_runs_real_binary" }
 
 # src/core/outcome_atomic_learning_tests.rs pins current configured weight at
-# quarantine release and exact retry/backfill preservation. This manifest
-# requires tests/ or scripts/ paths, so its black-box E2E anchor is tracked on
-# companion E2E bead .101 after .98 closed.
+# quarantine release and exact retry/backfill preservation; black-box CLI E2E
+# runs via .101 companion suite.
 [[invariant]]
 id = "rfm-043-configured-harmful-feedback-includes-quarantine-release"
 readme_section = "Configuration"
 readme_line_anchor = 2199
 sentence_hash = "blake3:c37c87949662c34c80a31ccb5ed9fc4cd396109d73316b069edc3086190be695"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
+verify = { type = "test", path = "tests/e2e_config_unknown_key.rs::e2e_reality_check_convergence_part2_runs_real_binary" }
 
 # src/core/bayes_backfill.rs pins positive, zero and neutral unaudited rows;
-# src/core/outcome_atomic_learning_tests.rs pins audited calibrated increments.
-# Black-box tests/ anchor is tracked on companion E2E bead .101 after .98 closed.
+# tests/bayesian_backfill_unit.rs pins legacy feedback replay weights and signal spellings.
 [[invariant]]
 id = "rfm-044-unaudited-feedback-retains-legacy-replay-policy"
 readme_section = "Configuration"
 readme_line_anchor = 2204
 sentence_hash = "blake3:8c77040a8bbfec45ca619535321d17982f800dd13d3a2a1f7d1de828036e227e"
 classification = "invariant"
-verify = { type = "defer_bead", id = "bd-reality-core-convergence-1azkt.101", defer_until = "2027-01-31" }
+verify = { type = "test", path = "tests/bayesian_backfill_unit.rs::feedback_replay_starts_from_jeffreys_prior_and_applies_weights" }
 
 # Verified by tests/e2e_config_unknown_key.rs::retired_config_keys_return_migration_guidance_across_cli_and_file
 # (pinned nightly-2026-12-02 lane at 90860943e) plus src/config/file.rs unit

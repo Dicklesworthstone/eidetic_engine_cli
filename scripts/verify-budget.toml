@@ -491,6 +491,20 @@ expected_seconds_p50 = 2
 regression_factor = 1.5
 
 [[stage]]
+name = "Swarm Fixture Manifest Contract"
+# Wired 2026-12-10 (bd-reality-core-convergence-1azkt.83) from orphan_baseline.txt.
+# P50_PROVENANCE measured=2026-12-10 host=local-dev load=2.04 samples_s=0.042,0.041,0.041,0.041,0.041 median_s=0.041 declared_p50_s=1
+expected_seconds_p50 = 1
+regression_factor = 1.5
+
+[[stage]]
+name = "Mesh Remote Evidence Static Contract"
+# Wired 2026-12-10 (bd-reality-core-convergence-1azkt.83) from orphan_baseline.txt.
+# P50_PROVENANCE measured=2026-12-10 host=local-dev load=2.04 samples_s=0.759,0.757,0.763,0.758,0.790 median_s=0.759 declared_p50_s=2
+expected_seconds_p50 = 2
+regression_factor = 1.5
+
+[[stage]]
 name = "CI Proof-Lane Snapshot Contract"
 expected_seconds_p50 = 3
 regression_factor = 1.5

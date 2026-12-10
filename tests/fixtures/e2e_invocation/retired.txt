@@ -51,3 +51,10 @@ e2e_mesh_anti_entropy_model.sh | cargo test --workspace --bins --tests --example
 e2e_mesh_audit_forensics.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_cache_retention.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_surrogate_audit.sh | cargo test --workspace --bins --tests --examples | none
+# Pure RCH/Cargo test wrappers retired 2026-12-10 (bd-reality-core-convergence-1azkt.83):
+# determinism_proptest.sh wraps integration_n_r property_query_and_pack::*,
+# workspace_git_snapshot_read_only.sh wraps contracts workspace_git_snapshot_provider_is_read_only.
+# Both Rust test targets run under ci.yml's workspace test command with zero shell assertions lost;
+# files remain on disk per AGENTS.md RULE 1.
+e2e_overhaul/determinism_proptest.sh | cargo test --workspace --bins --tests --examples | none
+e2e_overhaul/workspace_git_snapshot_read_only.sh | cargo test --workspace --bins --tests --examples | none

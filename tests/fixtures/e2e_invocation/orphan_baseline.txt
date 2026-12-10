@@ -99,7 +99,6 @@
 # "19 of 92" figure in this file's header was measured with the same blind
 # predicate and should not be treated as a clean prior.
 e2e_mesh_emergency_disable.sh
-e2e_mesh_remote_evidence.sh
 
 # --- scripts/e2e_overhaul/ — bd-1cn5o, recorded 2026-09-17 ---
 #
@@ -134,7 +133,6 @@ e2e_overhaul/completion_audit_multi_agent.sh
 e2e_overhaul/consensus_conflict.sh
 e2e_overhaul/coordination_snapshot.sh
 e2e_overhaul/derivation_reflection_readiness.sh
-e2e_overhaul/determinism_proptest.sh
 e2e_overhaul/environment_attestation.sh
 e2e_overhaul/hook_git_readiness.sh
 e2e_overhaul/knowledge_gaps_recommendations.sh
@@ -154,7 +152,6 @@ e2e_overhaul/sx1_stream.sh
 e2e_overhaul/sx7_adaptive_budget.sh
 e2e_overhaul/tiered_recall.sh
 e2e_overhaul/verification_reuse.sh
-e2e_overhaul/workspace_git_snapshot_read_only.sh
 
 # ---------------------------------------------------------------------------
 # Added 2026-09-19. THESE ARE NOT NEW ORPHANS. They were orphans all along and
@@ -178,7 +175,6 @@ e2e_overhaul/workspace_git_snapshot_read_only.sh
 #
 # Reachable solely via tests/fixtures/*.json:
 e2e_overhaul/cusum_maintenance.sh
-e2e_overhaul/swarm_fixture.sh
 # Reachable solely via a '//' comment:
 e2e_overhaul/mesh_tailscale_smoke.sh
 

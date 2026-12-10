@@ -931,6 +931,145 @@ def run_part2_cli_e2e(ee_bin):
                 ),
             )
 
+        # Verify runtime.import_batch_size = 1 validates the full JSONL input and commits atomically (rfm-042)
+        jsonl_ws = sandbox / "jsonl-batch-ws"
+        jsonl_ws.mkdir(parents=True, exist_ok=True)
+        run_ee_json(
+            ee_bin,
+            ["--workspace", str(jsonl_ws), "--json", "init"],
+            env,
+            0,
+            "e2e_jsonl_batch_init",
+            "positive",
+            "cli_e2e_config_98",
+            jsonl_ws,
+        )
+        run_ee_json(
+            ee_bin,
+            ["--workspace", str(jsonl_ws), "--json", "config", "set", "runtime.import_batch_size", "1"],
+            env,
+            0,
+            "e2e_jsonl_batch_config_set",
+            "positive",
+            "cli_e2e_config_98",
+            jsonl_ws,
+        )
+        jsonl_header = json.dumps(
+            {
+                "schema": "ee.export.header.v1",
+                "format_version": 1,
+                "created_at": "2026-12-03T00:00:00Z",
+                "workspace_id": "wsp_01234567890123456789012345",
+                "workspace_path": "/source",
+                "export_scope": "memories",
+                "redaction_level": "none",
+                "record_count": 4,
+                "ee_version": "0.20.0",
+                "hostname": None,
+                "export_id": "exp-rc101-batch-001",
+                "import_source": "native",
+                "trust_level": "validated",
+                "checksum": None,
+                "signature": None,
+                "source_schema_version": None,
+            }
+        )
+        jsonl_memories = [
+            json.dumps(
+                {
+                    "schema": "ee.export.memory.v1",
+                    "memory_id": f"mem_0000000000000000000000042{idx}",
+                    "workspace_id": "wsp_01234567890123456789012345",
+                    "level": "semantic",
+                    "kind": "fact",
+                    "content": f"Atomic batch import memory {idx} for rfm-042 verification.",
+                    "importance": 0.8,
+                    "confidence": 0.9,
+                    "utility": 0.7,
+                    "created_at": f"2026-12-03T00:00:0{idx}Z",
+                    "updated_at": None,
+                    "expires_at": None,
+                    "source_agent": "rc101-agent",
+                    "provenance_uri": "ee-export://rc101-batch",
+                    "superseded_by": None,
+                    "supersedes": None,
+                    "redacted": False,
+                    "redaction_reason": None,
+                }
+            )
+            for idx in (1, 2, 3)
+        ]
+        jsonl_footer = json.dumps(
+            {
+                "schema": "ee.export.footer.v1",
+                "export_id": "exp-rc101-batch-001",
+                "completed_at": "2026-12-03T00:01:00Z",
+                "total_records": 5,
+                "memory_count": 3,
+                "link_count": 0,
+                "tag_count": 0,
+                "audit_count": 0,
+                "checksum": None,
+                "success": True,
+                "error_message": None,
+            }
+        )
+        bad_jsonl = sandbox / "bad-atomic-batch.jsonl"
+        bad_jsonl.write_text(
+            "\n".join([jsonl_header, jsonl_memories[0], jsonl_memories[1], "{not-valid-json"]) + "\n",
+            encoding="utf-8",
+        )
+        run_ee_json(
+            ee_bin,
+            ["--workspace", str(jsonl_ws), "--json", "import", "jsonl", "--source", str(bad_jsonl)],
+            env,
+            5,
+            "e2e_jsonl_batch_late_invalid_rejected",
+            "negative",
+            "cli_e2e_config_98",
+            jsonl_ws,
+            expected_schema="ee.response.v2",
+            check_fn=lambda j, _: (
+                (j.get("data") or {}).get("status") == "rejected"
+                and int((j.get("data") or {}).get("memoriesImported", -1)) == 0
+                and len((j.get("data") or {}).get("issues") or []) >= 1,
+                f"status={(j.get('data') or {}).get('status')} memoriesImported={(j.get('data') or {}).get('memoriesImported')} issues={len((j.get('data') or {}).get('issues') or [])}",
+            ),
+        )
+        run_ee_json(
+            ee_bin,
+            ["--workspace", str(jsonl_ws), "--json", "memory", "list"],
+            env,
+            0,
+            "e2e_jsonl_batch_no_partial_import",
+            "positive",
+            "cli_e2e_config_98",
+            jsonl_ws,
+            check_fn=lambda j, _: (
+                len(((j.get("data") or {}).get("memories") or [])) == 0,
+                f"memories_after_failed_import={len(((j.get('data') or {}).get('memories') or []))}",
+            ),
+        )
+        good_jsonl = sandbox / "good-atomic-batch.jsonl"
+        good_jsonl.write_text(
+            "\n".join([jsonl_header, *jsonl_memories, jsonl_footer]) + "\n",
+            encoding="utf-8",
+        )
+        run_ee_json(
+            ee_bin,
+            ["--workspace", str(jsonl_ws), "--json", "import", "jsonl", "--source", str(good_jsonl)],
+            env,
+            0,
+            "e2e_jsonl_batch_valid_import",
+            "positive",
+            "cli_e2e_config_98",
+            jsonl_ws,
+            check_fn=lambda j, _: (
+                int((j.get("data") or {}).get("memoriesImported", 0)) == 3,
+                f"memoriesImported={(j.get('data') or {}).get('memoriesImported')}",
+            ),
+        )
+
         # Verify EE_DATABASE_PATH / EE_INDEX_DIR redirect + EE_FS_BOUNDARY escape refusal (.98)
         alt_ws = sandbox / "alt-storage-ws"
         alt_ws.mkdir(parents=True, exist_ok=True)

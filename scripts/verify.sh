@@ -78,6 +78,8 @@ set -euo pipefail
 #   4.666. Agent Mail Snapshot Contract - no-Cargo redaction/coordination self-test
 #   4.67. Panic Helper Radar Contract - no-Cargo schema/golden scanner contract gate
 #   4.68. Swarm SLO Replay Contract - no-Cargo replay fixture/golden contract gate
+#   4.685. Swarm Fixture Manifest Contract - no-Cargo mid_10k manifest/golden contract gate
+#   4.686. Mesh Remote Evidence Static Contract - no-Cargo remote-evidence symbol/doc contract gate
 #   4.69. CI Proof-Lane Snapshot Contract - no-Cargo proof-lane fixture gate
 #   4.70. CI Proof-Lane Hygiene Contract - no-Cargo workflow policy self-test
 #   4.705. CI Proof-Lane Hygiene Advisory - no-Cargo workflow policy scanner
@@ -2120,6 +2122,16 @@ run_stage "Panic Helper Radar Contract" "./scripts/panic_helper_radar_golden.sh"
 # verifies summary schema/mutation flags, and fails before Cargo-backed gates
 # if the shell replay contract drifts.
 run_stage "Swarm SLO Replay Contract" "./scripts/e2e_overhaul/swarm_slo_replay.sh"
+
+# Gate 3.875: Swarm fixture manifest contract (bd-reality-core-convergence-1azkt.83).
+# No-Cargo validation of tests/fixtures/swarm_scale/corpus_manifest.json and its
+# smoke_release_pack golden SHA-256 digests.
+run_stage "Swarm Fixture Manifest Contract" "./scripts/e2e_overhaul/swarm_fixture.sh"
+
+# Gate 3.876: Mesh remote-evidence static contract (bd-1k0ql / 1azkt.83).
+# No-Cargo verification that docs/mesh/remote_evidence.md and
+# tests/mesh_remote_evidence.rs retain all 17 required materialization symbols.
+run_stage "Mesh Remote Evidence Static Contract" "./scripts/e2e_mesh_remote_evidence.sh"
 
 # Gate 3.88: CI proof-lane snapshot contract (bd-1n3x1.7). This no-Cargo
 # harness transforms offline proof-lane fixtures and verifies duplicate-run,
