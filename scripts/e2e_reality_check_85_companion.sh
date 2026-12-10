@@ -1125,7 +1125,13 @@ if mode in ("full", "mutation"):
     run_mutation_part()
 
 if mode in ("full", "e2e"):
-    ee_bin = ee_bin_arg or os.environ.get("EE_BIN") or shutil.which("ee") or ""
+    ee_bin = (
+        ee_bin_arg
+        or os.environ.get("EE_BIN")
+        or os.environ.get("EE_BINARY")
+        or shutil.which("ee")
+        or ""
+    )
     if not ee_bin or not os.access(ee_bin, os.X_OK):
         failures.append(("e2e_binary_missing", f"no executable ee binary provided (got {ee_bin!r})"))
         emit_event(
