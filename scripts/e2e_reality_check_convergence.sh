@@ -355,6 +355,28 @@ def run_part2_cli_e2e(ee_bin):
         sandbox = pathlib.Path(raw_tmp).resolve()
         ws = sandbox / "ws"
         ws.mkdir(parents=True, exist_ok=True)
+        # Initialize ws as a real git repo with one baseline commit so
+        # freshness_sweep's bounded-to-git-changed precondition runs live.
+        (ws / "README.md").write_text("# rc101 workspace\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(ws), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(ws), "add", "README.md"], check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ws),
+                "-c",
+                "user.name=ee test",
+                "-c",
+                "user.email=ee@example.test",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "rc101 baseline",
+            ],
+            check=True,
+        )
         env = isolated_env(sandbox)
 
         # 2a. Init + Remember + Pack + Recorder links + Backup/Restore
@@ -502,10 +524,15 @@ def run_part2_cli_e2e(ee_bin):
             "positive",
             "cli_e2e_recorder_links",
             ws,
+            expected_schema="ee.recorder.start.v1",
         )
-        run_id = ((rec_json or {}).get("data") or {}).get("runId") or ""
+        run_id = (
+            (rec_json or {}).get("runId")
+            or ((rec_json or {}).get("data") or {}).get("runId")
+            or ""
+        )
         if not run_id:
-            failures.append(("e2e_recorder_start_id", f"missing data.runId in {rec_json}"))
+            failures.append(("e2e_recorder_start_id", f"missing runId in {rec_json}"))
             emit_event(
                 "cli_e2e_recorder_links",
                 "e2e_recorder_start_id",
@@ -513,7 +540,7 @@ def run_part2_cli_e2e(ee_bin):
                 1,
                 0,
                 "failed",
-                "ee recorder start did not return data.runId",
+                "ee recorder start did not return runId",
                 ws,
             )
 
@@ -989,10 +1016,16 @@ def run_part2_cli_e2e(ee_bin):
             "cli_e2e_reconciled_100",
             ws,
             check_fn=lambda j, p: (
-                int((j.get("data") or {}).get("scannedMissCount") or 0) >= 1
+                int(
+                    j.get("scannedMissCount")
+                    or (j.get("data") or {}).get("scannedMissCount")
+                    or 0
+                )
+                >= 1
                 and sentinel_secret not in p.stdout,
-                f"scannedMissCount={(j.get('data') or {}).get('scannedMissCount')} zero_raw_query={sentinel_secret not in p.stdout}",
+                f"scannedMissCount={j.get('scannedMissCount', (j.get('data') or {}).get('scannedMissCount'))} zero_raw_query={sentinel_secret not in p.stdout}",
             ),
+            expected_schema="ee.learn.gaps.v1",
         )
 
         # 2e. Cross-process write_immune burst + isolation + release (qnc87)
