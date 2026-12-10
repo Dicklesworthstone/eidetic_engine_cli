@@ -899,25 +899,29 @@ pub(crate) fn resolve_workspace_database_path_or_domain(
     explicit: Option<&Path>,
 ) -> Result<PathBuf, crate::models::DomainError> {
     resolve_workspace_database_path(workspace_root, explicit).map_err(|error| {
-        if explicit.is_none() {
-            let canonical_root =
-                crate::config::workspace::canonical_workspace_root_or_lexical(workspace_root);
-            let default_path = canonical_root.join(".ee").join("ee.db");
-            if let Ok(Some(link)) =
-                crate::core::path_safety::first_existing_symlink_component(&default_path)
-            {
-                return crate::models::DomainError::Storage {
-                    message: format!(
-                        "Refusing to open database path '{}': path traverses symbolic link '{}'.",
-                        default_path.display(),
-                        link.display()
-                    ),
-                    repair: Some(
-                        "Run `ee --workspace <real-workspace-dir> doctor --json`; ee does not follow a symlinked `.ee` or database path."
-                            .to_owned(),
-                    ),
-                };
-            }
+        if explicit.is_none()
+            && let ConfigSurfaceError::Read {
+                ref path,
+                ref source,
+            } = error
+            && source.kind() == io::ErrorKind::PermissionDenied
+            && source.to_string().contains("symlinked path component")
+        {
+            let link = match crate::core::path_safety::first_existing_symlink_component(path) {
+                Ok(Some(link)) => link,
+                Ok(None) | Err(_) => path.clone(),
+            };
+            return crate::models::DomainError::Storage {
+                message: format!(
+                    "Refusing to open database path '{}': path traverses symbolic link '{}'.",
+                    path.display(),
+                    link.display()
+                ),
+                repair: Some(
+                    "Run `ee --workspace <real-workspace-dir> doctor --json`; ee does not follow a symlinked `.ee` or database path."
+                        .to_owned(),
+                ),
+            };
         }
         crate::models::DomainError::Configuration {
             message: format!("Failed to resolve storage.database_path: {error}"),
@@ -3561,6 +3565,29 @@ cache_results = 120
             }
             other => Err(format!(
                 "expected DomainError::Storage for symlinked .ee store, got: {other:?}"
+            )),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workspace_database_path_or_domain_preserves_configuration_error_for_parse_failure_with_symlinked_db()
+    -> Result<(), String> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = temp.path().join("workspace");
+        let ee_dir = workspace.join(".ee");
+        let outside_db = temp.path().join("outside.db");
+        fs::create_dir_all(&ee_dir).map_err(|error| error.to_string())?;
+        fs::write(&outside_db, b"").map_err(|error| error.to_string())?;
+        fs::write(ee_dir.join("config.toml"), "[storage\n").map_err(|error| error.to_string())?;
+        symlink(&outside_db, ee_dir.join("ee.db")).map_err(|error| error.to_string())?;
+
+        match super::resolve_workspace_database_path_or_domain(&workspace, None) {
+            Err(crate::models::DomainError::Configuration { .. }) => Ok(()),
+            other => Err(format!(
+                "expected DomainError::Configuration for malformed config.toml, got: {other:?}"
             )),
         }
     }

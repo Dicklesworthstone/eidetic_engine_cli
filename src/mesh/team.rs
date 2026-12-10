@@ -7287,6 +7287,51 @@ fn apply_join_first_sync_events(
             imported = imported.saturating_add(1);
         }
     }
+    if imported > 0 {
+        let mut details = crate::mesh::audit::MeshAuditDetails::default();
+        if let Err(error) = details
+            .insert_count("imported_event_count", u64::from(imported))
+            .and_then(|()| {
+                details.insert_digest(
+                    "peer_id_hash",
+                    &format!(
+                        "blake3:{}",
+                        blake3::hash(producer_peer_id.as_bytes()).to_hex()
+                    ),
+                )
+            })
+            .and_then(|()| {
+                let previous_event_hash =
+                    crate::mesh::audit::latest_mesh_audit_event_hash(connection, workspace_id)?;
+                let event = crate::mesh::audit::compute_mesh_audit_event(
+                    &crate::mesh::audit::MeshAuditEventInput {
+                        workspace_id: workspace_id.to_owned(),
+                        event_kind: crate::mesh::audit::MeshAuditEventKind::Import,
+                        peer_id: None,
+                        origin_workspace_id: None,
+                        target_workspace_id: None,
+                        workspace_scope: Some("team_join_first_sync".to_owned()),
+                        policy_decision_id: None,
+                        local_row_refs: Vec::new(),
+                        cached_body_refs: Vec::new(),
+                        details,
+                        previous_event_hash,
+                    },
+                )?;
+                crate::mesh::audit::append_mesh_audit_event(
+                    connection,
+                    &event,
+                    Some("ee team join"),
+                )
+            })
+        {
+            tracing::warn!(
+                workspace_id,
+                error = %error,
+                "failed to append mesh import audit event after join first-sync"
+            );
+        }
+    }
     if let Err(error) = apply_imported_team_port_migrations(connection, workspace_id) {
         tracing::warn!(
             workspace_id,
@@ -9843,6 +9888,17 @@ mod tests {
                 .iter()
                 .any(|row| row.event_hash == created.team.genesis_event_hash),
             "import ledger must record the genesis hash: {ledger:?}"
+        );
+        let audit_entries = joiner
+            .list_audit_entries(None, None)
+            .expect("audit entries");
+        let mesh_verification =
+            crate::mesh::audit::verify_mesh_audit_ledger(&joiner, &audit_entries, None, None)
+                .expect("verify mesh audit ledger");
+        assert!(
+            mesh_verification.issues.is_empty(),
+            "join first-sync must append a chained mesh import audit row so audit verify stays clean: {:?}",
+            mesh_verification.issues
         );
     }
 
