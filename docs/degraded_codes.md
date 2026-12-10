@@ -19295,10 +19295,6 @@ ee workspace hygiene --workspace . --json
 
 **Introduced by:** bd-1eq3l.11 (epic WH)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** The WORKSPACE_HYGIENE_BEADS_RESERVED_CODE constant in src/models/degradation.rs is never used. ee workspace hygiene emits its own workspace_hygiene_beads_* codes from src/core/hygiene_beads_state.rs instead.
-
 **Trigger.** Workspace hygiene detects active Beads metadata or file reservations that make a path unsafe to stage now.
 
 **Setup.**
@@ -19359,10 +19355,6 @@ ee workspace hygiene --workspace . --json
 **Surfaces:** workspace hygiene
 
 **Introduced by:** bd-1eq3l.11 (epic WH)
-
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** The WORKSPACE_HYGIENE_BEADS_UNAVAILABLE_CODE constant in src/models/degradation.rs is never used. ee workspace hygiene emits its own workspace_hygiene_beads_* codes from src/core/hygiene_beads_state.rs instead.
 
 **Trigger.** Workspace hygiene cannot collect Beads status, assignment, dependency, or export-divergence metadata.
 
@@ -19821,5 +19813,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:18c8e7246ca8b2438627177552f58775b2bc95e2d89536bc9e7fa99ebf1753f4 -->
-<!-- degraded-codes-fingerprint body=sha256:83fb036e7bb8275ca943e5fa67423c8a6e7d368edb55b33cae9394f17a29dbeb -->
+<!-- degraded-codes-fingerprint inputs=sha256:4e030cceedb65421b2d527285e9eb91347d414f4ef9862ca2dd2dad58bfad779 -->
+<!-- degraded-codes-fingerprint body=sha256:22395a51339649df97699dd2eff8e0aa61f0f5af833c7b4e4f62e9a6c0fff17c -->

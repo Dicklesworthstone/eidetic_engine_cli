@@ -45,8 +45,9 @@ use crate::db::{
     WorkspaceScopeFields, generate_audit_id,
 };
 use crate::models::degradation::{
-    WORKSPACE_HYGIENE_AGENT_MAIL_UNAVAILABLE_CODE, WORKSPACE_HYGIENE_OUTPUT_TRUNCATED_CODE,
-    WORKSPACE_HYGIENE_PARTIAL_METADATA_CODE, WORKSPACE_HYGIENE_SECRET_SCAN_SKIPPED_CODE,
+    WORKSPACE_HYGIENE_AGENT_MAIL_UNAVAILABLE_CODE, WORKSPACE_HYGIENE_BEADS_UNAVAILABLE_CODE,
+    WORKSPACE_HYGIENE_OUTPUT_TRUNCATED_CODE, WORKSPACE_HYGIENE_PARTIAL_METADATA_CODE,
+    WORKSPACE_HYGIENE_SECRET_SCAN_SKIPPED_CODE,
 };
 use crate::models::{
     DomainError, SymbolEvidenceLinkDegradationCode, SymbolEvidenceLinkSet,
@@ -719,6 +720,7 @@ pub fn build_workspace_hygiene_report(
     let snapshot =
         collect_workspace_git_snapshot(&snapshot_options, &SystemSwarmBriefCommandRunner)
             .map_err(workspace_git_error)?;
+    let beads_dir_present = options.workspace_path.join(".beads").exists();
     let jsonl_content = read_bounded_file(
         &options.workspace_path.join(BEADS_JSONL_RELATIVE_PATH),
         BEADS_JSONL_MAX_INSPECT_BYTES + 1,
@@ -744,6 +746,33 @@ pub fn build_workspace_hygiene_report(
         agent_mail_input: &agent_mail_input,
         now,
     });
+    if beads_dir_present
+        && jsonl_content.is_none()
+        && beads_metadata_signal == BeadsMetadataSignal::Unknown
+    {
+        if !report
+            .beads_state
+            .degraded_codes
+            .contains(&WORKSPACE_HYGIENE_BEADS_UNAVAILABLE_CODE)
+        {
+            report
+                .beads_state
+                .degraded_codes
+                .push(WORKSPACE_HYGIENE_BEADS_UNAVAILABLE_CODE);
+            report.beads_state.degraded_codes.sort_unstable();
+            report.beads_state.degraded_codes.dedup();
+        }
+        if !report
+            .degraded_codes
+            .contains(&WORKSPACE_HYGIENE_BEADS_UNAVAILABLE_CODE)
+        {
+            report
+                .degraded_codes
+                .push(WORKSPACE_HYGIENE_BEADS_UNAVAILABLE_CODE);
+            report.degraded_codes.sort_unstable();
+            report.degraded_codes.dedup();
+        }
+    }
     attach_workspace_hygiene_symbol_risk_summary_from_dirty_paths(
         &mut report,
         &options.workspace_path,
@@ -4466,6 +4495,19 @@ mod tests {
                 .iter()
                 .any(|blocked| blocked.path == BEADS_JSONL_RELATIVE_PATH),
             "general coordination overlay should also block the dirty Beads path"
+        );
+        assert!(
+            report
+                .beads_state
+                .degraded_codes
+                .contains(&crate::models::degradation::WORKSPACE_HYGIENE_BEADS_RESERVED_CODE),
+            "reserved Beads state must emit workspace_hygiene_beads_reserved"
+        );
+        assert!(
+            report
+                .degraded_codes
+                .contains(&crate::models::degradation::WORKSPACE_HYGIENE_BEADS_RESERVED_CODE),
+            "top-level workspace hygiene degraded codes must surface workspace_hygiene_beads_reserved"
         );
     }
 

@@ -75,6 +75,15 @@ pub mod degraded {
     /// classifier observed at least one self-reservation while
     /// computing the result.
     pub const SELF_RESERVATION_OBSERVED: &str = "workspace_hygiene_beads_self_reservation";
+    /// Another agent holds an active exclusive reservation on
+    /// `.beads/issues.jsonl`, so Beads metadata is unsafe to stage now.
+    pub const RESERVED_BY_OTHER_AGENT: &str =
+        crate::models::degradation::WORKSPACE_HYGIENE_BEADS_RESERVED_CODE;
+    /// Beads metadata could not be collected (for example, `.beads/` exists
+    /// without readable `issues.jsonl` or DB freshness markers, or dirty
+    /// `.beads/issues.jsonl` content could not be read).
+    pub const BEADS_UNAVAILABLE: &str =
+        crate::models::degradation::WORKSPACE_HYGIENE_BEADS_UNAVAILABLE_CODE;
 }
 
 /// Workspace-level Beads metadata classification.
@@ -294,6 +303,8 @@ pub fn classify_beads_state(inputs: BeadsHygieneInputs<'_>) -> BeadsHygieneState
         // Reservation by another agent wins over every other verdict
         // (per the bead's acceptance criteria: never claim safe to
         // commit while an exclusive reservation is active).
+        content_degraded.push(degraded::RESERVED_BY_OTHER_AGENT);
+        let content_degraded = finalized_degraded_codes(content_degraded);
         return BeadsHygieneState {
             schema: BEADS_HYGIENE_STATE_SCHEMA_V1,
             classification: BeadsClassification::BeadsReservedByOtherAgent,
@@ -364,6 +375,7 @@ fn scan_jsonl_content(content: Option<&[u8]>) -> (bool, Option<usize>, Vec<&'sta
         Some(bytes) => bytes,
         None => {
             degraded.push(degraded::CONTENT_NOT_PROVIDED);
+            degraded.push(degraded::BEADS_UNAVAILABLE);
             return (false, None, finalized_degraded_codes(degraded));
         }
     };
@@ -680,6 +692,11 @@ mod tests {
             BeadsClassification::BeadsReservedByOtherAgent
         );
         assert_eq!(state.reservation_holders, vec![holder]);
+        assert!(
+            state
+                .degraded_codes
+                .contains(&degraded::RESERVED_BY_OTHER_AGENT)
+        );
     }
 
     #[test]
@@ -757,6 +774,7 @@ mod tests {
                 .degraded_codes
                 .contains(&degraded::CONTENT_NOT_PROVIDED)
         );
+        assert!(state.degraded_codes.contains(&degraded::BEADS_UNAVAILABLE));
     }
 
     #[test]

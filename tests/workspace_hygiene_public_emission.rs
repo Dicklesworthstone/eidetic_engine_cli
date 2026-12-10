@@ -75,21 +75,15 @@ const WORKSPACE_HYGIENE_COVERAGE: &[CoverageEntry] = &[
     },
     CoverageEntry {
         code: "workspace_hygiene_beads_reserved",
-        kind: CoverageKind::FixtureOnly {
-            rationale: "the current public CLI passes no Beads reservation snapshot; reservation-driven emission is pure-input covered until a public snapshot input exists",
-        },
+        kind: CoverageKind::PublicTriggered,
     },
     CoverageEntry {
         code: "workspace_hygiene_beads_self_reservation",
-        kind: CoverageKind::FixtureOnly {
-            rationale: "the current public CLI passes no self-reservation snapshot; self-reservation emission is pure-input covered until a public snapshot input exists",
-        },
+        kind: CoverageKind::PublicTriggered,
     },
     CoverageEntry {
         code: "workspace_hygiene_beads_unavailable",
-        kind: CoverageKind::FixtureOnly {
-            rationale: "the current public CLI reads only bounded JSONL content and does not yet collect Beads DB/command availability",
-        },
+        kind: CoverageKind::PublicTriggered,
     },
     CoverageEntry {
         code: "workspace_hygiene_config_invalid",
@@ -918,6 +912,140 @@ fn workspace_hygiene_human_public_surface_summarizes_degraded_state() -> TestRes
                 "workspace hygiene human output missing {expected:?}; stdout:\n{stdout}"
             ));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_hygiene_json_public_surface_emits_beads_reserved_and_self_reservation() -> TestResult {
+    let workspace = init_dirty_git_workspace()?;
+    let beads_dir = workspace.join(".beads");
+    fs::create_dir_all(&beads_dir).map_err(|error| format!("create .beads dir: {error}"))?;
+    fs::write(beads_dir.join("issues.jsonl"), "{\"id\":\"bd-public\"}\n")
+        .map_err(|error| format!("write .beads/issues.jsonl: {error}"))?;
+
+    let snapshot_json = crate::agent_mail_snapshot_v1::declared_snapshot_v1(
+        &workspace,
+        "BeigeHollow",
+        &[crate::agent_mail_snapshot_v1::ReservationFixture {
+            path_pattern: ".beads/issues.jsonl",
+            holder: "BeigeHollow",
+            exclusive: true,
+        }],
+    )?;
+
+    let snapshot_dir = tempfile::tempdir().map_err(|error| format!("snapshot tempdir: {error}"))?;
+    let snapshot_path = snapshot_dir.path().join("agent_mail_snapshot.json");
+    fs::write(&snapshot_path, snapshot_json)
+        .map_err(|error| format!("write agent mail snapshot: {error}"))?;
+    let snapshot_arg = snapshot_path
+        .to_str()
+        .ok_or_else(|| "snapshot path is not UTF-8".to_owned())?;
+
+    // Other-agent exclusive reservation on .beads/issues.jsonl triggers workspace_hygiene_beads_reserved.
+    let reserved_output = run_ee(
+        &[
+            "--json",
+            "workspace",
+            "hygiene",
+            "--agent-name",
+            "IvoryCondor",
+            "--agent-mail-snapshot",
+            snapshot_arg,
+        ],
+        &workspace,
+        "workspace hygiene json beads reserved",
+    )?;
+    ensure_success(&reserved_output, "workspace hygiene json beads reserved")?;
+    let reserved_value = parse_json(&reserved_output, "workspace hygiene json beads reserved")?;
+    if reserved_value
+        .pointer("/data/beadsState/classification")
+        .and_then(Value::as_str)
+        != Some("beads_reserved_by_other_agent")
+    {
+        return Err(format!(
+            "expected beads_reserved_by_other_agent classification; response: {reserved_value}"
+        ));
+    }
+    let reserved_codes = degraded_codes(&reserved_value);
+    if !reserved_codes.contains(&"workspace_hygiene_beads_reserved") {
+        return Err(format!(
+            "workspace hygiene JSON missing workspace_hygiene_beads_reserved; got {reserved_codes:?}; response: {reserved_value}"
+        ));
+    }
+    let reserved_beads_codes = string_array_at(&reserved_value, "/data/beadsState/degradedCodes");
+    if !reserved_beads_codes.contains(&"workspace_hygiene_beads_reserved") {
+        return Err(format!(
+            "beadsState missing workspace_hygiene_beads_reserved; got {reserved_beads_codes:?}; response: {reserved_value}"
+        ));
+    }
+
+    // Self-agent exclusive reservation triggers workspace_hygiene_beads_self_reservation and NOT beads_reserved.
+    let self_output = run_ee(
+        &[
+            "--json",
+            "workspace",
+            "hygiene",
+            "--agent-name",
+            "BeigeHollow",
+            "--agent-mail-snapshot",
+            snapshot_arg,
+        ],
+        &workspace,
+        "workspace hygiene json beads self reservation",
+    )?;
+    ensure_success(
+        &self_output,
+        "workspace hygiene json beads self reservation",
+    )?;
+    let self_value = parse_json(
+        &self_output,
+        "workspace hygiene json beads self reservation",
+    )?;
+    let self_codes = degraded_codes(&self_value);
+    if !self_codes.contains(&"workspace_hygiene_beads_self_reservation") {
+        return Err(format!(
+            "workspace hygiene JSON missing workspace_hygiene_beads_self_reservation; got {self_codes:?}; response: {self_value}"
+        ));
+    }
+    if self_codes.contains(&"workspace_hygiene_beads_reserved") {
+        return Err(format!(
+            "self-reservation must not emit workspace_hygiene_beads_reserved; got {self_codes:?}; response: {self_value}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_hygiene_json_public_surface_emits_beads_unavailable() -> TestResult {
+    let workspace = init_dirty_git_workspace()?;
+    fs::create_dir_all(workspace.join(".beads"))
+        .map_err(|error| format!("create empty .beads dir: {error}"))?;
+    let output = run_ee(
+        &[
+            "--json",
+            "workspace",
+            "hygiene",
+            "--agent-name",
+            "IvoryCondor",
+        ],
+        &workspace,
+        "workspace hygiene json beads unavailable",
+    )?;
+    ensure_success(&output, "workspace hygiene json beads unavailable")?;
+    let value = parse_json(&output, "workspace hygiene json beads unavailable")?;
+
+    let codes = degraded_codes(&value);
+    if !codes.contains(&"workspace_hygiene_beads_unavailable") {
+        return Err(format!(
+            "workspace hygiene JSON missing workspace_hygiene_beads_unavailable; got {codes:?}; response: {value}"
+        ));
+    }
+    let beads_codes = string_array_at(&value, "/data/beadsState/degradedCodes");
+    if !beads_codes.contains(&"workspace_hygiene_beads_unavailable") {
+        return Err(format!(
+            "beadsState missing workspace_hygiene_beads_unavailable; got {beads_codes:?}; response: {value}"
+        ));
     }
     Ok(())
 }
