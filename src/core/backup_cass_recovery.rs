@@ -444,26 +444,31 @@ mod tests {
         transcript(&db, &target, &source, 1);
         let expected = capture(&db, &target);
         db.execute_raw("BEGIN IMMEDIATE").unwrap();
-        crate::core::run_cli_with_cx(std::time::Duration::from_secs(30), |cx| async move {
-            let mut visited = 0;
-            let error = expected
-                .verify_observed(&db, |_| {
-                    visited += 1;
-                    cx.cancel_with(
-                        asupersync::CancelKind::User,
-                        Some("cancel recovery comparison"),
-                    );
-                    Ok(())
-                })
-                .unwrap_err();
-            assert_eq!(visited, 1);
-            assert!(error.message().contains("Could not reconcile"));
-            let _uncancelled = asupersync::Cx::set_current(None);
-            assert!(db.begin_read_snapshot().is_err());
-            db.execute_raw("ROLLBACK").unwrap();
-            expected.verify_connection(&db).unwrap();
-        })
-        .unwrap();
+        let (db, expected) =
+            crate::core::run_cli_with_cx(std::time::Duration::from_secs(30), |cx| async move {
+                let mut visited = 0;
+                let error = expected
+                    .verify_observed(&db, |_| {
+                        visited += 1;
+                        cx.cancel_with(
+                            asupersync::CancelKind::User,
+                            Some("cancel recovery comparison"),
+                        );
+                        Ok(())
+                    })
+                    .unwrap_err();
+                assert_eq!(visited, 1);
+                assert!(error.message().contains("Could not reconcile"));
+                (db, expected)
+            })
+            .unwrap();
+        // Continue uncancelled once the request's runtime has returned:
+        // `Cx::set_current(None)` pushes no frame inside the runtime, so it
+        // cannot hide the cancelled request context from `recovery_checkpoint`.
+        assert!(asupersync::Cx::current().is_none());
+        assert!(db.begin_read_snapshot().is_err());
+        db.execute_raw("ROLLBACK").unwrap();
+        expected.verify_connection(&db).unwrap();
     }
 
     #[test]

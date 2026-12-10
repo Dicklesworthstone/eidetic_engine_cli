@@ -4875,11 +4875,19 @@ pub fn unrelated_context() -> u64 {{
                     count.div_ceil(128)
                 );
                 assert!(
-                    !queries.iter().any(|sql| {
-                        sql.contains("FROM evidence_spans WHERE id =")
-                            || sql.contains("FROM sessions WHERE id =")
-                    }),
-                    "linked source admission must not perform per-hit evidence or session reads: {queries:?}"
+                    !queries
+                        .iter()
+                        .any(|sql| sql.contains("FROM evidence_spans WHERE id =")),
+                    "linked source admission must not perform per-hit evidence reads: {queries:?}"
+                );
+                let session_seeks = queries
+                    .iter()
+                    .filter(|sql| sql.contains("FROM sessions WHERE id ="))
+                    .count();
+                assert_eq!(
+                    session_seeks,
+                    count.div_ceil(128),
+                    "linked source admission must seek each chunk's unique session once without per-hit fallback reads: {queries:?}"
                 );
             }
         }

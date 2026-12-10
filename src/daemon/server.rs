@@ -12208,6 +12208,11 @@ mod tests {
         );
         #[cfg(feature = "lexical-bm25")]
         assert_global_publication_changes_daemon_keys(&options, &global, &workspace_id, &paths);
+        // `assert_global_publication_changes_daemon_keys` publishes the local
+        // workspace vector index, which legitimately changes the local-only
+        // singleflight key; capture the post-publish baseline before withholding
+        // the global feedback table.
+        let excluded_after_local_publish = keys(&excluded);
         crate::core::search::simulate_ddl(
             &global,
             "ALTER TABLE feedback_events RENAME TO withheld_feedback_events",
@@ -12216,7 +12221,7 @@ mod tests {
         .expect("withhold global ledger");
         assert!(daemon_search_singleflight_key(&options, None, &[], None).is_none());
         assert!(daemon_pack_search_singleflight_key(&options, false, None).is_none());
-        assert_eq!(keys(&excluded), excluded_keys);
+        assert_eq!(keys(&excluded), excluded_after_local_publish);
         for policy in ["include_global = false", "participate = false"] {
             fs::write(
                 workspace_path.join(".ee/config.toml"),
