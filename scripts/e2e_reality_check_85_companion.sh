@@ -601,14 +601,24 @@ def run_e2e_part(ee_bin: str):
                 c_fail += 1
                 notes.append(f"expected 1 toon_rust entry, found {len(tru_entries)}")
 
-            # Check no /data/projects/ or 0.2.3 lies in capabilities or diag deps
-            cap_blob = json.dumps(cap_data)
+            # Check no /data/projects/ lies in capabilities contract fields or diag deps.
+            # Exclude runtime-echoed envOverrides (which reflect this test's own EE_FS_BOUNDARY
+            # under a worker TMPDIR) and host PATH binaries discovery so a worker checkout under
+            # /data/projects/ cannot cause a false positive.
+            cap_contract_view = {
+                k: v for k, v in cap_data.items() if k not in ("envOverrides", "binaries")
+            }
+            cap_blob = json.dumps(cap_contract_view)
             dep_blob = json.dumps(dep_data)
-            if "/data/projects/" not in cap_blob and "/data/projects/" not in dep_blob:
+            cap_leak = "/data/projects/" in cap_blob
+            dep_leak = "/data/projects/" in dep_blob
+            if not cap_leak and not dep_leak:
                 c_pass += 1
             else:
                 c_fail += 1
-                notes.append("/data/projects/ path leaked in capabilities or diag dependencies")
+                notes.append(
+                    f"/data/projects/ path leaked in capabilities_contract={cap_leak} diag_dependencies={dep_leak}"
+                )
 
             # Check unimplemented[] has zero obsolete v0.2/v0.3 strings and zero closed tracking beads
             unimpl = cap_data.get("unimplemented") or []
