@@ -1709,6 +1709,15 @@ name = "Reality-Check Convergence Companion (1azkt.101)"
 expected_seconds_p50 = 41
 regression_factor = 2.0
 
+[[stage]]
+name = "Reality-Check Companion Twin Sweep (1azkt.85)"
+# Opt-in companion twin-sweep suite (--include-reality-check-convergence)
+# covering .75/.77/.78/.81 static + mutation twins and e2e execution coverage.
+# Excluded from the 608s default readiness ceiling by opt_in_gated_stage_names.
+# P50_PROVENANCE measured=2026-12-10 host=mac-dev-1 load=1.55 samples_s=11.15,10.75,10.78 median_s=10.78 declared_p50_s=11
+expected_seconds_p50 = 11
+regression_factor = 2.0
+
 # Mandatory pinned-RCH receipts for candidate qualification. The verifier
 # reads this inventory and target paths from the candidate Git tree.
 [release_rch]
