@@ -459,6 +459,7 @@ const CONSUMED_CONFIG_KEYS: &[(&str, &str)] = &[
     ("curation.specificity_min", "src/curate/mod.rs"),
     // [journal]
     ("journal.enabled", "src/core/journal.rs"),
+    ("journal.retention_days", "src/core/journal.rs"),
     // [primer]
     ("primer.default_tokens", "src/core/primer.rs"),
     // [decide]
@@ -611,7 +612,7 @@ const CONSUMED_CONFIG_KEYS: &[(&str, &str)] = &[
 
 /// Keys explicitly awaiting owner decision in a tracked bead; must never grow
 /// without an explicit bead ID.
-const TRACKED_DEFERRED_CONFIG_KEYS: &[(&str, &str)] = &[("journal.retention_days", "bd-8ezv3")];
+const TRACKED_DEFERRED_CONFIG_KEYS: &[(&str, &str)] = &[];
 
 fn verify_config_consumption_contract(
     declared: &std::collections::BTreeSet<String>,

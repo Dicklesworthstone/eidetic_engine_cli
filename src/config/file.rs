@@ -1260,7 +1260,8 @@ impl CurationConfig {
 
 /// `[journal]` capture settings (ADR 0062 §5 / bd-1pi9m.2). Defaults when
 /// absent: `enabled = true`, `retention_days = 14`. Retention enforcement
-/// itself is the `journal-retention` steward job (bd-1pi9m.5).
+/// runs only when the operator explicitly invokes the opt-in
+/// `journal_retention` (alias `journal-retention`) steward job (bd-8ezv3).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct JournalConfig {
     pub enabled: Option<bool>,

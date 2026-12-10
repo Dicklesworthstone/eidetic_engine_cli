@@ -138,9 +138,11 @@ retention_days = 14
 
 `EE_JOURNAL_ENABLED` and `EE_JOURNAL_RETENTION_DAYS` override those keys.
 Disabling capture makes journal surfaces report `journal_disabled` rather than
-silently writing. `retention_days` is parsed but not yet enforced: no steward
-job prunes the journal, and routine command execution never deletes journal
-evidence in the background.
+silently writing. `retention_days` is enforced only by the explicit opt-in
+`journal_retention` (alias `journal-retention`) steward job, which tombstones
+expired entries (never deletes rows) with per-entry audit rows and `--dry-run`
+support; routine command execution and background daemon ticks never prune
+journal evidence automatically.
 
 ## CASS Transcript Reader Projection
 

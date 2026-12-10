@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
+use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::core::curate::{ClusterCoherenceInput, silhouette_agglomerative_clusters};
@@ -64,10 +64,16 @@ pub const JOURNAL_STRUCTURED_MAX_BYTES: usize = 8 * 1024;
 pub const JOURNAL_SESSION_KEY_MAX_BYTES: usize = 128;
 /// Maximum JSONL lines per `ee journal append --stdin` invocation.
 pub const JOURNAL_STDIN_MAX_LINES: usize = 512;
-/// Default `[journal] retention_days` when the config key is absent. Nothing
-/// enforces it yet: the `journal-retention` steward job the docs once named was
-/// never built (bd-8ezv3).
+/// Default `[journal] retention_days` when the config key is absent.
+/// Enforced only when the operator explicitly runs the opt-in
+/// `journal_retention` (alias `journal-retention`) steward job (bd-8ezv3).
 pub const JOURNAL_DEFAULT_RETENTION_DAYS: u64 = 14;
+/// Stable schema id for `journal_retention` execution reports (bd-8ezv3).
+pub const JOURNAL_RETENTION_SCHEMA_V1: &str = "ee.journal.retention.v1";
+/// Stable schema id for per-entry `journal.retention.tombstone` audit rows.
+pub const JOURNAL_RETENTION_AUDIT_SCHEMA_V1: &str = "ee.audit.journal_retention.v1";
+/// Default bounded scan cap per `journal_retention` run.
+pub const JOURNAL_RETENTION_DEFAULT_LIMIT: usize = 4096;
 
 /// Entry kind vocabulary (ADR 0062 §1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -624,12 +630,239 @@ pub fn journal_capture_enabled(workspace_path: &Path) -> bool {
         .unwrap_or(true)
 }
 
-/// Effective `[journal] retention_days`; unenforced (bd-8ezv3).
+/// Effective `[journal] retention_days` window (in days) enforced by the
+/// explicit opt-in `journal_retention` steward job (bd-8ezv3).
 #[must_use]
 pub fn journal_retention_days(workspace_path: &Path) -> u64 {
     crate::core::config_surface::effective_workspace_config(workspace_path)
         .and_then(|config| config.journal.retention_days)
         .unwrap_or(JOURNAL_DEFAULT_RETENTION_DAYS)
+}
+
+/// Options for one explicit `journal_retention` pass (bd-8ezv3).
+#[derive(Clone, Debug)]
+pub struct JournalRetentionOptions<'a> {
+    pub workspace_path: &'a Path,
+    pub database_path: Option<&'a Path>,
+    /// Preview eligible entries without writing tombstones or audit rows.
+    pub dry_run: bool,
+    /// Optional cap on active entries scanned in this pass; defaults to
+    /// [`JOURNAL_RETENTION_DEFAULT_LIMIT`].
+    pub limit: Option<usize>,
+    /// Optional explicit reference timestamp for deterministic evaluation;
+    /// defaults to `Utc::now()`.
+    pub as_of: Option<DateTime<Utc>>,
+    /// Actor recorded on `journal.retention.tombstone` audit rows.
+    pub actor: Option<&'a str>,
+}
+
+/// Result of one explicit `journal_retention` pass (bd-8ezv3).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalRetentionReport {
+    pub schema: &'static str,
+    pub status: &'static str,
+    pub workspace_id: String,
+    pub dry_run: bool,
+    pub retention_days: u64,
+    pub cutoff: String,
+    pub scanned_count: usize,
+    pub eligible_count: usize,
+    pub tombstoned_count: usize,
+    pub skipped_unparseable_timestamp_count: usize,
+    pub eligible_entry_ids: Vec<String>,
+    pub tombstoned_entry_ids: Vec<String>,
+    pub audit_ids: Vec<String>,
+}
+
+impl JournalRetentionReport {
+    #[must_use]
+    pub fn data_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": self.schema,
+            "status": self.status,
+            "workspaceId": &self.workspace_id,
+            "dryRun": self.dry_run,
+            "durableMutation": self.tombstoned_count > 0,
+            "retentionDays": self.retention_days,
+            "cutoff": &self.cutoff,
+            "scannedCount": self.scanned_count,
+            "eligibleCount": self.eligible_count,
+            "tombstonedCount": self.tombstoned_count,
+            "skippedUnparseableTimestampCount": self.skipped_unparseable_timestamp_count,
+            "eligibleEntryIds": &self.eligible_entry_ids,
+            "tombstonedEntryIds": &self.tombstoned_entry_ids,
+            "auditIds": &self.audit_ids,
+        })
+    }
+}
+
+fn journal_retention_cutoff(
+    as_of: DateTime<Utc>,
+    retention_days: u64,
+) -> Result<DateTime<Utc>, DomainError> {
+    let retention_seconds =
+        retention_days
+            .checked_mul(24 * 60 * 60)
+            .ok_or_else(|| DomainError::Configuration {
+                message: format!(
+                    "[journal].retention_days ({retention_days}) exceeds supported duration range."
+                ),
+                repair: Some(
+                    "Set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
+                        .to_owned(),
+                ),
+            })?;
+    let retention_seconds =
+        i64::try_from(retention_seconds).map_err(|_| DomainError::Configuration {
+            message: format!(
+                "[journal].retention_days ({retention_days}) exceeds supported duration range."
+            ),
+            repair: Some(
+                "Set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
+                    .to_owned(),
+            ),
+        })?;
+    let duration = ChronoDuration::try_seconds(retention_seconds).ok_or_else(|| {
+        DomainError::Configuration {
+            message: format!(
+                "[journal].retention_days ({retention_days}) exceeds supported duration range."
+            ),
+            repair: Some(
+                "Set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
+                    .to_owned(),
+            ),
+        }
+    })?;
+    as_of
+        .checked_sub_signed(duration)
+        .ok_or_else(|| DomainError::Configuration {
+            message: format!(
+                "[journal].retention_days ({retention_days}) cutoff is outside supported time range."
+            ),
+            repair: Some(
+                "Set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
+                    .to_owned(),
+            ),
+        })
+}
+
+/// Evaluate and optionally apply explicit `[journal].retention_days`
+/// tombstoning (bd-8ezv3).
+///
+/// Entries whose `created_at` is strictly older than `as_of - retention_days`
+/// are tombstoned (never deleted) in one transaction with one
+/// `journal.retention.tombstone` audit row per newly tombstoned entry.
+/// `dry_run = true` performs zero database writes.
+pub fn run_journal_retention(
+    options: &JournalRetentionOptions<'_>,
+) -> Result<JournalRetentionReport, DomainError> {
+    let workspace_path = resolve_workspace_path(options.workspace_path)?;
+    let retention_days = journal_retention_days(&workspace_path);
+    let as_of = options.as_of.unwrap_or_else(Utc::now);
+    let cutoff_dt = journal_retention_cutoff(as_of, retention_days)?;
+    let cutoff = cutoff_dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let scan_limit = options.limit.unwrap_or(JOURNAL_RETENTION_DEFAULT_LIMIT);
+
+    let database_path = effective_database_path(&workspace_path, options.database_path)?;
+    let connection = open_journal_database(&database_path)?;
+    let workspace_id = bound_workspace_id_or_hash(
+        &connection,
+        &stable_workspace_id(&workspace_path),
+        &[workspace_path.as_path(), options.workspace_path],
+    )?;
+
+    let active_entries = connection
+        .list_active_journal_entries_for_retention(&workspace_id, scan_limit)
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to list active journal entries for retention: {error}"),
+            repair: Some("ee doctor".to_owned()),
+        })?;
+    let scanned_count = active_entries.len();
+
+    let mut eligible = Vec::new();
+    let mut skipped_unparseable_timestamp_count = 0usize;
+    for entry in active_entries {
+        match DateTime::parse_from_rfc3339(&entry.created_at) {
+            Ok(parsed) => {
+                if parsed.with_timezone(&Utc) < cutoff_dt {
+                    eligible.push(entry);
+                }
+            }
+            Err(_) => {
+                // Fail safe: never tombstone an entry whose timestamp cannot be parsed.
+                skipped_unparseable_timestamp_count += 1;
+            }
+        }
+    }
+
+    let eligible_entry_ids: Vec<String> = eligible
+        .iter()
+        .map(|entry| entry.entry_id.clone())
+        .collect();
+    let eligible_count = eligible_entry_ids.len();
+
+    if options.dry_run || eligible.is_empty() {
+        return Ok(JournalRetentionReport {
+            schema: JOURNAL_RETENTION_SCHEMA_V1,
+            status: if options.dry_run {
+                "previewed"
+            } else {
+                "applied"
+            },
+            workspace_id,
+            dry_run: options.dry_run,
+            retention_days,
+            cutoff,
+            scanned_count,
+            eligible_count,
+            tombstoned_count: 0,
+            skipped_unparseable_timestamp_count,
+            eligible_entry_ids,
+            tombstoned_entry_ids: Vec::new(),
+            audit_ids: Vec::new(),
+        });
+    }
+
+    let tombstoned_at = as_of.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let actor = options
+        .actor
+        .unwrap_or("ee maintenance run journal_retention");
+    let applied = connection
+        .tombstone_journal_entries_with_audit(
+            &workspace_id,
+            &eligible,
+            &tombstoned_at,
+            retention_days,
+            &cutoff,
+            actor,
+        )
+        .map_err(|error| DomainError::Storage {
+            message: format!("Failed to tombstone expired journal entries: {error}"),
+            repair: Some("ee doctor".to_owned()),
+        })?;
+    let mut tombstoned_entry_ids = Vec::with_capacity(applied.len());
+    let mut audit_ids = Vec::with_capacity(applied.len());
+    for (entry_id, audit_id) in applied {
+        tombstoned_entry_ids.push(entry_id);
+        audit_ids.push(audit_id);
+    }
+
+    Ok(JournalRetentionReport {
+        schema: JOURNAL_RETENTION_SCHEMA_V1,
+        status: "applied",
+        workspace_id,
+        dry_run: false,
+        retention_days,
+        cutoff,
+        scanned_count,
+        eligible_count,
+        tombstoned_count: tombstoned_entry_ids.len(),
+        skipped_unparseable_timestamp_count,
+        eligible_entry_ids,
+        tombstoned_entry_ids,
+        audit_ids,
+    })
 }
 
 /// Append one journal entry (the `ee journal append "<text>"` surface).
@@ -5124,6 +5357,202 @@ mod tests {
                 .any(|degraded| degraded.code == JOURNAL_DISABLED_CODE),
             "journal_disabled degraded entry is emitted",
         )
+    }
+
+    #[test]
+    fn journal_retention_dry_run_apply_idempotency_and_config_override() -> TestResult {
+        use super::{JournalRetentionOptions, run_journal_retention};
+        use crate::core::workspace::ensure_bound_workspace;
+        use chrono::{DateTime, Utc};
+
+        let (_dir, workspace_path, database_path) = seed_journal_workspace("jrn-ret-core")?;
+        write_workspace_config(&workspace_path, "[journal]\nretention_days = 7\n")?;
+
+        let as_of: DateTime<Utc> = "2026-12-10T12:00:00Z"
+            .parse()
+            .map_err(|error| format!("parse as_of: {error}"))?;
+
+        let connection =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        let workspace_id = ensure_bound_workspace(
+            &connection,
+            &crate::core::workspace::stable_workspace_id(&workspace_path),
+            &[workspace_path.as_path()],
+        )
+        .map_err(|error| error.to_string())?;
+
+        let make_entry = |entry_id: &str, created_at: &str| StoredJournalEntry {
+            entry_id: entry_id.to_owned(),
+            workspace_id: workspace_id.clone(),
+            agent_name: Some("RetentionTest".to_owned()),
+            session_key: Some("sess-ret".to_owned()),
+            kind: "observation".to_owned(),
+            source: "manual".to_owned(),
+            body: format!("journal body for {entry_id}"),
+            structured: None,
+            redaction_report: r#"{"applied":false,"classes":[],"spanCount":0}"#.to_owned(),
+            instruction_risk: "none".to_owned(),
+            created_at: created_at.to_owned(),
+            distilled_at: None,
+            tombstoned_at: None,
+        };
+
+        // Two entries older than 7 days (< 2026-12-03T12:00:00Z), one exact boundary, one recent.
+        for entry in [
+            make_entry("jrn_old_1", "2026-11-20T00:00:00Z"),
+            make_entry("jrn_old_2", "2026-12-03T11:59:59Z"),
+            make_entry("jrn_boundary", "2026-12-03T12:00:00Z"),
+            make_entry("jrn_recent", "2026-12-09T12:00:00Z"),
+        ] {
+            connection
+                .insert_journal_entry_for_recovery(&entry)
+                .map_err(|error| error.to_string())?;
+        }
+        connection.close().map_err(|error| error.to_string())?;
+
+        // 1. Dry run previews old entries without mutating rows or audit_log.
+        let dry = run_journal_retention(&JournalRetentionOptions {
+            workspace_path: &workspace_path,
+            database_path: Some(&database_path),
+            dry_run: true,
+            limit: None,
+            as_of: Some(as_of),
+            actor: None,
+        })
+        .map_err(|error| error.to_string())?;
+        ensure_equal(&dry.status, &"previewed", "dry-run status")?;
+        ensure_equal(&dry.retention_days, &7, "honors [journal].retention_days")?;
+        ensure_equal(&dry.scanned_count, &4, "scanned active count")?;
+        ensure_equal(&dry.eligible_count, &2, "eligible count on dry run")?;
+        ensure_equal(&dry.tombstoned_count, &0, "dry run tombstones nothing")?;
+        ensure_equal(&dry.audit_ids.len(), &0, "dry run writes no audit rows")?;
+        ensure_equal(
+            &dry.eligible_entry_ids,
+            &vec!["jrn_old_1".to_owned(), "jrn_old_2".to_owned()],
+            "eligible entry ids",
+        )?;
+
+        let check_conn =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        for id in ["jrn_old_1", "jrn_old_2", "jrn_boundary", "jrn_recent"] {
+            let row = check_conn
+                .get_journal_entry(&workspace_id, id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("missing {id} after dry run"))?;
+            ensure(
+                row.tombstoned_at.is_none(),
+                "dry run must not set tombstoned_at",
+            )?;
+        }
+        let dry_audits = check_conn
+            .list_audit_entries(Some(&workspace_id), Some(100))
+            .map_err(|error| error.to_string())?;
+        ensure(
+            !dry_audits
+                .iter()
+                .any(|entry| entry.action == audit_actions::JOURNAL_RETENTION_TOMBSTONE),
+            "dry run must write zero retention audit rows",
+        )?;
+        check_conn.close().map_err(|error| error.to_string())?;
+
+        // 2. Live run tombstones ONLY strictly older rows (never deletes) + 1 audit row per entry.
+        let applied = run_journal_retention(&JournalRetentionOptions {
+            workspace_path: &workspace_path,
+            database_path: Some(&database_path),
+            dry_run: false,
+            limit: None,
+            as_of: Some(as_of),
+            actor: Some("retention-test-actor"),
+        })
+        .map_err(|error| error.to_string())?;
+        ensure_equal(&applied.status, &"applied", "live status")?;
+        ensure_equal(&applied.tombstoned_count, &2, "live tombstoned count")?;
+        ensure_equal(&applied.audit_ids.len(), &2, "one audit row per entry")?;
+        ensure_equal(
+            &applied.tombstoned_entry_ids,
+            &vec!["jrn_old_1".to_owned(), "jrn_old_2".to_owned()],
+            "tombstoned ids",
+        )?;
+
+        let verify_conn =
+            DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+        for old_id in ["jrn_old_1", "jrn_old_2"] {
+            let row = verify_conn
+                .get_journal_entry(&workspace_id, old_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("row {old_id} must be tombstoned, NEVER deleted"))?;
+            ensure_equal(
+                &row.tombstoned_at.as_deref(),
+                &Some("2026-12-10T12:00:00Z"),
+                "tombstoned_at set on expired row",
+            )?;
+        }
+        for kept_id in ["jrn_boundary", "jrn_recent"] {
+            let row = verify_conn
+                .get_journal_entry(&workspace_id, kept_id)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("row {kept_id} missing"))?;
+            ensure(
+                row.tombstoned_at.is_none(),
+                "boundary and recent entries remain active",
+            )?;
+        }
+        let retention_audits: Vec<_> = verify_conn
+            .list_audit_entries(Some(&workspace_id), Some(100))
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|entry| entry.action == audit_actions::JOURNAL_RETENTION_TOMBSTONE)
+            .collect();
+        ensure_equal(
+            &retention_audits.len(),
+            &2,
+            "exactly two journal.retention.tombstone audit rows",
+        )?;
+        for audit in &retention_audits {
+            ensure_equal(
+                &audit.target_type.as_deref(),
+                &Some("journal_entry"),
+                "audit target_type",
+            )?;
+            ensure_equal(
+                &audit.actor.as_deref(),
+                &Some("retention-test-actor"),
+                "audit actor",
+            )?;
+            let details: serde_json::Value = serde_json::from_str(
+                audit
+                    .details
+                    .as_deref()
+                    .ok_or_else(|| "missing audit details".to_owned())?,
+            )
+            .map_err(|error| error.to_string())?;
+            ensure_equal(
+                &details["schema"].as_str(),
+                &Some(super::JOURNAL_RETENTION_AUDIT_SCHEMA_V1),
+                "audit details schema",
+            )?;
+            ensure_equal(
+                &details["retentionDays"].as_u64(),
+                &Some(7),
+                "audit details retentionDays",
+            )?;
+        }
+        verify_conn.close().map_err(|error| error.to_string())?;
+
+        // 3. Immediate rerun is idempotent: 0 eligible, 0 newly tombstoned, 0 new audit rows.
+        let rerun = run_journal_retention(&JournalRetentionOptions {
+            workspace_path: &workspace_path,
+            database_path: Some(&database_path),
+            dry_run: false,
+            limit: None,
+            as_of: Some(as_of),
+            actor: None,
+        })
+        .map_err(|error| error.to_string())?;
+        ensure_equal(&rerun.scanned_count, &2, "only non-tombstoned rows scanned")?;
+        ensure_equal(&rerun.eligible_count, &0, "rerun finds 0 eligible")?;
+        ensure_equal(&rerun.tombstoned_count, &0, "rerun tombstones 0")?;
+        ensure_equal(&rerun.audit_ids.len(), &0, "rerun emits 0 new audits")
     }
 }
 

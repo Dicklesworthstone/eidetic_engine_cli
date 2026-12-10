@@ -710,3 +710,15 @@ fn only_pending_queue_work_schedules_coalesce_and_never_an_unrequested_rebuild()
         "queue unavailable",
     );
 }
+
+#[test]
+fn journal_retention_is_never_scheduled_as_a_background_default() -> TestResult {
+    assert!(!BACKGROUND_JOBS.contains(&JobType::JournalRetention));
+    let (_temporary, workspace) = fixture()?;
+    let options = tick_options(&workspace, Arc::new(AtomicBool::new(false)))?;
+    assert!(
+        !options.job_types.contains(&JobType::JournalRetention),
+        "journal_retention must stay strictly opt-in and never run in background ticks"
+    );
+    Ok(())
+}

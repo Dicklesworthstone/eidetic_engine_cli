@@ -157,8 +157,11 @@ retention_days = 14
 
 `EE_JOURNAL_ENABLED` and `EE_JOURNAL_RETENTION_DAYS` override those keys.
 When capture is disabled, journal commands report `journal_disabled`.
-`retention_days` is parsed but not yet enforced: no steward job prunes the
-journal, and ordinary journal commands do not delete rows in the background.
+`retention_days` is enforced only by the explicit opt-in `journal_retention`
+(alias `journal-retention`) steward job (`ee maintenance run journal_retention
+--workspace . --dry-run` / without `--dry-run`), which tombstones expired rows
+(never deletes them) with one `journal.retention.tombstone` audit row per entry;
+ordinary journal commands and background daemon ticks never prune the journal.
 
 ## Anti-Patterns
 

@@ -588,6 +588,10 @@ pub enum JobType {
     /// Distill journal entries into curation candidates (ADR 0062 §6 /
     /// bd-1pi9m.3).
     JournalDistill,
+    /// Explicitly tombstone journal entries older than `[journal].retention_days`
+    /// with per-entry audit rows (opt-in only; never scheduled in background;
+    /// bd-8ezv3).
+    JournalRetention,
     /// Persist audited code-anchor freshness degradations on a bounded page.
     FreshnessSweep,
     /// Refresh the retrieval-affinity accumulation and snapshot
@@ -626,6 +630,7 @@ impl JobType {
             Self::GarbageCollection => "garbage_collection",
             Self::PrimerRefresh => "primer_refresh",
             Self::JournalDistill => "journal_distill",
+            Self::JournalRetention => "journal_retention",
             Self::FreshnessSweep => "freshness_sweep",
             Self::RetrievalAffinityRefresh => "retrieval_affinity_refresh",
             Self::TeamSteward => "team_steward",
@@ -656,6 +661,7 @@ impl JobType {
             Self::BackupExport,
             Self::GarbageCollection,
             Self::JournalDistill,
+            Self::JournalRetention,
             Self::FreshnessSweep,
             Self::PrimerRefresh,
             Self::RetrievalAffinityRefresh,
@@ -695,6 +701,9 @@ impl JobType {
             Self::PrimerRefresh => "Re-warm the workspace primer cache",
             Self::JournalDistill => {
                 "Distill undistilled journal entries into pending curation candidates"
+            }
+            Self::JournalRetention => {
+                "Tombstone journal entries older than [journal].retention_days with per-entry audit rows (explicit opt-in)"
             }
             Self::FreshnessSweep => {
                 "Audit changed code-anchor freshness without rewriting memories"
@@ -759,6 +768,7 @@ impl FromStr for JobType {
             "garbage_collection" => Ok(Self::GarbageCollection),
             "primer_refresh" => Ok(Self::PrimerRefresh),
             "journal_distill" => Ok(Self::JournalDistill),
+            "journal_retention" => Ok(Self::JournalRetention),
             "freshness_sweep" => Ok(Self::FreshnessSweep),
             "retrieval_affinity_refresh" => Ok(Self::RetrievalAffinityRefresh),
             "team_steward" => Ok(Self::TeamSteward),
@@ -2194,6 +2204,10 @@ pub fn default_budgets_for_job_type(job_type: JobType) -> Vec<ResourceBudget> {
         JobType::JournalDistill => vec![
             ResourceBudget::time_limit_ms(60_000), // 1 minute
             ResourceBudget::item_limit(4096),      // distill scan cap
+        ],
+        JobType::JournalRetention => vec![
+            ResourceBudget::time_limit_ms(60_000), // 1 minute
+            ResourceBudget::item_limit(4096),      // retention scan cap
         ],
         JobType::FreshnessSweep => vec![
             ResourceBudget::time_limit_ms(30_000),
@@ -3974,6 +3988,7 @@ impl ManualRunner {
             JobType::GarbageCollection => self.execute_garbage_collection(budget),
             JobType::PrimerRefresh => self.execute_primer_refresh(budget),
             JobType::JournalDistill => self.execute_journal_distill(budget),
+            JobType::JournalRetention => self.execute_journal_retention(budget),
             JobType::FreshnessSweep => self.execute_freshness_sweep(budget),
             JobType::RetrievalAffinityRefresh => self.execute_retrieval_affinity_refresh(budget),
             JobType::TeamSteward => self.execute_team_steward(budget),
@@ -4812,6 +4827,121 @@ impl ManualRunner {
                 RunOutcome::Failed,
                 Some(scanned),
                 Some(format!("Journal distill apply failed: {error}")),
+                None,
+            ),
+        }
+    }
+
+    /// Explicit opt-in `[journal].retention_days` enforcement (bd-8ezv3):
+    /// tombstones journal entries strictly older than the configured retention
+    /// window in one transaction with one `journal.retention.tombstone` audit
+    /// row per entry. Never deletes rows, never runs as a background default.
+    fn execute_journal_retention(&self, budget: &mut JobBudgetState) -> JobWorkResult {
+        let Some(database_path) = self.resolve_database_path() else {
+            let message =
+                "Journal retention requires a database path or workspace path with .ee/ee.db"
+                    .to_owned();
+            return steward_job_failure(
+                "ee.steward.journal_retention.error.v1",
+                "journal_retention_database_unresolved",
+                message,
+                self.options.dry_run,
+                None,
+                "ee init --workspace .",
+            );
+        };
+        if !database_path.exists() {
+            let message = format!(
+                "Journal retention database does not exist: {}",
+                database_path.display()
+            );
+            return steward_job_failure(
+                "ee.steward.journal_retention.error.v1",
+                "journal_retention_database_missing",
+                message,
+                self.options.dry_run,
+                Some(&database_path),
+                "ee init --workspace .",
+            );
+        }
+
+        let workspace_path = self.normalized_workspace_path();
+        let started = Instant::now();
+        let scan_limit = budget
+            .remaining(ResourceType::Items)
+            .and_then(|remaining| usize::try_from(remaining).ok())
+            .map(|remaining| remaining.min(crate::core::journal::JOURNAL_RETENTION_DEFAULT_LIMIT))
+            .unwrap_or(crate::core::journal::JOURNAL_RETENTION_DEFAULT_LIMIT);
+        let as_of = Utc::now();
+        let retention_options = |dry_run: bool| crate::core::journal::JournalRetentionOptions {
+            workspace_path: workspace_path.as_path(),
+            database_path: Some(database_path.as_path()),
+            dry_run,
+            limit: Some(scan_limit),
+            as_of: Some(as_of),
+            actor: Some("ee maintenance run journal_retention"),
+        };
+        let job_details = |report: &crate::core::journal::JournalRetentionReport, status: &str| {
+            json!({
+                "schema": "ee.steward.journal_retention.v1",
+                "status": status,
+                "dryRun": report.dry_run,
+                "durableMutation": report.tombstoned_count > 0,
+                "retentionDays": report.retention_days,
+                "cutoff": &report.cutoff,
+                "scannedCount": report.scanned_count,
+                "eligibleCount": report.eligible_count,
+                "tombstonedCount": report.tombstoned_count,
+                "skippedUnparseableTimestampCount": report.skipped_unparseable_timestamp_count,
+                "eligibleEntryIds": &report.eligible_entry_ids,
+                "tombstonedEntryIds": &report.tombstoned_entry_ids,
+                "auditIds": &report.audit_ids,
+            })
+        };
+
+        let preview = match crate::core::journal::run_journal_retention(&retention_options(true)) {
+            Ok(report) => report,
+            Err(error) => {
+                return (
+                    RunOutcome::Failed,
+                    None,
+                    Some(format!("Journal retention preview failed: {error}")),
+                    None,
+                );
+            }
+        };
+        let scanned = preview.scanned_count as u64;
+        budget.record(ResourceType::Items, scanned);
+        budget.record(ResourceType::TimeMs, millis_to_u64(started.elapsed()));
+
+        if budget_cancels_before_mutation(budget) {
+            return (
+                RunOutcome::Cancelled,
+                Some(scanned),
+                Some("Budget exceeded before durable journal retention".to_owned()),
+                Some(job_details(&preview, "previewed")),
+            );
+        }
+        if self.options.dry_run {
+            return (
+                RunOutcome::Success,
+                Some(scanned),
+                None,
+                Some(job_details(&preview, "previewed")),
+            );
+        }
+
+        match crate::core::journal::run_journal_retention(&retention_options(false)) {
+            Ok(report) => (
+                RunOutcome::Success,
+                Some(report.tombstoned_count as u64),
+                None,
+                Some(job_details(&report, "applied")),
+            ),
+            Err(error) => (
+                RunOutcome::Failed,
+                Some(scanned),
+                Some(format!("Journal retention apply failed: {error}")),
                 None,
             ),
         }
@@ -12775,7 +12905,17 @@ mod tests {
             true,
             "all() includes SpecPack",
         )?;
-        ensure(all.len(), 25, "all() lists every JobType variant")?;
+        ensure(
+            all.contains(&JobType::JournalRetention),
+            true,
+            "all() includes JournalRetention",
+        )?;
+        ensure(
+            "journal-retention".parse::<JobType>().ok(),
+            Some(JobType::JournalRetention),
+            "journal-retention alias parses to JournalRetention",
+        )?;
+        ensure(all.len(), 26, "all() lists every JobType variant")?;
         Ok(())
     }
 
@@ -17750,5 +17890,160 @@ mod tests {
             shutdown.load(Ordering::Relaxed),
             "shutdown signal must be set after scheduler returns"
         );
+    }
+
+    #[test]
+    fn manual_runner_executes_opt_in_journal_retention_dry_run_and_apply() -> TestResult {
+        use crate::core::workspace::{ensure_bound_workspace, stable_workspace_id};
+        use crate::db::{DbConnection, StoredJournalEntry, audit_actions};
+
+        let temp_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace_path = temp_dir
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let ee_dir = workspace_path.join(".ee");
+        std::fs::create_dir_all(&ee_dir).map_err(|error| error.to_string())?;
+        std::fs::write(
+            ee_dir.join("config.toml"),
+            "[journal]\nretention_days = 10\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let db_path = ee_dir.join("ee.db");
+
+        let conn = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
+        conn.migrate().map_err(|error| error.to_string())?;
+        let workspace_id = ensure_bound_workspace(
+            &conn,
+            &stable_workspace_id(&workspace_path),
+            &[workspace_path.as_path()],
+        )
+        .map_err(|error| error.to_string())?;
+
+        let old_ts = (Utc::now() - ChronoDuration::days(30))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let fresh_ts = (Utc::now() - ChronoDuration::days(2))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        for (id, ts) in [("jrn_steward_old", old_ts), ("jrn_steward_fresh", fresh_ts)] {
+            conn.insert_journal_entry_for_recovery(&StoredJournalEntry {
+                entry_id: id.to_owned(),
+                workspace_id: workspace_id.clone(),
+                agent_name: Some("StewardTest".to_owned()),
+                session_key: None,
+                kind: "note".to_owned(),
+                source: "manual".to_owned(),
+                body: format!("steward retention body {id}"),
+                structured: None,
+                redaction_report: r#"{"applied":false,"classes":[],"spanCount":0}"#.to_owned(),
+                instruction_risk: "none".to_owned(),
+                created_at: ts,
+                distilled_at: None,
+                tombstoned_at: None,
+            })
+            .map_err(|error| error.to_string())?;
+        }
+        conn.close().map_err(|error| error.to_string())?;
+
+        // Dry run via ManualRunner previews without mutating.
+        let mut dry_runner = ManualRunner::new(
+            RunnerOptions::new()
+                .with_workspace_path(&workspace_path)
+                .with_database_path(&db_path)
+                .dry_run(true),
+        );
+        let dry_res = dry_runner.run_job_type(JobType::JournalRetention, None);
+        ensure(dry_res.outcome, RunOutcome::Success, "dry run succeeds")?;
+        let dry_details = dry_res
+            .details
+            .as_ref()
+            .ok_or_else(|| "missing dry-run details".to_owned())?;
+        ensure(
+            dry_details["schema"].as_str(),
+            Some("ee.steward.journal_retention.v1"),
+            "dry-run schema",
+        )?;
+        ensure(
+            dry_details["status"].as_str(),
+            Some("previewed"),
+            "dry-run status",
+        )?;
+        ensure(
+            dry_details["durableMutation"].as_bool(),
+            Some(false),
+            "dry-run durableMutation false",
+        )?;
+        ensure(
+            dry_details["retentionDays"].as_u64(),
+            Some(10),
+            "dry-run retentionDays",
+        )?;
+        ensure(
+            dry_details["eligibleCount"].as_u64(),
+            Some(1),
+            "dry-run eligibleCount",
+        )?;
+        ensure(
+            dry_details["tombstonedCount"].as_u64(),
+            Some(0),
+            "dry-run tombstonedCount",
+        )?;
+
+        // Live run tombstones the old entry and emits one audit row.
+        let mut live_runner = ManualRunner::new(
+            RunnerOptions::new()
+                .with_workspace_path(&workspace_path)
+                .with_database_path(&db_path)
+                .dry_run(false),
+        );
+        let live_res = live_runner.run_job_type(JobType::JournalRetention, None);
+        ensure(live_res.outcome, RunOutcome::Success, "live run succeeds")?;
+        let live_details = live_res
+            .details
+            .as_ref()
+            .ok_or_else(|| "missing live details".to_owned())?;
+        ensure(
+            live_details["status"].as_str(),
+            Some("applied"),
+            "live status",
+        )?;
+        ensure(
+            live_details["durableMutation"].as_bool(),
+            Some(true),
+            "live durableMutation true",
+        )?;
+        ensure(
+            live_details["tombstonedCount"].as_u64(),
+            Some(1),
+            "live tombstonedCount",
+        )?;
+
+        let verify = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
+        let old_row = verify
+            .get_journal_entry(&workspace_id, "jrn_steward_old")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "old row must stay present (tombstoned, not deleted)".to_owned())?;
+        ensure(
+            old_row.tombstoned_at.is_some(),
+            true,
+            "old row tombstoned_at set",
+        )?;
+        let fresh_row = verify
+            .get_journal_entry(&workspace_id, "jrn_steward_fresh")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "fresh row missing".to_owned())?;
+        ensure(
+            fresh_row.tombstoned_at.is_none(),
+            true,
+            "fresh row untouched",
+        )?;
+        let audits: Vec<_> = verify
+            .list_audit_entries(Some(&workspace_id), Some(100))
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|entry| entry.action == audit_actions::JOURNAL_RETENTION_TOMBSTONE)
+            .collect();
+        ensure(audits.len(), 1, "one journal.retention.tombstone audit row")?;
+        verify.close().map_err(|error| error.to_string())?;
+        Ok(())
     }
 }

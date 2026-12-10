@@ -2117,7 +2117,7 @@ harmful_weight       = 2.5            # new harmful memory observations; greater
 
 [journal]
 enabled = true
-retention_days = 14                   # parsed but not yet enforced; nothing prunes the journal
+retention_days = 14                   # enforced only by explicit `ee maintenance run journal_retention` (tombstones with audit rows; never background)
 
 [learn]
 cluster_coherence_threshold = 0.55     # average-linkage merge floor for `ee learn cluster`
@@ -2224,7 +2224,7 @@ Environment variable overrides:
 | `EE_AGENT_NAME` | agent identity for outcome attribution and per-agent bias |
 | `EE_SECURITY_PROFILE` | workspace/import security posture; it does not govern shell commands |
 | `EE_JOURNAL_ENABLED` | `[journal].enabled` capture gate; false makes journal surfaces report `journal_disabled` |
-| `EE_JOURNAL_RETENTION_DAYS` | `[journal].retention_days`; parsed but not yet enforced |
+| `EE_JOURNAL_RETENTION_DAYS` | `[journal].retention_days`; enforced only by the explicit opt-in `journal_retention` steward job (tombstones with audit rows) |
 | `EE_HARMFUL_PER_SOURCE_PER_HOUR` | `[feedback].harmful_per_source_per_hour` |
 | `EE_HARMFUL_BURST_WINDOW_SECONDS` | `[feedback].harmful_burst_window_seconds` |
 | `EE_QUERY_PLAN_CACHE_ENTRIES` | query-plan cache size (environment-only; no TOML key) |
