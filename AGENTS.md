@@ -1090,27 +1090,29 @@ for the next authorized release (distinct from the historical inventory below):
   Signatures authenticate bytes and claims; they do not independently prove
   the build inputs, reproducibility, or a SLSA build level.
 
-**Historical asset inventory for v0.16.0–v0.19.0.** Measured with
-`gh release view <tag> --json assets` across these four releases; this describes
+**Historical asset inventory for v0.16.0–v0.20.0.** Measured with
+`gh release view <tag> --json assets` across these five releases; this describes
 the published artifacts, not all releases in the project's history or proof
 that the next-release staging contract is complete:
 
-| asset | v0.19.0 | v0.18.0 | v0.17.0 | v0.16.0 |
-|---|---|---|---|---|
-| `ee-v{version}-manifest.json` | 0 | 0 | 0 | 0 |
-| `*.sigstore.json` | 0 | 0 | 0 | 0 |
-| `*.provenance.json` | 0 | 0 | 0 | 0 |
-| `release-probe-{target}.json` | 0 | 0 | 0 | 0 |
-| `*.minisig` | 7 | 7 | 7 | 0 |
+| asset | v0.20.0 | v0.19.0 | v0.18.0 | v0.17.0 | v0.16.0 |
+|---|---|---|---|---|---|
+| `ee-v{version}-manifest.json` | 1 | 0 | 0 | 0 | 0 |
+| `*.sigstore.json` | 0 | 0 | 0 | 0 | 0 |
+| `*.provenance.json` | 6 | 0 | 0 | 0 | 0 |
+| `release-probe-{target}.json` | 0 | 0 | 0 | 0 | 0 |
+| `*.minisig` | 14 | 7 | 7 | 7 | 0 |
 
-- `ee-v{version}-manifest.json` is **not produced by the hand-cut flow.**
-  The next-release contract retains a signed manifest under
-  `docs/security/release-signing.md`; producing and validating it remains
-  acceptance for bd-reality-core-convergence-1azkt.7 / `.27`. Its absence from
-  v0.16.0–v0.19.0 is not evidence that the staging work is complete.
-- Because there is no manifest, the previous note that hand-cut releases
+- `ee-v{version}-manifest.json` was **not produced by the v0.16.0–v0.19.0 hand-cut flow.**
+  `v0.20.0` ships `ee-v0.20.0-manifest.json` (+ `.minisig`) and 6
+  `ee-{target}.provenance.json` (+ `.minisig`) assets alongside the 6 target
+  archives and `SHA256SUMS` (14 `.minisig` files total, 36 assets total).
+  Full next-release staging and validation remains tracked under
+  `docs/security/release-signing.md` and bd-reality-core-convergence-1azkt.7 / `.27`.
+- Because v0.16.0–v0.19.0 had no manifest, the previous note that hand-cut releases
   "publish `signed: false` in the manifest" described a field in a file that
-  does not exist. v0.16.0 has no `.minisig`; v0.17.0–v0.19.0 publish them.
+  did not exist. v0.16.0 has no `.minisig`; v0.17.0–v0.19.0 publish 7 `.minisig`
+  files; v0.20.0 publishes 14 `.minisig` files.
   Presence of a signature file alone is not authentication: verify it against
   the pinned epoch2 public key and the exact signed version/filename context.
 - Historical v0.13.0 carries 12 Sigstore bundles and 6 provenance JSON files.

@@ -671,3 +671,47 @@ fn ensure_non_empty(value: &str, field: &str) -> TestResult {
 fn path_string(path: &Path) -> String {
     path.display().to_string()
 }
+
+#[cfg(unix)]
+#[test]
+fn e2e_reality_check_85_companion_runs_real_binary() -> TestResult {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/e2e_reality_check_85_companion.sh");
+    let workspace = E2eWorkspace::create("rc85-companion-e2e")?;
+    let event_log = workspace.path.join("rc85_companion.events.jsonl");
+
+    let output = Command::new("bash")
+        .arg(&script)
+        .arg("--e2e-only")
+        .arg("--ee-bin")
+        .arg(env!("CARGO_BIN_EXE_ee"))
+        .arg("--event-log")
+        .arg(&event_log)
+        .current_dir(&manifest_dir)
+        .output()
+        .map_err(|error| format!("run {}: {error}", script.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "scripts/e2e_reality_check_85_companion.sh --e2e-only failed with status={:?} code={:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status,
+            output.status.code()
+        ));
+    }
+    if !stdout
+        .lines()
+        .any(|line| line.trim() == "EE_RC20261120_85_RC=0")
+    {
+        return Err(format!(
+            "missing terminal EE_RC20261120_85_RC=0 marker in stdout:\n{stdout}"
+        ));
+    }
+    if !event_log.is_file() {
+        return Err(format!(
+            "missing structured ee.test_event.v1 event log at {}",
+            event_log.display()
+        ));
+    }
+    Ok(())
+}

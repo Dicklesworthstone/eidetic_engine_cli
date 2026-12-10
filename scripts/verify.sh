@@ -2417,13 +2417,15 @@ else
     run_stage "Real-Shape Corpus Fixture E2E (1azkt.43)" "./scripts/e2e_real_shape_fixture.sh"
 fi
 
-# Gate 4.83: Reality-Check Convergence Companion (bd-reality-core-convergence-1azkt.101).
-# Runs all 9 static/hygiene/governance gates plus positive+negative mutation
-# self-tests (~41s median, opt-in so default readiness stays under 608s).
+# Gate 4.83: Reality-Check Convergence Companion (bd-reality-core-convergence-1azkt.101 & .85).
+# Runs all static/hygiene/governance gates plus positive+negative mutation
+# self-tests (opt-in so default readiness stays under 608s).
 if [ "$INCLUDE_REALITY_CHECK_CONVERGENCE" = "true" ]; then
     run_stage "Reality-Check Convergence Companion (1azkt.101)" "./scripts/e2e_reality_check_convergence.sh --mutation-only"
+    run_stage "Reality-Check Companion Twin Sweep (1azkt.85)" "./scripts/e2e_reality_check_85_companion.sh --mutation-only"
 else
     record_gated_off "Reality-Check Convergence Companion (1azkt.101)" "--include-reality-check-convergence not set"
+    record_gated_off "Reality-Check Companion Twin Sweep (1azkt.85)" "--include-reality-check-convergence not set"
 fi
 
 # Gate 4: Strategic Vision Coverage
