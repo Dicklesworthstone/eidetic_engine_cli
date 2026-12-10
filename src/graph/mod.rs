@@ -9216,9 +9216,11 @@ mod tests {
         connection.begin().map_err(|error| error.to_string())?;
         connection.rollback().map_err(|error| error.to_string())?;
 
-        connection
-            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_graph_review")
-            .map_err(|error| error.to_string())?;
+        crate::core::search::simulate_ddl(
+            &connection,
+            "ALTER TABLE feedback_quarantine RENAME TO unavailable_graph_review",
+            "graph-withhold-feedback-quarantine-build",
+        )?;
         assert!(
             super::build_memory_graph(&connection, &super::ProjectionOptions::default()).is_err()
         );
@@ -9361,9 +9363,11 @@ mod tests {
             .validation
             .is_usable()
         );
-        connection
-            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_graph_review")
-            .map_err(|error| error.to_string())?;
+        crate::core::search::simulate_ddl(
+            &connection,
+            "ALTER TABLE feedback_quarantine RENAME TO unavailable_graph_review",
+            "graph-withhold-feedback-quarantine-snapshot",
+        )?;
         assert!(
             super::build_memory_graph(&connection, &super::ProjectionOptions::default()).is_err()
         );

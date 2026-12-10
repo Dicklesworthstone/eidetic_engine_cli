@@ -10495,7 +10495,11 @@ mod tests {
                 .map_err(|error| error.message())?;
         }
         let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
-        connection.execute_raw("CREATE TRIGGER fail_anti_pattern_proposal BEFORE INSERT ON curation_candidates WHEN NEW.candidate_type = 'anti_pattern_proposal' BEGIN SELECT RAISE(ABORT, 'proposal temporarily unavailable'); END").map_err(|error| error.to_string())?;
+        simulate_ddl(
+            &connection,
+            "CREATE TRIGGER fail_anti_pattern_proposal BEFORE INSERT ON curation_candidates WHEN NEW.candidate_type = 'anti_pattern_proposal' BEGIN SELECT RAISE(ABORT, 'proposal temporarily unavailable'); END",
+            "create the anti-pattern proposal failure trigger",
+        )?;
         let options = anti_pattern_outcome_options(&database, 823, "source-c");
         let first = record_outcome(&options).map_err(|error| error.message())?;
         assert_eq!(first.status, OutcomeRecordStatus::Recorded);

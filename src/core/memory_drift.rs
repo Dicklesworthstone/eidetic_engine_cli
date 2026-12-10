@@ -5760,17 +5760,21 @@ mod tests {
         // A late write from an audit trigger cannot publish a success receipt
         // for a baseline that no longer matches the reviewed files.
         let writer = DbConnection::open_file(&f.database).map_err(|e| e.to_string())?;
-        writer.execute_raw(
-            "CREATE TRIGGER fixture_change_review AFTER INSERT ON audit_log WHEN NEW.action = 'memory.anchors.revalidate' BEGIN UPDATE memory_code_anchor_sources SET provenance = 'memory.anchors' WHERE memory_id = NEW.target_id; END"
-        ).map_err(|e| e.to_string())?;
+        crate::core::search::simulate_ddl(
+            &writer,
+            "CREATE TRIGGER fixture_change_review AFTER INSERT ON audit_log WHEN NEW.action = 'memory.anchors.revalidate' BEGIN UPDATE memory_code_anchor_sources SET provenance = 'memory.anchors' WHERE memory_id = NEW.target_id; END",
+            "memory-drift-create-change-review-trigger",
+        )?;
         writer.close().map_err(|e| e.to_string())?;
         let before_failed_review = snapshot()?;
         assert!(review(&head, one, false).is_err());
         assert_eq!(snapshot()?, before_failed_review);
         let writer = DbConnection::open_file(&f.database).map_err(|e| e.to_string())?;
-        writer
-            .execute_raw("DROP TRIGGER fixture_change_review")
-            .map_err(|e| e.to_string())?;
+        crate::core::search::simulate_ddl(
+            &writer,
+            "DROP TRIGGER fixture_change_review",
+            "memory-drift-drop-change-review-trigger",
+        )?;
         writer.close().map_err(|e| e.to_string())?;
 
         let applied = review(&head, one, false).map_err(|e| e.to_string())?;
@@ -6256,11 +6260,12 @@ mod tests {
         fs::write(fixture.root.join("src/a.rs"), "pub fn queue_failure() {}\n")
             .map_err(|error| error.to_string())?;
         let db = DbConnection::open_file(&fixture.database).map_err(|error| error.to_string())?;
-        db.execute_raw(
+        crate::core::search::simulate_ddl(
+            &db,
             "CREATE TRIGGER reject_freshness_reindex BEFORE INSERT ON search_index_jobs
              BEGIN SELECT RAISE(ABORT, 'freshness reindex failure fixture'); END;",
-        )
-        .map_err(|error| error.to_string())?;
+            "memory-drift-create-reject-freshness-reindex-trigger",
+        )?;
         let before = db
             .logical_table_digests()
             .map_err(|error| error.to_string())?;

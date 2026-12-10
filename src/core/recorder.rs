@@ -4669,7 +4669,11 @@ mod tests {
                 .map_err(|e| e.to_string())?,
             before_foreign
         );
-        connection.execute_raw("CREATE TRIGGER reject_recorder_link_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'recorder.link.add' BEGIN SELECT RAISE(ABORT, 'recorder link audit rejected'); END;").map_err(|e| e.to_string())?;
+        crate::core::search::simulate_ddl(
+            &connection,
+            "CREATE TRIGGER reject_recorder_link_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'recorder.link.add' BEGIN SELECT RAISE(ABORT, 'recorder link audit rejected'); END;",
+            "recorder-link-create-reject-audit-trigger",
+        )?;
         let error = add_link(&connection, &workspace_id, &options)
             .expect_err("audit failure must reject the whole link transaction");
         assert!(error.message().contains("recorder link audit rejected"));
