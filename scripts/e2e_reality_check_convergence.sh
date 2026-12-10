@@ -998,13 +998,23 @@ def run_part2_cli_e2e(ee_bin):
         sentinel_secret = "rc101_unique_miss_token_never_persist_9917"
         run_ee_json(
             ee_bin,
-            ["--workspace", str(ws), "--json", "search", sentinel_secret],
+            [
+                "--workspace",
+                str(ws),
+                "--json",
+                "ask",
+                f"What is {sentinel_secret}?",
+            ],
             env,
             0,
-            "e2e_miss_search",
+            "e2e_miss_ask",
             "positive",
             "cli_e2e_reconciled_100",
             ws,
+            check_fn=lambda j, _: (
+                (j.get("data") or {}).get("abstained") is True,
+                f"abstained={(j.get('data') or {}).get('abstained')}",
+            ),
         )
         run_ee_json(
             ee_bin,
