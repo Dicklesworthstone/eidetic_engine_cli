@@ -199,6 +199,11 @@ pub mod audit_actions {
     /// `ee.audit.journal_distill.v1`: proposalId, action, evidence
     /// `journal://` URIs, clusterSize, and the dedup verdict.
     pub const JOURNAL_DISTILL: &str = "journal.distill";
+    /// Explicit `journal_retention` steward job tombstoned one journal entry
+    /// older than `[journal].retention_days` (bd-8ezv3). One row per entry;
+    /// details carry `ee.audit.journal_retention.v1`: entryId, createdAt,
+    /// tombstonedAt, retentionDays, and cutoff.
+    pub const JOURNAL_RETENTION_TOMBSTONE: &str = "journal.retention.tombstone";
     /// `ee import agentsmd --apply` turned a rule-like AGENTS.md statement
     /// into one curation candidate (ADR 0065 §5 / bd-39tzu.4). One row per
     /// proposal; details carry `ee.audit.agentsmd_import.v1`: proposalId,
@@ -30666,6 +30671,88 @@ impl DbConnection {
             )?;
         }
         Ok(marked)
+    }
+
+    /// List active (non-tombstoned) journal entries for one workspace, oldest
+    /// first, for bounded retention evaluation (bd-8ezv3).
+    pub fn list_active_journal_entries_for_retention(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredJournalEntry>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT entry_id, workspace_id, agent_name, session_key, kind, source, body, structured, redaction_report, instruction_risk, created_at, distilled_at, tombstoned_at FROM journal_entries WHERE workspace_id = ?1 AND tombstoned_at IS NULL ORDER BY created_at ASC, entry_id ASC LIMIT ?2",
+            &[
+                Value::Text(workspace_id.to_string()),
+                Value::BigInt(limit_i64),
+            ],
+        )?;
+        rows.iter().map(stored_journal_entry_from_row).collect()
+    }
+
+    /// Tombstone eligible journal entries in one transaction and emit one
+    /// `journal.retention.tombstone` audit row per newly tombstoned entry
+    /// (bd-8ezv3). Rows are never deleted; already-tombstoned rows are skipped
+    /// idempotently. Returns `(entry_id, audit_id)` pairs for newly tombstoned
+    /// entries.
+    pub fn tombstone_journal_entries_with_audit(
+        &self,
+        workspace_id: &str,
+        entries: &[StoredJournalEntry],
+        tombstoned_at: &str,
+        retention_days: u64,
+        cutoff: &str,
+        actor: &str,
+    ) -> Result<Vec<(String, String)>> {
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_transaction(|| {
+            let mut applied = Vec::new();
+            for entry in entries {
+                let affected = self.execute_for(
+                    DbOperation::Execute,
+                    "UPDATE journal_entries SET tombstoned_at = ?1 WHERE workspace_id = ?2 AND entry_id = ?3 AND tombstoned_at IS NULL",
+                    &[
+                        Value::Text(tombstoned_at.to_string()),
+                        Value::Text(workspace_id.to_string()),
+                        Value::Text(entry.entry_id.clone()),
+                    ],
+                )?;
+                if affected == 0 {
+                    continue;
+                }
+                let audit_id = generate_audit_id();
+                let audit_details = serde_json::json!({
+                    "schema": "ee.audit.journal_retention.v1",
+                    "command": "ee maintenance run journal_retention",
+                    "entryId": &entry.entry_id,
+                    "createdAt": &entry.created_at,
+                    "tombstonedAt": tombstoned_at,
+                    "retentionDays": retention_days,
+                    "cutoff": cutoff,
+                })
+                .to_string();
+                self.insert_audit(
+                    &audit_id,
+                    &CreateAuditInput {
+                        workspace_id: Some(workspace_id.to_string()),
+                        actor: Some(actor.to_string()),
+                        action: audit_actions::JOURNAL_RETENTION_TOMBSTONE.to_owned(),
+                        target_type: Some("journal_entry".to_owned()),
+                        target_id: Some(entry.entry_id.clone()),
+                        details: Some(audit_details),
+                    },
+                )?;
+                applied.push((entry.entry_id.clone(), audit_id));
+            }
+            Ok(applied)
+        })
     }
 
     /// Insert one remember idempotency key row (bd-1pi9m.4 / V075). The
