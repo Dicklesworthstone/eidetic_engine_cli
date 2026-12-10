@@ -4142,7 +4142,8 @@ pub const PACK_BUDGET_TOO_SMALL_CODE: &str = "pack_budget_too_small";
 pub const CONSENSUS_SCHEMA_V1: &str = "ee.consensus.v1";
 pub const CONFLICT_SCHEMA_V1: &str = "ee.conflict.v1";
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PackResourceProfile {
     Lean,
     #[default]

@@ -864,7 +864,8 @@ pub struct PackBaselineWrite {
 /// In-code default for `[pack] baseline_ledger_max_rows` (bd-7lvbg.6).
 pub const DEFAULT_PACK_BASELINE_LEDGER_MAX_ROWS: u32 = 32;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContextPackOutputProfile {
     Lean,
     #[default]
@@ -883,7 +884,7 @@ impl ContextPackOutputProfile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContextPackOutputOptions {
     pub profile: ContextPackOutputProfile,
     pub resource_profile: PackResourceProfile,
@@ -1091,7 +1092,7 @@ pub struct ContextPackOutputOptionOverrides {
 }
 
 /// Pagination state for context pack execution.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContextPagination {
     /// Page size limit.
     pub limit: u32,
@@ -1099,6 +1100,16 @@ pub struct ContextPagination {
     pub offset: u32,
     /// Query shape hash for cursor validation.
     pub query_hash: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ContextPackL2StoreReceipt {
+    pub key: String,
+    pub database_generation: u64,
+    pub index_generation: u64,
+    pub graph_generation: Option<u64>,
+    pub personalization_generation: Option<u64>,
+    pub was_cache_hit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1112,6 +1123,7 @@ pub struct ContextPackPerformanceRun {
     /// rendering without repeating retrieval.
     pub(crate) search_report: Option<SearchReport>,
     pub(crate) search_advisory_snapshot: ContextSearchAdvisorySnapshot,
+    pub(crate) l2_store_receipt: Option<ContextPackL2StoreReceipt>,
 }
 
 #[derive(Clone, Debug)]
@@ -2742,10 +2754,75 @@ pub fn run_context_pack_with_performance_seeded(
     .map_err(|error| ContextPackError::Pack(format!("Failed to start pack runtime: {error}")))?
 }
 
+static ACTIVE_FOREGROUND_CONTEXT_PACKS: OnceLock<Mutex<BTreeMap<PathBuf, usize>>> = OnceLock::new();
+
+fn active_foreground_context_packs() -> &'static Mutex<BTreeMap<PathBuf, usize>> {
+    ACTIVE_FOREGROUND_CONTEXT_PACKS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn canonical_foreground_pack_key(workspace_path: &Path) -> PathBuf {
+    workspace_path
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_path.to_path_buf())
+}
+
+struct ForegroundContextPackGuard {
+    workspace_key: Option<PathBuf>,
+}
+
+impl ForegroundContextPackGuard {
+    fn acquire(is_foreground: bool, workspace_path: &Path) -> Self {
+        let workspace_key = is_foreground.then(|| {
+            let key = canonical_foreground_pack_key(workspace_path);
+            let mut active = active_foreground_context_packs()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *active.entry(key.clone()).or_insert(0) += 1;
+            key
+        });
+        Self { workspace_key }
+    }
+}
+
+impl Drop for ForegroundContextPackGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.workspace_key.take() {
+            let mut active = active_foreground_context_packs()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(count) = active.get_mut(&key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    active.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Returns true when at least one foreground context-pack assembly is currently
+/// executing for `workspace_path` in this process. Used by speculative
+/// pre-assembly QoS gates.
+#[must_use]
+pub(crate) fn foreground_context_pack_active(workspace_path: &Path) -> bool {
+    let key = canonical_foreground_pack_key(workspace_path);
+    active_foreground_context_packs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&key)
+        .copied()
+        .unwrap_or(0)
+        > 0
+}
+
 #[derive(Clone, Copy)]
 enum PackRecordPersistence {
     Ambient,
     Seeded,
+    /// Side-effect-free speculative L2 warm-up: never mutates the database,
+    /// audit log, baseline ledger, or spec-pack ring, but may write an L2
+    /// cache entry when live source generations still match the snapshot.
+    SpeculativeL2Only,
 }
 
 #[derive(Clone, Copy)]
@@ -2969,6 +3046,13 @@ async fn run_context_pack_attempt(
         embedder_resolved_before,
         mut trace,
     } = attempt;
+    let _foreground_pack_guard = ForegroundContextPackGuard::acquire(
+        !matches!(
+            pack_record_persistence,
+            PackRecordPersistence::SpeculativeL2Only
+        ),
+        &options.workspace_path,
+    );
     control.check()?;
     let runtime_profile = runtime_profile_for_workspace(&options.workspace_path);
 
@@ -4732,6 +4816,7 @@ async fn run_context_pack_attempt(
                     )
                     .map(|_| ())
                     .map_err(|error| error.to_string()),
+                    PackRecordPersistence::SpeculativeL2Only => Ok(()),
                 };
                 persist_connection = Some(connection);
                 result
@@ -4770,6 +4855,7 @@ async fn run_context_pack_attempt(
                             )
                             .map(|_| ())
                             .map_err(|error| error.to_string()),
+                            PackRecordPersistence::SpeculativeL2Only => Ok(()),
                         };
                         persist_connection = Some(connection);
                         result
@@ -4857,17 +4943,76 @@ async fn run_context_pack_attempt(
     }
     trace.pack_persistence.audit = audit_start.elapsed();
     // A persisted call always performs its ledger and audit work. Only that
-    // successful producer may populate L2; read-only calls never write or
-    // repair cache entries, even when their lookup misses.
+    // successful producer — or an explicit steward speculative pre-assembly
+    // run — may populate L2; read-only foreground calls never write or repair
+    // cache entries, even when their lookup misses.
     control.check()?;
+    let mut l2_store_receipt = None;
     if persist_succeeded
+        && !matches!(
+            pack_record_persistence,
+            PackRecordPersistence::SpeculativeL2Only
+        )
         && let Some(l2_context) = &l2_cache_context
         && let Some(connection) = persist_connection.as_ref()
         && context_pack_l2_database_generation(connection, Some(&l2_context.key_input.workspace_id))
             .ok()
             == Some(l2_context.key_input.database_generation)
     {
-        context_pack_l2_store(l2_context, options, &search_report, &mut response);
+        if let Some(stored_key) = context_pack_l2_store_with_mode(
+            l2_context,
+            options,
+            &search_report,
+            &mut response,
+            false,
+        ) {
+            if options.filters.is_empty() {
+                record_spec_pack_ring_from_foreground(
+                    l2_context,
+                    command,
+                    options,
+                    &response,
+                    &stored_key,
+                );
+            }
+            l2_store_receipt = Some(ContextPackL2StoreReceipt {
+                key: stored_key,
+                database_generation: l2_context.key_input.database_generation,
+                index_generation: l2_context.key_input.index_generation,
+                graph_generation: l2_context.key_input.graph_generation,
+                personalization_generation: l2_context.key_input.personalization_generation,
+                was_cache_hit: false,
+            });
+        }
+    } else if matches!(
+        pack_record_persistence,
+        PackRecordPersistence::SpeculativeL2Only
+    ) && !options.persist_pack
+        && let Some(l2_context) = &l2_cache_context
+        && let Ok(verify_conn) = DbConnection::open_file_read_only(&database_path)
+        && context_pack_l2_database_generation(
+            &verify_conn,
+            Some(&l2_context.key_input.workspace_id),
+        )
+        .ok()
+            == Some(l2_context.key_input.database_generation)
+    {
+        if let Some(stored_key) = context_pack_l2_store_with_mode(
+            l2_context,
+            options,
+            &search_report,
+            &mut response,
+            true,
+        ) {
+            l2_store_receipt = Some(ContextPackL2StoreReceipt {
+                key: stored_key,
+                database_generation: l2_context.key_input.database_generation,
+                index_generation: l2_context.key_input.index_generation,
+                graph_generation: l2_context.key_input.graph_generation,
+                personalization_generation: l2_context.key_input.personalization_generation,
+                was_cache_hit: false,
+            });
+        }
     }
     trace.record_pack_persistence_subspans();
     trace.record_elapsed("total", total_start);
@@ -4895,6 +5040,7 @@ async fn run_context_pack_attempt(
         performance,
         search_report: Some(search_report),
         search_advisory_snapshot,
+        l2_store_receipt,
     })
 }
 
@@ -8515,10 +8661,15 @@ fn context_pack_l2_mutable_state_bypass_reason(
         return Some("focus_state");
     }
 
-    if matches!(
-        options.memory_scope,
-        MemoryScope::Swarm | MemoryScope::Workspace | MemoryScope::Global
-    ) {
+    // When `--no-global` is active, the global store is never read and
+    // `no_global = true` is bound into the L2 feature-flags hash, so an
+    // existing user-global database cannot alter the pack.
+    if !options.no_global
+        && matches!(
+            options.memory_scope,
+            MemoryScope::Swarm | MemoryScope::Workspace | MemoryScope::Global
+        )
+    {
         let Ok(paths) = crate::core::global_store::default_global_store_paths_from_env() else {
             return Some("global_store_path_unavailable");
         };
@@ -8593,9 +8744,17 @@ fn context_pack_l2_prepare(
             database_path: options.database_path.clone(),
             index_dir: options.index_dir.clone(),
         };
-        if !crate::core::index::get_index_status_in_current_snapshot(&index_options, connection)
-            .is_ok_and(|status| status.health == crate::core::index::IndexHealth::Ready)
-        {
+        let index_ready = if options.source_mode == SearchSourceMode::LexicalOnly {
+            crate::core::index::get_index_status_for_lexical_search(
+                &index_options,
+                Some(connection),
+                true,
+            )
+        } else {
+            crate::core::index::get_index_status_in_current_snapshot(&index_options, connection)
+        }
+        .is_ok_and(|status| status.health == crate::core::index::IndexHealth::Ready);
+        if !index_ready {
             tracing::debug!(target: "ee::pack_l2", event = "pack_l2_cache_bypassed", reason = "index_not_ready");
             return None;
         }
@@ -8812,6 +8971,16 @@ fn context_pack_l2_try_hit(
                         ),
                         search_report: None,
                         search_advisory_snapshot,
+                        l2_store_receipt: Some(ContextPackL2StoreReceipt {
+                            key: l2_context.key.clone(),
+                            database_generation: l2_context.key_input.database_generation,
+                            index_generation: l2_context.key_input.index_generation,
+                            graph_generation: l2_context.key_input.graph_generation,
+                            personalization_generation: l2_context
+                                .key_input
+                                .personalization_generation,
+                            was_cache_hit: true,
+                        }),
                     });
                 }
                 Err(message) => {
@@ -8855,14 +9024,25 @@ fn context_pack_l2_try_hit(
     None
 }
 
+#[cfg(test)]
 fn context_pack_l2_store(
     l2_context: &ContextPackL2Context,
     options: &ContextPackOptions,
     search_report: &SearchReport,
     response: &mut ContextResponse,
-) {
-    if !options.persist_pack {
-        return;
+) -> Option<String> {
+    context_pack_l2_store_with_mode(l2_context, options, search_report, response, false)
+}
+
+fn context_pack_l2_store_with_mode(
+    l2_context: &ContextPackL2Context,
+    options: &ContextPackOptions,
+    search_report: &SearchReport,
+    response: &mut ContextResponse,
+    allow_speculative_store: bool,
+) -> Option<String> {
+    if !options.persist_pack && !allow_speculative_store {
+        return None;
     }
     if response.data.finalized_text.is_none() || response.data.pack_hash_components.is_none() {
         tracing::debug!(
@@ -8870,7 +9050,7 @@ fn context_pack_l2_store(
             event = "pack_l2_cache_write_skipped",
             reason = "unfinalized_response",
         );
-        return;
+        return None;
     }
     if let Some(reason) = context_pack_l2_mutable_state_bypass_reason(options) {
         tracing::debug!(
@@ -8878,12 +9058,12 @@ fn context_pack_l2_store(
             event = "pack_l2_cache_write_skipped",
             reason,
         );
-        return;
+        return None;
     }
     if context_pack_l2_index_generation(options).ok() != Some(l2_context.key_input.index_generation)
     {
         tracing::debug!(target: "ee::pack_l2", event = "pack_l2_cache_write_skipped", reason = "index_changed_during_assembly");
-        return;
+        return None;
     }
     if let Some(code) = response
         .data
@@ -8907,7 +9087,7 @@ fn context_pack_l2_store(
             reason = "transient_response_degradation",
             degraded_code = code,
         );
-        return;
+        return None;
     }
     let source_mode_metadata = ContextPackL2SourceModeMetadata::from_search_report(search_report);
     let mut store_key_input = l2_context.key_input.clone();
@@ -8920,7 +9100,7 @@ fn context_pack_l2_store(
             key = %store_key,
             reason = "source_mode_fallback",
         );
-        return;
+        return None;
     }
     let rendered = crate::output::render_context_response_json_with_options(
         response,
@@ -8977,10 +9157,198 @@ fn context_pack_l2_store(
                 evicted = report.eviction.removed,
                 bytes_removed = report.eviction.bytes_removed,
             );
+            matches!(report.outcome, PackL2WriteOutcome::Stored).then_some(store_key)
         }
         Err(error) => {
             push_pack_l2_cache_error(&mut response.data.degraded, error);
+            None
         }
+    }
+}
+
+fn record_spec_pack_ring_from_foreground(
+    l2_context: &ContextPackL2Context,
+    command: &'static str,
+    options: &ContextPackOptions,
+    response: &ContextResponse,
+    stored_key: &str,
+) {
+    let ring_path =
+        crate::steward::spec_pack::spec_pack_ring_path_for_cache_root(l2_context.cache.root());
+    let observed_at_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
+    let shape = crate::steward::spec_pack::RecentQueryShape::new(
+        l2_context.key_input.workspace_id.clone(),
+        options.query.clone(),
+        options.bead_id.clone(),
+        response.data.pack.budget.max_tokens(),
+        response.data.request.profile.as_str(),
+        crate::core::memory_scope::current_agent_name(),
+    );
+    let observation = crate::steward::spec_pack::RecentQueryObservation::new(
+        shape,
+        u64::from(response.data.pack.used_tokens),
+        observed_at_ms,
+    );
+    let request = crate::steward::spec_pack::SpecPackReplayRequest::from_context_pack_options(
+        command,
+        options,
+        l2_context.key_input.database_generation,
+        l2_context.key_input.index_generation,
+        l2_context.key_input.graph_generation,
+        l2_context.key_input.personalization_generation,
+        Some(stored_key.to_owned()),
+    );
+    let entry = crate::steward::spec_pack::DurableSpecPackEntry {
+        observation,
+        request,
+    };
+    if let Err(error) = crate::steward::spec_pack::record_durable_spec_pack_entry(
+        &ring_path,
+        entry,
+        &crate::steward::spec_pack::SpecPackConfig::default(),
+    ) {
+        tracing::debug!(
+            target: "ee::pack_l2",
+            event = "spec_pack_ring_record_skipped",
+            path = %ring_path.display(),
+            error = %error,
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SpeculativePackRunOutcome {
+    pub pack_hash: Option<String>,
+    pub tokens_used: u64,
+    pub l2_cache_hit: bool,
+    pub stored_l2_key: Option<String>,
+    pub database_generation: u64,
+    pub index_generation: u64,
+    pub graph_generation: Option<u64>,
+    pub personalization_generation: Option<u64>,
+}
+
+pub(crate) fn spec_pack_ring_path(
+    workspace_path: &Path,
+    database_path: Option<&Path>,
+) -> Result<Option<(String, PathBuf)>, String> {
+    let resolved_db =
+        crate::core::config_surface::resolve_workspace_database_path(workspace_path, database_path)
+            .map_err(|error| format!("Resolve spec-pack database path: {error}"))?;
+    let workspace_id = match DbConnection::open_file_read_only(&resolved_db) {
+        Ok(connection) => context_pack_l2_workspace_id(&connection, workspace_path),
+        Err(_) => crate::core::workspace::stable_workspace_id(workspace_path),
+    };
+    let Some(cache) = context_pack_l2_cache(workspace_path, &workspace_id)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        workspace_id,
+        crate::steward::spec_pack::spec_pack_ring_path_for_cache_root(cache.root()),
+    )))
+}
+
+pub(crate) fn spec_pack_ring_has_entries(
+    workspace_path: &Path,
+    database_path: Option<&Path>,
+) -> bool {
+    let Ok(Some((_workspace_id, ring_path))) = spec_pack_ring_path(workspace_path, database_path)
+    else {
+        return false;
+    };
+    crate::steward::spec_pack::load_durable_spec_pack_ring(&ring_path)
+        .is_ok_and(|ring| !ring.is_empty())
+}
+
+pub(crate) fn probe_spec_pack_entry_freshness(
+    workspace_path: &Path,
+    database_path: Option<&Path>,
+    entry: &crate::steward::spec_pack::DurableSpecPackEntry,
+) -> crate::steward::spec_pack::SpecPackCacheFreshness {
+    let Ok(resolved_db) =
+        crate::core::config_surface::resolve_workspace_database_path(workspace_path, database_path)
+    else {
+        return crate::steward::spec_pack::SpecPackCacheFreshness::Missing;
+    };
+    let Ok(connection) = DbConnection::open_file_read_only(&resolved_db) else {
+        return crate::steward::spec_pack::SpecPackCacheFreshness::Missing;
+    };
+    let workspace_id = context_pack_l2_workspace_id(&connection, workspace_path);
+    let Ok(Some(cache)) = context_pack_l2_cache(workspace_path, &workspace_id) else {
+        return crate::steward::spec_pack::SpecPackCacheFreshness::Missing;
+    };
+    let options = entry
+        .request
+        .to_speculative_context_pack_options(workspace_path.to_path_buf());
+    let current_db_gen = context_pack_l2_database_generation(&connection, Some(&workspace_id)).ok();
+    let current_index_gen = context_pack_l2_index_generation(&options).ok();
+    let current_graph_gen = context_pack_l2_graph_generation(&connection).ok();
+    let current_pers_gen = context_pack_l2_personalization_generation(&connection).ok();
+    let generations_match = current_db_gen == Some(entry.request.last_database_generation)
+        && current_index_gen == Some(entry.request.last_index_generation)
+        && current_graph_gen == Some(entry.request.last_graph_generation)
+        && current_pers_gen == Some(entry.request.last_personalization_generation);
+    if !generations_match {
+        return crate::steward::spec_pack::SpecPackCacheFreshness::Stale;
+    }
+    if let Some(ref key) = entry.request.last_l2_key
+        && matches!(cache.peek(key), Ok(PackL2CacheLookup::Hit(_)))
+    {
+        return crate::steward::spec_pack::SpecPackCacheFreshness::Fresh;
+    }
+    crate::steward::spec_pack::SpecPackCacheFreshness::Missing
+}
+
+pub(crate) fn run_speculative_context_pack(
+    workspace_path: &Path,
+    request: &crate::steward::spec_pack::SpecPackReplayRequest,
+    cancellation_flag: Option<&AtomicBool>,
+    deadline: Option<Duration>,
+) -> Result<SpeculativePackRunOutcome, ContextPackError> {
+    let options = request.to_speculative_context_pack_options(workspace_path.to_path_buf());
+    let command = request.static_command();
+    let mut determinism = Deterministic::from_seed(0);
+    let run =
+        crate::core::run_cli_with_cx(deadline.unwrap_or(PACK_COMMAND_TIMEOUT), |cx| async move {
+            run_context_pack_with_performance_inner(
+                &options,
+                command,
+                &mut determinism,
+                PackRecordPersistence::SpeculativeL2Only,
+                ContextPackControl::new(&cx, deadline, cancellation_flag),
+                None,
+                None,
+            )
+            .await
+        })
+        .map_err(|error| {
+            ContextPackError::Pack(format!("Failed to start speculative pack runtime: {error}"))
+        })??;
+
+    let tokens_used = u64::from(run.response.data.pack.used_tokens);
+    let pack_hash = run.response.data.pack.hash.clone();
+    if let Some(receipt) = run.l2_store_receipt {
+        Ok(SpeculativePackRunOutcome {
+            pack_hash,
+            tokens_used,
+            l2_cache_hit: receipt.was_cache_hit,
+            stored_l2_key: Some(receipt.key),
+            database_generation: receipt.database_generation,
+            index_generation: receipt.index_generation,
+            graph_generation: receipt.graph_generation,
+            personalization_generation: receipt.personalization_generation,
+        })
+    } else {
+        Ok(SpeculativePackRunOutcome {
+            pack_hash,
+            tokens_used,
+            l2_cache_hit: false,
+            stored_l2_key: None,
+            database_generation: request.last_database_generation,
+            index_generation: request.last_index_generation,
+            graph_generation: request.last_graph_generation,
+            personalization_generation: request.last_personalization_generation,
+        })
     }
 }
 

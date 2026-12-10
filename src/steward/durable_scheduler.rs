@@ -154,6 +154,9 @@ fn tick_options(
         Err(error) => tracing::warn!(target: "ee::steward", %error,
             "Background index queue inspection failed; retrying on the next tick"),
     }
+    if crate::core::context::spec_pack_ring_has_entries(workspace, Some(&database_path)) {
+        jobs.push(JobType::SpecPack);
+    }
     Ok(DaemonForegroundOptions {
         workspace: workspace_text.to_owned(),
         tick_limit: 1,

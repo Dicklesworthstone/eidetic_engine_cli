@@ -418,7 +418,10 @@ impl RetrievalMaturity {
 ///
 /// Maps to TwoTier budget configuration without exposing embedding model names.
 /// Model selection is owned by Frankensearch (ADR-0016).
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SpeedMode {
     /// Lexical only. No embedding computation. Fastest, lowest quality.
     Instant,

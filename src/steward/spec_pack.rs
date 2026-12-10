@@ -1,13 +1,33 @@
 //! Deterministic core for speculative context-pack pre-assembly.
 //!
-//! This module is intentionally integration-light: the CLI/steward wiring can
-//! call into these pure pieces once the L2 pack-cache producer path is clear.
+//! Foreground persisted `context`/`pack` runs record L2-eligible request shapes
+//! into a bounded durable ring alongside the workspace's L2 pack cache. On a
+//! steward `spec_pack` tick, the runner selects top-k stale/missing entries,
+//! enforces QoS admission gates, re-runs the recorded request through the
+//! foreground assembly path in side-effect-free L2-only mode, and emits
+//! hashed-only `ee.spec_pack.v1` telemetry events.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::core::context::{ContextPackOptions, ContextPackOutputOptions, ContextPagination};
+use crate::core::search::SearchSourceMode;
+use crate::models::{MemoryScope, QueryFilters, RedactionLevel};
+use crate::pack::ContextPackProfile;
+use crate::search::SpeedMode;
 
 pub const SPEC_PACK_SCHEMA_V1: &str = "ee.spec_pack.v1";
+pub const SPEC_PACK_RING_SCHEMA_V1: &str = "ee.spec_pack_ring.v1";
+pub const SPEC_PACK_RING_SUBDIR: &str = "spec_pack";
+pub const SPEC_PACK_RING_FILENAME: &str = "ring.json";
+const SPEC_PACK_RING_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+static SPEC_PACK_RING_WRITE_NONCE: AtomicU64 = AtomicU64::new(0);
 pub const DEFAULT_SPEC_PACK_TTL_SECONDS: u64 = 30;
 pub const DEFAULT_SPEC_PACK_CONCURRENCY: usize = 4;
 pub const DEFAULT_SPEC_PACK_RING_CAPACITY: usize = 64;
@@ -78,7 +98,7 @@ impl SpecPackConfig {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RecentQueryShape {
     pub workspace_id: String,
     pub query: String,
@@ -130,7 +150,7 @@ impl RecentQueryShape {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RecentQueryObservation {
     pub shape: RecentQueryShape,
     pub tokens_used: u64,
@@ -509,4 +529,374 @@ fn hash_field(hasher: &mut blake3::Hasher, label: &str, value: &str) {
     hasher.update(&value_len.to_be_bytes());
     hasher.update(value.as_bytes());
     hasher.update(&[0xff]);
+}
+
+/// Complete serializable snapshot of an L2-eligible foreground `context`/`pack`
+/// request, allowing a steward idle tick to re-run the exact same request
+/// through the foreground assembly path so the speculative L2 entry is
+/// byte-identical by construction.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecPackReplayRequest {
+    pub command: String,
+    pub no_global: bool,
+    pub query: String,
+    pub speed: SpeedMode,
+    pub source_mode: SearchSourceMode,
+    pub strict_source_mode: bool,
+    pub profile: Option<ContextPackProfile>,
+    pub max_tokens: Option<u32>,
+    pub candidate_pool: Option<u32>,
+    pub max_results: Option<u32>,
+    pub include_tombstoned: bool,
+    pub as_of: Option<DateTime<Utc>>,
+    pub include_expired: bool,
+    pub include_future: bool,
+    pub include_stale: bool,
+    pub relevance_floor: Option<f32>,
+    pub redaction_level: RedactionLevel,
+    pub memory_scope: MemoryScope,
+    pub strict_scope: bool,
+    pub ppr_weight: Option<f32>,
+    pub changed_symbols: Vec<String>,
+    pub pagination: Option<ContextPagination>,
+    pub coordination_stale_after_ms: u64,
+    pub output_options: ContextPackOutputOptions,
+    pub last_database_generation: u64,
+    pub last_index_generation: u64,
+    pub last_graph_generation: Option<u64>,
+    pub last_personalization_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_l2_key: Option<String>,
+}
+
+impl SpecPackReplayRequest {
+    #[must_use]
+    pub fn from_context_pack_options(
+        command: &str,
+        options: &ContextPackOptions,
+        last_database_generation: u64,
+        last_index_generation: u64,
+        last_graph_generation: Option<u64>,
+        last_personalization_generation: Option<u64>,
+        last_l2_key: Option<String>,
+    ) -> Self {
+        Self {
+            command: command.to_owned(),
+            no_global: options.no_global,
+            query: options.query.clone(),
+            speed: options.speed,
+            source_mode: options.source_mode,
+            strict_source_mode: options.strict_source_mode,
+            profile: options.profile,
+            max_tokens: options.max_tokens,
+            candidate_pool: options.candidate_pool,
+            max_results: options.max_results,
+            include_tombstoned: options.include_tombstoned,
+            as_of: options.as_of,
+            include_expired: options.include_expired,
+            include_future: options.include_future,
+            include_stale: options.include_stale,
+            relevance_floor: options.relevance_floor,
+            redaction_level: options.redaction_level,
+            memory_scope: options.memory_scope,
+            strict_scope: options.strict_scope,
+            ppr_weight: options.ppr_weight,
+            changed_symbols: options.changed_symbols.clone(),
+            pagination: options.pagination.clone(),
+            coordination_stale_after_ms: options.coordination_stale_after_ms,
+            output_options: options.output_options,
+            last_database_generation,
+            last_index_generation,
+            last_graph_generation,
+            last_personalization_generation,
+            last_l2_key,
+        }
+    }
+
+    /// Reconstruct side-effect-free `ContextPackOptions` for speculative L2
+    /// pre-assembly. `persist_pack` and `baseline_write` are always disabled so
+    /// speculative runs never mutate the source-of-truth database.
+    #[must_use]
+    pub fn to_speculative_context_pack_options(
+        &self,
+        workspace_path: PathBuf,
+    ) -> ContextPackOptions {
+        ContextPackOptions {
+            no_global: self.no_global,
+            task_paths: Vec::new(),
+            workspace_path,
+            database_path: None,
+            index_dir: None,
+            query: self.query.clone(),
+            bead_id: None,
+            speed: self.speed,
+            source_mode: self.source_mode,
+            strict_source_mode: self.strict_source_mode,
+            filters: QueryFilters::default(),
+            profile: self.profile,
+            max_tokens: self.max_tokens,
+            candidate_pool: self.candidate_pool,
+            max_results: self.max_results,
+            include_tombstoned: self.include_tombstoned,
+            as_of: self.as_of,
+            include_expired: self.include_expired,
+            include_future: self.include_future,
+            include_stale: self.include_stale,
+            relevance_floor: self.relevance_floor,
+            redaction_level: self.redaction_level,
+            memory_scope: self.memory_scope,
+            strict_scope: self.strict_scope,
+            ppr_weight: self.ppr_weight,
+            changed_symbols: self.changed_symbols.clone(),
+            changed_symbols_from_git: false,
+            pagination: self.pagination.clone(),
+            coordination_snapshot_path: None,
+            coordination_stale_after_ms: self.coordination_stale_after_ms,
+            task_lens: None,
+            require_fresh_sentinels: false,
+            output_options: self.output_options,
+            persist_pack: false,
+            baseline_write: None,
+            no_lod: false,
+        }
+    }
+
+    #[must_use]
+    pub fn static_command(&self) -> &'static str {
+        match self.command.as_str() {
+            "pack" => "pack",
+            _ => "context",
+        }
+    }
+}
+
+/// One durable recent-query ring entry combining the compact selection shape
+/// with the full replayable L2 request.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableSpecPackEntry {
+    pub observation: RecentQueryObservation,
+    pub request: SpecPackReplayRequest,
+}
+
+/// On-disk bounded ring stored under `<l2_cache_workspace_root>/spec_pack/ring.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DurableSpecPackRing {
+    pub schema: String,
+    pub entries: Vec<DurableSpecPackEntry>,
+}
+
+impl DurableSpecPackRing {
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            schema: SPEC_PACK_RING_SCHEMA_V1.to_owned(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Canonical ring file location inside a workspace's L2 pack cache root.
+///
+/// Placed in a subdirectory (`spec_pack/ring.json`) rather than directly in the
+/// L2 cache root so `PackL2Cache`'s flat `*.json` eviction scan ignores it.
+#[must_use]
+pub fn spec_pack_ring_path_for_cache_root(cache_root: &Path) -> PathBuf {
+    cache_root
+        .join(SPEC_PACK_RING_SUBDIR)
+        .join(SPEC_PACK_RING_FILENAME)
+}
+
+/// Load the workspace's durable spec-pack ring safely without following symlinks.
+pub fn load_durable_spec_pack_ring(ring_path: &Path) -> Result<DurableSpecPackRing, String> {
+    if let Some(symlink) = crate::core::path_safety::first_existing_symlink_component(ring_path)
+        .map_err(|error| {
+            format!(
+                "Inspect spec-pack ring path '{}': {error}",
+                ring_path.display()
+            )
+        })?
+    {
+        return Err(format!(
+            "Refusing to read spec-pack ring '{}': path traverses symlink '{}'",
+            ring_path.display(),
+            symlink.display()
+        ));
+    }
+    let metadata = match fs::symlink_metadata(ring_path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(DurableSpecPackRing::empty());
+        }
+        Err(error) => {
+            return Err(format!(
+                "Inspect spec-pack ring '{}': {error}",
+                ring_path.display()
+            ));
+        }
+    };
+    if !metadata.file_type().is_file() {
+        return Err(format!(
+            "Refusing to read spec-pack ring '{}': not a regular file",
+            ring_path.display()
+        ));
+    }
+    if metadata.len() > SPEC_PACK_RING_MAX_FILE_BYTES {
+        return Err(format!(
+            "Refusing to read spec-pack ring '{}': size {} exceeds {} bytes",
+            ring_path.display(),
+            metadata.len(),
+            SPEC_PACK_RING_MAX_FILE_BYTES
+        ));
+    }
+    let bytes = fs::read(ring_path)
+        .map_err(|error| format!("Read spec-pack ring '{}': {error}", ring_path.display()))?;
+    let parsed: DurableSpecPackRing = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Parse spec-pack ring '{}': {error}", ring_path.display()))?;
+    if parsed.schema != SPEC_PACK_RING_SCHEMA_V1 {
+        return Err(format!(
+            "Unsupported spec-pack ring schema '{}' in '{}'",
+            parsed.schema,
+            ring_path.display()
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Record or update one entry in the workspace's durable spec-pack ring,
+/// applying `RecentQueryRing` deduplication and count/token eviction before
+/// atomically replacing `ring_path`.
+pub fn record_durable_spec_pack_entry(
+    ring_path: &Path,
+    entry: DurableSpecPackEntry,
+    config: &SpecPackConfig,
+) -> Result<(), String> {
+    if let Some(symlink) = crate::core::path_safety::first_existing_symlink_component(ring_path)
+        .map_err(|error| {
+            format!(
+                "Inspect spec-pack ring path '{}': {error}",
+                ring_path.display()
+            )
+        })?
+    {
+        return Err(format!(
+            "Refusing to write spec-pack ring '{}': path traverses symlink '{}'",
+            ring_path.display(),
+            symlink.display()
+        ));
+    }
+    let existing =
+        load_durable_spec_pack_ring(ring_path).unwrap_or_else(|_| DurableSpecPackRing::empty());
+    let mut ring =
+        RecentQueryRing::new(config.effective_ring_capacity(), config.ring_token_capacity);
+    let mut requests_by_hash = BTreeMap::new();
+    for item in existing.entries {
+        let hash = item.observation.shape.query_shape_hash();
+        requests_by_hash.insert(hash, item.request);
+        ring.record(item.observation);
+    }
+    let new_hash = entry.observation.shape.query_shape_hash();
+    requests_by_hash.insert(new_hash, entry.request);
+    ring.record(entry.observation);
+
+    // Keep entries oldest-to-newest on disk so re-loading into RecentQueryRing
+    // preserves exact LRU order.
+    let mut newest_first = ring.entries_newest_first();
+    newest_first.reverse();
+    let entries = newest_first
+        .into_iter()
+        .filter_map(|observation| {
+            let hash = observation.shape.query_shape_hash();
+            requests_by_hash
+                .get(&hash)
+                .cloned()
+                .map(|request| DurableSpecPackEntry {
+                    observation,
+                    request,
+                })
+        })
+        .collect::<Vec<_>>();
+
+    write_durable_spec_pack_ring(
+        ring_path,
+        &DurableSpecPackRing {
+            schema: SPEC_PACK_RING_SCHEMA_V1.to_owned(),
+            entries,
+        },
+    )
+}
+
+fn write_durable_spec_pack_ring(
+    ring_path: &Path,
+    ring: &DurableSpecPackRing,
+) -> Result<(), String> {
+    let parent = ring_path.parent().ok_or_else(|| {
+        format!(
+            "Spec-pack ring path '{}' has no parent directory",
+            ring_path.display()
+        )
+    })?;
+    if let Some(symlink) = crate::core::path_safety::first_existing_symlink_component(parent)
+        .map_err(|error| {
+            format!(
+                "Inspect spec-pack ring parent '{}': {error}",
+                parent.display()
+            )
+        })?
+    {
+        return Err(format!(
+            "Refusing to create spec-pack ring directory '{}': path traverses symlink '{}'",
+            parent.display(),
+            symlink.display()
+        ));
+    }
+    fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "Create spec-pack ring directory '{}': {error}",
+            parent.display()
+        )
+    })?;
+    let encoded =
+        serde_json::to_vec(ring).map_err(|error| format!("Serialize spec-pack ring: {error}"))?;
+    let nonce = SPEC_PACK_RING_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".ring.{}.{}.tmp", std::process::id(), nonce));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|error| {
+            format!(
+                "Create temporary spec-pack ring '{}': {error}",
+                temp_path.display()
+            )
+        })?;
+    if let Err(error) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "Write temporary spec-pack ring '{}': {error}",
+            temp_path.display()
+        ));
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp_path, ring_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "Commit spec-pack ring '{}' -> '{}': {error}",
+            temp_path.display(),
+            ring_path.display()
+        ));
+    }
+    Ok(())
 }

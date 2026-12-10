@@ -1,16 +1,30 @@
 #![allow(clippy::expect_used)]
 
-#[path = "../src/steward/spec_pack.rs"]
-mod spec_pack;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
 
-use serde_json::Value;
-use spec_pack::{
+use chrono::{TimeZone, Utc};
+use ee::core::context::{
+    ContextPackOptions, ContextPackOutputOptions, run_context_pack_with_performance,
+};
+use ee::core::index::{IndexRebuildOptions, rebuild_index_with_embedder};
+use ee::core::search::SearchSourceMode;
+use ee::core::workspace::stable_workspace_id;
+use ee::db::{CreateMemoryInput, CreateWorkspaceInput, DbConnection};
+use ee::models::{MemoryId, MemoryScope, QueryFilters, RedactionLevel};
+use ee::pack::ContextPackProfile;
+use ee::search::{HashEmbedder, SpeedMode};
+use ee::steward::spec_pack::{
     RecentQueryObservation, RecentQueryRing, RecentQueryShape,
     SPEC_PACK_CACHE_ADMISSION_DENIED_CODE, SPEC_PACK_QOS_BACK_PRESSURE_CODE,
     SPEC_PACK_RING_EMPTY_CODE, SPEC_PACK_SCHEMA_V1, SpecPackAbortReason, SpecPackAdmissionVerdict,
     SpecPackCacheFreshness, SpecPackCandidate, SpecPackConfig, SpecPackPhase, SpecPackQosSnapshot,
     SpecPackTelemetryEvent, admit_spec_pack_candidate, select_spec_pack_candidates,
 };
+use ee::steward::{JobType, ManualRunner, RunOutcome, RunnerOptions};
+use serde_json::Value;
+use tempfile::TempDir;
 
 type TestResult = Result<(), String>;
 
@@ -286,5 +300,369 @@ fn run_store_and_abort_telemetry_use_pinned_phase_enums() -> TestResult {
         )?;
         assert_eq!(value["abortReason"], expected);
     }
+    Ok(())
+}
+
+fn l2_eligible_pack_options(
+    workspace_path: &std::path::Path,
+    query: &str,
+    persist_pack: bool,
+) -> ContextPackOptions {
+    let as_of = Utc
+        .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+        .single()
+        .expect("fixed RFC3339 timestamp");
+    ContextPackOptions {
+        no_global: true,
+        task_paths: Vec::new(),
+        workspace_path: workspace_path.to_path_buf(),
+        database_path: None,
+        index_dir: None,
+        query: query.to_owned(),
+        bead_id: None,
+        speed: SpeedMode::Instant,
+        source_mode: SearchSourceMode::LexicalOnly,
+        strict_source_mode: false,
+        filters: QueryFilters::default(),
+        profile: Some(ContextPackProfile::Compact),
+        max_tokens: Some(1_200),
+        candidate_pool: None,
+        max_results: None,
+        include_tombstoned: false,
+        as_of: Some(as_of),
+        include_expired: false,
+        include_future: false,
+        include_stale: false,
+        relevance_floor: None,
+        redaction_level: RedactionLevel::None,
+        memory_scope: MemoryScope::Workspace,
+        strict_scope: false,
+        ppr_weight: None,
+        changed_symbols: Vec::new(),
+        changed_symbols_from_git: false,
+        pagination: None,
+        coordination_snapshot_path: None,
+        coordination_stale_after_ms: 0,
+        task_lens: None,
+        require_fresh_sentinels: false,
+        output_options: ContextPackOutputOptions::default().with_cache_json_response(true),
+        persist_pack,
+        baseline_write: None,
+        no_lod: false,
+    }
+}
+
+fn insert_workspace_fact(workspace_path: &Path, seed: u128, content: &str) -> Result<(), String> {
+    let db_path = workspace_path.join(".ee").join("ee.db");
+    let workspace_id = stable_workspace_id(workspace_path);
+    let conn = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
+    let memory_id = MemoryId::from_uuid(uuid::Uuid::from_u128(seed)).to_string();
+    conn.insert_memory(
+        &memory_id,
+        &CreateMemoryInput {
+            workspace_id,
+            level: "semantic".to_owned(),
+            kind: "fact".to_owned(),
+            content: content.to_owned(),
+            workflow_id: None,
+            confidence: 0.9,
+            utility: 0.8,
+            importance: 0.8,
+            provenance_uri: None,
+            trust_class: "human_explicit".to_owned(),
+            trust_subclass: Some("test".to_owned()),
+            tags: vec!["auth".to_owned()],
+            valid_from: None,
+            valid_to: None,
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    conn.close().map_err(|error| error.to_string())?;
+    rebuild_index_with_embedder(
+        &IndexRebuildOptions {
+            workspace_path: workspace_path.to_path_buf(),
+            database_path: None,
+            index_dir: None,
+            dry_run: false,
+        },
+        Arc::new(HashEmbedder::default_256()),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn seed_workspace_with_memory(content: &str) -> Result<TempDir, String> {
+    let dir = TempDir::new().map_err(|error| error.to_string())?;
+    let workspace_path = dir
+        .path()
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let ee_dir = workspace_path.join(".ee");
+    fs::create_dir_all(&ee_dir).map_err(|error| error.to_string())?;
+    let db_path = ee_dir.join("ee.db");
+    let workspace_id = stable_workspace_id(&workspace_path);
+    {
+        let conn = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
+        conn.migrate().map_err(|error| error.to_string())?;
+        conn.insert_workspace(
+            &workspace_id,
+            &CreateWorkspaceInput {
+                path: workspace_path.to_string_lossy().into_owned(),
+                name: Some("spec-pack-e2e".to_owned()),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        conn.close().map_err(|error| error.to_string())?;
+    }
+    insert_workspace_fact(&workspace_path, 1, content)?;
+    Ok(dir)
+}
+
+fn pack_and_audit_counts(db_path: &Path) -> Result<(usize, usize), String> {
+    let conn = DbConnection::open_file_read_only(db_path).map_err(|error| error.to_string())?;
+    let packs = conn
+        .list_pack_records_after(0, 1_000)
+        .map_err(|error| error.to_string())?
+        .len();
+    let audits = conn
+        .list_audit_entries(None, Some(1_000))
+        .map_err(|error| error.to_string())?
+        .len();
+    Ok((packs, audits))
+}
+
+#[test]
+fn steward_spec_pack_empty_ring_emits_ring_empty_code() -> TestResult {
+    let dir = seed_workspace_with_memory("auth token rotation window is 24 hours")?;
+    let workspace_path = dir
+        .path()
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let mut runner = ManualRunner::new(RunnerOptions::new().with_workspace_path(&workspace_path));
+    let result = runner.run_job_type(JobType::SpecPack, None);
+    assert_eq!(result.outcome, RunOutcome::Skipped);
+    assert_eq!(result.items_processed, Some(0));
+    let details = result
+        .details
+        .ok_or_else(|| "spec_pack should emit structured details".to_owned())?;
+    assert_eq!(details["status"], "ring_empty");
+    assert_eq!(details["degradedCodes"][0], SPEC_PACK_RING_EMPTY_CODE);
+    Ok(())
+}
+
+#[test]
+fn steward_spec_pack_tick_warms_stale_query_into_byte_identical_l2_hit() -> TestResult {
+    let dir = seed_workspace_with_memory("auth token rotation requires dual signing keys")?;
+    let workspace_path = dir
+        .path()
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let db_path = workspace_path.join(".ee").join("ee.db");
+
+    // 1. Foreground persisted pack records the query into the durable spec-pack ring.
+    let initial_opts = l2_eligible_pack_options(&workspace_path, "auth token rotation", true);
+    let initial = run_context_pack_with_performance(&initial_opts, "pack")
+        .map_err(|error| error.to_string())?;
+    assert!(initial.response.data.pack.hash.is_some());
+
+    // 2. A write advances the database generation, making the previous L2 entry stale.
+    //    With the steward off, nothing is pre-assembled yet (read-only lookup misses).
+    insert_workspace_fact(
+        &workspace_path,
+        2,
+        "auth token revocation propagates within 5 seconds across edge nodes",
+    )?;
+
+    let read_only_opts = l2_eligible_pack_options(&workspace_path, "auth token rotation", false);
+    let before_steward = run_context_pack_with_performance(&read_only_opts, "pack")
+        .map_err(|error| error.to_string())?;
+    assert_ne!(
+        before_steward.performance["data"]["cache"]["status"], "hit",
+        "without a steward tick nothing is pre-assembled into L2"
+    );
+
+    // 3. Dry-run tick writes nothing to L2.
+    let mut dry_runner = ManualRunner::new(
+        RunnerOptions::new()
+            .with_workspace_path(&workspace_path)
+            .with_dry_run(true),
+    );
+    let dry_result = dry_runner.run_job_type(JobType::SpecPack, None);
+    assert_eq!(dry_result.outcome, RunOutcome::Success);
+    assert_eq!(dry_result.items_processed, Some(0));
+    let after_dry = run_context_pack_with_performance(&read_only_opts, "pack")
+        .map_err(|error| error.to_string())?;
+    assert_ne!(
+        after_dry.performance["data"]["cache"]["status"], "hit",
+        "dry-run spec_pack must not write to L2"
+    );
+
+    // 4. Snapshot DB pack_records & audit_log counts, then execute one real steward tick.
+    let (pack_rows_before, audit_rows_before) = pack_and_audit_counts(&db_path)?;
+
+    let mut runner = ManualRunner::new(RunnerOptions::new().with_workspace_path(&workspace_path));
+    let tick_result = runner.run_job_type(JobType::SpecPack, None);
+    assert_eq!(tick_result.outcome, RunOutcome::Success);
+    assert_eq!(tick_result.items_processed, Some(1));
+
+    // Source-of-truth DB must remain untouched by speculative pre-assembly.
+    assert_eq!(
+        pack_and_audit_counts(&db_path)?,
+        (pack_rows_before, audit_rows_before)
+    );
+
+    // Telemetry events must conform to ee.spec_pack.v1 and never leak raw query text.
+    let details = tick_result
+        .details
+        .ok_or_else(|| "spec_pack tick should emit details".to_owned())?;
+    let encoded_details = serde_json::to_string(&details).map_err(|error| error.to_string())?;
+    assert!(
+        !encoded_details.contains("auth token rotation"),
+        "spec_pack telemetry must never leak raw query text"
+    );
+    let events = details["telemetryEvents"]
+        .as_array()
+        .ok_or_else(|| "telemetryEvents must be an array".to_owned())?;
+    let phases: Vec<&str> = events
+        .iter()
+        .filter_map(|event| event["phase"].as_str())
+        .collect();
+    assert_eq!(phases, vec!["prepare", "run", "store"]);
+    assert!(events.iter().all(|event| {
+        event["schema"] == SPEC_PACK_SCHEMA_V1
+            && event["sideEffectFree"] == true
+            && event["surfacePackId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("pack_"))
+    }));
+
+    // 5. Identical later read-only request hits the L2 entry warmed by the steward tick
+    //    and produces the exact same pack hash and finalized text as an uncached run.
+    let warmed_hit = run_context_pack_with_performance(&read_only_opts, "pack")
+        .map_err(|error| error.to_string())?;
+    assert_eq!(
+        warmed_hit.performance["data"]["cache"]["status"], "hit",
+        "steward idle tick must turn recorded stale query into an L2 hit"
+    );
+    assert_eq!(
+        warmed_hit.response.data.pack.hash, before_steward.response.data.pack.hash,
+        "speculatively warmed L2 hit must match uncached pack hash"
+    );
+    let mut warmed_json: Value = serde_json::from_str(&ee::output::render_context_response_json(
+        &warmed_hit.response,
+    ))
+    .map_err(|error| error.to_string())?;
+    let mut uncached_json: Value = serde_json::from_str(&ee::output::render_context_response_json(
+        &before_steward.response,
+    ))
+    .map_err(|error| error.to_string())?;
+    // Wall-clock delivery timing in `pack.slo` legitimately differs between the
+    // speculative assembly run and the uncached foreground run; every other byte
+    // of `data.pack` (text, hash, snapshotIdentity, items, skipped, meta,
+    // quality, selectionAudit, budget, provenanceFooter) must match identically.
+    for payload in [&mut warmed_json, &mut uncached_json] {
+        if let Some(slo) = payload
+            .pointer_mut("/data/pack/slo")
+            .and_then(Value::as_object_mut)
+        {
+            slo.remove("elapsedStatus");
+            slo.remove("status");
+            if let Some(actuals) = slo.get_mut("actuals").and_then(Value::as_object_mut) {
+                actuals.remove("elapsedMs");
+            }
+        }
+    }
+    assert_eq!(
+        warmed_json["data"]["pack"], uncached_json["data"]["pack"],
+        "speculatively warmed L2 hit pack payload must match uncached run byte-for-byte"
+    );
+    assert_eq!(
+        warmed_json["data"]["request"], uncached_json["data"]["request"],
+        "speculatively warmed L2 hit request payload must match uncached run"
+    );
+    assert_eq!(
+        warmed_json["data"]["scopeStats"], uncached_json["data"]["scopeStats"],
+        "speculatively warmed L2 hit scopeStats must match uncached run"
+    );
+
+    // 6. A second steward tick with no intervening write sees Fresh and skips re-assembly.
+    let second_tick = runner.run_job_type(JobType::SpecPack, None);
+    assert_eq!(second_tick.outcome, RunOutcome::Success);
+    assert_eq!(second_tick.items_processed, Some(0));
+    Ok(())
+}
+
+#[test]
+fn steward_spec_pack_back_pressure_and_concurrency_cap_emit_codes_and_skip_l2() -> TestResult {
+    let dir = seed_workspace_with_memory("auth session signing rotates every 12 hours")?;
+    let workspace_path = dir
+        .path()
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    let initial_opts = l2_eligible_pack_options(&workspace_path, "auth session signing", true);
+    run_context_pack_with_performance(&initial_opts, "pack").map_err(|error| error.to_string())?;
+
+    insert_workspace_fact(
+        &workspace_path,
+        3,
+        "auth session signing fallback validates previous key id",
+    )?;
+
+    // Foreground pressure -> qos_back_pressure, nothing written to L2.
+    let mut pressure_runner = ManualRunner::new(
+        RunnerOptions::new()
+            .with_workspace_path(&workspace_path)
+            .with_spec_pack_qos_override(SpecPackQosSnapshot {
+                foreground_request_id_active: true,
+                ..SpecPackQosSnapshot::idle()
+            }),
+    );
+    let pressure_result = pressure_runner.run_job_type(JobType::SpecPack, None);
+    assert_eq!(pressure_result.outcome, RunOutcome::Skipped);
+    assert_eq!(pressure_result.items_processed, Some(0));
+    let pressure_details = pressure_result
+        .details
+        .ok_or_else(|| "back-pressure tick must emit details".to_owned())?;
+    assert_eq!(
+        pressure_details["admissionVerdict"], "denied_foreground_request_id_active",
+        "unexpected pressure_details: {pressure_details}"
+    );
+    assert_eq!(
+        pressure_details["degradedCodes"][0],
+        SPEC_PACK_QOS_BACK_PRESSURE_CODE
+    );
+
+    // Concurrency cap -> cache_admission_denied, nothing written to L2.
+    let mut cap_runner = ManualRunner::new(
+        RunnerOptions::new()
+            .with_workspace_path(&workspace_path)
+            .with_spec_pack_qos_override(SpecPackQosSnapshot {
+                active_speculations_for_workspace: 4,
+                ..SpecPackQosSnapshot::idle()
+            }),
+    );
+    let cap_result = cap_runner.run_job_type(JobType::SpecPack, None);
+    assert_eq!(cap_result.outcome, RunOutcome::Skipped);
+    assert_eq!(cap_result.items_processed, Some(0));
+    let cap_details = cap_result
+        .details
+        .ok_or_else(|| "concurrency-cap tick must emit details".to_owned())?;
+    assert_eq!(
+        cap_details["admissionVerdict"],
+        "denied_per_workspace_concurrency_cap"
+    );
+    assert_eq!(
+        cap_details["degradedCodes"][0],
+        SPEC_PACK_CACHE_ADMISSION_DENIED_CODE
+    );
+
+    // Verify L2 remained unwarmed after both denied ticks.
+    let read_only_opts = l2_eligible_pack_options(&workspace_path, "auth session signing", false);
+    let after_denied = run_context_pack_with_performance(&read_only_opts, "pack")
+        .map_err(|error| error.to_string())?;
+    assert_ne!(
+        after_denied.performance["data"]["cache"]["status"], "hit",
+        "denied spec_pack ticks must not write anything to L2"
+    );
     Ok(())
 }

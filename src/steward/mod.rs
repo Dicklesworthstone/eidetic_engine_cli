@@ -59,6 +59,7 @@ use consolidate::{
     CONSOLIDATION_SIEVE_ALGORITHM, ConsolidationCandidatePlan, ConsolidationCandidateSelection,
     plan_consolidation_candidates,
 };
+pub mod spec_pack;
 
 pub const SUBSYSTEM: &str = "steward";
 
@@ -98,6 +99,60 @@ pub(crate) const INDEX_COALESCE_REPAIR_COMMAND: &str =
     "ee job run index_coalesce --workspace . --json";
 
 static MAINTENANCE_JOB_PROCESS_GATES: OnceLock<Mutex<BTreeSet<PathBuf>>> = OnceLock::new();
+static ACTIVE_SPEC_PACK_WORKERS: OnceLock<Mutex<BTreeMap<String, usize>>> = OnceLock::new();
+
+fn active_spec_pack_workers() -> &'static Mutex<BTreeMap<String, usize>> {
+    ACTIVE_SPEC_PACK_WORKERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+struct SpecPackConcurrencyGuard {
+    workspace_id: String,
+}
+
+impl SpecPackConcurrencyGuard {
+    fn acquire(workspace_id: &str) -> Self {
+        let mut counts = active_spec_pack_workers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *counts.entry(workspace_id.to_owned()).or_insert(0) += 1;
+        Self {
+            workspace_id: workspace_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for SpecPackConcurrencyGuard {
+    fn drop(&mut self) {
+        let mut counts = active_spec_pack_workers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = counts.get_mut(&self.workspace_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.workspace_id);
+            }
+        }
+    }
+}
+
+fn live_spec_pack_qos_snapshot(
+    workspace_path: &Path,
+    workspace_id: &str,
+) -> spec_pack::SpecPackQosSnapshot {
+    let active_speculations_for_workspace = active_spec_pack_workers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(workspace_id)
+        .copied()
+        .unwrap_or(0);
+    let foreground_active = crate::core::context::foreground_context_pack_active(workspace_path);
+    spec_pack::SpecPackQosSnapshot {
+        foreground_request_id_active: foreground_active,
+        read_pool_foreground_pin_held: false,
+        qos_foreground_active: foreground_active,
+        active_speculations_for_workspace,
+    }
+}
 
 fn normalized_job_type_token(input: &str) -> String {
     let trimmed = input.trim();
@@ -540,6 +595,9 @@ pub enum JobType {
     RetrievalAffinityRefresh,
     /// Apply team-confed membership fanout and body-cache repair (T6.1).
     TeamSteward,
+    /// Speculatively pre-assemble hot stale context packs into the L2 cache
+    /// under QoS admission gates (bd-ynwt9).
+    SpecPack,
     /// Custom job type for extensions.
     Custom,
 }
@@ -571,6 +629,7 @@ impl JobType {
             Self::FreshnessSweep => "freshness_sweep",
             Self::RetrievalAffinityRefresh => "retrieval_affinity_refresh",
             Self::TeamSteward => "team_steward",
+            Self::SpecPack => "spec_pack",
             Self::Custom => "custom",
         }
     }
@@ -601,6 +660,7 @@ impl JobType {
             Self::PrimerRefresh,
             Self::RetrievalAffinityRefresh,
             Self::TeamSteward,
+            Self::SpecPack,
             Self::Custom,
         ]
     }
@@ -644,6 +704,9 @@ impl JobType {
             }
             Self::TeamSteward => {
                 "Apply membership fanout and body-cache repair; record whether mesh sync is due"
+            }
+            Self::SpecPack => {
+                "Speculatively pre-assemble hot stale context packs into the L2 cache"
             }
             Self::Custom => "Custom job type",
         }
@@ -699,6 +762,7 @@ impl FromStr for JobType {
             "freshness_sweep" => Ok(Self::FreshnessSweep),
             "retrieval_affinity_refresh" => Ok(Self::RetrievalAffinityRefresh),
             "team_steward" => Ok(Self::TeamSteward),
+            "spec_pack" => Ok(Self::SpecPack),
             "custom" => Ok(Self::Custom),
             _ => Err(ParseJobTypeError {
                 input: s.to_owned(),
@@ -1972,6 +2036,10 @@ pub fn default_budgets_for_job_type(job_type: JobType) -> Vec<ResourceBudget> {
             ResourceBudget::time_limit_ms(15_000),
             ResourceBudget::item_limit(1),
         ],
+        JobType::SpecPack => vec![
+            ResourceBudget::time_limit_ms(15_000),
+            ResourceBudget::item_limit(4),
+        ],
         JobType::CachePruning => vec![
             ResourceBudget::time_limit_ms(60_000), // 1 minute
             ResourceBudget::item_limit(10_000),
@@ -3185,6 +3253,10 @@ pub struct RunnerOptions {
     pub cancellation_flag: Option<Arc<AtomicBool>>,
     /// Cooperative Asupersync cancellation source shared with foreground daemon work.
     pub cancellation_cx: Option<Cx>,
+    /// Optional runtime configuration override for speculative pack pre-assembly.
+    pub spec_pack_config: Option<spec_pack::SpecPackConfig>,
+    /// Optional QoS lane snapshot override for speculative pack admission checks.
+    pub spec_pack_qos_override: Option<spec_pack::SpecPackQosSnapshot>,
 }
 
 impl RunnerOptions {
@@ -3289,6 +3361,18 @@ impl RunnerOptions {
     #[must_use]
     pub fn with_verbose(mut self, verbose: bool) -> Self {
         self.verbose = verbose;
+        self
+    }
+
+    #[must_use]
+    pub fn with_spec_pack_config(mut self, config: spec_pack::SpecPackConfig) -> Self {
+        self.spec_pack_config = Some(config);
+        self
+    }
+
+    #[must_use]
+    pub fn with_spec_pack_qos_override(mut self, qos: spec_pack::SpecPackQosSnapshot) -> Self {
+        self.spec_pack_qos_override = Some(qos);
         self
     }
 }
@@ -3771,6 +3855,7 @@ impl ManualRunner {
             JobType::FreshnessSweep => self.execute_freshness_sweep(budget),
             JobType::RetrievalAffinityRefresh => self.execute_retrieval_affinity_refresh(budget),
             JobType::TeamSteward => self.execute_team_steward(budget),
+            JobType::SpecPack => self.execute_spec_pack(budget),
             JobType::Custom => self.execute_custom_job(),
         }
     }
@@ -6945,6 +7030,456 @@ impl ManualRunner {
                 "graphResultEvictions": graph_evictions,
                 "durableMutation": items_collected > 0,
                 "dryRun": self.options.dry_run,
+            })),
+        )
+    }
+
+    fn execute_spec_pack(
+        &self,
+        budget: &mut JobBudgetState,
+    ) -> (RunOutcome, Option<u64>, Option<String>, Option<JsonValue>) {
+        let started = Instant::now();
+        let workspace_path = self.normalized_workspace_path();
+        let Some(database_path) = self.resolve_database_path() else {
+            let message =
+                "Speculative pack pre-assembly requires a workspace or database path".to_owned();
+            return steward_job_failure(
+                "ee.steward.spec_pack.error.v1",
+                "spec_pack_database_unresolved",
+                message,
+                self.options.dry_run,
+                None,
+                "ee init --workspace .",
+            );
+        };
+        if !database_path.exists() {
+            return (
+                RunOutcome::Skipped,
+                Some(0),
+                Some(format!(
+                    "Workspace database does not exist: {}",
+                    database_path.display()
+                )),
+                Some(json!({
+                    "schema": "ee.steward.spec_pack.v1",
+                    "jobType": JobType::SpecPack.as_str(),
+                    "status": "skipped_missing_store",
+                    "assembledCount": 0,
+                    "degradedCodes": [spec_pack::SPEC_PACK_RING_EMPTY_CODE],
+                    "telemetryEvents": [],
+                    "sideEffectFree": true,
+                    "durableMutation": false,
+                })),
+            );
+        }
+
+        let (workspace_id, ring_path) = match crate::core::context::spec_pack_ring_path(
+            &workspace_path,
+            Some(&database_path),
+        ) {
+            Ok(Some(resolved)) => resolved,
+            Ok(None) => {
+                return (
+                    RunOutcome::Skipped,
+                    Some(0),
+                    Some("L2 pack cache is disabled; speculative pre-assembly skipped".to_owned()),
+                    Some(json!({
+                        "schema": "ee.steward.spec_pack.v1",
+                        "jobType": JobType::SpecPack.as_str(),
+                        "status": "skipped_l2_disabled",
+                        "assembledCount": 0,
+                        "degradedCodes": [],
+                        "telemetryEvents": [],
+                        "sideEffectFree": true,
+                        "durableMutation": false,
+                    })),
+                );
+            }
+            Err(error) => {
+                return steward_job_failure(
+                    "ee.steward.spec_pack.error.v1",
+                    "spec_pack_ring_unresolved",
+                    error,
+                    self.options.dry_run,
+                    Some(&database_path),
+                    "ee doctor --json",
+                );
+            }
+        };
+
+        let durable_ring = match spec_pack::load_durable_spec_pack_ring(&ring_path) {
+            Ok(ring) => ring,
+            Err(error) => {
+                return steward_job_failure(
+                    "ee.steward.spec_pack.error.v1",
+                    "spec_pack_ring_read_failed",
+                    error,
+                    self.options.dry_run,
+                    Some(&database_path),
+                    "ee doctor --json",
+                );
+            }
+        };
+
+        let config = self.options.spec_pack_config.clone().unwrap_or_default();
+        if durable_ring.is_empty() {
+            return (
+                RunOutcome::Skipped,
+                Some(0),
+                Some("No recorded recent pack queries to pre-assemble".to_owned()),
+                Some(json!({
+                    "schema": "ee.steward.spec_pack.v1",
+                    "jobType": JobType::SpecPack.as_str(),
+                    "status": "ring_empty",
+                    "ringEntries": 0,
+                    "assembledCount": 0,
+                    "degradedCodes": [spec_pack::SPEC_PACK_RING_EMPTY_CODE],
+                    "telemetryEvents": [],
+                    "sideEffectFree": true,
+                    "durableMutation": false,
+                })),
+            );
+        }
+
+        let mut ring = spec_pack::RecentQueryRing::new(
+            config.effective_ring_capacity(),
+            config.ring_token_capacity,
+        );
+        let mut entries_by_hash = BTreeMap::new();
+        for entry in durable_ring.entries {
+            let hash = entry.observation.shape.query_shape_hash();
+            ring.record(entry.observation.clone());
+            entries_by_hash.insert(hash, entry);
+        }
+        let ring_entries = ring.len();
+
+        let mut candidates = Vec::with_capacity(ring_entries);
+        let mut fresh_skipped_count = 0u64;
+        for observation in ring.entries_newest_first() {
+            let hash = observation.shape.query_shape_hash();
+            let Some(entry) = entries_by_hash.get(&hash) else {
+                continue;
+            };
+            let freshness = crate::core::context::probe_spec_pack_entry_freshness(
+                &workspace_path,
+                Some(&database_path),
+                entry,
+            );
+            if freshness == spec_pack::SpecPackCacheFreshness::Fresh {
+                fresh_skipped_count = fresh_skipped_count.saturating_add(1);
+            }
+            candidates.push(spec_pack::SpecPackCandidate::new(observation, freshness));
+        }
+
+        let effective_top_k = self
+            .options
+            .item_limit
+            .and_then(|limit| usize::try_from(limit).ok())
+            .map_or_else(
+                || config.effective_top_k(),
+                |limit| limit.min(config.effective_top_k()).max(1),
+            );
+        let selected = spec_pack::select_spec_pack_candidates(candidates, effective_top_k);
+        if selected.is_empty() {
+            return (
+                RunOutcome::Success,
+                Some(0),
+                None,
+                Some(json!({
+                    "schema": "ee.steward.spec_pack.v1",
+                    "jobType": JobType::SpecPack.as_str(),
+                    "status": "all_fresh",
+                    "ringEntries": ring_entries,
+                    "freshSkippedCount": fresh_skipped_count,
+                    "selectedCount": 0,
+                    "assembledCount": 0,
+                    "degradedCodes": [],
+                    "telemetryEvents": [],
+                    "sideEffectFree": true,
+                    "durableMutation": false,
+                })),
+            );
+        }
+
+        let current_qos = || {
+            self.options
+                .spec_pack_qos_override
+                .unwrap_or_else(|| live_spec_pack_qos_snapshot(&workspace_path, &workspace_id))
+        };
+        let admission_qos = current_qos();
+        let admission_verdict = spec_pack::admit_spec_pack_candidate(&config, admission_qos);
+        let mut telemetry_events = Vec::new();
+        let mut degraded_codes: BTreeSet<&'static str> = BTreeSet::new();
+        let ts_now = || {
+            self.options
+                .as_of
+                .clone()
+                .unwrap_or_else(|| Utc::now().to_rfc3339())
+        };
+
+        if admission_verdict != spec_pack::SpecPackAdmissionVerdict::Admitted {
+            if let Some(first_selected) = selected.first()
+                && let Some(entry) = entries_by_hash.get(&first_selected.query_shape_hash)
+            {
+                let event = spec_pack::SpecPackTelemetryEvent::admission(
+                    ts_now(),
+                    &entry.observation.shape,
+                    admission_qos,
+                    admission_verdict,
+                );
+                degraded_codes.extend(event.degraded_codes.iter().copied());
+                telemetry_events.push(event);
+            } else if let Some(code) = admission_verdict.degraded_code() {
+                degraded_codes.insert(code);
+            }
+            return (
+                RunOutcome::Skipped,
+                Some(0),
+                Some(format!(
+                    "Speculative pack admission denied ({:?})",
+                    admission_verdict
+                )),
+                Some(json!({
+                    "schema": "ee.steward.spec_pack.v1",
+                    "jobType": JobType::SpecPack.as_str(),
+                    "status": "admission_denied",
+                    "admissionVerdict": admission_verdict,
+                    "ringEntries": ring_entries,
+                    "freshSkippedCount": fresh_skipped_count,
+                    "selectedCount": selected.len(),
+                    "assembledCount": 0,
+                    "degradedCodes": degraded_codes.into_iter().collect::<Vec<_>>(),
+                    "telemetryEvents": telemetry_events,
+                    "sideEffectFree": true,
+                    "durableMutation": false,
+                })),
+            );
+        }
+
+        if self.options.dry_run {
+            for candidate in &selected {
+                if let Some(entry) = entries_by_hash.get(&candidate.query_shape_hash) {
+                    telemetry_events.push(spec_pack::SpecPackTelemetryEvent::admission(
+                        ts_now(),
+                        &entry.observation.shape,
+                        admission_qos,
+                        admission_verdict,
+                    ));
+                }
+            }
+            return (
+                RunOutcome::Success,
+                Some(0),
+                None,
+                Some(json!({
+                    "schema": "ee.steward.spec_pack.v1",
+                    "jobType": JobType::SpecPack.as_str(),
+                    "status": "dry_run",
+                    "admissionVerdict": admission_verdict,
+                    "ringEntries": ring_entries,
+                    "freshSkippedCount": fresh_skipped_count,
+                    "selectedCount": selected.len(),
+                    "assembledCount": 0,
+                    "dryRun": true,
+                    "degradedCodes": [],
+                    "telemetryEvents": telemetry_events,
+                    "sideEffectFree": true,
+                    "durableMutation": false,
+                })),
+            );
+        }
+
+        let mut assembled_count = 0u64;
+        let mut aborted_count = 0u64;
+        let ttl_seconds = config.effective_ttl_seconds();
+        let remaining_deadline = self.options.time_limit_ms.map(Duration::from_millis);
+
+        for candidate in &selected {
+            let Some(entry) = entries_by_hash.get(&candidate.query_shape_hash).cloned() else {
+                continue;
+            };
+            let shape = &entry.observation.shape;
+            let live_qos = current_qos();
+
+            if self.cancellation_requested() || budget.should_cancel() {
+                aborted_count = aborted_count.saturating_add(1);
+                telemetry_events.push(
+                    spec_pack::SpecPackTelemetryEvent::for_phase(
+                        ts_now(),
+                        spec_pack::SpecPackPhase::Abort,
+                        shape,
+                        live_qos,
+                        admission_verdict,
+                    )
+                    .with_abort_reason(spec_pack::SpecPackAbortReason::Shutdown),
+                );
+                break;
+            }
+
+            let live_verdict = spec_pack::admit_spec_pack_candidate(&config, live_qos);
+            if live_verdict != spec_pack::SpecPackAdmissionVerdict::Admitted {
+                aborted_count = aborted_count.saturating_add(1);
+                let abort_event = spec_pack::SpecPackTelemetryEvent::for_phase(
+                    ts_now(),
+                    spec_pack::SpecPackPhase::Abort,
+                    shape,
+                    live_qos,
+                    live_verdict,
+                )
+                .with_abort_reason(spec_pack::SpecPackAbortReason::ForegroundRequestArrived);
+                degraded_codes.extend(abort_event.degraded_codes.iter().copied());
+                telemetry_events.push(abort_event);
+                break;
+            }
+
+            let prep_pack_id = format!(
+                "pack_prep_{}",
+                candidate
+                    .query_shape_hash
+                    .strip_prefix("blake3:")
+                    .unwrap_or(&candidate.query_shape_hash)
+                    .chars()
+                    .take(32)
+                    .collect::<String>()
+            );
+            telemetry_events.push(
+                spec_pack::SpecPackTelemetryEvent::for_phase(
+                    ts_now(),
+                    spec_pack::SpecPackPhase::Prepare,
+                    shape,
+                    live_qos,
+                    admission_verdict,
+                )
+                .with_surface_pack_id(prep_pack_id.clone())
+                .with_ttl_seconds(ttl_seconds),
+            );
+
+            let candidate_started = Instant::now();
+            let _concurrency_guard = SpecPackConcurrencyGuard::acquire(&workspace_id);
+            let run_result = crate::core::context::run_speculative_context_pack(
+                &workspace_path,
+                &entry.request,
+                self.options.cancellation_flag.as_deref(),
+                remaining_deadline,
+            );
+            drop(_concurrency_guard);
+            let candidate_elapsed_ms = millis_to_u64(candidate_started.elapsed());
+            budget.record(ResourceType::TimeMs, candidate_elapsed_ms);
+
+            match run_result {
+                Ok(outcome) => {
+                    let surface_pack_id = outcome
+                        .pack_hash
+                        .as_deref()
+                        .map(|hash| {
+                            format!(
+                                "pack_spec_{}",
+                                hash.strip_prefix("blake3:")
+                                    .unwrap_or(hash)
+                                    .chars()
+                                    .take(64)
+                                    .collect::<String>()
+                            )
+                        })
+                        .unwrap_or(prep_pack_id);
+                    telemetry_events.push(
+                        spec_pack::SpecPackTelemetryEvent::for_phase(
+                            ts_now(),
+                            spec_pack::SpecPackPhase::Run,
+                            shape,
+                            live_qos,
+                            admission_verdict,
+                        )
+                        .with_surface_pack_id(surface_pack_id.clone())
+                        .with_ttl_seconds(ttl_seconds)
+                        .with_tokens_used(outcome.tokens_used)
+                        .with_elapsed_ms(candidate_elapsed_ms),
+                    );
+                    if let Some(ref stored_key) = outcome.stored_l2_key {
+                        if !outcome.l2_cache_hit {
+                            assembled_count = assembled_count.saturating_add(1);
+                            budget.record(ResourceType::Items, 1);
+                            telemetry_events.push(
+                                spec_pack::SpecPackTelemetryEvent::for_phase(
+                                    ts_now(),
+                                    spec_pack::SpecPackPhase::Store,
+                                    shape,
+                                    live_qos,
+                                    admission_verdict,
+                                )
+                                .with_surface_pack_id(surface_pack_id)
+                                .with_ttl_seconds(ttl_seconds)
+                                .with_tokens_used(outcome.tokens_used)
+                                .with_elapsed_ms(candidate_elapsed_ms),
+                            );
+                        }
+                        let mut refreshed = entry;
+                        refreshed.request.last_database_generation = outcome.database_generation;
+                        refreshed.request.last_index_generation = outcome.index_generation;
+                        refreshed.request.last_graph_generation = outcome.graph_generation;
+                        refreshed.request.last_personalization_generation =
+                            outcome.personalization_generation;
+                        refreshed.request.last_l2_key = Some(stored_key.clone());
+                        let _ = spec_pack::record_durable_spec_pack_entry(
+                            &ring_path, refreshed, &config,
+                        );
+                    }
+                }
+                Err(
+                    crate::core::context::ContextPackError::Cancelled(_)
+                    | crate::core::context::ContextPackError::DeadlineExceeded(_),
+                ) => {
+                    aborted_count = aborted_count.saturating_add(1);
+                    telemetry_events.push(
+                        spec_pack::SpecPackTelemetryEvent::for_phase(
+                            ts_now(),
+                            spec_pack::SpecPackPhase::Abort,
+                            shape,
+                            live_qos,
+                            admission_verdict,
+                        )
+                        .with_abort_reason(spec_pack::SpecPackAbortReason::Shutdown)
+                        .with_elapsed_ms(candidate_elapsed_ms),
+                    );
+                    break;
+                }
+                Err(error) => {
+                    aborted_count = aborted_count.saturating_add(1);
+                    tracing::debug!(
+                        target: "ee::steward",
+                        event = "spec_pack_candidate_failed",
+                        query_shape_hash = %candidate.query_shape_hash,
+                        error = %error,
+                    );
+                }
+            }
+        }
+
+        let total_elapsed_ms = millis_to_u64(started.elapsed());
+        let outcome = if self.cancellation_requested() && assembled_count == 0 {
+            RunOutcome::Cancelled
+        } else {
+            RunOutcome::Success
+        };
+        (
+            outcome,
+            Some(assembled_count),
+            None,
+            Some(json!({
+                "schema": "ee.steward.spec_pack.v1",
+                "jobType": JobType::SpecPack.as_str(),
+                "status": if assembled_count > 0 { "warmed" } else { "completed" },
+                "admissionVerdict": admission_verdict,
+                "ringEntries": ring_entries,
+                "freshSkippedCount": fresh_skipped_count,
+                "selectedCount": selected.len(),
+                "assembledCount": assembled_count,
+                "abortedCount": aborted_count,
+                "elapsedMs": total_elapsed_ms,
+                "degradedCodes": degraded_codes.into_iter().collect::<Vec<_>>(),
+                "telemetryEvents": telemetry_events,
+                "sideEffectFree": true,
+                "durableMutation": false,
             })),
         )
     }
@@ -11680,7 +12215,12 @@ mod tests {
             true,
             "all() includes FreshnessSweep",
         )?;
-        ensure(all.len(), 24, "all() lists every JobType variant")?;
+        ensure(
+            all.contains(&JobType::SpecPack),
+            true,
+            "all() includes SpecPack",
+        )?;
+        ensure(all.len(), 25, "all() lists every JobType variant")?;
         Ok(())
     }
 
