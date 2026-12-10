@@ -697,54 +697,34 @@ impl JournalRetentionReport {
     }
 }
 
+fn journal_retention_range_error(message: String) -> DomainError {
+    DomainError::Configuration {
+        message,
+        repair: Some(
+            "Run `ee config get journal.retention_days` to inspect the active value, then set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
+                .to_owned(),
+        ),
+    }
+}
+
 fn journal_retention_cutoff(
     as_of: DateTime<Utc>,
     retention_days: u64,
 ) -> Result<DateTime<Utc>, DomainError> {
-    let retention_seconds =
-        retention_days
-            .checked_mul(24 * 60 * 60)
-            .ok_or_else(|| DomainError::Configuration {
-                message: format!(
-                    "[journal].retention_days ({retention_days}) exceeds supported duration range."
-                ),
-                repair: Some(
-                    "Set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
-                        .to_owned(),
-                ),
-            })?;
-    let retention_seconds =
-        i64::try_from(retention_seconds).map_err(|_| DomainError::Configuration {
-            message: format!(
-                "[journal].retention_days ({retention_days}) exceeds supported duration range."
-            ),
-            repair: Some(
-                "Set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
-                    .to_owned(),
-            ),
-        })?;
-    let duration = ChronoDuration::try_seconds(retention_seconds).ok_or_else(|| {
-        DomainError::Configuration {
-            message: format!(
-                "[journal].retention_days ({retention_days}) exceeds supported duration range."
-            ),
-            repair: Some(
-                "Set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
-                    .to_owned(),
-            ),
-        }
-    })?;
-    as_of
-        .checked_sub_signed(duration)
-        .ok_or_else(|| DomainError::Configuration {
-            message: format!(
-                "[journal].retention_days ({retention_days}) cutoff is outside supported time range."
-            ),
-            repair: Some(
-                "Set [journal].retention_days (or EE_JOURNAL_RETENTION_DAYS) to a smaller non-negative day count."
-                    .to_owned(),
-            ),
-        })
+    let range_message =
+        || format!("[journal].retention_days ({retention_days}) exceeds supported duration range.");
+    let retention_seconds = retention_days
+        .checked_mul(24 * 60 * 60)
+        .ok_or_else(|| journal_retention_range_error(range_message()))?;
+    let retention_seconds = i64::try_from(retention_seconds)
+        .map_err(|_| journal_retention_range_error(range_message()))?;
+    let duration = ChronoDuration::try_seconds(retention_seconds)
+        .ok_or_else(|| journal_retention_range_error(range_message()))?;
+    as_of.checked_sub_signed(duration).ok_or_else(|| {
+        journal_retention_range_error(format!(
+            "[journal].retention_days ({retention_days}) cutoff is outside supported time range."
+        ))
+    })
 }
 
 /// Evaluate and optionally apply explicit `[journal].retention_days`
