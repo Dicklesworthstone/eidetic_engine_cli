@@ -3523,7 +3523,8 @@ pub struct SqliteMasterRowOrderCheckResult {
 pub fn analyze_sqlite_master_rows(
     rows: &[(i64, String, String, String, Option<String>)],
 ) -> SqliteMasterRowOrderCheckResult {
-    let mut table_rowids: HashMap<String, i64> = HashMap::new();
+    let mut table_rowids: std::collections::BTreeMap<String, i64> =
+        std::collections::BTreeMap::new();
     for (rowid, row_type, name, _tbl_name, _sql) in rows {
         if row_type.eq_ignore_ascii_case("table") {
             let key = name.to_ascii_lowercase();
