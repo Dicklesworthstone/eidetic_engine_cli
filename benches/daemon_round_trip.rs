@@ -1570,10 +1570,41 @@ fn measure_daemon_rss_bytes(pid: u32) -> Option<ProcessRssMeasurement> {
     }
 }
 
+/// Strip wall-clock recency timestamps from `metadata.qualityScoring` so cold
+/// and warm search responses separated by seconds (or crossing a minute tick)
+/// can still be compared byte-for-byte on every deterministic field (`docId`,
+/// ordering, scores, content, trust, provenance, and non-recency quality signals).
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn normalize_search_results_for_parity(results: &JsonValue) -> JsonValue {
+    let mut normalized = results.clone();
+    if let Some(items) = normalized.as_array_mut() {
+        for item in items {
+            if let Some(qs) = item
+                .pointer_mut("/metadata/qualityScoring")
+                .and_then(JsonValue::as_object_mut)
+            {
+                qs.remove("referenceTime");
+                qs.remove("recencyReferenceUnixMinute");
+                if let Some(components) =
+                    qs.get_mut("components").and_then(JsonValue::as_object_mut)
+                {
+                    components.remove("recency");
+                    components.remove("finalScore");
+                }
+                if let Some(inputs) = qs.get_mut("inputs").and_then(JsonValue::as_object_mut) {
+                    inputs.remove("ageDays");
+                }
+            }
+        }
+    }
+    normalized
+}
+
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 fn assert_result_parity(expected: &JsonValue, observation: &SearchObservation, path: &str) {
     assert_eq!(
-        &observation.results, expected,
+        normalize_search_results_for_parity(&observation.results),
+        *expected,
         "{path} search results drifted from the shared fixture baseline"
     );
 }
@@ -1630,11 +1661,12 @@ fn run_warm_search_measurement(enforce_budgets: bool) {
 
     let baseline_cold = run_search_process(&ee_binary, &fixture, None);
     let baseline_warm = run_search_process(&ee_binary, &fixture, Some(daemon.socket_path()));
+    let expected_results = normalize_search_results_for_parity(&baseline_cold.results);
     assert_eq!(
-        baseline_cold.results, baseline_warm.results,
+        expected_results,
+        normalize_search_results_for_parity(&baseline_warm.results),
         "cold and warm warmup results differ"
     );
-    let expected_results = baseline_cold.results;
     for _ in 1..SEARCH_WARMUP_SAMPLES {
         let cold = run_search_process(&ee_binary, &fixture, None);
         let warm = run_search_process(&ee_binary, &fixture, Some(daemon.socket_path()));
@@ -1678,7 +1710,8 @@ fn run_warm_search_measurement(enforce_budgets: bool) {
         let timing =
             run_daemon_deep_timing_probe(&ee_binary, &fixture, daemon.socket_path(), sequence);
         assert_eq!(
-            timing.results, expected_results,
+            normalize_search_results_for_parity(&timing.results),
+            expected_results,
             "public daemon timing probe results drifted from the shared fixture baseline"
         );
         daemon_total.push(timing.daemon_total_ms);
@@ -2284,7 +2317,8 @@ fn run_search_negative_twin_fallback(
         .cloned()
         .unwrap_or_else(|| panic!("search negative twin omitted data.results: {payload}"));
     assert_eq!(
-        &results, expected_results,
+        normalize_search_results_for_parity(&results),
+        *expected_results,
         "search negative twin fallback results drifted from canonical baseline"
     );
     json!({
