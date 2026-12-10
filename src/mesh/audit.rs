@@ -1065,7 +1065,7 @@ mod tests {
                 workspace_id: missing_ws_id.to_owned(),
                 peer_id: "peer_missing_audit".to_owned(),
                 origin_node_id: "node_missing_audit".to_owned(),
-                origin_workspace_id: "ws_origin".to_owned(),
+                origin_workspace_id: "wsp_origin00000000000000000001".to_owned(),
                 last_seq: 1,
                 tip_event_hash: Some("blake3:tip".to_owned()),
                 tip_audit_hash: None,

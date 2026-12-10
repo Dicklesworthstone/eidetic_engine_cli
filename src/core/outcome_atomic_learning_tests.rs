@@ -1527,9 +1527,12 @@ fn anti_pattern_index_insert_failure_preserves_committed_feedback() {
     );
 
     let cleanup = DbConnection::open_file(&fixture.database).unwrap();
-    cleanup
-        .execute_raw("DROP TRIGGER reject_anti_pattern_index")
-        .unwrap();
+    simulate_ddl(
+        &cleanup,
+        "DROP TRIGGER reject_anti_pattern_index",
+        "drop the anti-pattern index trigger",
+    )
+    .unwrap();
     cleanup.close().unwrap();
 
     // A later observation may retry the optional proposal under its own job
@@ -1604,9 +1607,12 @@ fn memory_index_insert_failure_rolls_back_event_trust_generation_and_retry() {
     assert_eq!(fixture.persisted_feedback_state(), before);
 
     let cleanup = DbConnection::open_file(&fixture.database).unwrap();
-    cleanup
-        .execute_raw("DROP TRIGGER reject_memory_index")
-        .unwrap();
+    simulate_ddl(
+        &cleanup,
+        "DROP TRIGGER reject_memory_index",
+        "drop the memory index trigger",
+    )
+    .unwrap();
     cleanup.close().unwrap();
     assert_eq!(
         record_outcome(&options).unwrap().status,
@@ -1647,14 +1653,15 @@ fn memory_feedback_marker_failure_rolls_back_learning_and_quarantine_review() {
         fixture.seed_verified_provenance();
         let before = fixture.persisted_feedback_state();
         let injection = DbConnection::open_file(&fixture.database).unwrap();
-        injection
-            .execute_raw(
-                "CREATE TRIGGER reject_memory_feedback_marker BEFORE UPDATE ON feedback_events \
-                 WHEN NEW.target_type = 'memory' AND OLD.applied_at IS NULL \
-                 AND NEW.applied_at IS NOT NULL \
-                 BEGIN SELECT RAISE(ABORT, 'memory feedback marker failure'); END;",
-            )
-            .unwrap();
+        simulate_ddl(
+            &injection,
+            "CREATE TRIGGER reject_memory_feedback_marker BEFORE UPDATE ON feedback_events \
+             WHEN NEW.target_type = 'memory' AND OLD.applied_at IS NULL \
+             AND NEW.applied_at IS NOT NULL \
+             BEGIN SELECT RAISE(ABORT, 'memory feedback marker failure'); END;",
+            "create the memory feedback marker trigger",
+        )
+        .unwrap();
         injection.close().unwrap();
         let apply = || {
             if let Some(quarantine_id) = quarantine_id.as_deref() {
@@ -1679,9 +1686,12 @@ fn memory_feedback_marker_failure_rolls_back_learning_and_quarantine_review() {
             "marker failure must roll back evidence, learning, trust, index work and review"
         );
         let cleanup = DbConnection::open_file(&fixture.database).unwrap();
-        cleanup
-            .execute_raw("DROP TRIGGER reject_memory_feedback_marker")
-            .unwrap();
+        simulate_ddl(
+            &cleanup,
+            "DROP TRIGGER reject_memory_feedback_marker",
+            "drop the memory feedback marker trigger",
+        )
+        .unwrap();
         cleanup.close().unwrap();
         apply().unwrap();
         let learned = fixture.persisted_feedback_state();
@@ -1825,9 +1835,12 @@ fn agent_profile_audit_failure_rolls_back_all_learning_and_same_id_retry_applies
     );
 
     let cleanup = DbConnection::open_file(&fixture.database).unwrap();
-    cleanup
-        .execute_raw("DROP TRIGGER reject_agent_profile_audit")
-        .unwrap();
+    simulate_ddl(
+        &cleanup,
+        "DROP TRIGGER reject_agent_profile_audit",
+        "drop the agent profile audit trigger",
+    )
+    .unwrap();
     cleanup.close().unwrap();
     let recorded = record_outcome(&options).unwrap();
     assert_eq!(recorded.status, OutcomeRecordStatus::Recorded);
@@ -2576,9 +2589,12 @@ fn failed_memory_release_rolls_back_learning_and_retry_cannot_grant_human_promot
     // would. The long-lived observation connection can otherwise hit a stale
     // schema-write snapshot at DROP TRIGGER before this test reaches retry.
     let cleanup = DbConnection::open_file(&fixture.database).unwrap();
-    cleanup
-        .execute_raw("DROP TRIGGER reject_memory_release_audit")
-        .unwrap();
+    simulate_ddl(
+        &cleanup,
+        "DROP TRIGGER reject_memory_release_audit",
+        "drop the memory release audit trigger",
+    )
+    .unwrap();
     cleanup.close().unwrap();
     assert_eq!(
         review_feedback_quarantine(&release).unwrap().status,
@@ -2647,9 +2663,12 @@ fn memory_index_insert_failure_leaves_quarantine_pending_until_retry() {
     assert_eq!(fixture.persisted_feedback_state(), before);
 
     let cleanup = DbConnection::open_file(&fixture.database).unwrap();
-    cleanup
-        .execute_raw("DROP TRIGGER reject_released_memory_index")
-        .unwrap();
+    simulate_ddl(
+        &cleanup,
+        "DROP TRIGGER reject_released_memory_index",
+        "drop the released memory index trigger",
+    )
+    .unwrap();
     cleanup.close().unwrap();
     let report = review_feedback_quarantine(&release).unwrap();
     assert_eq!(report.status, "released");
