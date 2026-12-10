@@ -1251,6 +1251,80 @@ mod tests {
         }
     }
 
+    /// Replays every checked-in seed under `fuzz/corpus/provenance_uri/`
+    /// against all four invariants enforced by
+    /// `fuzz/fuzz_targets/provenance_uri.rs` (panic-freedom, Display ->
+    /// FromStr round-trip stability, trim invariance, and `scheme()` prefix).
+    #[test]
+    fn provenance_uri_fuzz_seed_corpus_satisfies_all_four_invariants() {
+        let corpus_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fuzz")
+            .join("corpus")
+            .join("provenance_uri");
+        let mut entries: Vec<_> = std::fs::read_dir(&corpus_dir)
+            .unwrap_or_else(|error| panic!("read {}: {error}", corpus_dir.display()))
+            .map(|entry| entry.expect("corpus entry").path())
+            .filter(|path| path.is_file())
+            .collect();
+        entries.sort();
+        assert!(
+            entries.len() >= 18,
+            "expected at least 18 provenance_uri fuzz seeds in {}, found {}",
+            corpus_dir.display(),
+            entries.len()
+        );
+        let mut accepted = 0usize;
+        let mut rejected = 0usize;
+        for path in entries {
+            let data = std::fs::read(&path)
+                .unwrap_or_else(|error| panic!("read seed {}: {error}", path.display()));
+            assert!(
+                data.len() <= 8 * 1024,
+                "seed {} exceeds 8 KiB",
+                path.display()
+            );
+            let input = String::from_utf8_lossy(&data);
+            match ProvenanceUri::from_str(input.as_ref()) {
+                Ok(uri) => {
+                    accepted += 1;
+                    let rendered = uri.to_string();
+                    let reparsed = ProvenanceUri::from_str(&rendered).unwrap_or_else(|error| {
+                        panic!(
+                            "seed {} Display `{rendered}` failed reparse: {error}",
+                            path.display()
+                        )
+                    });
+                    assert_eq!(uri, reparsed, "round-trip mismatch for {}", path.display());
+                    let trimmed = input.trim();
+                    if trimmed != input.as_ref() {
+                        let trimmed_parse =
+                            ProvenanceUri::from_str(trimmed).unwrap_or_else(|error| {
+                                panic!(
+                                    "seed {} trimmed `{trimmed}` failed parse: {error}",
+                                    path.display()
+                                )
+                            });
+                        assert_eq!(uri, trimmed_parse, "trim mismatch for {}", path.display());
+                    }
+                    let scheme = uri.scheme();
+                    assert!(
+                        !scheme.is_empty()
+                            && rendered
+                                .strip_prefix(scheme)
+                                .is_some_and(|rest| rest.starts_with("://")),
+                        "scheme `{scheme}` does not prefix `{rendered}` for {}",
+                        path.display()
+                    );
+                }
+                Err(_) => rejected += 1,
+            }
+        }
+        assert!(
+            accepted > 0 && rejected > 0,
+            "corpus must exercise both accept ({accepted}) and reject ({rejected}) paths"
+        );
+    }
+
     fn uuid_with_seed(seed: u8) -> uuid::Uuid {
         let mut bytes = [0u8; 16];
         bytes[0] = seed;
