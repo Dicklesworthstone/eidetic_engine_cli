@@ -36,6 +36,8 @@ autotests = false
 publish = true
 include = [
     "/src/**",
+    "!/src/**/*_tests.rs",
+    "/src/core/cass_error_recall_js_tests.rs",
     "/docs/schemas/**",
     "/tests/fixtures/swarm_scale/workloads.json",
     "/Cargo.toml",
