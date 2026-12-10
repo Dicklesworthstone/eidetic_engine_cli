@@ -494,7 +494,7 @@ if [ -f "$DEPENDENCY_RESEARCH_DOC" ]; then
       "stale_dependency_profile_reference" \
       "$(printf '%s' "$hit" | cut -d: -f2-)" \
       "asupersync =${accepted_asupersync_version} with default-features=false and tracing-integration"
-  done < <(grep -nE 'asupersync[^[:cntrl:]]*[0-9]+\.[0-9]+\.[0-9]+|[0-9]+\.[0-9]+\.[0-9]+[^[:cntrl:]]*asupersync' "$DEPENDENCY_RESEARCH_DOC" 2>/dev/null \
+  done < <(grep -nE '(^|[^-[:alnum:]/])asupersync($|[^-[:alnum:]/])[^[:cntrl:]]*[0-9]+\.[0-9]+\.[0-9]+|[0-9]+\.[0-9]+\.[0-9]+[^[:cntrl:]]*(^|[^-[:alnum:]/])asupersync($|[^-[:alnum:]/])' "$DEPENDENCY_RESEARCH_DOC" 2>/dev/null \
     | grep -Fv "$accepted_asupersync_version" || true)
 fi
 
@@ -536,7 +536,7 @@ if [ -f "$COMPREHENSIVE_PLAN_DOC" ]; then
       "stale_dependency_profile_reference" \
       "$(printf '%s' "$hit" | cut -d: -f2-)" \
       "asupersync =${accepted_asupersync_version} with default-features=false and tracing-integration"
-  done < <(grep -nE 'asupersync[^[:cntrl:]]*[0-9]+\.[0-9]+\.[0-9]+|[0-9]+\.[0-9]+\.[0-9]+[^[:cntrl:]]*asupersync' "$COMPREHENSIVE_PLAN_DOC" 2>/dev/null \
+  done < <(grep -nE '(^|[^-[:alnum:]/])asupersync($|[^-[:alnum:]/])[^[:cntrl:]]*[0-9]+\.[0-9]+\.[0-9]+|[0-9]+\.[0-9]+\.[0-9]+[^[:cntrl:]]*(^|[^-[:alnum:]/])asupersync($|[^-[:alnum:]/])' "$COMPREHENSIVE_PLAN_DOC" 2>/dev/null \
     | grep -Fv "$accepted_asupersync_version" || true)
 fi
 

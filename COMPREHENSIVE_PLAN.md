@@ -4,7 +4,7 @@
 
 > Status: durable vision document, written pre-implementation and kept as the
 > measuring stick. The implementation is far past this text (package version
-> `0.19.0`, `ee.response.v2`, a single crate under `src/`, crates.io registry
+> `0.20.0`, `ee.response.v2`, a single crate under `src/`, crates.io registry
 > pins in `Cargo.toml`/`Cargo.lock`); where a detail here conflicts with `README.md`,
 > `AGENTS.md`, or the code, those win and this file records the original
 > intent. Current gap tracking lives in `CLOSE_THE_GAP_PLAN.md`.
@@ -383,7 +383,7 @@ sqlmodel-pool        = "0.2"
 sqlmodel-frankensqlite = "0.2"
 
 # --- Async / IO (forbidden: tokio, async-std, smol, hyper, axum, reqwest) ---
-asupersync           = { version = "=0.5.0", default-features = false, features = ["tracing-integration"] }
+asupersync           = { version = "=0.6.2", default-features = false, features = ["tracing-integration"] }
 
 # --- Search ------------------------------------------------------------------
 # Use frankensearch's default features as configured by Jeffrey. Do NOT specify
@@ -442,7 +442,7 @@ A CI gate runs `cargo tree -e features --workspace -i <forbidden>` for each name
 **Why every line is what it is.**
 - `fsqlite` is the user's required SQLite. The `fts5` and `json` extensions are feature-gated because the FrankenSQLite README flags them as still in active wiring. We can fall back to a minimal inverted-index helper in `ee-db` if FTS5 isn't ready — see §13.
 - `sqlmodel-frankensqlite` is the bridge: its `FrankenConnection` wraps the sync `fsqlite::Connection` in `Arc<Mutex<>>` and reports `Dialect::Sqlite` so query macros emit `?1, ?2`-style placeholders.
-- `asupersync` uses the accepted registry `=0.5.0` profile with `default-features = false` and `tracing-integration`, keeping optional SQLite/Tokio-adjacent adapter surfaces out of the default tree while preserving structured runtime diagnostics.
+- `asupersync` uses the accepted registry `=0.6.2` profile with `default-features = false` and `tracing-integration`, keeping optional SQLite/Tokio-adjacent adapter surfaces out of the default tree while preserving structured runtime diagnostics.
 - `frankensearch` is depended on with default features. Jeffrey already chose the best CPU-friendly embedding models inside frankensearch; `ee` does not override them.
 - `fnx-*` are native Rust crates from `/dp/franken_networkx/crates/`, including `fnx-runtime` (with an `asupersync-integration` feature), `fnx-cgse` (deterministic tie-breaking), and `fnx-algorithms` (PageRank, betweenness, Louvain, k-core, articulation points, HITS, shortest paths, etc.). They're path-deps until published.
 - `ulid` for public IDs (`mem_<ulid>`, `rule_<ulid>`, etc.) — sortable, URL-safe, 26 chars. Internal row IDs may still be `INTEGER PRIMARY KEY` for performance; ULIDs are the *public* identifier surface.

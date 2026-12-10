@@ -15,17 +15,17 @@
 
 ```bash
 f="$(mktemp)"
-curl -fsSL https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/v0.19.0/install.sh -o "$f"
-export EE_VERSION=v0.19.0
+curl -fsSL https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/v0.20.0/install.sh -o "$f"
+export EE_VERSION=v0.20.0
 if [ -s "$f" ]; then bash "$f" --easy-mode --verify; else echo "Installer download failed - retry in a few minutes" >&2; fi
 ```
 
-The pinned v0.19.0 installer above checks SHA-256 but predates the minisign
-policy. For signature enforcement, use the current installer from a
-reviewed checkout as shown under [Release installer](#release-installer), with
-`minisign` installed. It refuses missing or invalid authentication by default;
-`--allow-unverified` only permits a missing verifier and retains checksums.
-`--require-provenance` additionally requires signed build provenance. See the
+The pinned v0.20.0 installer above checks SHA-256 and pinned epoch2 minisign
+signature verification by default with `minisign` installed (see
+[Release installer](#release-installer)). It refuses missing or invalid
+authentication by default; `--allow-unverified` only permits a missing verifier
+and retains checksums. `--require-provenance` additionally requires signed build
+provenance (published on v0.20.0). See the
 [signing policy](docs/security/release-signing.md) for history and key custody.
 
 </div>
@@ -362,9 +362,9 @@ Hard constraints. CI fails if any of them break.
 
 | Path | Status | Provenance | Tracking |
 |---|---|---|---|
-| GitHub release installer | available; latest published tag is v0.19.0; release-attached scripts predate the current policy | v0.19.0 publishes epoch2 `.minisig` archive signatures. The current checkout installers enforce them and SHA-256 by default; the published scripts do not. Signed SLSA provenance JSON is absent, so strict provenance mode fails by design | [latest release](https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/latest), [signing policy](docs/security/release-signing.md) |
-| Homebrew tap | available; formula version 0.19.0 | release-asset sha256 in the tap formula | [`Dicklesworthstone/homebrew-tap`](https://github.com/Dicklesworthstone/homebrew-tap/blob/main/Formula/ee.rb) |
-| crates.io | available; package `eidetic-engine` 0.19.0; binary remains `ee` | crates.io checksum | [published versions](https://crates.io/crates/eidetic-engine/versions) |
+| GitHub release installer | available; latest published tag is v0.20.0 with epoch2-enforcing installers | v0.20.0 publishes epoch2 `.minisig` archive signatures, signed manifest, and signed SLSA provenance JSON (`--require-provenance` supported); historical v0.17.0–v0.19.0 releases carry archive/checksum `.minisig` only | [latest release](https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/latest), [signing policy](docs/security/release-signing.md) |
+| Homebrew tap | available; formula version 0.20.0 | release-asset sha256 in the tap formula | [`Dicklesworthstone/homebrew-tap`](https://github.com/Dicklesworthstone/homebrew-tap/blob/main/Formula/ee.rb) |
+| crates.io | available; package `eidetic-engine` 0.20.0; binary remains `ee` | crates.io checksum | [published versions](https://crates.io/crates/eidetic-engine/versions) |
 | Source build | available now | local build only | this README |
 
 When upgrading from a version earlier than 0.15.0, rebuild each workspace's semantic index with
@@ -382,18 +382,18 @@ for systems without glibc.
 
 ```bash
 f="$(mktemp)"
-curl -fsSL https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/v0.19.0/install.sh -o "$f"
-export EE_VERSION=v0.19.0
+curl -fsSL https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/v0.20.0/install.sh -o "$f"
+export EE_VERSION=v0.20.0
 if [ -s "$f" ]; then bash "$f" --easy-mode --verify; else echo "Installer download failed - retry in a few minutes" >&2; fi
 ```
 
-This fetches the historical installer and matching `v0.19.0` binary from GitHub
-release assets. That installer predates epoch2 signature enforcement. Changing
-current source does not change the installer attached to an existing release.
+This fetches the pinned `v0.20.0` installer and matching `v0.20.0` binary from
+GitHub release assets. With `minisign` on PATH, it checks SHA-256 and pinned
+epoch2 signature verification before extraction.
 
-For epoch2 enforcement, run `EE_VERSION=v0.19.0 bash ./install.sh --easy-mode --verify`
-from a reviewed current checkout with `minisign` on PATH. The mutable downloads
-below are an installer-development fallback; no new scripts have been released.
+You can also run `EE_VERSION=v0.20.0 bash ./install.sh --easy-mode --verify`
+from a reviewed current checkout (add `--require-provenance` to verify signed
+SLSA build provenance). The mutable downloads below are an installer-development fallback:
 
 ```bash
 f="$(mktemp)"
@@ -440,13 +440,13 @@ compatible GNU build when that release does not include musl.
 
 ```powershell
 $f = Join-Path $env:TEMP 'install-ee.ps1'
-Invoke-WebRequest -UseBasicParsing "https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/v0.19.0/install.ps1" -OutFile $f
-if (Test-Path $f) { & $f -Version "0.19.0" -Verify } else { Write-Error "Installer download failed - retry in a few minutes" }
+Invoke-WebRequest -UseBasicParsing "https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/download/v0.20.0/install.ps1" -OutFile $f
+if (Test-Path $f) { & $f -Version "0.20.0" -Verify } else { Write-Error "Installer download failed - retry in a few minutes" }
 ```
 
-This pins historical v0.19.0 scripts and binary; those scripts predate epoch2
-enforcement. From a reviewed current checkout with `minisign` on PATH, run
-`.\install.ps1 -Version "0.19.0" -Verify`. The mutable fallback below is for development:
+This pins the `v0.20.0` installer and matching binary, enforcing SHA-256 and
+epoch2 signature verification with `minisign` on PATH (add `-RequireProvenance`
+for signed SLSA provenance, or run `.\install.ps1 -Version "0.20.0" -Verify` from a checkout). Mutable fallback:
 
 ```powershell
 $f = Join-Path $env:TEMP 'install-ee.ps1'
@@ -494,10 +494,10 @@ brew install Dicklesworthstone/tap/ee
 
 Use nightly Rust and the published lockfile. Version 0.15.1 has a read-only
 storage regression affecting native reranking and concurrent writes; install
-0.19.0, or any version after 0.15.1, from the registry:
+0.20.0, or any version after 0.15.1, from the registry:
 
 ```bash
-cargo +nightly install eidetic-engine --version 0.19.0 --locked
+cargo +nightly install eidetic-engine --version 0.20.0 --locked
 ```
 
 A `cargo install` build does not run `build.rs` (crates.io excludes it from the
@@ -3759,7 +3759,7 @@ Boundaries to know:
 | Retention model | Forgetting and decay are product features. Export JSONL into git when you need sealed long-term records. |
 | Model choice | Embeddings are delegated to Frankensearch. Default installs use the pinned local `potion-multilingual-128M` fast tier; semantic quality follows that model and the derived index unless the operator explicitly changes Frankensearch posture. |
 | MCP | MCP sits above the CLI. The CLI has the richest contract surface. |
-| Release distribution | The current checkout installers require SHA-256 and epoch2 minisign authentication by default; existing release-attached scripts retain their historical behavior. Homebrew (`Dicklesworthstone/tap/ee`) is refreshed by hand after asset verification. Since 0.15.1, Cargo builds resolve the dependency graph from crates.io using `Cargo.lock`. DSR releases `v0.17.0`–`v0.19.0` ship six archives with `.sha256` and `.minisig` sidecars, installers, `SHA256SUMS`, and `SHA256SUMS.minisig`; `v0.16.0` has no `.minisig`. These releases have no release manifest, Sigstore bundles, or SLSA provenance, so strict provenance remains unsatisfied. See the [signing policy](docs/security/release-signing.md) for the next-release contract and the exact historical `v0.13.0` Sigstore exception. |
+| Release distribution | Release installers require SHA-256 and epoch2 minisign authentication by default; historical release-attached scripts before v0.20.0 retain their historical behavior. Homebrew (`Dicklesworthstone/tap/ee`) and Scoop (`ee.json`) are refreshed by hand after asset verification. Since 0.15.1, Cargo builds resolve the dependency graph from crates.io using `Cargo.lock`. DSR release `v0.20.0` ships six archives with `.sha256` and `.minisig` sidecars, epoch2-enforcing installers, `SHA256SUMS` + `.minisig`, signed `ee-v0.20.0-manifest.json` + `.minisig`, and per-target signed SLSA `ee-{target}.provenance.json` + `.minisig`. Historical DSR releases `v0.17.0`–`v0.19.0` ship archive/checksum `.minisig` only (`v0.16.0` has no `.minisig`). See the [signing policy](docs/security/release-signing.md) and the exact historical `v0.13.0` Sigstore exception. |
 | Reserved adapters | Lightweight deterministic science metrics are built in (`ee analyze science-status`), while `science-analytics` is an empty reservation for heavier backends; the loopback-only `serve` adapter is compiled into every build, and both Cargo feature flags only flip their `features[]` `enabled` boolean in `ee capabilities` / `ee version`. |
 | Doctor repairs | Start with `ee doctor --fix-plan --json`; use `--fix` only after reviewing the run summary and undo path. |
 
@@ -3815,11 +3815,11 @@ Yes. Reads are concurrent. Writes serialize through a job lock. For heavy
 multi-writer swarms, run `ee daemon` and let the daemon own the write side.
 
 **Should I use the curl installer?**
-Use the current installer from a reviewed checkout for epoch2 verification;
-the release-pinned v0.19.0 script shown above predates that policy. Install
-`minisign` first: default installs stop if the verifier or signature is missing.
-`--allow-unverified` only permits a missing verifier, retains checksums, and
-prints a warning. `--require-provenance` additionally checks signed build metadata.
+Yes — the `v0.20.0` installer shown above checks SHA-256 and pinned epoch2
+minisign verification by default. Install `minisign` first: default installs
+stop if the verifier or signature is missing. `--allow-unverified` only permits
+a missing verifier, retains checksums, and prints a warning.
+`--require-provenance` additionally checks signed SLSA build provenance.
 The installer repairs `PATH`, completions, and the installed binary's self-test.
 Build from source for a local debug build or to work on `ee` itself.
 

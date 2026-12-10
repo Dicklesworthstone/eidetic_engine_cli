@@ -44,8 +44,8 @@ workspace root; individual crates may declare their own.
 
 | Crate | Version | Location | Notes |
 | --- | --- | --- | --- |
-| `asupersync` | 0.5.0 | `/dp/asupersync` (root) | Public API: `Cx`, `Scope`, `LabRuntime`, `LabConfig`. |
-| `asupersync-macros` | 0.5.0 | `/dp/asupersync/asupersync-macros` | Proc-macros for `scope!`, `spawn!`, `join!`, `race!`. |
+| `asupersync` | 0.6.2 | `/dp/asupersync` (root) | Public API: `Cx`, `Scope`, `LabRuntime`, `LabConfig`. |
+| `asupersync-macros` | 0.6.0 | `/dp/asupersync/asupersync-macros` | Proc-macros for `scope!`, `spawn!`, `join!`, `race!`. |
 | `asupersync-tokio-compat` | (see crate `Cargo.toml`) | `/dp/asupersync/asupersync-tokio-compat` | Quarantine adapter. **Not for `ee` core** — pulls `tokio`. |
 
 **Upstream default features (root `asupersync` crate):**
@@ -53,7 +53,7 @@ workspace root; individual crates may declare their own.
 non-default feature.
 
 **EE accepted profile:**
-`asupersync = { version = "=0.5.0", default-features = false, features = ["tracing-integration"] }`.
+`asupersync = { version = "=0.6.2", default-features = false, features = ["tracing-integration"] }`.
 This matches `Cargo.toml`, the dependency contract matrix, and the doctor
 franken-health golden. Do not enable upstream defaults in `ee` unless a future
 ADR updates the dependency contract.
@@ -77,7 +77,7 @@ ADR updates the dependency contract.
 - `petgraph`, `hyper`, `axum`, `reqwest`: not pulled in by default.
 
 **EE wiring guidance (research only):**
-- For EE-001, the accepted profile is the no-default `=0.5.0` registry pin plus
+- For EE-001, the accepted profile is the no-default `=0.6.2` registry pin plus
   `tracing-integration`.
 - `deterministic-mode` and `test-internals` are explicit test-only or
   diagnostics-only choices; they are not part of the default `ee` release

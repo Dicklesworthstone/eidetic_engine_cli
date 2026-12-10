@@ -26,18 +26,19 @@ checked-in Beads records. The durable research ledger is
 | 2026-09-26 → 2026-10-02 | **`0.17.0`** retrieval quality ranking, pre-publication retrieval, pack freshness and typed pack diffs, resume task frames and transcript history, knowledge-skyline Pareto frontier, FrankenSQLite 0.4.6. |
 | 2026-10-02 → 2026-10-14 | **`0.18.0`** readable CASS evidence and failure-to-fix recall, incremental index publication again, rules and evidence ranked with memories in packs, 0.17.0 imports keep refreshing (#70), FrankenSQLite 0.4.10, Frankensearch 0.7.1. |
 | 2026-10-14 → 2026-11-21 | **`0.19.0`** keyed CASS commitments (#71), workspace-only filesystem boundaries (`EE_FS_BOUNDARY`, #88), daemon retrieval transparency and warm pack reuse (#87), honest reranker attestation metadata (#76), unified capability/dependency metadata (#74), native Go/Rust/Vitest/Jest failure-to-fix recall, strict fuzz lock verification (#75), live user-global seal admission fix, and security dependency updates (`cargo audit` 12 → 0). |
+| 2026-11-21 → 2026-12-09 | **`0.20.0`** live Personalized PageRank and `fnx 0.4.1` Louvain (#73), persisted recorder links (`V135`), `CandidateType::Revalidate` (`V136`) and code-anchor freshness sweeps, sentinel JSON value comparison (`V134`, #90), write-immune flood defense, epoch2 minisign release signing enforcement (#96), mesh audit ledger chaining and auto-enrollment guards, warm daemon typed fields and configured-store isolation, L2 pack cache fix, and the Franken-stack 0.6/0.5 closure (`asupersync 0.6.2`, `fsqlite 0.5.1`, `sqlmodel 0.6.0`, `frankensearch 0.8.0`, `tru 0.3.0`, `franken-agent-detection 0.4.1`). |
 
-Release surface (as of 2026-11-21):
+Release surface (as of 2026-12-09):
 
-- Latest **published** GitHub Release: [`v0.19.0`](https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/tag/v0.19.0) (2026-11-21), with platform archives, per-archive `.sha256` sidecars and `.minisig` minisign signatures, installers (`install.sh`, `install.ps1`), `SHA256SUMS`, and `SHA256SUMS.minisig` (no `manifest.json` build manifest, Sigstore bundles, or SLSA provenance; `--require-provenance` therefore fails by design).
+- Latest **published** GitHub Release: [`v0.20.0`](https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/tag/v0.20.0) (2026-12-09), with six platform archives, per-archive `.sha256` sidecars and epoch2 `.minisig` signatures, epoch2-enforcing installers (`install.sh`, `install.ps1`), `SHA256SUMS` + `.minisig`, signed `ee-v0.20.0-manifest.json` + `.minisig`, and per-target signed SLSA `ee-{target}.provenance.json` + `.minisig` (satisfying `--require-provenance`).
 - `v0.14.3` is an annotated tag without a corresponding GitHub Release.
-- [`eidetic-engine 0.19.0`](https://crates.io/crates/eidetic-engine/0.19.0)
+- [`eidetic-engine 0.20.0`](https://crates.io/crates/eidetic-engine/0.20.0)
   is published on crates.io. Its complete dependency graph resolves from the
   registry without sibling checkouts or Cargo patches.
 - Distribution paths: verified GitHub release installers,
   `brew install Dicklesworthstone/tap/ee` (formula refreshed by hand and
-  serves `0.19.0`), Scoop (`ee.json` serves `0.19.0`), and ACFS. Cargo users
-  should install `0.19.0` (earlier `0.15.1` had a read-only WAL regression
+  serves `0.20.0`), Scoop (`ee.json` serves `0.20.0`), and ACFS. Cargo users
+  should install `0.20.0` (earlier `0.15.1` had a read-only WAL regression
   superseded in `0.15.2`). See
   [the dependency update record](UPGRADE_LOG.md#cratesio-publication-follow-through).
 
@@ -45,6 +46,7 @@ Release surface (as of 2026-11-21):
 
 | Version | Date | GitHub Release | Notes |
 | --- | --- | --- | --- |
+| [0.20.0](#0200---2026-12-09) | 2026-12-09 | yes | Live PPR & `fnx 0.4.1` (#73), `V134`–`V136` migrations (sentinel JSON compare, recorder links, revalidate candidates), freshness sweeps, write-immune flood defense, epoch2 minisign installer enforcement (#96), mesh audit chain verification, configured-store isolation, Franken-stack 0.6/0.5 closure (`asupersync 0.6.2`, `fsqlite 0.5.1`, `sqlmodel 0.6.0`, `frankensearch 0.8.0`, `tru 0.3.0`, `franken-agent-detection 0.4.1`) |
 | [0.19.0](#0190---2026-11-21) | 2026-11-21 | yes | Keyed CASS commitments (#71), `EE_FS_BOUNDARY` (#88), daemon `servingPath`/`retrievalPath` and warm pack reuse (#87), honest reranker attestation (#76), unified capabilities (#74), native Go/Rust/Vitest/Jest error recall, strict fuzz lock checks, security dep updates (`cargo audit` 12 → 0) |
 | [0.18.0](#0180---2026-10-14) | 2026-10-14 | yes | Readable CASS evidence and failure-to-fix recall, incremental index publication, rules and evidence ranked with memories, 0.17.0 refresh compatibility (#70), FrankenSQLite 0.4.10, Frankensearch 0.7.1 |
 | [0.17.0](#0170---2026-10-02) | 2026-10-02 | yes | Retrieval quality ranking, pre-publication retrieval, pack freshness and typed pack diffs, resume task frames and transcript history, knowledge-skyline Pareto frontier, FrankenSQLite 0.4.6 |
@@ -80,10 +82,49 @@ future changelog pass expands those rows into full capability sections.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-09
+
+Covers `v0.19.0..119d0f9e7`: 818 commits (780 non-merge), delivering live
+Personalized PageRank (`fnx 0.4.1`), forward-only schema migrations V134–V136,
+explicit code-anchor freshness maintenance and revalidation proposals,
+epoch2 minisign installer enforcement (#96), mesh audit ledger verification,
+configured-store isolation across CLI/core/daemon surfaces, the L2 pack cache
+eligibility fix, and the coordinated Franken-stack 0.6/0.5 closure.
+
+### Upgrade notes
+
+- **Forward-only migrations V134–V136:** `V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE`
+  (JSON value comparison sentinels, #90), `V135_RECORDER_LINKS` (persisted
+  recorder associations), and `V136_REVALIDATE_CANDIDATE_TYPE` (`revalidate`
+  curation candidate type for code-anchor drift reviews). There is no
+  down-migration; run `ee backup create` first if you may need `0.19.0` again.
+- **Franken-stack 0.6/0.5 closure:** upgrades `asupersync` (`0.5.0` → `0.6.2`),
+  `fsqlite` (all 17 crates `0.4.10` → `0.5.1`, bringing strictly passive
+  `immutable=1` opens, live WAL-FEC self-healing, and XXH3-128 WAL commit
+  certificates), `sqlmodel-core`/`sqlmodel-frankensqlite` (`0.5.0` → `0.6.0`),
+  `frankensearch` (`0.7.1` → `0.8.0`), `tru` (`0.2.4` → `0.3.0`, dropping
+  `vergen-gix` and ~108 `gix-*` build crates), and `franken-agent-detection`
+  (`0.3.8` → `0.4.1`), alongside `fnx-*` `0.4.1`. Existing semantic indexes
+  should be refreshed with `ee index rebuild --workspace .` if Frankensearch
+  reports a producer revision change.
+- **Epoch2 minisign installer enforcement (#96):** `v0.20.0` attaches updated
+  `install.sh` and `install.ps1` scripts that verify SHA-256 and pinned epoch2
+  minisign signatures by default, plus signed `ee-v0.20.0-manifest.json` and
+  per-target signed SLSA `ee-{target}.provenance.json` metadata.
+
+### Security
+
+- **Dependency audit refresh (`cargo audit`: 4 → 1 vulnerabilities, 18 → 4 warnings across both `Cargo.lock` and `fuzz/Cargo.lock`):** updated `serde_json` (`1.0.154` → `1.0.157`, clearing `RUSTSEC-2026-0649`, `RUSTSEC-2026-0650`, and `RUSTSEC-2026-0659`), `serde`/`serde_core`/`serde_derive` (`1.0.229` → `1.0.230`), `pin-project-lite` (`0.2.18` → `0.2.19`), `rustix` (`1.1.5` → `1.1.6`, clearing `RUSTSEC-2026-0486`), and `tru` (`0.2.4` → `0.3.0`, eliminating all 9 `heapless 0.8.0` unsound warnings). The sole remaining advisory (`RUSTSEC-2026-0620`, `curve25519-dalek 4.1.3`) is upstream-constrained via `asupersync -> nkeys 0.4.5 -> ed25519-dalek 2.2.0`; `ee`'s own signer uses `ed25519-dalek 3.0.0 -> curve25519-dalek 5.1.0`.
+- **Epoch2 minisign release trust roots (#96, `00c5e0d40`):** pinned the epoch2 Ed25519 key (`1BBD79B28BF718D0`) in `signing/minisign-epoch2.pub`, `install.sh`, and `install.ps1` with fail-closed trusted-comment binding (`eidetic_engine_cli VERSION (payloadBasename)`), narrow `--allow-unverified` (missing verifier only, checksums preserved), and strict `--require-provenance` verification.
+- **Mesh audit ledger chain verification (`f5c0660c5`):** chained `previous_event_hash` on mesh audit writes, verified mesh audit ledger hashes and missing-ledger anomalies in `ee audit verify`, and hardened concurrent `mesh auto-enroll` lock acquisition.
+- **Curate transaction revalidation (`a4006a43e`, `f184410cd`):** revalidated candidate approval, fields, and TTL expiry inside write transactions and enforced target authority guards on `CandidateType::Revalidate`.
+
 ### Added
 - **Live Personalized PageRank & `fnx 0.4.1` Louvain (`4fdfc37b9`, `330b7a9a3`):** Upgraded `fnx-*` pins to `=0.4.1`, enabled live production Personalized PageRank in context packing (`src/core/context.rs`, `src/graph/ppr.rs`, `src/graph/pack_dna.rs`), and adopted `fnx_algorithms::louvain_communities` with `PythonSum` and native-decline (`Option`) support (GH `#73`).
 - **Persisted recorder links (`V135_RECORDER_LINKS`, `fa4d35634`, `657004284`):** Added `ee recorder link add` and `ee recorder links list` with atomic association + audit commits, idempotent receipt replay, store-free `--dry-run` previews, and backup/restore/shard-migration preservation.
-- **Explicit code-anchor freshness maintenance (`3cfde7e48`..`ae0043abb`):** Added bounded audited `ee job run freshness_sweep` / `ee maintenance run --job freshness_sweep`, live drift reporting, and conservative downward-only anchor transitions.
+- **Explicit code-anchor freshness maintenance & `CandidateType::Revalidate` (`V136`, `3cfde7e48`..`c9719d5cb`):** Added bounded audited `ee job run freshness_sweep` / `ee maintenance run --job freshness_sweep`, live drift reporting, conservative downward-only anchor transitions, and deduplicated `revalidate` curation candidates.
+- **Warm daemon typed fields & configured store support (`1ae813d20`, `a8f255271`):** Added typed memory field support through `ee remember --use-daemon` and workspace-confined configured-store resolution across daemon writes and background indexing.
+- **Mesh auto-enrollment policy & lock guards (`753a24743`):** Wired `auto_enrollment_blocked_by_policy`, concurrent lock contention guard, and envelope `degraded` propagation.
 - **Hash-only query-miss clustering (`d1d6735b0`):** Added privacy-preserving query-miss clustering (`src/core/query_miss_cluster.rs`) feeding `ee learn gaps` without storing raw query text.
 - **Outcome calibration CLI & `--cards` rendering (`c7e184e3d`, `bea9753a6`, `fd31ae7cb`):** Exposed `ee outcome calibration` and wired `--cards none|summary|math|full` into `ee pack` and `ee why`.
 - **ADR 0059 write-immune flood defense (`d3337f746`..`bf7384c98`):** Wired cross-process `write_immune` hold evaluation into both CLI `ee remember` and daemon write paths.
@@ -91,6 +132,9 @@ future changelog pass expands those rows into full capability sections.
 - **Legacy Eidetic native import & local-only daemon routing (`6de7aea5e`, `615adb606`, `571bb74c0`):** Added legacy Eidetic memory import via native writer, local-only daemon search/context serving, and agent-scope rejection guards.
 
 ### Fixed
+- **L2 pack cache eligibility (`119d0f9e7`):** Preserved `None` on `ContextPackOptions.{database_path,index_dir}` when `--database`/`--index-dir` are omitted so `ee context` and `ee pack` hit the L2 pack cache cleanly (while bypassing L2 when `EE_DATABASE_PATH` or `EE_INDEX_DIR` is set).
+- **Fail-closed `storage.database_path`/`index_dir` & configured-store isolation (`ef5395bcf`..`d692fe236`, `28001f8b4`, `53fe39483`, `6e2b62ae3`, `92e403039`, `c02928ed1`):** Wired fail-closed configured-store resolution across CLI, daemon, focus, handoff, learning, procedures, and durable scheduling while preserving symlink `DomainError::Storage` classification and emitting `agent_mail_archive_degraded`.
+- **Writable `--since last` pack delta baseline (`54a245bac`), named-agent assertion trust (`57dafe1d5`), CASS workspace scoping (`4527851f0`), and `scoring.anchor_match_bias_cap` (`e050fe68b`).**
 - **Backup & recovery hardening (`9bc59ec63`..`e22c5ace2`):** Completed recovery table specs (zero `not_implemented` tables remaining), trust-history v2 provenance recovery, redacted-rule trust capping, attempt-family & Bayesian count preservation, and unrecognized-table refusal.
 - **Unicode recall, similarity, & submodular packing (`82c168304`, `dd2e5428d`, `13f1de1af`, `623db697b`):** Preserved Unicode text across evidence answers, similarity, affinity, and distinct-kind submodular pack selection.
 - **Static verification & anti-drift guards (`2ee975d60`):** Restored green `./scripts/verify.sh --static-only`, added deterministic fail-closed `--resync-anchors` to `scripts/check-readme-invariants.py`, and excluded untracked `pinned-v*` exports in `scripts/check-pinned-definitions.sh`.
@@ -98,7 +142,7 @@ future changelog pass expands those rows into full capability sections.
 - **Context degradation messages spell their plurals:** `ee context`/`ee pack` warnings for read-pool ad-hoc connections, graph-neighborhood candidates and memory-scope exclusions said "connectiones" and "candidatees" for counts other than one. They now say "connections" and "candidates"; the `match`/`matches` wording of the lexical-fallback warnings is unchanged.
 
 ### Toolchain & Dependencies
-- Pinned Rust `nightly-2026-12-02` (`681db4e36`), bumped compatible crates including `curve25519-dalek 5.1.0` (`e09b0f64e`), and capped `zstd <0.14.5` / `zstd-sys <2.2.0` (`087b6c9a9`) to preserve `zstd-safe 7.4.1` compatibility alongside `tantivy 0.26.2`.
+- Pinned Rust `nightly-2026-12-02` (`681db4e36`), upgraded the coordinated Franken-stack 0.6/0.5 closure (`f746c5d7f`, `531b28068`), bumped `curve25519-dalek 5.1.0` (`e09b0f64e`), `arc-swap =1.9.5`, `rustix 1.1.6`, `serde 1.0.230`, `serde_json 1.0.157`, `fs4 1.1.1`, `getrandom 0.4.4`, and `pin-project-lite 0.2.19`, and retained verified forbidden-dependency caps (`wasm-bindgen-futures <0.4.79`, `zstd <0.14.5`, `zstd-sys <2.2.0`, `fnx-* =0.4.1`).
 
 ## [0.19.0] - 2026-11-21
 
