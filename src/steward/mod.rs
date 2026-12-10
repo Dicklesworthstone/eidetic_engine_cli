@@ -17949,7 +17949,7 @@ mod tests {
             RunnerOptions::new()
                 .with_workspace_path(&workspace_path)
                 .with_database_path(&db_path)
-                .dry_run(true),
+                .with_dry_run(true),
         );
         let dry_res = dry_runner.run_job_type(JobType::JournalRetention, None);
         ensure(dry_res.outcome, RunOutcome::Success, "dry run succeeds")?;
@@ -17993,7 +17993,7 @@ mod tests {
             RunnerOptions::new()
                 .with_workspace_path(&workspace_path)
                 .with_database_path(&db_path)
-                .dry_run(false),
+                .with_dry_run(false),
         );
         let live_res = live_runner.run_job_type(JobType::JournalRetention, None);
         ensure(live_res.outcome, RunOutcome::Success, "live run succeeds")?;
