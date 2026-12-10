@@ -2042,7 +2042,7 @@ pub const REQUIRED_RETRIEVAL_ENGINE: &str = "frankensearch::TwoTierSearcher";
 /// Keep this synchronized with the explicit `frankensearch` dependency version
 /// in `Cargo.toml` (without its exact-pin `=`); the local search contract test
 /// checks that drift.
-pub const FRANKENSEARCH_VERSION: &str = "0.7.1";
+pub const FRANKENSEARCH_VERSION: &str = "0.8.0";
 
 static SEARCH_CAPABILITIES: [SearchCapability; 8] = [
     SearchCapability::ready(

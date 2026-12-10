@@ -24,7 +24,7 @@ data:
   unimplemented[2]{code,featureFlag,shipTarget,trackingBead}:
     diagram_backend_unavailable,franken-mermaid-adapter,planned,null
     mcp_feature_disabled,mcp,opt-in,null
-  commands[565]{name,available}:
+  commands[569]{name,available}:
     agent,true
     agent detect,true
     agent scan,true
@@ -420,6 +420,10 @@ data:
     recorder flight replay,true
     recorder follow,true
     recorder import,true
+    recorder link,true
+    recorder link add,true
+    recorder links,true
+    recorder links list,true
     recorder start,true
     recorder tail,true
     reflect,true
@@ -1432,7 +1436,7 @@ data:
       dependency:
         crate: toon
         package: tru
-        version: 0.2.4
+        version: 0.3.0
         sourceKind: registry
         path: "https://crates.io/crates/tru"
         defaultFeatures: false
@@ -1491,6 +1495,6 @@ data:
     enabledFeatures: 5
     totalFeatures: 9
     unimplementedCapabilities: 2
-    availableCommands: 564
-    totalCommands: 565
+    availableCommands: 568
+    totalCommands: 569
 degraded[0]:

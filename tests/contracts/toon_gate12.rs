@@ -496,7 +496,7 @@ fn capabilities_json_reports_toon_readiness_metadata() -> TestResult {
     ensure_contains(&stdout, "\"toon\":", "toon metadata")?;
     ensure_contains(&stdout, "\"available\":true", "toon availability")?;
     ensure_contains(&stdout, "\"package\":\"tru\"", "toon package")?;
-    ensure_contains(&stdout, "\"version\":\"0.2.4\"", "toon dependency version")?;
+    ensure_contains(&stdout, "\"version\":\"0.3.0\"", "toon dependency version")?;
     ensure_contains(&stdout, "\"sourceKind\":\"registry\"", "toon source kind")?;
     ensure_contains(
         &stdout,
