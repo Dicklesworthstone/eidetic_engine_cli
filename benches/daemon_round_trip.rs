@@ -1672,6 +1672,8 @@ fn run_warm_search_measurement(enforce_budgets: bool) {
         query.push(timing.query_ms);
     }
     let daemon_rss = measure_daemon_rss_bytes(daemon.pid());
+    drop(daemon);
+    let negative_twin = run_search_negative_twin_fallback(&ee_binary, &fixture, &expected_results);
 
     let (speedup_ci_low, speedup_ci_high) =
         bootstrap_speedup_ci_95(&cold_wall, &warm_wall, BOOTSTRAP_RESAMPLES, trial_seed);
@@ -1833,6 +1835,7 @@ fn run_warm_search_measurement(enforce_budgets: bool) {
                 "initialEmbedderPreparationMs": daemon_initialization.embedder_preparation_ms,
             },
             "resultParity": "exact_results_array",
+            "negativeTwin": negative_twin,
             "budgetEnforcement": if enforce_budgets {
                 "hard_gate"
             } else {
@@ -1857,6 +1860,7 @@ fn run_warm_search_measurement(enforce_budgets: bool) {
             daemon_rss
         );
     }
+    println!("EE_DAEMON_10K_RC=0");
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -2192,6 +2196,138 @@ fn verified_pack_serving_path(payload: &JsonValue, daemon_expected: bool) -> &st
         Some(&JsonValue::Null)
     );
     serving_path
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn assert_negative_twin_fallback_envelope(payload: &JsonValue, expected_reason: &str) {
+    assert_eq!(
+        payload.pointer("/schema").and_then(JsonValue::as_str),
+        Some("ee.response.v2")
+    );
+    assert_eq!(
+        payload.pointer("/success").and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        payload
+            .pointer("/data/servingPath")
+            .and_then(JsonValue::as_str),
+        Some("in_process_fallback"),
+        "negative twin must report in_process_fallback: {payload}"
+    );
+    assert_eq!(
+        payload
+            .pointer("/data/retrievalPath")
+            .and_then(JsonValue::as_str),
+        Some("in_process"),
+        "negative twin must report in_process retrievalPath: {payload}"
+    );
+    assert_eq!(
+        payload
+            .pointer("/data/fallbackReason")
+            .and_then(JsonValue::as_str),
+        Some(expected_reason),
+        "negative twin fallbackReason mismatch: {payload}"
+    );
+    assert!(
+        degradation_present(payload, "daemon_search_fallback"),
+        "negative twin must emit daemon_search_fallback degradation: {payload}"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn run_search_negative_twin_fallback(
+    ee_binary: &Path,
+    fixture: &PrebuiltSearchFixture,
+    expected_results: &JsonValue,
+) -> JsonValue {
+    let missing_dir = tempfile::Builder::new()
+        .prefix("ee-neg-")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|error| panic!("create negative-twin tempdir: {error}"));
+    let missing_socket = missing_dir.path().join("stopped.sock");
+    let output = command_for_search(ee_binary, fixture, Some(&missing_socket))
+        .output()
+        .unwrap_or_else(|error| panic!("spawn search negative twin: {error}"));
+    assert!(
+        output.status.success(),
+        "search negative twin failed with {:?}: stdout={} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: JsonValue = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "search negative twin invalid JSON: {error}; stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_fixed_operating_profile(&payload);
+    assert_negative_twin_fallback_envelope(&payload, "daemon_socket_unavailable");
+    let results = payload
+        .pointer("/data/results")
+        .cloned()
+        .unwrap_or_else(|| panic!("search negative twin omitted data.results: {payload}"));
+    assert_eq!(
+        &results, expected_results,
+        "search negative twin fallback results drifted from canonical baseline"
+    );
+    json!({
+        "arm": "daemon_socket_unavailable",
+        "servingPath": "in_process_fallback",
+        "retrievalPath": "in_process",
+        "fallbackReason": "daemon_socket_unavailable",
+        "resultParity": true,
+        "passed": true,
+    })
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn run_pack_negative_twin_fallback(
+    ee_binary: &Path,
+    fixture: &PrebuiltSearchFixture,
+    read_only: bool,
+    expected_signature: &JsonValue,
+    persistence: &mut PackPersistenceVerifier,
+) -> JsonValue {
+    let missing_dir = tempfile::Builder::new()
+        .prefix("ee-neg-")
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|error| panic!("create negative-twin tempdir: {error}"));
+    let missing_socket = missing_dir.path().join("stopped.sock");
+    let output = command_for_pack(ee_binary, fixture, Some(&missing_socket), read_only)
+        .output()
+        .unwrap_or_else(|error| panic!("spawn pack negative twin: {error}"));
+    assert!(
+        output.status.success(),
+        "pack negative twin failed with {:?}: stdout={} stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let payload: JsonValue = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!(
+            "pack negative twin invalid JSON: {error}; stdout={}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_negative_twin_fallback_envelope(&payload, "daemon_socket_unavailable");
+    let signature = pack_content_signature(&payload);
+    assert_eq!(
+        &signature, expected_signature,
+        "pack negative twin fallback selection drifted from canonical baseline"
+    );
+    let record_id = persistence.verify(&payload, &signature, read_only);
+    json!({
+        "arm": "daemon_socket_unavailable",
+        "servingPath": "in_process_fallback",
+        "retrievalPath": "in_process",
+        "fallbackReason": "daemon_socket_unavailable",
+        "packHash": payload.pointer("/data/pack/hash").cloned().unwrap_or(JsonValue::Null),
+        "packRecordId": record_id,
+        "selectionParity": true,
+        "passed": true,
+    })
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -2689,6 +2825,15 @@ fn run_warm_pack_measurement(enforce_budgets: bool) {
         &mut persistence,
     );
     assert_eq!(persistence.calls, verified_normal_calls + 2);
+    drop(daemon);
+    let negative_twin = run_pack_negative_twin_fallback(
+        &ee_binary,
+        &fixture,
+        read_only,
+        &expected,
+        &mut persistence,
+    );
+    assert_eq!(persistence.calls, verified_normal_calls + 3);
     println!("ee_pack_cli_cold_p50_ms={cold_p50_ms:.3}");
     println!("ee_pack_daemon_warm_p50_ms={warm_p50_ms:.3}");
     println!("ee_pack_daemon_p50_speedup={speedup:.3}");
@@ -2767,6 +2912,7 @@ fn run_warm_pack_measurement(enforce_budgets: bool) {
             },
             "pairOrderSeed": randomized_order.then_some(trial_seed),
             "filesystemCache": "shared_warm_no_eviction",
+            "negativeTwin": negative_twin,
             "budgetEnforcement": if enforce_budgets { "hard_gate" } else { "observation_only" },
             "passed": passed, "samples": raw,
         })
@@ -2782,6 +2928,7 @@ fn run_warm_pack_measurement(enforce_budgets: bool) {
             daemon_rss
         );
     }
+    println!("EE_DAEMON_10K_RC=0");
 }
 
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple")))]
@@ -3382,6 +3529,39 @@ mod pack_benchmark_contracts {
         assert_eq!(parsed.rss_bytes, 262_144 * 1024);
         assert_eq!(parsed.peak_rss_bytes, Some(300_000 * 1024));
         assert!(parsed.peak_rss_bytes.expect("peak RSS") <= DAEMON_MAX_RSS_BYTES);
+    }
+
+    #[test]
+    fn negative_twin_fallback_envelope_contract_accepts_only_explicit_fallback() {
+        let valid = json!({
+            "schema": "ee.response.v2",
+            "success": true,
+            "data": {
+                "servingPath": "in_process_fallback",
+                "retrievalPath": "in_process",
+                "fallbackReason": "daemon_socket_unavailable",
+                "degraded": [{"code": "daemon_search_fallback"}]
+            }
+        });
+        assert_negative_twin_fallback_envelope(&valid, "daemon_socket_unavailable");
+
+        let mut wrong_path = valid.clone();
+        wrong_path["data"]["servingPath"] = json!("daemon");
+        assert!(
+            std::panic::catch_unwind(|| {
+                assert_negative_twin_fallback_envelope(&wrong_path, "daemon_socket_unavailable");
+            })
+            .is_err()
+        );
+
+        let mut wrong_reason = valid;
+        wrong_reason["data"]["fallbackReason"] = json!("daemon_warming");
+        assert!(
+            std::panic::catch_unwind(|| {
+                assert_negative_twin_fallback_envelope(&wrong_reason, "daemon_socket_unavailable");
+            })
+            .is_err()
+        );
     }
 }
 
