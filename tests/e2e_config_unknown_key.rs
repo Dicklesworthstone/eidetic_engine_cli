@@ -1011,12 +1011,20 @@ fn wired_config_knobs_round_trip_and_affect_live_pack_storage_and_outcomes() -> 
 fn e2e_reality_check_convergence_part2_runs_real_binary() -> TestResult {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let ee_bin = PathBuf::from(env!("CARGO_BIN_EXE_ee"));
+    let sandbox = tempfile::tempdir().map_err(|error| format!("create tempdir: {error}"))?;
+    let home = sandbox.path().join("home");
+    let xdg_data = sandbox.path().join("xdg-data");
+    fs::create_dir_all(&home).map_err(|error| format!("create {}: {error}", home.display()))?;
+    fs::create_dir_all(&xdg_data)
+        .map_err(|error| format!("create {}: {error}", xdg_data.display()))?;
     let output = Command::new("bash")
         .arg(manifest_dir.join("scripts/e2e_reality_check_convergence.sh"))
         .arg("--e2e-only")
         .arg("--ee-bin")
         .arg(&ee_bin)
         .current_dir(&manifest_dir)
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg_data)
         .env_remove("EE_DATABASE_PATH")
         .env_remove("EE_INDEX_DIR")
         .env_remove("EE_FS_BOUNDARY")

@@ -688,6 +688,15 @@ fn e2e_reality_check_85_companion_runs_real_binary() -> TestResult {
         .arg("--event-log")
         .arg(&event_log)
         .current_dir(&manifest_dir)
+        .env("HOME", &workspace.home)
+        .env("XDG_DATA_HOME", &workspace.xdg_data)
+        .env_remove("EE_DATABASE_PATH")
+        .env_remove("EE_INDEX_DIR")
+        .env_remove("EE_FS_BOUNDARY")
+        .env_remove("EE_CONFIG_PATH")
+        .env_remove("EE_WORKSPACE")
+        .env_remove("EE_TEST_LOG_PATH")
+        .env("EE_EMBED_DOWNLOAD", "off")
         .output()
         .map_err(|error| format!("run {}: {error}", script.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
