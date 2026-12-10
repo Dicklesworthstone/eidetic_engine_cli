@@ -5568,17 +5568,14 @@ ee diag dependencies --workspace . --json
 
 **Introduced by:** bd-36bbk.1.13 (epic SRR6.46)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** evaluate_discovery_cache (src/mesh/discovery_cache.rs) is called only from its own module's tests, and no discovery cache is stored: ee mesh status reports autoEnrollment.discoveryCache.status as not_probed_in_this_mode.
-
-**Trigger.** Tailscale identity flipped between a cached SRR6.46.13 discovery-cache write and the next status lookup (operator logged out of tailnet A and into tailnet B on the same machine, or migrated to a new tailnet). evaluate_discovery_cache returns DiscoveryCacheRefreshReason::TailnetChanged at src/mesh/discovery_cache.rs:192-194, which surfaces the discovery_cache_invalidated_tailnet_changed degraded code so callers know the cached peer set no longer corresponds to the current tailnet identity and a fresh probe will run.
+**Trigger.** Tailscale identity flipped between a cached SRR6.46.13 discovery-cache write (.ee/mesh_discovery_cache.json) and the next status or sync lookup (operator logged out of tailnet A and into tailnet B on the same machine, or migrated to a new tailnet). inspect_workspace_discovery_cache delegates to evaluate_discovery_cache (src/mesh/discovery_cache.rs), which returns DiscoveryCacheRefreshReason::TailnetChanged and surfaces discovery_cache_invalidated_tailnet_changed on ee mesh status, ee mesh sync --once, and ee doctor.
 
 **Setup.**
 
 ```bash
 ee init --workspace .
-printf '[mesh]\nenabled = true\n' >> .ee/config.toml   # nothing stores a discovery cache yet, so no command populates one
+printf '[mesh]\nenabled = true\n' >> .ee/config.toml
+ee mesh sync --once --workspace . --json
 tailscale up --login-server <other-coordinator>   # or tailscale logout && tailscale up against tailnet-beta
 ```
 
@@ -5604,18 +5601,15 @@ ee mesh status --workspace . --json
 
 **Introduced by:** bd-36bbk.1.13 (epic SRR6.46)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** evaluate_discovery_cache (src/mesh/discovery_cache.rs) is called only from its own module's tests, and no discovery cache is stored: ee mesh status reports autoEnrollment.discoveryCache.status as not_probed_in_this_mode.
-
-**Trigger.** The workspace_id observed on lookup differs from the workspace_id captured in the persisted SRR6.46.13 discovery-cache entry (e.g. the operator pointed the same .ee/ directory at a different workspace registration, restored a backup taken under a different workspace identity, or the cache was copied across workspace roots). evaluate_discovery_cache returns DiscoveryCacheRefreshReason::WorkspaceMismatch at src/mesh/discovery_cache.rs:189-191, surfacing discovery_cache_stale_due_to_workspace_mismatch so callers know the cached peer set must not be trusted for the current workspace and a fresh probe will run.
+**Trigger.** The workspace_id observed on lookup differs from the workspace_id captured in the persisted SRR6.46.13 discovery-cache entry (.ee/mesh_discovery_cache.json) — e.g., the operator pointed the same .ee/ directory at a different workspace registration, restored a backup taken under a different workspace identity, or copied the cache across workspace roots. inspect_workspace_discovery_cache delegates to evaluate_discovery_cache (src/mesh/discovery_cache.rs), which returns DiscoveryCacheRefreshReason::WorkspaceMismatch and surfaces discovery_cache_stale_due_to_workspace_mismatch on ee mesh status, ee mesh sync --once, and ee doctor.
 
 **Setup.**
 
 ```bash
 ee init --workspace .
-printf '[mesh]\nenabled = true\n' >> .ee/config.toml   # nothing stores a discovery cache yet, so no command populates one
-# restore .ee/ from a different workspace's backup, so a cached workspace id would no longer match
+printf '[mesh]\nenabled = true\n' >> .ee/config.toml
+ee mesh sync --once --workspace . --json
+# restore or copy .ee/mesh_discovery_cache.json from a different workspace id
 ```
 
 **Invocation.**
@@ -19813,5 +19807,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:4e030cceedb65421b2d527285e9eb91347d414f4ef9862ca2dd2dad58bfad779 -->
-<!-- degraded-codes-fingerprint body=sha256:22395a51339649df97699dd2eff8e0aa61f0f5af833c7b4e4f62e9a6c0fff17c -->
+<!-- degraded-codes-fingerprint inputs=sha256:4291f4653c0f00e0b7c0adc02d5246121490d8b8f1c0177d2453b79e04ed31e5 -->
+<!-- degraded-codes-fingerprint body=sha256:d29f6d154584b553d080e3c0c7da183d0a64e5122600ce91c173cbfba9ae2d32 -->
