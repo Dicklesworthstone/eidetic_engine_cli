@@ -70354,6 +70354,25 @@ where
     }
 
     let success = degraded.is_empty();
+    // Surface advisory (info/warning) degradations emitted by a successful job
+    // (such as CUSUM baseline/regime signals from health_check) without turning
+    // `success` into a failure.
+    if let Some(detail_degraded) = result
+        .details
+        .as_ref()
+        .and_then(|details| details.get("degraded"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for entry in detail_degraded {
+            if let Some(code) = entry.get("code").and_then(serde_json::Value::as_str)
+                && !degraded.iter().any(|existing| {
+                    existing.get("code").and_then(serde_json::Value::as_str) == Some(code)
+                })
+            {
+                degraded.push(entry.clone());
+            }
+        }
+    }
     let durable_mutation = row["durableMutation"].clone();
     let mutation_may_have_occurred = row["mutationMayHaveOccurred"].as_bool().unwrap_or(false);
     let succeeded = u8::from(result_json["outcome"].as_str() == Some("success"));
@@ -71133,13 +71152,9 @@ fn graph_witness_prune_degraded_json(data: &serde_json::Value) -> Vec<serde_json
 }
 
 fn maintenance_response_degraded(
-    success: bool,
+    _success: bool,
     data: &serde_json::Value,
 ) -> Vec<serde_json::Value> {
-    if success {
-        return Vec::new();
-    }
-
     let source = maintenance_degraded_source(data);
     let data_entries = data["degraded"]
         .as_array()
@@ -71168,7 +71183,27 @@ fn maintenance_response_degraded(
         )
     });
 
-    aggregate_cli_degraded_json(data_entries.chain(root_entry))
+    aggregate_degraded_entries(data_entries.chain(root_entry))
+        .into_iter()
+        .map(|entry| {
+            if entry.repair.is_empty() {
+                serde_json::json!({
+                    "code": entry.code,
+                    "severity": entry.severity,
+                    "message": entry.message,
+                    "sources": entry.sources,
+                })
+            } else {
+                serde_json::json!({
+                    "code": entry.code,
+                    "severity": entry.severity,
+                    "message": entry.message,
+                    "repair": entry.repair,
+                    "sources": entry.sources,
+                })
+            }
+        })
+        .collect()
 }
 
 fn maintenance_degraded_source(data: &serde_json::Value) -> &'static str {

@@ -7,16 +7,13 @@
   },
   "surfaces": ["daemon", "maintenance run"],
   "severity": "info",
-  "not_yet_emitted": true,
-  "not_yet_emitted_reason": "apply_cusum_observation and schedule_cusum_regime_change_maintenance (src/steward/mod.rs) are called only from that file's tests, so the CUSUM detector never runs.",
   "repair_present": true,
   "trigger": {
-    "description": "A workspace has fewer than 30 activity observations, so the CUSUM baseline is still underpowered and regime-change scheduling should stay conservative.",
+    "description": "A workspace has fewer than 30 activity observations, so the CUSUM baseline is still underpowered and regime-change scheduling stays conservative.",
     "setup_commands": [
-      "ee init --workspace .",
-      "# seed fewer than 30 workspace activity observations in the CUSUM harness"
+      "ee init --workspace ."
     ],
-    "invocation": "scripts/e2e_overhaul/cusum_maintenance.sh"
+    "invocation": "ee maintenance run health_check --workspace . --json"
   },
   "expected_emission": {
     "code": "cusum_baseline_underpowered",

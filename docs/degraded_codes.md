@@ -4176,23 +4176,18 @@ ee schema list --cursor <captured-cursor> --max-output-tokens 150 --json
 
 **Introduced by:** bd-17c65.14.13 (epic N)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** apply_cusum_observation and schedule_cusum_regime_change_maintenance (src/steward/mod.rs) are called only from that file's tests, so the CUSUM detector never runs.
-
-**Trigger.** A workspace has fewer than 30 activity observations, so the CUSUM baseline is still underpowered and regime-change scheduling should stay conservative.
+**Trigger.** A workspace has fewer than 30 activity observations, so the CUSUM baseline is still underpowered and regime-change scheduling stays conservative.
 
 **Setup.**
 
 ```bash
 ee init --workspace .
-# seed fewer than 30 workspace activity observations in the CUSUM harness
 ```
 
 **Invocation.**
 
 ```bash
-scripts/e2e_overhaul/cusum_maintenance.sh
+ee maintenance run health_check --workspace . --json
 ```
 
 **Expected emission.** Message contains: `CUSUM baseline ... underpowered`
@@ -4211,23 +4206,19 @@ scripts/e2e_overhaul/cusum_maintenance.sh
 
 **Introduced by:** bd-17c65.14.13 (epic N)
 
-**Status:** not yet emitted. No production path reaches this code, so the surfaces above are where it is specified to appear, not where it appears today.
-
-**Why not yet.** apply_cusum_observation and schedule_cusum_regime_change_maintenance (src/steward/mod.rs) are called only from that file's tests, so the CUSUM detector never runs.
-
-**Trigger.** A workspace activity signal crosses the configured CUSUM threshold and schedules event-driven steward work.
+**Trigger.** A calibrated workspace activity signal crosses the configured CUSUM threshold during a health_check tick and schedules event-driven decay_sweep and curation_review maintenance.
 
 **Setup.**
 
 ```bash
 ee init --workspace .
-# replay a steady baseline followed by a step-shift activity sequence
+# collect 30 steady health_check observations, then write a burst of memories to create an activity step-shift
 ```
 
 **Invocation.**
 
 ```bash
-scripts/e2e_overhaul/cusum_maintenance.sh
+ee maintenance run health_check --workspace . --json
 ```
 
 **Expected emission.** Message contains: `CUSUM regime change ... maintenance scheduled`
@@ -19830,5 +19821,5 @@ the gap is one of:
 For new degraded codes, follow the J6 fixture-authoring workflow in
 `tests/fixtures/failure_modes/` (see any existing fixture as a
 template), then regenerate.
-<!-- degraded-codes-fingerprint inputs=sha256:81813b8b57ca80980c7aac32d3c8a6281fc8ea14cc553f46b3a7d555724054bc -->
-<!-- degraded-codes-fingerprint body=sha256:c13cf56d395d8814a1bc20de1abc9cda377a6c29031d71527d19c75c013f328a -->
+<!-- degraded-codes-fingerprint inputs=sha256:18c8e7246ca8b2438627177552f58775b2bc95e2d89536bc9e7fa99ebf1753f4 -->
+<!-- degraded-codes-fingerprint body=sha256:83fb036e7bb8275ca943e5fa67423c8a6e7d368edb55b33cae9394f17a29dbeb -->

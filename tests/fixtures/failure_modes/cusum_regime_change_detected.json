@@ -7,16 +7,14 @@
   },
   "surfaces": ["daemon", "maintenance run"],
   "severity": "warning",
-  "not_yet_emitted": true,
-  "not_yet_emitted_reason": "apply_cusum_observation and schedule_cusum_regime_change_maintenance (src/steward/mod.rs) are called only from that file's tests, so the CUSUM detector never runs.",
   "repair_present": false,
   "trigger": {
-    "description": "A workspace activity signal crosses the configured CUSUM threshold and schedules event-driven steward work.",
+    "description": "A calibrated workspace activity signal crosses the configured CUSUM threshold during a health_check tick and schedules event-driven decay_sweep and curation_review maintenance.",
     "setup_commands": [
       "ee init --workspace .",
-      "# replay a steady baseline followed by a step-shift activity sequence"
+      "# collect 30 steady health_check observations, then write a burst of memories to create an activity step-shift"
     ],
-    "invocation": "scripts/e2e_overhaul/cusum_maintenance.sh"
+    "invocation": "ee maintenance run health_check --workspace . --json"
   },
   "expected_emission": {
     "code": "cusum_regime_change_detected",

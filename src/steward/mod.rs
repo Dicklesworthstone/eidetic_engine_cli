@@ -10,7 +10,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -851,8 +851,15 @@ impl fmt::Display for RegimeDirection {
     }
 }
 
+/// Schema identifier for persisted per-workspace CUSUM detector state.
+pub const CUSUM_STATE_SCHEMA_V1: &str = "ee.steward.cusum_state.v1";
+
+const CUSUM_STATE_FILENAME: &str = "cusum_state.json";
+const CUSUM_STATE_MAX_FILE_BYTES: u64 = 256 * 1024;
+static CUSUM_STATE_WRITE_NONCE: AtomicU64 = AtomicU64::new(0);
+
 /// Per-workspace CUSUM detector state.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceRegimeState {
     /// Accumulator for positive deviations from baseline.
     pub cusum_positive: f64,
@@ -1093,6 +1100,121 @@ pub fn schedule_cusum_regime_change_maintenance(
         direction: result.direction,
         job_ids,
     })
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedWorkspaceCusumState {
+    schema: String,
+    workspace_id: String,
+    observation_count: u64,
+    last_activity_counter: Option<u64>,
+    running_mean: f64,
+    running_m2: f64,
+    state: WorkspaceRegimeState,
+}
+
+impl PersistedWorkspaceCusumState {
+    fn new(workspace_id: &str) -> Self {
+        Self {
+            schema: CUSUM_STATE_SCHEMA_V1.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            observation_count: 0,
+            last_activity_counter: None,
+            running_mean: 0.0,
+            running_m2: 0.0,
+            state: WorkspaceRegimeState::new(),
+        }
+    }
+}
+
+fn cusum_state_path_for_database(database_path: &Path) -> Option<PathBuf> {
+    database_path
+        .parent()
+        .map(|parent| parent.join(CUSUM_STATE_FILENAME))
+}
+
+fn load_persisted_cusum_state(path: &Path, workspace_id: &str) -> PersistedWorkspaceCusumState {
+    if first_existing_symlink_component(path)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return PersistedWorkspaceCusumState::new(workspace_id);
+    }
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return PersistedWorkspaceCusumState::new(workspace_id);
+    };
+    if !metadata.file_type().is_file() || metadata.len() > CUSUM_STATE_MAX_FILE_BYTES {
+        return PersistedWorkspaceCusumState::new(workspace_id);
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return PersistedWorkspaceCusumState::new(workspace_id);
+    };
+    let Ok(parsed) = serde_json::from_slice::<PersistedWorkspaceCusumState>(&bytes) else {
+        return PersistedWorkspaceCusumState::new(workspace_id);
+    };
+    if parsed.schema != CUSUM_STATE_SCHEMA_V1 || parsed.workspace_id != workspace_id {
+        return PersistedWorkspaceCusumState::new(workspace_id);
+    }
+    parsed
+}
+
+fn save_persisted_cusum_state(
+    path: &Path,
+    state: &PersistedWorkspaceCusumState,
+) -> Result<(), String> {
+    use std::io::Write as _;
+
+    if let Some(symlink) = first_existing_symlink_component(path).map_err(|error| {
+        format!(
+            "Inspect CUSUM state path '{}': {}",
+            path.display(),
+            error.source
+        )
+    })? {
+        return Err(format!(
+            "Refusing to write CUSUM state '{}': path traverses symlink '{}'",
+            path.display(),
+            symlink.display()
+        ));
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("CUSUM state path '{}' has no parent", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Create CUSUM state dir '{}': {error}", parent.display()))?;
+    let encoded =
+        serde_json::to_vec(state).map_err(|error| format!("Serialize CUSUM state: {error}"))?;
+    let nonce = CUSUM_STATE_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let temp_path = parent.join(format!(".cusum.{}.{}.tmp", std::process::id(), nonce));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|error| {
+            format!(
+                "Create temporary CUSUM state '{}': {error}",
+                temp_path.display()
+            )
+        })?;
+    if let Err(error) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "Write temporary CUSUM state '{}': {error}",
+            temp_path.display()
+        ));
+    }
+    drop(file);
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!(
+            "Commit CUSUM state '{}' -> '{}': {error}",
+            temp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Status of a maintenance job.
@@ -3801,7 +3923,7 @@ impl ManualRunner {
     }
 
     fn execute_job_work(
-        &self,
+        &mut self,
         job_type: JobType,
         budget: &mut JobBudgetState,
     ) -> (RunOutcome, Option<u64>, Option<String>, Option<JsonValue>) {
@@ -5935,7 +6057,7 @@ impl ManualRunner {
     }
 
     fn execute_health_check(
-        &self,
+        &mut self,
         budget: &mut JobBudgetState,
     ) -> (RunOutcome, Option<u64>, Option<String>, Option<JsonValue>) {
         let started = Instant::now();
@@ -6062,31 +6184,198 @@ impl ManualRunner {
         ) {
             return result;
         }
+        let (cusum_json, cusum_degraded) =
+            self.evaluate_health_check_cusum(&connection, &database_path, &workspaces);
+        let mut checks = vec![
+            json!({
+                "name": "database_open",
+                "status": "ok"
+            }),
+            json!({
+                "name": "workspace_rows",
+                "status": "ok",
+                "count": workspaces.len()
+            }),
+        ];
+        if let Some(ref cusum) = cusum_json {
+            checks.push(json!({
+                "name": "cusum_regime_detector",
+                "status": cusum["regimeState"],
+                "observationCount": cusum["observationCount"],
+                "baselineUnderpowered": cusum["baselineUnderpowered"],
+                "regimeChangeEmitted": cusum["regimeChangeEmitted"],
+            }));
+        }
+        let mut details = json!({
+            "schema": "ee.steward.health_check.v1",
+            "jobType": JobType::HealthCheck.as_str(),
+            "storageStatus": "ready",
+            "databasePath": database_path.display().to_string(),
+            "workspaceRows": workspaces.len(),
+            "checks": checks,
+            "degraded": cusum_degraded,
+            "dryRun": self.options.dry_run,
+            "durableMutation": false,
+        });
+        if let Some(cusum) = cusum_json
+            && let Some(obj) = details.as_object_mut()
+        {
+            obj.insert("cusum".to_owned(), cusum);
+        }
         (
             RunOutcome::Success,
             Some(usize_to_u64(workspaces.len())),
             None,
-            Some(json!({
-                "schema": "ee.steward.health_check.v1",
-                "jobType": JobType::HealthCheck.as_str(),
-                "storageStatus": "ready",
-                "databasePath": database_path.display().to_string(),
-                "workspaceRows": workspaces.len(),
-                "checks": [
-                    {
-                        "name": "database_open",
-                        "status": "ok"
-                    },
-                    {
-                        "name": "workspace_rows",
-                        "status": "ok",
-                        "count": workspaces.len()
-                    }
-                ],
-                "dryRun": self.options.dry_run,
-                "durableMutation": false,
-            })),
+            Some(details),
         )
+    }
+
+    fn evaluate_health_check_cusum(
+        &mut self,
+        connection: &DbConnection,
+        database_path: &Path,
+        workspaces: &[crate::db::StoredWorkspace],
+    ) -> (Option<JsonValue>, Vec<JsonValue>) {
+        if workspaces.is_empty() {
+            return (None, Vec::new());
+        }
+        let workspace_path = self.normalized_workspace_path();
+        let requested = crate::core::workspace::stable_workspace_id(&workspace_path);
+        let target_workspace_id = match crate::core::workspace::select_existing_workspace_row(
+            connection,
+            &requested,
+            &[workspace_path.as_path()],
+        ) {
+            Ok(Some(workspace)) => workspace.id,
+            _ => workspaces[0].id.clone(),
+        };
+        let state_path = cusum_state_path_for_database(database_path);
+        let mut persisted = state_path.as_deref().map_or_else(
+            || PersistedWorkspaceCusumState::new(&target_workspace_id),
+            |path| load_persisted_cusum_state(path, &target_workspace_id),
+        );
+        let current_counter = connection
+            .get_workspace_generation(&target_workspace_id)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        let observation = persisted.last_activity_counter.map_or(0.0, |previous| {
+            current_counter.saturating_sub(previous) as f64
+        });
+        persisted.last_activity_counter = Some(current_counter);
+
+        let observed_at = self
+            .options
+            .as_of
+            .as_deref()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc));
+
+        let was_underpowered = cusum_baseline_is_underpowered(persisted.observation_count);
+        persisted.observation_count = persisted.observation_count.saturating_add(1);
+        if was_underpowered {
+            let count = persisted.observation_count as f64;
+            let delta = observation - persisted.running_mean;
+            persisted.running_mean += delta / count;
+            let delta2 = observation - persisted.running_mean;
+            persisted.running_m2 += delta * delta2;
+            persisted.state.baseline_mean = persisted.running_mean;
+            let sample_variance = if persisted.observation_count > 1 {
+                persisted.running_m2 / (count - 1.0)
+            } else {
+                CUSUM_DEFAULT_BASELINE_VARIANCE
+            };
+            persisted.state.baseline_variance =
+                sample_variance.max(CUSUM_DEFAULT_BASELINE_VARIANCE);
+        }
+
+        let observation_result =
+            match apply_cusum_observation(&mut persisted.state, observed_at, observation) {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::debug!(
+                        target: "ee::steward",
+                        workspace_id = %target_workspace_id,
+                        %error,
+                        "CUSUM observation skipped due to invalid state"
+                    );
+                    return (None, Vec::new());
+                }
+            };
+
+        let baseline_underpowered = cusum_baseline_is_underpowered(persisted.observation_count);
+        let mut degraded = Vec::new();
+        let mut scheduled_job_ids = Vec::new();
+        if baseline_underpowered {
+            degraded.push(json!({
+                "code": CUSUM_BASELINE_UNDERPOWERED_CODE,
+                "severity": "info",
+                "message": format!(
+                    "CUSUM baseline for workspace {target_workspace_id} is underpowered ({}/{} observations); regime-change maintenance scheduling remains conservative.",
+                    persisted.observation_count, CUSUM_BASELINE_MIN_OBSERVATIONS
+                ),
+                "repair": format!(
+                    "Collect at least {} observations across maintenance ticks before relying on automated CUSUM regime-change triggers.",
+                    CUSUM_BASELINE_MIN_OBSERVATIONS
+                ),
+            }));
+        } else if observation_result.regime_change_emitted {
+            if let Some(schedule) = schedule_cusum_regime_change_maintenance(
+                self,
+                &target_workspace_id,
+                &observation_result,
+            ) {
+                scheduled_job_ids = schedule.job_ids;
+            }
+            degraded.push(json!({
+                "code": CUSUM_REGIME_CHANGE_DETECTED_CODE,
+                "severity": "warning",
+                "message": format!(
+                    "CUSUM regime change detected for workspace {target_workspace_id} (direction={}, magnitude={:.3} > {:.3}); event-driven maintenance scheduled ({}).",
+                    observation_result.direction.as_str(),
+                    observation_result.magnitude,
+                    persisted.state.threshold_h,
+                    if scheduled_job_ids.is_empty() {
+                        "decay_sweep, curation_review".to_owned()
+                    } else {
+                        scheduled_job_ids.join(", ")
+                    }
+                ),
+            }));
+        }
+
+        if !self.options.dry_run
+            && let Some(path) = state_path.as_deref()
+            && let Err(error) = save_persisted_cusum_state(path, &persisted)
+        {
+            tracing::debug!(
+                target: "ee::steward",
+                path = %path.display(),
+                %error,
+                "failed to persist CUSUM workspace state"
+            );
+        }
+
+        let summary = json!({
+            "schema": CUSUM_STATE_SCHEMA_V1,
+            "workspaceId": target_workspace_id,
+            "observationCount": persisted.observation_count,
+            "minObservations": CUSUM_BASELINE_MIN_OBSERVATIONS,
+            "baselineUnderpowered": baseline_underpowered,
+            "observation": observation,
+            "zScore": observation_result.z_score,
+            "cusumPositive": observation_result.cusum_positive,
+            "cusumNegative": observation_result.cusum_negative,
+            "thresholdH": persisted.state.threshold_h,
+            "slackK": persisted.state.slack_k,
+            "baselineMean": persisted.state.baseline_mean,
+            "baselineVariance": persisted.state.baseline_variance,
+            "regimeState": observation_result.regime_state.as_str(),
+            "direction": observation_result.direction.as_str(),
+            "regimeChangeEmitted": !baseline_underpowered && observation_result.regime_change_emitted,
+            "scheduledJobIds": scheduled_job_ids,
+        });
+        (Some(summary), degraded)
     }
 
     fn execute_cache_pruning(
@@ -8686,6 +8975,26 @@ pub struct DaemonForegroundReport {
 impl DaemonForegroundReport {
     #[must_use]
     pub fn data_json(&self) -> JsonValue {
+        let mut degraded = Vec::new();
+        let mut seen_codes = BTreeSet::new();
+        for tick in &self.ticks {
+            for result in &tick.report.results {
+                if let Some(entries) = result
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("degraded"))
+                    .and_then(JsonValue::as_array)
+                {
+                    for entry in entries {
+                        if let Some(code) = entry.get("code").and_then(JsonValue::as_str)
+                            && seen_codes.insert(code.to_owned())
+                        {
+                            degraded.push(entry.clone());
+                        }
+                    }
+                }
+            }
+        }
         json!({
             "schema": self.schema,
             "command": self.command,
@@ -8716,7 +9025,7 @@ impl DaemonForegroundReport {
                 .iter()
                 .map(DaemonForegroundTick::data_json)
                 .collect::<Vec<_>>(),
-            "degraded": [],
+            "degraded": degraded,
         })
     }
 
@@ -11678,6 +11987,252 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn health_check_emits_cusum_underpowered_then_detects_regime_change_and_schedules_jobs()
+    -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace_path = temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let ee_dir = workspace_path.join(".ee");
+        fs::create_dir_all(&ee_dir).map_err(|error| error.to_string())?;
+        let db_path = ee_dir.join("ee.db");
+        let workspace_id = crate::core::workspace::stable_workspace_id(&workspace_path);
+        {
+            let conn = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
+            conn.migrate().map_err(|error| error.to_string())?;
+            conn.insert_workspace(
+                &workspace_id,
+                &crate::db::CreateWorkspaceInput {
+                    path: workspace_path.to_string_lossy().into_owned(),
+                    name: Some("cusum-live-test".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            conn.close().map_err(|error| error.to_string())?;
+        }
+
+        // 1. Dry-run evaluates underpowered baseline without persisting cusum_state.json.
+        let mut dry_runner = ManualRunner::new(
+            RunnerOptions::new()
+                .with_workspace_path(&workspace_path)
+                .with_dry_run(true),
+        );
+        let dry_result = dry_runner.run_job_type(JobType::HealthCheck, None);
+        ensure(
+            dry_result.outcome,
+            RunOutcome::Success,
+            "dry-run health_check outcome",
+        )?;
+        let dry_details = dry_result
+            .details
+            .ok_or_else(|| "dry-run health_check must return details".to_owned())?;
+        ensure(
+            dry_details["degraded"][0]["code"].as_str(),
+            Some(CUSUM_BASELINE_UNDERPOWERED_CODE),
+            "dry-run emits cusum_baseline_underpowered",
+        )?;
+        ensure(
+            dry_details["degraded"][0]["severity"].as_str(),
+            Some("info"),
+            "underpowered severity is info",
+        )?;
+        let dry_message = dry_details["degraded"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        if !dry_message.contains("CUSUM baseline") || !dry_message.contains("underpowered") {
+            return Err(format!("unexpected underpowered message: {dry_message}"));
+        }
+        let dry_repair = dry_details["degraded"][0]["repair"]
+            .as_str()
+            .unwrap_or_default();
+        if !dry_repair.contains("Collect at least 30 observations") {
+            return Err(format!("unexpected underpowered repair: {dry_repair}"));
+        }
+        ensure(
+            ee_dir.join(CUSUM_STATE_FILENAME).exists(),
+            false,
+            "dry-run must not persist cusum_state.json",
+        )?;
+
+        // 2. Collect 30 steady observations to calibrate baseline.
+        let mut runner =
+            ManualRunner::new(RunnerOptions::new().with_workspace_path(&workspace_path));
+        for index in 1..=CUSUM_BASELINE_MIN_OBSERVATIONS {
+            let result = runner.run_job_type(JobType::HealthCheck, None);
+            ensure(
+                result.outcome,
+                RunOutcome::Success,
+                "calibration tick outcome",
+            )?;
+            let details = result
+                .details
+                .ok_or_else(|| "health_check must return details".to_owned())?;
+            let degraded = details["degraded"]
+                .as_array()
+                .ok_or_else(|| "health_check details.degraded must be array".to_owned())?;
+            if index < CUSUM_BASELINE_MIN_OBSERVATIONS {
+                ensure(
+                    degraded.first().and_then(|entry| entry["code"].as_str()),
+                    Some(CUSUM_BASELINE_UNDERPOWERED_CODE),
+                    "underpowered code before 30 observations",
+                )?;
+            } else {
+                ensure(
+                    degraded.is_empty(),
+                    true,
+                    "calibrated steady workspace emits no underpowered code",
+                )?;
+            }
+        }
+        ensure(
+            ee_dir.join(CUSUM_STATE_FILENAME).exists(),
+            true,
+            "cusum_state.json persisted after real ticks",
+        )?;
+
+        // 3. Apply a sudden activity step-shift (insert 8 memories -> generation delta +8 > h=5)
+        //    and run one health_check tick on a fresh runner to verify regime-change detection
+        //    and automatic scheduling of DecaySweep + CurationReview.
+        {
+            let conn = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
+            for idx in 1..=8_u128 {
+                let mem_id = crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(100 + idx))
+                    .to_string();
+                conn.insert_memory(
+                    &mem_id,
+                    &crate::db::CreateMemoryInput {
+                        workspace_id: workspace_id.clone(),
+                        level: "semantic".to_owned(),
+                        kind: "fact".to_owned(),
+                        content: format!("cusum activity burst fact #{idx}"),
+                        workflow_id: None,
+                        confidence: 0.9,
+                        utility: 0.7,
+                        importance: 0.7,
+                        provenance_uri: None,
+                        trust_class: "human_explicit".to_owned(),
+                        trust_subclass: None,
+                        tags: vec!["cusum".to_owned()],
+                        valid_from: None,
+                        valid_to: None,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            conn.close().map_err(|error| error.to_string())?;
+        }
+
+        let mut shift_runner =
+            ManualRunner::new(RunnerOptions::new().with_workspace_path(&workspace_path));
+        let shift_result = shift_runner.run_job_type(JobType::HealthCheck, None);
+        ensure(
+            shift_result.outcome,
+            RunOutcome::Success,
+            "shift tick outcome",
+        )?;
+        let shift_details = shift_result
+            .details
+            .ok_or_else(|| "shift health_check must return details".to_owned())?;
+        ensure(
+            shift_details["cusum"]["regimeChangeEmitted"].as_bool(),
+            Some(true),
+            "regimeChangeEmitted is true",
+        )?;
+        ensure(
+            shift_details["degraded"][0]["code"].as_str(),
+            Some(CUSUM_REGIME_CHANGE_DETECTED_CODE),
+            "emits cusum_regime_change_detected",
+        )?;
+        ensure(
+            shift_details["degraded"][0]["severity"].as_str(),
+            Some("warning"),
+            "regime change severity is warning",
+        )?;
+        ensure(
+            shift_details["degraded"][0].get("repair").is_none(),
+            true,
+            "cusum_regime_change_detected omits repair per contract",
+        )?;
+        let shift_msg = shift_details["degraded"][0]["message"]
+            .as_str()
+            .unwrap_or_default();
+        if !shift_msg.contains("CUSUM regime change")
+            || !shift_msg.contains("maintenance scheduled")
+        {
+            return Err(format!("unexpected regime-change message: {shift_msg}"));
+        }
+        ensure(
+            shift_runner
+                .ledger()
+                .list_by_type(JobType::DecaySweep)
+                .len(),
+            1,
+            "CUSUM scheduled DecaySweep on live runner",
+        )?;
+        ensure(
+            shift_runner
+                .ledger()
+                .list_by_type(JobType::CurationReview)
+                .len(),
+            1,
+            "CUSUM scheduled CurationReview on live runner",
+        )?;
+
+        // 4. Verify DaemonForegroundReport propagates health_check CUSUM degradations while succeeding.
+        let mut daemon_opts =
+            DaemonForegroundOptions::new(workspace_path.to_string_lossy().into_owned());
+        daemon_opts.tick_limit = 1;
+        daemon_opts.interval_ms = 0;
+        daemon_opts.dry_run = true;
+        daemon_opts.job_types = vec![JobType::HealthCheck];
+        let daemon_report = run_daemon_foreground(&daemon_opts)?;
+        ensure(
+            daemon_report.failed_count(),
+            0,
+            "daemon foreground succeeded",
+        )?;
+        // Force a fresh temp workspace to confirm underpowered lifts into daemon report degraded[].
+        let fresh_temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let fresh_ws = fresh_temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        fs::create_dir_all(fresh_ws.join(".ee")).map_err(|error| error.to_string())?;
+        let fresh_db = fresh_ws.join(".ee").join("ee.db");
+        let fresh_wid = crate::core::workspace::stable_workspace_id(&fresh_ws);
+        {
+            let conn = DbConnection::open_file(&fresh_db).map_err(|error| error.to_string())?;
+            conn.migrate().map_err(|error| error.to_string())?;
+            conn.insert_workspace(
+                &fresh_wid,
+                &crate::db::CreateWorkspaceInput {
+                    path: fresh_ws.to_string_lossy().into_owned(),
+                    name: Some("cusum-daemon-fresh".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            conn.close().map_err(|error| error.to_string())?;
+        }
+        let mut fresh_daemon_opts =
+            DaemonForegroundOptions::new(fresh_ws.to_string_lossy().into_owned());
+        fresh_daemon_opts.tick_limit = 1;
+        fresh_daemon_opts.interval_ms = 0;
+        fresh_daemon_opts.dry_run = true;
+        fresh_daemon_opts.job_types = vec![JobType::HealthCheck];
+        let fresh_report = run_daemon_foreground(&fresh_daemon_opts)?;
+        ensure(fresh_report.failed_count(), 0, "fresh daemon succeeded")?;
+        let fresh_json = fresh_report.data_json();
+        ensure(
+            fresh_json["degraded"][0]["code"].as_str(),
+            Some(CUSUM_BASELINE_UNDERPOWERED_CODE),
+            "daemon foreground report surfaces cusum_baseline_underpowered",
+        )?;
+
+        Ok(())
+    }
+
     #[derive(Clone, Debug)]
     struct CapturedEvent {
         target: String,
@@ -13080,7 +13635,7 @@ mod tests {
         for limit in [1_u64, 1000] {
             std::fs::write(&config, format!("[runtime]\njob_budget_ms = {limit}\n"))
                 .map_err(|error| error.to_string())?;
-            let runner =
+            let mut runner =
                 ManualRunner::new(RunnerOptions::new().with_workspace_path(directory.path()));
             let mut budget = runner
                 .create_run_budget(
@@ -13110,7 +13665,7 @@ mod tests {
         }
         std::fs::write(&config, "[runtime]\njob_budget_ms = 1\n")
             .map_err(|error| error.to_string())?;
-        let configured =
+        let mut configured =
             ManualRunner::new(RunnerOptions::new().with_workspace_path(directory.path()));
         for job_type in [
             JobType::HealthCheck,
