@@ -1013,6 +1013,39 @@ pub struct MeshCliStatusReport {
     pub degraded: Vec<MeshCliDegradation>,
 }
 
+impl MeshCliStatusReport {
+    /// Apply a read-only workspace discovery-cache evaluation onto this status
+    /// report, updating `auto_enrollment.discovery_cache` and projecting any
+    /// workspace-mismatch or tailnet-changed degradation onto
+    /// `auto_enrollment.degraded`.
+    pub fn apply_discovery_cache_inspection(
+        &mut self,
+        inspection: &crate::mesh::discovery_cache::WorkspaceDiscoveryCacheInspection,
+    ) {
+        self.auto_enrollment.discovery_cache = MeshAutoDiscoveryCacheStatus {
+            schema: "ee.mesh.discovery_cache.status.v1",
+            status: inspection.status.to_owned(),
+            ttl_seconds: u32::try_from(inspection.ttl_seconds).unwrap_or(u32::MAX),
+            hit: inspection.hit,
+            refreshed_at: inspection.refreshed_at.clone(),
+        };
+        if let Some(degradation) = &inspection.degradation
+            && !self
+                .auto_enrollment
+                .degraded
+                .iter()
+                .any(|existing| existing.code == degradation.code)
+        {
+            self.auto_enrollment.degraded.push(MeshCliDegradation {
+                code: degradation.code,
+                severity: degradation.severity,
+                message: degradation.message.clone(),
+                repair: degradation.repair.clone(),
+            });
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeshAutoEnrollmentStatus {
@@ -5177,6 +5210,91 @@ max_bytes = 1048576
         assert_eq!(auto.discovery, autodiscovery);
         assert_eq!(auto.discovery_cache.status, "not_probed_in_this_mode");
         assert_eq!(auto.steward_posture.status, "not_probed_in_this_mode");
+    }
+
+    #[test]
+    fn apply_discovery_cache_inspection_projects_hit_workspace_mismatch_and_tailnet_changed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path();
+        std::fs::create_dir_all(workspace.join(".ee")).expect("create .ee");
+        let entry = crate::mesh::discovery_cache::MeshDiscoveryCacheEntry::fresh(
+            "wsp_cached",
+            "tailnet-alpha",
+            1_700_000_000,
+            60,
+            Vec::new(),
+            Vec::new(),
+        );
+        crate::mesh::discovery_cache::save_discovery_cache(workspace, &entry).expect("save cache");
+
+        let snapshot = sample_snapshot(Vec::new());
+
+        let mut hit_report = snapshot.status_report();
+        let hit = crate::mesh::discovery_cache::inspect_workspace_discovery_cache(
+            workspace,
+            "wsp_cached",
+            Some("tailnet-alpha"),
+            1_700_000_010,
+        );
+        hit_report.apply_discovery_cache_inspection(&hit);
+        assert_eq!(hit_report.auto_enrollment.discovery_cache.status, "hit");
+        assert_eq!(hit_report.auto_enrollment.discovery_cache.hit, Some(true));
+        assert!(
+            hit_report
+                .auto_enrollment
+                .discovery_cache
+                .refreshed_at
+                .is_some()
+        );
+        assert!(
+            !hit_report
+                .auto_enrollment
+                .degraded
+                .iter()
+                .any(|item| item.code.starts_with("discovery_cache_"))
+        );
+
+        let mut mismatch_report = snapshot.status_report();
+        let mismatch = crate::mesh::discovery_cache::inspect_workspace_discovery_cache(
+            workspace,
+            "wsp_different",
+            None,
+            1_700_000_010,
+        );
+        mismatch_report.apply_discovery_cache_inspection(&mismatch);
+        assert_eq!(
+            mismatch_report.auto_enrollment.discovery_cache.status,
+            "refresh_required"
+        );
+        assert_eq!(
+            mismatch_report.auto_enrollment.discovery_cache.hit,
+            Some(false)
+        );
+        assert!(mismatch_report.auto_enrollment.degraded.iter().any(|item| {
+            item.code == "discovery_cache_stale_due_to_workspace_mismatch"
+                && item.severity == crate::models::DegradationSeverity::Info
+        }));
+
+        let mut tailnet_report = snapshot.status_report();
+        let tailnet = crate::mesh::discovery_cache::inspect_workspace_discovery_cache(
+            workspace,
+            "wsp_cached",
+            Some("tailnet-beta"),
+            1_700_000_010,
+        );
+        tailnet_report.apply_discovery_cache_inspection(&tailnet);
+        assert_eq!(
+            tailnet_report.auto_enrollment.discovery_cache.status,
+            "refresh_required"
+        );
+        assert_eq!(
+            tailnet_report.auto_enrollment.discovery_cache.hit,
+            Some(false)
+        );
+        assert!(tailnet_report.auto_enrollment.degraded.iter().any(|item| {
+            item.code == "discovery_cache_invalidated_tailnet_changed"
+                && item.severity == crate::models::DegradationSeverity::Info
+        }));
     }
 
     #[test]

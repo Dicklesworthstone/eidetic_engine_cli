@@ -7,15 +7,14 @@
   },
   "surfaces": ["mesh status", "mesh sync --once"],
   "severity": "info",
-  "not_yet_emitted": true,
-  "not_yet_emitted_reason": "evaluate_discovery_cache (src/mesh/discovery_cache.rs) is called only from its own module's tests, and no discovery cache is stored: ee mesh status reports autoEnrollment.discoveryCache.status as not_probed_in_this_mode.",
   "repair_present": true,
   "trigger": {
-    "description": "The workspace_id observed on lookup differs from the workspace_id captured in the persisted SRR6.46.13 discovery-cache entry (e.g. the operator pointed the same .ee/ directory at a different workspace registration, restored a backup taken under a different workspace identity, or the cache was copied across workspace roots). evaluate_discovery_cache returns DiscoveryCacheRefreshReason::WorkspaceMismatch at src/mesh/discovery_cache.rs:189-191, surfacing discovery_cache_stale_due_to_workspace_mismatch so callers know the cached peer set must not be trusted for the current workspace and a fresh probe will run.",
+    "description": "The workspace_id observed on lookup differs from the workspace_id captured in the persisted SRR6.46.13 discovery-cache entry (.ee/mesh_discovery_cache.json) — e.g., the operator pointed the same .ee/ directory at a different workspace registration, restored a backup taken under a different workspace identity, or copied the cache across workspace roots. inspect_workspace_discovery_cache delegates to evaluate_discovery_cache (src/mesh/discovery_cache.rs), which returns DiscoveryCacheRefreshReason::WorkspaceMismatch and surfaces discovery_cache_stale_due_to_workspace_mismatch on ee mesh status, ee mesh sync --once, and ee doctor.",
     "setup_commands": [
       "ee init --workspace .",
-      "printf '[mesh]\\nenabled = true\\n' >> .ee/config.toml   # nothing stores a discovery cache yet, so no command populates one",
-      "# restore .ee/ from a different workspace's backup, so a cached workspace id would no longer match"
+      "printf '[mesh]\\nenabled = true\\n' >> .ee/config.toml",
+      "ee mesh sync --once --workspace . --json",
+      "# restore or copy .ee/mesh_discovery_cache.json from a different workspace id"
     ],
     "invocation": "ee mesh status --workspace . --json"
   },

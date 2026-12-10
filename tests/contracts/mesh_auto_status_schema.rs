@@ -77,7 +77,12 @@ const TAILSCALE_STATUSES: &[&str] = &["not_probed", "authenticated", "not_authen
 
 const HELLO_RESPONDER_STATUSES: &[&str] = &["not_probed", "running", "not_running"];
 
-const DISCOVERY_CACHE_STATUSES: &[&str] = &["not_loaded", "not_probed_in_this_mode"];
+const DISCOVERY_CACHE_STATUSES: &[&str] = &[
+    "hit",
+    "refresh_required",
+    "not_loaded",
+    "not_probed_in_this_mode",
+];
 
 const STEWARD_POSTURE_STATUSES: &[&str] = &["not_inspected", "not_probed_in_this_mode"];
 

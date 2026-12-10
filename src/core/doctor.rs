@@ -737,7 +737,14 @@ impl DoctorMeshAutoEnrollmentReport {
         let categorized_summary = DoctorMeshAutoEnrollmentSummary::from_checks(&checks);
         let posture = doctor_mesh_auto_enrollment_posture(&categorized_summary);
         let action_graph = doctor_mesh_auto_enrollment_action_graph(&probe.workspace_path, &checks);
-        let degraded = doctor_mesh_auto_enrollment_degraded(&checks);
+        let mut degraded = doctor_mesh_auto_enrollment_degraded(&checks);
+        if let Some(cache_degraded) = &probe.discovery_cache_degraded
+            && !degraded
+                .iter()
+                .any(|existing| existing.code == cache_degraded.code)
+        {
+            degraded.push(cache_degraded.clone());
+        }
 
         Self {
             schema: DOCTOR_MESH_AUTO_ENROLLMENT_SCHEMA_V1,
@@ -788,15 +795,11 @@ impl DoctorMeshAutoEnrollmentReport {
             },
             discovery_cache: DoctorMeshDiscoveryCacheReadiness {
                 schema: "ee.mesh.discovery_cache.status.v1",
-                status: if probe.mesh_enabled {
-                    "not_loaded"
-                } else {
-                    "skipped"
-                },
+                status: probe.discovery_cache_status,
                 ttl_seconds: crate::mesh::discovery_cache::configured_discovery_cache_ttl_seconds(),
                 stale_beyond_workspace: probe.discovery_cache_stale_beyond_workspace,
-                hit: None,
-                refreshed_at: None,
+                hit: probe.discovery_cache_hit,
+                refreshed_at: probe.discovery_cache_refreshed_at.clone(),
             },
             materialized_config: DoctorMeshMaterializedConfigReadiness {
                 present: probe.materialized_peer_group_count > 0,
@@ -838,7 +841,11 @@ struct DoctorMeshAutoEnrollmentProbe {
     audit_chain_intact: Option<bool>,
     steward_consecutive_failures_24h: Option<u64>,
     steward_state_file_readable: Option<bool>,
+    discovery_cache_status: &'static str,
     discovery_cache_stale_beyond_workspace: Option<bool>,
+    discovery_cache_hit: Option<bool>,
+    discovery_cache_refreshed_at: Option<String>,
+    discovery_cache_degraded: Option<DoctorMeshAutoEnrollmentDegradation>,
     materialized_peer_group_count: u32,
     materialized_peer_count: u32,
     materialized_peer_group_consistent: Option<bool>,
@@ -862,6 +869,44 @@ impl DoctorMeshAutoEnrollmentProbe {
         let materialized_peer_group_consistent = mesh_enabled
             .then_some(materialized_peer_group_count == 1 && materialized_peer_count > 0);
 
+        let (
+            discovery_cache_status,
+            discovery_cache_stale_beyond_workspace,
+            discovery_cache_hit,
+            discovery_cache_refreshed_at,
+            discovery_cache_degraded,
+        ) = if mesh_enabled {
+            let ws_path = Path::new(&workspace_path);
+            let workspace_id = crate::core::workspace::stable_workspace_id(ws_path);
+            let now_epoch = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+            let observed_tailnet = tailscale
+                .as_ref()
+                .and_then(|report| report.tailnet_id.as_deref());
+            let inspection = crate::mesh::discovery_cache::inspect_workspace_discovery_cache(
+                ws_path,
+                &workspace_id,
+                observed_tailnet,
+                now_epoch,
+            );
+            let degraded = inspection
+                .degradation
+                .map(|item| DoctorMeshAutoEnrollmentDegradation {
+                    code: item.code,
+                    severity: item.severity.as_str(),
+                    message: item.message,
+                    repair: Some(item.repair),
+                });
+            (
+                inspection.status,
+                inspection.stale_beyond_workspace,
+                inspection.hit,
+                inspection.refreshed_at,
+                degraded,
+            )
+        } else {
+            ("skipped", None, None, None, None)
+        };
+
         Self {
             workspace_path,
             mesh_enabled,
@@ -871,7 +916,11 @@ impl DoctorMeshAutoEnrollmentProbe {
             audit_chain_intact: None,
             steward_consecutive_failures_24h: None,
             steward_state_file_readable: mesh_enabled.then(steward_state_file_readable),
-            discovery_cache_stale_beyond_workspace: None,
+            discovery_cache_status,
+            discovery_cache_stale_beyond_workspace,
+            discovery_cache_hit,
+            discovery_cache_refreshed_at,
+            discovery_cache_degraded,
             materialized_peer_group_count,
             materialized_peer_count,
             materialized_peer_group_consistent,
@@ -5798,7 +5847,11 @@ mod tests {
             audit_chain_intact: Some(false),
             steward_consecutive_failures_24h: Some(2),
             steward_state_file_readable: Some(false),
+            discovery_cache_status: "not_loaded",
             discovery_cache_stale_beyond_workspace: Some(true),
+            discovery_cache_hit: None,
+            discovery_cache_refreshed_at: None,
+            discovery_cache_degraded: None,
             materialized_peer_group_count: 0,
             materialized_peer_count: 0,
             materialized_peer_group_consistent: Some(false),
@@ -5816,7 +5869,11 @@ mod tests {
             audit_chain_intact: None,
             steward_consecutive_failures_24h: None,
             steward_state_file_readable: None,
+            discovery_cache_status: "skipped",
             discovery_cache_stale_beyond_workspace: None,
+            discovery_cache_hit: None,
+            discovery_cache_refreshed_at: None,
+            discovery_cache_degraded: None,
             materialized_peer_group_count: 0,
             materialized_peer_count: 0,
             materialized_peer_group_consistent: None,
@@ -8859,5 +8916,67 @@ mod remote_embedding_endpoint_tests {
             "{}",
             warn_check.message
         );
+    }
+
+    #[test]
+    fn doctor_mesh_auto_enrollment_reads_workspace_discovery_cache_mismatch() -> TestResult {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = dir.path();
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).map_err(|error| error.to_string())?;
+        fs::write(ee_dir.join("config.toml"), "[mesh]\nenabled = true\n")
+            .map_err(|error| error.to_string())?;
+        let now_epoch = u64::try_from(Utc::now().timestamp()).unwrap_or(1_700_000_000);
+        let stale = crate::mesh::discovery_cache::MeshDiscoveryCacheEntry::fresh(
+            "wsp_foreign_doctor_cache",
+            "tailnet-alpha",
+            now_epoch,
+            300,
+            Vec::new(),
+            Vec::new(),
+        );
+        crate::mesh::discovery_cache::save_discovery_cache(workspace, &stale)
+            .map_err(|error| error.to_string())?;
+
+        let probe = DoctorMeshAutoEnrollmentProbe::gather(Some(workspace));
+        ensure(probe.mesh_enabled, true, "mesh enabled via config.toml")?;
+        ensure(
+            probe.discovery_cache_status,
+            "refresh_required",
+            "doctor discovery cache status",
+        )?;
+        ensure(
+            probe.discovery_cache_stale_beyond_workspace,
+            Some(true),
+            "doctor flags stale beyond workspace",
+        )?;
+        ensure(
+            probe.discovery_cache_hit,
+            Some(false),
+            "doctor discovery cache miss",
+        )?;
+
+        let report = DoctorMeshAutoEnrollmentReport::from_probe(&probe);
+        ensure(
+            report.discovery_cache.status,
+            "refresh_required",
+            "report discovery cache status",
+        )?;
+        ensure(
+            report.discovery_cache.stale_beyond_workspace,
+            Some(true),
+            "report stale beyond workspace",
+        )?;
+        if !report
+            .degraded
+            .iter()
+            .any(|item| item.code == "discovery_cache_stale_due_to_workspace_mismatch")
+        {
+            return Err(format!(
+                "expected discovery_cache_stale_due_to_workspace_mismatch in doctor degraded: {:?}",
+                report.degraded
+            ));
+        }
+        Ok(())
     }
 }

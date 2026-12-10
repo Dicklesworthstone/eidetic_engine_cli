@@ -2673,6 +2673,20 @@ where
         &policy_registry,
         &discovery_policy.lists.denylist,
     );
+    if snapshot.mesh_enabled {
+        let now_epoch = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let observed_tailnet = autodiscovery
+            .tailnet_id
+            .as_deref()
+            .or_else(|| local.as_ref().and_then(|item| item.tailnet_id.as_deref()));
+        let inspection = crate::mesh::discovery_cache::inspect_workspace_discovery_cache(
+            &workspace_path,
+            &snapshot.workspace_id,
+            observed_tailnet,
+            now_epoch,
+        );
+        report.apply_discovery_cache_inspection(&inspection);
+    }
     for degradation in discovery_policy.degraded {
         if !report
             .auto_enrollment
@@ -5143,11 +5157,53 @@ where
         run_mesh_sync_supervisor(&snapshot, &supervisor_options).unwrap_or_else(|message| {
             MeshSyncSupervisorReport::runtime_error(&snapshot, &supervisor_options, &message)
         });
-    let degraded = mesh_sync_cli_degradations(
+    let mut degraded = mesh_sync_cli_degradations(
         &snapshot.degraded,
         &supervisor.degraded,
         supervisor.contacted_peers,
     );
+    if snapshot.mesh_enabled {
+        let workspace_path = cli.resolve_workspace();
+        let now_epoch = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let local = gather_mesh_status_tailscale_local_report(true);
+        let autodiscovery =
+            build_tailscale_autodiscovery_report_from_local(cli, &snapshot, local.as_ref());
+        let observed_tailnet = autodiscovery
+            .tailnet_id
+            .as_deref()
+            .or_else(|| local.as_ref().and_then(|item| item.tailnet_id.as_deref()));
+        let inspection = crate::mesh::discovery_cache::inspect_workspace_discovery_cache(
+            &workspace_path,
+            &snapshot.workspace_id,
+            observed_tailnet,
+            now_epoch,
+        );
+        if let Some(item) = inspection.degradation
+            && !degraded.iter().any(|existing| existing.code == item.code)
+        {
+            degraded.push(MeshCliDegradation {
+                code: item.code,
+                severity: item.severity,
+                message: item.message,
+                repair: item.repair,
+            });
+        }
+        let ttl_seconds = crate::mesh::discovery_cache::configured_discovery_cache_ttl_seconds();
+        if let Some(fresh_entry) = crate::mesh::discovery_cache::entry_from_autodiscovery(
+            &snapshot.workspace_id,
+            &autodiscovery,
+            now_epoch,
+            ttl_seconds,
+        ) && let Err(error) =
+            crate::mesh::discovery_cache::save_discovery_cache(&workspace_path, &fresh_entry)
+        {
+            tracing::warn!(
+                error = %error,
+                workspace = %workspace_path.display(),
+                "failed to persist refreshed mesh discovery cache"
+            );
+        }
+    }
     let report = MeshCliSyncReport {
         schema: MESH_CLI_SYNC_SCHEMA_V1,
         command: "mesh sync",
@@ -11179,6 +11235,166 @@ max_bytes = 1048576
         assert!(
             matches!(error, MeshAutoEnrollLockError::OpenFailed(ref msg) if msg.contains("symbolic link")),
             "expected symlink refusal, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn mesh_status_and_sync_emit_discovery_cache_workspace_mismatch_and_hit_read_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().canonicalize().expect("canonicalize tempdir");
+        let ee_dir = workspace.join(".ee");
+        fs::create_dir_all(&ee_dir).expect("create .ee");
+        fs::write(ee_dir.join("config.toml"), "[mesh]\nenabled = true\n").expect("write config");
+        let db_path = ee_dir.join("ee.db");
+        let db = DbConnection::open_file(&db_path).expect("open db");
+        db.migrate().expect("migrate db");
+        let workspace_id = crate::core::workspace::stable_workspace_id(&workspace);
+        db.insert_workspace(
+            &workspace_id,
+            &crate::db::CreateWorkspaceInput {
+                path: workspace.display().to_string(),
+                name: Some("discovery-cache-cli-test".to_owned()),
+            },
+        )
+        .expect("insert workspace");
+        drop(db);
+
+        let now_epoch = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(1_700_000_000);
+        let stale_entry = crate::mesh::discovery_cache::MeshDiscoveryCacheEntry::fresh(
+            "wsp_foreign_backup_origin",
+            "tailnet-alpha",
+            now_epoch,
+            300,
+            Vec::new(),
+            Vec::new(),
+        );
+        crate::mesh::discovery_cache::save_discovery_cache(&workspace, &stale_entry)
+            .expect("write foreign workspace discovery cache");
+        let cache_file = crate::mesh::discovery_cache::discovery_cache_path(&workspace);
+        let raw_before = fs::read(&cache_file).expect("read cache bytes before status");
+
+        // 1. `ee mesh status --json` must emit discovery_cache_stale_due_to_workspace_mismatch
+        //    and keep `.ee/mesh_discovery_cache.json` byte-identical (read-only).
+        let cli = Cli::try_parse_from([
+            "ee",
+            "--workspace",
+            workspace.to_str().expect("utf8 workspace"),
+            "--json",
+            "mesh",
+            "status",
+        ])
+        .expect("parse mesh status");
+        let Some(crate::cli::Command::Mesh(MeshCommand::Status(ref args))) = cli.command else {
+            panic!("expected MeshCommand::Status");
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let exit = handle_mesh_status(&cli, args, &mut stdout, &mut stderr);
+        assert_eq!(
+            exit,
+            ProcessExitCode::Success,
+            "stderr={}",
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(
+            fs::read(&cache_file).expect("read cache bytes after status"),
+            raw_before,
+            "ee mesh status must remain strictly read-only"
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&stdout).expect("parse mesh status json");
+        assert_eq!(envelope["success"], json!(true));
+        assert_eq!(
+            envelope["data"]["autoEnrollment"]["discoveryCache"]["status"],
+            json!("refresh_required")
+        );
+        assert_eq!(
+            envelope["data"]["autoEnrollment"]["discoveryCache"]["hit"],
+            json!(false)
+        );
+        let top_degraded = envelope["degraded"]
+            .as_array()
+            .expect("top-level degraded array");
+        assert!(top_degraded.iter().any(|item| {
+            item["code"] == json!("discovery_cache_stale_due_to_workspace_mismatch")
+                && item["severity"] == json!("info")
+                && item["message"]
+                    .as_str()
+                    .is_some_and(|msg| msg.contains("workspace") && msg.contains("mismatch"))
+                && item["repair"]
+                    .as_str()
+                    .is_some_and(|rep| rep.contains("ee mesh sync --once"))
+        }));
+
+        // 2. `ee mesh sync --once --json` also emits the workspace mismatch code.
+        let sync_cli = Cli::try_parse_from([
+            "ee",
+            "--workspace",
+            workspace.to_str().expect("utf8 workspace"),
+            "--json",
+            "mesh",
+            "sync",
+            "--once",
+        ])
+        .expect("parse mesh sync");
+        let Some(crate::cli::Command::Mesh(MeshCommand::Sync(ref sync_args))) = sync_cli.command
+        else {
+            panic!("expected MeshCommand::Sync");
+        };
+        let mut sync_stdout = Vec::new();
+        let mut sync_stderr = Vec::new();
+        let sync_exit = handle_mesh_sync(&sync_cli, sync_args, &mut sync_stdout, &mut sync_stderr);
+        assert_eq!(
+            sync_exit,
+            ProcessExitCode::Success,
+            "stderr={}",
+            String::from_utf8_lossy(&sync_stderr)
+        );
+        let sync_envelope: serde_json::Value =
+            serde_json::from_slice(&sync_stdout).expect("parse mesh sync json");
+        let sync_degraded = sync_envelope["degraded"]
+            .as_array()
+            .expect("sync degraded array");
+        assert!(sync_degraded.iter().any(|item| {
+            item["code"] == json!("discovery_cache_stale_due_to_workspace_mismatch")
+                && item["severity"] == json!("info")
+                && item["repair"]
+                    .as_str()
+                    .is_some_and(|rep| rep.contains("ee mesh sync --once"))
+        }));
+
+        // 3. Matching workspace entry within TTL reports a cache hit with no mismatch code.
+        let matching_entry = crate::mesh::discovery_cache::MeshDiscoveryCacheEntry::fresh(
+            &workspace_id,
+            "tailnet-alpha",
+            now_epoch,
+            300,
+            Vec::new(),
+            Vec::new(),
+        );
+        crate::mesh::discovery_cache::save_discovery_cache(&workspace, &matching_entry)
+            .expect("write matching discovery cache");
+        let mut hit_stdout = Vec::new();
+        let mut hit_stderr = Vec::new();
+        let hit_exit = handle_mesh_status(&cli, args, &mut hit_stdout, &mut hit_stderr);
+        assert_eq!(hit_exit, ProcessExitCode::Success);
+        let hit_envelope: serde_json::Value =
+            serde_json::from_slice(&hit_stdout).expect("parse hit status json");
+        let cache_status = &hit_envelope["data"]["autoEnrollment"]["discoveryCache"];
+        assert!(
+            cache_status["status"] == json!("hit")
+                || cache_status["status"] == json!("refresh_required"),
+            "unexpected discoveryCache status: {cache_status}"
+        );
+        assert!(cache_status["refreshedAt"].is_string());
+        assert!(
+            !hit_envelope["degraded"]
+                .as_array()
+                .expect("degraded array")
+                .iter()
+                .any(
+                    |item| item["code"] == json!("discovery_cache_stale_due_to_workspace_mismatch")
+                )
         );
     }
 }
