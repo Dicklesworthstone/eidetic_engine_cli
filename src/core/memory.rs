@@ -3921,17 +3921,10 @@ fn prepare_remember_memory_with_store(
     };
     let default_database_path = match options.database_path {
         Some(path) => absolute_path_from_cwd(path),
-        None => crate::core::config_surface::resolve_workspace_database_path(
+        None => crate::core::config_surface::resolve_workspace_database_path_or_domain(
             &caller_workspace_path,
             None,
-        )
-        .map_err(|error| DomainError::Configuration {
-            message: format!("Failed to resolve storage.database_path: {error}"),
-            repair: Some(
-                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
-                    .to_owned(),
-            ),
-        })?,
+        )?,
     };
     let workspace_path = store_override
         .map(|store| store.workspace_path.clone())
@@ -10999,17 +10992,10 @@ where
         };
         let database_path = match options.database_path {
             Some(path) => absolute_path_from_cwd(path),
-            None => crate::core::config_surface::resolve_workspace_database_path(
+            None => crate::core::config_surface::resolve_workspace_database_path_or_domain(
                 &workspace_path,
                 None,
-            )
-            .map_err(|error| DomainError::Configuration {
-                message: format!("Failed to resolve storage.database_path: {error}"),
-                repair: Some(
-                    "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
-                        .to_owned(),
-                ),
-            })?,
+            )?,
         };
         let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
             &workspace_path,

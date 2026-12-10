@@ -899,6 +899,26 @@ pub(crate) fn resolve_workspace_database_path_or_domain(
     explicit: Option<&Path>,
 ) -> Result<PathBuf, crate::models::DomainError> {
     resolve_workspace_database_path(workspace_root, explicit).map_err(|error| {
+        if explicit.is_none() {
+            let canonical_root =
+                crate::config::workspace::canonical_workspace_root_or_lexical(workspace_root);
+            let default_path = canonical_root.join(".ee").join("ee.db");
+            if let Ok(Some(link)) =
+                crate::core::path_safety::first_existing_symlink_component(&default_path)
+            {
+                return crate::models::DomainError::Storage {
+                    message: format!(
+                        "Refusing to open database path '{}': path traverses symbolic link '{}'.",
+                        default_path.display(),
+                        link.display()
+                    ),
+                    repair: Some(
+                        "Run `ee --workspace <real-workspace-dir> doctor --json`; ee does not follow a symlinked `.ee` or database path."
+                            .to_owned(),
+                    ),
+                };
+            }
+        }
         crate::models::DomainError::Configuration {
             message: format!("Failed to resolve storage.database_path: {error}"),
             repair: Some(
@@ -3517,5 +3537,31 @@ cache_results = 120
             return Err("config final path should not be published from temp symlink".to_owned());
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_workspace_database_path_or_domain_reports_storage_error_for_symlinked_store()
+    -> Result<(), String> {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = temp.path().join("workspace");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
+        fs::create_dir_all(outside.join(".ee")).map_err(|error| error.to_string())?;
+        symlink(outside.join(".ee"), workspace.join(".ee")).map_err(|error| error.to_string())?;
+
+        match resolve_workspace_database_path_or_domain(&workspace, None) {
+            Err(crate::models::DomainError::Storage { message, .. }) => {
+                if !message.contains("symbolic link") {
+                    return Err(format!("expected symbolic link message, got: {message}"));
+                }
+                Ok(())
+            }
+            other => Err(format!(
+                "expected DomainError::Storage for symlinked .ee store, got: {other:?}"
+            )),
+        }
     }
 }
