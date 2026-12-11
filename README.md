@@ -2851,8 +2851,8 @@ state retains canonical local fallback (`daemon_handoff_rejected`); an older
 daemon must be restarted to provide the v2 contract. Pack assembly and
 persistence still have one owner in the client. The performance benchmark now
 defaults to mixed neutral/helpful/harmful feedback and offers explicit empty
-and neutral controls. The **10,000-memory, at-least-2x median improvement gate
-remains unverified**; source support is not a measured performance result.
+and neutral controls. Verified on Linux x86_64 (64-vCPU AMD EPYC 7282, 252 GiB RAM, release `ee 0.20.0` SHA-256 `5efac084…`/`6baa7860…`, offline `potion-multilingual-128M`, 21 randomized paired trials):
+10,000-memory `ee pack --use-daemon` passed ADR 0052 at 2.77x median speedup (2108.0 ms cold vs 760.0 ms warm, 95% CI 2.73x–2.80x; empty 2.77x, neutral 2.74x; 21/21 pack-hash parity, peak RSS 921 MiB) and `ee search --use-daemon` achieved 6.19x (1977.2 ms vs 319.4 ms, 95% CI 6.11x–6.25x, peak RSS 931 MiB; 0 fallbacks, negative fallback twin verified; cold search remains above the separate 1500 ms exclusive cold-start ceiling).
 
 Daemon search advertises `ee.daemon.search.response.v4`, whose strict
 `reuseContract` reports generation-scoped index readers with per-request

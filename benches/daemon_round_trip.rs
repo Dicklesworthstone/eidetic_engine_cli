@@ -1370,8 +1370,20 @@ fn run_search_process(
             .and_then(JsonValue::as_str),
         Some("hybrid")
     );
-    assert!(!degradation_present(&payload, "embed_model_unavailable"));
-    assert!(!degradation_present(&payload, "daemon_search_fallback"));
+    assert!(
+        !degradation_present(&payload, "embed_model_unavailable"),
+        "unexpected embed_model_unavailable after {wall_ms:.1}ms (daemon={}): degraded={:?}",
+        daemon_socket.is_some(),
+        payload.pointer("/degraded")
+    );
+    assert!(
+        !degradation_present(&payload, "daemon_search_fallback"),
+        "unexpected daemon_search_fallback after {wall_ms:.1}ms (daemon={}): servingPath={:?}, fallbackReason={:?}, degraded={:?}",
+        daemon_socket.is_some(),
+        payload.pointer("/data/servingPath"),
+        payload.pointer("/data/fallbackReason"),
+        payload.pointer("/degraded")
+    );
     assert_eq!(
         payload
             .pointer("/data/servingPath")
@@ -2461,8 +2473,20 @@ fn run_pack_process(
             .and_then(JsonValue::as_str),
         Some("neural_local")
     );
-    assert!(!degradation_present(&payload, "embed_model_unavailable"));
-    assert!(!degradation_present(&payload, "daemon_search_fallback"));
+    assert!(
+        !degradation_present(&payload, "embed_model_unavailable"),
+        "unexpected embed_model_unavailable after {wall_ms:.1}ms (daemon={}): degraded={:?}",
+        daemon_socket.is_some(),
+        payload.pointer("/degraded")
+    );
+    assert!(
+        !degradation_present(&payload, "daemon_search_fallback"),
+        "unexpected daemon_search_fallback after {wall_ms:.1}ms (daemon={}): servingPath={:?}, fallbackReason={:?}, degraded={:?}",
+        daemon_socket.is_some(),
+        payload.pointer("/data/servingPath"),
+        payload.pointer("/data/fallbackReason"),
+        payload.pointer("/degraded")
+    );
     let serving_path = verified_pack_serving_path(&payload, daemon_socket.is_some());
     let signature = pack_content_signature(&payload);
     assert!(

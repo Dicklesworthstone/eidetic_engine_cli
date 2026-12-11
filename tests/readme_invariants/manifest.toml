@@ -576,3 +576,14 @@ readme_line_anchor = 2206
 sentence_hash = "blake3:69832e431614cc1cf503985cb99de371f2249c867e6a0237a9c89307df95f2f9"
 classification = "invariant"
 verify = { type = "test", path = "tests/e2e_config_unknown_key.rs::retired_config_keys_return_migration_guidance_across_cli_and_file" }
+
+# Verified 2026-12-10 on Linux x86_64 release builds (ee 0.20.0, offline
+# potion-multilingual-128M, 21 randomized paired trials via benches/daemon_round_trip.rs):
+# pack mixed 2.774x [2.730x, 2.800x], empty 2.769x, neutral 2.743x, search 6.190x [6.113x, 6.251x].
+[[invariant]]
+id = "rfm-046-warm-daemon-10k-speedup-gate"
+readme_section = "Claude Code"
+readme_line_anchor = 2855
+sentence_hash = "blake3:ac3730f99ec705378324044d586525530a5cf120e708e3dde07207f48de328b3"
+classification = "quantitative"
+verify = { type = "test", path = "tests/bench_contracts.rs" }
