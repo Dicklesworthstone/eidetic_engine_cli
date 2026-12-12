@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -20,6 +21,37 @@ def error_code(response):
     if isinstance(error, Mapping):
         return error.get("code", "unknown")
     return "unknown"
+
+
+def item_identity(item):
+    # Legacy minimal items can omit an ID. A typed item must identify exactly
+    # one entity, or feedback could be attached to a different selection.
+    kind = item.get("entityKind")
+    span_fields = ("sessionId", "startLine", "endLine")
+    if "entityKind" not in item and not any(
+        k in item for k in ("ruleId", "evidenceSpanId", "entityRevision", *span_fields)
+    ):
+        return item.get("memoryId", "")
+    if kind not in ("rule", "evidence_span") or "memoryId" in item:
+        return None
+    key, other = ("ruleId", "evidenceSpanId") if kind == "rule" else ("evidenceSpanId", "ruleId")
+    identity, revision = item.get(key), item.get("entityRevision")
+    prefix = "rule_" if kind == "rule" else "ev_"
+    if other in item or not isinstance(identity, str) or not identity.startswith(prefix):
+        return None
+    if not isinstance(revision, str) or not re.fullmatch(r"blake3:[0-9a-f]{64}", revision):
+        return None
+    detail = f"{identity} ({revision})"
+    if kind == "rule" and any(k in item for k in span_fields):
+        return None
+    if kind == "evidence_span":
+        session, start, end = item.get("sessionId"), item.get("startLine"), item.get("endLine")
+        if not isinstance(session, str) or not session.strip():
+            return None
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end:
+            return None
+        detail += f" {session} L{start}-L{end}"
+    return detail
 
 
 def consume(response):
@@ -54,14 +86,28 @@ def consume(response):
     for item in items:
         if not isinstance(item, Mapping):
             return error_comment(MALFORMED_RESPONSE_CODE)
+        identity = item_identity(item)
+        content = item.get("content", "")
+        sources = item.get("provenance", [])
         why = item.get("why", "")
+        if (not isinstance(identity, str) or not isinstance(content, str)
+                or not isinstance(why, str) or not isinstance(sources, list)):
+            return error_comment(MALFORMED_RESPONSE_CODE)
         lines.append(
             f"\n## {item.get('section', 'memory')} {item.get('rank', '?')}. "
-            f"{item.get('memoryId', '')}\n\n"
+            f"{identity}\n\n"
         )
-        lines.append(f"```\n{item.get('content', '')}\n```\n")
+        # Keep embedded snippets inside the memory's Markdown fence.
+        longest = max((len(run) for run in re.findall(r"`+", content)), default=0)
+        fence = "`" * max(3, longest + 1)
+        lines.append(f"{fence}\n{content}\n{fence}\n")
         if why:
             lines.append(f"\n**Why:** {why}\n")
+        for source in sources:
+            if not isinstance(source, Mapping) or not isinstance(source.get("uri", ""), str):
+                return error_comment(MALFORMED_RESPONSE_CODE)
+            if source.get("uri"):
+                lines.append(f"\n**Source:** {source['uri']}\n")
     return "".join(lines)
 
 

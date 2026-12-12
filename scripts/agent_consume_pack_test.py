@@ -139,6 +139,40 @@ class ConsumeItemsFallback(unittest.TestCase):
         self.assertNotIn("**Why:**", out)
 
 
+class ConsumeNativeItems(unittest.TestCase):
+    revision = "blake3:" + "a" * 64
+    rule = dict(entityKind="rule", ruleId="rule_a", entityRevision=revision)
+    span = dict(entityKind="evidence_span", evidenceSpanId="ev_b", entityRevision=revision,
+                sessionId="ses_c", startLine=2, endLine=8)
+
+    def render(self, *items):
+        return consume({"success": True, "data": {"pack": {"items": list(items)}}})
+
+    def test_native_items_keep_selection_identity_citations_and_fences(self):
+        out = self.render(
+            dict(self.rule, content="one\n```\ntwo", why="matched a rule"),
+            dict(self.span, provenance=[{"uri": "cass://ses_c#L2-L8"}]),
+        )
+        self.assertLess(out.index("rule_a"), out.index("ev_b"))
+        self.assertEqual(out.count(self.revision), 2)
+        self.assertIn("ses_c L2-L8", out)
+        self.assertIn("**Why:** matched a rule", out)
+        self.assertIn("**Source:** cass://ses_c#L2-L8", out)
+        self.assertIn("````\none\n```\ntwo\n````", out)
+
+    def test_malformed_items_never_yield_partial_fragments(self):
+        for item in (
+            dict(self.rule, memoryId="mem_wrong"), dict(self.span, ruleId="rule_a"),
+            dict(self.rule, ruleId="ev_a"), dict(self.rule, startLine=2),
+            dict(self.span, entityRevision=""), dict(self.span, startLine=True),
+            dict(self.span, endLine=1), dict(self.span, sessionId=""),
+            {"evidenceSpanId": "ev_b"}, {"entityKind": "unknown"},
+            {"content": []}, {"provenance": [None]}, {"provenance": [{"uri": []}]},
+        ):
+            with self.subTest(item=item):
+                self.assertEqual(self.render(self.rule, item), "<!-- ee error: malformed_pack_response -->")
+
+
 class ConsumeErrorEnvelope(unittest.TestCase):
     """`success: false` responses produce an HTML comment, not silent empty."""
 
