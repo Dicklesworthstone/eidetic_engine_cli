@@ -5059,7 +5059,8 @@ impl SearchHit {
 
     #[must_use]
     fn why(&self) -> String {
-        self.explanation
+        let mut reason = self
+            .explanation
             .as_ref()
             .map(|explanation| explanation.summary.clone())
             .unwrap_or_else(|| {
@@ -5070,7 +5071,18 @@ impl SearchHit {
                     self.score,
                     self.score_kind(),
                 )
-            })
+            });
+        if self.doc_id.starts_with("ev_")
+            && self
+                .metadata
+                .as_ref()
+                .is_some_and(|md| md["selectionReason"] == REPEATED_PROMPT_REPLY)
+        {
+            reason.push_str(
+                " Multiple sessions contain this reply to the repeated prompt. It fills the last slot in place of another copy of the prompt.",
+            );
+        }
+        reason
     }
 
     #[must_use]
@@ -11543,6 +11555,123 @@ fn truncate_hits_to_limit(hits: &mut Vec<SearchHit>, limit: u32) {
     }
 }
 
+const REPEATED_PROMPT_REPLY: &str = "repeated_prompt_reply";
+
+/// A page full of copies of the same question can hide the answer even
+/// when the engine retrieved it. Only use the already admitted, quality-
+/// ordered pool. The packer has its own selection policy and needs its
+/// whole candidate prefix.
+fn select_search_page(hits: &mut Vec<SearchHit>, limit: u32, query: &str) {
+    let size = limit as usize;
+    if size >= 2
+        && hits.len() > size
+        && let Some(index) = repeated_prompt_reply(hits, size, query)
+    {
+        hits.swap(size - 1, index);
+        if let Some(metadata) = hits[size - 1].metadata.as_mut() {
+            metadata["selectionReason"] = serde_json::Value::from(REPEATED_PROMPT_REPLY);
+        }
+    }
+    truncate_hits_to_limit(hits, limit);
+}
+
+fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option<usize> {
+    // Live evidence hydration owns these fields. A hash or a truncated
+    // preview cannot establish that different sessions say the same thing.
+    fn turn<'a>(hit: &'a SearchHit, role: &str) -> Option<&'a serde_json::Value> {
+        let md = hit.metadata.as_ref()?;
+        (hit.doc_id.starts_with("ev_")
+            && md["producer_kind"] == "cass_import"
+            && md["span_kind"] == "message"
+            && md["role"] == role
+            && md["search_eligibility"] == "admitted"
+            && md["pack_eligibility"] == "admitted"
+            && md["secret_redaction_status"] == "clean"
+            && md["instruction_risk"] == "none"
+            && md["content_hash"]
+                .as_str()
+                .is_some_and(|hash| !hash.is_empty())
+            && (md["content_truncated"] == "false"
+                || md["content_truncated"].as_bool() == Some(false)))
+        .then_some(md)
+    }
+
+    let (page, tail) = hits.split_at(size);
+    let first = turn(page.first()?, "user")?;
+    let prompt = first["content"].as_str()?;
+    let same_scope = |md: &serde_json::Value| {
+        [
+            "workspace_id",
+            "security_policy_epoch",
+            "screening_version",
+            "canonical_provenance_revision",
+        ]
+        .iter()
+        .all(|key| first[*key].as_str().is_some_and(|s| !s.is_empty()) && md[*key] == first[*key])
+    };
+    let mut sessions = BTreeMap::new();
+    for (position, hit) in page.iter().enumerate() {
+        let md = turn(hit, "user")?;
+        let session = md["session_id"].as_str()?;
+        let end = md["end_line"].as_str()?.parse::<u64>().ok()?;
+        if session.is_empty()
+            || end == 0
+            || md["content"] != prompt
+            || !same_scope(md)
+            || sessions.insert(session, (position, end)).is_some()
+        {
+            return None;
+        }
+    }
+    let terms = normalized_lexical_terms(query);
+    let matches_subject = |body: &str| !terms.is_disjoint(&normalized_lexical_terms(body));
+    if !matches_subject(prompt.strip_prefix("user: ").unwrap_or(prompt)) {
+        return None;
+    }
+    let mut reply = None;
+    let mut supporters = BTreeSet::new();
+    let mut best = None;
+    for (offset, hit) in tail.iter().enumerate() {
+        let Some(md) = hit.metadata.as_ref() else {
+            continue;
+        };
+        if !hit.doc_id.starts_with("ev_") || md["role"] != "assistant" {
+            continue;
+        }
+        let session = md["session_id"].as_str()?;
+        let Some(&(position, end)) = sessions.get(session) else {
+            continue;
+        };
+        if md["start_line"].as_str()?.parse::<u64>().ok()? <= end {
+            continue;
+        }
+        // An incomplete later reply in a represented session could be
+        // a correction. Don't infer agreement from the remaining subset.
+        let md = turn(hit, "assistant")?;
+        if !same_scope(md) {
+            return None;
+        }
+        let content = md["content"].as_str()?;
+        if !matches_subject(content.strip_prefix("assistant: ").unwrap_or(content)) {
+            continue;
+        }
+        // Don't pick a side between different answers or versions. Choose
+        // the highest-ranked witness whose prompt remains on the page.
+        if reply.is_some_and(|previous| previous != content) {
+            return None;
+        }
+        reply = Some(content);
+        supporters.insert(session);
+        if position + 1 < size && best.is_none() {
+            best = Some(size + offset);
+        }
+    }
+    if supporters.len() < 2 {
+        return None;
+    }
+    best
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct RelevanceFloorCounts {
     considered: usize,
@@ -12460,7 +12589,11 @@ async fn run_search_inner_with_performance(
             drop(global_feedback_snapshot);
             trace.record_elapsed("search::qualityScoring", quality_start);
             let truncate_start = Instant::now();
-            truncate_hits_to_limit(&mut above_floor, effective_limit);
+            if retrieval_only {
+                truncate_hits_to_limit(&mut above_floor, effective_limit);
+            } else {
+                select_search_page(&mut above_floor, effective_limit, &options.query);
+            }
             trace.record_elapsed("search::truncate", truncate_start);
             let preload_start = Instant::now();
             preload_returned_search_memories(
@@ -13261,7 +13394,7 @@ async fn run_diag_search_in_snapshot(
         None,
         &mut degraded,
     );
-    truncate_hits_to_limit(&mut above_floor, effective_limit);
+    select_search_page(&mut above_floor, effective_limit, &options.query);
     let kept = above_floor.len();
     let dropped = below_floor.len();
     let query_assist_candidates =
@@ -32158,6 +32291,100 @@ mod tests {
             rerank_score: None,
             metadata: None,
             explanation: None,
+        }
+    }
+
+    fn repeated_question_candidates() -> Vec<SearchHit> {
+        let turn = |id: &str, session: &str, role: &str, line: &str, text: &str, score| {
+            let mut hit = synthetic_hit(id, score);
+            hit.metadata = Some(serde_json::json!({
+                "workspace_id": "workspace-a", "session_id": session, "role": role,
+                "start_line": line, "end_line": line, "content_hash": format!("hash-of-{id}"),
+                "producer_kind": "cass_import", "span_kind": "message",
+                "screening_version": "1", "security_policy_epoch": "2",
+                "canonical_provenance_revision": "1", "content_truncated": "false",
+                "search_eligibility": "admitted", "pack_eligibility": "admitted",
+                "secret_redaction_status": "clean", "instruction_risk": "none",
+                "content": format!("{role}: {text}")
+            }));
+            hit
+        };
+        let prompt = "Where are settings loaded?";
+        let answer = "The settings loader reads config.toml.";
+        vec![
+            turn("ev_1", "a", "user", "1", prompt, 0.9),
+            turn("ev_2", "b", "user", "1", prompt, 0.9),
+            turn("ev_3", "c", "user", "1", prompt, 0.9),
+            turn("ev_4", "other", "assistant", "2", answer, 0.8),
+            turn("ev_5", "c", "assistant", "2", answer, 0.7),
+            turn("ev_6", "a", "assistant", "3", answer, 0.6),
+        ]
+    }
+
+    #[test]
+    fn repeated_prompt_reply_keeps_ranked_witness_and_its_question() -> TestResult {
+        let mut hits = repeated_question_candidates();
+        let expected = hits[5].clone();
+        select_search_page(&mut hits, 3, "settings loader");
+        let ids = hits.iter().map(|h| h.doc_id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["ev_1", "ev_2", "ev_6"]);
+        assert_eq!(hits[2].score, expected.score);
+        let md = hits[2].metadata.as_ref().ok_or("missing reply")?;
+        assert_eq!(md["session_id"], "a");
+        assert_eq!(md["content_hash"], "hash-of-ev_6");
+        assert_eq!(md["selectionReason"], REPEATED_PROMPT_REPLY);
+        assert!(hits[2].why().contains("repeated prompt"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_prompt_reply_preserves_distinct_or_uncertain_results() -> TestResult {
+        let baseline = repeated_question_candidates();
+        for (index, key, value) in [
+            (1, "workspace_id", "another"),
+            (1, "session_id", "a"),
+            (1, "content", "user: Where are settings loaded in 1.2.0?"),
+            (1, "content_truncated", "true"),
+            (1, "instruction_risk", "high"),
+            (4, "session_id", "a"),
+            (4, "start_line", "1"),
+            (4, "canonical_provenance_revision", "2"),
+            (4, "security_policy_epoch", "3"),
+            (4, "secret_redaction_status", "redacted"),
+            (4, "content_truncated", "true"),
+            (4, "content", "assistant: Settings moved to prefs.toml."),
+            (5, "producer_kind", "derived"),
+            (5, "content_hash", ""),
+            (5, "search_eligibility", "denied"),
+            (5, "pack_eligibility", "denied"),
+            (5, "role", "tool"),
+        ] {
+            let mut hits = baseline.clone();
+            hits[index].metadata.as_mut().ok_or("missing turn")?[key] = value.into();
+            select_search_page(&mut hits, 3, "settings loader");
+            assert_eq!(hits[2].doc_id, "ev_3", "{index} {key}");
+        }
+        for id in ["mem_2", "rule_2", "sess_2"] {
+            let mut hits = baseline.clone();
+            hits[1].doc_id = id.to_owned();
+            select_search_page(&mut hits, 3, "settings loader");
+            assert_eq!(hits[2].doc_id, "ev_3");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_prompt_reply_requires_supply_and_query_support() {
+        for query in ["", "user assistant", "unrelated citrus", "loader"] {
+            let mut hits = repeated_question_candidates();
+            select_search_page(&mut hits, 3, query);
+            assert_eq!(hits[2].doc_id, "ev_3");
+        }
+        for limit in [0, 1, 3, 100] {
+            let mut hits = repeated_question_candidates();
+            hits.truncate(3);
+            select_search_page(&mut hits, limit, "settings loader");
+            assert_eq!(hits.len(), limit.min(3) as usize);
         }
     }
 
