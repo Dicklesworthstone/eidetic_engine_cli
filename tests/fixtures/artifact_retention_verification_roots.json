@@ -103,7 +103,7 @@
     {
       "label": "tmp_e2e_workspaces",
       "category": "e2e_retained_workspaces",
-      "pathSource": "TMPDIR",
+      "pathSource": "TMPDIR/ee-e2e*",
       "retentionReason": "temporary E2E workspaces and J1 stdout/stderr side artifacts",
       "defaultTtlDays": 7,
       "beadCloseoutRequired": false,

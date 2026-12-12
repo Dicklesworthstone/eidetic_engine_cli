@@ -173,7 +173,7 @@ record_binary_witness
 IMPOSSIBLE_MIN_FREE_BYTES="18446744073709551615"
 report="$(PATH="$FAKE_BIN:$PATH" HOME="$FAKE_HOME" "$EE_BINARY" --workspace "$WORKSPACE" diag disk-pressure --json \
     --top-limit 3 --consumer-depth 1 --consumer-entry-limit 100)"
-artifacts_report="$(CARGO_TARGET_DIR="$WORKSPACE/target" \
+artifacts_report="$(env -u EPIC_RETENTION_MANIFEST CARGO_TARGET_DIR="$WORKSPACE/target" \
     TMPDIR="$WORKSPACE/tmp" \
     HOME="$FAKE_HOME" \
     EE_TEST_LOG_PATH="$WORKSPACE/tmp/j1.jsonl" \
@@ -206,6 +206,9 @@ apply_report="$(HOME="$FAKE_HOME" "$EE_BINARY" --workspace "$WORKSPACE" artifact
 restore_original="$WORKSPACE/target/restored/missing.o"
 restore_destination="$DESTINATION/ee-relocated-artifacts/target/restored/missing.o"
 restore_size_bytes="$(wc -c < "$restore_destination" | tr -d ' ')"
+# Known answer for printf 'restored artifact bytes\n' | b3sum. Computing
+# this from the file under test would also accept corrupted fixture bytes.
+restore_hash="blake3:5533b3cee45f1a9a609af56e6229f3e2a06bc6c0fd4f365715b701c77cda085f"
 jq -n \
     --arg schema "ee.artifact.relocation.v1" \
     --arg version "p6-e2e" \
@@ -217,6 +220,7 @@ jq -n \
     --arg restore_command "ee artifact relocate --restore --manifest $RESTORE_MANIFEST --json" \
     --arg original "$restore_original" \
     --arg destination "$restore_destination" \
+    --arg digest "$restore_hash" \
     --argjson size_bytes "$restore_size_bytes" \
     '{
       schema: $schema,
@@ -234,8 +238,8 @@ jq -n \
         kind: "file",
         sizeBytes: $size_bytes,
         mtimeUnixSeconds: null,
-        blake3: null,
-        status: "planned"
+        blake3: $digest,
+        status: "copied"
       }]
     }' > "$RESTORE_MANIFEST"
 restore_report="$(HOME="$FAKE_HOME" "$EE_BINARY" --workspace "$WORKSPACE" artifact relocate \
@@ -339,16 +343,28 @@ assert_jq "$artifacts_report" '.data.summary.j1LogConfigured' "true" \
     "artifact_retention_j1_log_configured"
 assert_jq "$artifacts_report" '.data.summary.retentionManifestConfigured' "true" \
     "artifact_retention_manifest_configured"
-assert_jq "$artifacts_report" '(.data.roots | map(.label) |
-    index("tests_audit_artifacts") != null
-    and index("cargo_target_e2e") != null
-    and index("golden_artifacts") != null
-    and index("bench_artifacts") != null
-    and index("support_bundles") != null
-    and index("j1_current_log") != null
-    and index("current_retention_manifest") != null
-    and index("agent_mail_archive") != null)' "true" \
-    "artifact_retention_expected_roots"
+# The child process above supplies both optional roots. Check its live
+# retention policy, including budgets and per-root action permissions.
+if jq -e \
+    --slurpfile verification "$REPO_ROOT/tests/fixtures/artifact_retention_verification_roots.json" \
+    --slurpfile mail "$REPO_ROOT/tests/fixtures/artifact_retention_agent_mail_roots.json" '
+    ($verification[0].roots + $mail[0].roots) as $expected |
+    .data.roots as $actual |
+    ($expected | length) == ($expected | unique_by(.label) | length)
+    and ($actual | map(.label) | sort) == ($expected | map(.label) | sort)
+    and all($expected[]; . as $spec |
+        ($actual[] | select(.label == $spec.label)) as $root |
+        all(["category", "pathSource", "retentionReason", "defaultTtlDays",
+             "beadCloseoutRequired", "budget"][];
+            . as $key | ($root | has($key)) and ($spec | has($key)) and $root[$key] == $spec[$key])
+        and ($spec.expectedActions | index($root.recommendedAction) != null)
+        and ($spec.forbiddenActions | index($root.recommendedAction) == null))
+    ' <<<"$artifacts_report" >/dev/null; then
+    e2e_log_assert_eq "matched" "matched" "artifact_retention_expected_roots"
+else
+    e2e_log_assert_eq "mismatch" "matched" "artifact_retention_expected_roots" || true
+    exit 1
+fi
 assert_jq "$artifacts_report" '(.data.roots | any(
     .label == "agent_mail_archive"
     and .exists == true
@@ -459,6 +475,10 @@ _e2e_emit_event "disk_pressure_e2e_summary" \
     "mutation" "copy_preserve_only" \
     "asserts_pass" "$EE_TEST_LOG_ASSERTS_PASS" \
     "asserts_fail" "$EE_TEST_LOG_ASSERTS_FAIL"
+
+if [ "$EE_TEST_LOG_ASSERTS_FAIL" -gt 0 ]; then
+    exit 1
+fi
 
 jq -n \
     --arg schema "ee.disk_pressure.e2e.v1" \
