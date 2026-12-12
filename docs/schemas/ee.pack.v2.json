@@ -16,6 +16,11 @@
       "additionalProperties": false,
       "properties": {
         "command": { "type": "string", "const": "pack" },
+        "ledgerPackId": {
+          "type": "string",
+          "pattern": "^pack_[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+          "description": "Workspace selection record committed by this call. Use for pack replay or diff. Absent when no record was committed."
+        },
         "cards": {
           "type": "array",
           "description": "Presentation of measurements from the delivered pack. Card detail does not affect pack identity.",
@@ -327,6 +332,7 @@
     "summary": [
       "command",
       "embed_backend",
+      "ledgerPackId",
       "request",
       "pack",
       "budget",
@@ -334,7 +340,7 @@
       "pagination",
       "degraded"
     ],
-    "standard": ["command", "embed_backend", "request", "pack", "items", "pagination", "degraded"],
+    "standard": ["command", "embed_backend", "ledgerPackId", "request", "pack", "items", "pagination", "degraded"],
     "full": ["*"]
   },
   "$defs": {

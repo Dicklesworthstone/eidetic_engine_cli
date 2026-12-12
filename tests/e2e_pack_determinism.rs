@@ -288,6 +288,8 @@ fn quantize_pack_score_field(object: &mut serde_json::Map<String, serde_json::Va
 fn normalize_pack_envelope(stdout: &str) -> Result<String, String> {
     let mut envelope: serde_json::Value =
         serde_json::from_str(stdout).map_err(|error| format!("pack envelope not JSON: {error}"))?;
+    // Each write is checked against its own row before comparing canonical fields.
+    envelope["data"]["ledgerPackId"] = serde_json::json!("[PACK_ID]");
     if !ee::obs::normalize_pack_slo_measurements(&mut envelope)? {
         return Err("pack envelope missing SLO measurements".to_owned());
     }
@@ -384,6 +386,7 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
 
     let mut hashes = Vec::new();
     let mut outputs = Vec::new();
+    let mut ledger_ids = std::collections::BTreeSet::new();
 
     for i in 0..5 {
         let output = run_ee(&query_args)?;
@@ -391,10 +394,27 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
 
         let stdout = stdout_string(&output)?;
         let json = stdout_json(&output)?;
-        let normalized = normalize_pack_envelope(&stdout)?;
-
         let hash =
             extract_pack_hash(&json).ok_or_else(|| format!("run {i}: missing pack.hash field"))?;
+        let id = json
+            .pointer("/data/ledgerPackId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("run {i}: missing committed ledger ID"))?;
+        ensure(
+            ledger_ids.insert(id.to_owned()),
+            format!("run {i}: repeated a prior call's ledger ID"),
+        )?;
+        let committed = pack_record_ids_for_selection(
+            tempdir.path(),
+            "code review and testing",
+            &hash,
+            &extract_item_ids(&json),
+        )?;
+        ensure(
+            committed.iter().any(|record| record == id),
+            format!("run {i}: response ID does not identify the selected items"),
+        )?;
+        let normalized = normalize_pack_envelope(&stdout)?;
 
         hashes.push(hash);
         outputs.push(normalized);
@@ -689,10 +709,15 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     assert_pack_ledger_persisted(tempdir.path(), query_text, &first_hash, &first_item_ids)?;
     let before_ids =
         pack_record_ids_for_selection(tempdir.path(), query_text, &first_hash, &first_item_ids)?;
-    let first_pack_id = before_ids
-        .first()
-        .ok_or_else(|| "first pack record id missing".to_owned())?
-        .clone();
+    let first_pack_id = first_json
+        .pointer("/data/ledgerPackId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "first pack response missing ledgerPackId".to_owned())?
+        .to_owned();
+    ensure(
+        before_ids.contains(&first_pack_id),
+        "first pack response must identify the committed selection",
+    )?;
 
     let replay = run_ee(&[
         "--json",
@@ -813,13 +838,39 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     assert_pack_ledger_persisted(tempdir.path(), query_text, &second_hash, &second_item_ids)?;
     let after_ids =
         pack_record_ids_for_selection(tempdir.path(), query_text, &second_hash, &second_item_ids)?;
-    let second_pack_id = after_ids
-        .iter()
-        .find(|id| !before_ids.contains(id))
-        .ok_or_else(|| {
-            format!("second pack record id missing; before={before_ids:?}, after={after_ids:?}")
-        })?
-        .clone();
+    let second_pack_id = second_json
+        .pointer("/data/ledgerPackId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "second pack response missing ledgerPackId".to_owned())?
+        .to_owned();
+    ensure(
+        after_ids.contains(&second_pack_id) && !before_ids.contains(&second_pack_id),
+        "same hash must still return the second call's own committed selection",
+    )?;
+
+    let preview = |target: &str| {
+        run_ee(&[
+            "--json",
+            "--workspace",
+            &workspace,
+            "outcome",
+            "--pack",
+            target,
+            "--item",
+            "1",
+            "--signal",
+            "helpful",
+            "--dry-run",
+        ])
+    };
+    let ambiguous = preview(&first_hash)?;
+    ensure(
+        !ambiguous.status.success() && stdout_string(&ambiguous)?.contains("ledgerPackId"),
+        "a shared hash cannot identify the intended outcome record",
+    )?;
+    for id in [&first_pack_id, &second_pack_id] {
+        ensure_command_success(&preview(id)?, "preview by committed ledger ID")?;
+    }
 
     let diff = run_ee(&[
         "--json",

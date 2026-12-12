@@ -4876,6 +4876,14 @@ mod tests {
     fn normalize_context_pack_json(json: &str) -> Result<String, String> {
         let mut value: serde_json::Value = serde_json::from_str(json)
             .map_err(|error| format!("pack golden output must be JSON: {error}"))?;
+        let id = value
+            .pointer_mut("/data/ledgerPackId")
+            .ok_or_else(|| "persisting pack must return a ledger ID".to_owned())?;
+        id.as_str()
+            .ok_or_else(|| "ledger ID must be a string".to_owned())?
+            .parse::<ee::models::PackId>()
+            .map_err(|error| format!("invalid ledger ID: {error}"))?;
+        *id = serde_json::json!("[PACK_ID]");
         normalize_context_pack_snapshot_identity(&mut value)?;
         if !ee::obs::normalize_pack_slo_measurements(&mut value)? {
             return Err("pack golden output missing producer SLO measurements".to_owned());

@@ -49602,7 +49602,7 @@ fn load_pack_record(
         .ok_or_else(|| DomainError::NotFound {
             resource: "pack".to_string(),
             id: public_pack_id,
-            repair: Some("Check the pack ID from `ee why <memory-id> --json`.".to_string()),
+            repair: Some("Use data.ledgerPackId from the original `ee pack --json` response in this workspace.".to_string()),
         })
 }
 
@@ -53980,8 +53980,8 @@ fn resolve_outcome_pack_item_target(
                 message: format!("Failed to look up pack record {public_pack_id}: {error}"),
                 repair: Some("ee doctor --json".to_owned()),
             })?;
-    // Agents usually hold data.pack.hash (the response never exposes the
-    // persisted row id), so accept a canonical pack hash as the address too.
+    // Prefer data.ledgerPackId for a specific invocation. Outcome also accepts
+    // a canonical content hash when the relevant selection is unambiguous.
     let record = if let Some(record) = direct_record {
         if record.workspace_id != expected_workspace_id {
             return Err(DomainError::Usage {
@@ -53993,54 +53993,39 @@ fn resolve_outcome_pack_item_target(
         }
         record
     } else if crate::db::is_canonical_blake3_hash(pack_id) {
-        let mut matched = None;
         let pack_ids = connection
-            .list_pack_record_ids_by_hash_for_workspace(&expected_workspace_id, pack_id, 16)
+            .list_pack_record_ids_by_hash_for_workspace(&expected_workspace_id, pack_id, 2)
             .map_err(|error| DomainError::Storage {
                 message: format!("Failed to scan pack records by hash: {error}"),
                 repair: Some("ee doctor --json".to_owned()),
             })?;
-        for candidate_id in pack_ids {
-            let Some(candidate) = connection.get_pack_record(&candidate_id).map_err(|error| {
-                DomainError::Storage {
-                    message: format!(
-                        "Failed to load a pack record during hash resolution: {error}"
-                    ),
-                    repair: Some("ee doctor --json".to_owned()),
-                }
-            })?
-            else {
-                continue;
-            };
-            if candidate.workspace_id != expected_workspace_id {
-                return Err(DomainError::Usage {
-                    message: format!(
-                        "{PACK_LEDGER_MISSING_CODE}: matching pack changed workspace during hash resolution"
-                    ),
-                    repair: Some("Inspect the database with `ee doctor --json`.".to_owned()),
-                });
-            }
-            let parsed = crate::db::parse_stored_pack_ledger(&candidate);
-            if parsed.available_ledger().is_none() {
-                return Err(DomainError::Usage {
-                    message: format!(
-                        "{PACK_LEDGER_MISSING_CODE}: matching pack replay evidence is unavailable (status {})",
-                        parsed.status.as_str()
-                    ),
-                    repair: Some("Inspect the database with `ee doctor --json`.".to_owned()),
-                });
-            }
-            matched = Some(candidate);
-            break;
+        if pack_ids.len() > 1 {
+            return Err(DomainError::Usage {
+                message: "Multiple selections share this pack hash.".to_owned(),
+                repair: Some(
+                    "Pass --pack with data.ledgerPackId from the original pack response."
+                        .to_owned(),
+                ),
+            });
         }
-        matched.ok_or_else(|| DomainError::Usage {
+        let candidate_id = pack_ids.first().ok_or_else(|| DomainError::Usage {
             message: format!(
                 "{PACK_LEDGER_MISSING_CODE}: no verified persisted pack with that hash exists in this workspace"
             ),
             repair: Some(
                 "Re-run the pack without --read-only, or pass the memory id directly.".to_owned(),
             ),
-        })?
+        })?;
+        let candidate = load_pack_record(&connection, candidate_id)?;
+        if candidate.workspace_id != expected_workspace_id || candidate.pack_hash != pack_id {
+            return Err(DomainError::Usage {
+                message: format!(
+                    "{PACK_LEDGER_MISSING_CODE}: matching pack changed identity during hash resolution"
+                ),
+                repair: Some("Inspect the database with `ee doctor --json`.".to_owned()),
+            });
+        }
+        candidate
     } else {
         return Err(DomainError::Usage {
             message: format!(

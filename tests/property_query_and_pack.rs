@@ -384,6 +384,15 @@ fn context_canonical_json_bytes(workspace: &Path, args: &[String]) -> Result<Vec
     let stdout = run_ee_checked(workspace, args, "ee context", "measured")?;
     let mut value: serde_json::Value = serde_json::from_str(&stdout)
         .map_err(|error| format!("context stdout not JSON: {error}"))?;
+    // Independent stores allocate their own IDs for the same canonical pack.
+    let id = value
+        .pointer_mut("/data/ledgerPackId")
+        .ok_or_else(|| "persisting pack must return a ledger ID".to_owned())?;
+    id.as_str()
+        .ok_or_else(|| "ledger ID must be a string".to_owned())?
+        .parse::<ee::models::PackId>()
+        .map_err(|error| format!("invalid ledger ID: {error}"))?;
+    *id = serde_json::json!("[PACK_ID]");
     strip_volatile_fields(&mut value);
     // bd-j3reo / bd-4w1up: strip_volatile_fields does not apply the registered
     // timing channel (src/obs/volatile_fields.rs, bd-8ig10). The wall-clock

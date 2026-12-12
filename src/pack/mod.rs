@@ -4973,6 +4973,7 @@ impl ContextResponse {
             serving: None,
             data: ContextResponseData {
                 command: PACK_COMMAND,
+                ledger_pack_id: None,
                 embed_backend: EmbedBackend::HashFallback,
                 request,
                 recency_reference_unix_minute: None,
@@ -5039,6 +5040,7 @@ impl ContextResponse {
             serving: None,
             data: ContextResponseData {
                 command,
+                ledger_pack_id: None,
                 embed_backend,
                 request: request.clone(),
                 recency_reference_unix_minute: cached
@@ -5093,6 +5095,8 @@ impl ContextResponse {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextResponseData {
     pub command: &'static str,
+    /// Selection committed by this invocation. Never part of pack identity or L2.
+    pub ledger_pack_id: Option<String>,
     pub embed_backend: EmbedBackend,
     pub request: ContextRequest,
     /// UTC epoch minute used for recency. Live pack identity binds the

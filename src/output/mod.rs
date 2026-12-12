@@ -1853,6 +1853,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
             FieldProfile::Summary => &[
                 "command",
                 "embed_backend",
+                "ledgerPackId",
                 "request",
                 "pack",
                 "budget",
@@ -1863,6 +1864,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
             FieldProfile::Standard => &[
                 "command",
                 "embed_backend",
+                "ledgerPackId",
                 "request",
                 "pack",
                 "items",
@@ -3708,6 +3710,9 @@ pub fn render_context_response_json_with_options(
     b.field_bool("success", response.success);
     b.field_object("data", |d| {
         d.field_str("command", response.data.command);
+        if let Some(id) = &response.data.ledger_pack_id {
+            d.field_str("ledgerPackId", &crate::models::public_pack_id(id));
+        }
         if let Some(serving) = &response.serving {
             d.field_str("servingPath", serving.path.as_str());
             d.field_str("retrievalPath", serving.retrieval_path());
@@ -4219,6 +4224,14 @@ fn context_response_cached_json_with_top_level_degraded(
     let Some(object) = value.as_object_mut() else {
         return cached_json.to_owned();
     };
+    // Cache replay never commits a record, even if a cached envelope contains
+    // the original producer's delivery metadata.
+    if let Some(data) = object
+        .get_mut("data")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        data.remove("ledgerPackId");
+    }
     if !object.contains_key("degraded") {
         let degraded = object
             .get("data")
@@ -4438,6 +4451,9 @@ pub fn render_context_response_jsonl(response: &ContextResponse) -> String {
     let mut header = JsonBuilder::with_capacity(256);
     header.field_str("schema", "ee.context.jsonl.header.v1");
     header.field_str("packHash", context_pack_hash(response));
+    if let Some(id) = &response.data.ledger_pack_id {
+        header.field_str("ledgerPackId", &crate::models::public_pack_id(id));
+    }
     header.field_str("query", &response.data.request.query);
     header.field_u32("usedTokens", response.data.pack.used_tokens);
     header.field_u32("maxTokens", response.data.pack.budget.max_tokens());
@@ -25244,6 +25260,7 @@ mod tests {
             "success": true,
             "data": {
                 "command": "pack",
+                "ledgerPackId": "pack_00000000000000000000000001",
                 "embed_backend": "hash_fallback",
                 "pack": {
                     "schema": crate::models::PACK_SCHEMA_V2,
@@ -25267,6 +25284,7 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&rendered).map_err(|error| error.to_string())?;
 
+        assert!(parsed.pointer("/data/ledgerPackId").is_none());
         ensure_top_level_degraded_mirrors_data_degraded(&parsed, "cached context response")?;
         ensure_equal(
             &parsed["degraded"][0]["code"].as_str(),

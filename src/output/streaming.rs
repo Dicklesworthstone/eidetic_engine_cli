@@ -230,6 +230,9 @@ pub struct TrailerFrame {
     pub kind: &'static str,
     pub pack_id: String,
     pub pack_hash: String,
+    /// Durable workspace record, distinct from the stream correlation ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ledger_pack_id: Option<String>,
     pub total_items: u32,
     pub used_tokens: u32,
     pub selection_audit: BTreeMap<String, JsonValue>,
@@ -260,6 +263,7 @@ impl TrailerFrame {
             kind: "trailer",
             pack_id: pack_id.into(),
             pack_hash: pack_hash.into(),
+            ledger_pack_id: None,
             total_items,
             used_tokens,
             selection_audit: BTreeMap::new(),
@@ -622,6 +626,11 @@ pub fn context_response_stream_frames(
         response.data.pack.used_tokens,
         options.completed_at,
     );
+    trailer.ledger_pack_id = response
+        .data
+        .ledger_pack_id
+        .as_deref()
+        .map(crate::models::public_pack_id);
     trailer.selection_audit = optional_object(&pack, "selectionAudit")?.unwrap_or_default();
     trailer.quality = optional_object(&pack, "quality")?.unwrap_or_default();
     trailer.skipped_total = optional_u32(&pack, "skippedTotal")?;
@@ -1109,6 +1118,23 @@ mod tests {
             trailer.total_items,
             u32::try_from(response.data.pack.items.len()).unwrap()
         );
+    }
+
+    #[test]
+    fn only_a_committed_pack_gets_a_replay_handle_in_the_trailer() {
+        let mut response = context_response_fixture();
+        let original = context_response_stream_frames(&response, stream_options()).unwrap();
+        let id = crate::models::PackId::from_uuid(uuid::Uuid::from_u128(27)).to_string();
+        response.data.ledger_pack_id = Some(id.clone());
+        let committed = context_response_stream_frames(&response, stream_options()).unwrap();
+        let last = original.len() - 1;
+        assert_eq!(&original[..last], &committed[..last]);
+        let before = serde_json::to_value(&original[last]).unwrap();
+        let after = serde_json::to_value(&committed[last]).unwrap();
+        assert!(before.get("ledgerPackId").is_none());
+        assert_eq!(after["ledgerPackId"], id);
+        assert_eq!(after["packId"], before["packId"]);
+        assert_eq!(after["packHash"], before["packHash"]);
     }
 
     #[test]

@@ -3404,17 +3404,20 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
 
     let pack_connection = DbConnection::open(DatabaseConfig::file(database_path.clone()))
         .map_err(|error| format!("open database for CASS pack inspection: {error}"))?;
-    let persisted_pack_ids = pack_connection
-        .list_recent_pack_record_ids_for_workspace(&stored_workspace_id, 10)
-        .map_err(|error| format!("list CASS direct-evidence pack records: {error}"))?;
-    let direct_evidence_pack_id = persisted_pack_ids
-        .first()
-        .cloned()
-        .ok_or_else(|| "CASS direct-evidence pack was not persisted".to_owned())?;
+    let direct_evidence_pack_id = string_at(
+        &pack_json,
+        "/data/ledgerPackId",
+        "CASS direct evidence pack",
+    )?;
     let direct_evidence_pack_record = pack_connection
         .get_pack_record(&direct_evidence_pack_id)
         .map_err(|error| format!("load CASS direct-evidence pack record: {error}"))?
         .ok_or_else(|| "CASS direct-evidence pack record disappeared".to_owned())?;
+    ensure_equal(
+        &direct_evidence_pack_record.workspace_id,
+        &stored_workspace_id,
+        "CASS direct-evidence persisted workspace",
+    )?;
     ensure_equal(
         &direct_evidence_pack_record.query,
         &direct_evidence_query,

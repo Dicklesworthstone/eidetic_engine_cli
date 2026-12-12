@@ -110,6 +110,11 @@
         "kind": { "type": "string", "const": "trailer" },
         "packId": { "type": "string" },
         "packHash": { "type": "string" },
+        "ledgerPackId": {
+          "type": "string",
+          "pattern": "^pack_[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+          "description": "Durable selection record from this invocation. The separate packId correlates stream frames."
+        },
         "totalItems": { "type": "integer", "minimum": 0 },
         "usedTokens": { "type": "integer", "minimum": 0 },
         "selectionAudit": {

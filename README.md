@@ -1081,15 +1081,15 @@ for snapshot lifecycle rules.
 
 ### Pack replay evidence
 
-Use `ee pack replay <pack-id> --json` when you need to explain what a historical
-pack actually selected from its persisted ledger. Replay is forensic: it reads
-the stored ledger only after its hash, shape, invariants, and containing-record
-bindings pass, then emits a current-policy-redacted public projection. Missing
-or untrusted ledgers produce empty replay selections rather than falling back
-to denormalized item rows. Replay does not claim that a fresh search would make
-the same choices today. Use a new `ee pack` run when you want
-live re-retrieval against current memories, indexes, graph snapshots, and trust
-state.
+Save `data.ledgerPackId` from `ee pack --json` or its context alias. Calls with
+the same `data.pack.hash` can commit different records. JSONL includes the ID
+in its header and streams in the successful trailer (`packId` identifies the
+stream). Read-only calls, cache-only hits, failed writes and minimal output omit it.
+
+Run `ee pack replay <pack-id> --json` in the same workspace. Replay checks ledger
+hash, shape, invariants and record bindings, then applies current redaction policy.
+Missing or untrusted ledgers yield empty selections without a fallback to item rows.
+Run `ee pack` again for live retrieval against current data, indexes, graphs and trust.
 
 Use `ee pack diff <old-pack-id> <new-pack-id> --json` when a later pack changed
 and you need to separate selection, freshness, redaction, trust, or derived-asset

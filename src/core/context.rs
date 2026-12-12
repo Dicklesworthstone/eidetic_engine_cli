@@ -3013,24 +3013,24 @@ pub(crate) fn finish_coalesced_context_pack_request(
                     options.baseline_write.as_ref(),
                     &mut pack_persistence,
                 )
-                .map_err(|error| error.to_string());
+                .map(Some);
                 persist_connection = Some(connection);
                 result
             }
             Err(error) => Err(error.to_string()),
         }
     } else {
-        Ok(())
+        Ok(None)
     };
 
     check_coalesced_caller_control(deadline_at, cancellation_flag)?;
-    let persist_succeeded = options.persist_pack && persist_result.is_ok();
-    if let Err(persist_error) = persist_result {
+    let persist_succeeded = matches!(persist_result, Ok(Some(_)));
+    if let Err(persist_error) = &persist_result {
         run.response.data.degraded.retain(|entry| {
             entry.code != GLOBAL_ITEMS_NOT_PERSISTED_CODE
                 && entry.code != CROSS_SHARD_ITEMS_NOT_PERSISTED_CODE
         });
-        let (message, repair) = context_pack_persist_failed_message_and_repair(&persist_error);
+        let (message, repair) = context_pack_persist_failed_message_and_repair(persist_error);
         push_degradation(
             &mut run.response.data.degraded,
             "context_pack_persist_failed",
@@ -3103,6 +3103,8 @@ pub(crate) fn finish_coalesced_context_pack_request(
         });
     }
 
+    // The coalesced draft and any shared cache entry must be free of caller IDs.
+    run.response.data.ledger_pack_id = persist_result.ok().flatten();
     Ok(run)
 }
 
@@ -5230,7 +5232,7 @@ async fn run_context_pack_attempt(
                         options.baseline_write.as_ref(),
                         &mut pack_persistence,
                     )
-                    .map_err(|error| error.to_string()),
+                    .map(Some),
                     PackRecordPersistence::Seeded => persist_pack_record_seeded_measured(
                         &connection,
                         &options.workspace_path,
@@ -5243,10 +5245,9 @@ async fn run_context_pack_attempt(
                         options.baseline_write.as_ref(),
                         &mut pack_persistence,
                     )
-                    .map(|_| ())
-                    .map_err(|error| error.to_string()),
+                    .map(Some),
                     PackRecordPersistence::SpeculativeL2Only
-                    | PackRecordPersistence::DeferredToCaller => Ok(()),
+                    | PackRecordPersistence::DeferredToCaller => Ok(None),
                 };
                 persist_connection = Some(connection);
                 result
@@ -5270,7 +5271,7 @@ async fn run_context_pack_attempt(
                                 options.baseline_write.as_ref(),
                                 &mut pack_persistence,
                             )
-                            .map_err(|error| error.to_string()),
+                            .map(Some),
                             PackRecordPersistence::Seeded => persist_pack_record_seeded_measured(
                                 &connection,
                                 &options.workspace_path,
@@ -5283,10 +5284,9 @@ async fn run_context_pack_attempt(
                                 options.baseline_write.as_ref(),
                                 &mut pack_persistence,
                             )
-                            .map(|_| ())
-                            .map_err(|error| error.to_string()),
+                            .map(Some),
                             PackRecordPersistence::SpeculativeL2Only
-                            | PackRecordPersistence::DeferredToCaller => Ok(()),
+                            | PackRecordPersistence::DeferredToCaller => Ok(None),
                         };
                         persist_connection = Some(connection);
                         result
@@ -5302,15 +5302,15 @@ async fn run_context_pack_attempt(
             }
         }
     } else {
-        Ok(())
+        Ok(None)
     };
     if options.persist_pack {
-        run_after_pack_persistence_hook(control.cx, persist_result.is_ok());
+        run_after_pack_persistence_hook(control.cx, matches!(persist_result, Ok(Some(_))));
     }
     control.check()?;
-    let persist_succeeded = options.persist_pack && persist_result.is_ok();
+    let persist_succeeded = matches!(persist_result, Ok(Some(_)));
     pack_persistence.succeeded = persist_succeeded;
-    if let Err(persist_error) = persist_result {
+    if let Err(persist_error) = &persist_result {
         // The "persisted without its global items" notice was added before
         // the write so the persisted record and hash include it. No pack was
         // persisted, so it would now contradict `context_pack_persist_failed`.
@@ -5318,7 +5318,7 @@ async fn run_context_pack_attempt(
             entry.code != GLOBAL_ITEMS_NOT_PERSISTED_CODE
                 && entry.code != CROSS_SHARD_ITEMS_NOT_PERSISTED_CODE
         });
-        let (message, repair) = context_pack_persist_failed_message_and_repair(&persist_error);
+        let (message, repair) = context_pack_persist_failed_message_and_repair(persist_error);
         push_degradation(
             &mut response.data.degraded,
             "context_pack_persist_failed",
@@ -5445,6 +5445,8 @@ async fn run_context_pack_attempt(
             });
         }
     }
+    // Attach only after cache publication. A later cache hit did not commit this row.
+    response.data.ledger_pack_id = persist_result.ok().flatten();
     trace.record_pack_persistence_subspans();
     trace.record_elapsed("total", total_start);
 
@@ -8391,6 +8393,7 @@ fn persist_pack_record(
         None,
         &mut subspans,
     )
+    .map(|_| ())
 }
 
 fn persist_pack_record_measured(
@@ -8403,7 +8406,7 @@ fn persist_pack_record_measured(
     task_lens: Option<&ContextTaskLens>,
     baseline: Option<&PackBaselineWrite>,
     subspans: &mut PackPersistenceSubspans,
-) -> Result<(), String> {
+) -> Result<String, String> {
     persist_pack_record_with_pack_id(
         connection,
         workspace_path,
@@ -8416,7 +8419,6 @@ fn persist_pack_record_measured(
         PackId::now(),
         subspans,
     )
-    .map(|_| ())
 }
 
 #[allow(dead_code, reason = "N4.3 staged token-threaded pack ID helper")]
