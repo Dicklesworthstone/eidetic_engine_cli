@@ -160,6 +160,29 @@ pub struct HeaderFrameInput {
     pub started_at: String,
 }
 
+/// Matches the batch pack's identity fields. Only memories have a memoryId.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "entityKind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ItemIdentity {
+    Rule {
+        rule_id: String,
+        entity_revision: String,
+    },
+    EvidenceSpan {
+        evidence_span_id: String,
+        entity_revision: String,
+        session_id: String,
+        start_line: u32,
+        end_line: u32,
+    },
+    #[serde(untagged)]
+    Memory { memory_id: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemFrame {
@@ -168,7 +191,8 @@ pub struct ItemFrame {
     pub pack_id: String,
     pub seq: u32,
     pub rank: u32,
-    pub memory_id: String,
+    #[serde(flatten)]
+    pub identity: ItemIdentity,
     pub section: String,
     pub content: String,
     pub estimated_tokens: u32,
@@ -195,7 +219,7 @@ impl ItemFrame {
             pack_id: input.pack_id,
             seq: input.seq,
             rank: input.rank,
-            memory_id: input.memory_id,
+            identity: input.identity,
             section: input.section,
             content: input.content,
             estimated_tokens: input.estimated_tokens,
@@ -216,7 +240,7 @@ pub struct ItemFrameInput {
     pub pack_id: String,
     pub seq: u32,
     pub rank: u32,
-    pub memory_id: String,
+    pub identity: ItemIdentity,
     pub section: String,
     pub content: String,
     pub estimated_tokens: u32,
@@ -652,11 +676,49 @@ fn item_frame_from_batch_item(
     let item = value
         .as_object()
         .ok_or(ContextStreamAdapterError::InvalidField("data.pack.items[]"))?;
+    let identity = match (
+        item.get("entityKind"),
+        item.contains_key("memoryId"),
+        item.contains_key("ruleId"),
+        item.contains_key("evidenceSpanId"),
+    ) {
+        (None, true, false, false) => ItemIdentity::Memory {
+            memory_id: required_string(item, "memoryId")?.to_owned(),
+        },
+        (Some(JsonValue::String(kind)), false, true, false) if kind == "rule" => {
+            ItemIdentity::Rule {
+                rule_id: required_string(item, "ruleId")?.to_owned(),
+                entity_revision: required_string(item, "entityRevision")?.to_owned(),
+            }
+        }
+        (Some(JsonValue::String(kind)), false, false, true) if kind == "evidence_span" => {
+            let start_line = required_u32(item, "startLine")?;
+            let end_line = required_u32(item, "endLine")?;
+            if start_line == 0 {
+                return Err(ContextStreamAdapterError::InvalidField("startLine"));
+            }
+            if end_line < start_line {
+                return Err(ContextStreamAdapterError::InvalidField("endLine"));
+            }
+            ItemIdentity::EvidenceSpan {
+                evidence_span_id: required_string(item, "evidenceSpanId")?.to_owned(),
+                entity_revision: required_string(item, "entityRevision")?.to_owned(),
+                session_id: required_string(item, "sessionId")?.to_owned(),
+                start_line,
+                end_line,
+            }
+        }
+        _ => {
+            return Err(ContextStreamAdapterError::InvalidField(
+                "data.pack.items[].identity",
+            ));
+        }
+    };
     let mut frame = ItemFrame::new(ItemFrameInput {
         pack_id: pack_id.to_string(),
         seq,
         rank: required_u32(item, "rank")?,
-        memory_id: required_string(item, "memoryId")?.to_string(),
+        identity,
         section: required_string(item, "section")?.to_string(),
         content: required_string(item, "content")?.to_string(),
         estimated_tokens: required_u32(item, "estimatedTokens")?,
@@ -970,7 +1032,9 @@ mod tests {
             pack_id: "pack_1".to_string(),
             seq,
             rank,
-            memory_id: format!("mem_{rank}"),
+            identity: ItemIdentity::Memory {
+                memory_id: format!("mem_{rank}"),
+            },
             section: "procedural_rules".to_string(),
             content: "Run cargo fmt --check.".to_string(),
             estimated_tokens: 6,
@@ -983,6 +1047,59 @@ mod tests {
             .trust
             .insert("posture".to_string(), JsonValue::from("authoritative"));
         PackStreamFrame::Item(frame)
+    }
+
+    #[test]
+    fn stream_preserves_typed_batch_identities_and_rejects_ambiguous_items() {
+        let mut row = serde_json::json!({
+            "rank": 1, "section": "procedural_rules", "estimatedTokens": 3,
+            "content": "verify", "why": "direct", "memoryId": "mem_1"
+        });
+        let render = |row: &JsonValue| {
+            let item = item_frame_from_batch_item("pack_1", 0, row)?;
+            Ok::<_, ContextStreamAdapterError>(serde_json::to_value(item).unwrap())
+        };
+        let memory = render(&row).unwrap();
+        assert_eq!(memory["memoryId"], "mem_1");
+        assert!(memory.get("entityKind").is_none());
+        row["entityKind"] = "rule".into();
+        row["ruleId"] = "rule_1".into();
+        row["entityRevision"] = "revision".into();
+        assert!(render(&row).is_err());
+        row.as_object_mut().unwrap().remove("memoryId");
+        let rule = render(&row).unwrap();
+        assert_eq!(rule["entityKind"], "rule");
+        assert_eq!(rule["ruleId"], "rule_1");
+        assert_eq!(rule["entityRevision"], "revision");
+        assert!(rule.get("memoryId").is_none());
+        row["entityRevision"] = JsonValue::Null;
+        assert!(render(&row).is_err());
+        row.as_object_mut().unwrap().remove("ruleId");
+        row["entityKind"] = "evidence_span".into();
+        row["evidenceSpanId"] = "ev_1".into();
+        row["entityRevision"] = "revision2".into();
+        row["sessionId"] = "sess_1".into();
+        row["startLine"] = 3.into();
+        row["endLine"] = 2.into();
+        assert!(render(&row).is_err());
+        row["endLine"] = 5.into();
+        let span = render(&row).unwrap();
+        for key in [
+            "entityKind",
+            "evidenceSpanId",
+            "entityRevision",
+            "sessionId",
+            "startLine",
+            "endLine",
+        ] {
+            assert_eq!(span[key], row[key]);
+        }
+        assert!(span.get("memoryId").is_none());
+        row["startLine"] = 0.into();
+        assert!(render(&row).is_err());
+        row["startLine"] = 1.into();
+        row["entityKind"] = "unknown".into();
+        assert!(render(&row).is_err());
     }
 
     fn trailer(total_items: u32) -> PackStreamFrame {
@@ -1099,7 +1216,12 @@ mod tests {
             };
             assert_eq!(frame.seq, u32::try_from(index).unwrap());
             assert_eq!(frame.rank, batch_item.rank);
-            assert_eq!(frame.memory_id, batch_item.memory_id.to_string());
+            assert_eq!(
+                frame.identity,
+                ItemIdentity::Memory {
+                    memory_id: batch_item.memory_id.to_string()
+                }
+            );
             assert_eq!(frame.content, batch_item.content);
             assert_eq!(
                 frame.selected_in.as_deref(),

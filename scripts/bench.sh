@@ -864,7 +864,6 @@ EOF
         FAILED=true
         return
     fi
-    source_memory_id=$(json_get "$LAST_STDOUT_FILE" '.data.memory_id')
 
     if ! run_smoke_command remember-redaction-safe \
         --workspace "$smoke_workspace" --json remember \
@@ -896,12 +895,7 @@ EOF
     append_measured_ms "ee_context_pack_persistence_ledger" "${context_persistence_ms:-null}"
     append_measured_ms "ee_context_pack_with_ledger" "${context_total_ms:-$LAST_ELAPSED_MS}"
 
-    if ! run_smoke_command why-before --workspace "$smoke_workspace" --json why "$source_memory_id"; then
-        append_smoke_failure "ee_pack_replay_ledger"
-        FAILED=true
-        return
-    fi
-    before_pack_id=$(json_get "$LAST_STDOUT_FILE" '.data.selection.latestPackSelection.packId')
+    before_pack_id=$(json_get "$LAST_STDOUT_FILE" '.data.ledgerPackId')
 
     if ! run_smoke_command pack-query-performance \
         --workspace "$smoke_workspace" --json pack --query-file "$smoke_query_file" \
@@ -935,12 +929,7 @@ EOF
     fi
     append_measured_ms "ee_context_freshness_scan" "${freshness_total_ms:-$LAST_ELAPSED_MS}"
 
-    if ! run_smoke_command why-after --workspace "$smoke_workspace" --json why "$source_memory_id"; then
-        append_smoke_failure "ee_pack_replay_ledger"
-        FAILED=true
-        return
-    fi
-    after_pack_id=$(json_get "$LAST_STDOUT_FILE" '.data.selection.latestPackSelection.packId')
+    after_pack_id=$(json_get "$LAST_STDOUT_FILE" '.data.ledgerPackId')
 
     if [ -z "$before_pack_id" ] || [ -z "$after_pack_id" ] || [ "$before_pack_id" = "$after_pack_id" ]; then
         echo "[-] smoke pack ids unavailable or identical: before=$before_pack_id after=$after_pack_id" >&2
@@ -957,8 +946,8 @@ EOF
         return
     fi
     replay_status=$(json_get "$LAST_STDOUT_FILE" '.data.replay.status')
-    if [ "$replay_status" != "available" ]; then
-        echo "[-] pack replay ledger status was $replay_status; stdout=$LAST_STDOUT_FILE" >&2
+    if [ "$replay_status" != "available" ] || [ "$(json_get "$LAST_STDOUT_FILE" '.data.pack.id')" != "$after_pack_id" ]; then
+        echo "[-] unavailable or mismatched replay receipt; stdout=$LAST_STDOUT_FILE" >&2
         append_smoke_failure "ee_pack_replay_ledger"
         FAILED=true
         return
@@ -972,8 +961,10 @@ EOF
         return
     fi
     replayable=$(json_get "$LAST_STDOUT_FILE" '.data.diff.summary.replayable')
-    if [ "$replayable" != "true" ]; then
-        echo "[-] pack diff was not replayable; stdout=$LAST_STDOUT_FILE" >&2
+    if [ "$replayable" != "true" ] ||
+        [ "$(json_get "$LAST_STDOUT_FILE" '.data.packA.id')" != "$before_pack_id" ] ||
+        [ "$(json_get "$LAST_STDOUT_FILE" '.data.packB.id')" != "$after_pack_id" ]; then
+        echo "[-] unavailable or mismatched pack diff receipts; stdout=$LAST_STDOUT_FILE" >&2
         append_smoke_failure "ee_pack_diff_ledger"
         FAILED=true
         return

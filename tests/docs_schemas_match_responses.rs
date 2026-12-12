@@ -3922,6 +3922,9 @@ fn validate_json_schema(
     root_schema: &Value,
     path: &str,
 ) -> TestResult {
+    if matches!(schema, Value::Bool(false)) {
+        return Err(format!("{path} is forbidden by the schema"));
+    }
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         let target = resolve_local_ref(root_schema, reference)?;
         return validate_json_schema(value, target, root_schema, path);
@@ -4139,6 +4142,62 @@ fn pack_schema_checks_item_properties_beside_the_identity_one_of() -> TestResult
     *rank = json!("first");
     if validate_json_schema(&response, &schema, &schema, "$").is_ok() {
         return Err("ee.pack.v2 accepted a string item rank".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn pack_schema_preserves_distinct_batch_and_stream_identities() -> TestResult {
+    for (id, path) in [
+        (
+            "ee.pack.v2",
+            "/properties/data/properties/pack/properties/items/items",
+        ),
+        ("ee.pack.stream.v1", "/$defs/itemFrame"),
+    ] {
+        let schema = read_json(&schema_path(&format!("{id}.json")))?;
+        let definition = schema.pointer(path).ok_or("missing pack item schema")?;
+        let mut item = json!({
+            "rank": 1, "section": "procedural_rules", "content": "verify",
+            "estimatedTokens": 3, "scores": {}, "why": "selected", "provenance": [], "trust": {}
+        });
+        if id == "ee.pack.stream.v1" {
+            item["schema"] = json!(id);
+            item["kind"] = json!("item");
+            item["seq"] = json!(0);
+            item["packId"] = json!("pack_stream_1");
+        }
+        let check = |value: &Value| validate_json_schema(value, definition, &schema, "$");
+        let reject = |value: &Value| {
+            if check(value).is_ok() {
+                return Err(format!("{id} accepted invalid pack item {value}"));
+            }
+            Ok(())
+        };
+        reject(&item)?;
+        item["memoryId"] = json!("mem_1");
+        check(&item)?;
+        item["entityKind"] = json!("rule");
+        item["ruleId"] = json!("rule_1");
+        item["entityRevision"] = json!(format!("blake3:{}", "a".repeat(64)));
+        reject(&item)?;
+        item.as_object_mut()
+            .ok_or("missing item")?
+            .remove("memoryId");
+        check(&item)?;
+        item["entityKind"] = json!("evidence_span");
+        reject(&item)?;
+        item["evidenceSpanId"] = json!("ev_1");
+        item["sessionId"] = json!("sess_1");
+        item["startLine"] = json!(1);
+        item["endLine"] = json!(3);
+        reject(&item)?;
+        item.as_object_mut().ok_or("missing item")?.remove("ruleId");
+        check(&item)?;
+        item.as_object_mut()
+            .ok_or("missing item")?
+            .remove("entityRevision");
+        reject(&item)?;
     }
     Ok(())
 }

@@ -659,6 +659,19 @@ fn pack_query_file_persists_selection_ledger() -> TestResult {
 }
 
 #[test]
+#[cfg(unix)]
+fn task_scoped_rules_stream_and_replay_by_receipt() -> TestResult {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pack_task_paths_cli.py");
+    let run = std::process::Command::new("python3")
+        .args(["-B", "-I"])
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_ee"))
+        .output()
+        .map_err(|error| format!("start task path scenario: {error}"))?;
+    ensure_command_success(&run, "task path selections, stream and replay")
+}
+
+#[test]
 fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     let tempdir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let workspace = tempdir.path().to_string_lossy().to_string();

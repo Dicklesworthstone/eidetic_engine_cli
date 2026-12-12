@@ -169,7 +169,21 @@
                   "trust"
                 ],
                 "oneOf": [
-                  { "required": ["memoryId"] },
+                  {
+                    "required": ["memoryId"],
+                    "properties": {
+                      "entityKind": false, "ruleId": false, "evidenceSpanId": false,
+                      "entityRevision": false, "sessionId": false, "startLine": false, "endLine": false
+                    }
+                  },
+                  {
+                    "required": ["entityKind", "ruleId", "entityRevision"],
+                    "properties": {
+                      "entityKind": { "const": "rule" },
+                      "memoryId": false, "evidenceSpanId": false,
+                      "sessionId": false, "startLine": false, "endLine": false
+                    }
+                  },
                   {
                     "required": [
                       "entityKind",
@@ -180,7 +194,8 @@
                       "endLine"
                     ],
                     "properties": {
-                      "entityKind": { "const": "evidence_span" }
+                      "entityKind": { "const": "evidence_span" },
+                      "memoryId": false, "ruleId": false
                     }
                   }
                 ],
@@ -188,7 +203,8 @@
                 "properties": {
                   "rank": { "type": "integer" },
                   "memoryId": { "type": "string" },
-                  "entityKind": { "type": "string", "const": "evidence_span" },
+                  "entityKind": { "type": "string", "enum": ["rule", "evidence_span"] },
+                  "ruleId": { "type": "string", "pattern": "^rule_" },
                   "evidenceSpanId": { "type": "string", "pattern": "^ev_" },
                   "entityRevision": { "type": "string", "pattern": "^blake3:[0-9a-f]{64}$" },
                   "sessionId": { "type": "string" },

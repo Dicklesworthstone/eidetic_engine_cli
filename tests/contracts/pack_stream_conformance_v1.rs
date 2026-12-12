@@ -26,9 +26,9 @@ use std::str::FromStr;
 use ee::models::{MemoryId, ProvenanceUri, TrustClass, UnitScore};
 use ee::output::streaming::{
     ContextStreamFrameOptions, HeaderFrame, HeaderFrameInput, ItemFrame, ItemFrameInput,
-    PACK_STREAM_SCHEMA_V1, PackStreamFrame, PackStreamWriter, StreamError, StreamSequenceValidator,
-    StreamSeverity, StreamValidationError, TerminalFrame, TerminalKind, TrailerFrame,
-    context_response_stream_frames,
+    ItemIdentity, PACK_STREAM_SCHEMA_V1, PackStreamFrame, PackStreamWriter, StreamError,
+    StreamSequenceValidator, StreamSeverity, StreamValidationError, TerminalFrame, TerminalKind,
+    TrailerFrame, context_response_stream_frames,
 };
 use ee::pack::{
     ContextRequest, ContextResponse, PackCandidate, PackCandidateInput, PackProvenance,
@@ -84,7 +84,9 @@ fn item_frame(seq: u32, rank: u32) -> PackStreamFrame {
         pack_id: PACK_ID.to_string(),
         seq,
         rank,
-        memory_id: format!("mem_{rank}"),
+        identity: ItemIdentity::Memory {
+            memory_id: format!("mem_{rank}"),
+        },
         section: "procedural_rules".to_string(),
         content: format!("Conformance fixture item {rank}."),
         estimated_tokens: 6,
