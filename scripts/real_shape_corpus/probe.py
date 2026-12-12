@@ -378,14 +378,19 @@ def fail_closed_contract_snapshot():
 
 def run_ee(ee, args, env, cwd, timeout=900):
     started = time.monotonic()
-    proc = subprocess.run([ee, *args], env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    try:
+        proc = subprocess.run([ee, *args], env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Harness(f"ee {args[0]} exceeded {timeout}s", "ee_timeout") from None
+    except (OSError, UnicodeError):
+        raise Harness(f"could not run or decode ee {args[0]}", "ee_io_error") from None
     elapsed = time.monotonic() - started
     payload = None
     if proc.stdout.strip():
         try:
             payload = json.loads(proc.stdout)
-        except json.JSONDecodeError as error:
-            raise Harness(f"malformed JSON from `ee {' '.join(args[:3])}`: {error}: {proc.stdout[:400]}")
+        except json.JSONDecodeError:
+            raise Harness(f"malformed JSON from ee {args[0]}", "ee_invalid_json") from None
     return proc.returncode, payload, elapsed, proc.stderr
 
 
@@ -694,24 +699,23 @@ def scaffold_ratio(text):
     return min(1.0, scaffold / len(text))
 
 
-def result_nodes(payload):
-    """Search hits: dicts that carry a doc id and a score."""
-    data = payload.get("data", payload) if isinstance(payload, dict) else {}
-    for key in ("results", "hits"):
-        rows = data.get(key) if isinstance(data, dict) else None
-        if isinstance(rows, list):
-            return rows
-    return []
+def measured_data(command, code, payload, err):
+    """A failed observation cannot stand in for zero hits or an abstention."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if code or not isinstance(data, dict) or payload.get("success") is not True:
+        raise Harness(f"{command} failed ({code}): {describe_envelope(payload, err)}")
+    if command == "ask" and type(data.get("abstained")) is not bool:
+        raise Harness("ask lacks an explicit abstention decision")
+    return data
 
 
-def pack_items(payload):
-    data = payload.get("data", payload) if isinstance(payload, dict) else {}
-    pack = data.get("pack", data) if isinstance(data, dict) else {}
-    for key in ("items", "selected", "selectedItems"):
-        rows = pack.get(key) if isinstance(pack, dict) else None
-        if isinstance(rows, list):
-            return rows
-    return []
+def measured_rows(command, code, payload, err):
+    data = measured_data(command, code, payload, err)
+    container, key = (data, "results") if command == "search" else (data.get("pack"), "items")
+    rows = container.get(key) if isinstance(container, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+        raise Harness(f"{command} lacks a valid {key} list")
+    return rows
 
 
 def degraded_codes(payload):
@@ -1045,7 +1049,12 @@ def compare_recovery(ee, workspace, env, queries, report, *, path_by_session, re
     receipts = report["commands"] = []
 
     def observe(phase, ws, *args):
-        rc, body, seconds, _ = run_ee(ee, [*args, "--workspace", ws, "--json"], env, ws)
+        start = time.monotonic()
+        try:
+            rc, body, seconds, _ = run_ee(ee, [*args, "--workspace", ws, "--json"], env, ws)
+        except Harness as error:
+            return ({"phase": phase, "exit": None, "status": None,
+                     "seconds": time.monotonic() - start, "error_code": error.code or "unknown"}, None)
         return recovery_observation(phase, rc, body, seconds)
 
     def require_success(receipt, data):
@@ -1274,20 +1283,25 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
 
     utr_val = (metrics.get("UTR") or {}).get("value")
     record("real_corpus_pack_usefulness_utr", "enforce", utr_val, ">= 0.95",
-           isinstance(utr_val, (int, float)) and utr_val >= 0.95)
+           type(utr_val) in (int, float) and 0.95 <= utr_val <= 1)
 
     far_obj = metrics.get("FAR") or {}
     far_val = far_obj.get("value")
+    packed, distractors, relevant = (far_obj.get(key) for key in (
+        "packed_items", "distractor_items", "relevant_items"))
+    valid_total = type(packed) is int and packed > 0
     record("real_corpus_admission_far", "enforce", far_val, "<= 0.05",
-           isinstance(far_val, (int, float)) and far_val <= 0.05)
+           type(far_val) in (int, float) and 0 <= far_val <= 0.05
+           and valid_total and type(distractors) is int and 0 <= 20 * distractors <= packed
+           and far_val == round(distractors / packed, 4))
 
     distractors_top5 = (metrics.get("equivalent_recall_at_5") or {}).get("distractors_in_top5")
     record("real_corpus_top5_no_distractors", "enforce", distractors_top5, "== 0",
-           distractors_top5 == 0)
+           type(distractors_top5) is int and distractors_top5 == 0)
 
     scen_hit = (metrics.get("scenario_hit_at_5") or {}).get("value")
     record("real_corpus_scenario_hit_at_5", "enforce", scen_hit, ">= 0.85",
-           isinstance(scen_hit, (int, float)) and scen_hit >= 0.85)
+           type(scen_hit) in (int, float) and 0.85 <= scen_hit <= 1)
 
     exact_prec = (metrics.get("pack_exact_precision") or {}).get("value")
     coverage = metrics.get("pack_query_coverage") or {}
@@ -1303,8 +1317,10 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
         f"pack_exact_precision >= 0.05 and relevant_queries >= {min_relevant_queries}/{query_count}",
         type(exact_prec) in (int, float)
         and 0.05 <= exact_prec <= 1.0
+        and valid_total and type(relevant) is int and relevant <= packed <= 20 * relevant
+        and exact_prec == round(relevant / packed, 4)
         and type(relevant_queries) is int
-        and min_relevant_queries <= relevant_queries <= query_count
+        and min_relevant_queries <= relevant_queries <= min(relevant, query_count)
         and type(coverage.get("queries")) is int
         and coverage["queries"] == query_count,
     )
@@ -1318,29 +1334,35 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
         "enforce",
         {"precision": pap_prec, "recall": pap_rec, "polluted": pap_polluted},
         "precision >= 0.70, recall >= 0.70, polluted == 0",
-        isinstance(pap_prec, (int, float))
-        and pap_prec >= 0.70
-        and isinstance(pap_rec, (int, float))
-        and pap_rec >= 0.70
-        and pap_polluted == 0,
+        type(pap_prec) in (int, float) and 0.70 <= pap_prec <= 1
+        and type(pap_rec) in (int, float) and 0.70 <= pap_rec <= 1
+        and type(pap_polluted) is int and pap_polluted == 0,
     )
 
     ttfuc_p50 = (metrics.get("TTFUC") or {}).get("pack_p50_seconds")
     latency_state = "enforce" if enforce_latency else "report"
     record("real_corpus_latency", latency_state, ttfuc_p50, "<= 2.0",
-           isinstance(ttfuc_p50, (int, float)) and ttfuc_p50 <= 2.0)
+           type(ttfuc_p50) in (int, float) and 0 < ttfuc_p50 <= 2.0)
 
     wcs_slope = (metrics.get("WCS") or {}).get("slope")
-    wcs_state = "enforce" if isinstance(wcs_slope, (int, float)) else "report"
+    wcs_state = "enforce" if wcs_slope is not None else "report"
     record("real_corpus_wcs_slope", wcs_state, wcs_slope, "<= 0.15",
-           isinstance(wcs_slope, (int, float)) and wcs_slope <= 0.15)
+           type(wcs_slope) in (int, float) and -math.inf < wcs_slope <= 0.15)
     if "retention" in metrics:
         samples = metrics["retention"]
-        generations = [row["generation"] for row in samples]
-        peak = max((row["retained"] for row in samples), default=None)
-        record("real_corpus_retention", "enforce", {"writes": len(samples), "peak": peak},
+        valid = isinstance(samples, list) and all(
+            isinstance(row, dict) and type(row.get("write")) is int and row["write"] == number
+            and type(row.get("generation")) is int and row["generation"] >= 0
+            and type(row.get("retained")) is int and row["retained"] >= 0
+            and type(row.get("seconds")) in (int, float) and 0 < row["seconds"] < math.inf
+            for number, row in enumerate(samples, 1)
+        )
+        writes = len(samples) if isinstance(samples, list) else 0
+        generations = [row["generation"] for row in samples] if valid else []
+        peak = max((row["retained"] for row in samples), default=None) if valid else None
+        record("real_corpus_retention", "enforce", {"writes": writes, "peak": peak},
                "200 advancing publications, at most 2 retained generations",
-               len(samples) == 200 and peak <= 2
+               valid and writes == 200 and peak <= 2
                and all(a < b for a, b in zip(generations, generations[1:])))
 
     return {
@@ -1556,9 +1578,7 @@ def main():
         for q in queries:
             code, sp, elapsed, err = run_ee(ee, ["search", q["query"], "--workspace", workspace, "--limit", "10", "--json"], env, workspace)
             search_times.append(elapsed)
-            if code != 0 or sp is None or sp.get("success") is not True:
-                raise Harness(f"search failed ({code}): {describe_envelope(sp, err)}")
-            hits = result_nodes(sp)
+            hits = measured_rows("search", code, sp, err)
             hit_locs = [locate(h, path_by_session, record_counts) for h in hits]
             original_hit_labels = [labels_hit(loc, originals) for loc in hit_locs]
             hit_labels = [labels_hit(loc, equivalents) for loc in hit_locs]
@@ -1580,12 +1600,10 @@ def main():
             code, pk, elapsed, err = run_ee(ee, ["pack", q["query"], "--workspace", workspace,
                                                  "--max-tokens", str(args.pack_tokens), "--json"], env, workspace)
             pack_times.append(elapsed)
-            if code != 0 or pk is None or pk.get("success") is not True:
-                raise Harness(f"pack failed ({code}): {describe_envelope(pk, err)}")
+            items = measured_rows("pack", code, pk, err)
             if args.expect_fast_model_id is not None and "embed_model_unavailable" in degraded_codes(
                     [sp.get("degraded"), pk.get("degraded")]):
                 raise Harness(f"embedding unavailable during query {q['id']}", "embedding_identity_mismatch")
-            items = pack_items(pk)
             relevant_paths = {locators[label]["path"] for label in relevant}
             q_items = []
             q_relevant = set()
@@ -1643,8 +1661,8 @@ def main():
         ask_answered, ask_cited_relevant, ask_negative_abstained = 0, 0, 0
         for q in queries:
             code, ap, elapsed, err = run_ee(ee, ["ask", q["query"], "--workspace", workspace, "--json"], env, workspace)
-            data = (ap or {}).get("data", {})
-            if data and not data.get("abstained", True):
+            data = measured_data("ask", code, ap, err)
+            if not data["abstained"]:
                 ask_answered += 1
                 for citation in data.get("citations") or []:
                     loc = locate(citation, path_by_session, record_counts)
@@ -1653,7 +1671,7 @@ def main():
                         break
         for query in judgments["negative_queries"]:
             code, ap, elapsed, err = run_ee(ee, ["ask", query, "--workspace", workspace, "--json"], env, workspace)
-            if ((ap or {}).get("data") or {}).get("abstained", False):
+            if measured_data("ask", code, ap, err)["abstained"]:
                 ask_negative_abstained += 1
         event("ask", answered=ask_answered, cited_relevant=ask_cited_relevant,
               negative_abstained=ask_negative_abstained)
@@ -1661,16 +1679,16 @@ def main():
         neg_flagged = 0
         for query in judgments["negative_queries"]:
             code, sp, elapsed, err = run_ee(ee, ["search", query, "--workspace", workspace, "--json"], env, workspace)
-            codes = degraded_codes(sp or {})
-            if codes & {"weak_query_recall", "no_relevant_results", "weak_semantic_evidence", "low_recall_after_floor"} or not result_nodes(sp or {}):
+            hits = measured_rows("search", code, sp, err)
+            codes = degraded_codes(sp)
+            if codes & {"weak_query_recall", "no_relevant_results", "weak_semantic_evidence", "low_recall_after_floor"} or not hits:
                 neg_flagged += 1
 
         write_times = []
         for index in range(3):
             code, wp, elapsed, err = run_ee(ee, ["remember", f"Probe write-cost sample {index}: rotate the staging bucket credentials monthly.",
                                                  "--workspace", workspace, "--json"], env, workspace)
-            if code != 0:
-                raise Harness(f"ee remember failed ({code}): {describe_envelope(wp, err)}")
+            measured_data("remember", code, wp, err)
             write_times.append(elapsed)
         event("write_cost", seconds=[round(t, 3) for t in write_times])
 
@@ -1682,9 +1700,12 @@ def main():
             return round(xs[len(xs) // 2], 3) if xs else None
 
         m = summary["metrics"]
-        m["UTR"] = {"value": round(useful_chars / total_chars, 4) if total_chars else None,
+        # Keep threshold inputs at full precision. Display rounding must not turn
+        # an over-budget query or an insufficient useful fraction into a pass.
+        m["UTR"] = {"value": useful_chars / total_chars if total_chars else None,
                     "packed_chars": total_chars, "target": ">= 0.95"}
-        m["TTFUC"] = {"pack_p50_seconds": med(pack_times), "pack_max_seconds": round(max(pack_times), 3) if pack_times else None,
+        m["TTFUC"] = {"pack_p50_seconds": sorted(pack_times)[len(pack_times) // 2] if pack_times else None,
+                      "pack_max_seconds": round(max(pack_times), 3) if pack_times else None,
                       "target": "<= 2 s cold"}
         m["search_latency"] = {"p50_seconds": med(search_times)}
         for metric, field in (("mrr_at_10", "reciprocal_rank_at_10"), ("ndcg_at_10", "ndcg_at_10")):
@@ -1800,9 +1821,7 @@ def learn_metrics(ee, env, workspace, manifest, path_by_session, judgments, corp
             detail.append({"arc": judgment["arc"], "status": "session_not_imported"})
             continue
         code, payload, elapsed, err = run_ee(ee, ["review", "session", sid, "--propose", "--workspace", workspace, "--json"], env, workspace)
-        if payload is None:
-            detail.append({"arc": judgment["arc"], "status": "no_json", "exit": code, "stderr": err[-300:]})
-            continue
+        measured_data("review session", code, payload, err)
         texts = [c.get("proposedContent") or c.get("content") or ""
                  for c in (find_key(payload, "candidates") or []) if isinstance(c, dict)]
         arc_accept = False
@@ -2457,12 +2476,53 @@ def self_test(ee=None, keep=False):
         enforced_ok = evaluate_enforced_metrics(sample_metrics, 123, 40, enforce_latency=True)
         arm("TWIN THAT MUST NOT FIRE: healthy release metrics pass all enforced checks",
             enforced_ok["failed_count"] == 0 and enforced_ok["enforced_count"] >= 7)
-        publications = [{"generation": index + 1, "retained": min(index, 2)} for index in range(200)]
+        for metric, key, value, check in (
+            ("TTFUC", "pack_p50_seconds", 2.00001, "latency"),
+            ("TTFUC", "pack_p50_seconds", 0, "latency"),
+            ("UTR", "value", True, "pack_usefulness_utr"),
+            ("equivalent_recall_at_5", "distractors_in_top5", False, "top5_no_distractors"),
+            ("PAP", "polluted", False, "learn_quality"),
+            ("scenario_hit_at_5", "value", 1.1, "scenario_hit_at_5"),
+            ("WCS", "slope", -math.inf, "wcs_slope"),
+        ):
+            altered = dict(sample_metrics)
+            altered[metric] = dict(altered[metric], **{key: value})
+            rejected = evaluate_enforced_metrics(altered, 123, 40, enforce_latency=True)["failures"]
+            arm(f"reject {metric}.{key}={value}", [f["check"] for f in rejected] == ["real_corpus_" + check])
+        for count, failed in ((1999, "admission_far"), (2000, None), (2001, "pack_relevance_survival")):
+            altered = dict(sample_metrics, pack_exact_precision={"value": 0.05},
+                           FAR={"value": 0.05, "packed_items": count, "relevant_items": 100,
+                                "distractor_items": 100})
+            rejected = evaluate_enforced_metrics(altered, 123, 40)["failures"]
+            arm(f"grade 100/{count} before rounding",
+                [f["check"] for f in rejected] == (["real_corpus_" + failed] if failed else []))
+        empty = {"success": True, "data": {"results": []}}
+        arm("an explicit empty search is valid", measured_rows("search", 0, empty, "") == [])
+        for label, command, code, payload in (
+            ("failed search", "search", 1, empty),
+            ("missing search results", "search", 0, {"success": True, "data": {}}),
+            ("failed envelope", "search", 0, dict(empty, success=False)),
+            ("missing pack items", "pack", 0, {"success": True, "data": {"pack": {}}}),
+            ("non-boolean abstention", "ask", 0, {"success": True, "data": {"abstained": "false"}}),
+            ("failed ask", "ask", 1, {"success": True, "data": {"abstained": True}}),
+        ):
+            try:
+                operation = measured_data if command == "ask" else measured_rows
+                operation(command, code, payload, "")
+            except Harness:
+                arm("reject " + label, True)
+            else:
+                arm("reject " + label, False)
+        publications = [{"write": index + 1, "generation": index + 1, "seconds": 0.1,
+                         "retained": min(index, 2)} for index in range(200)]
         for description, rows, expected in (
             ("200 advancing writes", publications, True),
             ("incomplete retention series", publications[:-1], False),
-            ("stalled generation", publications[:-1] + [publications[-2]], False),
-            ("third retained generation", publications[:-1] + [{"generation": 200, "retained": 3}], False),
+            ("stalled generation", publications[:-1] + [dict(publications[-1], generation=199)], False),
+            ("third retained generation", publications[:-1] + [dict(publications[-1], retained=3)], False),
+            ("wrong ordinal", publications[:-1] + [dict(publications[-1], write=199)], False),
+            ("boolean count", publications[:-1] + [dict(publications[-1], retained=True)], False),
+            ("missing latency", publications[:-1] + [dict(publications[-1], seconds=None)], False),
         ):
             result = evaluate_enforced_metrics(dict(sample_metrics, retention=rows), 123, 40)
             retention = [row for row in result["checks"] if row["check"] == "real_corpus_retention"]

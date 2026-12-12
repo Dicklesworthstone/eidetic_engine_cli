@@ -1361,13 +1361,18 @@ def passed_libtest_cases(lines: list[str], result: dict[str, Any]) -> set[str]:
     # parse() uses one-based line numbers and tolerates old summaries without
     # selection counts. Release evidence must establish that nothing vanished.
     end = result["line"] - 1
-    summary = SUMMARY.match(strip_ansi(lines[end]))
-    if not summary or summary["filtered"] is None or summary["measured"] != "0":
+    line = strip_ansi(lines[end]).strip()
+    summary = SUMMARY.match(line)
+    if (not summary or summary["filtered"] is None or summary["measured"] != "0"
+            or not re.fullmatch(r"(?:; finished in [0-9]+(?:\.[0-9]+)?s)?", line[summary.end():])):
         raise ValueError("libtest summary lacks explicit selection counts or includes benchmarks")
-    names = [
-        match[1] for line in lines[result["announce_line"]:end]
-        if (match := re.fullmatch(r"test (\S+)(?: - should panic)? \.\.\. ok", strip_ansi(line).strip()))
-    ]
+    names = []
+    for raw in lines[result["announce_line"]:end]:
+        case = re.fullmatch(r"test (\S+)(?: - should panic)? \.\.\. (.*)", strip_ansi(raw).strip())
+        if case:
+            if case[2] != "ok":
+                raise ValueError("libtest contains a non-passing case despite the success summary")
+            names.append(case[1])
     passed = set(names)
     if not passed or len(passed) != len(names) or len(passed) != result["passed"]:
         raise ValueError("distinct named executions do not match the libtest pass count")
@@ -1385,7 +1390,7 @@ def verify_retained_test_counts(
         stage = row["stage"]
         if row.get("commit") != commit:
             problems.append(f"stage {stage} did not name the full candidate commit")
-        if row.get("announced") is None:
+        if row.get("announced") is None and row.get("executed") is None:
             continue
         log_path = repo_root / row["logPath"]
         try:
@@ -1408,12 +1413,15 @@ def verify_retained_test_counts(
             problems.append(f"stage {stage}: {exc}")
         if (
             actual["verdict"] != "ok"
+            or not all(_is_strict_int(row.get(key)) for key in ("announced", "executed"))
             or actual["passed"] != row.get("announced")
             or actual["passed"] != row.get("executed")
             or actual["announced"] != actual["passed"]
             or actual["failed"] != 0
             or actual["ignored"] != 0
-            or row.get("filteredOut") not in (None, actual["filtered"])
+            or (row.get("filteredOut") is not None and (
+                not _is_strict_int(row["filteredOut"]) or row["filteredOut"] != actual["filtered"]
+            ))
         ):
             problems.append(f"stage {stage} reported counts differ from its retained libtest result")
     return problems
@@ -1856,7 +1864,8 @@ def verify_retention_samples(samples: list[dict[str, Any]], observed: dict[str, 
             raise ValueError(f"invalid publication or retention at write {number}")
         previous = generation
         peak = max(peak, retained)
-    if observed != {"writes": len(samples), "peak": peak}:
+    if (not isinstance(observed, dict) or not all(_is_strict_int(v) for v in observed.values())
+            or observed != {"writes": len(samples), "peak": peak}):
         raise ValueError("retention summary differs from published generations")
 
 
@@ -1894,7 +1903,7 @@ def verify_corpus_receipt(
     if (
         report.get("schema") != CORPUS_PROBE_SCHEMA
         or report.get("mode") != "enforce"
-        or report.get("harness_error")
+        or report.get("harness_error") or report.get("harness_error_code")
         or report.get("plausible_irrelevant_control")
         or source.get("gitCommit") != capsule["source"]["commit"]
         or source.get("gitDirty") is not False
@@ -1934,10 +1943,40 @@ def verify_corpus_receipt(
         raise ValueError("corpus receipt did not pass every required enforce check")
     observations = {row["check"]: row["observed"] for row in checks}
     verify_hook_and_recovery(observations, import_summary)
+    if "recovery" in report:
+        recovery = report["recovery"]
+        if any(not _is_strict_int(recovery.get(key)) or recovery[key] != 0
+               for key in ("divergent", "search_divergent")):
+            raise ValueError("recovery comparison is incomplete or diverged")
     if "real_corpus_retention" in observations:
         verify_retention_samples(report["metrics"].get("retention"), observations["real_corpus_retention"])
     # Check the numeric observation as well as the producer's decision.
     metrics = report["metrics"]
+    far = metrics["FAR"]
+    if "real_corpus_admission_far" in observations and 20 * far["distractor_items"] > far["packed_items"]:
+        raise ValueError("unrounded distractor fraction exceeds the admission limit")
+    if "real_corpus_pack_relevance_survival" in observations:
+        precision = metrics["pack_exact_precision"]["value"]
+        coverage = metrics["pack_query_coverage"]
+        observed = observations["real_corpus_pack_relevance_survival"]
+        if (precision < 0.05 or 20 * far["relevant_items"] < far["packed_items"]
+                or not isinstance(observed, dict)
+                or type(observed.get("pack_exact_precision")) not in (int, float)
+                or not all(_is_strict_int(observed.get(k)) for k in ("queries", "relevant_queries"))
+                or observed != {"pack_exact_precision": precision, "queries": coverage["queries"],
+                                "relevant_queries": coverage["relevant_queries"]}):
+            raise ValueError("pack relevance differs from its item counts or misses the precision floor")
+    if "real_corpus_latency" in observations:
+        times = [row.get("pack_seconds") for row in report["per_query"]]
+        if any(type(t) not in (int, float) or not 0 < t < math.inf for t in times):
+            raise ValueError("missing or invalid per-query pack latency")
+        times.sort()
+        median = times[len(times) // 2]
+        latency = metrics["TTFUC"]
+        if (median > 2 or latency["pack_p50_seconds"] not in (median, round(median, 3))
+                or type(latency.get("pack_max_seconds")) not in (int, float)
+                or latency["pack_max_seconds"] != round(times[-1], 3)):
+            raise ValueError("pack latency differs from query timings or exceeds the median budget")
     for name, metric, field, lower, upper in (
         ("real_corpus_pack_usefulness_utr", "UTR", "value", 0.95, 1),
         ("real_corpus_admission_far", "FAR", "value", 0, 0.05),
@@ -1953,15 +1992,20 @@ def verify_corpus_receipt(
                 raise ValueError(f"invalid or inconsistent corpus observation {name}")
     if "real_corpus_learn_quality" in observations:
         pap = metrics["PAP"]
+        observed = observations["real_corpus_learn_quality"]
         if (not all(type(pap[key]) in (float, int) and 0.7 <= pap[key] <= 1 for key in ("precision", "recall"))
                 or not _is_strict_int(pap["polluted"]) or pap["polluted"] != 0
-                or observations["real_corpus_learn_quality"] != {
+                or not isinstance(observed, dict) or not _is_strict_int(observed.get("polluted"))
+                or not all(type(observed.get(k)) in (int, float) for k in ("precision", "recall"))
+                or observed != {
                     key: pap[key] for key in ("precision", "recall", "polluted")
                 }):
             raise ValueError("invalid or inconsistent proposal quality")
     if "real_corpus_top5_no_distractors" in observations and (
-        observations["real_corpus_top5_no_distractors"] != 0
-        or metrics["equivalent_recall_at_5"]["distractors_in_top5"] != 0
+        any(not _is_strict_int(n) or n != 0 for n in (
+            observations["real_corpus_top5_no_distractors"],
+            metrics["equivalent_recall_at_5"]["distractors_in_top5"],
+        ))
         or any(set(labels) & set(row["distractor_labels"])
                for row in report["per_query"] for labels in row["search_top_labels"])
     ):
@@ -2038,6 +2082,10 @@ def verify_corpus_grading(report: dict[str, Any], policy: dict[str, Any]) -> Non
         top_labels = row.get("search_top_labels")
         if not isinstance(top_labels, list) or len(top_labels) > 5:
             raise ValueError("corpus receipt lacks bounded top-five label judgments")
+        if "search_top_10_labels" in row:
+            rankings = row["search_top_10_labels"]
+            if not isinstance(rankings, list) or len(rankings) > 10 or rankings[:5] != top_labels:
+                raise ValueError("top-five judgments differ from the retained search ranking")
         retrieved = set()
         for hit_labels in top_labels:
             retrieved.update(labels(hit_labels, "search_top_labels") & relevant)
@@ -2291,7 +2339,8 @@ def self_test() -> int:
             not verify_capsule(populated, sha_a, expected_binary=bin_path, verify_logs=True, repo_root=cand_repo),
         )
         check("native verification parses retained libtest", not verify_retained_test_counts(populated, cand_repo))
-        for field, value in (("commit", sha_b), ("announced", 12), ("target", "tests/contracts.rs")):
+        for field, value in (("commit", sha_b), ("announced", 12), ("announced", None),
+                             ("filteredOut", 10.0), ("target", "tests/contracts.rs")):
             forged = copy.deepcopy(populated)
             forged["results"][0][field] = value
             check(f"native verification rejects stage {field} mismatch",
@@ -2411,12 +2460,62 @@ def self_test() -> int:
         qualified["enforced_checks"]["enforced_count"] += 1
         verify_corpus_receipt(qualified, populated, auxiliary, cand_repo)
         check("200 advancing publications within the retained limit pass", True)
+        forged = copy.deepcopy(qualified)
+        forged["enforced_checks"]["checks"][-1]["observed"]["writes"] = 200.0
+        corpus_refused("retention rejects a non-integer observation", forged)
         for key, value in (("write", 1), ("generation", 3), ("retained", 3), ("seconds", False)):
             forged = copy.deepcopy(qualified)
             forged["metrics"]["retention"][-1][key] = value
             corpus_refused(f"retention rejects bad {key} despite a pass flag", forged)
         qualified["metrics"]["retention"].pop()
         corpus_refused("retention refuses a truncated progression", qualified)
+        measured = copy.deepcopy(corpus)
+        for row, elapsed in zip(measured["per_query"], (0.1, 2.0)):
+            row.update(pack_seconds=elapsed, search_top_10_labels=copy.deepcopy(row["search_top_labels"]))
+        pap = {"precision": 1.0, "recall": 0.75, "polluted": 0}
+        measured["metrics"]["PAP"] = pap
+        measured["metrics"]["TTFUC"] = {"pack_p50_seconds": 2.0, "pack_max_seconds": 2.0}
+        measured["metrics"]["equivalent_recall_at_5"]["distractors_in_top5"] = 0
+        measured["recovery"] = {"divergent": 0, "search_divergent": 0}
+        for name, value in (
+            ("pack_relevance_survival", {"pack_exact_precision": 1.0, "queries": 2, "relevant_queries": 2}),
+            ("learn_quality", dict(pap)), ("top5_no_distractors", 0), ("latency", 2.0),
+        ):
+            measured["enforced_checks"]["checks"].append({
+                "check": "real_corpus_" + name, "state": "enforce", "passed": True, "observed": value,
+            })
+            measured["enforced_checks"]["enforced_count"] += 1
+        verify_corpus_receipt(measured, populated, auxiliary, cand_repo)
+        check("reconciled per-query timing at the exact budget passes", True)
+        for label, path, value in (
+            ("recovery drift", ("recovery", "divergent"), 1),
+            ("search drift", ("recovery", "search_divergent"), 1),
+            ("error code without prose", ("harness_error_code",), "recovery_selection_drift"),
+            ("missing timing", ("per_query", 0, "pack_seconds"), None),
+            ("rounded latency just over budget", ("per_query", 1, "pack_seconds"), 2.00001),
+            ("wrong median", ("per_query", 1, "pack_seconds"), 1.8),
+            ("wrong maximum", ("metrics", "TTFUC", "pack_max_seconds"), 3),
+            ("contradictory search ranks", ("per_query", 1, "search_top_10_labels"), [["distractor"]]),
+            ("boolean pollution", ("enforced_checks", "checks", 2, "observed", "polluted"), False),
+            ("boolean distractors", ("enforced_checks", "checks", 3, "observed"), False),
+            ("wrong precision", ("enforced_checks", "checks", 1, "observed", "pack_exact_precision"), 0),
+            ("wrong coverage", ("enforced_checks", "checks", 1, "observed", "relevant_queries"), 1),
+        ):
+            forged = copy.deepcopy(measured)
+            parent = forged
+            for key in path[:-1]:
+                parent = parent[key]
+            parent[path[-1]] = value
+            corpus_refused("release refuses " + label, forged)
+        diluted = copy.deepcopy(measured)
+        diluted["per_query"][0]["pack_items"].extend(
+            {"labels": [], "relevant_labels": [], "classification": "unlabeled"} for _ in range(39)
+        )
+        diluted["metrics"]["FAR"]["packed_items"] = 41
+        diluted["metrics"]["pack_exact_precision"]["value"] = round(2 / 41, 4)
+        diluted["enforced_checks"]["checks"][1]["observed"]["pack_exact_precision"] = round(2 / 41, 4)
+        verify_corpus_grading(diluted, auxiliary)
+        corpus_refused("correctly reported precision below the release floor", diluted)
         hooks = {"spans": 5000, "session_start_orient": {"cold_seconds": 1, "warm_seconds": 0.3},
                  "pre_edit_recall": {"cold_seconds": 0.8, "warm_seconds": 0.2}}
         state = {job: _sha256_bytes(job.encode()) for job in ("ingest", "retrieve", "pack", "learn", "maintain")}
@@ -2593,6 +2692,12 @@ def self_test() -> int:
             ("echoed success", transcript.replace(first, "echo " + first), "named executions"),
             ("success before announcement", first + transcript.replace(first, ""), "named executions"),
             ("success after summary", transcript.replace(first, "") + first, "named executions"),
+            ("contradictory failure", transcript.replace(first, first + "test sample::extra ... FAILED\n"),
+             "non-passing case"),
+            ("contradictory ignore", transcript.replace(first, first + "test sample::extra ... ignored\n"),
+             "non-passing case"),
+            ("extra summary fields", transcript.replace("filtered out", "filtered out; 1 failed"),
+             "selection counts"),
             ("missing filter count", transcript.replace("; 0 filtered out", ""), "selection counts"),
             ("nonzero measured", transcript.replace("0 measured", "1 measured"), "selection counts"),
         ):
