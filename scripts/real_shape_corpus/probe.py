@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import collections
+import concurrent.futures
 import datetime
 import glob
 import hashlib
@@ -937,20 +938,69 @@ def recovery_search_diff(before, after):
             "restored_digest": recovery_digest(after)}
 
 
-def compare_recovery(ee, workspace, env, queries, report):
+def recovery_observation(phase, rc, body, seconds):
+    """Keep failure diagnostics without retaining a query, path, or error message."""
+    def label(value):
+        return value if isinstance(value, str) and re.fullmatch("[a-z][a-z0-9_]{0,63}", value) else None
+
+    data = body.get("data") if isinstance(body, dict) else None
+    status = label(data.get("status")) if isinstance(data, dict) else None
+    receipt = {"phase": phase, "exit": rc, "status": status, "seconds": seconds}
+    if not rc and isinstance(data, dict) and body.get("success") is True:
+        return receipt, data
+    error = body.get("error") if isinstance(body, dict) else None
+    error = error if isinstance(error, dict) else {}
+    code = label(error.get("code"))
+    receipt["error_code"] = code or "unknown"
+    # Current storage errors have no structured pin timing. The numeric hint
+    # is diagnostic only. Refusal above never depends on a message match.
+    if code == "storage":
+        pin = re.search(r"lifecycle deadline elapsed after (\d{1,12})ms \(budget (\d{1,12})ms\)",
+                        str(error.get("message", "")))
+        if pin:
+            receipt.update(pin_age_ms=int(pin[1]), pin_budget_ms=int(pin[2]))
+    return receipt, None
+
+
+def compare_recovery(ee, workspace, env, queries, report, *, workers=1):
     """Exercise both backup modes on generated data. Never change the source policy."""
+    if workers not in (1, 2, 3):
+        raise Harness("recovery requires one to three isolated stores in flight")
+    report["workers"] = workers
+    pin_override = env.get("EE_READ_POOL_MAX_PIN_SECONDS")
+    if pin_override is not None and not re.fullmatch("[0-9]{1,12}", pin_override):
+        raise Harness("invalid recovery read snapshot lifetime")
+    report["pin_override_seconds"] = int(pin_override) if pin_override is not None else None
     receipts = report["commands"] = []
 
-    def call(phase, ws, *args):
+    def observe(phase, ws, *args):
         rc, body, seconds, _ = run_ee(ee, [*args, "--workspace", ws, "--json"], env, ws)
-        data = body.get("data") if isinstance(body, dict) else None
-        status = data.get("status") if isinstance(data, dict) else None
-        receipts.append({"phase": phase, "exit": rc, "status": status, "seconds": seconds})
-        if rc or not isinstance(data, dict) or body.get("success") is not True:
-            raise Harness(f"recovery command failed at {phase} (exit {rc})")
+        return recovery_observation(phase, rc, body, seconds)
+
+    def require_success(receipt, data):
+        if data is None:
+            raise Harness(f"recovery command failed at {receipt['phase']} "
+                          f"(exit {receipt['exit']}, {receipt['error_code']})", "recovery_command_failed")
         return data
 
+    def call(phase, ws, *args):
+        receipt, data = observe(phase, ws, *args)
+        receipts.append(receipt)
+        return require_success(receipt, data)
+
     stores = {"source": workspace}
+
+    def query_stores(phase, *args):
+        # No overlapping operations on the same database. Complete one round
+        # before the next and record every started operation in store order.
+        if workers == 1:
+            return {name: call(f"{name}.{phase}", ws, *args) for name, ws in stores.items()}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            jobs = {name: pool.submit(observe, f"{name}.{phase}", ws, *args) for name, ws in stores.items()}
+            results = {name: job.result() for name, job in jobs.items()}
+        receipts.extend(receipt for receipt, _ in results.values())
+        return {name: require_success(*result) for name, result in results.items()}
+
     inventories = {}
     checked = report["checked_evidence"] = {}
     original = None
@@ -1001,14 +1051,14 @@ def compare_recovery(ee, workspace, env, queries, report):
         checked[name] = {"pack": 0, "search": 0}
         if call(name + ".rebuild", ws, "index", "rebuild").get("status") != "success":
             raise Harness("recovered index rebuild did not succeed")
-    instant = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    instant = report["as_of"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     comparisons = report["comparisons"] = []
     for q in queries:
         selections = {}
-        for name, ws in stores.items():
-            for attempt in (1, 2):
-                data = call(f"{name}.pack.{q['id']}.{attempt}", ws, "pack", q["query"], "--read-only",
-                            "--as-of", instant, "--max-tokens", "1600")
+        for attempt in (1, 2):
+            responses = query_stores(f"pack.{q['id']}.{attempt}", "pack", q["query"], "--read-only",
+                                     "--as-of", instant, "--max-tokens", "1600")
+            for name, data in responses.items():
                 selection = recovery_selection(data["pack"])
                 checked[name]["pack"] += check_recovered_evidence(inventories[name], "pack", data["pack"]["items"])
                 if attempt == 2 and selections[name] != selection:
@@ -1040,9 +1090,9 @@ def compare_recovery(ee, workspace, env, queries, report):
     rows = {(row["query_id"], row["mode"]): row for row in comparisons}
     for q in queries:
         observed = {}
-        for name, ws in stores.items():
-            data = call(f"{name}.search.{q['id']}", ws, "search", q["query"],
-                        "--as-of", instant, "--limit", "60")
+        responses = query_stores(f"search.{q['id']}", "search", q["query"],
+                                 "--as-of", instant, "--limit", "60")
+        for name, data in responses.items():
             observed[name] = recovery_search(data)
             checked[name]["search"] += check_recovered_evidence(inventories[name], "search", data["results"])
         for mode in ("none", "minimal"):
@@ -1052,6 +1102,7 @@ def compare_recovery(ee, workspace, env, queries, report):
             row["first_observed_difference"] = (
                 "search" if delta["source_digest"] != delta["restored_digest"]
                 else "pack" if row["different"] else None)
+        event("recovery_search", id=q["id"])
     report["search_divergent"] = sum(row["first_observed_difference"] == "search" for row in comparisons)
     if not any(row["search"]["shared"] for row in comparisons if row["mode"] == "none"):
         raise Harness("recovery lacks a shared private search result")
@@ -1247,6 +1298,8 @@ def main():
                         help="perform 200 additional writes on the isolated store after measuring quality")
     parser.add_argument("--compare-recovery", action="store_true",
                         help="restore private and minimal exports and compare repeated fixed-time packs")
+    parser.add_argument("--recovery-workers", type=int, choices=(1, 2, 3), default=1,
+                        help="query independent recovery stores concurrently (default 1, one request per store)")
     parser.add_argument("--plausible-irrelevant-control", action="store_true",
                         help="negative control (.50): flood packs with readable, plausible but "
                              "judged-irrelevant prose while leaving UTR and named-distractor FAR "
@@ -1259,6 +1312,8 @@ def main():
                              "fail-closed guard must then fire (exit 2), never publish 0.0")
     args = parser.parse_args()
 
+    if args.recovery_workers != 1 and not args.compare_recovery:
+        parser.error("--recovery-workers requires --compare-recovery")
     if bool(args.real_cass) != bool(args.cass_sha256):
         parser.error("--real-cass and --cass-sha256 must be supplied together")
     if args.cass_sha256 and not re.fullmatch("[a-fA-F0-9]{64}", args.cass_sha256):
@@ -1602,7 +1657,7 @@ def main():
             raise Harness(problem)
         if args.compare_recovery:
             summary["recovery"] = {}
-            compare_recovery(ee, workspace, env, queries, summary["recovery"])
+            compare_recovery(ee, workspace, env, queries, summary["recovery"], workers=args.recovery_workers)
             if mode == "enforce" and summary["recovery"]["divergent"]:
                 raise Harness("recovered selection differs from source", "recovery_selection_drift")
             if mode == "enforce" and summary["recovery"]["search_divergent"]:
@@ -1928,6 +1983,20 @@ def self_test(ee=None, keep=False):
             "contentHash": "h2", "excerpt": "[redacted]", "secretRedactionStatus": "redacted",
             "redactionClassesJson": '["backup_redaction"]',
         }
+        failure = {"error": {"code": "storage", "message":
+                   "private text lifecycle deadline elapsed after 35832ms (budget 30000ms)"}}
+        receipt, data = recovery_observation("source.pack.q10.1", 3, failure, 58.75)
+        arm("pin timing retained without error message",
+            data is None and receipt == {"phase": "source.pack.q10.1", "exit": 3, "status": None,
+                                          "seconds": 58.75, "error_code": "storage",
+                                          "pin_age_ms": 35832, "pin_budget_ms": 30000})
+        for rc, payload in [(0, None), (0, {"error": {"code": "private/path"}}),
+                            (3, {"success": True, "data": {"status": ["private text"]}})]:
+            receipt, data = recovery_observation("test", rc, payload, 1.2)
+            arm("failed command keeps only safe diagnostic fields",
+                data is None and receipt["error_code"] == "unknown" and "private" not in json.dumps(receipt))
+        receipt, data = recovery_observation("verify", 0, {"success": True, "data": {"status": "degraded"}}, 1.2)
+        arm("degraded success remains visible", receipt["status"] == "degraded" and data == {"status": "degraded"})
         before = {"a": original, "b": quarantined}
         arm("unchanged restored inventory", not any(recovery_diff(before, before).values()))
         delta = recovery_diff(before, {"a": denied, "b": denied})
