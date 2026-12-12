@@ -1848,6 +1848,11 @@ fn install_recognizes_current_bodies_at_old_paths_but_preserves_edits() -> TestR
 #[test]
 fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets() -> TestResult {
     for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+        let journal_event = if target == HarnessHookTarget::ClaudeCode {
+            "PostToolUseFailure"
+        } else {
+            "PostToolUse"
+        };
         let capture_event = match target {
             HarnessHookTarget::ClaudeCode => "Stop",
             HarnessHookTarget::Codex => "SessionEnd",
@@ -1952,7 +1957,7 @@ fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets()
         assert_eq!(audit.install_audit.duplicate_hook_count, Some(3));
         for (event, ee_hook_count) in [
             ("PreToolUse", 2),
-            ("PostToolUse", 1),
+            (journal_event, 1),
             ("SessionStart", 1),
             (capture_event, 3),
         ] {
@@ -1979,7 +1984,7 @@ fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets()
             .filter(|finding| finding.code == "stale_hook")
             .filter_map(|finding| finding.event.as_deref())
             .collect();
-        assert_eq!(stale_events, vec!["PostToolUse", "SessionStart"]);
+        assert_eq!(stale_events, vec![journal_event, "SessionStart"]);
         assert_eq!(
             sha256_hex(&fs::read(&settings_path).map_err(|e| e.to_string())?),
             pre_install_sha256,
