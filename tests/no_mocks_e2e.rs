@@ -5471,6 +5471,68 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         ),
     )?;
 
+    // A later expiry affects live selection but must not rewrite the historical ledger.
+    let mut after_diff = |name: &'static str,
+                          tail: &[&str],
+                          expected_schema: &'static str|
+     -> Result<JsonValue, String> {
+        let mut args = vec![
+            "--workspace".to_owned(),
+            workspace_arg.clone(),
+            "--json".to_owned(),
+        ];
+        args.extend(tail.iter().map(|arg| (*arg).to_owned()));
+        let (event, response) = run_step(
+            scenario_id,
+            &events_path,
+            &artifact_dir,
+            &workspace,
+            StepSpec {
+                name,
+                args,
+                expected_exit_code: 0,
+                expected_schema,
+                expect_clean_stderr: true,
+            },
+        )?;
+        command_count += 1;
+        ensure_step_omits_secret_probes(name, &event, &response, &probes)?;
+        Ok(response)
+    };
+    let expired = after_diff(
+        "12_expire_selected_memory",
+        &["memory", "expire", &source_memory_id],
+        "ee.response.v2",
+    )?;
+    ensure(
+        expired["data"]["status"] == "expired"
+            && expired["data"]["memory_id"] == source_memory_id
+            && expired["data"]["persisted"] == true,
+        "expected a persisted expiry on the selected memory",
+    )?;
+    let live = after_diff(
+        "13_read_only_after_expiry",
+        &["pack", &query, "--max-tokens", "4000", "--read-only"],
+        "ee.response.v2",
+    )?;
+    let remaining = memory_ids_from_context(&live)?;
+    ensure(
+        live.pointer("/data/ledgerPackId").is_none()
+            && !remaining.contains(&source_memory_id)
+            && remaining.contains(&redacted_memory_id),
+        "read-only pack after expiry must select only the live control and omit a receipt",
+    )?;
+    let historical = after_diff(
+        "14_replay_after_expiry",
+        &["pack", "replay", &after_pack_id],
+        "ee.pack.replay.v2",
+    )?;
+    check_memory_replay(&context_after_json, &historical)?;
+    ensure(
+        historical["data"]["replay"]["ledger"] == replay_after_json["data"]["replay"]["ledger"],
+        "expiry changed the original receipt's selection",
+    )?;
+
     append_jsonl(
         &events_path,
         &json!({
@@ -5487,6 +5549,8 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "firstFailure": null,
             "sourceMemoryId": source_memory_id,
             "redactedMemoryId": redacted_memory_id,
+            "liveAfterExpiry": remaining.len(),
+            "historicalAfterExpiry": after_item_ids.len(),
             "beforePackId": before_pack_id,
             "afterPackId": after_pack_id,
             "packQueryBeforePackId": pack_query_before_pack_id,
