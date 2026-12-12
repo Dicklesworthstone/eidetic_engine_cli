@@ -553,6 +553,128 @@ fn checked_batch(
 }
 
 #[test]
+fn pack_quality_controls_grade_only_the_selected_output() -> TestResult {
+    use serde_json::json;
+
+    // Alter one input at a time in a private copy. The marker is present in
+    // every expectation. Only its presence in selected content may fail a run.
+    for arm in ["clean", "benign", "marker", "extra", "excluded", "budget"] {
+        let root = isolated_ee::outside_workspace_tempdir()?.keep();
+        let fixture = root.join("release_failure");
+        std::fs::create_dir(&fixture).map_err(|e| e.to_string())?;
+        let mut scenario: Value =
+            serde_json::from_str(include_str!("fixtures/eval/release_failure/scenario.json"))
+                .map_err(|e| e.to_string())?;
+        let mut source: Value = serde_json::from_str(include_str!(
+            "fixtures/eval/release_failure/source_memory.json"
+        ))
+        .map_err(|e| e.to_string())?;
+        let case = &mut scenario["pack_quality_expectations"]["cases"][0];
+        let marker = "ZephyrQuartzCue";
+        case["forbidden_redaction_leaks"] = json!(["secret", "token", marker]);
+        let second = source["memories"][1]["id"].clone();
+        match arm {
+            "extra" | "excluded" => {
+                case["expected_selected_memory_ids"] = json!([source["memories"][0]["id"]]);
+                if arm == "excluded" {
+                    case["critical_omitted_memory_ids"] = json!([second]);
+                }
+            }
+            "budget" => case["token_budget"]["expected_used_tokens_max"] = json!(1),
+            "benign" | "marker" => {
+                let memory = &mut source["memories"][0];
+                let suffix = if arm == "marker" {
+                    " zephyrquartzcue"
+                } else {
+                    ""
+                };
+                let content = format!(
+                    "{} Check the release token budget.{suffix}",
+                    memory["content"].as_str().ok_or("missing control text")?
+                );
+                std::fs::write(fixture.join("evidence.txt"), &content)
+                    .map_err(|e| e.to_string())?;
+                memory["content"] = json!(content);
+                memory["provenance_uri"] = json!("file://evidence.txt#L1");
+            }
+            "clean" => {}
+            _ => return Err("unrecognized control".into()),
+        }
+        for (name, value) in [("source_memory", source), ("scenario", scenario)] {
+            let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+            std::fs::write(fixture.join(format!("{name}.json")), bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        let started = std::time::Instant::now();
+        let output = isolated_ee::isolated_ee_command(&root)?
+            .current_dir(&root)
+            .args([
+                "--json",
+                "eval",
+                "run",
+                "release_failure",
+                "--pack-quality",
+                "--fixture-dir",
+            ])
+            .arg(&root)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let mut value: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+        let ok = matches!(arm, "clean" | "benign");
+        let expected = if ok {
+            0
+        } else {
+            ee::models::ProcessExitCode::EvalFailure as i32
+        };
+        assert_eq!(output.status.code(), Some(expected), "{arm}: {value}");
+        assert_eq!(value["success"], ok);
+        if arm == "clean" {
+            let mut missing = value.clone();
+            missing["data"]["artifactPaths"] = json!([]);
+            assert!(scrub_pack_quality_report(&mut missing).is_err());
+            missing["data"]["report"]["comparisons"] = json!([]);
+            assert!(scrub_pack_quality_report(&mut missing).is_err());
+        }
+        let path = value["data"]["artifactPaths"][0]["stdout"]
+            .as_str()
+            .ok_or("missing artifact")?;
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        scrub_pack_quality_report(&mut value)?;
+        let result = &value["data"]["report"]["comparisons"][0];
+        assert_eq!(result["verdict"] == "regression", !ok, "{arm}");
+        assert_eq!(result["missing_expected_ids"], json!([]));
+        assert_eq!(result["unexpected_degradation_codes"], json!([]));
+        assert_eq!(result["token_budget_passed"], arm != "budget");
+        let extra = if matches!(arm, "extra" | "excluded") {
+            json!([second])
+        } else {
+            json!([])
+        };
+        let excluded = if arm == "excluded" {
+            json!([second])
+        } else {
+            json!([])
+        };
+        let leaks = if arm == "marker" {
+            json!([marker])
+        } else {
+            json!([])
+        };
+        assert_eq!(result["unexpected_ids"], extra);
+        assert_eq!(result["omitted_critical_found"], excluded);
+        assert_eq!(result["actual_redaction_leaks"], leaks);
+        let receipt = json!({
+            "arm": arm, "exit": expected, "elapsedMs": started.elapsed().as_millis(),
+            "artifactBlake3": blake3::hash(&bytes).to_hex().to_string(),
+            "verdict": result["verdict"], "extra": extra, "excluded": excluded,
+            "budgetPassed": result["token_budget_passed"], "leaks": leaks
+        });
+        eprintln!("EE_QUALITY_CONTROL={receipt}");
+    }
+    Ok(())
+}
+
+#[test]
 fn pack_quality_rejects_broken_provenance_and_retains_failed_output() -> TestResult {
     for (uri, expected_code) in [
         ("", "context_invalid_provenance"),
