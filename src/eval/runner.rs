@@ -914,8 +914,22 @@ pub fn load_source_memories(path: &Path) -> Result<SourceMemoryFile, DomainError
 pub fn materialize_source_memories(
     source: &SourceMemoryFile,
 ) -> Result<Vec<SourceMemory>, DomainError> {
+    materialize_source_memories_with_evidence(source, None)
+}
+
+/// Capture the generator's realized rows before seeding a pack-quality store.
+/// Only generator output can acquire these citations. Explicit fixture rows
+/// retain their own evidence, including missing or malformed sources.
+pub(crate) fn materialize_source_memories_with_evidence(
+    source: &SourceMemoryFile,
+    evidence_path: Option<&Path>,
+) -> Result<Vec<SourceMemory>, DomainError> {
+    use std::io::Write;
+
     let mut memories = Vec::new();
     let mut seen = HashSet::new();
+    let mut evidence = String::new();
+    let mut line = 1_u64;
 
     for memory in &source.memories {
         if seen.insert(memory.id.clone()) {
@@ -956,6 +970,25 @@ pub fn materialize_source_memories(
                 continue;
             }
             let ordinal = offset + 1;
+            let content = tier_generated_content(tier, &id, ordinal);
+            let provenance_uri = if let Some(path) = evidence_path {
+                let end = line + content.matches('\n').count() as u64;
+                let span = crate::models::LineSpan::range(line, end)
+                    .map_err(|error| fixture_validation_error(error.to_string()))?;
+                evidence.push_str(&content);
+                evidence.push('\n');
+                line = end + 1;
+                crate::models::ProvenanceUri::File {
+                    path: path
+                        .to_str()
+                        .ok_or_else(|| fixture_validation_error("non-UTF-8 tier evidence path"))?
+                        .to_owned(),
+                    span: Some(span),
+                }
+                .to_string()
+            } else {
+                "file://source_memory.json".to_owned()
+            };
             memories.push(SourceMemory {
                 id: id.clone(),
                 level: "episodic".to_string(),
@@ -971,15 +1004,23 @@ pub fn materialize_source_memories(
                     "synthetic".to_string(),
                     tier.name.clone(),
                 ],
-                content: tier_generated_content(tier, &id, ordinal),
-                // The tier's generator lives in the fixture source file.
-                // Generated rows have no individual source line.
-                provenance_uri: Some("file://source_memory.json".to_owned()),
+                content,
+                provenance_uri: Some(provenance_uri),
                 expected_query_match: tier.expected_query_match.clone(),
             });
         }
     }
 
+    if let Some(path) = evidence_path
+        && !evidence.is_empty()
+    {
+        std::fs::File::create_new(path)
+            .and_then(|mut file| file.write_all(evidence.as_bytes()))
+            .map_err(|error| DomainError::Storage {
+                message: format!("Cannot retain generated tier evidence: {error}"),
+                repair: Some("Check the evaluation scratch directory and available space.".into()),
+            })?;
+    }
     memories.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(memories)
 }
@@ -3468,6 +3509,45 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), String>;
+
+    #[test]
+    fn pack_quality_tier_evidence_cites_only_the_realized_generator_rows() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let path = root.path().join("generated-tier.txt");
+        let mut source: SourceMemoryFile = serde_json::from_str(include_str!(
+            "../../tests/fixtures/eval/data_size_tiers/source_memory.json"
+        ))
+        .map_err(|error| error.to_string())?;
+        source.tiers.truncate(1);
+        let tier = source.tiers.first_mut().ok_or("missing small tier")?;
+        tier.expected_memory_count = 3;
+        tier.generator.as_mut().ok_or("missing generator")?.template =
+            "row {n}\nevidence {n}".to_owned();
+        // The first tier ID collides with an explicit seed. Never replace
+        // that row's own evidence, even if the source cannot be found.
+        let missing = "file://missing-source.txt";
+        source
+            .seed_memory
+            .as_mut()
+            .ok_or("missing seed")?
+            .provenance_uri = Some(missing.into());
+        let rows = materialize_source_memories_with_evidence(&source, Some(&path))
+            .map_err(|error| error.to_string())?;
+        let [seed, second, third] = rows.as_slice() else {
+            return Err("expected seed plus two generated rows".into());
+        };
+        assert_eq!(seed.provenance_uri.as_deref(), Some(missing));
+        for (row, span) in [(second, "#L1-L2"), (third, "#L3-L4")] {
+            let uri = row.provenance_uri.as_deref().ok_or("missing evidence")?;
+            assert_eq!(uri, format!("file://{}{span}", path.display()));
+        }
+        assert!(materialize_source_memories_with_evidence(&source, Some(&path)).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).map_err(|e| e.to_string())?,
+            "row 2\nevidence 2\nrow 3\nevidence 3\n"
+        );
+        Ok(())
+    }
 
     /// bd-eval-trust-class-vocabulary-gap-e9zcn: the twin of the relation check, on a field
     /// that is `#[serde(default)]`.

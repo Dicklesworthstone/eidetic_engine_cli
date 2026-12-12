@@ -18229,6 +18229,11 @@ fn pack_quality_actuals_for_cases(
             .ok_or_else(|| {
                 pack_quality_execution_error(format!("case {} has no command step", case.case_id))
             })?;
+        let workspace_path = run_root.join(format!("case-{case_index}"));
+        std::fs::create_dir(&workspace_path).map_err(|error| {
+            pack_quality_execution_error(format!("create eval workspace: {error}"))
+        })?;
+        let evidence_path = workspace_path.join("generated-tier.txt");
         let mut case_memories = if let Some(tier_name) = &step.tier {
             let tier = source
                 .tiers
@@ -18242,7 +18247,15 @@ fn pack_quality_actuals_for_cases(
                 })?;
             let mut tier_source = source.clone();
             tier_source.tiers = vec![tier.clone()];
-            crate::eval::materialize_source_memories(&tier_source)?
+            crate::eval::runner::materialize_source_memories_with_evidence(
+                &tier_source,
+                Some(&evidence_path),
+            )?
+        } else if !source.tiers.is_empty() {
+            crate::eval::runner::materialize_source_memories_with_evidence(
+                source,
+                Some(&evidence_path),
+            )?
         } else {
             memories.to_vec()
         };
@@ -18251,10 +18264,6 @@ fn pack_quality_actuals_for_cases(
         // freshness checks still inspect the actual source. Carry any input
         // errors the store cannot represent into this case's verdict.
         let input_degradations = resolve_pack_quality_provenance(fixture_path, &mut case_memories)?;
-        let workspace_path = run_root.join(format!("case-{case_index}"));
-        std::fs::create_dir(&workspace_path).map_err(|error| {
-            pack_quality_execution_error(format!("create eval workspace: {error}"))
-        })?;
         let config_dir = workspace_path.join(".ee");
         std::fs::create_dir(&config_dir)
             .map_err(|error| pack_quality_execution_error(error.to_string()))?;
