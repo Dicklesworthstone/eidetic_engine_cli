@@ -5520,7 +5520,7 @@ pub fn render_context_markdown_with_analysis(
             output.push_str(&format!(
                 "- **[{}]** {}\n",
                 d.severity.as_str(),
-                escape_markdown_text(&d.message)
+                escape_markdown_text(d.pack_message())
             ));
             if let Some(repair) = &d.repair {
                 output.push_str(&format!("  - *Repair:* {}\n", markdown_inline_code(repair)));
@@ -5953,6 +5953,43 @@ pub struct ContextResponseDegradation {
 }
 
 impl ContextResponseDegradation {
+    const HEURISTIC_NOTICE: &str = " are ranking heuristics, not calibrated confidence.";
+    const LIVE_CUTOFFS: &str = " This request used per-source cutoffs of ";
+
+    /// Preserve the decision and the affected sources in the prompt. The
+    /// fitted scores in the envelope can move with recency even when the
+    /// selected items and omissions are identical.
+    pub(crate) fn adaptive_filter_message<'a>(
+        decision: &str,
+        cutoffs: impl Iterator<Item = (&'a str, f64)>,
+    ) -> String {
+        let (sources, scores): (Vec<_>, Vec<_>) = cutoffs
+            .map(|(source, value)| (source, format!("{source}={value:.4}")))
+            .unzip();
+        format!(
+            "{decision} The cutoffs for {}{}{}{}.",
+            sources.join(", "),
+            Self::HEURISTIC_NOTICE,
+            Self::LIVE_CUTOFFS,
+            scores.join(", ")
+        )
+    }
+
+    /// Shared by the Markdown renderer and the degraded hash component.
+    /// A caller-specified threshold is a decision input and remains intact.
+    pub(crate) fn pack_message(&self) -> &str {
+        if matches!(
+            self.code.as_str(),
+            "context_filtered_results" | "context_evidence_below_relative_floor"
+        ) && let Some((decision, values)) = self.message.rsplit_once(Self::LIVE_CUTOFFS)
+            && decision.ends_with(Self::HEURISTIC_NOTICE)
+            && values.ends_with('.')
+        {
+            return decision;
+        }
+        &self.message
+    }
+
     /// Build a validated degradation entry for a context response.
     ///
     /// # Errors

@@ -11395,7 +11395,12 @@ fn canonical_pack_hash_degraded(
     let mut canonical: Vec<ContextResponseDegradation> = degraded
         .iter()
         .filter(|entry| !crate::pack::is_non_canonical_telemetry_degradation_code(&entry.code))
-        .cloned()
+        .map(|entry| ContextResponseDegradation {
+            code: entry.code.clone(),
+            severity: entry.severity,
+            message: entry.pack_message().to_owned(),
+            repair: entry.repair.clone(),
+        })
         .collect();
     canonical.sort_by(|left, right| {
         left.code
@@ -18355,18 +18360,18 @@ fn filter_context_pack_candidates_by_query_relative_elbow(
         ))
     });
     let evidence_count = evidence_count.saturating_sub(evidence_candidates.len());
-    let cutoffs = floors
-        .iter()
-        .map(|(source, floor)| format!("{source}={:.4}", canonical_pack_explanation_score(*floor)))
-        .collect::<Vec<_>>()
-        .join(", ");
     push_degradation(
         degraded,
         "context_filtered_results",
         ContextResponseSeverity::Low,
-        format!(
-            "{} memory, {rule_count} procedural rule, and {evidence_count} imported evidence candidates excluded by heuristic_uncalibrated query-relative elbow admission (below_relevance_floor); per-source cutoffs: {cutoffs}. These cutoffs are ranking heuristics, not calibrated confidence.",
-            omitted.len(),
+        ContextResponseDegradation::adaptive_filter_message(
+            &format!(
+                "{} memory, {rule_count} procedural rule, and {evidence_count} imported evidence candidates excluded by heuristic_uncalibrated query-relative elbow admission (below_relevance_floor).",
+                omitted.len(),
+            ),
+            floors
+                .iter()
+                .map(|(source, floor)| (*source, canonical_pack_explanation_score(*floor))),
         ),
         Some("Pass --relevance-floor 0 to disable default relevance admission.".to_owned()),
     );
@@ -18715,23 +18720,21 @@ fn apply_direct_evidence_query_relative_floor(
     });
     let excluded = before - candidates.len();
     if excluded > 0 {
-        let cutoffs = best_by_source
-            .iter()
-            .map(|(source, best)| {
-                format!(
-                    "{source}={:.4}",
-                    canonical_pack_explanation_score(best * DIRECT_EVIDENCE_RELATIVE_FLOOR)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
         push_degradation(
             degraded,
             "context_evidence_below_relative_floor",
             ContextResponseSeverity::Low,
-            format!(
-                "{excluded} imported evidence candidate(s) without lexical subject evidence scored below {:.0}% of the best evidence match in their own retrieval source and were left out of the pack; per-source cutoffs: {cutoffs}. These cutoffs are ranking heuristics, not calibrated confidence.",
-                DIRECT_EVIDENCE_RELATIVE_FLOOR * 100.0
+            ContextResponseDegradation::adaptive_filter_message(
+                &format!(
+                    "{excluded} imported evidence candidate(s) without lexical subject evidence scored below {:.0}% of the best evidence match in their own retrieval source and were left out of the pack.",
+                    DIRECT_EVIDENCE_RELATIVE_FLOOR * 100.0
+                ),
+                best_by_source.iter().map(|(source, best)| {
+                    (
+                        *source,
+                        canonical_pack_explanation_score(best * DIRECT_EVIDENCE_RELATIVE_FLOOR),
+                    )
+                }),
             ),
             Some("Pass --relevance-floor 0 to include every admitted evidence match.".to_owned()),
         );

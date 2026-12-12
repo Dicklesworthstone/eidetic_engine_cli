@@ -17501,6 +17501,65 @@ pub fn unrelated_context() -> u64 {{
     }
 
     #[test]
+    fn pack_hash_preserves_admission_decisions_across_live_cutoff_drift() -> Result<(), String> {
+        use super::{
+            ContextPackOutputOptions, ContextResponseDegradation, ContextResponseSeverity,
+            compute_pack_hash_components,
+        };
+
+        let (request, draft) = pack_hash_v2_fixture(Vec::new())?;
+        let compute = |entry: &ContextResponseDegradation| {
+            compute_pack_hash_components(
+                &request,
+                &draft,
+                std::slice::from_ref(entry),
+                ContextPackOutputOptions::default(),
+                None,
+                None,
+                None,
+            )
+        };
+        for code in [
+            "context_filtered_results",
+            "context_evidence_below_relative_floor",
+        ] {
+            let entry = |count, source, score| ContextResponseDegradation {
+                code: code.to_owned(),
+                severity: ContextResponseSeverity::Low,
+                message: ContextResponseDegradation::adaptive_filter_message(
+                    &format!("{count} exclusions (below_relevance_floor)."),
+                    std::iter::once((source, score)),
+                ),
+                repair: Some("Pass --relevance-floor 0 to disable default admission.".to_owned()),
+            };
+            let first = entry(1, "hybrid", 0.3130);
+            let later = entry(1, "hybrid", 0.3127);
+            assert!(first.message.contains("hybrid=0.3130"));
+            assert!(later.message.contains("hybrid=0.3127"));
+            let a = compute(&first);
+            let b = compute(&later);
+            assert_eq!(a.digests, b.digests);
+            assert_eq!(a.composite_hash, b.composite_hash);
+            assert_eq!(a.rendered_text, b.rendered_text);
+            assert!(a.rendered_text.contains("hybrid"));
+            assert!(a.rendered_text.contains("--relevance-floor 0"));
+            assert!(!a.rendered_text.contains("0.3130"));
+            for changed in [entry(2, "hybrid", 0.3130), entry(1, "lexical", 0.3130)] {
+                assert_ne!(a.composite_hash, compute(&changed).composite_hash);
+            }
+            let explicit = |floor| ContextResponseDegradation {
+                message: format!("Excluded by caller relevance floor {floor}."),
+                ..first.clone()
+            };
+            assert_ne!(
+                compute(&explicit(0.3130)).composite_hash,
+                compute(&explicit(0.3127)).composite_hash,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pack_hash_resource_posture_preserves_identity_without_runtime_measurements()
     -> Result<(), String> {
         use super::{ContextPackOutputOptions, compute_pack_hash_components};
