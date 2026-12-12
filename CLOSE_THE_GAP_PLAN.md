@@ -1,4 +1,4 @@
-# CLOSE_THE_GAP_PLAN — `ee` (Eidetic Engine CLI) — **PART III, TWO-TRACK CONVERGENCE (2026-08-17; reality-check revisions 2026-09-04, 2026-10-01, 2026-10-22, 2026-10-31, 2026-11-05, 2026-11-10, 2026-11-20, 2026-11-22, 2026-12-02)**
+# CLOSE_THE_GAP_PLAN — `ee` (Eidetic Engine CLI) — **PART III, TWO-TRACK CONVERGENCE (2026-08-17; reality-check revisions 2026-09-04, 2026-10-01, 2026-10-22, 2026-10-31, 2026-11-05, 2026-11-10, 2026-11-20, 2026-11-22, 2026-12-02, 2026-12-11)**
 
 > Track A: mesh / team-confederation acceptance reconciliation after the Unix
 > EE-to-EE campaign. Track B: core-product, durability, verification, and
@@ -9,7 +9,18 @@
 > revision required by `AGENTS.md` *Reality-Check Cadence*. Do not create a
 > second plan file at the repo root.
 >
-> **Current assessment (2026-12-02, §24).** Three realities diverge sharply at
+> **Current assessment (2026-12-11, §25). The audited tree fails to compile.**
+> Four E0599 errors in mesh cache freshness handling stopped the pinned
+> core workflow before any test ran. Start with `.123` and `.124`.
+> The shipped v0.20.0 CLI can carry a lesson across sessions, cite it,
+> record feedback and recover it. On the 4,009-span store, 14 questions
+> had two relevant concepts eligible for recall. The top five search
+> results covered both on 0/14, while packs did
+> so on 11/14. The pack evaluator separately flags 13/13 cases.
+> Keep Part III open under §15.
+> §25 supersedes all earlier status tables and release distances.
+>
+> **Historical assessment (2026-12-02, §24).** Three realities diverge sharply at
 > `HEAD = acc494851` (**710 commits ahead of shipped `v0.19.0`**, 648 commits
 > since §23):
 > - **Code Reality (Substantial, ~1.48M LOC across 777 `.rs` files):** `0`
@@ -1311,7 +1322,7 @@ candidate before `.2` changes the implementation.
 
 ---
 
-## 8. Vision checklist and current status
+## 8. Vision checklist and historical status (see §25 for the current assessment)
 
 | # | Controlling promise | Status | Evidence / gap owner |
 | ---: | --- | --- | --- |
@@ -4909,3 +4920,440 @@ Non-Blocking Upstream Modernization (Parented to 1azkt, do NOT block .7 or .22):
 ```
 
 Part III remains active under §15.
+
+## 25. Comprehensive reality check — 2026-12-11
+
+### 25.1 What an agent can rely on
+
+**The checkout cannot currently build the default library.** The pinned
+remote command below exited 101 after 1,404,525 ms on the audited commit.
+The compiler reported four E0599 errors. No test ran and no timeout occurred.
+
+```bash
+scripts/rch_verify.sh --pinned-franken-stack \
+  --treeish ad0972d7a039c73f8582320cdd84494812b7426a --summary --no-write -- \
+  cargo test --locked -j 2 --test e2e_core_workflow
+```
+
+All four sites came from `b48342003`. The upsert input in
+`src/db/mod.rs:21240` accepts an optional timestamp. The stored row at
+line 21258 owns a `String`, read as required text at line 26920.
+`src/mesh/cache.rs:1153,1166` and `src/mesh/team.rs:3608,3633` call
+`row.cached_at.as_deref()` on that stored string. Supply the real timestamp
+as `Some(row.cached_at.as_str())` to the optional borrowed input. Preserve
+the independently optional local body hash. Recheck all targets, Clippy,
+the workflow and the actual cache integrity behavior. No evidence here
+establishes whether other build failures remain behind these errors.
+
+**The basic memory loop works on the shipped binary. The largest product
+risk is an incomplete answer that looks well supported.** A search for an
+already published package version filled all five slots with examples of
+the lesson. The original failure was quarantined. The eligible diagnosis
+first appeared at rank 29
+after rebuilding the index. The larger pack recovered the diagnosis.
+An evaluator grading only by incident would credit all five hits. An agent
+choosing the next command needs the distinction.
+
+Use the shipped CLI for explicit, scoped lessons and inspect the citations
+before acting. Keep command risks advisory, review proposals before applying
+them and distinguish private recovery from sharing a redacted export. Keep
+the release gate open. A current candidate still has to demonstrate the
+complete journey, including the negative cases, on one immutable build.
+
+**Evidence boundary.** All numbers below refer to the pre-edit checkout or
+the specified executable. Suffixes such as `.88` belong to
+`bd-reality-core-convergence-1azkt`. §15 and the recorded mesh amendment
+remain authoritative. The controlling outcomes come from
+`COMPREHENSIVE_PLAN.md` §§3–5 and 27–31, the README, ADRs 0052, 0066, 0085
+and 0086, and the team plan's accepted decisions. Earlier design examples,
+archived plans, external suggestions and historical checklists cannot change
+those decisions.
+
+| Evidence | Population and limits |
+| --- | --- |
+| Source | Clean `main` at `ad0972d7a039c73f8582320cdd84494812b7426a`, 158 commits after §24, 49 after the release. V136 registry. Source observations below apply to this tree. |
+| Executed product | Native macOS arm64 `ee 0.20.0`, clean release commit `c20ba90ddd718429d4ada3c36a6f7969c008877f`, SHA-256 `65651f8557cf9583c087a5373f09565213d824cf732a3f21f25c4bf684ba81e6`. Fresh temporary workspaces, isolated home and XDG roots, no model downloads. Cached neural model only on named paths. No migration of the checkout's V120 store. |
+| Prior evidence | The 10k benchmark, earlier mesh runs, historical closures and retained coverage reports have their own populations. The HEAD documentation commit does not turn them into measurements of this executable. |
+| Tracker before review | 4,980 closed of 5,035, 15 open, eight in progress, 32 deferred. Seven actionable leaves. Completing the 23 active records as written would still miss the specific compiler failure, replay handoff, pack evaluator failures, measurement of concept diversity, and several release and trust checks below. |
+
+### 25.2 Current decision for every §8 promise
+
+“Worked” requires the stated observation. “Partial” names the remaining test
+or defect. “Open” indicates missing end-to-end proof or a failed check.
+These are separate judgments about different promises, with no aggregate
+completion percentage.
+
+| §8 | Promise | Observation and next acceptance decision |
+| ---: | --- | --- |
+| 1 | Local operation | **Worked.** Fresh init and explicit writes, cold reads and feedback succeeded without a daemon. A stopped daemon fell back explicitly. Preserve this path in `.76`. |
+| 2 | Required foundations | **Partial.** SQLModel/FrankenSQLite, Frankensearch, Asupersync and FNX are wired. Both lock name scans were clear. Audit the resolved graphs in `.76`, follow upstream pins in `.82`, and resolve the direct CLI SQL exception below. |
+| 3 | Remember → retrieve → pack → why | **Worked.** Retrying the same key returned the original ID. An unrelated note lost to the right lesson. Search, explanation and the selected pack item agreed. A fresh second workspace and a nonsense query returned zero hits. |
+| 4 | Real session ingestion | **Partial.** Real connector indexed and imported all authored sessions. Deferred recall, private recovery, source drift and privacy exclusions need separate assertions in `.88`. |
+| 5 | Default hybrid | **Partial.** Cached strict hybrid yielded `neural_local`, `rrf_fused` and the expected ID. A missing model fell back explicitly. The global lane reported `global_index_unavailable` on the hybrid run. Prove both scopes and complete answers. |
+| 6 | Repeatability | **Worked within one snapshot.** Two read-only packs at a fixed instant agreed (`blake3:a3792c76…`). Compare item identity, rank, revision and reasons separately across rebuilds. |
+| 7 | Quality and scoring | **Open.** Answer checks passed 7/7. Pack comparisons failed 13/13. The real connector cleared the existing thresholds while returning duplicates. Resolve both measurement and selection. |
+| 8 | Explanation and provenance | **Partial.** Typed rule and span items, scores, sources and selection reasons were visible. Replay needed a separate lookup for a durable ID. Missing-source warnings affected the fixture suite. |
+| 9 | Evidence → applied procedure | **Partial.** Five proposals, precision 1.0 and recall 0.8333 on authored incidents. Prove review, reject, apply, repeat discovery and later use by a second agent in `.76` and `.88`. |
+| 10 | Maintain | **Partial.** Linked memories, computed PageRank, rebuilt the index and verified audit state. Four declared doctor fixers have only test references. Exercise job safety, interruption and repeated convergence under `.83` and `.76`. |
+| 11 | Recovery | **Partial.** Small-store replay survived. Both large restores recovered all rows. Their permitted recall differs. `.88` owns evolved state, policy transitions, migration, authentication and continued writes. |
+| 12 | Offline use | **Worked within the probe.** A deferred write appeared in a read-only instant pack through live lexical search with a stale-index warning. The queue stayed stale. Keep freshness visible until repair. |
+| 13 | Machine contracts and repair | **Partial.** Typed envelopes worked on the core loop. Invalid-option exits, help, doc examples, mesh schemas (`bd-kuavc`) and inactive degraded codes (`bd-uhq97`) still diverge. |
+| 14 | All eight North Stars | **Open on this tree.** Seven named methods in one suite cannot establish eight outcomes. Bind the distributed distillation and coordinated writer cases, with negative controls, to `.76`. |
+| 15 | End-to-end trust | **Partial.** A synthetic database credential was refused. Global opt-out worked. Isolate imported configuration, global data, untrusted workspaces and proof logs. A public concern alone establishes no exploit. |
+| 16 | Graph and adapters | **Partial.** PageRank computed and the MCP manifest responded. Keep FNX routes and affinity diagnostics separate from live ranking. Require feature-on parity and feature-off degradation in `.76`. |
+| 17 | Coordinated writers | **Partial.** Two simultaneous remembers both returned successfully, both IDs searchable, DB and index generation 11. Stress interruption, conflict, replay and recovery. Track the calibration DDL flake (`9zzf9`) and external SQLite readability issue (`3afo6`) separately. |
+| 18 | Team and mesh | **Partial, bounded scope.** Disabled by default in the probe. The accepted two-independent-host amendment (`.8`) stands. Keep signed relay, removal cutoff, private credentials, Windows limits and identity-provider claims tied to exercised environments. Two independent human operators remain unmeasured. |
+| 19 | Canonical verification | **Failed.** The default library did not compile. `.123` and `.124` precede any candidate claim. Current proof admission can omit named targets. `.89` must reject incomplete evidence before `.76` assembles a candidate. |
+| 20 | Performance | **Partial.** Recorded warm pack and search wins are material. Cold search still misses its own ceiling. `.79`, `bd-xayfm`, `bd-l2271` and `.88` have distinct denominators. |
+| 21 | Distribution | **Partial.** Public v0.20.0 exists. Native probes for a new candidate, provenance, channel agreement and explicit approval remain on `.7 → .20 → .27 → .21`. |
+| 22 | Walking skeleton | **Worked on the tag.** The same ID survived init through explanation, backup, side restore and search. Require the unfiltered target on the candidate. |
+| 23 | First useful turn | **Partial.** Empty resume was honest. A local checkout recall returned migration-required, exit 8, with 16 pending versions. Preserve read-only discovery and a safe explicit migration path. |
+| 24 | Learning lifecycle | **Partial.** Helpful outcome recorded, trace matched 1/1. Prove harmful feedback, expiration, inversion, read-only non-mutation and recovery of the subsequent decision. |
+
+### 25.3 What the checks actually measured
+
+**Search versus useful evidence.** Ran `scripts/real_shape_corpus/probe.py`
+with the native tag, `--target-records 4000 --enforce --enforce-latency`,
+cached embeddings and a real local CASS 0.8.0 binary, SHA-256
+`037afc9ef89cb1a5b8840bb885edec842eff0792de3cdae011e82d2cdd145997`.
+This identifies the tested copy. Authenticate the approved binary separately
+for release. The version gate refused installed 0.11.0 with exit 4. No
+version override or emulator contributed to the following result. The
+connector was real and the conversations were authored, with seeded
+equivalents. No personal session archive was needed.
+
+| Measured in one run | Result | What can still go wrong |
+| --- | --- | --- |
+| Index/import | 308 sessions, 4,009 spans, 988 admitted and 3,021 quarantined, `completed_with_deferred_recall` | Counting rows does not establish live searchability. |
+| Top five on 40 queries | 38 scenario hits, 26 exact or seeded-equivalent hits, 12 with all authored concepts, zero judged distractors | All 12 fully covered queries were single-concept. Of 20 two-concept queries, 11 found one. Of five three-concept queries, three found one. The other 14 queries across all groups found none. See the eligibility check in §25.6. |
+| Mean recall@5 | Original records 0.1333, equivalent concepts 0.4625 | Exact-original scoring penalizes seeded copies. Scenario credit hides repeated copies. Keep all three views. |
+| Context | 88/242 items exactly relevant, 36/40 queries covered, scenario precision 0.8099, UTR 0.9997, FAR 0 | FAR counts judged distractors. The other 154 items are not automatically useful or harmful. Grade evidence per token and omission reasons. |
+| Answers | 33/40 answered, 30/40 with a relevant citation, 3/3 negative probes abstained | Inspect the three answered questions lacking a relevant citation and the seven unanswered questions separately. |
+| Latency | Cold pack p50 881 ms, max 1,194 ms. Search p50 780 ms. Three writes had median 925 ms. | Seven enforced checks passed. The eighth, write-cost slope, was report-only with no value. No inference about scaling, 200-write retention or hook latency. |
+
+**Controlled recovery.** On that same store, compared default export and
+private `--redaction none` in isolated side paths. Both retained 308 sessions,
+4,009 spans, three memories and five candidates. The default verification and
+restore returned exit 0 with status `degraded`. Inspect `data.issues` on
+verify. The warning `backup_evidence_admission_reduced` accounts for 3,072
+denials including 51 previously admitted spans. Index rebuild cannot restore
+their eligibility. The private export verified and retained 988/3,021/0
+admitted/quarantined/denied. Protect it as source data.
+
+For the first release query, both restores returned the same five search
+IDs as the original. Rebuilt all three indexes and ran two read-only 1,600
+token packs per store at one UTC instant. Each pair repeated its own hash.
+Source and private selected 24 each, sharing 23 IDs. Rank 24 selected the
+same diagnosis with different version evidence. Default selected their
+25-item union. Workspace, revision and scoring inputs can legitimately
+change across restores. Compare the input components and source spans
+before calling this a loss or accepting it as equivalent.
+
+**Pack quality has two separate problems.** Run the tag with
+`ee eval run --fixture-dir <checkout>/tests/fixtures/eval --pack-quality --json`
+in a fresh initialized root. The five families returned exit 9, all 13 cases
+classified as regressions. Repeated on another isolated root. The compared
+fixture and `src/eval` trees match the audited checkout. CLI and retrieval
+code can differ. Rerun on a candidate built from that tree.
+
+| Overlapping failure category | Cases | Control |
+| --- | ---: | --- |
+| Unexpected degradation | 13 | Release failure and memory poisoning selected the expected IDs but reported missing freshness sources. A single synthetic global write added `global_lane_disabled` to the release case without changing selected IDs. |
+| Missing expected IDs | 3 | Medium and large missed two each, query-file one. Trace admission, source validity, profile caps, rank and truncation before approving any change in the expected set. |
+| Extra IDs | 6 | Separate permitted alternatives from unrelated and contradicted evidence. Extra recall can be harmful even with budget remaining. |
+| Forbidden marker | 3 | `src/cli/mod.rs::pack_quality_leak_present` matches substrings. One selected source explicitly discusses “token budget” (`data_size_tiers/source_memory.json`). A match on “token” alone establishes no disclosure. Retain a positive synthetic leak control. |
+| Budget or provenance-density failure | 0 | Both passed in 13/13. Presence of provenance still permits a missing or stale source. |
+
+`tests/pack_quality_contracts.rs:127` expects the release case to succeed.
+`src/eval/runner.rs` compares the actual sets. Replaying only the answer
+suite (`ask_v1`, seven answer checks and a separate eight-query retrieval
+denominator) would miss every problem above.
+
+**An agent cannot reliably hand off a just-created pack.** The tag emitted
+`data.pack.hash`. Passing that value to `pack replay` returned `not_found`
+(exit 1). Outcome dry-run accepted the hash. Looking up
+`data.selection.latestPackSelection.packId` via `why` then replaying that
+ID worked, including after small-store restore. A later selection can race
+the lookup. A rule-only or span-only pack need not have a memory to ask
+about. Return the committed identifier outside canonical content. Exercise
+this entirely through public commands, without the DB lookup used in
+`tests/no_mocks_e2e.rs`.
+
+### 25.4 Work order
+
+Restore the default build first. In parallel, investigate fixture isolation,
+top-five coverage, pack identity, workspace trust, machine examples and
+proof completeness.
+Freeze the failing inputs before changing retrieval. Reconcile each failure
+with the underlying user outcome. Then run one continuous two-agent task
+through learning, use, adverse feedback, maintenance and recovery. Feed the
+receipts into the existing candidate gate. Keep the separate performance,
+fleet sanitization, storage and release owners. Changes in this review are
+planning work only.
+
+### 25.5 What would actually change the next agent's decision
+
+**A better test than “found something”.** Use two isolated agents and one
+synthetic project. Seed a prior failed release, its diagnosis, a superseding
+fix, copies, an unrelated but plausible note, a sensitive span and an
+unrelated workspace. Review the evidence and propose one scoped rule.
+Reject once without mutating memory, then explicitly apply an admissible
+proposal. Make the next reader prove which version failed, why, what to do
+and whose evidence supports it. A query for a nonexistent incident should
+abstain. Keep the hazard reminder advisory even when audit storage is absent.
+No actual publish, destructive action or automated shell decision is needed.
+
+Change the evidence after packing. A historical replay should still explain
+the recorded choice subject to current privacy rules. A fresh read must
+recognize invalidated evidence. Submit helpful feedback, then a justified
+harmful outcome. Run maintenance twice around a controlled interruption.
+Pin time, recover privately, rebuild, and require the second agent to reach
+the right decision again. A disconnected chain of independent successes
+cannot prove that the first agent taught the second anything.
+
+**Measure the first place where a useful fact disappears.** For each query
+and concept, record authored → admissible → indexed or live → candidate →
+selected → cited. Keep exact source locations private. Count policy-denied
+concepts separately. Do not credit an irrelevant answer because a related
+source exists somewhere in the pack. Before tuning, independently freeze a
+held-out set, acceptable alternatives, budgets and decision thresholds.
+The current 40 queries are diagnostic once inspected. Never optimize by
+joining fixture labels into the product, adding a custom fusion algorithm,
+or re-admitting a denied source.
+
+| Observed failure | Action and stopping rule |
+| --- | --- |
+| No admissible source | Explain the policy or absence and permit abstention. A cohort with unknown eligibility cannot pass the quality gate. |
+| Source admissible but missing before rank | Compare live and rebuilt lookups, model/config fingerprints and lexical normalization. Fix the index or scope error before increasing search depth. |
+| Copies consume the candidate window | Compare the bounded Frankensearch window with source-aware deduplication. Preserve conflicting versions and diagnosis separately. Require a gain on independently held-out multi-concept cases within the existing latency budget. |
+| Evidence reaches the pack but the answer skips it | Grade each required claim against the cited span. Track unsupported answers separately from abstention. Show the incorrect-citation control fails. |
+| Restored choice changes | Compare the first differing item, admission decision, source revision and per-component digests. The observed private pair differed in request, store scopes, items and rendered text. Reference time, effective config, quality scoring, omissions, degradation and coordination digests agreed. Investigate the first ranking difference before accepting the change. |
+
+**Regression policy.** Measure lexical, strict neural/hybrid, stale fallback,
+optional daemon and explicit global opt-out separately. Report paired deltas
+and uncertainty by incident, avoiding double counting seeded copies as
+independent evidence. Preserve single-fact hit rate, contradiction handling,
+redaction, negative abstention, determinism and the cold budget. If increasing
+candidate depth harms one of these, keep the baseline and the failing case.
+Never use a warm service success to erase a cold failure.
+
+### 25.6 Check the conclusions at three scales
+
+Repeated the real connector probe with targets 500 and 2,000, same seed
+43, binary, model settings, 3,000-token budget, 40 query texts and relevant
+label sets. All 21 enforced rows passed. UTR and scenario hits alone would
+have hidden the largest differences.
+
+| Actual spans | Scenario hits | ≥2 relevant concepts in top five on 25 multi-concept questions | Mean equivalent recall@5 | Exact pack precision | Relevant citations | Median pack | Median write |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 502 | 38/40 | 8/25 | 60.83% | 7.67% | 20/40 | 815 ms | 810 ms |
+| 2,002 | 38/40 | 0/25 | 38.75% | 25.61% | 28/40 | 819 ms | 842 ms |
+| 4,009 | 38/40 | 0/25 | 46.25% | 36.36% | 30/40 | 881 ms | 925 ms |
+
+This is a **trade-off to investigate**. The larger packs cite relevant
+evidence more often even as short lists lose breadth. The same 40 questions
+do not supply 120 independent observations. Corpus composition changes with
+size. Neither the metric nor this experiment establishes causation. Preserve
+the improved answer behavior when fixing top-five coverage.
+
+**Correct the denominator before changing retrieval.** Inspected all rows
+with `ee db inspect evidence_spans` in each scratch store. Joined the typed
+session and inclusive line span to the connector's session map and exact
+equivalent-label index. Count each distinct required concept once per query.
+Search and pack admission agreed for every row. At **each** scale, 53 of
+70 requested query/concept pairs had an admitted source. Of 40 questions,
+14 had two eligible concepts, 25 had one, one had none. The other 17 pairs
+only had quarantined sources. The release example had 28 admitted lesson
+spans, 28 admitted diagnoses and 28 quarantined failure spans.
+
+| Actual spans | Top five covered both eligible concepts | Pack covered both | Top five covered every eligible concept | Pack covered every eligible concept |
+| ---: | ---: | ---: | ---: | ---: |
+| 502 | 8/14 | 13/14 | 27/39 | 38/39 |
+| 2,002 | 0/14 | 13/14 | 14/39 | 37/39 |
+| 4,009 | 0/14 | 11/14 | 17/39 | 34/39 |
+
+**Check whether the missing evidence is retrievable at all.** After rebuild
+on the largest store, ran the same 40 queries twice with search limits 10
+and 50. Used `probe.py`'s typed locator and label matcher. The first five
+and first ten both covered 26/53 eligible pairs and zero complete pairs of
+concepts. At depth 20 this rose to 31/53 and 4/14 complete two-concept
+answers. At depth 50 it reached 44/53 and 9/14, with no judged distractors.
+The original 3,000-token packs covered 47/53. Longer lists and packs have
+different budgets. The experiment establishes that at least nine missing
+second concepts can be selected from deeper results. Try bounded duplicate
+suppression and measure the counterfactual using exactly the same candidates
+before spending more retrieval time. Keep the quarantine boundary intact.
+
+An independent least-squares fit of log median write seconds on log actual
+records gives **0.0588**, below the 0.15 limit. The largest adjacent interval
+alone gives 0.1354. Each median has three observations, taken in separate
+runs without randomized order. This is encouraging and thin evidence.
+`probe.py:819–822,1168` only enforces the slope if supplied and describes
+the calculation without populating it in these runs. `.88` needs the actual
+sample-bound aggregation, uncertainty, missing-scale refusal and generation
+counts after 200 writes. Separately grade SessionStart and pre-edit hooks on
+5k spans at ≤1 s cold or ≤0.3 s warm, including any explicit lexical fallback.
+
+The tree now records the ADR 0052 10k improvement (README line 2855).
+Pack medians were 2,108/760 ms cold/warm, 2.77× (95% interval 2.73–2.80),
+21/21 matching hashes. Search was 1,977.2/319.4 ms, 6.19×. Cold search
+still exceeds the 1,500 ms ceiling by 477.2 ms. Reconcile raw measurements,
+model fingerprint, actual daemon route, fallback twin and exact binary in
+`.79`. Separate tokenizer and one-write work remains with `bd-xayfm` and
+`bd-l2271`. Keep the alternative embedding experiment (`.99`) optional.
+
+### 25.7 Where source, documentation and verification disagree
+
+**Architecture.** The code census found 777 Rust files under `src` and
+1,496,673 lines. Structural searches found zero `todo!` or `unimplemented!`
+calls and matched 20,654 `format!` calls as a positive control. Follow the
+actual path from `src/cli/mod.rs` into `src/core/memory.rs`, search,
+context, `src/pack`, the evidence adapter, repository and backup layers.
+`src/graph/ppr.rs` and the FNX routing check support the graph claim.
+Keep the derived graph snapshots and lexical RAM tier rebuildable, respect
+their budgets and keep affinity diagnostic. The inspection handler at
+`src/cli/mod.rs:46897–46924` constructs a PRAGMA and SELECT despite README
+line 2305. The breach concerns layering in a read path. Move the projection
+behind the repository, preserve redaction and test it without changing DBs.
+
+**Fresh local checks.** Format, all 27 `scripts/check-*.py` executions,
+the migration registry, pinned definitions and strict contract radar passed.
+The radar covered 43 documents, 256 schemas and 638 documented codes with
+matching fixture codes. Scanning 497 root and 472 fuzz lock records found
+none of the 13 forbidden package names. The candidate still needs resolved feature checks
+and advisory disposition, including the retained `lru 0.16.4` dependency.
+The retained 148/148 vision result refers to `b48342003`. Its text witnesses
+and the file-existence checks in `docs/plan-sweep-report.md` do not measure
+runtime utility.
+
+| A green or stale indicator | What to verify instead |
+| --- | --- |
+| `.83` describes 84 suspects | Retained report shows 139 candidates, 136 cleared and three pending. Regrade from current executions. Resolve 15 unused fixture files via `bd-3jr20`. Preserve the approval boundary for `bd-brj5x`. |
+| Production reachability is green | Only 29 declared surfaces in two files. Four test-only doctor fixers cover tracker drift, config rewrite, coordination lease and snapshot backup. Two staged mesh modules are remote evidence and Tailscale transport. Require real detection, guidance versus repair, undo, and failure controls or explicit disposition. |
+| E2E file exists | Of 214 scripts, 130 have shell/automation roots and 18 Rust roots. Another 20 are only named and 46 unreferenced. Trace reachable execution on an allowed runner. |
+| Shell isolation reports zero violations | In `scripts/check-shell-ee-spawn-isolation.py:77–78`, the string `XDG_DATA_HOME=` itself contains `HOME=`. See `scripts/e2e_resume.sh:69`. Verify child state, helper order and isolation of configuration as well as data. |
+| README invariants match 46 pins | Test semantic behavior and moved-line resync in both `scripts/check-readme-invariants.py` and `tests/readme_invariant_manifest_schema.rs`. Distinguish a changed line from changed meaning. |
+| A zero fleet census | The separate active identifier-coverage defect (`ntmlj`) remains. Keep disclosures bounded and preserve the existing operator decision boundary. |
+
+**Agent-facing differences to resolve.** The README posture vocabulary
+(line 900) differs from `src/core/doctor.rs` (`ok`, `degraded_recoverable`,
+`blocked`). Invalid instant source combinations described as usage errors
+(line 965) returned search-index exit 4 on the tag. Repeated `remember
+--source` returned usage 1. The retention example (line 2120) needs
+`--job` in this checkout. The credential example (line 2920) was refused
+with policy exit 7. Keep that protection. The trust table (line 2939) says
+0.85 where the manual CLI default is 0.8. Exercise each supported version
+before choosing whether the remedy belongs in the parser, schema or example.
+
+**The gap in proof.** With `autotests=false`, the manifest declares 46
+named test targets. `scripts/verify-budget.toml:1737` lists eight, plus MCP
+parity. The verifier (`scripts/lib/emit_proof_capsule.py:1398–1424`) checks
+the listed subset. That leaves 37 without a direct row, including all seven
+`e2e_*`, `pack_quality_contracts` and `session_arc_learning_cli`. Some
+cases may execute through other suites. Map them by actual executed test
+and features before counting a gap. A separate lib receipt, compilation or
+a text mention cannot establish each outcome. The corpus validator also
+accepts emulator or real identity. Bind the required connector and outcomes
+by stage. The upstream bundle exclusion (`9wg57`, GH #94) prevents four
+tracker-dependent Rust tests from seeing the export. Respect the recorded
+transport decision. A local static mirror leaves the Rust verdict open.
+
+### 25.8 Dependency order and practical ownership
+
+The new work lives under the existing Part III epic. In this table an arrow
+means that the item on the right waits for the item on the left. The paired
+execution tasks test the outcomes through real public entry points. Retain
+the existing blocker edges even when only one join is shown.
+
+| Priority | Work and dependencies | Evidence required to advance |
+| --- | --- | --- |
+| P0 | `.123 → .124 → .76` and `.124 → bd-uhq97` | Restore compilation. Match legitimate cached bytes, detect altered bytes and prove read-only status and doctor leave state alone. Reconcile twice and verify quarantine. |
+| P0 | `.109 → .110 → .120` | Resolve the first-use trust question raised in [#97](https://github.com/Dicklesworthstone/eidetic_engine_cli/issues/97) with inert, isolated controls. Verify trusted operation, absent authority and revocation across core commands and fail-open memory hooks. |
+| P0 | `.115 → .116 → .89 → .76` | Reconcile manifest, platform, feature, input and actual test inventories. Deliberately omit, replace or alter one receipt at a time. Require an independent reason for every refusal. |
+| P1 | `.102 → .103` and `.104` converge at `.105 → .106 → .120` | Isolate the evaluator, freeze evidence supply and correct the first divergence. Keep all required IDs or explain each independently reviewed judgment change. Execute positive, negative and incomplete-data cases. |
+| P1 | `.107 → .108 → .120` | Bind the original pack to its committed ledger ID. Interleave writers, test read-only and failed persistence, then replay after restore. |
+| P1 | `.111 → .112 → .76` and `.113 → .114 → .76` | Run curated README commands and negative anchor tests ([#92](https://github.com/Dicklesworthstone/eidetic_engine_cli/issues/92)). Prove child isolation ([#93](https://github.com/Dicklesworthstone/eidetic_engine_cli/issues/93)) with a second synthetic home. |
+| P1 | `.119 → .120 → .76` alongside `.88 → .89` | Compare private and redacted recovery. Use one lesson to prove the multi-agent journey in §25.5. The harness can be built independently of the final candidate run. |
+| P1 | `.117 → .118 → .20` alongside `.76 → .7 → .20` | Rehearse accurate staging instructions and approved package metadata without publishing. Keep private evidence, explicit authorization and public reconciliation separate. |
+| P2 | `.121 → .122 → .22` | Move the read-only projection and guard the boundary. This is a final architecture obligation. The earlier publication decision does not wait on this refactor. |
+
+The first independent tasks can proceed in parallel. The build failure takes
+precedence over the planner's popularity ranking. Preserve the existing
+commit-specific RCH receipts. Use a new clean revision for the actual fix.
+Run `cargo fmt --check` locally and all compilation, Clippy and Rust tests
+through the pinned, locked remote wrapper. Test the named failure first,
+then run the complete required inventory on one revision. Preserve typed
+exit, counts, feature flags, input digests, stage duration, actual test
+names, redacted output and the failed twin for each success. Reject an
+echoed marker, zero-test run, transport failure or incomplete log.
+
+**Release sequence.** [v0.20.0](https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/tag/v0.20.0)
+had 36 public assets, 14 minisign signatures, a manifest, six provenance
+files and no public `release-probe-*.json` at inspection. Homebrew and the
+non-yanked crates.io package reported 0.20.0. The listing cannot establish
+signature validity or what ran privately. Check the pinned key, archive,
+executable, target and probe independently. Five targets need native
+execution. Windows remains compile-only under the committed policy.
+
+`PUBLISH_CHECKLIST.md` uses the emulator by default in its example, puts
+public tag and crate actions before six-target staging and still describes
+the earlier provenance posture. Reconcile with current signed assets.
+`Cargo.toml` names MIT while `LICENSE` contains additional terms. Obtain
+the owner's disposition for [#95](https://github.com/Dicklesworthstone/eidetic_engine_cli/issues/95)
+and verify the actual package. No legal interpretation is assumed here.
+Use local DSR for staging. The remaining order is `.20` exact written
+authorization, `.27` publication, `.21` public channel reconciliation,
+then `.22` review against every §15 condition. This assessment authorizes
+no release, upload, tag or migration.
+
+**Scope decisions.** The seven areas suggested in
+[#91](https://github.com/Dicklesworthstone/eidetic_engine_cli/issues/91)
+overlap storage/recovery, retrieval, graph and policy, runtime and mesh,
+agent output, verification and architecture above. Preserve those measured
+overlaps. Its proposed rulings, a web-first redesign, additional identity
+providers and new operating environments require separate decisions.
+Keep deferred infrastructure incidents separate from product readiness
+except where an actual required run is blocked. Optional upstream work
+(`.82`, `.99`) stays outside the mandatory graph. A full tracker or
+clean static census cannot replace the end-to-end evidence in §15.
+
+### 25.9 Reproduction and handoff
+
+Run the real connector against authored inputs only. Choose a fresh private
+output directory per size. Supply a version-checked, authenticated CASS
+binary, its expected digest and a local model cache. Record the actual
+executable digest and source commit. This is the shape of the diagnostic
+run, with `target_records` set to 500, 2000 and 4000 in separate invocations.
+
+```bash
+EE_PROBE_EMBED_DOWNLOAD=off EE_PROBE_MODEL_DIR="$model_cache" \
+python3 -I scripts/real_shape_corpus/probe.py \
+  --ee "$ee_binary" --real-cass "$cass_binary" --cass-sha256 "$cass_digest" \
+  --seed 43 --queries all --pack-tokens 3000 --target-records "$target_records" \
+  --enforce --enforce-latency --keep --out "$private_output"
+```
+
+1. Check the real connector mode, session join, actual counts, query IDs and
+   every check's enforcement state in `summary.json`. Never interpret a
+   report-only row as a pass.
+2. Reuse the retained scratch root's isolated home, XDG directories, cache
+   and workspace. Read `evidence_spans` with a limit greater than the
+   reported total. Require all rows. Resolve session IDs with
+   `grading.session_sources`. Intersect the manifest's `label_instances`
+   with the inclusive line interval. For each query keep only required
+   labels with at least one admitted span. Compute eligible sets separately
+   for search and pack. Report zero-supply cases.
+3. Compare these sets to the union of `search_top_labels` and separately
+   to `pack_relevant_labels` for that query. To test depth, rebuild the
+   scratch index, rerun the same queries with both limits and use
+   `locate` and `labels_hit` from the probe on actual result nodes.
+   Preserve raw reports and unredacted recovery copies privately.
+
+The tracker gained **23 open children** (`.102–.124`, including 12
+verification tasks). Blocking edges from `.22` reach all 23, with 19
+required through `.76` and another two before authorization. The two
+architecture tasks join at final review. The export holds 5,058 issues,
+38 open, eight in progress, 32 deferred and 4,980 closed. The active
+dependency cycle count is zero. The actionable query returned 18 leaves,
+11 new. BV's broader count includes work that cannot be claimed directly.
+Always refresh eligibility and the claim gate. **Start at `.123`.**
