@@ -4249,7 +4249,9 @@ fn pack_schema_preserves_distinct_batch_and_stream_identities() -> TestResult {
             item["seq"] = json!(0);
             item["packId"] = json!("pack_stream_1");
         }
-        let check = |value: &Value| validate_json_schema(value, definition, &schema, "$");
+        let mut standalone = definition.clone();
+        standalone["$defs"] = schema["$defs"].clone();
+        let check = |value: &Value| ee::testing::validate_json_schema_instance(value, &standalone);
         let reject = |value: &Value| {
             if check(value).is_ok() {
                 return Err(format!("{id} accepted invalid pack item {value}"));
@@ -4257,8 +4259,15 @@ fn pack_schema_preserves_distinct_batch_and_stream_identities() -> TestResult {
             Ok(())
         };
         reject(&item)?;
+        item["memoryId"] = json!("");
+        reject(&item)?;
         item["memoryId"] = json!("mem_1");
         check(&item)?;
+        item["sessionId"] = Value::Null;
+        reject(&item)?;
+        item.as_object_mut()
+            .ok_or("missing item")?
+            .remove("sessionId");
         item["entityKind"] = json!("rule");
         item["ruleId"] = json!("rule_1");
         item["entityRevision"] = json!(format!("blake3:{}", "a".repeat(64)));
@@ -4267,6 +4276,9 @@ fn pack_schema_preserves_distinct_batch_and_stream_identities() -> TestResult {
             .ok_or("missing item")?
             .remove("memoryId");
         check(&item)?;
+        item["ruleId"] = json!("rule_");
+        reject(&item)?;
+        item["ruleId"] = json!("rule_1");
         item["entityKind"] = json!("evidence_span");
         reject(&item)?;
         item["evidenceSpanId"] = json!("ev_1");
@@ -4276,6 +4288,18 @@ fn pack_schema_preserves_distinct_batch_and_stream_identities() -> TestResult {
         reject(&item)?;
         item.as_object_mut().ok_or("missing item")?.remove("ruleId");
         check(&item)?;
+        for (field, invalid) in [
+            ("evidenceSpanId", json!("ev_")),
+            ("sessionId", json!("sess_1\n")),
+            ("sessionId", json!("invalid id")),
+            ("endLine", json!(u64::from(u32::MAX) + 1)),
+            ("startLine", json!(0)),
+            ("entityRevision", json!("blake3:invalid")),
+        ] {
+            let mut altered = item.clone();
+            altered[field] = invalid;
+            reject(&altered)?;
+        }
         item.as_object_mut()
             .ok_or("missing item")?
             .remove("entityRevision");
