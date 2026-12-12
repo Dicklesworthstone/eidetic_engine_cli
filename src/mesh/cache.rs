@@ -1874,8 +1874,8 @@ mod tests {
     fn workspace_cached_body_hash_inspection_detects_corrupted_on_disk_and_quarantined_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path();
-        let connection = crate::db::DbConnection::open_in_memory().expect("open db");
-        crate::db::migrations::run_migrations(&connection).expect("migrations");
+        let connection = crate::db::DbConnection::open_memory().expect("open db");
+        connection.migrate().expect("migrations");
         let workspace_id = "wsp_cached_body_hash_test";
         connection
             .insert_workspace(

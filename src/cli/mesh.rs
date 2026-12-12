@@ -11483,7 +11483,7 @@ max_bytes = 1048576
         fs::write(ee_dir.join("config.toml"), "[mesh]\nenabled = true\n").expect("write config");
         let db_path = ee_dir.join("ee.db");
         let db = DbConnection::open_file(&db_path).expect("open db");
-        crate::db::migrations::run_migrations(&db).expect("migrations");
+        db.migrate().expect("migrations");
         let workspace_id = crate::core::workspace::stable_workspace_id(&workspace);
         db.insert_workspace(
             &workspace_id,
