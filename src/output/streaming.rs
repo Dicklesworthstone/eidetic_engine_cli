@@ -676,19 +676,43 @@ fn item_frame_from_batch_item(
     let item = value
         .as_object()
         .ok_or(ContextStreamAdapterError::InvalidField("data.pack.items[]"))?;
+    // Reject contradictory fields before projection. Otherwise flattening the
+    // identity would silently turn a malformed batch item into a valid frame.
+    let has_locator = ["sessionId", "startLine", "endLine"]
+        .iter()
+        .any(|key| item.contains_key(*key));
+    let identifier = |field: &'static str, prefix: &str| {
+        let value = required_string(item, field)?;
+        if !value.starts_with(prefix)
+            || value.len() == prefix.len()
+            || value.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(ContextStreamAdapterError::InvalidField(field));
+        }
+        Ok(value.to_owned())
+    };
+    let revision = || {
+        let value = required_string(item, "entityRevision")?;
+        if !crate::db::is_canonical_blake3_hash(value) {
+            return Err(ContextStreamAdapterError::InvalidField("entityRevision"));
+        }
+        Ok(value.to_owned())
+    };
     let identity = match (
         item.get("entityKind"),
         item.contains_key("memoryId"),
         item.contains_key("ruleId"),
         item.contains_key("evidenceSpanId"),
     ) {
-        (None, true, false, false) => ItemIdentity::Memory {
-            memory_id: required_string(item, "memoryId")?.to_owned(),
-        },
-        (Some(JsonValue::String(kind)), false, true, false) if kind == "rule" => {
+        (None, true, false, false) if !has_locator && !item.contains_key("entityRevision") => {
+            ItemIdentity::Memory {
+                memory_id: identifier("memoryId", "")?,
+            }
+        }
+        (Some(JsonValue::String(kind)), false, true, false) if kind == "rule" && !has_locator => {
             ItemIdentity::Rule {
-                rule_id: required_string(item, "ruleId")?.to_owned(),
-                entity_revision: required_string(item, "entityRevision")?.to_owned(),
+                rule_id: identifier("ruleId", "rule_")?,
+                entity_revision: revision()?,
             }
         }
         (Some(JsonValue::String(kind)), false, false, true) if kind == "evidence_span" => {
@@ -701,9 +725,9 @@ fn item_frame_from_batch_item(
                 return Err(ContextStreamAdapterError::InvalidField("endLine"));
             }
             ItemIdentity::EvidenceSpan {
-                evidence_span_id: required_string(item, "evidenceSpanId")?.to_owned(),
-                entity_revision: required_string(item, "entityRevision")?.to_owned(),
-                session_id: required_string(item, "sessionId")?.to_owned(),
+                evidence_span_id: identifier("evidenceSpanId", "ev_")?,
+                entity_revision: revision()?,
+                session_id: identifier("sessionId", "")?,
                 start_line,
                 end_line,
             }
@@ -1062,22 +1086,40 @@ mod tests {
         let memory = render(&row).unwrap();
         assert_eq!(memory["memoryId"], "mem_1");
         assert!(memory.get("entityKind").is_none());
+        for field in ["sessionId", "startLine", "endLine", "entityRevision"] {
+            let mut mixed = row.clone();
+            mixed[field] = JsonValue::Null;
+            assert!(render(&mixed).is_err(), "memory with {field}");
+        }
+        let revision = format!("blake3:{}", "a".repeat(64));
         row["entityKind"] = "rule".into();
         row["ruleId"] = "rule_1".into();
-        row["entityRevision"] = "revision".into();
+        row["entityRevision"] = revision.clone().into();
         assert!(render(&row).is_err());
         row.as_object_mut().unwrap().remove("memoryId");
         let rule = render(&row).unwrap();
         assert_eq!(rule["entityKind"], "rule");
         assert_eq!(rule["ruleId"], "rule_1");
-        assert_eq!(rule["entityRevision"], "revision");
+        assert_eq!(rule["entityRevision"], revision);
         assert!(rule.get("memoryId").is_none());
+        for (field, value) in [
+            ("ruleId", "ev_wrong"),
+            ("ruleId", "rule_"),
+            ("sessionId", "sess_1"),
+            ("startLine", "3"),
+            ("endLine", "4"),
+            ("entityRevision", "revision"),
+        ] {
+            let mut invalid = row.clone();
+            invalid[field] = value.into();
+            assert!(render(&invalid).is_err(), "rule with {field} = {value}");
+        }
         row["entityRevision"] = JsonValue::Null;
         assert!(render(&row).is_err());
         row.as_object_mut().unwrap().remove("ruleId");
         row["entityKind"] = "evidence_span".into();
         row["evidenceSpanId"] = "ev_1".into();
-        row["entityRevision"] = "revision2".into();
+        row["entityRevision"] = revision.into();
         row["sessionId"] = "sess_1".into();
         row["startLine"] = 3.into();
         row["endLine"] = 2.into();
@@ -1095,6 +1137,17 @@ mod tests {
             assert_eq!(span[key], row[key]);
         }
         assert!(span.get("memoryId").is_none());
+        for (field, value) in [
+            ("sessionId", ""),
+            ("sessionId", "sess_1\n"),
+            ("evidenceSpanId", "ev_"),
+            ("evidenceSpanId", "rule_1"),
+            ("entityRevision", "blake3:deadbeef"),
+        ] {
+            let mut invalid = row.clone();
+            invalid[field] = value.into();
+            assert!(render(&invalid).is_err(), "span with {field} = {value}");
+        }
         row["startLine"] = 0.into();
         assert!(render(&row).is_err());
         row["startLine"] = 1.into();

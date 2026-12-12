@@ -23,6 +23,12 @@ def error_code(response):
     return "unknown"
 
 
+def valid_identifier(value, prefix=""):
+    return (isinstance(value, str) and value.startswith(prefix)
+            and len(value) > len(prefix) and value.isprintable()
+            and not any(c.isspace() for c in value))
+
+
 def item_identity(item):
     # Legacy minimal items can omit an ID. A typed item must identify exactly
     # one entity, or feedback could be attached to a different selection.
@@ -31,13 +37,15 @@ def item_identity(item):
     if "entityKind" not in item and not any(
         k in item for k in ("ruleId", "evidenceSpanId", "entityRevision", *span_fields)
     ):
-        return item.get("memoryId", "")
+        if "memoryId" not in item:
+            return ""
+        return item["memoryId"] if valid_identifier(item["memoryId"]) else None
     if kind not in ("rule", "evidence_span") or "memoryId" in item:
         return None
     key, other = ("ruleId", "evidenceSpanId") if kind == "rule" else ("evidenceSpanId", "ruleId")
     identity, revision = item.get(key), item.get("entityRevision")
     prefix = "rule_" if kind == "rule" else "ev_"
-    if other in item or not isinstance(identity, str) or not identity.startswith(prefix):
+    if other in item or not valid_identifier(identity, prefix):
         return None
     if not isinstance(revision, str) or not re.fullmatch(r"blake3:[0-9a-f]{64}", revision):
         return None
@@ -46,7 +54,7 @@ def item_identity(item):
         return None
     if kind == "evidence_span":
         session, start, end = item.get("sessionId"), item.get("startLine"), item.get("endLine")
-        if not isinstance(session, str) or not session.strip():
+        if not valid_identifier(session):
             return None
         if type(start) is not int or type(end) is not int or not 1 <= start <= end:
             return None
@@ -68,9 +76,9 @@ def consume(response):
         return error_comment(MALFORMED_RESPONSE_CODE)
 
     text = pack.get("text")
+    if text is not None and not isinstance(text, str):
+        return error_comment(MALFORMED_RESPONSE_CODE)
     if text:
-        if not isinstance(text, str):
-            return error_comment(MALFORMED_RESPONSE_CODE)
         return text
 
     budget = pack.get("budget", {})
@@ -117,13 +125,20 @@ def load_response(args):
             return json.load(sys.stdin)
 
         command = [args.ee, "pack", args.query, "--workspace", args.workspace, "--max-tokens", str(args.max_tokens), "--json"]
-        output = subprocess.check_output(command, text=True)
+        output = subprocess.check_output(command, text=True, timeout=900)
         return json.loads(output)
     except json.JSONDecodeError as e:
         print(f"Error decoding JSON response: {e}", file=sys.stderr)
         sys.exit(1)
     except subprocess.CalledProcessError as e:
-        print(f"Error executing command: {e}", file=sys.stderr)
+        # The exception's default text includes the complete user query.
+        print(f"ee pack exited with status {e.returncode}", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired:
+        print("ee pack timed out", file=sys.stderr)
+        sys.exit(1)
+    except (OSError, UnicodeError):
+        print("Could not execute ee pack or read its response", file=sys.stderr)
         sys.exit(1)
 
 

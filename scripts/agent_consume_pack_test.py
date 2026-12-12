@@ -12,6 +12,8 @@ or via the standard unittest runner:
     python3 -m unittest scripts/agent_consume_pack_test.py
 """
 import importlib.util
+import io
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -164,6 +166,9 @@ class ConsumeNativeItems(unittest.TestCase):
         for item in (
             dict(self.rule, memoryId="mem_wrong"), dict(self.span, ruleId="rule_a"),
             dict(self.rule, ruleId="ev_a"), dict(self.rule, startLine=2),
+            dict(self.rule, ruleId="rule_"), dict(self.rule, ruleId="rule_a\n## Next"),
+            dict(self.span, evidenceSpanId="ev_"), dict(self.span, sessionId="sess_1\n"),
+            {"memoryId": ""}, {"memoryId": "mem_1\nmore"},
             dict(self.span, entityRevision=""), dict(self.span, startLine=True),
             dict(self.span, endLine=1), dict(self.span, sessionId=""),
             {"evidenceSpanId": "ev_b"}, {"entityKind": "unknown"},
@@ -227,9 +232,10 @@ class ConsumeErrorEnvelope(unittest.TestCase):
                 self.assertEqual(out, "<!-- ee error: malformed_pack_response -->")
 
     def test_malformed_pack_text_fails_closed(self) -> None:
-        resp = {"success": True, "data": {"pack": {"text": {"not": "markdown"}}}}
-        out = consume(resp)
-        self.assertEqual(out, "<!-- ee error: malformed_pack_response -->")
+        for value in ({"not": "markdown"}, {}, [], False, 0):
+            with self.subTest(text=value):
+                resp = {"success": True, "data": {"pack": {"text": value}}}
+                self.assertEqual(consume(resp), "<!-- ee error: malformed_pack_response -->")
 
     def test_malformed_items_fails_closed(self) -> None:
         for pack in [
@@ -268,6 +274,22 @@ class LoadResponseCommand(unittest.TestCase):
         command = check_output.call_args.args[0]
         self.assertEqual(command[:2], ["ee", "pack"])
         self.assertNotIn("context", command[:2])
+        self.assertGreater(check_output.call_args.kwargs["timeout"], 0)
+
+    def test_command_failures_never_echo_the_query(self) -> None:
+        args = SimpleNamespace(from_stdin=False, query="private-task", workspace=".",
+                               max_tokens=1000, ee="ee")
+        argv = ["ee", "pack", args.query]
+        for error in (subprocess.CalledProcessError(3, argv),
+                      subprocess.TimeoutExpired(argv, 900), FileNotFoundError()):
+            with self.subTest(error=type(error).__name__), mock.patch.object(
+                subprocess, "check_output", side_effect=error
+            ), mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as exit_status:
+                    agent_consume_pack.load_response(args)
+                self.assertEqual(exit_status.exception.code, 1)
+                self.assertIn("ee pack", stderr.getvalue())
+                self.assertNotIn(args.query, stderr.getvalue())
 
 
 class ConsumePromptFragmentDiscipline(unittest.TestCase):

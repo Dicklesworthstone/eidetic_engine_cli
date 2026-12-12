@@ -18612,7 +18612,13 @@ fn resolve_pack_quality_input(fixture_path: &Path, raw_path: &str) -> Result<Pat
     {
         return Err(invalid());
     }
-    Ok(resolved)
+    // Missing evidence is a measured degradation. Existing inputs must be
+    // regular files so a directory or a named pipe cannot stand in for one.
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(metadata) if metadata.is_file() => Ok(resolved),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(resolved),
+        _ => Err(invalid()),
+    }
 }
 
 fn resolve_pack_quality_provenance(
@@ -102680,6 +102686,15 @@ mod tests {
         );
         assert!(resolve("../other.json").is_err());
         assert!(resolve(parent.to_str().ok_or("non-UTF-8 parent")?).is_err());
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).map_err(|e| e.to_string())?;
+        assert!(resolve("nested").is_err());
+        let evidence = nested.join("evidence.txt");
+        std::fs::write(&evidence, "evidence").map_err(|e| e.to_string())?;
+        assert_eq!(
+            resolve("nested/evidence.txt").map_err(|e| e.to_string())?,
+            evidence
+        );
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&parent, root.join("alias")).map_err(|e| e.to_string())?;
