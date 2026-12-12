@@ -3511,11 +3511,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
 
     let pack_connection = DbConnection::open(DatabaseConfig::file(database_path.clone()))
         .map_err(|error| format!("open database for CASS pack inspection: {error}"))?;
-    let direct_evidence_pack_id = string_at(
-        &pack_json,
-        "/data/ledgerPackId",
-        "CASS direct evidence pack",
-    )?;
+    let direct_evidence_pack_id = committed_pack_id(&pack_json)?;
     let direct_evidence_pack_record = pack_connection
         .get_pack_record(&direct_evidence_pack_id)
         .map_err(|error| format!("load CASS direct-evidence pack record: {error}"))?
@@ -3577,7 +3573,14 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &Some("imported_transcript_excerpt".to_owned()),
         "CASS direct-evidence persisted trust subclass",
     )?;
-    let persisted_evidence_rank = persisted_evidence.rank;
+    let packed_rank = packed_evidence["rank"]
+        .as_u64()
+        .filter(|rank| *rank > 0)
+        .ok_or("CASS evidence pack must supply a positive rank")?;
+    ensure(
+        u64::from(persisted_evidence.rank) == packed_rank,
+        "persisted evidence rank differs from the public selection",
+    )?;
     let parsed_direct_evidence_ledger = parse_stored_pack_ledger(&direct_evidence_pack_record);
     ensure_equal(
         &parsed_direct_evidence_ledger.status,
@@ -3640,6 +3643,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &Some(&json!("available")),
         "CASS direct-evidence replay status",
     )?;
+    check_pack_record(&pack_json, &replay_json["data"]["pack"])?;
     let replay_selected_items = json_array(
         &replay_json,
         "/data/replay/selectedItems",
@@ -3648,6 +3652,8 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
     ensure(
         replay_selected_items.iter().any(|item| {
             item.get("entityKind").and_then(JsonValue::as_str) == Some("evidence_span")
+                && item["entityRevision"] == entity_revision
+                && item["rank"] == packed_rank
                 && item.get("entityId").and_then(JsonValue::as_str)
                     == Some(searchable_evidence_id.as_str())
                 && item.get("evidenceSpanId").and_then(JsonValue::as_str)
@@ -3921,7 +3927,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
     )?;
     ensure_equal(
         &why_json.pointer("/data/selection/latestPackSelection/rank"),
-        &Some(&json!(persisted_evidence_rank)),
+        &Some(&json!(packed_rank)),
         "CASS why latest pack selection rank",
     )?;
     ensure(
@@ -4019,7 +4025,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
                 "--pack".to_owned(),
                 direct_evidence_pack_id.clone(),
                 "--item".to_owned(),
-                persisted_evidence_rank.to_string(),
+                packed_rank.to_string(),
                 "--signal".to_owned(),
                 "helpful".to_owned(),
                 "--reason".to_owned(),
@@ -4073,6 +4079,11 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         .as_deref()
         .and_then(|value| serde_json::from_str::<JsonValue>(value).ok())
         .ok_or_else(|| "CASS evidence outcome omitted typed pack linkage".to_owned())?;
+    ensure_equal(
+        &outcome_evidence.pointer("/packId"),
+        &Some(&json!(direct_evidence_pack_id)),
+        "CASS outcome pack linkage receipt",
+    )?;
     ensure_equal(
         &outcome_evidence.pointer("/entityKind"),
         &Some(&json!("evidence_span")),
