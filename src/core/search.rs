@@ -5079,7 +5079,7 @@ impl SearchHit {
                 .is_some_and(|md| md["selectionReason"] == REPEATED_PROMPT_REPLY)
         {
             reason.push_str(
-                " Multiple sessions contain this reply to the repeated prompt. It fills the last slot in place of another copy of the prompt.",
+                " Multiple sessions contain this response after the repeated prompt. It fills the last slot in place of another copy of the prompt.",
             );
         }
         reason
@@ -11596,6 +11596,12 @@ fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option
         .then_some(md)
     }
 
+    fn span(md: &serde_json::Value) -> Option<(u64, u64)> {
+        let start = md["start_line"].as_str()?.parse::<u64>().ok()?;
+        let end = md["end_line"].as_str()?.parse::<u64>().ok()?;
+        (start > 0 && end >= start).then_some((start, end))
+    }
+
     let (page, tail) = hits.split_at(size);
     let first = turn(page.first()?, "user")?;
     let prompt = first["content"].as_str()?;
@@ -11613,20 +11619,37 @@ fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option
     for (position, hit) in page.iter().enumerate() {
         let md = turn(hit, "user")?;
         let session = md["session_id"].as_str()?;
-        let end = md["end_line"].as_str()?.parse::<u64>().ok()?;
+        let (_, end) = span(md)?;
         if session.is_empty()
-            || end == 0
             || md["content"] != prompt
             || !same_scope(md)
-            || sessions.insert(session, (position, end)).is_some()
+            || sessions
+                .insert(session, (position, end, u64::MAX))
+                .is_some()
         {
             return None;
         }
     }
     let terms = normalized_lexical_terms(query);
-    let matches_subject = |body: &str| !terms.is_disjoint(&normalized_lexical_terms(body));
-    if !matches_subject(prompt.strip_prefix("user: ").unwrap_or(prompt)) {
+    let mut subject = normalized_lexical_terms(prompt.strip_prefix("user: ").unwrap_or(prompt));
+    subject.retain(|term| terms.contains(term));
+    if subject.is_empty() {
         return None;
+    }
+    // Rank order is not transcript order. An intervening user message
+    // can rank below its answer. Bound each witness by the next user
+    // turn visible in this admitted pool, allowing intervening tools.
+    for hit in tail {
+        if let Some(md) = hit.metadata.as_ref()
+            && hit.doc_id.starts_with("ev_")
+            && md["role"] == "user"
+            && let Some((_, end, boundary)) = sessions.get_mut(md["session_id"].as_str()?)
+        {
+            let (start, last) = span(md)?;
+            if last > *end {
+                *boundary = (*boundary).min(start);
+            }
+        }
     }
     let mut reply = None;
     let mut supporters = BTreeSet::new();
@@ -11639,10 +11662,11 @@ fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option
             continue;
         }
         let session = md["session_id"].as_str()?;
-        let Some(&(position, end)) = sessions.get(session) else {
+        let Some(&(position, end, boundary)) = sessions.get(session) else {
             continue;
         };
-        if md["start_line"].as_str()?.parse::<u64>().ok()? <= end {
+        let (start, last) = span(md)?;
+        if start <= end || last >= boundary {
             continue;
         }
         // An incomplete later reply in a represented session could be
@@ -11652,8 +11676,14 @@ fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option
             return None;
         }
         let content = md["content"].as_str()?;
-        if !matches_subject(content.strip_prefix("assistant: ").unwrap_or(content)) {
+        let words =
+            normalized_lexical_terms(content.strip_prefix("assistant: ").unwrap_or(content));
+        if terms.is_disjoint(&words) {
             continue;
+        }
+        // Matching two unrelated halves of a query is not corroboration.
+        if subject.is_disjoint(&words) {
+            return None;
         }
         // Don't pick a side between different answers or versions. Choose
         // the highest-ranked witness whose prompt remains on the page.
@@ -32338,16 +32368,55 @@ mod tests {
     }
 
     #[test]
+    fn repeated_prompt_reply_respects_transcript_order_even_when_ranks_differ() -> TestResult {
+        for (session, role, line, expected) in [
+            ("a", "user", "2", "ev_3"),
+            ("a", "user", "3", "ev_3"),
+            ("a", "user", "4", "ev_6"),
+            ("a", "user", "unknown", "ev_3"),
+            ("a", "tool", "2", "ev_6"),
+            ("other", "user", "2", "ev_6"),
+        ] {
+            for rank in [3, 6] {
+                let mut hits = repeated_question_candidates();
+                let mut next = hits[0].clone();
+                next.doc_id = "ev_7".to_owned();
+                let md = next.metadata.as_mut().ok_or("missing prompt")?;
+                md["session_id"] = session.into();
+                md["role"] = role.into();
+                md["content"] = "What about the network timeout?".into();
+                md["start_line"] = line.into();
+                md["end_line"] = line.into();
+                hits.insert(rank, next);
+                select_search_page(&mut hits, 3, "settings loader");
+                assert_eq!(hits[2].doc_id, expected, "{session} {role} {line} {rank}");
+            }
+        }
+        let mut hits = repeated_question_candidates();
+        for hit in &mut hits[4..] {
+            hit.metadata.as_mut().ok_or("missing answer")?["content"] =
+                "assistant: The image loader failed.".into();
+        }
+        select_search_page(&mut hits, 3, "settings loader");
+        assert_eq!(hits[2].doc_id, "ev_3");
+        Ok(())
+    }
+
+    #[test]
     fn repeated_prompt_reply_preserves_distinct_or_uncertain_results() -> TestResult {
         let baseline = repeated_question_candidates();
         for (index, key, value) in [
             (1, "workspace_id", "another"),
             (1, "session_id", "a"),
+            (1, "start_line", "0"),
+            (1, "start_line", "2"),
             (1, "content", "user: Where are settings loaded in 1.2.0?"),
             (1, "content_truncated", "true"),
             (1, "instruction_risk", "high"),
             (4, "session_id", "a"),
             (4, "start_line", "1"),
+            (4, "end_line", "1"),
+            (5, "end_line", "unknown"),
             (4, "canonical_provenance_revision", "2"),
             (4, "security_policy_epoch", "3"),
             (4, "secret_redaction_status", "redacted"),
