@@ -2611,6 +2611,10 @@ def self_test(ee=None, keep=False):
             # neural path supplies EE_PROBE_MODEL_DIR instead.
             hermetic = dict(os.environ, EE_PROBE_EMBED_DOWNLOAD="off")
             hermetic.pop("EE_PROBE_MODEL_DIR", None)
+            if keep:
+                # Retain the two child reports with the self-test evidence.
+                base.append("--keep")
+                hermetic["TMPDIR"] = scratch
             positive = subprocess.run(base + ["--enforce"], capture_output=True, text=True,
                                       timeout=7200, env=hermetic)
             summary = json.loads(positive.stdout or "{}")
@@ -2639,8 +2643,8 @@ def self_test(ee=None, keep=False):
             negative = subprocess.run(base + ["--negative-control"], env=hermetic,
                                       capture_output=True, text=True, timeout=7200)
             neg_summary = json.loads(negative.stdout or "{}")
-            arm(f"NEGATIVE CONTROL: an un-imported store exits non-zero "
-                f"(got {negative.returncode})", negative.returncode != 0)
+            arm(f"NEGATIVE CONTROL: an un-imported store exits with the harness code "
+                f"(got {negative.returncode})", negative.returncode == 2)
             arm(f"NEGATIVE CONTROL: it reports a harness error, not recall 0.0: "
                 f"{str(neg_summary.get('harness_error'))[:60]}",
                 "must not be empty" in str(neg_summary.get("harness_error")))
