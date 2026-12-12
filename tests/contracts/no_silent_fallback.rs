@@ -418,13 +418,6 @@ const INVENTORY_RULES: &[InventoryRule] = &[
         "An absent authorization clock floor becomes \"\", and that is a NO-OP rather than a bypass. All three consumers test `timestamp < floor` to reject events that precede the floor; \"\" is the minimum of the lexicographic order over RFC3339 strings, so `x < \"\"` is false for every non-empty timestamp and nothing is rejected -- which is exactly what \"no floor has been recorded\" should do. It cannot weaken a floor that EXISTS, because a recorded floor is returned intact and db errors propagate through `?`. The diagnostic path at the same file keeps the Option instead, because counting invites below the floor genuinely needs to tell absent from present.",
     ),
     allowed_in(
-        "NSF-MESH-TEAM-JOIN-ATTEMPT-NONCE-BOOKKEEPING",
-        "src/mesh/team.rs",
-        "complete_join_first_sync",
-        "joiner_nonce: existing",
-        "Written to the join-attempt row at phase \"first_sync_complete\", i.e. AFTER the handshake has already succeeded, when no prior attempt row exists to copy the nonce from. It is bookkeeping, not a credential: the join proof compares the LIVE protocol messages (`prove.joiner_nonce != hello.joiner_nonce`) and never reads this persisted column, so an empty value here cannot satisfy any verification. Flagged rather than silently accepted: `inviter_nonce` on the very next line keeps its Option, so the two nonce fields of one struct disagree about how to spell absence, and this one loses the distinction in the audit trail.",
-    ),
-    allowed_in(
         "NSF-CORE-RESUME-SESSION-BOUNDS",
         "src/core/resume.rs",
         // bd-amhns key repair, BOTH halves. group_sessions gained a projection
