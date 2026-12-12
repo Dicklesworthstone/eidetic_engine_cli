@@ -98,14 +98,20 @@ class Capture:
         out = self.captures / f"{label}.json"
         err = self.captures / f"{label}.stderr"
         start = time.monotonic()
-        self.event("command_start", {"label": label}, command="ee", args=args)
         with out.open("xb") as stdout, err.open("xb") as stderr:
-            result = subprocess.run(command, stdout=stdout, stderr=stderr, timeout=timeout)
-        self.event("command_end", {"label": label}, exit_code=result.returncode,
+            with subprocess.Popen(command, stdout=stdout, stderr=stderr) as child:
+                fields = {"label": label, "pid": child.pid}
+                try:
+                    self.event("command_start", fields, command="ee", args=args)
+                    code = child.wait(timeout=timeout)
+                except BaseException:
+                    child.kill()
+                    raise
+        self.event("command_end", fields, exit_code=code,
                    elapsed_ms=round((time.monotonic() - start) * 1000),
                    stdout_hash="sha256:" + file_hash(out),
                    stderr_hash="sha256:" + file_hash(err))
-        return response(out, result.returncode)
+        return response(out, code)
 
     def pack(self, label, mode, query=QUERY, as_of=None, performance=False):
         args = ["pack", query, "--index-dir", str(self.index), "--read-only",
@@ -204,7 +210,7 @@ def distinct(values):
     return len({json.dumps(value, sort_keys=True) for value in values})
 
 
-def grade(captures, *, require_complete=False):
+def grade(captures, *, require_complete=True):
     require(not captures.is_symlink() and captures.is_dir(), "invalid near-tie directory")
     files = set()
     for path in captures.iterdir():
@@ -214,6 +220,7 @@ def grade(captures, *, require_complete=False):
     activity = []
     snapshots = {}
     started = {}
+    processes = {}
     terminal = None
     for encoded in (captures / "events.jsonl").read_text().splitlines():
         event = evidence_json(encoded)
@@ -224,12 +231,20 @@ def grade(captures, *, require_complete=False):
         label = row["label"]
         if kind == "command_start":
             require(label not in started, f"duplicate start for {label}")
+            # Deterministic stdout can legitimately repeat byte for byte.
+            # It is the process observation that must be independent.
+            pid = row.get("pid")
+            require(type(pid) is int and pid > 0 and pid not in processes,
+                    f"missing or repeated process for {label}")
+            processes[pid] = label
             require(event["command"] == "ee" and isinstance(event["args"], list)
                     and event["args"], f"invalid command for {label}")
             started[label] = event["args"]
             activity.append((label, kind))
         elif kind == "command_end":
             require(label in started, f"missing start for {label}")
+            require(type(row.get("pid")) is int and processes.get(row["pid"]) == label,
+                    f"process mismatch for {label}")
             require(type(event["exit_code"]) is int, "invalid command exit")
             require(label not in events, f"duplicate capture {label}")
             events[label] = event
@@ -244,7 +259,8 @@ def grade(captures, *, require_complete=False):
 
     consumed = set()
 
-    def read(label):
+    def read(label, args):
+        require(started[label] == args, f"unexpected command for {label}")
         consumed.add(label)
         event = events[label]
         path = captures / f"{label}.json"
@@ -280,17 +296,31 @@ def grade(captures, *, require_complete=False):
     inputs = snapshot("input")
     require((inputs["query"], inputs["maxTokens"], inputs["candidatePool"]) == (QUERY, 420, 40),
             "pack query or budget changed")
-    version = read("version")
-    for label in ("init", "model", "rebuild"):
-        read(label)
+    version = read("version", ["version"])
+    read("init", ["init"])
+    read("model", ["model", "fetch", "embedding-default"])
     rebuild = started["rebuild"]
     require(len(rebuild) == 4 and rebuild[:3] == ["index", "rebuild", "--index-dir"]
             and isinstance(rebuild[3], str) and rebuild[3], "missing near-tie index identity")
-    corpus = {read(f"seed-{n}")["memoryId"] for n in range(len(PHRASES))}
+    read("rebuild", rebuild)
+    index = ["--index-dir", rebuild[3]]
+    remember = ["--level", "procedural", "--kind", "rule", "--defer-index", "--no-auto-link"]
+    corpus = {
+        read(f"seed-{n}", ["remember",
+                           f"Verify the release artifact checksum, then {phrase} before handoff.",
+                           *remember])["memoryId"]
+        for n, phrase in enumerate(PHRASES)
+    }
     require(len(corpus) == len(PHRASES), "near-tie corpus did not persist distinct IDs")
-    expiry = read("seed-expiry")["memoryId"]
-    before = read("before")
-    after = read("after")
+    expires = datetime.fromisoformat(inputs["expiry"])
+    reference = datetime.fromisoformat(inputs["reference"])
+    require(expires.tzinfo and reference.tzinfo and expires > reference,
+            "invalid near-tie expiry clock")
+    expiry = read("seed-expiry", ["remember", EXPIRY_QUERY, "--valid-to",
+                                  inputs["expiry"], *remember])["memoryId"]
+    require(expiry not in corpus, "expiry control reused a near-tie memory")
+    before = read("before", ["index", "status", *index])
+    after = read("after", ["index", "status", *index])
     files_before = snapshot("before-files")
     files_after = snapshot("after-files")
     durable_source = (before["health"] == after["health"] == "ready"
@@ -299,8 +329,10 @@ def grade(captures, *, require_complete=False):
                       and bool(files_before) and files_before == files_after)
     results = {}
     for mode in MODES:
-        search = read(f"{mode}-search")
-        route = read(f"{mode}-route")["search"]
+        search = read(f"{mode}-search", ["search", QUERY, *index, "--limit", "40", *MODES[mode]])
+        pack_args = [*index, "--read-only", "--no-lens", "--max-tokens", "420",
+                     "--candidate-pool", "40", *MODES[mode]]
+        route = read(f"{mode}-route", ["pack", QUERY, *pack_args, "--explain-performance"])["search"]
         require(len({item["docId"] for item in search["results"]}) == len(search["results"]),
                 "duplicate result cannot supply a lexical tie")
         lexical = Counter([item["lexicalScore"] for item in search["results"]
@@ -319,13 +351,10 @@ def grade(captures, *, require_complete=False):
             rows = []
             for n in range(RUNS):
                 label = f"{mode}-{form}-{n}"
-                args = started[label]
-                expected = ["pack", QUERY, "--index-dir", rebuild[3], "--read-only", "--no-lens",
-                            "--max-tokens", "420", "--candidate-pool", "40", *MODES[mode]]
+                expected = ["pack", QUERY, *pack_args]
                 if form == "historical":
                     expected.extend(["--as-of", inputs["reference"]])
-                require(args == expected, f"unexpected pack command for {label}")
-                rows.append(read(label))
+                rows.append(read(label, expected))
             return rows
 
         live = packs("live")
@@ -350,8 +379,11 @@ def grade(captures, *, require_complete=False):
                     or len(selected) != len(items) or not selected <= corpus
                     or any(item["section"] != "procedural_rules" for item in items)):
                 solid_fixture = False
-        unexpired = read(f"{mode}-before-expiry")["pack"]
-        expired = read(f"{mode}-after-expiry")["pack"]
+        expiry_args = ["pack", EXPIRY_QUERY, *pack_args, "--as-of"]
+        unexpired = read(f"{mode}-before-expiry",
+                         [*expiry_args, (expires - timedelta(seconds=1)).isoformat()])["pack"]
+        expired = read(f"{mode}-after-expiry",
+                       [*expiry_args, (expires + timedelta(seconds=1)).isoformat()])["pack"]
         expiry_changed = (expiry in {item["memoryId"] for item in unexpired["items"]}
                           and expiry not in {item["memoryId"] for item in expired["items"]}
                           and unexpired["hash"] != expired["hash"])
@@ -360,9 +392,7 @@ def grade(captures, *, require_complete=False):
         parallel_historical = concurrent_reads(mode, "historical")
         valid_clocks = (None not in cohorts and len(cohorts) >= 2
                         and max(map(len, cohorts.values())) >= 2
-                        and fixed_minutes == {
-                            int(datetime.fromisoformat(inputs["reference"]).timestamp()) // 60
-                        })
+                        and fixed_minutes == {int(reference.timestamp()) // 60})
         results[mode] = {
             "pass": bool(route_valid and solid_fixture and max_tie >= 10 and valid_clocks
                          and 2 <= parallel_live <= PARALLEL and 2 <= parallel_historical <= PARALLEL
@@ -415,7 +445,8 @@ def main():
         if args.action == "capture":
             capture = Capture(args.binary, args.work, args.captures)
             capture.execute()
-        result = grade(args.captures)
+        # Only the writer lacks its own terminal assertion at this point.
+        result = grade(args.captures, require_complete=capture is None)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError,
             subprocess.SubprocessError) as error:
         result = {"schema": "ee.release_pack_determinism.v1", "stage": STAGE,

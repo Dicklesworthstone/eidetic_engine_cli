@@ -2455,69 +2455,89 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 def _near_tie_test_captures(root: pathlib.Path, identity: dict) -> str:
     """Small, fully replayable input for the offline receipt mutation tests."""
-    from release_pack_determinism import Capture, MODES, PHRASES, RUNS, SERIAL, STAGE, grade
+    from release_pack_determinism import (
+        Capture, EXPIRY_QUERY, MODES, PHRASES, RUNS, SERIAL, STAGE, grade,
+    )
 
     writer = Capture(pathlib.Path(__file__), root.parent / "fixture-index", root)
     reference = "2026-01-01T00:00:00+00:00"
     minute = int(datetime.datetime.fromisoformat(reference).timestamp()) // 60
-    writer.record("input", dict(binarySha256=identity["sha256"], reference=reference,
+    expiry = "2026-01-01T00:20:00+00:00"
+    writer.record("input", dict(binarySha256=identity["sha256"], reference=reference, expiry=expiry,
                                  query="release artifact checksum", maxTokens=420, candidatePool=40))
     for state in ("before", "after"):
         writer.record(state + "-files", {"ee.db": "a" * 64})
 
+    pids = {}
+
+    def start(label, args):
+        pids[label] = len(pids) + 1
+        writer.event("command_start", {"label": label, "pid": pids[label]},
+                     command="ee", args=args)
+
     def record(label, data, args=None, parallel=False):
         if not parallel:
-            writer.event("command_start", {"label": label}, command="ee", args=args or [label])
+            start(label, args or [label])
         out, err = root / f"{label}.json", root / f"{label}.stderr"
         schema = "ee.explain.performance.v1" if label.endswith("-route") else "ee.response.v2"
         out.write_text(json.dumps(dict(schema=schema, success=True, data=data)), encoding="utf-8")
         err.touch()
-        writer.event("command_end", {"label": label}, exit_code=0, elapsed_ms=1,
+        writer.event("command_end", {"label": label, "pid": pids[label]}, exit_code=0, elapsed_ms=1,
                      stdout_hash="sha256:" + _sha256_file(out), stderr_hash="sha256:" + _sha256_file(err))
 
     record("version", dict(version=identity["version"], build=dict(targetTriple=identity["targetTriple"]),
                            source=dict(gitCommit=identity["gitCommit"], gitDirty=False)))
     record("init", {})
-    record("model", {})
+    record("model", {}, ["model", "fetch", "embedding-default"])
     ids = [f"mem_{n:026d}" for n in range(len(PHRASES))]
+    remember = ["--level", "procedural", "--kind", "rule", "--defer-index", "--no-auto-link"]
     for n, mid in enumerate(ids):
-        record(f"seed-{n}", dict(memoryId=mid))
-    record("seed-expiry", dict(memoryId="expiry"))
+        text = f"Verify the release artifact checksum, then {PHRASES[n]} before handoff."
+        record(f"seed-{n}", dict(memoryId=mid), ["remember", text, *remember])
+    record("seed-expiry", dict(memoryId="expiry"),
+           ["remember", EXPIRY_QUERY, "--valid-to", expiry, *remember])
     record("rebuild", {}, ["index", "rebuild", "--index-dir", "index"])
-    record("before", dict(health="ready", dbGeneration=1, indexGeneration=1))
+    status_args = ["index", "status", "--index-dir", "index"]
+    record("before", dict(health="ready", dbGeneration=1, indexGeneration=1), status_args)
     pack = dict(items=[dict(memoryId=mid, section="procedural_rules", why="test",
                             provenance=["fixture"], scores={}) for mid in ids[:2]],
                 skipped=[ids[2]], hash="fixed", text="fixture")
     for mode, options in MODES.items():
         source = "lexical" if mode == "instant" else "hybrid"
         record(mode + "-search", dict(results=[dict(docId=mid, lexicalScore=1) for mid in ids],
-                                      metrics=dict(sourceModeApplied=source)))
+                                      metrics=dict(sourceModeApplied=source)),
+               ["search", "release artifact checksum", "--index-dir", "index", "--limit", "40", *options])
+        pack_args = ["--index-dir", "index", "--read-only", "--no-lens",
+                     "--max-tokens", "420", "--candidate-pool", "40", *options]
         record(mode + "-route", dict(search=dict(usesEmbeddings=mode == "hybrid",
                                                  embedBackend="neural_local",
-                                                 metrics=dict(sourceCounts={source: len(ids)}))))
+                                                 metrics=dict(sourceCounts={source: len(ids)}))),
+               ["pack", "release artifact checksum", *pack_args, "--explain-performance"])
         for form in ("live", "historical"):
-            args = ["pack", "release artifact checksum", "--index-dir", "index", "--read-only",
-                    "--no-lens", "--max-tokens", "420", "--candidate-pool", "40", *options]
+            args = ["pack", "release artifact checksum", *pack_args]
             if form == "historical":
                 args.extend(["--as-of", reference])
             for n in range(RUNS):
                 if n == SERIAL:
                     for r in range(SERIAL, RUNS):
-                        writer.event("command_start", {"label": f"{mode}-{form}-{r}"},
-                                     command="ee", args=args)
+                        start(f"{mode}-{form}-{r}", args)
                 request = dict(query="release artifact checksum", maxTokens=420, candidatePool=40,
                                recencyReferenceUnixMinute=minute + int(form == "live" and n >= SERIAL))
                 record(f"{mode}-{form}-{n}", dict(request=request, pack=pack), args, n >= SERIAL)
-        record(mode + "-before-expiry", dict(pack=dict(items=[dict(memoryId="expiry")], hash="a")))
-        record(mode + "-after-expiry", dict(pack=dict(items=[], hash="b")))
-    record("after", dict(health="ready", dbGeneration=1, indexGeneration=1))
-    result = grade(root)
+        expiry_args = ["pack", EXPIRY_QUERY, *pack_args, "--as-of"]
+        record(mode + "-before-expiry", dict(pack=dict(items=[dict(memoryId="expiry")], hash="a")),
+               [*expiry_args, "2026-01-01T00:19:59+00:00"])
+        record(mode + "-after-expiry", dict(pack=dict(items=[], hash="b")),
+               [*expiry_args, "2026-01-01T00:20:01+00:00"])
+    record("after", dict(health="ready", dbGeneration=1, indexGeneration=1), status_args)
+    result = grade(root, require_complete=False)
     writer.event("assert_ok", dict(label=STAGE, expected="pass", actual=result))
     return json.dumps(result, sort_keys=True)
 
 
 def self_test() -> int:
     import copy
+    import shutil
     import tempfile
 
     failures = 0
@@ -3207,6 +3227,39 @@ def self_test() -> int:
         evidence = probe_path.with_suffix(".near-tie")
         near = next(row for row in probe["checks"] if row["id"] == "pack_near_tie_determinism")
         near["observed"] = _near_tie_test_captures(evidence, probe["binary"])
+        events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
+        # The positive fixture deliberately repeats identical response bytes.
+        # Vary only the process or command evidence, leaving all judgments intact.
+        for label, expected in (
+            ("missing-terminal", "terminal near-tie assertion"),
+            ("reused-process", "repeated process"),
+            ("wrong-end", "process mismatch"),
+            ("wrong-search", "unexpected command for hybrid-search"),
+            ("wrong-expiry", "unexpected command for instant-before-expiry"),
+        ):
+            changed_events = copy.deepcopy(events)
+            if label == "missing-terminal":
+                changed_events.pop()
+            first = next(row["fields"]["pid"] for row in changed_events
+                         if row["fields"]["label"] == "instant-live-0")
+            for row in changed_events:
+                name = row["fields"]["label"]
+                if name == "instant-live-1" and (label == "reused-process"
+                        or (label == "wrong-end" and row["kind"] == "command_end")):
+                    row["fields"]["pid"] = first
+                if row["kind"] == "command_start" and (
+                        (label == "wrong-search" and name == "hybrid-search")
+                        or (label == "wrong-expiry" and name == "instant-before-expiry")):
+                    row["args"][-1] = "changed"
+            variant = shutil.copytree(evidence, root / label, ignore=shutil.ignore_patterns("events.jsonl"))
+            (variant / "events.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in changed_events), encoding="utf-8")
+            try:
+                validate_native_probe(json.dumps(probe).encode(), variant)
+            except ValueError as exc:
+                check(f"near-tie refuses {label}", expected in str(exc))
+            else:
+                check(f"near-tie refuses {label}", False)
         for label, replacement, expected in (
             ("omitted", [], "omitted mandatory checks"),
             ("duplicate", [near, near], "unknown or duplicate"),
