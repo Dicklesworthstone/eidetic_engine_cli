@@ -721,6 +721,12 @@ expected_seconds_p50 = 1
 regression_factor = 1.5
 
 [[stage]]
+name = "Agent Pack Consumer Contract"
+# Five local runs of 18 cases took 0.09, 0.04, 0.05, 0.05 and 0.04 seconds.
+expected_seconds_p50 = 1
+regression_factor = 1.5
+
+[[stage]]
 name = "Real-Shape Probe Fail-Closed Contract (1azkt.67)"
 # Measured 2026-10-24, seven consecutive runs of
 # `python3 -I scripts/real_shape_corpus/probe.py --self-test`:
@@ -1432,6 +1438,21 @@ regression_factor = 1.5
 [[stage]]
 name = "Performance Benchmarks"
 expected_seconds_p50 = 120
+regression_factor = 1.5
+
+[[stage]]
+name = "Agent Pack Consumer E2E"
+# Isolated Linux debug runs of 6a1cd4a61 with the 6ab1a150b consumer.
+# 24.043, 24.372, 24.499, 24.597 and 24.587 seconds. Median rounded up.
+expected_seconds_p50 = 25
+regression_factor = 1.5
+
+[[stage]]
+name = "Adaptive Pack Budget E2E"
+# Three isolated Linux debug runs of 6a1cd4a61 took 70.549, 70.511 and
+# 70.483 seconds. Each starts empty, writes twenty memories and checks the
+# adaptive budget against an explicit cap and a repeat read.
+expected_seconds_p50 = 71
 regression_factor = 1.5
 
 [[stage]]

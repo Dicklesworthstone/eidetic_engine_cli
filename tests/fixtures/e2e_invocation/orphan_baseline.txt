@@ -124,7 +124,6 @@ e2e_mesh_emergency_disable.sh
 # agent, and triaging them is a decision, not a side effect of finally looking.
 # THIS LIST MAY ONLY SHRINK — the stale arm above fails if any of these becomes
 # wired and the line is left behind.
-e2e_overhaul/agent_consumer.sh
 e2e_overhaul/artifact_relocation.sh
 e2e_overhaul/backup_derived.sh
 e2e_overhaul/bayes_posteriors.sh
@@ -147,7 +146,6 @@ e2e_overhaul/regression_causality.sh
 e2e_overhaul/singleflight_burst.sh
 e2e_overhaul/submodular_resolution_b.sh
 e2e_overhaul/swarm_incident_drill.sh
-e2e_overhaul/sx7_adaptive_budget.sh
 e2e_overhaul/tiered_recall.sh
 e2e_overhaul/verification_reuse.sh
 
