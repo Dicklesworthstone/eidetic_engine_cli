@@ -868,8 +868,22 @@ def check_recovered_evidence(inventory, surface, items):
                 or span["canonicalExcerptHash"] != span["contentHash"]
                 or any(str(span[k]) != str(v) for k, v in binding.items())):
             raise Harness(f"{surface} recovery evidence binding changed")
+        if surface == "pack" and span["producerKind"] == "cass_import":
+            locator = f"L{span['startLine']}-{span['endLine']}"
+            uri = f"cass-session://{span['sessionId']}#{locator}"
+            citations = item.get("provenance")
+            if (not isinstance(citations, list) or not any(
+                    isinstance(c, dict) and c.get("scheme") == "cass-session"
+                    and c.get("uri") == uri and c.get("locator") == locator for c in citations)):
+                raise Harness("pack citation does not identify the recovered CASS span")
         count += 1
     return count
+
+
+def recovery_versions(content):
+    # The generated corpus varies package versions between otherwise similar
+    # incidents. Never fold digits when deciding equivalence.
+    return [recovery_digest(v) for v in re.findall(r"(?<![\d.])\d+\.\d+\.\d+(?!\d)", content)]
 
 
 def recovery_selection(pack):
@@ -884,14 +898,39 @@ def recovery_selection(pack):
         ranked.append(recovery_digest([identity, row.get("entityRevision"), row["content"]]))
         citations.append(recovery_digest(row["provenance"]))
         scores.append(recovery_digest(row.get("scores")))
-        # The generated corpus varies package versions between otherwise
-        # similar incidents. Never fold digits when deciding equivalence.
-        versions.extend(recovery_digest(v) for v in
-                        re.findall(r"(?<![\d.])\d+\.\d+\.\d+(?!\d)", row["content"]))
+        versions.extend(recovery_versions(row["content"]))
     return {"ranked": ranked, "scores": scores, "citations": citations,
             "versions": versions,
             "candidates": pack["selectionAudit"]["candidateCount"],
             "omissions": recovery_digest([pack["skippedTotal"], pack.get("skipped")])}
+
+
+def recovery_omissions(items, source, restored, inventory):
+    """Separate withdrawn evidence from missing selections that remain eligible.
+
+    A changed ranking can also displace other admitted items. These counts
+    describe the missing source rows, without inferring why they lost rank.
+    """
+    remaining = collections.Counter(restored["ranked"])
+    missing = {group: {"items": 0, "versioned": 0}
+               for group in ("withheld", "still_admitted", "non_evidence")}
+    if len(items) != len(source["ranked"]):
+        raise Harness("source recovery selection is incomplete")
+    for item, digest in zip(items, source["ranked"]):
+        if remaining[digest]:
+            remaining[digest] -= 1
+            continue
+        key = item.get("evidenceSpanId")
+        group = "non_evidence"
+        if key:
+            if key not in inventory:
+                raise Harness("missing source evidence in recovered inventory")
+            group = "still_admitted" if inventory[key]["packEligibility"] == "admitted" else "withheld"
+        missing[group]["items"] += 1
+        missing[group]["versioned"] += bool(recovery_versions(item["content"]))
+    before, after = set(source["versions"]), set(restored["versions"])
+    return {"missing_by_eligibility": missing, "distinct_versions_lost": len(before - after),
+            "distinct_versions_gained": len(after - before)}
 
 
 def recovery_search(data):
@@ -1076,6 +1115,8 @@ def compare_recovery(ee, workspace, env, queries, report, *, workers=1):
                                                              != collections.Counter(other["versions"])),
                                 "added": sum((collections.Counter(b) - collections.Counter(a)).values()),
                                 "missing": sum((collections.Counter(a) - collections.Counter(b)).values()),
+                                **recovery_omissions(responses["source"]["pack"]["items"], source,
+                                                     other, inventories[mode]),
                                 "different": [k for k in source if source[k] != other[k]],
                                 "source_digests": {k: recovery_digest(v) for k, v in source.items()},
                                 "restored_digests": {k: recovery_digest(v) for k, v in other.items()}})
@@ -1972,7 +2013,8 @@ def self_test(ee=None, keep=False):
     scratch = allocate_physical_root(prefix="ee-probe-selftest-")
     try:
         print("RECOVERY arms:")
-        original = dict(contentHash="h1", canonicalExcerptHash="h1", canonicalProvenanceRevision=1,
+        original = dict(producerKind="cass_import", contentHash="h1",
+                        canonicalExcerptHash="h1", canonicalProvenanceRevision=1,
                         securityPolicyEpoch=1, sessionId="test", startLine=1, endLine=1,
                         workspaceId="test", secretRedactionStatus="clean", redactionClassesJson="[]",
                         excerpt="use version 1", searchEligibility="admitted", packEligibility="admitted")
@@ -2020,8 +2062,11 @@ def self_test(ee=None, keep=False):
         arm("unrelated revision with stable admission refused",
             recovery_diff(before, dict(before, a=dict(original, securityPolicyEpoch=2)))[
                 "unexpected_revisions"] == 1)
+        citation = dict(scheme="cass-session", uri="cass-session://test#L1-1", locator="L1-1")
+        packed = dict(evidenceSpanId="ev_a", sessionId="test", startLine=1, endLine=1,
+                      provenance=[citation])
         for surface, hit in [
-            ("pack", dict(evidenceSpanId="ev_a", sessionId="test", startLine=1, endLine=1)),
+            ("pack", packed),
             ("search", dict(docId="ev_a", metadata=dict(
                 session_id="test", start_line="1", end_line="1", content_hash="h1",
                 security_policy_epoch="1", canonical_provenance_revision="1"))),
@@ -2037,6 +2082,15 @@ def self_test(ee=None, keep=False):
                     arm(f"{surface} rejects {label} evidence", True)
                 else:
                     arm(f"{surface} rejects {label} evidence", False)
+        for label, citations in [("empty", []), ("malformed", ["citation"]),
+                                 ("wrong lines", [dict(citation, locator="L2-3")]),
+                                 ("wrong session", [dict(citation, uri="cass-session://other#L1-1")])]:
+            try:
+                check_recovered_evidence({"ev_a": original}, "pack", [dict(packed, provenance=citations)])
+            except Harness:
+                arm(f"reject {label} recovery citation", True)
+            else:
+                arm(f"reject {label} recovery citation", False)
         item = dict(content="use version 1", evidenceSpanId="a", entityRevision="r1", provenance=["p"])
         pack = dict(items=[item], selectionAudit={"candidateCount": 1}, skippedTotal=0)
         selected = recovery_selection(pack)
@@ -2047,6 +2101,31 @@ def self_test(ee=None, keep=False):
             after_version = recovery_selection(dict(pack, items=[dict(item, content="use " + version)]))
             arm(f"version change classified {expected}",
                 (before_version["versions"] != after_version["versions"]) == expected)
+        lost = dict(item, content="use 0.8.4")
+        retained = dict(item, evidenceSpanId="b", content="use 0.9.0")
+        memory = dict(memoryId="m", content="note", provenance=["p"])
+        items = [lost, retained, memory, retained]
+        inventory = {"a": denied, "b": original}
+        source = recovery_selection(dict(pack, items=items))
+        other = recovery_selection(dict(pack, items=[retained, dict(memory, content="use 0.9.1")]))
+        omissions = recovery_omissions(items, source, other, inventory)
+        arm("withheld and still eligible versions stay distinct, including duplicate selections",
+            omissions == {"missing_by_eligibility": {
+                "withheld": {"items": 1, "versioned": 1},
+                "still_admitted": {"items": 1, "versioned": 1},
+                "non_evidence": {"items": 1, "versioned": 0}},
+                "distinct_versions_lost": 1, "distinct_versions_gained": 1})
+        moved = recovery_selection(dict(pack, items=list(reversed(items))))
+        same = recovery_omissions(items, source, moved, {"a": original, "b": original})
+        arm("rank-only differences lose no evidence or versions",
+            not any(row["items"] for row in same["missing_by_eligibility"].values())
+            and not (same["distinct_versions_lost"] or same["distinct_versions_gained"]))
+        try:
+            recovery_omissions(items, source, other, {"b": original})
+        except Harness:
+            arm("a missing inventory row cannot explain a withdrawn selection", True)
+        else:
+            arm("a missing inventory row cannot explain a withdrawn selection", False)
         hit = dict(docId="a", lexicalScore=0.5, fastScore=0.4, relevanceScore=0.3, score=0.2)
         sibling = dict(hit, docId="b", lexicalScore=0.2)
         search = recovery_search(dict(results=[hit, sibling], resultCount=2))
