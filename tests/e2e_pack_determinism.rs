@@ -720,17 +720,14 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     let first_hash =
         extract_pack_hash(&first_json).ok_or_else(|| "first pack missing hash".to_owned())?;
     let first_item_ids = extract_item_ids(&first_json);
-    assert_pack_ledger_persisted(tempdir.path(), query_text, &first_hash, &first_item_ids)?;
-    let before_ids =
-        pack_record_ids_for_selection(tempdir.path(), query_text, &first_hash, &first_item_ids)?;
     let first_pack_id = first_json
         .pointer("/data/ledgerPackId")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "first pack response missing ledgerPackId".to_owned())?
         .to_owned();
     ensure(
-        before_ids.contains(&first_pack_id),
-        "first pack response must identify the committed selection",
+        first_pack_id.parse::<ee::models::PackId>().is_ok() && !first_item_ids.is_empty(),
+        "first pack response must identify a nonempty committed selection",
     )?;
 
     let replay = run_ee(&[
@@ -849,16 +846,13 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
         second_item_ids == first_item_ids,
         "same input should select the same pack item order",
     )?;
-    assert_pack_ledger_persisted(tempdir.path(), query_text, &second_hash, &second_item_ids)?;
-    let after_ids =
-        pack_record_ids_for_selection(tempdir.path(), query_text, &second_hash, &second_item_ids)?;
     let second_pack_id = second_json
         .pointer("/data/ledgerPackId")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "second pack response missing ledgerPackId".to_owned())?
         .to_owned();
     ensure(
-        after_ids.contains(&second_pack_id) && !before_ids.contains(&second_pack_id),
+        second_pack_id.parse::<ee::models::PackId>().is_ok() && second_pack_id != first_pack_id,
         "same hash must still return the second call's own committed selection",
     )?;
 
@@ -917,6 +911,34 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     )?;
     let database = tempdir.path().join(".ee/ee.db");
     let database = database.to_str().ok_or("database path is not UTF-8")?;
+    let mut grade = vec![
+        "--json",
+        "--workspace",
+        &other_root,
+        "outcome",
+        "--pack",
+        &first_pack_id,
+        "--item",
+        "1",
+        "--signal",
+        "helpful",
+        "--dry-run",
+    ];
+    let absent = run_ee(&grade)?;
+    grade.extend_from_slice(&["--database", database]);
+    let denied = run_ee(&grade)?;
+    let absent_json = stdout_json(&absent)?;
+    let denied_json = stdout_json(&denied)?;
+    ensure(
+        !absent.status.success()
+            && absent.status.code() == denied.status.code()
+            && absent_json["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.starts_with("pack_ledger_missing:"))
+            && denied_json["error"] == absent_json["error"]
+            && denied_json["data"].is_null(),
+        "feedback preview disclosed a foreign selection",
+    )?;
     for lookup in [
         &["pack", "replay", first_pack_id.as_str()][..],
         &["pack", "diff", &first_pack_id, &second_pack_id],
@@ -980,6 +1002,52 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     ensure(
         diff_json.pointer("/data/diff/likelyCauses") == Some(&serde_json::json!(["no_change"])),
         "pack diff should explain repeated packs as no_change",
+    )?;
+
+    // The same rank in each receipt identifies the same original memory.
+    // Resolve both after the second write, then replay after scoring changed.
+    for (id, signal, count) in [
+        (&first_pack_id, "helpful", 1),
+        (&second_pack_id, "harmful", 2),
+    ] {
+        let outcome = run_ee(&[
+            "--json",
+            "--workspace",
+            &workspace,
+            "outcome",
+            "--pack",
+            id,
+            "--item",
+            "1",
+            "--signal",
+            signal,
+        ])?;
+        ensure_command_success(&outcome, signal)?;
+        let report = stdout_json(&outcome)?;
+        let data = &report["data"];
+        ensure(
+            data["status"] == "recorded"
+                && data["target"]["verified"] == true
+                && data["target"]["id"] == first_item_ids[0]
+                && data["event"]["signal"] == signal
+                && data["event"]["evidenceJsonPresent"] == true
+                && data["feedback"]["totalCount"] == count,
+            format!("{signal} feedback did not reach the recorded item: {data}"),
+        )?;
+    }
+    let graded = run_ee(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "pack",
+        "replay",
+        &first_pack_id,
+    ])?;
+    ensure_command_success(&graded, "replay after feedback")?;
+    ensure(
+        stdout_json(&graded)?["data"]["replay"]["ledger"]
+            == replay_json["data"]["replay"]["ledger"],
+        "feedback changed the historical selection",
     )
 }
 

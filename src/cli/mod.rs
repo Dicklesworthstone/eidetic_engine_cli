@@ -53991,15 +53991,11 @@ fn resolve_outcome_pack_item_target(
             })?;
     // Prefer data.ledgerPackId for a specific invocation. Outcome also accepts
     // a canonical content hash when the relevant selection is unambiguous.
-    let record = if let Some(record) = direct_record {
-        if record.workspace_id != expected_workspace_id {
-            return Err(DomainError::Usage {
-                message: format!(
-                    "{PACK_LEDGER_MISSING_CODE}: pack is not bound to the current workspace"
-                ),
-                repair: Some("Pass a pack from the current workspace.".to_owned()),
-            });
-        }
+    // As for replay and diff, a foreign receipt must be indistinguishable
+    // from a missing one, even when the caller is only previewing feedback.
+    let record = if let Some(record) =
+        direct_record.filter(|record| record.workspace_id == expected_workspace_id)
+    {
         record
     } else if crate::db::is_canonical_blake3_hash(pack_id) {
         let pack_ids = connection
