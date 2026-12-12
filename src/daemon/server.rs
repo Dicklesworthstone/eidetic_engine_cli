@@ -21632,6 +21632,13 @@ mod tests {
         // by the coalesced leader with the exact same pack hash.
         let mut ro_opts = options.clone();
         ro_opts.persist_pack = false;
+        let _cache_trace = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_env_filter("ee::pack_l2=debug")
+                .with_test_writer()
+                .with_ansi(false)
+                .finish(),
+        );
         let l2_hit_run = run_context_pack_with_runtime_and_performance_controlled(
             &ro_opts,
             "pack",
@@ -21645,8 +21652,25 @@ mod tests {
                 .l2_store_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.was_cache_hit),
-            "follow-up read-only pack must hit the L2 entry populated by the coalesced leader"
+            "read-only pack missed leader entry {:?}, degradation codes {:?}",
+            run1.l2_store_receipt,
+            l2_hit_run
+                .response
+                .data
+                .degraded
+                .iter()
+                .map(|entry| entry.code.as_str())
+                .collect::<Vec<_>>()
         );
+        assert_eq!(
+            l2_hit_run.l2_store_receipt.as_ref().map(|r| &r.key),
+            run1.l2_store_receipt.as_ref().map(|r| &r.key)
+        );
+        let cached: serde_json::Value = serde_json::from_str(
+            &render_context_response_json_with_options(&l2_hit_run.response, render_opts),
+        )
+        .expect("read-only cached response");
+        assert!(cached.pointer("/data/ledgerPackId").is_none());
         assert_eq!(
             l2_hit_run.response.data.pack.hash, baseline_run.response.data.pack.hash,
             "L2 cache hit hash must match baseline"
