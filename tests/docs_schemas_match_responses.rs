@@ -275,15 +275,23 @@ fn local_team_results_match_their_public_schema_exports() -> TestResult {
         ("team status", &[][..]),
         ("team create", &["--name", "Example"]),
         ("team members list", &[]),
+        ("team members reconcile", &[]),
+        ("team members revalidate", &[]),
+        ("team projects share", &["--name", "Example", "--path", "."]),
         ("team projects list", &[]),
+        ("team projects reconcile", &[]),
         ("team share history", &[]),
         ("team share bodies", &[]),
+        ("team unshare bodies", &["--confirm"]),
         ("team doctor", &[]),
         ("team port show", &[]),
         ("team idp status", &[]),
         ("team activity", &["--as-of", "2026-01-01T00:00:00Z"]),
         ("team steward once", &[]),
         ("team fetch body", &["--key", "missing"]),
+        ("team pause", &[]),
+        ("team resume", &["--confirm"]),
+        ("team leave", &["--confirm"]),
     ] {
         let mut args: Vec<_> = command.split_whitespace().collect();
         args.extend_from_slice(options);
@@ -304,11 +312,28 @@ fn local_team_results_match_their_public_schema_exports() -> TestResult {
         );
         let schema = run(&["schema", "export", &id], true)?;
         assert_eq!(schema["title"], id);
-        let validate = |v: &Value| validate_json_schema(v, &schema, &schema, command);
+        let validate = |v: &Value| {
+            ee::testing::validate_json_schema_instance(v, &schema)
+                .map_err(|error| format!("{command} {error}"))
+        };
         validate(data)?;
         match command {
             "team status" => assert_eq!(data["teamCount"], 0),
-            "team create" => assert_eq!(data["created"], true),
+            "team create" => {
+                assert_eq!(data["created"], true);
+                run(
+                    &[
+                        "remember",
+                        "Remember the apricot ledger.",
+                        "--level",
+                        "semantic",
+                        "--kind",
+                        "fact",
+                        "--no-propose-candidates",
+                    ],
+                    true,
+                )?;
+            }
             "team members list" => {
                 assert_eq!(data["members"][0]["isSelf"], true);
                 assert_eq!(data["members"][0]["state"], "active");
@@ -324,9 +349,66 @@ fn local_team_results_match_their_public_schema_exports() -> TestResult {
                     assert!(validate(&changed).is_err(), "accepted {pointer}");
                 }
             }
-            "team share history" | "team share bodies" => assert_eq!(data["confirmed"], false),
+            "team projects share" => assert_eq!(data["minted"], true),
+            "team projects list" => assert_eq!(data["projectCount"], 1),
+            "team share history" => assert_eq!(data["confirmed"], false),
+            "team share bodies" => {
+                assert_eq!(data["confirmed"], false);
+                assert_eq!(data["items"][0]["cacheStatus"], "metadata_only");
+                let mut invalid = data.clone();
+                invalid["items"][0]["cacheStatus"] = json!("invented");
+                assert!(validate(&invalid).is_err());
+                let mut invalid = data.clone();
+                invalid["representation"] = json!("withdrawn");
+                assert!(validate(&invalid).is_err());
+            }
+            "team unshare bodies" => {
+                assert_eq!(data["representation"], "withdrawn");
+                let mut invalid = data.clone();
+                invalid["confirmed"] = json!(false);
+                assert!(validate(&invalid).is_err());
+            }
             "team steward once" => assert_eq!(data["variant"], "skipped"),
-            "team fetch body" => assert!(data.get("bodyHex").is_none()),
+            "team fetch body" => {
+                assert_eq!(data["cacheStatus"], "metadata_only");
+                assert!(data.get("bodyHex").is_none());
+                for (field, value) in [
+                    ("cacheStatus", json!("available")),
+                    ("cacheStatus", json!("invented")),
+                    ("bodyHex", json!("aa")),
+                    ("nonceHex", json!("ab")),
+                ] {
+                    let mut changed = data.clone();
+                    changed[field] = value;
+                    assert!(validate(&changed).is_err(), "accepted {field}");
+                }
+                let mut available = data.clone();
+                available["cacheStatus"] = json!("available");
+                available["sizeBytes"] = json!(1);
+                available["bodyHex"] = json!("aa");
+                validate(&available)?;
+                available["bodyHex"] = json!("a");
+                assert!(validate(&available).is_err());
+            }
+            "team pause" => {
+                assert_eq!(data["paused"], true);
+                let refused = run(&["team", "resume"], false)?;
+                assert_eq!(refused["schema"], "ee.error.v2");
+                assert!(refused.get("data").is_none());
+            }
+            "team resume" => {
+                assert_eq!(data["paused"], false);
+                assert_eq!(data["pauseGeneration"], 2);
+            }
+            "team leave" => {
+                let mut invalid = data.clone();
+                invalid["state"] = json!("active");
+                assert!(validate(&invalid).is_err());
+                let members = run(&["team", "members", "list"], true)?;
+                let exported = run(&["schema", "export", "ee.team.members.list.v1"], true)?;
+                ee::testing::validate_json_schema_instance(&members["data"], &exported)?;
+                assert_eq!(members["data"]["members"][0]["state"], "removed");
+            }
             _ => {}
         }
     }

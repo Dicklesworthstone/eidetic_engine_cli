@@ -11914,6 +11914,7 @@ macro_rules! team_result {
 }
 
 fn team_result_definition(id: &str, command: &str) -> String {
+    use crate::mesh::cache::MeshCacheStatus;
     use serde_json::{Value, json};
 
     // Optional extensions (freshness, invite grants and cursors) may be
@@ -11934,6 +11935,19 @@ fn team_result_definition(id: &str, command: &str) -> String {
     let count = json!({"type": "integer", "minimum": 0});
     let nullable = json!({"type": ["string", "null"]});
     let port = json!({"type": "integer", "minimum": 0, "maximum": 65535});
+    let cache_status = || {
+        let statuses = [
+            MeshCacheStatus::MetadataOnly,
+            MeshCacheStatus::Staging,
+            MeshCacheStatus::Available,
+            MeshCacheStatus::Quarantined,
+            MeshCacheStatus::InvalidatedPendingPurge,
+            MeshCacheStatus::Evicted,
+            MeshCacheStatus::Expired,
+            MeshCacheStatus::Purged,
+        ];
+        json!({"enum": statuses.map(MeshCacheStatus::as_str)})
+    };
     let team = || {
         object(json!({
             "teamId": text, "originNodeId": text, "displayName": text, "helloPort": port,
@@ -11999,19 +12013,35 @@ fn team_result_definition(id: &str, command: &str) -> String {
                 "createdAt": text, "alreadyProjected": flag
             })))
         })),
-        "team share bodies" | "team unshare bodies" => object(json!({
-            "teamId": text, "confirmed": flag, "consentHash": text, "candidateCount": count,
-            "publishedCount": count, "skippedCount": count, "representation": text,
-            "items": array(object(json!({
-                "memoryId": text, "revisionId": text, "sizeBytes": count, "cacheStatus": text
-            })))
-        })),
+        "team share bodies" | "team unshare bodies" => {
+            let (representation, confirmed) = if command == "team unshare bodies" {
+                (json!({"const": "withdrawn"}), json!({"const": true}))
+            } else {
+                (json!({"enum": ["exact", "already_redacted"]}), flag)
+            };
+            object(json!({
+                "teamId": text, "confirmed": confirmed, "consentHash": text, "candidateCount": count,
+                "publishedCount": count, "skippedCount": count, "representation": representation,
+                "items": array(object(json!({
+                    "memoryId": text, "revisionId": text, "sizeBytes": count, "cacheStatus": cache_status()
+                })))
+            }))
+        }
         "team members remove"
         | "team members add-node"
         | "team members rotate-key"
-        | "team leave" => object(json!({
-            "teamId": text, "memberId": text, "originNodeId": text, "state": text
-        })),
+        | "team leave" => {
+            let state = match command {
+                "team members add-node" => json!({"const": "active"}),
+                "team members rotate-key" => {
+                    json!({"type": "string", "pattern": "^generation:[0-9]+$"})
+                }
+                _ => json!({"const": "removed"}),
+            };
+            object(json!({
+                "teamId": text, "memberId": text, "originNodeId": text, "state": state
+            }))
+        }
         "team members reconcile" | "team projects reconcile" => object(json!({
             "teamId": text, "appliedAdditions": count, "appliedRemovals": count,
             "inspectedEvents": count
@@ -12070,13 +12100,17 @@ fn team_result_definition(id: &str, command: &str) -> String {
         "team fetch body" => json!({
             "required": ["bodyCacheKey", "cacheStatus", "sizeBytes"],
             "properties": {
-                "bodyCacheKey": text, "cacheStatus": text, "sizeBytes": count,
+                "bodyCacheKey": text, "cacheStatus": cache_status(), "sizeBytes": count,
                 "bodyHex": {"type": "string", "pattern": "^([a-fA-F0-9]{2})*$"},
                 "nonceHex": {"type": "string", "pattern": "^([a-fA-F0-9]{2})+$"}
             },
-            "if": {"required": ["bodyHex"]},
-            "then": {"properties": {"cacheStatus": {"const": "available"}}},
-            "else": {"not": {"required": ["nonceHex"]}}
+            "oneOf": [
+                {"properties": {"cacheStatus": {"const": "available"}}, "required": ["bodyHex"]},
+                {
+                    "properties": {"cacheStatus": {"not": {"const": "available"}}},
+                    "not": {"anyOf": [{"required": ["bodyHex"]}, {"required": ["nonceHex"]}]}
+                }
+            ]
         }),
         "team steward once" => json!({"oneOf": [
             {"allOf": [sync(), object(json!({"variant": {"const": "sync"}}))]},
