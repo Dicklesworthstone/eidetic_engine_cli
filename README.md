@@ -2057,8 +2057,8 @@ Full annotated example:
 # ~/.config/ee/config.toml
 
 [storage]
-# Active overrides: --database/--index-dir > EE_DATABASE_PATH/EE_INDEX_DIR >
-# .ee/config.toml > user config > <workspace>/.ee/{ee.db,index} (EE_FS_BOUNDARY enforced).
+# --database/--index-dir > EE_DATABASE_PATH/EE_INDEX_DIR > .ee/config.toml > user config > <workspace>/.ee/{ee.db,index}
+# Project paths must stay below the workspace without symlinks or '..'. Use flags, environment or user config for external storage within EE_FS_BOUNDARY.
 database_path = "~/.local/share/ee/ee.db"
 index_dir     = "~/.local/share/ee/indexes"
 

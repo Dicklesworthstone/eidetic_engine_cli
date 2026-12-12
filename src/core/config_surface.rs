@@ -874,8 +874,8 @@ fn curation_harmful_weight_from(
 /// > user `[storage].database_path` > `<workspace>/.ee/ee.db`.
 ///
 /// The built-in `Default` value (`~/.local/share/ee/ee.db`) does NOT override
-/// per-workspace isolation; only an explicit CLI, env, project, or user config
-/// entry redirects the store, and any configured path must honor `EE_FS_BOUNDARY`.
+/// per-workspace isolation. A project may select a local store. External
+/// locations require an operator setting. Configured paths also honor `EE_FS_BOUNDARY`.
 pub(crate) fn resolve_workspace_database_path(
     workspace_root: &Path,
     explicit: Option<&Path>,
@@ -940,17 +940,19 @@ fn workspace_database_path_from_with_boundary(
 ) -> Result<PathBuf, ConfigSurfaceError> {
     let canonical_workspace =
         crate::config::workspace::canonical_workspace_root_or_lexical(workspace_root);
-    let configured = merged
-        .source(STORAGE_DATABASE_PATH_KEY)
-        .filter(|source| *source != ConfigValueSource::Default)
-        .and_then(|_| merged.values.storage.database_path.as_deref());
-    let Some(path) = configured else {
+    let (Some(source), Some(path)) = (
+        merged
+            .source(STORAGE_DATABASE_PATH_KEY)
+            .filter(|source| *source != ConfigValueSource::Default),
+        merged.values.storage.database_path.as_deref(),
+    ) else {
         return Ok(canonical_workspace.join(".ee").join("ee.db"));
     };
     resolve_configured_storage_path(
         path,
         &canonical_workspace,
         STORAGE_DATABASE_PATH_KEY,
+        source,
         boundary,
     )
 }
@@ -988,11 +990,12 @@ fn workspace_index_dir_from_with_boundary(
     merged: &crate::config::MergedConfig,
     boundary: Option<&crate::util::FsBoundary>,
 ) -> Result<PathBuf, ConfigSurfaceError> {
-    let configured = merged
-        .source(STORAGE_INDEX_DIR_KEY)
-        .filter(|source| *source != ConfigValueSource::Default)
-        .and_then(|_| merged.values.storage.index_dir.as_deref());
-    let Some(dir) = configured else {
+    let (Some(source), Some(dir)) = (
+        merged
+            .source(STORAGE_INDEX_DIR_KEY)
+            .filter(|source| *source != ConfigValueSource::Default),
+        merged.values.storage.index_dir.as_deref(),
+    ) else {
         return Ok(crate::config::workspace::resolve_store_index_dir(
             workspace_root,
             database_path,
@@ -1001,13 +1004,20 @@ fn workspace_index_dir_from_with_boundary(
     };
     let canonical_workspace =
         crate::config::workspace::canonical_workspace_root_or_lexical(workspace_root);
-    resolve_configured_storage_path(dir, &canonical_workspace, STORAGE_INDEX_DIR_KEY, boundary)
+    resolve_configured_storage_path(
+        dir,
+        &canonical_workspace,
+        STORAGE_INDEX_DIR_KEY,
+        source,
+        boundary,
+    )
 }
 
 fn resolve_configured_storage_path(
     configured: &Path,
     workspace_root: &Path,
     key: &'static str,
+    source: ConfigValueSource,
     boundary: Option<&crate::util::FsBoundary>,
 ) -> Result<PathBuf, ConfigSurfaceError> {
     if configured.as_os_str().is_empty() {
@@ -1021,6 +1031,27 @@ fn resolve_configured_storage_path(
         configured.to_path_buf()
     } else {
         workspace_root.join(configured)
+    };
+    // A broad operator sandbox may contain several independent workspaces.
+    // Check the narrower project authority before inspecting any descendants.
+    // Store openers still perform their own no-follow checks at use time.
+    let resolved = if source == ConfigValueSource::Project {
+        let denied = || ConfigSurfaceError::InvalidValue {
+            key,
+            value: "<workspace setting>".to_owned(),
+            expected: "a local path below this workspace without parent traversal or symlinks. Select external storage in user config, the environment or an explicit CLI option",
+        };
+        let local = crate::util::FsBoundary::new(workspace_root)
+            .and_then(|root| root.ensure_within(&resolved))
+            .map_err(|_| denied())?;
+        if local == workspace_root
+            || crate::core::path_safety::path_has_symlink_component(&local).map_err(|_| denied())?
+        {
+            return Err(denied());
+        }
+        local
+    } else {
+        resolved
     };
     if let Some(boundary) = boundary {
         return boundary
@@ -2303,6 +2334,105 @@ mod tests {
         if merged.source(POLICY_SECRET_DETECTOR_ALLOW_REGEX_KEY) != Some(ConfigValueSource::Project)
         {
             return Err(format!("unexpected project-layer source: {merged:?}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn storage_authority_follows_the_winning_layer_for_each_key() -> TestResult {
+        let temp = workspace()?;
+        let base = temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let root = base.join("first");
+        let moved = base.join("second");
+        for directory in [&root, &moved] {
+            fs::create_dir(directory).map_err(|error| error.to_string())?;
+        }
+        let sandbox = crate::util::FsBoundary::new(&base).map_err(|error| error.to_string())?;
+        let mut layers = super::ConfigLayers::default();
+        let database = root.join("data.db");
+        let index = root.join("indexes");
+        layers.project.storage.database_path = Some(database.clone());
+        layers.project.storage.index_dir = Some(index.clone());
+        let paths = |workspace: &std::path::Path, layers: &super::ConfigLayers| {
+            let merged = super::merge_config(layers);
+            (
+                super::workspace_database_path_from_with_boundary(
+                    workspace,
+                    &merged,
+                    Some(&sandbox),
+                ),
+                super::workspace_index_dir_from_with_boundary(
+                    workspace,
+                    None,
+                    &merged,
+                    Some(&sandbox),
+                ),
+            )
+        };
+        let (db, dir) = paths(&root, &layers);
+        assert_eq!(db.map_err(|error| error.to_string())?, database);
+        assert_eq!(dir.map_err(|error| error.to_string())?, index);
+
+        // A moved checkout cannot reuse its original absolute destinations
+        // even when both workspaces belong to the operator's sandbox.
+        let (db, dir) = paths(&moved, &layers);
+        for result in [db, dir] {
+            let error = result.expect_err("external project path must be refused");
+            assert!(matches!(
+                error,
+                super::ConfigSurfaceError::InvalidValue { .. }
+            ));
+            assert!(!error.to_string().contains("first"));
+        }
+        layers.environment.storage.database_path = Some(database.clone());
+        let (db, dir) = paths(&moved, &layers);
+        assert_eq!(db.map_err(|error| error.to_string())?, database);
+        assert!(
+            dir.is_err(),
+            "database approval does not authorize the index"
+        );
+        layers.environment.storage.database_path = None;
+        assert!(paths(&moved, &layers).0.is_err(), "approval was removed");
+        layers.user.storage = layers.project.storage.clone();
+        layers.project.storage = Default::default();
+        let (db, dir) = paths(&moved, &layers);
+        assert_eq!(db.map_err(|error| error.to_string())?, database);
+        assert_eq!(dir.map_err(|error| error.to_string())?, index);
+        assert!(!database.exists() && !index.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn project_storage_accepts_new_local_paths_and_refuses_ambiguous_destinations() -> TestResult {
+        let temp = workspace()?;
+        let root = temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let resolve = |path: &std::path::Path| {
+            super::resolve_configured_storage_path(
+                path,
+                &root,
+                super::STORAGE_INDEX_DIR_KEY,
+                ConfigValueSource::Project,
+                None,
+            )
+        };
+        assert_eq!(
+            resolve(std::path::Path::new("data/index")).map_err(|error| error.to_string())?,
+            root.join("data/index")
+        );
+        for destination in [".", "data/../index"] {
+            assert!(resolve(std::path::Path::new(destination)).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("data"), root.join("alias"))
+                .map_err(|error| error.to_string())?;
+            assert!(resolve(std::path::Path::new("alias/index")).is_err());
         }
         Ok(())
     }
