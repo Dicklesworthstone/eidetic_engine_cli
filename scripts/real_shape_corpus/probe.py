@@ -830,7 +830,7 @@ def recovery_diff(before, after):
 
 def recovery_selection(pack):
     """Retain order and exact revisions, never raw excerpts, paths or query text."""
-    ranked, scores, citations = [], [], []
+    ranked, scores, citations, versions = [], [], [], []
     for row in pack["items"]:
         identity = row.get("evidenceSpanId") or row.get("memoryId") or row.get("ruleId")
         if not identity or not row.get("provenance") or not row.get("content"):
@@ -840,9 +840,52 @@ def recovery_selection(pack):
         ranked.append(recovery_digest([identity, row.get("entityRevision"), row["content"]]))
         citations.append(recovery_digest(row["provenance"]))
         scores.append(recovery_digest(row.get("scores")))
+        # The generated corpus varies package versions between otherwise
+        # similar incidents. Never fold digits when deciding equivalence.
+        versions.extend(recovery_digest(v) for v in
+                        re.findall(r"(?<![\d.])\d+\.\d+\.\d+(?!\d)", row["content"]))
     return {"ranked": ranked, "scores": scores, "citations": citations,
+            "versions": versions,
             "candidates": pack["selectionAudit"]["candidateCount"],
             "omissions": recovery_digest([pack["skippedTotal"], pack.get("skipped")])}
+
+
+def recovery_search(data):
+    """Project only stable fields from an independent public search."""
+    hits = data.get("results")
+    if not isinstance(hits, list) or data.get("resultCount") != len(hits):
+        raise Harness("incomplete recovery search result list")
+    ranked, scores = [], {}
+    for hit in hits:
+        identity = hit.get("docId") if isinstance(hit, dict) else None
+        if not isinstance(identity, str) or not identity or identity in scores:
+            raise Harness("missing or duplicate recovery search identity")
+        values = {}
+        for field in ("lexicalScore", "fastScore", "relevanceScore", "score"):
+            value = hit.get(field)
+            if field not in hit or (value is None and field == "score"):
+                raise Harness("missing recovery search score")
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
+                raise Harness("invalid recovery search score")
+            values[field] = value
+        ranked.append(identity)
+        scores[identity] = values
+    return ranked, scores
+
+
+def recovery_search_diff(before, after):
+    """Compare scores by document identity, never by their rank positions."""
+    a, left = before
+    b, right = after
+    common = left.keys() & right.keys()
+    changes = {field: sum(left[key][field] != right[key][field] for key in common)
+               for field in ("lexicalScore", "fastScore", "relevanceScore", "score")}
+    first = next((i for i, pair in enumerate(zip(a, b), 1) if pair[0] != pair[1]),
+                 min(len(a), len(b)) + 1 if len(a) != len(b) else None)
+    return {"source_count": len(a), "restored_count": len(b), "shared": len(common),
+            "first_rank_delta": first, "missing": len(a) - len(common), "added": len(b) - len(common),
+            "changed_scores": changes, "source_digest": recovery_digest(before),
+            "restored_digest": recovery_digest(after)}
 
 
 def compare_recovery(ee, workspace, env, queries, report):
@@ -923,6 +966,8 @@ def compare_recovery(ee, workspace, env, queries, report):
                          min(len(a), len(b)) + 1 if len(a) != len(b) else None)
             comparisons.append({"query_id": q["id"], "mode": mode, "first_rank_delta": first,
                                 "source_count": len(a), "restored_count": len(b),
+                                "version_multiset_changed": (collections.Counter(source["versions"])
+                                                             != collections.Counter(other["versions"])),
                                 "added": sum((collections.Counter(b) - collections.Counter(a)).values()),
                                 "missing": sum((collections.Counter(a) - collections.Counter(b)).values()),
                                 "different": [k for k in source if source[k] != other[k]],
@@ -930,6 +975,29 @@ def compare_recovery(ee, workspace, env, queries, report):
                                 "restored_digests": {k: recovery_digest(v) for k, v in other.items()}})
         event("recovery_query", id=q["id"], comparisons=len(comparisons))
     report["divergent"] = sum(bool(row["different"]) for row in comparisons)
+    if not comparisons or not any(row["source_count"] and row["restored_count"]
+                                  for row in comparisons if row["mode"] == "none"):
+        raise Harness("recovery lacks a nonempty private selection control")
+    # CLI search can record retrieval audits. Finish all read-only pack
+    # comparisons before observing this separate retrieval surface. It can
+    # establish visible drift, not prove the packer's internal candidate set.
+    rows = {(row["query_id"], row["mode"]): row for row in comparisons}
+    for q in queries:
+        observed = {}
+        for name, ws in stores.items():
+            data = call(f"{name}.search.{q['id']}", ws, "search", q["query"],
+                        "--as-of", instant, "--limit", "60")
+            observed[name] = recovery_search(data)
+        for mode in ("none", "minimal"):
+            row = rows[q["id"], mode]
+            delta = recovery_search_diff(observed["source"], observed[mode])
+            row["search"] = delta
+            row["first_observed_difference"] = (
+                "search" if delta["source_digest"] != delta["restored_digest"]
+                else "pack" if row["different"] else None)
+    report["search_divergent"] = sum(row["first_observed_difference"] == "search" for row in comparisons)
+    if not any(row["search"]["shared"] for row in comparisons if row["mode"] == "none"):
+        raise Harness("recovery lacks a shared private search result")
 
 
 def apply_plausible_irrelevant_control(metrics):
@@ -1476,6 +1544,8 @@ def main():
             compare_recovery(ee, workspace, env, queries, summary["recovery"])
             if mode == "enforce" and summary["recovery"]["divergent"]:
                 raise Harness("recovered selection differs from source", "recovery_selection_drift")
+            if mode == "enforce" and summary["recovery"]["search_divergent"]:
+                raise Harness("recovered search differs from source", "recovery_search_drift")
         if args.qualify_retention:
             m["retention"] = measure_retention(ee, env, workspace)
             event("retention", writes=len(m["retention"]),
@@ -1813,6 +1883,33 @@ def self_test(ee=None, keep=False):
         item = dict(content="use version 1", evidenceSpanId="a", entityRevision="r1", provenance=["p"])
         pack = dict(items=[item], selectionAudit={"candidateCount": 1}, skippedTotal=0)
         selected = recovery_selection(pack)
+        arm("additional unversioned evidence never counts as a version change",
+            not recovery_selection(dict(pack, items=[item, dict(item, evidenceSpanId="b")]))["versions"])
+        for version, expected in [("0.9.0", True), ("0.8.4", False)]:
+            before_version = recovery_selection(dict(pack, items=[dict(item, content="use 0.8.4")]))
+            after_version = recovery_selection(dict(pack, items=[dict(item, content="use " + version)]))
+            arm(f"version change classified {expected}",
+                (before_version["versions"] != after_version["versions"]) == expected)
+        hit = dict(docId="a", lexicalScore=0.5, fastScore=0.4, relevanceScore=0.3, score=0.2)
+        sibling = dict(hit, docId="b", lexicalScore=0.2)
+        search = recovery_search(dict(results=[hit, sibling], resultCount=2))
+        reversed_search = recovery_search(dict(results=[sibling, hit], resultCount=2))
+        order = recovery_search_diff(search, reversed_search)
+        arm("search rank swap preserves per-ID scores",
+            order["first_rank_delta"] == 1 and not any(order["changed_scores"].values()))
+        altered_hit = recovery_search(dict(results=[dict(hit, lexicalScore=0.7)], resultCount=1))
+        delta = recovery_search_diff(search, altered_hit)
+        arm("search isolates changed component and missing tail",
+            delta["first_rank_delta"] == 2 and delta["missing"] == 1 and
+            delta["changed_scores"]["lexicalScore"] == sum(delta["changed_scores"].values()) == 1)
+        for label, hits in [("duplicate", [hit, hit]), ("invalid", [dict(hit, score=float("nan"))]),
+                            ("incomplete", [{"docId": "a", "score": 1}])]:
+            try:
+                recovery_search(dict(results=hits, resultCount=len(hits)))
+            except Harness:
+                arm(f"recovery search rejects {label} results", True)
+            else:
+                arm(f"recovery search rejects {label} results", False)
         for field, value, component in (("entityRevision", "r2", "ranked"), ("content", "use version 2", "ranked"),
                                         ("provenance", ["other"], "citations")):
             altered = recovery_selection(dict(pack, items=[dict(item, **{field: value})]))
