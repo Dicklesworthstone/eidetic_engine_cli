@@ -61,6 +61,7 @@ RFC3339_RE = re.compile(
 )
 ZERO_SHA40 = "0" * 40
 RELEASE_PROBE_SCHEMA = "ee.release_probe.v1"
+NATIVE_INVENTORY = "ee.native_release_checks.v1"
 CORPUS_PROBE_SCHEMA = "ee.real_corpus_probe.v2"
 CORPUS_GRADING_SCHEMA = "ee.real_shape_cass.grading.v2"
 CORPUS_MANIFEST_SCHEMA = "ee.real_shape_cass.manifest.v2"
@@ -80,6 +81,7 @@ RELEASE_PROBE_CHECKS = {
     "learn_loop_applies": "check",
     "concurrent_writes_intact": "check",
     "target_triple_matches": "check",
+    "pack_near_tie_determinism": "check",
 }
 
 
@@ -215,6 +217,69 @@ def _archive_executable_sha256(archive: pathlib.Path, executable_name: str) -> s
     return executable_sha
 
 
+def validate_native_probe(probe_bytes: bytes, captures: pathlib.Path) -> tuple[dict, str]:
+    """Used by both the native producer and the independent staging pass."""
+    from release_pack_determinism import STAGE, grade
+
+    probe = json.loads(
+        probe_bytes, parse_constant=_reject_json_constant, object_pairs_hook=_unique_json_object,
+    )
+    if not isinstance(probe, dict) or probe.get("schema") != RELEASE_PROBE_SCHEMA:
+        raise ValueError("invalid release probe schema")
+    if probe.get("inventory") != NATIVE_INVENTORY:
+        raise ValueError("release probe lacks the required native inventory version")
+    checks = probe.get("checks")
+    if not isinstance(checks, list):
+        raise ValueError("release probe lacks its check inventory")
+    observations = {}
+    for row in checks:
+        if not isinstance(row, dict):
+            raise ValueError("invalid release probe check")
+        check_id = row.get("id")
+        if not isinstance(check_id, str) or check_id not in RELEASE_PROBE_CHECKS or check_id in observations:
+            raise ValueError("release probe contains an unknown or duplicate check")
+        if row.get("kind") != RELEASE_PROBE_CHECKS[check_id] or row.get("pass") is not True:
+            raise ValueError(f"release probe check {check_id} did not pass")
+        observed = row.get("observed")
+        if not isinstance(observed, str) or not observed.strip():
+            raise ValueError(f"release probe check {check_id} did not retain an observation")
+        if check_id == "neural_backend_active" and observed != "embed_backend=neural_local":
+            raise ValueError("release probe did not observe the neural backend")
+        observations[check_id] = observed
+    missing = RELEASE_PROBE_CHECKS.keys() - observations.keys()
+    if missing:
+        raise ValueError(f"release probe omitted mandatory checks: {sorted(missing)}")
+    if probe.get("verdict") != "pass" or probe.get("failed") != []:
+        raise ValueError("release probe did not report a complete pass")
+
+    identity = probe.get("binary")
+    if not isinstance(identity, dict) or identity.get("gitDirty") is not False:
+        raise ValueError("release probe must report a clean executable")
+    # The observation is a summary, never a substitute for the per-command
+    # captures. Grade those again before trusting any reported outcome.
+    try:
+        observed = json.loads(observations[STAGE], parse_constant=_reject_json_constant,
+                              object_pairs_hook=_unique_json_object)
+        events = captures / "events.jsonl"
+        if events.is_symlink() or not events.is_file():
+            raise ValueError("expected a regular near-tie event log")
+        digest = _sha256_file(events)
+        actual = grade(captures, require_complete=True)
+        if _sha256_file(events) != digest:
+            raise ValueError("near-tie event log changed while grading")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        raise ValueError(f"invalid near-tie captures: {exc}") from exc
+    if (actual["pass"] is not True
+            or json.dumps(actual, sort_keys=True) != json.dumps(observed, sort_keys=True)
+            or actual["sourceCommit"] != identity.get("gitCommit")
+            or actual["binarySha256"] != identity.get("sha256")
+            or actual["targetTriple"] != identity.get("targetTriple")
+            or actual["version"] != identity.get("version")
+            or actual["gitDirty"] is not False):
+        raise ValueError("near-tie evidence does not match the native probe")
+    return probe, digest
+
+
 def native_release_artifact_bindings(
     binary: dict[str, Any], archive: pathlib.Path, probe_path: pathlib.Path, commit: str
 ) -> dict[str, str]:
@@ -223,37 +288,8 @@ def native_release_artifact_bindings(
     if archive.name != f"ee-{target}.tar.xz":
         raise ValueError(f"archive filename does not match target {target}")
     probe_bytes = probe_path.read_bytes()
-    probe = json.loads(
-        probe_bytes, parse_constant=_reject_json_constant, object_pairs_hook=_unique_json_object,
-    )
-    if not isinstance(probe, dict) or probe.get("schema") != RELEASE_PROBE_SCHEMA:
-        raise ValueError("invalid release probe schema")
-    if probe.get("verdict") != "pass" or probe.get("failed") != []:
-        raise ValueError("release probe did not report a complete pass")
-    checks = probe.get("checks")
-    if not isinstance(checks, list):
-        raise ValueError("release probe lacks its check inventory")
-    seen = set()
-    for row in checks:
-        if not isinstance(row, dict):
-            raise ValueError("invalid release probe check")
-        check_id = row.get("id")
-        if not isinstance(check_id, str) or check_id not in RELEASE_PROBE_CHECKS or check_id in seen:
-            raise ValueError("release probe contains an unknown or duplicate check")
-        seen.add(check_id)
-        if row.get("kind") != RELEASE_PROBE_CHECKS[check_id] or row.get("pass") is not True:
-            raise ValueError(f"release probe check {check_id} did not pass")
-        observed = row.get("observed")
-        if not isinstance(observed, str) or not observed.strip():
-            raise ValueError(f"release probe check {check_id} did not retain an observation")
-        if check_id == "neural_backend_active" and observed != "embed_backend=neural_local":
-            raise ValueError("release probe did not observe the neural backend")
-    if seen != RELEASE_PROBE_CHECKS.keys():
-        raise ValueError("release probe omitted mandatory checks")
-
-    identity = probe.get("binary")
-    if not isinstance(identity, dict) or identity.get("gitDirty") is not False:
-        raise ValueError("release probe must report a clean executable")
+    probe, digest = validate_native_probe(probe_bytes, probe_path.with_suffix(".near-tie"))
+    identity = probe["binary"]
     expected = {"gitCommit": commit, "version": binary["version"], "targetTriple": target}
     if any(identity.get(field) != value for field, value in expected.items()):
         raise ValueError("release probe executable source, version or target differs from candidate")
@@ -265,7 +301,8 @@ def native_release_artifact_bindings(
     executable_sha = _archive_executable_sha256(archive, "ee")
     if executable_sha != identity.get("sha256") or executable_sha != binary["sha256"]:
         raise ValueError("archived executable SHA-256 differs from probe or candidate binary")
-    return {"archiveSha256": archive_sha, "probeSha256": _sha256_bytes(probe_bytes)}
+    return {"archiveSha256": archive_sha, "probeSha256": _sha256_bytes(probe_bytes),
+            "nearTieEventsSha256": digest}
 
 
 def compute_capsule_hash(capsule: dict[str, Any]) -> str:
@@ -1316,6 +1353,11 @@ def verify_capsule(
     binaries = capsule["binaries"]
     if not binaries:
         problems.append("binaries[] must be non-empty")
+    for binary in binaries:
+        if "probeSha256" in binary or "nearTieEventsSha256" in binary:
+            for field in ("archiveSha256", "probeSha256", "nearTieEventsSha256"):
+                if field not in binary:
+                    problems.append(f"native probe binding missing {field}")
     if expected_binary is not None:
         if not expected_binary.is_file():
             problems.append(f"expected binary does not exist: {expected_binary}")
@@ -2411,6 +2453,69 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 """
 
 
+def _near_tie_test_captures(root: pathlib.Path, identity: dict) -> str:
+    """Small, fully replayable input for the offline receipt mutation tests."""
+    from release_pack_determinism import Capture, MODES, PHRASES, RUNS, SERIAL, STAGE, grade
+
+    writer = Capture(pathlib.Path(__file__), root.parent / "fixture-index", root)
+    reference = "2026-01-01T00:00:00+00:00"
+    minute = int(datetime.datetime.fromisoformat(reference).timestamp()) // 60
+    writer.record("input", dict(binarySha256=identity["sha256"], reference=reference,
+                                 query="release artifact checksum", maxTokens=420, candidatePool=40))
+    for state in ("before", "after"):
+        writer.record(state + "-files", {"ee.db": "a" * 64})
+
+    def record(label, data, args=None, parallel=False):
+        if not parallel:
+            writer.event("command_start", {"label": label}, command="ee", args=args or [label])
+        out, err = root / f"{label}.json", root / f"{label}.stderr"
+        schema = "ee.explain.performance.v1" if label.endswith("-route") else "ee.response.v2"
+        out.write_text(json.dumps(dict(schema=schema, success=True, data=data)), encoding="utf-8")
+        err.touch()
+        writer.event("command_end", {"label": label}, exit_code=0, elapsed_ms=1,
+                     stdout_hash="sha256:" + _sha256_file(out), stderr_hash="sha256:" + _sha256_file(err))
+
+    record("version", dict(version=identity["version"], build=dict(targetTriple=identity["targetTriple"]),
+                           source=dict(gitCommit=identity["gitCommit"], gitDirty=False)))
+    record("init", {})
+    record("model", {})
+    ids = [f"mem_{n:026d}" for n in range(len(PHRASES))]
+    for n, mid in enumerate(ids):
+        record(f"seed-{n}", dict(memoryId=mid))
+    record("seed-expiry", dict(memoryId="expiry"))
+    record("rebuild", {}, ["index", "rebuild", "--index-dir", "index"])
+    record("before", dict(health="ready", dbGeneration=1, indexGeneration=1))
+    pack = dict(items=[dict(memoryId=mid, section="procedural_rules", why="test",
+                            provenance=["fixture"], scores={}) for mid in ids[:2]],
+                skipped=[ids[2]], hash="fixed", text="fixture")
+    for mode, options in MODES.items():
+        source = "lexical" if mode == "instant" else "hybrid"
+        record(mode + "-search", dict(results=[dict(docId=mid, lexicalScore=1) for mid in ids],
+                                      metrics=dict(sourceModeApplied=source)))
+        record(mode + "-route", dict(search=dict(usesEmbeddings=mode == "hybrid",
+                                                 embedBackend="neural_local",
+                                                 metrics=dict(sourceCounts={source: len(ids)}))))
+        for form in ("live", "historical"):
+            args = ["pack", "release artifact checksum", "--index-dir", "index", "--read-only",
+                    "--no-lens", "--max-tokens", "420", "--candidate-pool", "40", *options]
+            if form == "historical":
+                args.extend(["--as-of", reference])
+            for n in range(RUNS):
+                if n == SERIAL:
+                    for r in range(SERIAL, RUNS):
+                        writer.event("command_start", {"label": f"{mode}-{form}-{r}"},
+                                     command="ee", args=args)
+                request = dict(query="release artifact checksum", maxTokens=420, candidatePool=40,
+                               recencyReferenceUnixMinute=minute + int(form == "live" and n >= SERIAL))
+                record(f"{mode}-{form}-{n}", dict(request=request, pack=pack), args, n >= SERIAL)
+        record(mode + "-before-expiry", dict(pack=dict(items=[dict(memoryId="expiry")], hash="a")))
+        record(mode + "-after-expiry", dict(pack=dict(items=[], hash="b")))
+    record("after", dict(health="ready", dbGeneration=1, indexGeneration=1))
+    result = grade(root)
+    writer.event("assert_ok", dict(label=STAGE, expected="pass", actual=result))
+    return json.dumps(result, sort_keys=True)
+
+
 def self_test() -> int:
     import copy
     import tempfile
@@ -3071,6 +3176,7 @@ def self_test() -> int:
             output.add(bin_path, arcname="ee")
         probe = {
             "schema": RELEASE_PROBE_SCHEMA,
+            "inventory": "ee.native_release_checks.v1",
             "verdict": "pass",
             "failed": [],
             "archive": {"sha256": _sha256_file(archive)},
@@ -3089,11 +3195,44 @@ def self_test() -> int:
                 for check_id, kind in RELEASE_PROBE_CHECKS.items()
             ],
         }
+        reviewed = dict.fromkeys((
+            "walking_skeleton", "search_deterministic_parallel", "pack_deterministic_parallel",
+            "ask_direct_hit", "rule_searchable", "rule_packs_beside_source",
+            "unrelated_query_abstains", "status_doctor_agree", "model_missing_fallback",
+            "model_receipt_fresh", "learn_loop_applies", "concurrent_writes_intact",
+            "target_triple_matches", "pack_near_tie_determinism",
+        ), "check")
+        reviewed["neural_backend_active"] = "precondition"
+        check("reviewed 15 native checks and kinds", reviewed == RELEASE_PROBE_CHECKS)
+        evidence = probe_path.with_suffix(".near-tie")
+        near = next(row for row in probe["checks"] if row["id"] == "pack_near_tie_determinism")
+        near["observed"] = _near_tie_test_captures(evidence, probe["binary"])
+        for label, replacement, expected in (
+            ("omitted", [], "omitted mandatory checks"),
+            ("duplicate", [near, near], "unknown or duplicate"),
+            ("unknown", [dict(near, id="unreviewed")], "unknown or duplicate"),
+            ("wrong kind", [dict(near, kind="precondition")], "did not pass"),
+            ("failed", [dict(near, **{"pass": False})], "did not pass"),
+            ("empty observation", [dict(near, observed=" ")], "did not retain"),
+            ("invented result", [dict(near, observed='{"pass":true}')], "does not match"),
+        ):
+            changed = dict(probe, checks=[row for row in probe["checks"] if row is not near] + replacement)
+            try:
+                validate_native_probe(json.dumps(changed).encode(), evidence)
+            except ValueError as exc:
+                check(f"near-tie refuses {label}", expected in str(exc))
+            else:
+                check(f"near-tie refuses {label}", False)
         probe_path.write_text(json.dumps(probe), encoding="utf-8")
         bound_manifest = copy.deepcopy(manifest)
         bound_manifest["binaries"][0].update(archivePath=str(archive), probePath=str(probe_path))
         bound = populate_candidate_capsule(bound_manifest, repo_root=cand_repo)
         check("native archive and receipt bind during population", not verify_capsule(bound, sha_a))
+        lost_digest = copy.deepcopy(bound)
+        lost_digest["binaries"][0].pop("nearTieEventsSha256")
+        lost_digest["capsuleHash"] = compute_capsule_hash(lost_digest)
+        check("native probe cannot lose the repeated capture binding",
+              "native probe binding missing nearTieEventsSha256" in verify_capsule(lost_digest, sha_a))
         check("native staging validates exact bytes", not verify_release_artifact(bound, archive, probe_path, "0.19.0"))
         check("staging refuses an unbound capsule", bool(verify_release_artifact(populated, archive, probe_path, "0.19.0")))
         check("staging refuses wrong operator version", bool(verify_release_artifact(bound, archive, probe_path, "0.19.1")))

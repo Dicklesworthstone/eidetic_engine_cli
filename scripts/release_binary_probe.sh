@@ -41,7 +41,8 @@
 # Output (--json): one `ee.release_probe.v1` object on stdout, keyed by the
 # archive SHA-256 and the binary's self-reported gitCommit, with one row per
 # check: id, kind, expected, observed, pass.
-# Live runs include the near-tie pack stage and retain its raw captures for replay.
+# Live runs include the near-tie pack stage. --output also retains a sibling
+# .near-tie directory. Stage both together in a fresh private directory.
 #
 # Exit: 0 every check passed, 1 a check failed, 2 self-test failure,
 #       3 environment error or incomplete verdict (checksum, download, missing
@@ -51,6 +52,7 @@
 # deleted by this script.
 
 set -uo pipefail
+umask 077
 
 SCHEMA="ee.release_probe.v1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -670,10 +672,10 @@ grade() {
     if [ -z "$want_target" ] && [ -f "$CAP/expected_target" ]; then
         IFS= read -r want_target <"$CAP/expected_target" || true
     fi
-    if [ -n "$want_target" ]; then
+    if [ -n "$want_target" ] || [ "$PACK_STAGE_REQUIRED" = 1 ]; then
         local got_target="" target_ok=false
         q_into got_target version '.data.build.targetTriple // empty'
-        if ok_response version && [ "$got_target" = "$want_target" ]; then
+        if [ -n "$want_target" ] && ok_response version && [ "$got_target" = "$want_target" ]; then
             target_ok=true
         fi
         row target_triple_matches check \
@@ -735,7 +737,9 @@ verdict_json() {
                       elif ($failed | length) > 0 then "fail" else "pass" end),
             failed: $failed,
             checks: .
-          }'
+          } + (if any(.[]; .id == "pack_near_tie_determinism") then {
+            inventory: "ee.native_release_checks.v1"
+          } else {} end)'
 }
 
 print_human() {
@@ -748,6 +752,31 @@ print_human() {
 emit() {
     local verdict_obj="$1" verdict
     verdict="$(printf '%s' "$verdict_obj" | jq -r .verdict)"
+    if [ "$verdict" = "pass" ] && { [ "$PACK_STAGE_REQUIRED" = 1 ] || [ -d "$CAP/near-tie" ]; }; then
+        # Live generation and staging must accept the exact same inventory.
+        # Retain a fresh copy before publishing any local pass receipt.
+        python3 -B -I -c '
+import pathlib, shutil, sys
+sys.path.insert(0, sys.argv[1])
+from emit_proof_capsule import validate_native_probe
+try:
+    data = sys.stdin.buffer.read()
+    captures = pathlib.Path(sys.argv[2])
+    _, digest = validate_native_probe(data, captures)
+    if sys.argv[3]:
+        staged = pathlib.Path(sys.argv[3]).with_suffix(".near-tie")
+        if staged.resolve().is_relative_to(captures.resolve()):
+            raise ValueError("choose an output outside the capture directory")
+        if pathlib.Path(sys.argv[3]).exists():
+            raise ValueError("choose a new output path for native evidence")
+        shutil.copytree(captures, staged, symlinks=True)
+        if validate_native_probe(data, staged)[1] != digest:
+            raise ValueError("staged captures differ from source")
+except (OSError, ValueError) as error:
+    sys.exit(f"release_binary_probe: {error}")
+' "$SCRIPT_DIR/lib" "$CAP/near-tie" "$OUTPUT_FILE" <<<"$verdict_obj" ||
+            die_env "native evidence incomplete or output already staged"
+    fi
     if [ -n "${OUTPUT_FILE:-}" ] && [ "$verdict" = "pass" ]; then
         mkdir -p "$(dirname "$OUTPUT_FILE")" || die_env "cannot create parent directory for $OUTPUT_FILE"
         printf '%s\n' "$verdict_obj" >"$OUTPUT_FILE" || die_env "cannot write $OUTPUT_FILE"
@@ -858,12 +887,11 @@ self_test() {
                     printf '0\n' >"$root/work/$df"
                 fi
             done
-            [ ! -f "$root/work/expected_target" ] || rm -f "$root/work/expected_target"
         fi
     }
     case_dir() {
         case "$1" in
-            empty_world | skeleton_top | no_model_no_fetch | out_bad | rel_cap)
+            empty_world | skeleton_top | no_model_no_fetch | out_bad | rel_cap | target_match | target_mismatch)
                 local d="$root/$1"
                 cp -R "$root/_template" "$d"
                 printf '%s' "$d"
@@ -879,7 +907,25 @@ self_test() {
     local missing_pack_stage="$root/missing-pack-stage"
     cp -R "$root/_template" "$missing_pack_stage"
     mkdir "$missing_pack_stage/near-tie"
+    printf 't\n' >"$missing_pack_stage/expected_target"
     expect "near-tie stage without captures fails" "$missing_pack_stage" fail "pack_near_tie_determinism"
+    # Count the actual shell rows, including the failed stage. A producer
+    # with a renamed check cannot silently diverge from the native verifier.
+    if verdict_json fixture 0 | python3 -B -I -c '
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from emit_proof_capsule import NATIVE_INVENTORY, RELEASE_PROBE_CHECKS
+probe = json.load(sys.stdin)
+rows = probe["checks"]
+sys.exit(0 if probe["inventory"] == NATIVE_INVENTORY
+         and len(rows) == 15
+         and {r["id"]: r["kind"] for r in rows} == RELEASE_PROBE_CHECKS else 1)
+' "$SCRIPT_DIR/lib"; then
+        printf '  ok    native 15-check inventory matches verifier\n' >&2
+    else
+        printf '  FAIL  native 15-check inventory differs from verifier\n' >&2
+        failures=$((failures + 1))
+    fi
 
     d="$(case_dir empty_world)"; command find "$d" -name '*.json' -exec sh -c ': >"$1"' _ {} \;
     expect "empty captures cannot pass" "$d" incomplete \

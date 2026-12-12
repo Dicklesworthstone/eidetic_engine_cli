@@ -54,12 +54,18 @@ Keep all work private until the owner approves the exact candidate.
 ## Stage and verify privately
 
 4. Use DSR to build all six archives from the same commit. Run
-   `scripts/release_binary_probe.sh` and retain `release-probe-{target}.json`
+   `scripts/release_binary_probe.sh` with `--output release-probe-{target}.json`
+   in a fresh private directory. Retain the JSON and its sibling
+   `release-probe-{target}.near-tie/` together
    for each of the five native targets (macOS arm64 and x86_64, Linux arm64
    and x86_64 GNU, Linux x86_64 musl). Windows MSVC is compile-only.
    Bind the Windows archive and `ee.exe` digest without claiming runtime
    success. In the candidate manifest record `dsrManifestPath`, each binary's
-   `path` and `archivePath`, and each native `probePath`.
+   `path` and `archivePath`, and each native `probePath`. Each native probe
+   must pass all 15 entries in `ee.native_release_checks.v1`, including the
+   neural backend precondition. The capsule verifier recomputes the near-tie
+   result from the saved responses and binds the event log digest. Keep the
+   raw captures private.
 
 5. Follow the [release signing policy](docs/security/release-signing.md).
    Check the installer scripts, archive hashes, signed `SHA256SUMS`, signed

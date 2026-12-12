@@ -139,6 +139,11 @@
           "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "archiveSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
           "probeSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+          "nearTieEventsSha256": {
+            "description": "SHA-256 of the native near-tie events.jsonl after replay of the recorded requests, output digests and terminal assertion.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
           "version": { "type": "string" },
           "target": { "type": "string" },
           "features": { "type": "array", "items": { "type": "string" } }
