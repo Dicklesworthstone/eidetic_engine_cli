@@ -109,7 +109,7 @@
         "--tag",
         "packing",
         "--provenance",
-        "file://tests/fixtures/eval/data_size_tiers/source_memory.json#seed-rule",
+        "file://tests/fixtures/eval/data_size_tiers/source_memory.json#L15",
         "--json",
         "When evaluating context packing at different data sizes, compare selected memory IDs, token budget usage, provenance coverage, and truncation explanations for small, medium, and large tier workspaces."
       ],

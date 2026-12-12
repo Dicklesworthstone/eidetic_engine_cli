@@ -675,6 +675,8 @@ impl SimilarReport {
 pub struct SearchWorkspaceProbeState {
     pub runtime_profile: RuntimeProfileReport,
     pub output_redaction_enabled: bool,
+    /// An evaluation workspace has no ambient user store, even for diagnostics.
+    pub isolated_workspace: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -12253,29 +12255,33 @@ async fn run_search_inner_with_performance(
             let mut global_source_memories = BTreeMap::new();
             let mut global_feedback_snapshot = None;
             let mut pack_global_snapshot = None;
-            let global_run = global_store_frankensearch_hits(
-                cx,
-                options,
-                memory_filters,
-                read_connection,
-                &global_memory_policy,
-                options.as_of.is_none()
-                    && stale_anchor_floor(scoring_config.stale_anchor_penalty) < 1.0,
-                scoring_candidate_limit,
-                &mut degraded,
-                Some(&mut global_source_memories),
-                &mut global_feedback_snapshot,
-                scoring_reference_time,
-                &mut trace,
-                GlobalSearchExecution {
-                    mode: source_mode.applied,
-                    producer: fast_embedder_override.as_ref(),
-                    fusion_weights,
-                },
-                unpublished_source,
-                retrieval_only.then_some(&mut pack_global_snapshot),
-            )
-            .await;
+            let global_run = if workspace_state.is_some_and(|state| state.isolated_workspace) {
+                GlobalSearchResult::default()
+            } else {
+                global_store_frankensearch_hits(
+                    cx,
+                    options,
+                    memory_filters,
+                    read_connection,
+                    &global_memory_policy,
+                    options.as_of.is_none()
+                        && stale_anchor_floor(scoring_config.stale_anchor_penalty) < 1.0,
+                    scoring_candidate_limit,
+                    &mut degraded,
+                    Some(&mut global_source_memories),
+                    &mut global_feedback_snapshot,
+                    scoring_reference_time,
+                    &mut trace,
+                    GlobalSearchExecution {
+                        mode: source_mode.applied,
+                        producer: fast_embedder_override.as_ref(),
+                        fusion_weights,
+                    },
+                    unpublished_source,
+                    retrieval_only.then_some(&mut pack_global_snapshot),
+                )
+                .await
+            };
             search_checkpoint(cx)?;
             // The empty workspace executed no engine. In that case the
             // global lane owns the actual response mode, including on a miss.
@@ -29233,6 +29239,7 @@ mod tests {
             let probe = SearchWorkspaceProbeState {
                 runtime_profile: test_runtime_profile(),
                 output_redaction_enabled: true,
+                isolated_workspace: false,
             };
             for (path, producer) in [
                 (&index_dir, Arc::clone(&old)),

@@ -343,8 +343,62 @@ fn pack_quality_artifact_paths_are_reported() -> TestResult {
 }
 
 #[test]
+fn pack_quality_ignores_unrelated_global_writes_without_a_model() -> TestResult {
+    let root = tempfile::Builder::new()
+        .prefix("ee-pack-quality-global-")
+        .tempdir()
+        .map_err(|error| error.to_string())?
+        .keep();
+    let evaluate = || -> Result<Value, String> {
+        let output = isolated_ee::isolated_ee_command(&root)?
+            .args(["--json", "eval", "run", "release_failure", "--pack-quality"])
+            .output()
+            .map_err(|error| error.to_string())?;
+        let mut value: Value =
+            serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+        if !output.status.success() || value["success"] != true {
+            return Err(format!("release control failed: {value}"));
+        }
+        scrub_pack_quality_report(&mut value)?;
+        let comparison = &value["data"]["report"]["comparisons"][0];
+        assert_eq!(
+            comparison["actual_selected_ids"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            comparison["actual_degradation_codes"],
+            serde_json::json!(["embed_model_unavailable"])
+        );
+        Ok(value)
+    };
+    let empty = evaluate()?;
+    let write = isolated_ee::isolated_ee_command(&root)?
+        .current_dir(&root)
+        .args([
+            "remember",
+            "--global",
+            "Before release verify the unrelated global workflow.",
+            "--level",
+            "semantic",
+            "--kind",
+            "rule",
+            "--json",
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !write.status.success() || !root.join("xdg-data/ee/global/ee.db").is_file() {
+        return Err(format!(
+            "failed to seed the isolated global store: {write:?}"
+        ));
+    }
+    assert_eq!(empty, evaluate()?);
+    Ok(())
+}
+
+#[test]
 fn pack_quality_rejects_broken_provenance_and_retains_failed_output() -> TestResult {
     for (uri, expected_code) in [
+        ("", "context_invalid_provenance"),
         (
             "file://missing-evidence.txt#L1",
             "context_evidence_freshness_missing_source",

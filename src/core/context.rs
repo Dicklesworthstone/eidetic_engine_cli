@@ -1653,10 +1653,9 @@ pub fn run_context_pack(options: &ContextPackOptions) -> Result<ContextResponse,
     run_context_pack_with_performance(options, PACK_COMMAND).map(|run| run.response)
 }
 
-/// Execute the production pack path against an index built with an explicitly
-/// supplied embedder. Evaluation must use the same embedder for documents and
-/// queries, independently of models installed on the host.
-pub(crate) fn run_context_pack_with_embedder(
+/// Run a fixture through production packing with its own corpus and embedder.
+/// Even checking whether a user store exists can change the degradation list.
+pub(crate) fn run_fixture_context_pack(
     options: &ContextPackOptions,
     embedder: Arc<dyn crate::search::Embedder>,
 ) -> Result<ContextResponse, ContextPackError> {
@@ -1666,7 +1665,10 @@ pub(crate) fn run_context_pack_with_embedder(
             PACK_COMMAND,
             &mut Deterministic::from_seed(0),
             PackRecordPersistence::Seeded,
-            ContextPackControl::new(&cx, None, None),
+            ContextPackControl {
+                isolated_workspace: true,
+                ..ContextPackControl::new(&cx, None, None)
+            },
             Some(embedder),
             None,
         )
@@ -3207,6 +3209,7 @@ enum PackRecordPersistence {
 #[derive(Clone, Copy)]
 struct ContextPackControl<'a> {
     cx: &'a asupersync::Cx,
+    isolated_workspace: bool,
     deadline: Option<Instant>,
     cancellation_flag: Option<&'a AtomicBool>,
     why_not: Option<&'a why_not::WhyNotSelectionProbe>,
@@ -3221,6 +3224,7 @@ impl<'a> ContextPackControl<'a> {
         let now = Instant::now();
         Self {
             cx,
+            isolated_workspace: false,
             deadline: deadline.and_then(|duration| now.checked_add(duration)),
             cancellation_flag,
             why_not: None,
@@ -3828,6 +3832,7 @@ async fn run_context_pack_attempt(
             Some(&SearchWorkspaceProbeState {
                 runtime_profile: runtime_profile.clone(),
                 output_redaction_enabled,
+                isolated_workspace: control.isolated_workspace,
             }),
             determinism.shared_child("search.rerank"),
             fast_embedder_override.or_else(|| {
@@ -3923,12 +3928,16 @@ async fn run_context_pack_attempt(
         let existing_ids;
         let (selection, global_memories, global_feedback) = if needs_index_fallback {
             // A failed workspace index must not hide the separate global store.
-            let (memories, feedback) = global_store_fallback_memories(
-                &fallback_options,
-                checked_context_read_snapshot(&read_pool, &read_snapshot)?,
-                &mut degraded,
-                &mut search_preloaded_memories,
-            )?;
+            let (memories, feedback) = if control.isolated_workspace {
+                (Vec::new(), None)
+            } else {
+                global_store_fallback_memories(
+                    &fallback_options,
+                    checked_context_read_snapshot(&read_pool, &read_snapshot)?,
+                    &mut degraded,
+                    &mut search_preloaded_memories,
+                )?
+            };
             (
                 if options.include_tombstoned {
                     FallbackMemorySelection::All

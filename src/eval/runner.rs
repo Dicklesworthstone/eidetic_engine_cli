@@ -972,10 +972,9 @@ pub fn materialize_source_memories(
                     tier.name.clone(),
                 ],
                 content: tier_generated_content(tier, &id, ordinal),
-                provenance_uri: Some(format!(
-                    "fixture://{}/tiers/{}#{}",
-                    source.fixture_id, tier.name, id
-                )),
+                // The tier's generator lives in the fixture source file.
+                // Generated rows have no individual source line.
+                provenance_uri: Some("file://source_memory.json".to_owned()),
                 expected_query_match: tier.expected_query_match.clone(),
             });
         }
