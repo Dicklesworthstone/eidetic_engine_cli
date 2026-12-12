@@ -6654,6 +6654,65 @@ fn work_packet_candidate_from_next_action(
     }
 }
 
+/// A foreign lease may name a directory, including the root. Keep this
+/// conservative check separate from the ranking of inferred edit scopes.
+fn reviewed_path_reserved(path: &str, pattern: &str) -> bool {
+    let mut parts = Vec::new();
+    for part in pattern.trim().split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => return true,
+            _ => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        return true;
+    }
+    let mut pattern = parts.join("/");
+    let folded;
+    let path = if cfg!(any(target_os = "macos", target_os = "windows")) {
+        pattern.make_ascii_lowercase();
+        folded = path.to_ascii_lowercase();
+        folded.as_str()
+    } else {
+        path
+    };
+    if path_patterns_overlap(path, &pattern) || Path::new(path).starts_with(&pattern) {
+        return true;
+    }
+    // The byte matcher understands * and ? only. A class or alternation
+    // cannot prove a path outside the lease unless its literal prefix differs.
+    if pattern.contains(['[', '{']) {
+        let prefix = pattern
+            .split(['*', '?', '[', '{'])
+            .next()
+            .unwrap_or_default();
+        return path.starts_with(prefix);
+    }
+    // **/ consumes zero or more directories. A literal slash after a star
+    // in the byte matcher would miss files directly under the reserved root.
+    if !pattern.contains("**/") {
+        return false;
+    }
+    let components: Vec<_> = path.split('/').collect();
+    let mut matched = vec![false; components.len() + 1];
+    matched[0] = true;
+    for part in pattern.split('/') {
+        if part == "**" {
+            if let Some(first) = matched.iter().position(|&value| value) {
+                matched[first..].fill(true);
+            }
+        } else {
+            for index in (0..components.len()).rev() {
+                matched[index + 1] =
+                    matched[index] && path_matches_pattern(components[index], part);
+            }
+            matched[0] = false;
+        }
+    }
+    matched[components.len()]
+}
+
 /// The explicit review only supplies paths. It cannot replace an authoritative
 /// lookup, the complete actionable queue, a live source or a clear checkout.
 fn check_reviewed_scope_authority(
@@ -6696,7 +6755,7 @@ fn check_reviewed_scope_authority(
         });
         let reserved = brief.file_reservations.iter().any(|entry| {
             mail.agent_name.as_deref() != Some(entry.holder.as_str())
-                && path_patterns_overlap(path, &entry.path_pattern)
+                && reviewed_path_reserved(path, &entry.path_pattern)
         });
         if dirty || reserved {
             candidate.collision_risk = "high";
@@ -16569,6 +16628,34 @@ mod tests {
             expires_at: None,
         });
         refused(gate(&brief, Some(&review), Some(true)));
+        for pattern in [
+            ".",
+            "src",
+            "./src/mesh/",
+            "src\\mesh",
+            "src/mesh/**/*.rs",
+            "src/mesh/[ct]*.rs",
+            "src/{mesh,core}/team.rs",
+        ] {
+            brief.file_reservations[0].path_pattern = pattern.to_owned();
+            refused(gate(&brief, Some(&review), Some(true)));
+        }
+        for pattern in [
+            "src/me",
+            "src/mesh_extra",
+            "src/mesh/**/*.py",
+            "src/mesh/**/eam.rs",
+            "tests/[ab]*",
+        ] {
+            brief.file_reservations[0].path_pattern = pattern.to_owned();
+            assert!(
+                gate(&brief, Some(&review), Some(true)).safe_to_claim,
+                "{pattern}"
+            );
+        }
+        brief.file_reservations[0].path_pattern = "src".to_owned();
+        brief.file_reservations[0].holder = "CurrentAgent".to_owned();
+        assert!(gate(&brief, Some(&review), Some(true)).safe_to_claim);
     }
 
     #[test]
