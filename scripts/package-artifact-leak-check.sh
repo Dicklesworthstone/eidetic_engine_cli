@@ -111,6 +111,16 @@ forbidden_package_paths() {
     printf '%s\n' "$package_list" | grep -E "$FORBIDDEN_PACKAGE_PATH_REGEX" || true
 }
 
+check_packaged_license() {
+    local package_list="$1" license_path="$2"
+    if ! grep -Fxq 'LICENSE' <<< "$package_list" ||
+        [ ! -f "$license_path" ] || [ -L "$license_path" ] ||
+        ! grep -q '[^[:space:]]' "$license_path"; then
+        echo "error: package requires a listed, nonempty LICENSE file" >&2
+        return 1
+    fi
+}
+
 generated_manifest_with_excludes() {
     local skip_pattern="${1:-}"
     local pattern
@@ -168,6 +178,12 @@ self_test() {
 
     check_manifest_excludes <(generated_manifest_with_excludes)
     check_manifest_excludes <(generated_manifest_with_includes)
+    check_packaged_license $'Cargo.toml\nLICENSE' "$REPO_ROOT/LICENSE"
+    if check_packaged_license $'Cargo.toml\ndocs/LICENSE' "$REPO_ROOT/LICENSE" 2>/dev/null ||
+        check_packaged_license 'LICENSE' /dev/null 2>/dev/null; then
+        echo "package_artifact_leak self-test: absent license contents accepted" >&2
+        exit 1
+    fi
 
     set +e
     stderr_output="$(check_manifest_excludes <(generated_manifest_with_excludes ".audit_log") 2>&1)"
@@ -256,6 +272,7 @@ if ! package_list="$(cargo package --list --allow-dirty)"; then
     exit 1
 fi
 
+check_packaged_license "$package_list" "$REPO_ROOT/LICENSE"
 violations="$(forbidden_package_paths "$package_list")"
 if [ -n "$violations" ]; then
     echo "error: cargo package would include generated/local artifact paths:" >&2

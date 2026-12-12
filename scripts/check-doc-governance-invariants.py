@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sys
 import tempfile
 import tomllib
@@ -287,6 +288,53 @@ def check_repo(
                     line=idx,
                 )
 
+    checks_run.append("private_release_order")
+    # Inspect complete commands. A flag in prose or on a different line
+    # cannot qualify the probe that will run with an emulator by default.
+    private, approval, public = checklist.partition("## Obtain written authorization")
+    authorization, publish, _ = public.partition("## Publish approved channels")
+    commands = [
+        line.strip() for block in re.findall(r"^\s*```bash\n(.*?)^\s*```", private, re.M | re.S)
+        for line in block.replace("\\\n", " ").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    try:
+        invocations = [shlex.split(line, comments=True) for line in commands]
+    except ValueError:
+        invocations = []
+
+    def has_arguments(argv: list[str], *flags: str) -> bool:
+        for flag in flags:
+            if argv.count(flag) != 1:
+                return False
+            index = argv.index(flag) + 1
+            if index >= len(argv) or not argv[index] or argv[index].startswith("-"):
+                return False
+        return True
+
+    probes = [args for args in invocations if args[:2] == ["python3", "scripts/real_shape_corpus/probe.py"]]
+    staged = any(
+        args[:2] == ["python3", "scripts/lib/emit_proof_capsule.py"]
+        and has_arguments(args, "--verify-capsule", "--dsr-manifest", "--staging-dir")
+        for args in invocations
+    )
+    premature = re.search(
+        r"\b(?:git\s+(?:tag|push)|gh\s+release\s+(?:create|upload)|cargo\s+publish(?!\s+--dry-run\b)"
+        r"|create and push the release tag|publish the staged assets)\b", private + authorization, re.I,
+    )
+    if (not approval or not publish or "bd-reality-core-convergence-1azkt.20" not in authorization
+            or not staged or premature):
+        add_violation("publish_order", "PUBLISH_CHECKLIST.md",
+                      "Require private DSR verification and exact written approval before any publication step")
+    if (len(probes) != 1 or not has_arguments(probes[0], "--ee", "--real-cass", "--cass-sha256")
+            or any(flag not in probes[0] for flag in ("--enforce", "--enforce-latency", "--qualify-retention"))):
+        add_violation("publish_corpus_command", "PUBLISH_CHECKLIST.md",
+                      "The candidate probe needs the real connector, its independent digest, latency and retention")
+    if re.search(r"(?:do not carry .*SLSA attestations|require-provenance.{0,8}remains unsatisfied)",
+                 " ".join(checklist.split()), re.I):
+        add_violation("publish_provenance", "PUBLISH_CHECKLIST.md",
+                      "Scope historical provenance gaps to the affected releases and account for v0.20.0")
+
     # 6. docs/feature_flag_registry.md: serve unconditional compilation + 90-day reservation contract
     checks_run.append("feature_flag_registry_reservations")
     serve_compiled_unconditionally = "serve` adapter is compiled unconditionally" in readme
@@ -540,8 +588,13 @@ def build_synthetic_clean_tree(root: pathlib.Path) -> None:
     )
     (root / "PUBLISH_CHECKLIST.md").write_text(
         "# Publish Checklist\n\n"
-        "The current manual releases carry SHA-256 checksums and minisign signatures "
-        "(without a release `manifest.json` build manifest). They do not carry Sigstore bundles or SLSA attestations.\n",
+        "```bash\n"
+        "python3 scripts/real_shape_corpus/probe.py --ee $candidate_binary --real-cass $cass_binary "
+        "--cass-sha256 $cass_sha256 --enforce --enforce-latency --qualify-retention\n"
+        "python3 scripts/lib/emit_proof_capsule.py --verify-capsule $capsule "
+        "--dsr-manifest $dsr_manifest --staging-dir $stage_dir\n```\n"
+        "## Obtain written authorization\nbd-reality-core-convergence-1azkt.20\n"
+        "## Publish approved channels\ncargo publish --no-verify\n",
         encoding="utf-8",
     )
     (root / "COMPREHENSIVE_PLAN.md").write_text(
@@ -668,6 +721,20 @@ def run_self_test() -> int:
         ),
         "manifest_claim_contradiction",
     )
+    def change_checklist(root: pathlib.Path, old: str, new: str) -> None:
+        path = root / "PUBLISH_CHECKLIST.md"
+        path.write_text(path.read_text(encoding="utf-8").replace(old, new), encoding="utf-8")
+
+    assert_arm("early_tag", lambda r: change_checklist(r, "# Publish Checklist", "git tag v1"), "publish_order")
+    assert_arm("early_publish", lambda r: change_checklist(r, "# Publish Checklist", "cargo publish"), "publish_order")
+    assert_arm("no_staging", lambda r: change_checklist(r, "--staging-dir", ""), "publish_order")
+    assert_arm("echoed_staging", lambda r: change_checklist(r, "python3 scripts/lib/", "echo python3 scripts/lib/"), "publish_order")
+    assert_arm("missing_real_connector", lambda r: change_checklist(r, "--real-cass", ""), "publish_corpus_command")
+    assert_arm("commented_connector", lambda r: change_checklist(r, "--real-cass", "# --real-cass"), "publish_corpus_command")
+    assert_arm("missing_connector_digest", lambda r: change_checklist(r, "$cass_sha256", ""), "publish_corpus_command")
+    assert_arm("wrong_provenance", lambda r: change_checklist(
+        r, "# Publish Checklist", "Current releases do not carry Sigstore bundles or SLSA attestations."
+    ), "publish_provenance")
     assert_arm(
         "planted_feature_registry_serve_stale",
         lambda r: (r / "docs" / "feature_flag_registry.md").write_text(
