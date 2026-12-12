@@ -714,13 +714,120 @@ fn assert_context_pack_ledgers_persisted(
     ))
 }
 
-fn first_new_pack_id(pack_ids: &[String], already_seen: &[String]) -> Result<String, String> {
-    pack_ids
-        .iter()
-        .find(|pack_id| !already_seen.contains(*pack_id))
-        .or_else(|| pack_ids.first())
-        .cloned()
-        .ok_or_else(|| "expected at least one persisted pack id".to_owned())
+fn committed_pack_id(response: &JsonValue) -> Result<String, String> {
+    ensure(
+        response["schema"] == "ee.response.v2" && response["success"] == true,
+        "expected successful pack response",
+    )?;
+    for pointer in ["/data/degraded", "/degraded"] {
+        if response.pointer(pointer).is_some() {
+            for entry in json_array(response, pointer, "pack receipt")? {
+                ensure(
+                    json_string(entry, "/code", "pack degradation")?
+                        != "context_pack_persist_failed",
+                    "uncommitted pack cannot supply a receipt",
+                )?;
+            }
+        }
+    }
+    let id = string_at(response, "/data/ledgerPackId", "pack receipt")?;
+    ensure(
+        id.parse::<ee::models::PackId>().is_ok(),
+        "malformed pack receipt",
+    )?;
+    Ok(id)
+}
+
+fn check_pack_record(original: &JsonValue, record: &JsonValue) -> TestResult {
+    let id = committed_pack_id(original)?;
+    let hash = json_string(original, "/data/pack/hash", "original pack")?;
+    ensure(
+        record["id"] == id
+            && ee::db::is_canonical_blake3_hash(hash)
+            && record["packHash"] == hash
+            && record["recordMetadataVerified"] == true,
+        "pack record does not match committed receipt",
+    )
+}
+
+fn check_memory_replay(original: &JsonValue, response: &JsonValue) -> TestResult {
+    let record = &response["data"]["pack"];
+    check_pack_record(original, record)?;
+    let replay = &response["data"]["replay"];
+    let ledger = &replay["ledger"];
+    ensure(
+        replay["status"] == "available"
+            && ledger["packId"] == record["id"]
+            && ledger["packHash"] == record["packHash"]
+            && ledger["selectedItems"] == replay["selectedItems"],
+        "replay ledger does not match the requested record",
+    )?;
+    let items = json_array(original, "/data/pack/items", "original pack")?;
+    let selected = json_array(replay, "/selectedItems", "replay")?;
+    ensure(
+        items.len() == selected.len(),
+        "replay selection count changed",
+    )?;
+    for (item, saved) in items.iter().zip(selected) {
+        let id = json_string(item, "/memoryId", "original item")?;
+        let why = json_string(item, "/why", "original item")?;
+        let entries = json_array(item, "/provenance", "original item")?
+            .iter()
+            .map(|entry| json!({"uri": entry["uri"], "note": entry["note"]}))
+            .collect::<Vec<_>>();
+        let provenance = json!({
+            "schema": ee::pack::PACK_ITEM_PROVENANCE_SCHEMA_V1,
+            "entries": entries,
+        });
+        ensure(
+            saved["entityKind"] == "memory"
+                && saved["entityId"] == id
+                && saved["memoryId"] == id
+                && item["rank"].is_u64()
+                && saved["rank"] == item["rank"]
+                && saved["section"] == json_string(item, "/section", "original item")?
+                && saved["why"]["hash"] == blake3_hash_field(why.as_bytes())
+                && saved["provenance"]["hash"]
+                    == blake3_hash_field(provenance.to_string().as_bytes()),
+            "replayed memory identity, rank, section, reason or provenance changed",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pack_receipt_requires_a_committed_id_and_rejects_substitution() -> TestResult {
+    let id = ee::models::PackId::now().to_string();
+    let hash = blake3_hash_field(b"empty pack");
+    let mut original = json!({
+        "schema": "ee.response.v2", "success": true,
+        "data": {"pack": {"hash": hash, "items": []}},
+    });
+    ensure(committed_pack_id(&original).is_err(), "missing receipt")?;
+    for invalid in [JsonValue::Null, json!(42), json!("pack_bad"), json!(hash)] {
+        original["data"]["ledgerPackId"] = invalid;
+        ensure(committed_pack_id(&original).is_err(), "invalid receipt")?;
+    }
+    original["data"]["ledgerPackId"] = json!(id);
+    let mut response = json!({"data": {
+        "pack": {"id": id, "packHash": hash, "recordMetadataVerified": true},
+        "replay": {"status": "available", "selectedItems": [],
+            "ledger": {"packId": id, "packHash": hash, "selectedItems": []}},
+    }});
+    check_memory_replay(&original, &response)?;
+    response["data"]["pack"]["id"] = json!(ee::models::PackId::now().to_string());
+    ensure(
+        check_memory_replay(&original, &response).is_err(),
+        "substituted ID",
+    )?;
+    original["success"] = json!(false);
+    ensure(
+        committed_pack_id(&original).is_err(),
+        "unsuccessful response",
+    )?;
+    original["success"] = json!(true);
+    original["data"]["degraded"] = json!([{"code": "context_pack_persist_failed"}]);
+    ensure(committed_pack_id(&original).is_err(), "failed write")
 }
 
 fn json_string<'a>(value: &'a JsonValue, pointer: &str, context: &str) -> Result<&'a str, String> {
@@ -4943,14 +5050,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "context before mutation must select redacted memory {redacted_memory_id}, got {before_item_ids:?}"
         ),
     )?;
-    let (_before_ledger_hashes, before_pack_ids) = assert_context_pack_ledgers_persisted(
-        &database_path,
-        &query,
-        &before_pack_hash,
-        &before_item_ids,
-        1,
-    )?;
-    let before_pack_id = first_new_pack_id(&before_pack_ids, &[])?;
+    let before_pack_id = committed_pack_id(&context_before_json)?;
 
     let (pack_query_before_event, pack_query_before_json) = run_step(
         scenario_id,
@@ -5010,18 +5110,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "pack query-file before mutation must select redacted memory {redacted_memory_id}, got {pack_query_before_item_ids:?}"
         ),
     )?;
-    let (_pack_query_before_ledger_hashes, pack_query_before_pack_ids) =
-        assert_context_pack_ledgers_persisted(
-            &database_path,
-            &query,
-            &pack_query_before_hash,
-            &pack_query_before_item_ids,
-            1,
-        )?;
-    let pack_query_before_pack_id = first_new_pack_id(
-        &pack_query_before_pack_ids,
-        std::slice::from_ref(&before_pack_id),
-    )?;
+    let pack_query_before_pack_id = committed_pack_id(&pack_query_before_json)?;
 
     write_text(
         &source_path,
@@ -5071,14 +5160,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "context after mutation must select source memory {source_memory_id}, got {after_item_ids:?}"
         ),
     )?;
-    let (_after_ledger_hashes, after_pack_ids) = assert_context_pack_ledgers_persisted(
-        &database_path,
-        &query,
-        &after_pack_hash,
-        &after_item_ids,
-        1,
-    )?;
-    let after_pack_id = first_new_pack_id(&after_pack_ids, std::slice::from_ref(&before_pack_id))?;
+    let after_pack_id = committed_pack_id(&context_after_json)?;
 
     let (pack_query_after_event, pack_query_after_json) = run_step(
         scenario_id,
@@ -5130,21 +5212,17 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "pack query-file after mutation must select source memory {source_memory_id}, got {pack_query_after_item_ids:?}"
         ),
     )?;
-    let (_pack_query_after_ledger_hashes, pack_query_after_pack_ids) =
-        assert_context_pack_ledgers_persisted(
-            &database_path,
-            &query,
-            &pack_query_after_hash,
-            &pack_query_after_item_ids,
-            1,
-        )?;
-    let pack_query_after_pack_id = first_new_pack_id(
-        &pack_query_after_pack_ids,
-        &[
-            before_pack_id.clone(),
-            after_pack_id.clone(),
-            pack_query_before_pack_id.clone(),
-        ],
+    let pack_query_after_pack_id = committed_pack_id(&pack_query_after_json)?;
+    ensure(
+        BTreeSet::from([
+            &before_pack_id,
+            &pack_query_before_pack_id,
+            &after_pack_id,
+            &pack_query_after_pack_id,
+        ])
+        .len()
+            == 4,
+        "interleaved pack writes reused a ledger ID",
     )?;
 
     let (why_event, why_json) = run_step(
@@ -5203,11 +5281,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         &replay_before_json,
         &probes,
     )?;
-    ensure_equal(
-        &replay_before_json.pointer("/data/replay/status"),
-        &Some(&json!("available")),
-        "pack replay before status",
-    )?;
+    check_memory_replay(&context_before_json, &replay_before_json)?;
 
     let (replay_after_event, replay_after_json) = run_step(
         scenario_id,
@@ -5236,11 +5310,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         &replay_after_json,
         &probes,
     )?;
-    ensure_equal(
-        &replay_after_json.pointer("/data/replay/status"),
-        &Some(&json!("available")),
-        "pack replay after status",
-    )?;
+    check_memory_replay(&context_after_json, &replay_after_json)?;
     let replay_after_codes = degradation_codes_at(
         &replay_after_json,
         "/data/replay/degraded",
@@ -5282,11 +5352,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         &pack_query_replay_after_json,
         &probes,
     )?;
-    ensure_equal(
-        &pack_query_replay_after_json.pointer("/data/replay/status"),
-        &Some(&json!("available")),
-        "pack query-file replay after status",
-    )?;
+    check_memory_replay(&pack_query_after_json, &pack_query_replay_after_json)?;
     let pack_query_replay_after_codes = degradation_codes_at(
         &pack_query_replay_after_json,
         "/data/replay/degraded",
@@ -5324,6 +5390,8 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
     )?;
     command_count += 1;
     ensure_step_omits_secret_probes("pack diff", &diff_event, &diff_json, &probes)?;
+    check_pack_record(&context_before_json, &diff_json["data"]["packA"])?;
+    check_pack_record(&context_after_json, &diff_json["data"]["packB"])?;
     ensure_equal(
         &diff_json.pointer("/data/diff/summary/replayable"),
         &Some(&json!(true)),
@@ -5364,6 +5432,14 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         &pack_query_diff_event,
         &pack_query_diff_json,
         &probes,
+    )?;
+    check_pack_record(
+        &pack_query_before_json,
+        &pack_query_diff_json["data"]["packA"],
+    )?;
+    check_pack_record(
+        &pack_query_after_json,
+        &pack_query_diff_json["data"]["packB"],
     )?;
     ensure_equal(
         &pack_query_diff_json.pointer("/data/diff/summary/replayable"),
@@ -5671,7 +5747,11 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         &context_item_ids,
         1,
     )?;
-    let context_pack_id = first_new_pack_id(&context_pack_ids, &[])?;
+    let context_pack_id = committed_pack_id(&context_json)?;
+    ensure(
+        context_pack_ids.contains(&context_pack_id),
+        "context receipt absent from persisted ledgers",
+    )?;
 
     let (pack_event, pack_json) = run_step(
         scenario_id,
@@ -5713,8 +5793,11 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         &pack_query_item_ids,
         1,
     )?;
-    let pack_query_pack_id =
-        first_new_pack_id(&pack_query_pack_ids, std::slice::from_ref(&context_pack_id))?;
+    let pack_query_pack_id = committed_pack_id(&pack_json)?;
+    ensure(
+        pack_query_pack_id != context_pack_id && pack_query_pack_ids.contains(&pack_query_pack_id),
+        "query-file receipt is reused or absent from persisted ledgers",
+    )?;
 
     let (passing_event, passing_json) = run_step(
         scenario_id,
