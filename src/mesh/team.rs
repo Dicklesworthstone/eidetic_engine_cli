@@ -3605,7 +3605,7 @@ pub fn reconcile_team_body_cache(
                                 &row.body_cache_key,
                                 expected,
                                 &bytes,
-                                row.cached_at.as_deref(),
+                                Some(row.cached_at.as_str()),
                             )
                         });
                         Some(if mismatched {
@@ -3630,7 +3630,7 @@ pub fn reconcile_team_body_cache(
                                 &row.body_cache_key,
                                 expected,
                                 &bytes,
-                                row.cached_at.as_deref(),
+                                Some(row.cached_at.as_str()),
                             )
                         })
                         .then_some("quarantined"),
@@ -13662,6 +13662,21 @@ mod tests {
             .expect("read row")
             .expect("row present");
         assert_eq!(row_after.cache_status, "quarantined");
+        assert_eq!(row_after.cached_at, "2026-08-13T22:05:00Z");
+        let repeated = reconcile_team_body_cache(
+            &connection,
+            "wsp_persistfixture000000000001",
+            Some(workspace.path()),
+            "2026-08-13T22:06:00Z",
+        )
+        .expect("repeat reconciliation");
+        assert_eq!(repeated, 0);
+        assert_eq!(
+            connection
+                .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
+                .expect("read after repeat"),
+            Some(row_after)
+        );
     }
 
     #[test]

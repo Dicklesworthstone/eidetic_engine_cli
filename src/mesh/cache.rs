@@ -1097,6 +1097,21 @@ pub fn cached_body_bytes_hash_mismatch(
             .contains(&MESH_CACHED_BODY_HASH_MISMATCH_CODE)
 }
 
+// The write accepts an omitted timestamp, but the stored row always has one.
+// Preserve that exact instant even when no cached bytes remain to inspect.
+fn cached_metadata_plan(row: &crate::db::StoredMeshBodyCacheMetadata) -> MeshLazyBodyFetchPlan {
+    plan_policy_gated_lazy_body_fetch(&MeshLazyBodyFetchInput {
+        body_cache_key: &row.body_cache_key,
+        expected_content_hash: &row.content_hash,
+        policy_body_fetch_allowed: true,
+        query_requires_body: true,
+        remote_body_available: false,
+        cached_local_body_hash: row.local_body_hash.as_deref(),
+        fetched_body: None,
+        freshness_ref: Some(row.cached_at.as_str()),
+    })
+}
+
 /// Inspect locally cached peer body entries read-only and surface
 /// [`MESH_CACHED_BODY_HASH_MISMATCH_CODE`] via
 /// [`plan_policy_gated_lazy_body_fetch`] when any cached body fails hash
@@ -1150,22 +1165,11 @@ pub fn inspect_workspace_cached_body_hashes(
                 &row.body_cache_key,
                 expected_local_hash,
                 bytes,
-                row.cached_at.as_deref(),
+                Some(row.cached_at.as_str()),
             )
-        } else if row.cache_status == "quarantined"
-            && let Some(recorded_local_hash) = row.local_body_hash.as_deref()
-        {
-            let plan = plan_policy_gated_lazy_body_fetch(&MeshLazyBodyFetchInput {
-                body_cache_key: &row.body_cache_key,
-                expected_content_hash: &row.content_hash,
-                policy_body_fetch_allowed: true,
-                query_requires_body: true,
-                remote_body_available: false,
-                cached_local_body_hash: Some(recorded_local_hash),
-                fetched_body: None,
-                freshness_ref: row.cached_at.as_deref(),
-            });
-            plan.degraded_codes
+        } else if row.cache_status == "quarantined" && row.local_body_hash.is_some() {
+            cached_metadata_plan(&row)
+                .degraded_codes
                 .contains(&MESH_CACHED_BODY_HASH_MISMATCH_CODE)
         } else {
             false
@@ -1868,6 +1872,88 @@ mod tests {
             plan.provenance.location,
             MeshCachedBodyLocation::QuarantinedRemoteBody
         );
+    }
+
+    #[test]
+    fn cached_body_metadata_preserves_stored_freshness_across_upserts() {
+        let connection = crate::db::DbConnection::open_memory().expect("open db");
+        connection.migrate().expect("migrations");
+        let dir = tempfile::tempdir().expect("workspace");
+        let workspace_id = "wsp_cache_freshness";
+        connection
+            .insert_workspace(
+                workspace_id,
+                &crate::db::CreateWorkspaceInput {
+                    path: dir.path().display().to_string(),
+                    name: None,
+                },
+            )
+            .expect("insert workspace");
+        let mut input = crate::db::UpsertMeshBodyCacheMetadataInput {
+            workspace_id: workspace_id.to_owned(),
+            body_cache_key: "body_freshness".to_owned(),
+            origin_node_id: "node_peer_alpha".to_owned(),
+            origin_workspace_id: "wsp_peer_alpha".to_owned(),
+            logical_memory_id: "mem_peer_alpha_01".to_owned(),
+            content_hash: blake3_content_hash(b"expected remote body"),
+            body_ref_json: None,
+            preview_hash: None,
+            size_bytes: None,
+            cache_status: "quarantined".to_owned(),
+            local_body_hash: None,
+            cached_at: None,
+            expires_at: None,
+        };
+        let supplied = "2026-12-10T00:00:00.123456Z";
+        for (timestamp, local_hash, expected_action) in [
+            (None, None, MeshLazyBodyFetchAction::KeepMetadataOnly),
+            (
+                Some(supplied),
+                Some(blake3_content_hash(b"changed")),
+                MeshLazyBodyFetchAction::QuarantineBody,
+            ),
+            (
+                None,
+                Some(input.content_hash.clone()),
+                MeshLazyBodyFetchAction::UseCachedBody,
+            ),
+            (
+                Some(supplied),
+                None,
+                MeshLazyBodyFetchAction::KeepMetadataOnly,
+            ),
+        ] {
+            input.cached_at = timestamp.map(str::to_owned);
+            input.local_body_hash = local_hash;
+            let written = connection
+                .upsert_mesh_body_cache_metadata(&input)
+                .expect("upsert");
+            let rows = connection
+                .list_mesh_body_cache_metadata(workspace_id)
+                .expect("list");
+            assert_eq!(rows.as_slice(), std::slice::from_ref(&written));
+            let row = &rows[0];
+            assert_eq!(row.local_body_hash, input.local_body_hash);
+            if let Some(value) = timestamp {
+                assert_eq!(row.cached_at, value);
+            } else {
+                chrono::DateTime::parse_from_rfc3339(&row.cached_at).expect("generated timestamp");
+                assert_ne!(row.cached_at, supplied);
+            }
+            let plan = cached_metadata_plan(row);
+            assert_eq!(
+                plan.provenance.freshness_ref.as_deref(),
+                Some(row.cached_at.as_str())
+            );
+            assert_eq!(plan.action, expected_action);
+            let inspection =
+                inspect_workspace_cached_body_hashes(&connection, workspace_id, dir.path());
+            assert_eq!(inspection.inspected_rows, 1);
+            assert_eq!(
+                inspection.degradation.is_some(),
+                expected_action == MeshLazyBodyFetchAction::QuarantineBody
+            );
+        }
     }
 
     #[test]
