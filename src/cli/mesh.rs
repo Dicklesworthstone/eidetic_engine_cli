@@ -5259,6 +5259,15 @@ where
         .iter()
         .map(|item| json!(item))
         .collect::<Vec<_>>();
+    if matches!(cli.command.as_ref(), Some(super::Command::Team(_))) {
+        return super::team::write_team_report_with_degraded(
+            cli,
+            &report,
+            &render_mesh_sync_human(&report),
+            &envelope_degraded,
+            stdout,
+        );
+    }
     write_mesh_report_with_degraded(
         cli,
         &report,

@@ -3387,45 +3387,77 @@ where
     W: Write,
     T: serde::Serialize,
 {
-    match cli.renderer() {
-        output::Renderer::Human | output::Renderer::Markdown => write_stdout(stdout, human_output),
-        output::Renderer::Toon => {
-            let data = match serde_json::to_value(report) {
-                Ok(data) => data,
-                Err(error) => {
-                    return write_stdout(
-                        stdout,
-                        &format!("error: failed to serialize team report: {error}\n"),
-                    );
-                }
-            };
-            write_stdout(
-                stdout,
-                &(output::render_toon_from_json(&data.to_string()) + "\n"),
-            )
-        }
-        output::Renderer::Json
-        | output::Renderer::Jsonl
-        | output::Renderer::Compact
-        | output::Renderer::Hook => {
-            let data = match serde_json::to_value(report) {
-                Ok(data) => data,
-                Err(error) => {
-                    return write_stdout(
-                        stdout,
-                        &format!("error: failed to serialize team report: {error}\n"),
-                    );
-                }
-            };
-            let json = json!({
-                "schema": crate::models::RESPONSE_SCHEMA_V2,
-                "success": true,
-                "data": data,
-                "degraded": []
-            });
-            write_stdout(stdout, &(json.to_string() + "\n"))
-        }
+    write_team_report_with_degraded(cli, report, human_output, &[], stdout)
+}
+
+/// Bind the external result to the parsed command. Status, mesh sync and
+/// credential reports are shared internally by several distinct leaves.
+pub(super) fn write_team_report_with_degraded<W: Write, T: serde::Serialize>(
+    cli: &Cli,
+    report: &T,
+    human_output: &str,
+    degraded: &[serde_json::Value],
+    stdout: &mut W,
+) -> ProcessExitCode {
+    let renderer = cli.renderer();
+    if matches!(
+        renderer,
+        output::Renderer::Human | output::Renderer::Markdown
+    ) {
+        return write_stdout(stdout, human_output);
     }
+    let mut data = match serde_json::to_value(report) {
+        Ok(serde_json::Value::Object(data)) => data,
+        _ => {
+            let error = DomainError::Storage {
+                message: "Failed to serialize the team result as an object.".to_owned(),
+                repair: Some("Report the failing team command and ee version.".to_owned()),
+            };
+            let message = output::error_response_json(&error);
+            let rendered = if matches!(renderer, output::Renderer::Toon) {
+                output::render_toon_from_json(&message)
+            } else {
+                message
+            };
+            let exit = write_stdout(stdout, &(rendered + "\n"));
+            return if exit == ProcessExitCode::Success {
+                error.exit_code()
+            } else {
+                exit
+            };
+        }
+    };
+    let mut command = super::NormalizedInvocation::extract_command_path(cli);
+    if command == "team steward run-once" {
+        command = "team steward once".to_owned();
+    }
+    let schema = format!("ee.{}.v1", command.replace(' ', ".").replace('-', "_"));
+    let variant = match command.as_str() {
+        "team idp device" if data.contains_key("curlExitCode") => Some("poll"),
+        "team idp device" => Some("plan"),
+        "team steward once" if data.contains_key("supervisor") => Some("sync"),
+        "team steward once" => Some("skipped"),
+        "team revoke" if data.contains_key("allBeforeFloor") => Some("before_floor"),
+        "team revoke" => Some("invite"),
+        _ => None,
+    };
+    if let Some(variant) = variant {
+        data.insert("variant".to_owned(), variant.into());
+    }
+    data.insert("schema".to_owned(), schema.into());
+    data.insert("command".to_owned(), command.into());
+    let rendered = if matches!(renderer, output::Renderer::Toon) {
+        output::render_toon_from_json(&serde_json::Value::Object(data).to_string())
+    } else {
+        json!({
+            "schema": crate::models::RESPONSE_SCHEMA_V2,
+            "success": true,
+            "data": data,
+            "degraded": degraded,
+        })
+        .to_string()
+    };
+    write_stdout(stdout, &(rendered + "\n"))
 }
 
 #[cfg(test)]
@@ -3440,6 +3472,111 @@ mod tests {
         let connection = DbConnection::open_memory().expect("open");
         connection.migrate().expect("migrate");
         connection
+    }
+
+    #[test]
+    fn team_result_registry_matches_every_executable_clap_leaf() -> Result<(), String> {
+        use clap::CommandFactory;
+        use std::collections::BTreeSet;
+
+        fn collect(command: &clap::Command, path: String, leaves: &mut BTreeSet<String>) {
+            if !command.has_subcommands() {
+                leaves.insert(path);
+                return;
+            }
+            for sub in command
+                .get_subcommands()
+                .filter(|sub| sub.get_name() != "help")
+            {
+                collect(sub, format!("{path} {}", sub.get_name()), leaves);
+            }
+        }
+        let parser = Cli::command();
+        let mut leaves = BTreeSet::new();
+        collect(
+            parser
+                .find_subcommand("team")
+                .ok_or("team parser missing")?,
+            "team".to_owned(),
+            &mut leaves,
+        );
+        let mut registered = BTreeSet::new();
+        for entry in output::public_schemas()
+            .iter()
+            .filter(|entry| entry.category == "team")
+        {
+            let doc: serde_json::Value =
+                serde_json::from_str(&output::render_schema_export_json(Some(entry.id)))
+                    .map_err(|error| error.to_string())?;
+            let command = doc
+                .pointer("/properties/command/const")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("command identity missing")?;
+            assert_eq!(doc["title"], entry.id);
+            assert_eq!(doc["properties"]["schema"]["const"], entry.id);
+            assert_eq!(
+                entry.id,
+                format!("ee.{}.v1", command.replace(' ', ".").replace('-', "_"))
+            );
+            assert!(
+                doc["allOf"][0].is_object(),
+                "missing payload shape for {command}"
+            );
+            assert!(registered.insert(command.to_owned()), "duplicate {command}");
+        }
+        assert_eq!(registered, leaves);
+        Ok(())
+    }
+
+    #[test]
+    fn team_variant_keeps_the_leaf_and_degradation_evidence() -> Result<(), String> {
+        let cli = Cli::try_parse_from(["ee", "--json", "team", "steward", "run-once"])
+            .map_err(|error| error.to_string())?;
+        let degraded = [json!({"code": "no_peers", "message": "No peers contacted"})];
+        for (report, variant) in [
+            (json!({"command":"mesh sync","supervisor":{}}), "sync"),
+            (json!({"ranSync":false}), "skipped"),
+        ] {
+            let mut stdout = Vec::new();
+            assert_eq!(
+                write_team_report_with_degraded(&cli, &report, "", &degraded, &mut stdout),
+                ProcessExitCode::Success
+            );
+            let result: serde_json::Value =
+                serde_json::from_slice(&stdout).map_err(|error| error.to_string())?;
+            assert_eq!(result["data"]["schema"], "ee.team.steward.once.v1");
+            assert_eq!(result["data"]["command"], "team steward once");
+            assert_eq!(result["data"]["variant"], variant);
+            assert_eq!(result["degraded"], json!(degraded));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_status_payload_identifies_the_requested_team_leaf() -> Result<(), String> {
+        let connection = open_db();
+        let report = local_team_status(&connection).map_err(|error| error.to_string())?;
+        for (path, id) in [
+            ("team status", "ee.team.status.v1"),
+            ("team members list", "ee.team.members.list.v1"),
+        ] {
+            let cli =
+                Cli::try_parse_from(["ee", "--json"].into_iter().chain(path.split_whitespace()))
+                    .map_err(|error| error.to_string())?;
+            let mut stdout = Vec::new();
+            assert_eq!(
+                write_team_report(&cli, &report, "", &mut stdout),
+                ProcessExitCode::Success
+            );
+            let value: serde_json::Value =
+                serde_json::from_slice(&stdout).map_err(|error| error.to_string())?;
+            assert_eq!(value["data"]["schema"], id);
+            assert_eq!(value["data"]["command"], path);
+            assert!(value["data"]["members"].is_array());
+            assert_eq!(value["data"]["teamCount"], 0);
+            assert_eq!(value["degraded"], json!([]));
+        }
+        Ok(())
     }
 
     #[test]
