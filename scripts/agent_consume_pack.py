@@ -11,7 +11,9 @@ MALFORMED_RESPONSE_CODE = "malformed_pack_response"
 
 
 def error_comment(code):
-    return f"<!-- ee error: {code or 'unknown'} -->"
+    if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", code):
+        code = "unknown"
+    return f"<!-- ee error: {code} -->"
 
 
 def error_code(response):
@@ -56,7 +58,7 @@ def item_identity(item):
         session, start, end = item.get("sessionId"), item.get("startLine"), item.get("endLine")
         if not valid_identifier(session):
             return None
-        if type(start) is not int or type(end) is not int or not 1 <= start <= end:
+        if type(start) is not int or type(end) is not int or not 1 <= start <= end <= 2**32 - 1:
             return None
         detail += f" {session} L{start}-L{end}"
     return detail
@@ -82,7 +84,9 @@ def consume(response):
         return text
 
     budget = pack.get("budget", {})
-    if not isinstance(budget, Mapping):
+    if not isinstance(pack.get("query", ""), str) or not isinstance(budget, Mapping):
+        return error_comment(MALFORMED_RESPONSE_CODE)
+    if any(type(n) is not int or n < 0 for n in (budget.get("usedTokens", 0), budget.get("maxTokens", 0))):
         return error_comment(MALFORMED_RESPONSE_CODE)
     items = pack.get("items", [])
     if not isinstance(items, list):
@@ -98,7 +102,9 @@ def consume(response):
         content = item.get("content", "")
         sources = item.get("provenance", [])
         why = item.get("why", "")
+        rank = item.get("rank", 1)
         if (not isinstance(identity, str) or not isinstance(content, str)
+                or type(rank) is not int or rank < 1 or not isinstance(item.get("section", ""), str)
                 or not isinstance(why, str) or not isinstance(sources, list)):
             return error_comment(MALFORMED_RESPONSE_CODE)
         lines.append(
@@ -124,8 +130,11 @@ def load_response(args):
         if args.from_stdin or not args.query:
             return json.load(sys.stdin)
 
-        command = [args.ee, "pack", args.query, "--workspace", args.workspace, "--max-tokens", str(args.max_tokens), "--json"]
-        output = subprocess.check_output(command, text=True, timeout=900)
+        # A task can be called "replay" or start with a dash. Keep it out of
+        # option parsing and keep child diagnostics out of the prompt stream.
+        command = [args.ee, "pack", "--workspace", args.workspace, "--max-tokens",
+                   str(args.max_tokens), "--json", "--", args.query]
+        output = subprocess.check_output(command, text=True, timeout=900, stderr=subprocess.DEVNULL)
         return json.loads(output)
     except json.JSONDecodeError as e:
         print(f"Error decoding JSON response: {e}", file=sys.stderr)

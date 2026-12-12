@@ -171,6 +171,8 @@ class ConsumeNativeItems(unittest.TestCase):
             {"memoryId": ""}, {"memoryId": "mem_1\nmore"},
             dict(self.span, entityRevision=""), dict(self.span, startLine=True),
             dict(self.span, endLine=1), dict(self.span, sessionId=""),
+            dict(self.span, endLine=2**32), dict(self.rule, rank=True),
+            dict(self.rule, section={"unexpected": "object"}),
             {"evidenceSpanId": "ev_b"}, {"entityKind": "unknown"},
             {"content": []}, {"provenance": [None]}, {"provenance": [{"uri": []}]},
         ):
@@ -180,6 +182,12 @@ class ConsumeNativeItems(unittest.TestCase):
 
 class ConsumeErrorEnvelope(unittest.TestCase):
     """`success: false` responses produce an HTML comment, not silent empty."""
+
+    def test_error_codes_cannot_end_the_comment_or_expose_arbitrary_fields(self):
+        for code in ("bad -->\nextra content", "bad\ncode", ["private"], {"message": "private"}):
+            with self.subTest(code=code):
+                self.assertEqual(consume({"success": False, "error": {"code": code}}),
+                                 "<!-- ee error: unknown -->")
 
     def test_error_envelope_renders_html_comment_with_code(self) -> None:
         resp = {
@@ -242,6 +250,9 @@ class ConsumeErrorEnvelope(unittest.TestCase):
             {"items": {"not": "a list"}},
             {"items": ["not an item object"]},
             {"budget": ["not", "an", "object"], "items": []},
+            {"budget": {"usedTokens": True}},
+            {"budget": {"maxTokens": -1}},
+            {"query": ["not text"]},
         ]:
             with self.subTest(pack=pack):
                 resp = {"success": True, "data": {"pack": pack}}
@@ -275,6 +286,17 @@ class LoadResponseCommand(unittest.TestCase):
         self.assertEqual(command[:2], ["ee", "pack"])
         self.assertNotIn("context", command[:2])
         self.assertGreater(check_output.call_args.kwargs["timeout"], 0)
+        self.assertIs(check_output.call_args.kwargs.get("stderr"), subprocess.DEVNULL)
+
+    def test_option_and_subcommand_names_are_literal_queries(self):
+        for query in ("replay", "--help", "-q", "two words"):
+            args = SimpleNamespace(from_stdin=False, query=query, workspace=".",
+                                   max_tokens=1000, ee="ee")
+            with self.subTest(query=query), mock.patch.object(
+                subprocess, "check_output", return_value="{}"
+            ) as call:
+                agent_consume_pack.load_response(args)
+                self.assertEqual(call.call_args.args[0][-2:], ["--", query])
 
     def test_command_failures_never_echo_the_query(self) -> None:
         args = SimpleNamespace(from_stdin=False, query="private-task", workspace=".",
