@@ -863,8 +863,12 @@ def recovery_search(data):
         values = {}
         for field in ("lexicalScore", "fastScore", "relevanceScore", "score"):
             value = hit.get(field)
-            if field not in hit or (value is None and field == "score"):
-                raise Harness("missing recovery search score")
+            if field in ("score", "relevanceScore") and value is None:
+                raise Harness(f"missing required recovery search {field}")
+            # A hybrid result may come from only one lane. Preserve omission
+            # independently of an explicit null and of a numeric zero.
+            if field not in hit:
+                continue
             if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
                 raise Harness("invalid recovery search score")
             values[field] = value
@@ -878,7 +882,9 @@ def recovery_search_diff(before, after):
     a, left = before
     b, right = after
     common = left.keys() & right.keys()
-    changes = {field: sum(left[key][field] != right[key][field] for key in common)
+    absent = object()
+    changes = {field: sum(left[key].get(field, absent) != right[key].get(field, absent)
+                          for key in common)
                for field in ("lexicalScore", "fastScore", "relevanceScore", "score")}
     first = next((i for i, pair in enumerate(zip(a, b), 1) if pair[0] != pair[1]),
                  min(len(a), len(b)) + 1 if len(a) != len(b) else None)
@@ -1897,6 +1903,12 @@ def self_test(ee=None, keep=False):
         order = recovery_search_diff(search, reversed_search)
         arm("search rank swap preserves per-ID scores",
             order["first_rank_delta"] == 1 and not any(order["changed_scores"].values()))
+        single_lane = {k: v for k, v in hit.items() if k != "lexicalScore"}
+        one = recovery_search(dict(results=[single_lane], resultCount=1))
+        for label, score in [("null", None), ("zero", 0)]:
+            other = recovery_search(dict(results=[dict(hit, lexicalScore=score)], resultCount=1))
+            arm(f"omitted lexical score differs from {label}",
+                recovery_search_diff(one, other)["changed_scores"]["lexicalScore"] == 1)
         altered_hit = recovery_search(dict(results=[dict(hit, lexicalScore=0.7)], resultCount=1))
         delta = recovery_search_diff(search, altered_hit)
         arm("search isolates changed component and missing tail",
