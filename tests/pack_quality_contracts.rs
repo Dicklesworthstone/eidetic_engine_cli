@@ -560,8 +560,11 @@ fn pack_quality_controls_grade_only_the_selected_output() -> TestResult {
     // every expectation. Only its presence in selected content may fail a run.
     for arm in ["clean", "benign", "marker", "extra", "excluded", "budget"] {
         let root = isolated_ee::outside_workspace_tempdir()?.keep();
-        let fixture = root.join("release_failure");
-        std::fs::create_dir(&fixture).map_err(|e| e.to_string())?;
+        // Discovery treats every child directory as a scenario. Keep the
+        // isolated command's HOME and XDG directories outside that tree.
+        let fixtures = root.join("fixtures");
+        let fixture = fixtures.join("release_failure");
+        std::fs::create_dir_all(&fixture).map_err(|e| e.to_string())?;
         let mut scenario: Value =
             serde_json::from_str(include_str!("fixtures/eval/release_failure/scenario.json"))
                 .map_err(|e| e.to_string())?;
@@ -592,13 +595,24 @@ fn pack_quality_controls_grade_only_the_selected_output() -> TestResult {
                     "{} Check the release token budget.{suffix}",
                     memory["content"].as_str().ok_or("missing control text")?
                 );
-                std::fs::write(fixture.join("evidence.txt"), &content)
-                    .map_err(|e| e.to_string())?;
                 memory["content"] = json!(content);
-                memory["provenance_uri"] = json!("file://evidence.txt#L1");
             }
             "clean" => {}
             _ => return Err("unrecognized control".into()),
+        }
+        // Pretty-printing JSON changes the original file's line offsets.
+        // Cite the literal single-line evidence in every arm, including clean.
+        for (index, memory) in source["memories"]
+            .as_array_mut()
+            .ok_or("missing control memories")?
+            .iter_mut()
+            .enumerate()
+        {
+            let content = memory["content"].as_str().ok_or("missing control text")?;
+            assert_eq!(content.lines().count(), 1);
+            let name = format!("evidence-{index}.txt");
+            std::fs::write(fixture.join(&name), content).map_err(|e| e.to_string())?;
+            memory["provenance_uri"] = json!(format!("file://{name}#L1"));
         }
         for (name, value) in [("source_memory", source), ("scenario", scenario)] {
             let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
@@ -616,7 +630,7 @@ fn pack_quality_controls_grade_only_the_selected_output() -> TestResult {
                 "--pack-quality",
                 "--fixture-dir",
             ])
-            .arg(&root)
+            .arg(&fixtures)
             .output()
             .map_err(|e| e.to_string())?;
         let mut value: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
