@@ -141,6 +141,32 @@ fixture and borrow-error incidents with all their copies and corrections for
 replication. These incidents have prior measurements. A claim of improved
 ranking needs a separate, unseen sample.
 
+## Five-slot search experiment
+
+Run the real connector command above with `--selection-replay` in place of
+`--enforce`. This diagnostic leaves CLI ranking and pack selection unchanged.
+It measures separate requests for 5, 40 and 50 results. Within each query,
+all choices use the same 50-result response at depths 5, 20, 25, 40 and 50.
+Compare `prefix_equal` before assuming that changing the limit returns the
+same leading hits. The `--keep` option preserves the actual responses privately.
+
+The four choices use the original order, stored hash, session or full
+returned content. The last three take the first member of each group in
+rank order, then refill open slots in the original order. Truncated, protected
+and unclassified records stay separate. Session diversity alone says nothing
+about two records being interchangeable. Each group lists one-based positions
+in `ranked_ids` and `locators` so every item can be traced to its own source.
+
+For each depth, `available` counts required concepts present in that prefix.
+`displaced` counts those that did not reach the five selected slots. Compare
+`gained` and `lost` against the raw first five for the same request. A change
+in version mentions needs review before inferring that advice changed.
+`useful_lexical_tokens` counts words and punctuation on the first hit that
+adds a required concept. `useful_pack_tokens` sums the CLI token estimates
+for those hits only when all were also selected by the pack. Missing estimates
+stay null. Response byte counts and p95 elapsed seconds come from the actual
+CLI requests, including process startup.
+
 ## Record shapes (mirrors Claude Code 2.0.x, Codex CLI 0.46)
 
 Claude Code, one JSON object per line:

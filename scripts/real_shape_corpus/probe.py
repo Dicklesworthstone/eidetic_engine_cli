@@ -187,9 +187,10 @@ def describe_envelope(payload, err):
 # recall_at_5 is DELIBERATELY NOT HERE, and the reason is measured. The oracle
 # reaches scale by seeding copies of each judged scenario while judgments label
 # only the authored core, so at scale a correct answer is usually a seeded copy
-# rather than the judged span itself: label-exact recall@5 fell 0.4583 at 502
-# records to 0.0375 at 4009 and to exactly 0.0 at 12009, on a product that was
-# retrieving correctly the whole time (scenario_hit_at_5 stayed 1.0 / 0.925).
+# rather than the original span itself. Original-only recall@5 fell from
+# 0.4583 at 502 records to 0.0375 at 4009 and to 0.0 at 12009 while
+# scenario_hit_at_5 stayed high. Scenario hits alone cannot establish
+# coverage of the required concepts.
 # Guarding on it made this guard fire on legitimate scale behaviour -- the
 # "constant-red is the same defect as constant-green" failure it exists to
 # prevent, reintroduced one level up.
@@ -379,7 +380,7 @@ def fail_closed_contract_snapshot():
     }
 
 
-def run_ee(ee, args, env, cwd, timeout=900):
+def run_ee(ee, args, env, cwd, timeout=900, *, capture=None, capture_path=None):
     started = time.monotonic()
     try:
         proc = subprocess.run([ee, *args], env=env, cwd=cwd, capture_output=True, text=True, timeout=timeout)
@@ -388,6 +389,13 @@ def run_ee(ee, args, env, cwd, timeout=900):
     except (OSError, UnicodeError):
         raise Harness(f"could not run or decode ee {args[0]}", "ee_io_error") from None
     elapsed = time.monotonic() - started
+    if capture is not None:
+        raw = proc.stdout.encode("utf-8")
+        if capture_path is not None:
+            with open(capture_path, "xb") as stream:
+                stream.write(raw)
+        capture.update(exit=proc.returncode, seconds=elapsed, bytes=len(raw),
+                       sha256=hashlib.sha256(raw).hexdigest())
     payload = None
     if proc.stdout.strip():
         try:
@@ -1053,6 +1061,134 @@ def recovery_versions(content):
     return [recovery_digest(v) for v in re.findall(r"(?<![\d.])\d+\.\d+\.\d+(?!\d)", content)]
 
 
+REPLAY_DEPTHS = (5, 20, 25, 40, 50)
+REPLAY_ARMS = ("raw", "hash", "session", "content")
+
+
+def replay_ranks(hits, mode):
+    """Pick five slots using public fields only. Every source keeps its own rank."""
+    if mode not in REPLAY_ARMS:
+        raise Harness("unknown search replay mode")
+    groups = {}
+    for rank, hit in enumerate(hits, 1):
+        md = hit["metadata"]
+        if md.get("search_eligibility") != "admitted":
+            raise Harness("replay requires independently admitted search hits")
+        # A protected or incomplete representation cannot establish identity.
+        # Session diversity is a control, never a claim of equivalence.
+        scope = tuple(md.get(k) for k in (
+            "producer_kind", "span_kind", "role", "security_policy_epoch", "screening_version",
+            "instruction_risk", "canonical_provenance_revision", "pack_eligibility"))
+        value = md.get({"raw": "", "hash": "content_hash", "session": "session_id",
+                        "content": "content"}[mode])
+        if (mode == "raw" or not isinstance(value, str) or not value.strip()
+                or not all(isinstance(field, str) and field for field in scope)
+                or md.get("content_truncated") is not False or md.get("secret_redaction_status") != "clean"
+                or md.get("instruction_risk") != "none" or md.get("producer_kind") != "cass_import"):
+            key = rank
+        else:
+            key = (scope, value)
+        groups.setdefault(key, []).append(rank)
+    first = [members[0] for members in groups.values()]
+    skipped = sorted(rank for members in groups.values() for rank in members[1:])
+    return {"ranks": (first + skipped)[:5], "groups": list(groups.values())}
+
+
+def replay_selection(hits, labels, required, distractors, pack_costs):
+    """Grade after selection. Prefix supply and retrieval admission are distinct."""
+    def score(ranks):
+        covered, versions, costs = set(), set(), []
+        lexical = noise = 0
+        for rank in ranks:
+            hit, concepts = hits[rank - 1], labels[rank - 1]
+            noise += bool(concepts & distractors)
+            body = hit["metadata"].get("content") or ""
+            versions.update(recovery_versions(body))
+            if (concepts & required) - covered:
+                # Count lexical units only on the first hit for a needed concept.
+                # Retain the actual pack token cost separately where measured.
+                lexical += len(re.findall(r"\w+|[^\w\s]", body))
+                costs.append(pack_costs.get(hit["docId"]))
+            covered.update(concepts & required)
+        return covered, versions, dict(distractors=noise, useful_lexical_tokens=lexical,
+                                       useful_pack_tokens=sum(costs) if None not in costs else None)
+
+    baseline, base_versions, _ = score(range(1, min(5, len(hits)) + 1))
+    results = {}
+    for depth in REPLAY_DEPTHS:
+        available = set().union(*labels[:depth]) & required
+        arms = {}
+        for mode in REPLAY_ARMS:
+            picked = replay_ranks(hits[:depth], mode)
+            reached, versions, counts = score(picked["ranks"])
+            arms[mode] = dict(picked, **counts, covered=sorted(reached),
+                              gained=sorted(reached - baseline), lost=sorted(baseline - reached),
+                              displaced=sorted(available - reached),
+                              version_mentions_gained=len(versions - base_versions),
+                              version_mentions_lost=len(base_versions - versions))
+        results[str(depth)] = dict(available=sorted(available), arms=arms)
+    return results
+
+
+def measure_replay(ee, workspace, env, query, inventory, path_by_session, record_counts,
+                   equivalents, required, distractors, items, keep_root):
+    """Measure actual request costs separately from slicing a single ordered list."""
+    costs, rankings, locations = {}, {}, {}
+    for limit in (5, 40, 50):
+        capture = {}
+        path = os.path.join(keep_root, f"replay-{query['id']}-{limit}.json") if keep_root else None
+        code, payload, _, err = run_ee(
+            ee, ["search", query["query"], "--workspace", workspace, "--limit", str(limit), "--json"],
+            env, workspace, capture=capture, capture_path=path)
+        hits = measured_rows("search", code, payload, err)
+        if len(hits) > limit or check_recovered_evidence(inventory, "search", hits) != len(hits):
+            raise Harness("invalid or unbound replay candidates")
+        # Check every URI witness, even for ranks that are never selected.
+        locs = [locate(hit, path_by_session, record_counts) for hit in hits]
+        if any(loc is None for loc in locs):
+            identity_error("replay hit without a CASS locator")
+        capture.update(count=len(hits), fallback=payload["data"].get("fallbackReason"),
+                       degraded=sorted(degraded_codes(payload.get("degraded"))))
+        costs[str(limit)] = capture
+        rankings[limit] = hits
+        locations[limit] = locs
+        event("selection_replay", id=query["id"], limit=limit, **capture)
+    hits = rankings[50]
+    if not hits:
+        raise Harness("no positive search candidates for replay", SUPPLY_UNKNOWN)
+    ids = [row["docId"] for row in hits]
+    # Selection never sees the label set, grade or query. Keep all citations
+    # addressable by 1-based rank, even for a non-representative group member.
+    labels = [labels_hit(loc, equivalents) for loc in locations[50]]
+    pack_costs = {row["evidenceSpanId"]: row.get("estimatedTokens")
+                  for row in items if "evidenceSpanId" in row}
+    return {"costs": costs, "ranked_ids": ids, "locators": locations[50],
+            "prefix_equal": {str(k): [r["docId"] for r in rankings[k]] == ids[:k] for k in (5, 40)},
+            "depths": replay_selection(hits, labels, required, distractors, pack_costs)}
+
+
+def replay_summary(rows):
+    observations = [q["replay"] for q in rows]
+    totals = {}
+    for d in map(str, REPLAY_DEPTHS):
+        depth = [item["depths"][d] for item in observations]
+        totals[d] = {"available": sum(len(item["available"]) for item in depth)}
+        for mode in REPLAY_ARMS:
+            arms = [item["arms"][mode] for item in depth]
+            totals[d][mode] = {key: sum(len(arm[key]) for arm in arms)
+                               for key in ("covered", "gained", "lost", "displaced")}
+            for key in ("distractors", "useful_lexical_tokens", "version_mentions_gained",
+                        "version_mentions_lost"):
+                totals[d][mode][key] = sum(arm[key] for arm in arms)
+    costs = {}
+    for limit in ("5", "40", "50"):
+        samples = [item["costs"][limit] for item in observations]
+        costs[limit] = dict(p95_seconds=sorted(s["seconds"] for s in samples)[math.ceil(.95 * len(samples)) - 1],
+                            bytes=sum(s["bytes"] for s in samples),
+                            fallbacks=sum(bool(s["fallback"]) for s in samples))
+    return {"queries": len(rows), "costs": costs, "depths": totals}
+
+
 def recovery_selection(pack):
     """Retain order and exact revisions, never raw excerpts, paths or query text."""
     ranked, scores, citations, versions = [], [], [], []
@@ -1575,6 +1711,8 @@ def main():
                         help="perform 200 additional writes on the isolated store after measuring quality")
     parser.add_argument("--compare-recovery", action="store_true",
                         help="restore private and minimal exports and compare repeated fixed-time packs")
+    parser.add_argument("--selection-replay", action="store_true",
+                        help="compare five-slot choices on real CASS search prefixes and measure request costs")
     parser.add_argument("--recovery-workers", type=int, choices=(1, 2, 3), default=1,
                         help="query independent recovery stores concurrently (default 1, one request per store)")
     parser.add_argument("--plausible-irrelevant-control", action="store_true",
@@ -1589,6 +1727,9 @@ def main():
                              "fail-closed guard must then fire (exit 2), never publish 0.0")
     args = parser.parse_args()
 
+    if args.selection_replay and (not args.real_cass or args.negative_control or args.self_test
+                                  or args.enforce or args.mode != "report"):
+        parser.error("--selection-replay requires a real CASS measurement in report mode")
     if args.recovery_workers != 1 and not args.compare_recovery:
         parser.error("--recovery-workers requires --compare-recovery")
     if bool(args.real_cass) != bool(args.cass_sha256):
@@ -1883,6 +2024,10 @@ def main():
                 }
                 per_query[-1]["search_top_ids"] = [hit["docId"] for hit in hits[:5]]
                 per_query[-1]["pack_evidence_ids"] = [item.get("evidenceSpanId") for item in items]
+                if args.selection_replay:
+                    per_query[-1]["replay"] = measure_replay(
+                        ee, workspace, env, q, inventory, path_by_session, record_counts, equivalents,
+                        relevant, distractors, items, root if args.keep else None)
             event("query", id=q["id"], search_seconds=search_times[-1], pack_seconds=pack_times[-1],
                   search_exit=search_code, pack_exit=code, original_recall_at_5=recall5[-1],
                   equivalent_recall_at_5=equivalent_recall5[-1],
@@ -1947,6 +2092,8 @@ def main():
         if inventory is not None:
             m["eligible_concepts"] = concept_totals(per_query)
             summary["per_query"] = per_query
+            if args.selection_replay:
+                summary["selection_replay"] = replay_summary(per_query)
             event("concepts", queries=len(per_query), spans=len(inventory),
                   inventory_sha256=summary["grading"]["supply"]["inventory_sha256"],
                   totals=m["eligible_concepts"])
@@ -2221,6 +2368,42 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     arm("empty positive retrieval is a miss", concept_outcome(admitted, admitted, [])["complete"] is False)
     arm("duplicate crowding remains visible", crowded["missing"] == ["diagnosis"]
         and crowded["repeat_slots"] == 4 and not crowded["complete"])
+    public = dict(producer_kind="cass_import", span_kind="message", role="user",
+                  security_policy_epoch="1", canonical_provenance_revision="1", screening_version="1",
+                  search_eligibility="admitted", pack_eligibility="admitted", content_truncated=False,
+                  instruction_risk="none", secret_redaction_status="clean", content="use v1.0.0")
+    hits = [dict(docId=str(i), metadata=dict(public, session_id=str(i), content_hash=str(i)))
+            for i in range(1, 7)]
+    hits[-1]["metadata"]["content"] = "diagnosis"
+    selected = replay_ranks(hits, "content")
+    arm("distinct representative then original-order refill",
+        selected == {"ranks": [1, 6, 2, 3, 4], "groups": [[1, 2, 3, 4, 5], [6]]})
+    arm("short and empty candidate sets keep their actual size",
+        replay_ranks([], "content")["ranks"] == [] and replay_ranks(hits[:2], "content")["ranks"] == [1, 2])
+    for mode in ("raw", "hash", "session"):
+        arm(f"distinct {mode} keys preserve original ranks",
+            replay_ranks(hits, mode)["ranks"] == [1, 2, 3, 4, 5])
+    for field, value in (("content_truncated", True), ("secret_redaction_status", "redacted"),
+                         ("security_policy_epoch", "2"), ("canonical_provenance_revision", "2"),
+                         ("pack_eligibility", "denied"), ("role", "assistant"), ("instruction_risk", "high"),
+                         ("content", "use v1.0.1"), ("content", "avoid v1.0.0")):
+        changed = dict(hits[1], metadata={**hits[1]["metadata"], field: value})
+        arm(f"separate {field} witness {value}", replay_ranks(
+            [hits[0], changed], "content")["groups"] == [[1], [2]])
+    try:
+        replay_ranks([dict(metadata=dict(public, search_eligibility="denied"))], "content")
+    except Harness:
+        arm("no authorization through equivalence", True)
+    else:
+        arm("no authorization through equivalence", False)
+    replay = replay_selection(hits, [{"lesson"}] * 5 + [{"diagnosis"}], admitted, set(), {})
+    arm("unavailable at five, displaced at depth twenty, recovered by grouping",
+        replay["5"]["available"] == ["lesson"]
+        and replay["20"]["arms"]["raw"]["displaced"] == ["diagnosis"]
+        and replay["20"]["arms"]["content"]["gained"] == ["diagnosis"])
+    arm("judgments cannot change chosen ranks",
+        replay_selection(hits, [set()] * 6, admitted, set(), {})["20"]["arms"]["content"]["ranks"]
+        == selected["ranks"])
     for expected, multi in ((False, crowded), (True, both)):
         grouped = concept_totals([dict(concepts=dict(search=row, pack=row, citation=row))
                                   for row in (single, multi, absent)])
