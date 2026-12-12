@@ -3537,9 +3537,21 @@ mod tests {
             return Err("expected seed plus two generated rows".into());
         };
         assert_eq!(seed.provenance_uri.as_deref(), Some(missing));
-        for (row, span) in [(second, "#L1-L2"), (third, "#L3-L4")] {
+        for (row, start, end) in [(second, 1, 2), (third, 3, 4)] {
             let uri = row.provenance_uri.as_deref().ok_or("missing evidence")?;
-            assert_eq!(uri, format!("file://{}{span}", path.display()));
+            let parsed = uri
+                .parse::<crate::models::ProvenanceUri>()
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                parsed,
+                crate::models::ProvenanceUri::File {
+                    path: path.display().to_string(),
+                    span: Some(crate::models::LineSpan {
+                        start,
+                        end: Some(end),
+                    }),
+                }
+            );
         }
         assert!(materialize_source_memories_with_evidence(&source, Some(&path)).is_err());
         assert_eq!(
