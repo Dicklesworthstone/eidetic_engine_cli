@@ -13,6 +13,146 @@
 # structured ee.test_event.v1 log plus summary.
 set -uo pipefail
 
+# The mounted hook suite supplies a fresh, empty directory and its own binary.
+# Do not source the shared harness or inherit the caller's EE configuration.
+if [[ "${1:-}" == --workspace-authority ]]; then
+    exec python3 -I -B - "${EE_BIN:?}" "${2:?empty fixture directory required}" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+binary, root = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+if any(root.iterdir()):
+    raise SystemExit("workspace authority requires an empty fixture")
+workspace, other, store = (root / name for name in ("first", "other", "personal"))
+for directory in (workspace, other, store, root / "home"):
+    directory.mkdir()
+base = {"HOME": str(root / "home"), "PATH": os.environ["PATH"], "NO_COLOR": "1",
+        "EE_EMBED_DOWNLOAD": "off", "EE_EMBED_MODEL_DIR": str(root / "models"),
+        "EE_FS_BOUNDARY": str(root), "EE_AMBIENT_CONTEXT": "true"}
+for key in ("CONFIG", "DATA", "CACHE", "STATE"):
+    base[f"XDG_{key}_HOME"] = str(root / "xdg" / key.lower())
+grant = {"EE_DATABASE_PATH": str(store / "ee.db"), "EE_INDEX_DIR": str(store / "index")}
+private, local = "azuriteledger", "jasperledger"
+events = []
+
+def require(condition, label):
+    if not condition:
+        raise SystemExit("workspace authority assertion failed at " + label)
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(block)
+    return checksum.hexdigest()
+
+def snapshot():
+    return {p.relative_to(store): digest(p) for p in store.rglob("*") if p.is_file()}
+
+def run(label, ws, env, args, *, event=None, refused=False):
+    argv = (["sh", "-c", args] if event is not None else
+            [str(binary), "--workspace", str(ws), "--json", *args])
+    start = time.monotonic()
+    try:
+        out = subprocess.run(argv, cwd=ws, env={**base, **env}, timeout=60,
+                             input=json.dumps(event).encode() if event else b"", capture_output=True)
+    except subprocess.TimeoutExpired:
+        raise SystemExit("workspace authority timeout at " + label) from None
+    elapsed = int(1000 * (time.monotonic() - start))
+    forbidden = [local] if ws == workspace else [private]
+    if ws == workspace and not env:
+        forbidden.append(private)
+    require(all(word.encode() not in out.stdout + out.stderr for word in forbidden), label + ".isolation")
+    body = json.loads(out.stdout) if out.stdout.strip() else {}
+    code = body.get("error", {}).get("code")
+    if refused:
+        require(out.returncode == 2 and body.get("success") is False and code == "configuration",
+                label + ".configuration")
+    else:
+        require(out.returncode == 0, label + ".exit")
+        if event is None and args[0] != "preflight":
+            require(body.get("success") is True, label + ".success")
+    events.append({"step": label, "exit": out.returncode, "ms": elapsed, "code": code,
+                   "source": body.get("data", {}).get("sourceLayer") if args[0] == "config" else None,
+                   "degraded": [r["code"] for r in body.get("degraded", [])],
+                   "outputSha256": hashlib.sha256(out.stdout).hexdigest()})
+    return body
+
+def seed(ws, env, marker):
+    run(marker + ".init", ws, env, ["init"])
+    result = run(marker + ".remember", ws, env, [
+        "remember", marker + " release guidance anchor:path:src/lib.rs",
+        "--level", "episodic", "--kind", "failure"])
+    return result["data"]["memoryId"]
+
+def recall(label, ws, env, memory, marker):
+    hits = run(label + ".search", ws, env, ["search", "release"])["data"]["results"]
+    items = run(label + ".pack", ws, env, ["pack", "release", "--read-only"])["data"]["pack"]["items"]
+    resume = run(label + ".resume", ws, env, ["resume"])["data"]["report"]
+    for rows in (hits, items):
+        require(any(r.get("memoryId") == memory and marker in r["content"] for r in rows), label)
+    require(marker in json.dumps(resume["sessions"]), label + ".resume")
+    return [len(hits), len(items), resume["episodicTotal"]]
+
+def hooks(label, env):
+    for name, command in commands.items():
+        event = {"cwd": str(workspace), "session_id": label, "hook_event_name": name,
+                 "task": "release", "tool_name": "Edit", "tool_input": {"file_path": "src/lib.rs"}}
+        result = run(label + "." + name, workspace, env, command, event=event)
+        if env:
+            text = result["hookSpecificOutput"]["additionalContext"]
+            require(bool(text.strip()) and (name != "PreToolUse" or private in text), label + "." + name)
+
+def untrusted(label):
+    before = snapshot()
+    source = run(label + ".source", workspace, {}, ["config", "explain", "storage.database_path"])
+    require(source["data"]["sourceLayer"] == "project", label + ".source")
+    for args in (["search", "release"], ["pack", "release", "--read-only"]):
+        run(label + "." + args[0], workspace, {}, args, refused=True)
+    report = run(label + ".resume", workspace, {}, ["resume"])["data"]["report"]
+    require(report["episodicTotal"] == 0, label + ".resume")
+    guard = run(label + ".preflight", workspace, {}, ["preflight", "check", "--cmd", "pwd"])
+    require(guard["schema"] == "ee.preflight.guard.v1" and guard["exitCode"] == 0
+            and any(row["code"] == "no_risk_memories" for row in guard["degraded"]), label + ".advisory")
+    hooks(label, {})
+    require(snapshot() == before, label + ".store")
+
+own = seed(workspace, grant, private)
+independent = seed(other, {}, local)
+require((store / "ee.db").is_file() and not (workspace / ".ee/ee.db").exists(), "external seed")
+plan = run("plan", workspace, grant, ["hook", "claude-code", "--ee-binary", str(binary),
+                                      "--settings-path", str(workspace / "settings.json")])
+commands = {s["event"]: s["command"] for s in plan["data"]["harnessInstall"]["snippets"]
+            if s["event"] in ("SessionStart", "PreToolUse")}
+require(set(commands) == {"SessionStart", "PreToolUse"}, "hook coverage")
+config = workspace / ".ee/config.toml"
+config.parent.mkdir(exist_ok=True)
+with config.open("x") as stream:
+    stream.write("[storage]\ndatabase_path = " + json.dumps(grant["EE_DATABASE_PATH"]) + "\n")
+original = digest(config)
+untrusted("first")
+source = run("grant.source", workspace, grant, ["config", "explain", "storage.database_path"])
+require(source["data"]["sourceLayer"] == "environment", "grant.source")
+counts = recall("grant", workspace, grant, own, private)
+guard = run("grant.preflight", workspace, grant, ["preflight", "check", "--cmd", "pwd"])
+require(guard["exitCode"] == 0 and not guard["degraded"], "grant.advisory")
+hooks("grant", grant)
+untrusted("revoked")
+other_counts = recall("other", other, {}, independent, local)
+require(digest(config) == original and not (workspace / ".ee/ee.db").exists(), "no implicit writes")
+require(all(private.encode() not in path.read_bytes() for path in other.rglob("*") if path.is_file()),
+        "independent derived files")
+print(json.dumps({"schema": "ee.test_event.v1", "suite": "workspace_authority",
+                  "binarySha256": digest(binary), "events": events, "trusted": counts,
+                  "independent": other_counts, "protectedFiles": len(snapshot())}))
+PY
+fi
+
 E2E_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -z "${EE_BIN:-}" ] && [ -n "${EE_BINARY:-}" ]; then
     export EE_BIN="$EE_BINARY"

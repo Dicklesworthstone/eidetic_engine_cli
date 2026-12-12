@@ -19,6 +19,42 @@ use tempfile::TempDir;
 type TestResult = Result<(), String>;
 
 #[cfg(unix)]
+#[test]
+fn workspace_authority_is_rechecked_on_first_use_and_after_revocation() -> TestResult {
+    let root = TempDir::new().map_err(|error| error.to_string())?;
+    let output = Command::new("bash")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").ok_or("missing PATH")?)
+        .env("EE_BIN", env!("CARGO_BIN_EXE_ee"))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/e2e_recall_hooks.sh"))
+        .arg("--workspace-authority")
+        .arg(root.path())
+        .output()
+        .map_err(|error| error.to_string())?;
+    let report = successful(output)?;
+    assert_eq!(report["suite"], "workspace_authority");
+    let events = report["events"].as_array().ok_or("missing CLI events")?;
+    for turn in ["first", "grant", "revoked"] {
+        for surface in [
+            "source",
+            "search",
+            "pack",
+            "resume",
+            "preflight",
+            "SessionStart",
+            "PreToolUse",
+        ] {
+            let step = format!("{turn}.{surface}");
+            let count = events.iter().filter(|row| row["step"] == step).count();
+            assert_eq!(count, 1, "missing or repeated workspace check {step}");
+        }
+    }
+    assert_eq!(events.len(), 29);
+    println!("{report}");
+    Ok(())
+}
+
+#[cfg(unix)]
 fn isolated_command(program: &str, root: &Path) -> Command {
     let mut command = Command::new(program);
     command
