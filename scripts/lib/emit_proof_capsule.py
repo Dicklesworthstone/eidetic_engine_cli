@@ -1395,27 +1395,95 @@ def verify_retained_test_counts(
     return problems
 
 
+# GH #94 / bd-pinned-bundle-drops-beads-9wg57. A worker that cannot see
+# the candidate tracker cannot establish these results. Keep the upstream
+# transfer policy intact. Local mirrors cannot provide these Rust verdicts.
+TRACKER_CASES = {
+    "integration_a_d": "bridge_staleness_gate::bridge_completion_validator_inspects_live_repository_read_only",
+    "integration_e_f": "fleet_identifier_guard::no_private_fleet_identifiers_are_published",
+    "integration_n_r": "readme_invariant_manifest_schema::readme_invariant_manifest_schema_is_pinned",
+    "integration_s_z": "swarm_schema_lifecycle::swarm_schema_availability_matches_bead_state",
+}
+# Plan §4. The promoted-rule loop spans two targets and the eighth
+# scenario requires real processes. A nonempty shard alone cannot prove it.
+REQUIRED_RUST_CASES = {
+    "integration_north_star": (
+        "north_star_context_e2e::north_star_1_release_context_includes_verification_rules",
+        "north_star_context_e2e::north_star_2_async_migration_context_is_json_and_mentions_cx",
+        "north_star_context_e2e::north_star_3_promoted_ci_rule_is_retrievable",
+        "north_star_context_e2e::north_star_3b_pack_surfaces_promoted_rule",
+        "north_star_context_e2e::north_star_4_onboarding_context_includes_conventions",
+        "north_star_context_e2e::north_star_5_cleanup_context_warns_about_dangers",
+        "north_star_context_e2e::north_star_6_degraded_mode_uses_lexical_fallback",
+    ),
+    "integration_e_f": ("e2e_north_star_distillation::north_star_procedural_distillation_full_chain_review_curate_apply",),
+    "e2e_multi_agent_writers": ("eight_agents_persist_all_remember_writes_without_leaking_locks",),
+    "e2e_graceful_degradation": ("multiprocess_write_after_source_snapshot_is_present_or_explicitly_stale",),
+}
+
+
 def required_rch_commands(
     policy: dict[str, Any], cargo_manifest: dict[str, Any],
 ) -> dict[str, tuple[list[str], str | None, bool]]:
-    if policy.get("schema") != "ee.release_rch_policy.v1":
-        raise ValueError("candidate is missing its supported RCH qualification policy")
+    if (
+        policy.get("schema") != "ee.release_rch_policy.v1"
+        or policy.get("inventory") != "cargo_manifest"
+        or set(policy) != {"schema", "inventory", "target_features"}
+        or cargo_manifest.get("package", {}).get("autotests") is not False
+    ):
+        raise ValueError("RCH qualification requires a complete explicit Cargo test inventory")
+    features = policy["target_features"]
+    if (
+        not isinstance(features, dict)
+        or features.get("mcp_parity") != "mcp"
+        or features.get("networkx_differential") != "differential-networkx"
+    ):
+        raise ValueError("RCH policy must enable MCP parity and differential graph execution")
+    available = cargo_manifest.get("features", {})
+    defaults = available.get("default", [])
+    if not isinstance(defaults, list) or "graph" not in defaults:
+        raise ValueError("differential graph execution requires the graph feature")
+    test_cmd = ["cargo", "test", "--locked"]
     commands = {
         "all-targets-check": (["cargo", "check", "--locked", "--all-targets"], None, False),
         "clippy": (["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"], None, False),
-        "lib": (["cargo", "test", "--locked", "--lib"], "src/lib.rs", False),
-        "mcp-lib": (["cargo", "test", "--locked", "--features", "mcp", "--lib", "mcp::"], "src/lib.rs", True),
+        "lib": ([*test_cmd, "--lib", "--", "--include-ignored"], "src/lib.rs", False),
+        "mcp-lib": ([*test_cmd, "--features", "mcp", "--lib", "mcp::", "--", "--include-ignored"], "src/lib.rs", True),
     }
-    target_paths = {test["name"]: test.get("path") for test in cargo_manifest.get("test", [])}
-    for profile, flags in (("targets", []), ("mcp_targets", ["--features", "mcp"])):
-        targets = policy.get(profile)
-        if not isinstance(targets, list) or not targets:
-            raise ValueError(f"candidate RCH policy has no {profile}")
-        for target in targets:
-            if not isinstance(target, str) or target in commands or not target_paths.get(target):
-                raise ValueError(f"candidate RCH policy contains an unknown or duplicate test target: {target!r}")
-            command = ["cargo", "test", "--locked", *flags, "--test", target]
-            commands[target] = (command, target_paths[target], False)
+    paths = set()
+    tests = cargo_manifest.get("test")
+    if not isinstance(tests, list) or not tests:
+        raise ValueError("candidate manifest has no test targets")
+    for test in tests:
+        target, path = test.get("name"), test.get("path")
+        if (
+            not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", target)
+            or target in commands or not isinstance(path, str) or path in paths
+            or not re.fullmatch(r"tests/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs", path)
+            or test.get("harness", True) is not True
+        ):
+            raise ValueError(f"invalid or duplicate Cargo test target {target!r} at {path!r}")
+        paths.add(path)
+        flags = []
+        enabled = set(defaults)
+        if target in features:
+            feature = features[target]
+            if not isinstance(feature, str) or feature not in available:
+                raise ValueError(f"unknown feature for {target}")
+            flags = ["--features", feature]
+            enabled.add(feature)
+        if not set(test.get("required-features", [])).issubset(enabled):
+            raise ValueError(f"RCH policy cannot execute all required features for {target}")
+        command = [*test_cmd, *flags, "--test", target, "--", "--include-ignored"]
+        # The parent launches this helper with a private workspace and
+        # --ignored --exact. Running the helper on its own has no valid input.
+        if target == "e2e_graceful_degradation":
+            command += ["--skip", "multiprocess_snapshot_writer_helper"]
+        commands[target] = (command, path, False)
+    names = {test["name"] for test in tests}
+    missing = (set(features) | set(TRACKER_CASES) | set(REQUIRED_RUST_CASES)) - names
+    if missing:
+        raise ValueError(f"required RCH targets absent from Cargo manifest: {sorted(missing)}")
     return commands
 
 
@@ -1487,9 +1555,29 @@ def verify_rch_stage(
     lines = b"\n".join((outputs["stderr"], outputs["stdout"])).decode("utf-8", "replace").splitlines()
     pairs, problems, targets = parse(lines)
     running = [match["what"] for line in lines if (match := RUNNING_TARGET.match(strip_ansi(line)))]
-    if problems or len(pairs) != 1 or len(targets) != 1 or running != [test_target]:
+    if (problems or len(pairs) != 1 or len(targets) != 1 or running != [test_target]
+            or row.get("target") != test_target):
         raise ValueError("RCH receipt lacks one complete result for the required libtest target")
+    stage = row["stage"]
+    required_cases = set(REQUIRED_RUST_CASES.get(stage, ()))
+    if stage in TRACKER_CASES:
+        required_cases.add(TRACKER_CASES[stage])
+    if required_cases:
+        passed = {
+            match[1] for line in lines
+            if (match := re.fullmatch(r"test (\S+) \.\.\. ok", strip_ansi(line).strip()))
+        }
+        missing = required_cases - passed
+        if missing:
+            reason = " (check tracker access under GH #94)" if TRACKER_CASES.get(stage) in missing else ""
+            raise ValueError(f"missing executed Rust cases {sorted(missing)}{reason}")
+        if len(passed) > pairs[0]["passed"]:
+            raise ValueError("more distinct passing cases than the libtest result")
     actual = pairs[0]
+    # Only the MCP module filter and the single child-process helper may
+    # reduce a test population. Do not let other ignored tests disappear.
+    filtered = actual["filtered"]
+    selection_ok = filtered > 0 if selective else filtered == int(stage == "e2e_graceful_degradation")
     if (
         actual["announced"] <= 0
         or actual["verdict"] != "ok"
@@ -1499,7 +1587,7 @@ def verify_rch_stage(
         or actual["passed"] != row.get("executed")
         or actual["announced"] != row.get("announced")
         or actual["filtered"] != row.get("filteredOut")
-        or (actual["filtered"] > 0) != selective
+        or not selection_ok
     ):
         raise ValueError("RCH test coverage differs from the declared counts or selection policy")
 
@@ -1528,10 +1616,17 @@ def verify_release_rch_policy(capsule: dict[str, Any], repo_root: pathlib.Path) 
         return [f"could not load release RCH policy: {exc}"]
 
     results = {row["stage"]: row for row in capsule["results"]}
-    problems = []
+    if len(results) != len(capsule["results"]):
+        return ["duplicate candidate stage in RCH evidence"]
+    problems = [
+        f"undeclared RCH test stage {name}"
+        for name, row in results.items()
+        if name not in required and row.get("announced") is not None
+    ]
     for stage, (command, target, selective) in required.items():
         if stage not in results:
-            problems.append(f"RCH qualification requires missing stage {stage}")
+            reason = f" including {TRACKER_CASES[stage]} (GH #94)" if stage in TRACKER_CASES else ""
+            problems.append(f"RCH qualification requires missing stage {stage}{reason}")
             continue
         try:
             verify_rch_stage(results[stage], command, target, selective, source, repo_root)
@@ -1683,6 +1778,93 @@ def verify_static_receipt(log: str, commit: str, required: list[str]) -> None:
             raise ValueError(f"static receipt lacks one completed pass for {stage}")
 
 
+def verify_real_cass_import(
+    report: dict[str, Any], policy: dict[str, Any], repo_root: pathlib.Path,
+) -> None:
+    """Bind the measured indexer, its private corpus and the import populations."""
+    if report.get("cass_mode") != "real" or not isinstance(report.get("real_index"), dict):
+        raise ValueError("release qualification requires real CASS indexing")
+    index = report["real_index"]
+    root = report.get("root")
+    version = policy.get("corpus_cass_version")
+    binary = repo_root / report["cass"]
+    if (
+        index.get("schema") != "ee.real_shape_cass.real_index.v1"
+        or index.get("indexer") != "real"
+        or not isinstance(version, str) or not version
+        or index.get("pinned_cass_version") != version or index.get("cass_version") != version
+        or index.get("version_drift") is not False
+        or index.get("path_policy") != "basename_cass_no_symlink"
+        or not isinstance(root, str) or not root or index.get("data_dir") != root
+        or index.get("corpus") != str(pathlib.Path(root) / "corpus")
+        or binary.name != "cass" or binary.is_symlink() or not binary.is_file()
+        or index.get("binary_sha256") != _sha256_file(binary)
+    ):
+        raise ValueError("real CASS executable, version or index identity differs from the probe")
+    imported = report["import"]
+    admission = imported["admission"]
+    if (
+        not all(_is_strict_int(n) and n > 0 for n in (
+            index.get("sessions"), index.get("conversations"), index.get("messages"),
+            index.get("hits"), imported.get("sessions"), imported.get("spans"),
+            admission.get("admitted"), admission.get("quarantined"),
+        ))
+        or not (index["sessions"] == index["conversations"] == imported["sessions"])
+        or imported["sessions"] > imported["spans"]
+        or imported["spans"] != report["corpus"]["total_records"]
+        or admission["admitted"] + admission["quarantined"] != imported["spans"]
+    ):
+        raise ValueError("real CASS index, imported sessions, spans and admission totals disagree")
+
+
+def verify_retention_samples(samples: list[dict[str, Any]], observed: dict[str, Any]) -> None:
+    """A small retained set is meaningless if publishing stopped."""
+    if not isinstance(samples, list) or len(samples) != 200:
+        raise ValueError("retention requires 200 consecutive writes")
+    previous = -1
+    peak = 0
+    for number, item in enumerate(samples, 1):
+        generation, retained, elapsed = item.get("generation"), item.get("retained"), item.get("seconds")
+        if (
+            not _is_strict_int(item.get("write")) or item["write"] != number
+            or not _is_strict_int(generation) or generation <= previous
+            or not _is_strict_int(retained) or not 0 <= retained <= 2
+            or type(elapsed) not in (float, int) or not 0 < elapsed < math.inf
+        ):
+            raise ValueError(f"invalid publication or retention at write {number}")
+        previous = generation
+        peak = max(peak, retained)
+    if observed != {"writes": len(samples), "peak": peak}:
+        raise ValueError("retention summary differs from published generations")
+
+
+def verify_hook_and_recovery(observations: dict[str, Any], imported: dict[str, Any]) -> None:
+    """Check the additional release observations independently of pass flags."""
+    hooks = observations.get("real_corpus_hook_budget")
+    if hooks is not None:
+        if not isinstance(hooks, dict) or not _is_strict_int(hooks.get("spans")) or hooks["spans"] < 5000:
+            raise ValueError("hook timings require the 5k-span workload")
+        for surface in ("session_start_orient", "pre_edit_recall"):
+            for state, limit in (("cold_seconds", 1), ("warm_seconds", 0.3)):
+                elapsed = hooks[surface][state]
+                if type(elapsed) not in (int, float) or not 0 < elapsed <= limit:
+                    raise ValueError(f"missing or over-budget hook timing for {surface} {state}")
+    recovery = observations.get("real_corpus_recovered_state")
+    if recovery is not None:
+        if not isinstance(recovery, dict) or recovery.get("authenticated") is not True:
+            raise ValueError("recovery lacks authenticated restore evidence")
+        before, restored = recovery["before"], recovery["restored"]
+        for field in ("admitted", "quarantined"):
+            if any(not _is_strict_int(phase.get(field)) or phase[field] != imported["admission"][field]
+                   for phase in (before, restored)):
+                raise ValueError(f"recovery changed the {field} population")
+        for job in ("ingest", "retrieve", "pack", "learn", "maintain"):
+            digest = before[job]
+            if (not isinstance(digest, str) or not HEX64_RE.fullmatch(digest)
+                    or digest == "0" * 64 or restored[job] != digest):
+                raise ValueError(f"missing or different recovered evidence for {job}")
+
+
 def verify_corpus_receipt(
     report: dict[str, Any], capsule: dict[str, Any], policy: dict[str, Any], repo_root: pathlib.Path,
 ) -> None:
@@ -1699,11 +1881,13 @@ def verify_corpus_receipt(
     binary_sha = _sha256_file(repo_root / report["ee"])
     if not any(binary["sha256"] == binary_sha for binary in capsule["binaries"]):
         raise ValueError("corpus executable digest differs from the candidate binaries")
+    verify_real_cass_import(report, policy, repo_root)
     import_summary = report["import"]
     spans = import_summary["spans"]
     query_ids = [row["id"] for row in report["per_query"]]
     if (
         not _is_strict_int(spans) or spans < policy["corpus_min_spans"]
+        or not all(isinstance(item, str) and item.strip() for item in query_ids)
         or len(set(query_ids)) != len(query_ids) or len(query_ids) < policy["corpus_min_queries"]
     ):
         raise ValueError("corpus receipt has incomplete span or query coverage")
@@ -1711,14 +1895,55 @@ def verify_corpus_receipt(
     enforced = report["enforced_checks"]
     checks = [row for row in enforced["checks"] if row.get("state") == "enforce"]
     ids = {row["check"] for row in checks}
+    required = policy["corpus_checks"]
+    if not isinstance(required, list) or not required or len(required) != len(set(required)):
+        raise ValueError("missing or duplicate candidate corpus requirements")
+    missing = set(required) - ids
+    if missing:
+        raise ValueError(f"missing enforced corpus outcomes: {sorted(missing)}")
     if (
         not _is_strict_int(enforced.get("failed_count")) or enforced["failed_count"] != 0
         or enforced.get("failures") != []
+        or not _is_strict_int(enforced.get("enforced_count"))
         or len(ids) != len(checks) or len(checks) != enforced.get("enforced_count")
-        or not set(policy["corpus_checks"]).issubset(ids)
-        or any(row.get("passed") is not True for row in checks)
+        or len({row["check"] for row in enforced["checks"]}) != len(enforced["checks"])
+        or any(row.get("passed") is not True or row.get("observed") is None for row in checks)
     ):
         raise ValueError("corpus receipt did not pass every required enforce check")
+    observations = {row["check"]: row["observed"] for row in checks}
+    verify_hook_and_recovery(observations, import_summary)
+    if "real_corpus_retention" in observations:
+        verify_retention_samples(report["metrics"].get("retention"), observations["real_corpus_retention"])
+    # Check the numeric observation as well as the producer's decision.
+    metrics = report["metrics"]
+    for name, metric, field, lower, upper in (
+        ("real_corpus_pack_usefulness_utr", "UTR", "value", 0.95, 1),
+        ("real_corpus_admission_far", "FAR", "value", 0, 0.05),
+        ("real_corpus_scenario_hit_at_5", "scenario_hit_at_5", "value", 0.85, 1),
+        ("real_corpus_latency", "TTFUC", "pack_p50_seconds", 0, 2),
+        ("real_corpus_wcs_slope", "WCS", "slope", -math.inf, 0.15),
+    ):
+        if name in observations:
+            value = metrics[metric][field]
+            if (type(value) not in (float, int) or not math.isfinite(value)
+                    or not lower <= value <= upper or type(observations[name]) not in (int, float)
+                    or observations[name] != value or (metric == "TTFUC" and value == 0)):
+                raise ValueError(f"invalid or inconsistent corpus observation {name}")
+    if "real_corpus_learn_quality" in observations:
+        pap = metrics["PAP"]
+        if (not all(type(pap[key]) in (float, int) and 0.7 <= pap[key] <= 1 for key in ("precision", "recall"))
+                or not _is_strict_int(pap["polluted"]) or pap["polluted"] != 0
+                or observations["real_corpus_learn_quality"] != {
+                    key: pap[key] for key in ("precision", "recall", "polluted")
+                }):
+            raise ValueError("invalid or inconsistent proposal quality")
+    if "real_corpus_top5_no_distractors" in observations and (
+        observations["real_corpus_top5_no_distractors"] != 0
+        or metrics["equivalent_recall_at_5"]["distractors_in_top5"] != 0
+        or any(set(labels) & set(row["distractor_labels"])
+               for row in report["per_query"] for labels in row["search_top_labels"])
+    ):
+        raise ValueError("top-five distractor evidence is inconsistent")
 
 
 def verify_corpus_grading(report: dict[str, Any], policy: dict[str, Any]) -> None:
@@ -1750,9 +1975,8 @@ def verify_corpus_grading(report: dict[str, Any], policy: dict[str, Any]) -> Non
         or not isinstance(corpus.get("digest"), str)
         or not HEX64_RE.fullmatch(corpus["digest"])
         or corpus["digest"] == "0" * 64
-        or report.get("cass_mode") not in ("emulator", "real")
     ):
-        raise ValueError("corpus receipt lacks its fixture, judgments, or CASS identity")
+        raise ValueError("corpus receipt lacks its fixture or judgments")
 
     def labels(value: Any, field: str) -> set[str]:
         if (
@@ -2054,10 +2278,19 @@ def self_test() -> int:
             "schema": "ee.static_qualification.v1", "commit": sha_a, "passed": 2,
             "stages": ["PASS Formatting (1s; budget OK)", "PASS Vision (1s; budget OK)"],
         }
+        cass = root / "cass"
+        cass.write_bytes(b"fixture CASS executable")
         corpus = {
             "schema": CORPUS_PROBE_SCHEMA, "mode": "enforce", "ee": str(bin_path),
             "candidate_identity": {"source": {"gitCommit": sha_a, "gitDirty": False}},
-            "cass_mode": "emulator",
+            "cass_mode": "real", "cass": str(cass), "root": str(root),
+            "real_index": {
+                "schema": "ee.real_shape_cass.real_index.v1", "indexer": "real",
+                "pinned_cass_version": "0.8.0", "cass_version": "0.8.0", "version_drift": False,
+                "path_policy": "basename_cass_no_symlink", "data_dir": str(root),
+                "corpus": str(root / "corpus"), "binary_sha256": _sha256_file(cass),
+                "sessions": 2, "conversations": 2, "messages": 4, "hits": 1,
+            },
             "corpus": {
                 "manifest_schema": CORPUS_MANIFEST_SCHEMA,
                 "judgments_schema": CORPUS_JUDGMENTS_SCHEMA,
@@ -2069,7 +2302,7 @@ def self_test() -> int:
                 "label_scope": "exact_equivalent_records",
                 "identity_join": "stored_session_source_path",
             },
-            "import": {"spans": 4},
+            "import": {"sessions": 2, "spans": 4, "admission": {"admitted": 3, "quarantined": 1}},
             "per_query": [{
                 "id": name, "relevant_labels": [name], "relevant_label_count": 1,
                 "distractor_labels": ["distractor"],
@@ -2088,10 +2321,11 @@ def self_test() -> int:
             },
             "enforced_checks": {
                 "enforced_count": 1, "failed_count": 0, "failures": [],
-                "checks": [{"check": "test-corpus", "state": "enforce", "passed": True}],
+                "checks": [{"check": "test-corpus", "state": "enforce", "observed": 1, "passed": True}],
             },
         }
-        auxiliary = {"corpus_min_spans": 4, "corpus_min_queries": 2, "corpus_checks": ["test-corpus"]}
+        auxiliary = {"corpus_min_spans": 4, "corpus_min_queries": 2, "corpus_checks": ["test-corpus"],
+                     "corpus_cass_version": "0.8.0"}
         verify_static_receipt("EE_STATIC_QUALIFICATION=" + json.dumps(static), sha_a, ["Formatting", "Vision"])
         verify_corpus_receipt(corpus, populated, auxiliary, cand_repo)
         check("static and enforce-mode corpus receipts bind the candidate", True)
@@ -2123,6 +2357,62 @@ def self_test() -> int:
                        {key: value for key, value in corpus.items() if key != "grading"})
         corpus_refused("corpus qualification rejects missing CASS mode",
                        {key: value for key, value in corpus.items() if key != "cass_mode"})
+        corpus_refused("emulator cannot establish release qualification", dict(corpus, cass_mode="emulator"))
+        for field, value in (
+            ("indexer", "emulator"), ("version_drift", True), ("cass_version", "9.0.0"),
+            ("binary_sha256", "0" * 64), ("sessions", True), ("conversations", 1),
+            ("messages", 0), ("hits", 0), ("data_dir", "other"), ("path_policy", None),
+        ):
+            forged = copy.deepcopy(corpus)
+            forged["real_index"][field] = value
+            corpus_refused(f"release rejects wrong real index {field}", forged)
+        for field, value in (("sessions", 1), ("spans", 5), ("admission", {"admitted": 2, "quarantined": 1})):
+            forged = copy.deepcopy(corpus)
+            forged["import"][field] = value
+            corpus_refused(f"release reconciles import {field}", forged)
+        forged = copy.deepcopy(corpus)
+        forged["enforced_checks"]["checks"].append({"check": "test-corpus", "state": "report"})
+        corpus_refused("report-only duplicate cannot shadow a required check", forged)
+        qualified = copy.deepcopy(corpus)
+        qualified["metrics"]["retention"] = [
+            {"write": i, "retained": min(i, 2), "seconds": 0.1, "generation": i + 1}
+            for i in range(1, 201)
+        ]
+        qualified["enforced_checks"]["checks"].append({
+            "check": "real_corpus_retention", "state": "enforce", "passed": True,
+            "observed": {"writes": 200, "peak": 2},
+        })
+        qualified["enforced_checks"]["enforced_count"] += 1
+        verify_corpus_receipt(qualified, populated, auxiliary, cand_repo)
+        check("200 advancing publications within the retained limit pass", True)
+        for key, value in (("write", 1), ("generation", 3), ("retained", 3), ("seconds", False)):
+            forged = copy.deepcopy(qualified)
+            forged["metrics"]["retention"][-1][key] = value
+            corpus_refused(f"retention rejects bad {key} despite a pass flag", forged)
+        qualified["metrics"]["retention"].pop()
+        corpus_refused("retention refuses a truncated progression", qualified)
+        hooks = {"spans": 5000, "session_start_orient": {"cold_seconds": 1, "warm_seconds": 0.3},
+                 "pre_edit_recall": {"cold_seconds": 0.8, "warm_seconds": 0.2}}
+        state = {job: _sha256_bytes(job.encode()) for job in ("ingest", "retrieve", "pack", "learn", "maintain")}
+        state.update(corpus["import"]["admission"])
+        extra = {"real_corpus_hook_budget": hooks,
+                 "real_corpus_recovered_state": {"authenticated": True, "before": state, "restored": dict(state)}}
+        verify_hook_and_recovery(extra, corpus["import"])
+        check("both hook budgets and all five restored job digests agree", True)
+        for label, path, value in (
+            ("slow cold orient", ("real_corpus_hook_budget", "session_start_orient", "cold_seconds"), 1.01),
+            ("slow warm recall", ("real_corpus_hook_budget", "pre_edit_recall", "warm_seconds"), 0.31),
+            ("restore admission drift", ("real_corpus_recovered_state", "restored", "admitted"), 0),
+            ("different pack", ("real_corpus_recovered_state", "restored", "pack"), "f" * 64),
+        ):
+            altered = copy.deepcopy(extra)
+            altered[path[0]][path[1]][path[2]] = value
+            try:
+                verify_hook_and_recovery(altered, corpus["import"])
+            except ValueError:
+                check(f"release refuses {label}", True)
+            else:
+                check(f"release refuses {label}", False)
         for field, value in (
             ("manifest_schema", "ee.real_shape_cass.manifest.v1"),
             ("judgments_schema", "ee.real_shape_cass.judgments.v1"),
@@ -2191,13 +2481,42 @@ def self_test() -> int:
         odd["metrics"]["FAR"].update({"packed_items": 1, "relevant_items": 1})
         corpus_refused("corpus qualification rejects rounded-down odd query coverage", odd)
 
-        policy = {"schema": "ee.release_rch_policy.v1", "targets": ["contracts"], "mcp_targets": ["mcp_parity"]}
-        config = {"test": [{"name": target, "path": f"tests/{target}.rs"}
-                           for target in ("contracts", "mcp_parity")]}
+        policy = {
+            "schema": "ee.release_rch_policy.v1", "inventory": "cargo_manifest",
+            "target_features": {"mcp_parity": "mcp", "networkx_differential": "differential-networkx"},
+        }
+        names = ["contracts", "mcp_parity", "networkx_differential", "newly_declared_test",
+                 *sorted(TRACKER_CASES.keys() | REQUIRED_RUST_CASES.keys())]
+        config = {
+            "package": {"autotests": False},
+            "features": {"default": ["graph"], "graph": [], "mcp": [], "differential-networkx": []},
+            "test": [{"name": target, "path": f"tests/{target}.rs"} for target in names],
+        }
         commands = required_rch_commands(policy, config)
-        check("RCH inventory requires policy integration and feature stages", set(commands) == {
-            "all-targets-check", "clippy", "lib", "mcp-lib", "contracts", "mcp_parity",
-        })
+        check("RCH inventory automatically requires every new test target",
+              set(commands) == {"all-targets-check", "clippy", "lib", "mcp-lib", *names})
+        check("RCH runs the ignored cases and the required feature profiles",
+              all("--include-ignored" in argv for argv, target, _ in commands.values() if target)
+              and commands["networkx_differential"][0][3:5] == ["--features", "differential-networkx"]
+              and commands["mcp_parity"][0][3:5] == ["--features", "mcp"]
+              and commands["e2e_graceful_degradation"][0][-2:] == ["--skip", "multiprocess_snapshot_writer_helper"])
+        for label, altered_policy, altered_config in (
+            ("auto-discovered targets", policy, dict(config, package={"autotests": True})),
+            ("duplicate name", policy, dict(config, test=config["test"] + [config["test"][0]])),
+            ("orphan feature mapping", policy, dict(config, test=config["test"][2:])),
+            ("disabled graph feature", policy, dict(config, features={"default": []})),
+            ("obsolete subset policy", dict(policy, targets=["contracts"]), config),
+            ("missing feature requirement", dict(policy, target_features={}), config),
+            ("unknown test feature", policy, dict(config, test=[
+                dict(config["test"][0], **{"required-features": ["missing"]}), *config["test"][1:],
+            ])),
+        ):
+            try:
+                required_rch_commands(altered_policy, altered_config)
+            except ValueError:
+                check("RCH refuses " + label, True)
+            else:
+                check("RCH refuses " + label, False)
         command, test_target, selective = commands["lib"]
         split_log = GREEN_LOG.replace("10 filtered out", "0 filtered out").splitlines(keepends=True)
         streams = []
@@ -2233,6 +2552,11 @@ def self_test() -> int:
             return None
 
         check("retained RCH receipt reconciles source and test output", rch_problem(receipt) is None)
+        for stage in sorted(TRACKER_CASES.keys() | REQUIRED_RUST_CASES.keys()):
+            row["stage"] = stage
+            check(f"RCH requires a named execution for {stage}",
+                  "missing executed Rust case" in (rch_problem(receipt) or ""))
+        row["stage"] = "lib"
         bad_command = dict(receipt, command=[*command, "--no-run"])
         check("RCH policy rejects a compile-only test invocation", "command differs" in (rch_problem(bad_command) or ""))
         timed_out = dict(receipt, timed_out=True)

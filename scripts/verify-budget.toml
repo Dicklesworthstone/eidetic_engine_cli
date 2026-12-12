@@ -1732,21 +1732,17 @@ name = "Reality-Check Companion Twin Sweep (1azkt.85)"
 expected_seconds_p50 = 11
 regression_factor = 2.0
 
-# Mandatory pinned-RCH receipts for candidate qualification. The verifier
-# reads this inventory and target paths from the candidate Git tree.
+# The candidate's Cargo.toml is the full test inventory. Each [[test]]
+# requires its own pinned execution, even when a suite also mounts its code.
+# These two targets need features beyond the default build. The portable
+# e2e_windows_smoke cases do not constitute native Windows execution.
 [release_rch]
 schema = "ee.release_rch_policy.v1"
-targets = [
-    "contracts",
-    "integration_a_d",
-    "integration_e_f",
-    "integration_g_m",
-    "integration_n_r",
-    "integration_s_z",
-    "integration_property",
-    "integration_north_star",
-]
-mcp_targets = ["mcp_parity"]
+inventory = "cargo_manifest"
+
+[release_rch.target_features]
+mcp_parity = "mcp"
+networkx_differential = "differential-networkx"
 
 [release_artifacts]
 schema = "ee.release_artifact_policy.v1"
@@ -1774,6 +1770,8 @@ static_stages = [
 ]
 corpus_min_spans = 4009
 corpus_min_queries = 40
+# Match index_with_real_cass.sh. Emulator runs remain useful diagnostics.
+corpus_cass_version = "0.8.0"
 corpus_checks = [
     "real_corpus_pack_usefulness_utr",
     "real_corpus_admission_far",
@@ -1782,4 +1780,8 @@ corpus_checks = [
     "real_corpus_pack_relevance_survival",
     "real_corpus_learn_quality",
     "real_corpus_latency",
+    "real_corpus_wcs_slope",
+    "real_corpus_retention",
+    "real_corpus_hook_budget",
+    "real_corpus_recovered_state",
 ]

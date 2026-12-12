@@ -11,6 +11,11 @@ malformed JSON).
     probe.py --ee /path/to/ee --real-cass /path/to/cass --cass-sha256 HEX --enforce --out /tmp/ee-report
     probe.py --self-test [--ee target/debug/ee]
 
+Add --qualify-retention to measure 200 publications after the retrieval and
+learning checks. A single run records three raw write timings at one scale.
+Release qualification additionally needs the cross-scale slope, hook timings
+and recovered-state comparison. Those outcomes cannot be inferred here.
+
 Writes ``ee.real_corpus_probe.v2`` JSON to stdout (and DIR/summary.json), plus
 one ``ee.test_event.v1`` line per step on stderr. A metric whose surface is
 missing reports {"status": "unavailable", "reason": ...}; never zero.
@@ -737,6 +742,36 @@ def apply_plausible_irrelevant_control(metrics):
     return mutated
 
 
+def measure_retention(ee, env, workspace):
+    """Check the live publication and retained directories after each real write."""
+    store = os.path.join(workspace, ".ee")
+    samples = []
+    for number in range(1, 201):
+        code, payload, elapsed, err = run_ee(
+            ee, ["remember", f"Generation retention sample {number}: verify the published index.",
+                 "--level", "semantic", "--kind", "fact", "--workspace", workspace, "--json"],
+            env, workspace,
+        )
+        if code or not isinstance(payload, dict) or payload.get("success") is not True:
+            raise Harness(f"retention write {number} failed ({code}): {describe_envelope(payload, err)}")
+        try:
+            with open(os.path.join(store, "index", "meta.json"), encoding="utf-8") as source:
+                generation = json.load(source)["generation"]
+            with os.scandir(store) as entries:
+                retained = sum(
+                    1 for entry in entries
+                    if (entry.name == "index.previous" or entry.name.startswith("index.previous."))
+                    and entry.is_dir(follow_symlinks=False)
+                )
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise Harness(f"retention publication {number} unreadable: {error}") from error
+        if type(generation) is not int or generation < 0:
+            raise Harness(f"retention publication {number} lacks an integer generation")
+        samples.append({"write": number, "generation": generation, "retained": retained,
+                        "seconds": elapsed})
+    return samples
+
+
 def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_latency=False):
     """Evaluate §16.5 outcome metrics against bd-reality-core-convergence-1azkt.50 thresholds.
 
@@ -820,6 +855,14 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
     wcs_state = "enforce" if isinstance(wcs_slope, (int, float)) else "report"
     record("real_corpus_wcs_slope", wcs_state, wcs_slope, "<= 0.15",
            isinstance(wcs_slope, (int, float)) and wcs_slope <= 0.15)
+    if "retention" in metrics:
+        samples = metrics["retention"]
+        generations = [row["generation"] for row in samples]
+        peak = max((row["retained"] for row in samples), default=None)
+        record("real_corpus_retention", "enforce", {"writes": len(samples), "peak": peak},
+               "200 advancing publications, at most 2 retained generations",
+               len(samples) == 200 and peak <= 2
+               and all(a < b for a, b in zip(generations, generations[1:])))
 
     return {
         "checks": checks,
@@ -848,6 +891,8 @@ def main():
                         help="shorthand for --mode enforce")
     parser.add_argument("--enforce-latency", action="store_true",
                         help="enforce TTFUC <= 2.0s cold latency check (for release binaries)")
+    parser.add_argument("--qualify-retention", action="store_true",
+                        help="perform 200 additional writes on the isolated store after measuring quality")
     parser.add_argument("--plausible-irrelevant-control", action="store_true",
                         help="negative control (.50): flood packs with readable, plausible but "
                              "judged-irrelevant prose while leaving UTR and named-distractor FAR "
@@ -1164,12 +1209,17 @@ def main():
                     "cited_relevant_rate": round(ask_cited_relevant / len(queries), 4) if queries else None,
                     "negative_abstain_rate": round(ask_negative_abstained / len(judgments["negative_queries"]), 4)}
         m["PAP"] = learn.get("PAP", {"status": "unavailable", "reason": "no proposals"})
-        m["WCS"] = {"remember_p50_seconds": med(write_times), "corpus_records": manifest["total_records"],
+        m["WCS"] = {"remember_p50_seconds": med(write_times), "remember_seconds": write_times,
+                    "corpus_records": manifest["total_records"],
                     "note": "slope = d log(remember_p50) / d log(corpus_records) across runs at several --target-records"}
         summary["per_query"] = per_query
         problem = zero_guard(m, per_query, manifest["total_records"], len(queries))
         if problem:
             raise Harness(problem)
+        if args.qualify_retention:
+            m["retention"] = measure_retention(ee, env, workspace)
+            event("retention", writes=len(m["retention"]),
+                  peak=max(row["retained"] for row in m["retention"]))
         if args.plausible_irrelevant_control:
             summary["metrics"] = apply_plausible_irrelevant_control(m)
             m = summary["metrics"]
@@ -1660,6 +1710,17 @@ def self_test(ee=None, keep=False):
         enforced_ok = evaluate_enforced_metrics(sample_metrics, 123, 40, enforce_latency=True)
         arm("TWIN THAT MUST NOT FIRE: healthy release metrics pass all enforced checks",
             enforced_ok["failed_count"] == 0 and enforced_ok["enforced_count"] >= 7)
+        publications = [{"generation": index + 1, "retained": min(index, 2)} for index in range(200)]
+        for description, rows, expected in (
+            ("200 advancing writes", publications, True),
+            ("incomplete retention series", publications[:-1], False),
+            ("stalled generation", publications[:-1] + [publications[-2]], False),
+            ("third retained generation", publications[:-1] + [{"generation": 200, "retained": 3}], False),
+        ):
+            result = evaluate_enforced_metrics(dict(sample_metrics, retention=rows), 123, 40)
+            retention = [row for row in result["checks"] if row["check"] == "real_corpus_retention"]
+            arm(description, len(retention) == 1 and retention[0]["passed"] is expected
+                and result["failed_count"] == int(not expected))
         bad_utr = evaluate_enforced_metrics(
             dict(sample_metrics, UTR={"value": 0.65}), 123, 40
         )
