@@ -1411,19 +1411,50 @@ pub struct TeamJoinGrantedV1 {
     pub origin_workspace_id: String,
 }
 
+/// Only these categories may cross the join CLI boundary. Transport and
+/// storage diagnostics can contain locators, invite material or payloads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamJoinSyncFailure {
+    Exchange,
+    Metadata,
+    Storage,
+    MoreEvents,
+}
+
+impl From<OriginStreamError> for TeamJoinSyncFailure {
+    fn from(error: OriginStreamError) -> Self {
+        match error {
+            OriginStreamError::Db(_) => Self::Storage,
+            _ => Self::Metadata,
+        }
+    }
+}
+
+impl From<crate::db::DbError> for TeamJoinSyncFailure {
+    fn from(_: crate::db::DbError) -> Self {
+        Self::Storage
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamJoinFirstSync {
+    pub phase: &'static str,
     pub complete: bool,
     pub imported_events: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<TeamJoinSyncFailure>,
 }
 
 impl TeamJoinFirstSync {
     #[must_use]
     pub const fn incomplete() -> Self {
         Self {
+            phase: "granted",
             complete: false,
             imported_events: 0,
+            failure: None,
         }
     }
 }
@@ -1759,15 +1790,17 @@ pub fn serve_one_invite_first_sync(
         request.max_events,
     )?;
     let served = u32::try_from(events.len()).unwrap_or(u32::MAX);
-    let last_seq = events.last().map_or(0, |event| event.seq);
-    let tip_hash = events.last().map(|event| event.event_hash.clone());
+    // A bounded page can be empty or stop short of the actual stream tip.
+    let (last_seq, tip_hash) = connection
+        .mesh_origin_tip(&team.team_id, &team.origin_node_id)?
+        .ok_or_else(|| OriginStreamError::ChainMismatch("missing team genesis".to_owned()))?;
     let response = SyncRoundResponse {
         schema: SYNC_ROUND_SCHEMA_V1.to_owned(),
         tips: vec![SyncRoundTip {
             origin_node_id: team.origin_node_id,
             origin_workspace_id: workspace_id.to_owned(),
             last_seq,
-            tip_event_hash: tip_hash,
+            tip_event_hash: Some(tip_hash),
         }],
         events,
     };
@@ -6866,13 +6899,17 @@ pub fn join_team_with_code_on_store(
             "join display name must not be empty".to_owned(),
         ));
     }
-    if let Some(attempt) = connection
-        .get_team_join_attempt(&parsed.invite_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
+    let existing = connection.get_team_join_attempt(&parsed.invite_id)?;
+    if let Some(attempt) = existing.as_ref()
         && (attempt.phase == "granted" || attempt.phase == "first_sync_complete")
-        && let Some(granted_json) = attempt.granted_json.as_deref()
-        && let Ok(granted) = serde_json::from_str::<TeamJoinGrantedV1>(granted_json)
     {
+        // A damaged committed grant must never fall back to redemption.
+        let granted = attempt
+            .granted_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<TeamJoinGrantedV1>(json).ok())
+            .ok_or_else(|| OriginStreamError::Db("missing or invalid saved grant".to_owned()))?;
+        verify_grant_binding(&parsed, &granted)?;
         let report = persist_granted_join_with_store(
             connection,
             workspace_id,
@@ -6883,15 +6920,6 @@ pub fn join_team_with_code_on_store(
             workspace_path,
             Some(parsed.inviter_verifying_key.as_str()).filter(|key| key.len() == 64),
         )?;
-        if attempt.phase == "first_sync_complete" {
-            return Ok(TeamJoinReport {
-                first_sync: TeamJoinFirstSync {
-                    complete: true,
-                    imported_events: 0,
-                },
-                ..report
-            });
-        }
         return complete_join_first_sync(
             connection,
             workspace_id,
@@ -6909,9 +6937,6 @@ pub fn join_team_with_code_on_store(
             "invite is missing the inviter verifying key; remint with a key store".to_owned(),
         ));
     }
-    let existing = connection
-        .get_team_join_attempt(&parsed.invite_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let joiner_node_id = match existing.as_ref() {
         Some(attempt) => attempt.joiner_node_id.clone(),
         None => format!("node_{}", random_hex_32()?),
@@ -6993,6 +7018,7 @@ pub fn join_team_with_code_on_store(
     )?;
     let granted = serde_json::from_value::<TeamJoinGrantedV1>(read_join_payload(&mut stream)?)
         .map_err(|error| OriginStreamError::Encode(format!("join grant decode: {error}")))?;
+    verify_grant_binding(&parsed, &granted)?;
     let pair = derive_team_pair_key(
         &parsed.secret,
         &granted.team_id,
@@ -7070,6 +7096,25 @@ pub fn join_team_with_code_on_store(
     )
 }
 
+fn verify_grant_binding(
+    invite: &TeamInviteCodeV1,
+    granted: &TeamJoinGrantedV1,
+) -> Result<(), OriginStreamError> {
+    if granted.schema != TEAM_JOIN_GRANTED_SCHEMA_V1
+        || granted.team_id != invite.team_id
+        || granted.origin_node_id != invite.origin_node_id
+        || granted.genesis_event_hash != invite.genesis_event_hash
+        || granted.hello_port != invite.hello_port
+        || granted.origin_workspace_id.is_empty()
+        || granted.origin_workspace_id != invite.origin_workspace_id
+    {
+        return Err(OriginStreamError::PayloadInvalid(
+            "team grant does not match the invite".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn complete_join_first_sync(
     connection: &DbConnection,
     workspace_id: &str,
@@ -7081,62 +7126,120 @@ fn complete_join_first_sync(
     timeout: std::time::Duration,
     mut report: TeamJoinReport,
 ) -> Result<TeamJoinReport, OriginStreamError> {
-    match run_join_first_sync(
-        connection,
-        workspace_id,
-        address,
-        &granted.team_id,
-        &granted.origin_node_id,
-        joiner_node_id,
-        timeout,
-    ) {
-        Ok(imported) => {
-            report.first_sync = TeamJoinFirstSync {
-                complete: true,
-                imported_events: imported,
-            };
-            if !report
-                .mesh_primitives
-                .iter()
-                .any(|item| *item == "mesh_sync")
-            {
-                report.mesh_primitives.push("mesh_sync");
-            }
-            let granted_json = serde_json::to_string(granted)
-                .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
-            let existing = connection
-                .get_team_join_attempt(invite_id)
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-            connection
-                .upsert_team_join_attempt(&UpsertTeamJoinAttemptInput {
-                    invite_id: invite_id.to_owned(),
-                    team_id: granted.team_id.clone(),
-                    joiner_node_id: joiner_node_id.to_owned(),
-                    joiner_nonce: existing
-                        .as_ref()
-                        .map(|attempt| attempt.joiner_nonce.clone())
-                        .unwrap_or_default(),
-                    inviter_nonce: existing.and_then(|attempt| attempt.inviter_nonce),
-                    phase: "first_sync_complete".to_owned(),
-                    granted_json: Some(granted_json),
-                    updated_at: produced_at.to_owned(),
-                })
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        }
-        Err(_) => {}
+    let attempt = connection
+        .get_team_join_attempt(invite_id)?
+        .filter(|row| {
+            row.team_id == granted.team_id
+                && row.joiner_node_id == joiner_node_id
+                && matches!(row.phase.as_str(), "granted" | "first_sync_complete")
+        })
+        .ok_or_else(|| OriginStreamError::Db("missing confirmed join attempt".to_owned()))?;
+    let members = connection.list_team_members(&granted.team_id)?;
+    let active = |node: &str, is_self: bool| {
+        members.iter().any(|member| {
+            member.origin_node_id == node
+                && member.is_self == is_self
+                && member.workspace_id == workspace_id
+                && member.state == "active"
+        })
+    };
+    if !active(joiner_node_id, true) || !active(&granted.origin_node_id, false) {
+        return Err(OriginStreamError::Db(
+            "join membership is missing or inactive".to_owned(),
+        ));
     }
+    if attempt.phase == "first_sync_complete" {
+        // A committed retry needs no network, but a legacy empty success
+        // is not a receipt for the invited genesis.
+        let genesis = connection.get_mesh_import_ledger_event(
+            workspace_id,
+            &granted.origin_node_id,
+            &granted.origin_workspace_id,
+            1,
+        )?;
+        if !genesis.is_some_and(|row| {
+            row.event_hash == granted.genesis_event_hash && row.import_decision == "allow"
+        }) {
+            return Err(OriginStreamError::Db(
+                "completed join is missing its genesis receipt".to_owned(),
+            ));
+        }
+    } else {
+        let imported = match run_join_first_sync(
+            connection,
+            workspace_id,
+            address,
+            granted,
+            joiner_node_id,
+            timeout,
+        ) {
+            Ok(count) => count,
+            Err(failure) => {
+                report.first_sync.failure = Some(failure);
+                return Ok(report);
+            }
+        };
+        report.first_sync.imported_events = imported;
+        if connection
+            .upsert_team_join_attempt(&UpsertTeamJoinAttemptInput {
+                invite_id: attempt.invite_id,
+                team_id: attempt.team_id,
+                joiner_node_id: attempt.joiner_node_id,
+                joiner_nonce: attempt.joiner_nonce,
+                inviter_nonce: attempt.inviter_nonce,
+                phase: "first_sync_complete".to_owned(),
+                granted_json: attempt.granted_json,
+                updated_at: produced_at.to_owned(),
+            })
+            .is_err()
+        {
+            report.first_sync.failure = Some(TeamJoinSyncFailure::Storage);
+            return Ok(report);
+        }
+    }
+    report.first_sync.phase = "first_sync_complete";
+    report.first_sync.complete = true;
+    report.mesh_primitives.push("mesh_sync");
     Ok(report)
 }
+
+const JOIN_SYNC_PAGE: u32 = 32;
 
 fn run_join_first_sync(
     connection: &DbConnection,
     workspace_id: &str,
     address: std::net::SocketAddr,
-    team_id: &str,
-    origin_node_id: &str,
+    granted: &TeamJoinGrantedV1,
     joiner_node_id: &str,
     timeout: std::time::Duration,
-) -> Result<u32, OriginStreamError> {
+) -> Result<u32, TeamJoinSyncFailure> {
+    // A previous invocation can have committed a prefix before losing the
+    // connection or the final phase write. Resume after that exact prefix.
+    let mut cursor = SyncRoundTip {
+        origin_node_id: granted.origin_node_id.clone(),
+        origin_workspace_id: granted.origin_workspace_id.clone(),
+        last_seq: 0,
+        tip_event_hash: None,
+    };
+    // Signed origin sequences start at zero. The import ledger requires
+    // positive positions, so ledger position N+1 represents origin event N.
+    let mut next_seq = 0;
+    for row in connection.list_mesh_import_ledger_events(
+        workspace_id,
+        &granted.origin_node_id,
+        &granted.origin_workspace_id,
+    )? {
+        if row.seq != next_seq + 1
+            || row.prev_event_hash != cursor.tip_event_hash
+            || row.import_decision != "allow"
+            || (row.seq == 1 && row.event_hash != granted.genesis_event_hash)
+        {
+            return Err(TeamJoinSyncFailure::Metadata);
+        }
+        cursor.last_seq = next_seq;
+        cursor.tip_event_hash = Some(row.event_hash);
+        next_seq = row.seq;
+    }
     let request = crate::mesh::hello::build_request(
         "team-join-first-sync",
         format!("nodekey:{joiner_node_id}"),
@@ -7149,20 +7252,19 @@ fn run_join_first_sync(
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
     let payload = serde_json::from_slice(&payload_bytes)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
-    let (_, sync) = exchange_live_mesh_round(
+    let (hello, sync) = exchange_live_mesh_round(
         address,
         timeout,
         payload,
-        &SyncRoundRequest::new(Vec::new(), 0, 32),
+        &SyncRoundRequest::new(vec![cursor.clone()], next_seq, JOIN_SYNC_PAGE),
     )
-    .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
-    apply_join_first_sync_events(
-        connection,
-        workspace_id,
-        team_id,
-        origin_node_id,
-        &sync.events,
-    )
+    .map_err(|_| TeamJoinSyncFailure::Exchange)?;
+    if hello["schema"] != crate::mesh::hello::HELLO_RESPONSE_SCHEMA_V1
+        || hello["requestId"] != "team-join-first-sync"
+    {
+        return Err(TeamJoinSyncFailure::Metadata);
+    }
+    apply_join_first_sync_events(connection, workspace_id, granted, &cursor, &sync)
 }
 
 /// This node's own origin node id, for the ingest no-echo guard (bd-1jpg7).
@@ -7217,97 +7319,91 @@ pub(crate) fn resolve_own_origin_node_id(
 fn apply_join_first_sync_events(
     connection: &DbConnection,
     workspace_id: &str,
-    team_id: &str,
-    origin_node_id: &str,
-    events: &[crate::mesh::bootstrap_envelope::SyncRoundEvent],
-) -> Result<u32, OriginStreamError> {
-    let producer_peer_id = team_pair_peer_handle(team_id, origin_node_id);
-    // bd-1jpg7: propagate. This function has an error channel (its only caller
-    // already wrapped the return in `Ok(..)`), so a db failure here fails the
-    // sync round instead of disabling the echo guard for the whole batch.
-    //
-    // `None` is the not-yet-enrolled case and keeps the previous behaviour of
-    // an unmatched guard, which is sound for a different reason than the one
-    // the old code accidentally relied on: a node with no `is_self` row has
-    // emitted no origin material, so no inbound event can be an echo of ours.
-    // That is a deliberate decision recorded on the bead, not an accident of
-    // `unwrap_or_default()`. The explicit match is therefore kept on purpose and
-    // the lint that would collapse it is silenced here rather than upstream.
-    #[allow(clippy::manual_unwrap_or_default)]
-    let own_origin = match resolve_own_origin_node_id(connection)? {
-        Some(own_origin) => own_origin,
-        None => String::new(),
+    granted: &TeamJoinGrantedV1,
+    cursor: &SyncRoundTip,
+    sync: &SyncRoundResponse,
+) -> Result<u32, TeamJoinSyncFailure> {
+    let [tip] = sync.tips.as_slice() else {
+        return Err(TeamJoinSyncFailure::Metadata);
     };
+    if tip.origin_node_id != granted.origin_node_id
+        || tip.origin_workspace_id != granted.origin_workspace_id
+        || tip.last_seq < cursor.last_seq
+        || tip.tip_event_hash.is_none()
+        || sync.events.len() > JOIN_SYNC_PAGE as usize
+        || (sync.events.is_empty() && cursor != tip)
+    {
+        return Err(TeamJoinSyncFailure::Metadata);
+    }
+    let producer_peer_id = team_pair_peer_handle(&granted.team_id, &granted.origin_node_id);
+    let own_origin = resolve_own_origin_node_id(connection)?.ok_or(TeamJoinSyncFailure::Storage)?;
     let now = chrono::Utc::now().to_rfc3339();
     let mut imported = 0_u32;
-    for event in events {
-        if matches!(
-            origin_node_is_active_member(connection, &event.origin_node_id),
-            Ok(Some(false))
-        ) {
-            continue;
+    let mut last_seq = cursor.last_seq;
+    let mut previous = cursor.tip_event_hash.as_deref();
+    for event in &sync.events {
+        let inbound = serde_json::from_str::<InboundOriginEvent>(&event.payload_json)
+            .map_err(|_| TeamJoinSyncFailure::Metadata)?;
+        if event.origin_node_id != granted.origin_node_id
+            || event.origin_workspace_id != granted.origin_workspace_id
+            || event.seq != if previous.is_some() { last_seq + 1 } else { 0 }
+            || event.seq > tip.last_seq
+            || (event.seq == 0 && event.event_hash != granted.genesis_event_hash)
+            || (event.seq == tip.last_seq && tip.tip_event_hash.as_ref() != Some(&event.event_hash))
+            || inbound.team_id != granted.team_id
+            || inbound.origin_node_id != event.origin_node_id
+            || inbound.seq != event.seq
+            || inbound.event_hash != event.event_hash
+            || inbound.prev_event_hash.as_deref() != previous
+        {
+            return Err(TeamJoinSyncFailure::Metadata);
         }
-        let inbound = serde_json::from_str::<InboundOriginEvent>(&event.payload_json).ok();
-        if let Some(inbound) = inbound.as_ref() {
-            let verifier = TeamMemberKeyVerifier { connection };
-            match ingest_origin_event(
-                connection,
-                &verifier,
-                &own_origin,
-                &std::collections::BTreeSet::new(),
-                inbound,
-                now.as_str(),
-            ) {
-                Ok(IngestDisposition::Applied) => {}
-                Ok(_) | Err(_) => continue,
-            }
-            let _ = project_inbound_team_memory(connection, workspace_id, inbound);
+        if ingest_origin_event(
+            connection,
+            &TeamMemberKeyVerifier { connection },
+            &own_origin,
+            &std::collections::BTreeSet::new(),
+            &inbound,
+            &now,
+        )? != IngestDisposition::Applied
+        {
+            return Err(TeamJoinSyncFailure::Metadata);
         }
-        let parsed = serde_json::from_str::<serde_json::Value>(&event.payload_json).ok();
-        let raw_event_id = parsed
-            .as_ref()
-            .and_then(|value| value.get("eventId").and_then(serde_json::Value::as_str))
-            .unwrap_or(event.event_hash.as_str());
+        project_inbound_team_memory(connection, workspace_id, &inbound)?;
+        let raw_event_id = inbound.event_id;
         let suffix = event.event_hash.trim_start_matches("blake3:");
         let compact = suffix.chars().take(24).collect::<String>();
         let event_id = if raw_event_id.starts_with("mesh_evt_") {
-            raw_event_id.to_owned()
+            raw_event_id
         } else {
             format!("mesh_evt_{compact}")
         };
-        if connection
-            .insert_mesh_import_ledger_event(&InsertMeshImportLedgerEventInput {
-                workspace_id: workspace_id.to_owned(),
-                event_id,
-                origin_node_id: event.origin_node_id.clone(),
-                origin_workspace_id: event.origin_workspace_id.clone(),
-                producer_peer_id: Some(producer_peer_id.to_owned()),
-                seq: event.seq.max(1),
-                prev_event_hash: parsed.as_ref().and_then(|value| {
-                    value
-                        .get("prevEventHash")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                }),
-                event_hash: event.event_hash.clone(),
-                event_kind: "create".to_owned(),
-                logical_memory_id: format!("mem_{compact}"),
-                content_hash: event.event_hash.clone(),
-                material_lane: "metadata".to_owned(),
-                redaction_class: "metadataOnly".to_owned(),
-                trust_lane: "peerAgent".to_owned(),
-                import_decision: "allow".to_owned(),
-                local_memory_id: None,
-                body_cache_key: None,
-                policy_failure_surface_json: None,
-                policy_decision_json: None,
-                event_json: event.payload_json.clone(),
-                imported_at: None,
-            })
-            .is_ok()
-        {
-            imported = imported.saturating_add(1);
-        }
+        connection.insert_mesh_import_ledger_event(&InsertMeshImportLedgerEventInput {
+            workspace_id: workspace_id.to_owned(),
+            event_id,
+            origin_node_id: event.origin_node_id.clone(),
+            origin_workspace_id: event.origin_workspace_id.clone(),
+            producer_peer_id: Some(producer_peer_id.clone()),
+            seq: event.seq + 1,
+            prev_event_hash: inbound.prev_event_hash,
+            event_hash: event.event_hash.clone(),
+            event_kind: "create".to_owned(),
+            logical_memory_id: format!("mem_{compact}"),
+            content_hash: event.event_hash.clone(),
+            material_lane: "metadata".to_owned(),
+            redaction_class: "metadataOnly".to_owned(),
+            trust_lane: "peerAgent".to_owned(),
+            import_decision: "allow".to_owned(),
+            local_memory_id: None,
+            body_cache_key: None,
+            policy_failure_surface_json: None,
+            policy_decision_json: None,
+            event_json: event.payload_json.clone(),
+            imported_at: None,
+        })?;
+        imported += 1;
+        last_seq = event.seq;
+        previous = Some(&event.event_hash);
     }
     if imported > 0 {
         let mut details = crate::mesh::audit::MeshAuditDetails::default();
@@ -7354,12 +7450,30 @@ fn apply_join_first_sync_events(
             );
         }
     }
-    if let Err(error) = apply_imported_team_port_migrations(connection, workspace_id) {
-        tracing::warn!(
-            workspace_id,
-            error = %error,
-            "failed to apply imported teamPortMigrated locators after join first-sync"
-        );
+    apply_imported_team_port_migrations(connection, workspace_id)?;
+    if connection
+        .get_mesh_peer(workspace_id, &producer_peer_id)?
+        .is_some()
+    {
+        connection.upsert_mesh_peer_cursor(&crate::db::UpsertMeshPeerCursorInput {
+            workspace_id: workspace_id.to_owned(),
+            peer_id: producer_peer_id,
+            origin_node_id: granted.origin_node_id.clone(),
+            origin_workspace_id: granted.origin_workspace_id.clone(),
+            last_seq,
+            tip_event_hash: previous.map(str::to_owned),
+            tip_audit_hash: None,
+            status: if last_seq == tip.last_seq {
+                "current"
+            } else {
+                "behind"
+            }
+            .to_owned(),
+            updated_at: None,
+        })?;
+    }
+    if last_seq != tip.last_seq {
+        return Err(TeamJoinSyncFailure::MoreEvents);
     }
     Ok(imported)
 }
@@ -9709,6 +9823,15 @@ mod tests {
 
     #[test]
     fn serve_one_bootstrap_join_redeems_and_records_the_joiner() {
+        exercise_join_first_sync(false);
+    }
+
+    #[test]
+    fn join_first_sync_disconnect_resumes_without_redeeming_again() {
+        exercise_join_first_sync(true);
+    }
+
+    fn exercise_join_first_sync(disconnect: bool) {
         let keys = tempfile::tempdir().unwrap();
         let inviter = open_db();
         inviter
@@ -9750,6 +9873,7 @@ mod tests {
             64
         );
         let invite_code = minted.invite_code.clone();
+        let invite_id = minted.invite_id.clone();
         let joiner_keys = tempfile::tempdir().unwrap();
         let joiner_path = joiner_keys.path().to_path_buf();
         let client = std::thread::spawn(move || {
@@ -9763,15 +9887,48 @@ mod tests {
                     },
                 )
                 .expect("joiner workspace");
-            join_team_with_code_on_store(
-                &joiner,
-                "wsp_joinworkspace0000000000001",
-                &invite_code,
-                "Priya",
-                &joined_at_text,
-                std::time::Duration::from_secs(5),
-                Some(joiner_path.as_path()),
-            )
+            let join = || {
+                join_team_with_code_on_store(
+                    &joiner,
+                    "wsp_joinworkspace0000000000001",
+                    &invite_code,
+                    "Priya",
+                    &joined_at_text,
+                    std::time::Duration::from_secs(5),
+                    Some(joiner_path.as_path()),
+                )
+            };
+            let attempt = || joiner.get_team_join_attempt(&invite_id).unwrap().unwrap();
+            if disconnect {
+                let interrupted = join().expect("membership committed");
+                assert!(interrupted.joined);
+                assert!(!interrupted.first_sync.complete);
+                assert_eq!(
+                    interrupted.first_sync.failure,
+                    Some(TeamJoinSyncFailure::Exchange)
+                );
+                assert_eq!(attempt().phase, "granted");
+            }
+            let joined = join().expect("join");
+            let saved = attempt();
+            assert_eq!(saved.phase, "first_sync_complete");
+            assert_eq!(saved.joiner_node_id, joined.team.origin_node_id);
+            let replay = join().expect("completed join needs no network");
+            assert!(!replay.joined && replay.first_sync.complete);
+            assert_eq!(replay.first_sync.imported_events, 0);
+            assert_eq!(attempt().joiner_node_id, saved.joiner_node_id);
+            assert_eq!(joiner.list_team_members(&saved.team_id).unwrap().len(), 2);
+            let ledger = joiner
+                .list_mesh_import_ledger_events_for_workspace("wsp_joinworkspace0000000000001")
+                .unwrap();
+            assert_eq!(ledger.len(), joined.first_sync.imported_events as usize);
+            assert_eq!(
+                ledger[0].event_hash,
+                parse_team_invite_code(&invite_code)
+                    .unwrap()
+                    .genesis_event_hash
+            );
+            joined
         });
         let granted = serve_one_bootstrap_join_with_store(
             &inviter,
@@ -9781,6 +9938,12 @@ mod tests {
             Some(keys.path()),
         )
         .expect("serve");
+        if disconnect {
+            drop(
+                accept_one_with_timeout(&listener, std::time::Duration::from_secs(8))
+                    .expect("first sync"),
+            );
+        }
         let served = serve_one_invite_first_sync(
             &inviter,
             "wsp_persistfixture000000000001",
@@ -9792,8 +9955,9 @@ mod tests {
             served >= 1,
             "invite waiter must serve origin genesis on first sync: served={served}"
         );
-        let joined = client.join().expect("client thread").expect("join");
-        assert!(joined.joined);
+        let joined = client.join().expect("client thread");
+        assert_eq!(joined.joined, !disconnect);
+        assert_eq!(joined.first_sync.phase, "first_sync_complete");
         assert_eq!(joined.team.team_id, granted.team_id);
         assert!(
             joined.first_sync.complete,
@@ -9832,6 +9996,7 @@ mod tests {
 
     #[test]
     fn join_team_first_sync_imports_origin_genesis() {
+        let keys = tempfile::tempdir().unwrap();
         let origin = open_db();
         origin
             .insert_workspace(
@@ -9842,11 +10007,12 @@ mod tests {
                 },
             )
             .expect("origin workspace");
-        let created = create_local_team(
+        let created = create_local_team_with_store(
             &origin,
             "wsp_persistfixture000000000001",
             "Analysts",
             "2026-08-13T00:00:00Z",
+            Some(keys.path()),
         )
         .expect("create");
         let genesis = origin
@@ -9865,46 +10031,124 @@ mod tests {
                 },
             )
             .expect("joiner workspace");
-        persist_granted_join(
+        let granted = TeamJoinGrantedV1 {
+            schema: TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
+            team_id: created.team.team_id.clone(),
+            origin_node_id: created.team.origin_node_id.clone(),
+            display_name: created.team.display_name.clone(),
+            hello_port: created.team.hello_port,
+            genesis_event_hash: created.team.genesis_event_hash.clone(),
+            pair_confirmation: String::new(),
+            origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
+        };
+        let signer = origin
+            .get_team_member_node(&granted.origin_node_id, 1)
+            .unwrap()
+            .unwrap();
+        persist_granted_join_with_store(
             &joiner,
             "wsp_joinworkspace0000000000001",
-            &TeamJoinGrantedV1 {
-                schema: TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
-                team_id: created.team.team_id.clone(),
-                origin_node_id: created.team.origin_node_id.clone(),
-                display_name: created.team.display_name.clone(),
-                hello_port: created.team.hello_port,
-                genesis_event_hash: created.team.genesis_event_hash.clone(),
-                pair_confirmation: String::new(),
-                origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
-            },
+            &granted,
             "node_joinerself00000000000000001",
             "Priya",
             "2026-08-13T04:00:00Z",
+            None,
+            Some(&signer.verifying_key_hex),
         )
         .expect("persist join");
-        let imported = apply_join_first_sync_events(
-            &joiner,
-            "wsp_joinworkspace0000000000001",
-            &created.team.team_id,
-            &created.team.origin_node_id,
-            &[crate::mesh::bootstrap_envelope::SyncRoundEvent {
-                origin_node_id: genesis.origin_node_id.clone(),
-                origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
-                seq: genesis.seq,
-                event_hash: genesis.event_hash.clone(),
-                payload_json: genesis.payload_json.clone(),
-            }],
+        let initial = SyncRoundTip {
+            origin_node_id: granted.origin_node_id.clone(),
+            origin_workspace_id: granted.origin_workspace_id.clone(),
+            last_seq: 0,
+            tip_event_hash: None,
+        };
+        let tip = SyncRoundTip {
+            tip_event_hash: Some(genesis.event_hash.clone()),
+            ..initial.clone()
+        };
+        let mut page = SyncRoundResponse {
+            schema: SYNC_ROUND_SCHEMA_V1.to_owned(),
+            events: Vec::new(),
+            tips: vec![tip.clone()],
+        };
+        let apply = |cursor: &SyncRoundTip, response: &SyncRoundResponse| {
+            apply_join_first_sync_events(
+                &joiner,
+                "wsp_joinworkspace0000000000001",
+                &granted,
+                cursor,
+                response,
+            )
+        };
+        assert_eq!(apply(&initial, &page), Err(TeamJoinSyncFailure::Metadata));
+        page.events = load_invite_first_sync_events(
+            &origin,
+            &granted.origin_workspace_id,
+            &granted.team_id,
+            &granted.origin_node_id,
+            0,
+            1,
         )
-        .expect("join first sync must not fail to resolve our own origin id");
-        assert!(
-            imported >= 1,
-            "first sync must import the origin genesis {}: imported={imported}",
-            created.team.genesis_event_hash
-        );
+        .unwrap();
+        for case in 0..6 {
+            let mut invalid = page.clone();
+            match case {
+                0 => invalid.tips.clear(),
+                1 => invalid.tips[0].tip_event_hash = None,
+                2 => invalid.events[0].origin_workspace_id.push('x'),
+                3 => invalid.events[0].event_hash.push('x'),
+                4 => invalid.events[0].payload_json = genesis.payload_json.clone(),
+                _ => invalid.events[0].seq += 1,
+            }
+            assert_eq!(
+                apply(&initial, &invalid),
+                Err(TeamJoinSyncFailure::Metadata)
+            );
+        }
+        migrate_local_team_port(
+            &origin,
+            &granted.origin_workspace_id,
+            if granted.hello_port == 41999 {
+                42000
+            } else {
+                41999
+            },
+            "2026-08-13T04:01:00Z",
+            Some(keys.path()),
+        )
+        .expect("second signed event");
+        let second = load_invite_first_sync_events(
+            &origin,
+            &granted.origin_workspace_id,
+            &granted.team_id,
+            &granted.origin_node_id,
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(second[0].seq, 1);
+        page.tips[0].last_seq = 1;
+        page.tips[0].tip_event_hash = Some(second[0].event_hash.clone());
+        assert_eq!(apply(&initial, &page), Err(TeamJoinSyncFailure::MoreEvents));
+        page.events = second;
+        assert_eq!(apply(&tip, &page), Ok(1));
+        page.events.clear();
+        assert_eq!(apply(&tip, &page), Err(TeamJoinSyncFailure::Metadata));
+        assert_eq!(apply(&page.tips[0], &page), Ok(0));
         let ledger = joiner
             .list_mesh_import_ledger_events_for_workspace("wsp_joinworkspace0000000000001")
             .expect("ledger");
+        assert_eq!(ledger.len(), 2);
+        assert!(
+            ledger
+                .iter()
+                .any(|row| row.seq == 1 && row.event_hash == genesis.event_hash)
+        );
+        assert!(
+            ledger.iter().any(
+                |row| row.seq == 2 && row.prev_event_hash.as_ref() == Some(&genesis.event_hash)
+            )
+        );
         assert!(
             ledger
                 .iter()
@@ -11945,6 +12189,12 @@ mod tests {
         )
         .expect("resume");
         assert!(report.joined);
+        assert!(!report.first_sync.complete);
+        assert_eq!(report.first_sync.phase, "granted");
+        assert_eq!(
+            report.first_sync.failure,
+            Some(TeamJoinSyncFailure::Exchange)
+        );
         assert_eq!(report.team.team_id, created.team.team_id);
     }
 

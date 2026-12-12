@@ -4001,9 +4001,15 @@ fn load_sync_round_response(
     let team_id = route.expectations.team_id.clone();
     let origin_node_id = route.expectations.responder_node_id.clone();
     let mut events = Vec::new();
+    let mut tip = None;
     if let Some(database_path) = route.database_path.clone()
         && let Ok(connection) = DbConnection::open_file_read_only(database_path)
     {
+        // A resume request after the last event still needs the actual tip.
+        tip = connection
+            .mesh_origin_tip(&team_id, &origin_node_id)
+            .ok()
+            .flatten();
         let limit = max_events.clamp(1, 512);
         if let Ok(rows) =
             connection.list_mesh_origin_events(&team_id, &origin_node_id, range_start_seq, limit)
@@ -4026,8 +4032,7 @@ fn load_sync_round_response(
                 .collect();
         }
     }
-    let last_seq = events.last().map_or(0, |event| event.seq);
-    let tip_hash = events.last().map(|event| event.event_hash.clone());
+    let (last_seq, tip_hash) = tip.map_or((0, None), |(seq, hash)| (seq, Some(hash)));
     SyncRoundResponse {
         schema: SYNC_ROUND_SCHEMA_V1.to_owned(),
         tips: vec![SyncRoundTip {

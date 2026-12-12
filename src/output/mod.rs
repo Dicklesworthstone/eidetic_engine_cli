@@ -11999,7 +11999,10 @@ fn team_result_definition(id: &str, command: &str) -> String {
         })),
         "team join" => object(json!({
             "joined": flag, "team": team(),
-            "firstSync": object(json!({"complete": flag, "importedEvents": count}))
+            "firstSync": object(json!({
+                "phase": {"const": "first_sync_complete"},
+                "complete": {"const": true}, "importedEvents": count
+            }))
         })),
         "team revoke" => json!({"oneOf": [
             object(json!({"variant": {"const": "invite"}, "inviteId": text, "revoked": {"const": true}, "revokedAt": text})),

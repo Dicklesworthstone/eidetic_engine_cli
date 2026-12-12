@@ -3195,6 +3195,13 @@ fn production_broker_answers_unsigned_bootstrap_join_and_persists_team_joined() 
     if !report.joined {
         return Err("live join did not persist teamJoined".to_owned());
     }
+    // This broker accepted only the grant and is gone before the sync.
+    if report.first_sync.complete
+        || report.first_sync.phase != "granted"
+        || report.first_sync.failure != Some(ee::mesh::team::TeamJoinSyncFailure::Exchange)
+    {
+        return Err("join reported success without a first sync".to_owned());
+    }
     let status = ee::mesh::team::local_team_status(&joiner)
         .map_err(|error| format!("joiner status: {error}"))?;
     if status.team_count != 1

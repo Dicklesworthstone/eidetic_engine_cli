@@ -1714,14 +1714,9 @@ fn persist_sync_round_cursor(
     peer_id: &str,
     sync: &SyncRoundResponse,
 ) {
-    let Some(tip) = sync.tips.first().cloned().or_else(|| {
-        sync.events.last().map(|event| SyncRoundTip {
-            origin_node_id: event.origin_node_id.clone(),
-            origin_workspace_id: event.origin_workspace_id.clone(),
-            last_seq: event.seq,
-            tip_event_hash: Some(event.event_hash.clone()),
-        })
-    }) else {
+    // The advertised tip can be many pages ahead. Never acknowledge an
+    // unseen suffix or reset the local cursor on an empty page.
+    let Some(last) = sync.events.last() else {
         return;
     };
     let Ok(connection) = DbConnection::open_file(&snapshot.database_path) else {
@@ -1730,10 +1725,10 @@ fn persist_sync_round_cursor(
     let _ = connection.upsert_mesh_peer_cursor(&UpsertMeshPeerCursorInput {
         workspace_id: snapshot.workspace_id.clone(),
         peer_id: peer_id.to_owned(),
-        origin_node_id: tip.origin_node_id,
-        origin_workspace_id: tip.origin_workspace_id,
-        last_seq: tip.last_seq,
-        tip_event_hash: tip.tip_event_hash,
+        origin_node_id: last.origin_node_id.clone(),
+        origin_workspace_id: last.origin_workspace_id.clone(),
+        last_seq: last.seq,
+        tip_event_hash: Some(last.event_hash.clone()),
         tip_audit_hash: None,
         status: "current".to_owned(),
         updated_at: None,
@@ -1828,6 +1823,12 @@ fn persist_sync_round_events(
         )
         .ok();
         if let Some(inbound) = inbound.as_ref() {
+            if inbound.origin_node_id != event.origin_node_id
+                || inbound.seq != event.seq
+                || inbound.event_hash != event.event_hash
+            {
+                continue;
+            }
             let verifier = crate::mesh::team::TeamMemberKeyVerifier {
                 connection: &connection,
             };
@@ -1894,7 +1895,13 @@ fn persist_sync_round_events(
                 origin_node_id: event.origin_node_id.clone(),
                 origin_workspace_id: event.origin_workspace_id.clone(),
                 producer_peer_id: Some(producer_peer_id.to_owned()),
-                seq: event.seq.max(1),
+                // Signed origin events are zero-based. Clamping both 0
+                // and 1 to the ledger's first slot loses the second event.
+                seq: if inbound.is_some() {
+                    event.seq.saturating_add(1)
+                } else {
+                    event.seq.max(1)
+                },
                 prev_event_hash,
                 event_hash: event.event_hash.clone(),
                 event_kind: "create".to_owned(),

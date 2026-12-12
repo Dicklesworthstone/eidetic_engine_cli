@@ -22,6 +22,7 @@ use crate::mesh::team::{
     set_team_oidc_provider, share_team_bodies_represented, share_team_history, share_team_project,
     team_idp_status, unshare_team_bodies,
 };
+use crate::mesh::team::{TeamJoinFirstSync, TeamJoinSyncFailure};
 use crate::models::{DomainError, ProcessExitCode};
 use crate::output;
 
@@ -2976,6 +2977,44 @@ where
     }
 }
 
+fn write_incomplete_join(
+    sync: &TeamJoinFirstSync,
+    renderer: output::Renderer,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ProcessExitCode {
+    let reason = match sync.failure {
+        Some(TeamJoinSyncFailure::Exchange) => "could not finish the exchange with the inviter",
+        Some(TeamJoinSyncFailure::Metadata) => "could not verify the inviter's metadata",
+        Some(TeamJoinSyncFailure::Storage) => "could not save the first sync",
+        Some(TeamJoinSyncFailure::MoreEvents) => "more metadata remains to import",
+        None => "first sync did not run",
+    };
+    let message = format!("Team join incomplete (phase {}), {reason}.", sync.phase);
+    let resume = "ee team join --invite-stdin --workspace . --json";
+    let repair = format!(
+        "Make sure the inviter's responder is running. In the same workspace, retry {resume} with the original invite on stdin and the same --name and --database options."
+    );
+    let mode = super::ErrorRenderMode::from(renderer);
+    if mode == super::ErrorRenderMode::Human {
+        let _ = writeln!(stderr, "error: {message}\n\nNext:\n  {repair}");
+    } else {
+        let error = json!({
+            "schema": crate::models::ERROR_SCHEMA_V2,
+            "error": {
+                "code": "team_join_incomplete", "severity": "medium",
+                "message": message, "repair": repair, "repairKind": "actionable",
+                "details": {
+                    "phase": sync.phase, "firstSync": sync,
+                    "retryable": true, "resumeCommand": resume
+                }
+            }
+        });
+        super::write_machine_error_payload(mode, &error, stdout);
+    }
+    ProcessExitCode::UnsatisfiedDegradedMode
+}
+
 fn handle_team_join<W, E>(
     cli: &Cli,
     args: &TeamJoinArgs,
@@ -3030,25 +3069,25 @@ where
         std::time::Duration::from_secs(10),
         Some(&workspace_path),
     ) {
+        Ok(report) if !report.first_sync.complete => {
+            write_incomplete_join(&report.first_sync, cli.renderer(), stdout, stderr)
+        }
         Ok(report) => {
             let human = format!(
-                "Joined {}: {}\n  team_id: {}\n  origin_node_id: {}\n  first_sync: {}\nNext:\n  ee team status --workspace . --json\n  ee mesh hello-responder run --workspace . --json\n  ee mesh sync --once --workspace . --json\n",
+                "Joined {}: {}\n  team_id: {}\n  origin_node_id: {}\n  phase: {}\n  first_sync: {} new events\nNext:\n  ee team status --workspace . --json\n  ee mesh hello-responder run --workspace . --json\n  ee mesh sync --once --workspace . --json\n",
                 report.team.display_name,
                 if report.joined { "ok" } else { "already local" },
                 report.team.team_id,
                 report.team.origin_node_id,
-                if report.first_sync.complete {
-                    format!("{} events", report.first_sync.imported_events)
-                } else {
-                    "incomplete — run ee mesh sync --once".to_owned()
-                }
+                report.first_sync.phase,
+                report.first_sync.imported_events,
             );
             write_team_report(cli, &report, &human, stdout)
         }
-        Err(error) => write_domain_error(
+        Err(_) => write_domain_error(
             &DomainError::Storage {
-                message: format!("Failed to join team: {error}"),
-                repair: Some("ee mesh hello-responder run --workspace .".to_owned()),
+                message: "Could not confirm the team grant and local membership.".to_owned(),
+                repair: Some("Check the invite and local store, then retry ee team join --invite-stdin --workspace .".to_owned()),
             },
             cli.renderer(),
             stdout,
@@ -3472,6 +3511,39 @@ mod tests {
         let connection = DbConnection::open_memory().expect("open");
         connection.migrate().expect("migrate");
         connection
+    }
+
+    #[test]
+    fn incomplete_join_is_retryable_and_never_uses_the_success_stream_for_prose() {
+        let sync = TeamJoinFirstSync {
+            failure: Some(TeamJoinSyncFailure::Exchange),
+            ..TeamJoinFirstSync::incomplete()
+        };
+        for renderer in [
+            output::Renderer::Json,
+            output::Renderer::Toon,
+            output::Renderer::Human,
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = write_incomplete_join(&sync, renderer, &mut out, &mut err);
+            assert_eq!(code, ProcessExitCode::UnsatisfiedDegradedMode);
+            let human = renderer == output::Renderer::Human;
+            assert_eq!(out.is_empty(), human);
+            assert_eq!(err.is_empty(), !human);
+            let text = String::from_utf8(if human { err } else { out }).expect("utf8");
+            assert!(text.contains("granted") && text.contains("--invite-stdin"));
+            assert!(!text.contains("Joined ") && !text.contains("--invite "));
+            if renderer == output::Renderer::Json {
+                let value: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+                assert_eq!(value["schema"], "ee.error.v2");
+                assert_eq!(value["error"]["code"], "team_join_incomplete");
+                let details = &value["error"]["details"];
+                assert_eq!(details["retryable"], true);
+                assert_eq!(details["firstSync"]["complete"], false);
+                assert_eq!(details["firstSync"]["failure"], "exchange");
+            }
+        }
     }
 
     #[test]
