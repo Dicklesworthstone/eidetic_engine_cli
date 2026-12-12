@@ -36,6 +36,7 @@ Supports three modes:
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime
 import hashlib
 import hmac
@@ -1931,6 +1932,199 @@ def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str]) 
                 raise ValueError("recovery summary disagrees with result counts or order")
 
 
+def _judgment_digest(value: Any) -> str:
+    # Compare canonical JSON, including the distinction between true and 1.
+    return _sha256_bytes(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                    allow_nan=False).encode())
+
+
+def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
+    """Rejoin the private snapshots without trusting the probe's label sets."""
+    root = pathlib.Path(report["root"])
+    supply = report["grading"]["supply"]
+
+    def read(path: pathlib.Path) -> dict:
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError("missing or indirect corpus witness")
+        return json.loads(path.read_bytes(), object_pairs_hook=_unique_json_object,
+                          parse_constant=_reject_json_constant)
+
+    def rows(name: str, table: str, count: int) -> list:
+        path = root / (name + ".json")
+        envelope = read(path)
+        snapshot = envelope["data"]["report"]
+        if (not _is_strict_int(count) or count <= 0 or envelope.get("success") is not True
+                or snapshot.get("table") != table or snapshot.get("exists") is not True
+                or snapshot.get("error") is not None or len(snapshot["rows"]) != count
+                or any(not _is_strict_int(snapshot[k]) or snapshot[k] != count
+                       for k in ("tableRowCount", "returnedRowCount"))
+                or _sha256_file(path) != supply[name + "_sha256"]):
+            raise ValueError(f"incomplete or changed {table} witness")
+        return [row["values"] for row in snapshot["rows"]]
+
+    corpus = root / "corpus"
+    manifest = read(corpus / "manifest.json")
+    judgments = read(corpus / "judgments.json")["retrieval"]
+    roster = _judgment_digest(judgments)
+    if (roster != "6f36e084194a54bab0c980f4ea67871b0c736adddf16d16c33f71efa6aade190"
+            or roster != supply["judgments_sha256"] or manifest["schema"] != CORPUS_MANIFEST_SCHEMA
+            or manifest["seed"] != report["corpus"]["seed"]
+            or manifest["workspace"] != str(root / "ws")):
+        raise ValueError("corpus roster, seed or workspace changed")
+    files = [p for p in corpus.rglob("*") if p.is_file()]
+    digest = hashlib.blake2b(digest_size=32)
+    for path in sorted(files, key=lambda p: (str(p.parent), p.name)):
+        if path.is_symlink() or not path.resolve().is_relative_to(corpus.resolve()):
+            raise ValueError("indirect fixture source")
+        digest.update(str(path.relative_to(corpus)).encode())
+        digest.update(path.read_bytes())
+    if digest.hexdigest() != report["corpus"]["digest"]:
+        raise ValueError("changed corpus or authored labels")
+
+    expected = {entry["path"]: entry["message_count"] for entry in manifest["sessions"]}
+    sessions = rows("sessions", "sessions", report["import"]["sessions"])
+    sources = {s["id"]: str(pathlib.Path(s["source_path"]).relative_to(root)) for s in sessions}
+    if (len(sources) != len(sessions) or len(set(sources.values())) != len(sessions)
+            or len(expected) != len(manifest["sessions"]) or set(sources.values()) != expected.keys()
+            or sources != report["grading"]["session_sources"]
+            or len({s["workspace_id"] for s in sessions}) != 1
+            or any(s["source_path"] != s["cass_session_id"] for s in sessions)):
+        raise ValueError("session sources do not match the authored fixture")
+    # CASS may project several transcript records into a single message.
+    # Source line bounds come from the authored records, never message counts
+    # reported by the connector.
+    spans = report["import"]["spans"]
+    if (spans != sum(expected.values()) or spans != supply["spans"]
+            or supply["exit"] != 0 or not _is_strict_int(supply["exit"])):
+        raise ValueError("evidence inventory does not cover the corpus")
+    by_id, bindings, locations = {}, {}, set()
+    for row in rows("evidence", "evidence_spans", spans):
+        sid, eid = row["session_id"], row["id"]
+        path, start, end = sources[sid], row["start_line"], row["end_line"]
+        policy = json.loads(row["metadata_json"], object_pairs_hook=_unique_json_object,
+                            parse_constant=_reject_json_constant)
+        if (row["workspace_id"] != sessions[0]["workspace_id"] or eid in by_id
+                or not re.fullmatch(r"ev_[0-7][0-9A-HJKMNP-TV-Z]{25}", eid)
+                or not _is_strict_int(start) or not _is_strict_int(end)
+                or not 1 <= start == end <= expected[path] or (path, start) in locations
+                or row["producer_kind"] != "cass_import"
+                or not re.fullmatch(r"blake3:[0-9a-f]{64}", row["content_hash"])
+                or row["canonical_excerpt_hash"] != row["content_hash"]
+                or any(not _is_strict_int(row[k]) or row[k] <= 0
+                       for k in ("canonical_provenance_revision", "security_policy_epoch"))
+                or any(row[k] not in ("admitted", "quarantined", "denied")
+                       for k in ("search_eligibility", "pack_eligibility"))):
+            raise ValueError("unverified source, coordinate or evidence binding")
+        binding = dict(producerKind=row["producer_kind"], canonicalExcerptHash=row["content_hash"],
+                       canonicalProvenanceRevision=row["canonical_provenance_revision"],
+                       securityPolicyEpoch=row["security_policy_epoch"],
+                       searchEligibility=row["search_eligibility"], packEligibility=row["pack_eligibility"])
+        if (policy["schema"] != "ee.evidence.security_metadata.v1"
+                or _judgment_digest(binding) != _judgment_digest({k: policy[k] for k in binding})):
+            raise ValueError("evidence policy disagrees with stored decision")
+        bindings[eid] = dict(binding, sessionId=sid, startLine=start, endLine=end, contentHash=row["content_hash"])
+        locations.add((path, start))
+        by_id[eid] = [path, start, end]
+    if _judgment_digest(bindings) != supply["inventory_sha256"]:
+        raise ValueError("evidence inventory digest mismatch")
+    for stage in ("search", "pack"):
+        population = collections.Counter(row[stage + "Eligibility"] for row in bindings.values())
+        if _judgment_digest(population) != _judgment_digest(supply["admission"][stage]):
+            raise ValueError("incorrect eligibility totals")
+    return manifest, judgments, by_id, bindings
+
+
+def verify_concept_coverage(report: dict[str, Any]) -> dict:
+    """Derive admission and observed coverage independently of the probe."""
+    manifest, judgments, by_id, bindings = _corpus_witnesses(report)
+    totals = _grade_evidence(report["per_query"], manifest["label_instances"], judgments, by_id, bindings)
+    if _judgment_digest(totals) != _judgment_digest(report["metrics"]["eligible_concepts"]):
+        raise ValueError("aggregate concept counts disagree with retained evidence")
+    return totals
+
+
+def _grade_evidence(queries: list, instances: dict, judgments: list, by_id: dict, bindings: dict) -> dict:
+    by_line = collections.defaultdict(set)
+    for label, occurrences in instances.items():
+        for instance in occurrences:
+            by_line[(instance["path"], instance["line"])].add(label)
+    allowed = {"search": {}, "pack": {}}
+    for eid, (path, start, end) in by_id.items():
+        for stage in allowed:
+            if bindings[eid][stage + "Eligibility"] == "admitted":
+                allowed[stage][eid] = set().union(*(by_line[path, line] for line in range(start, end + 1)))
+    actual = {q["id"]: q for q in queries}
+    if len(actual) != len(queries) or set(actual) != {q["id"] for q in judgments}:
+        raise ValueError("incorrect concept query roster")
+    totals = {}
+    for stage in ("search", "pack", "citation"):
+        admitted = allowed["search" if stage == "search" else "pack"]
+        available = set().union(*admitted.values())
+        counts = dict(eligible=0, excluded=0, missing=0, covered=0, repeat_slots=0, no_supply=0,
+                      single=dict(tasks=0, complete=0), multi=dict(tasks=0, complete=0))
+        for query in judgments:
+            q = actual[query["id"]]
+            required = set(query["relevant"])
+            if (q["query"] != query["query"] or q["split"] != query["split"]
+                    or q["relevant_labels"] != sorted(required)
+                    or q["distractor_labels"] != sorted(set(query["distractors"]) | {
+                        "distract_lunch", "distract_espresso"})):
+                raise ValueError("query or judgments changed")
+            if stage == "search":
+                ids, locs, labels = q["search_top_ids"], q["search_top_locators"], q["search_top_labels"]
+                if len(ids) > 5:
+                    raise ValueError("search coverage exceeds five ranks")
+            elif stage == "pack":
+                ids = q["pack_evidence_ids"]
+                locs = [i["locator"] for i in q["pack_items"]]
+                labels = [i["labels"] for i in q["pack_items"]]
+            else:
+                ids, locs, labels = q["citation_ids"], q["citation_locators"], None
+                if type(q["concepts"]["abstained"]) is not bool:
+                    raise ValueError("missing abstention decision")
+            if (not isinstance(ids, list) or len(ids) != len(locs)
+                    or (labels is not None and (len(ids) != len(labels) or len(set(ids)) != len(ids)))):
+                raise ValueError("duplicate or incomplete concept evidence")
+            reached, repeats = set(), 0
+            for rank, eid in enumerate(ids):
+                if (eid not in admitted or _judgment_digest(locs[rank]) != _judgment_digest(by_id[eid])
+                        or (labels is not None and labels[rank] != sorted(admitted[eid]))):
+                    raise ValueError("unsupported label, evidence locator or admission")
+                if stage == "citation" and q["concepts"]["abstained"]:
+                    continue
+                hits = required.intersection(admitted[eid])
+                repeats += int(bool(hits) and not hits.difference(reached))
+                reached |= hits
+            eligible = required & available
+            observed = dict(covered=sorted(reached), missing=sorted(eligible - reached),
+                            excluded=sorted(required - available), eligible=sorted(eligible),
+                            complete=not (eligible - reached) if eligible else None, repeat_slots=repeats)
+            if _judgment_digest(observed) != _judgment_digest(q["concepts"][stage]):
+                raise ValueError("per-task concept judgment disagrees with evidence")
+            for key in ("covered", "missing", "eligible", "excluded"):
+                counts[key] += len(observed[key])
+            counts["repeat_slots"] += repeats
+            if eligible:
+                group = counts["single" if len(eligible) == 1 else "multi"]
+                group["tasks"] += 1
+                group["complete"] += int(not (eligible - reached))
+            else:
+                counts["no_supply"] += 1
+        totals[stage] = counts
+    return totals
+
+
+def _verify_concept_floors(totals: dict, checks: list) -> None:
+    for stage in ("search", "pack"):
+        name = f"real_corpus_{stage}_concept_completeness"
+        counts = totals[stage]
+        single, multi = counts["single"], counts["multi"]
+        observed = [row["observed"] for row in checks if row["check"] == name]
+        if (not single["tasks"] or 2 * single["complete"] < single["tasks"]
+                or not multi["complete"] or _judgment_digest(observed) != _judgment_digest([counts])):
+            raise ValueError(f"insufficient or inconsistent {stage} concept coverage")
+
+
 def verify_corpus_receipt(
     report: dict[str, Any], capsule: dict[str, Any], policy: dict[str, Any], repo_root: pathlib.Path,
 ) -> None:
@@ -1967,6 +2161,13 @@ def verify_corpus_receipt(
     missing = set(required) - ids
     if missing:
         raise ValueError(f"missing enforced corpus outcomes: {sorted(missing)}")
+    if "eligible_concepts" in report["metrics"] or any(
+            name.endswith("_concept_completeness") for name in ids):
+        if (report["candidate_identity"].get("binary_sha256") != binary_sha
+                or report["grading"].get("probe_sha256") != _sha256_bytes(_committed_blob(
+                    repo_root, source["gitCommit"], "scripts/real_shape_corpus/probe.py"))):
+            raise ValueError("candidate executable or probe differs from the measured run")
+        _verify_concept_floors(verify_concept_coverage(report), checks)
     if (
         not _is_strict_int(enforced.get("failed_count")) or enforced["failed_count"] != 0
         or enforced.get("failures") != []
@@ -2380,6 +2581,67 @@ def self_test() -> int:
         log_path.write_text(ZERO_LOG, encoding="utf-8")
         check("native verification rejects zero-result log", bool(verify_retained_test_counts(populated, cand_repo)))
         log_path.write_text(GREEN_LOG, encoding="utf-8")
+
+        # Explicit answers for three questions, independent of the probe and
+        # its generated label sets. The adjacent third line is withheld.
+        coordinates = {"both": ["a", 1, 2], "denied": ["a", 3, 3],
+                       **{str(n): ["b", n, n] for n in range(1, 6)}}
+        instances = {"diagnosis": [dict(path="a", line=1)], "withheld": [dict(path="a", line=3)],
+                     "lesson": [dict(path="a", line=2)] + [dict(path="b", line=n) for n in range(1, 6)]}
+        bindings = {k: dict(searchEligibility="admitted", packEligibility="admitted") for k in coordinates}
+        bindings["denied"] = dict(searchEligibility="denied", packEligibility="denied")
+        questions, answers = [], []
+        for qid, required, found, excluded in (
+            ("a", ["diagnosis", "lesson"], ["diagnosis", "lesson"], []),
+            ("b", ["lesson"], ["lesson"], []),
+            ("c", ["withheld"], [], ["withheld"]),
+        ):
+            identity = dict(query=qid, id=qid, split="evaluation")
+            questions.append(dict(identity, relevant=required, distractors=[]))
+            verdict = dict(eligible=found, covered=found, missing=[], excluded=excluded,
+                           repeat_slots=0, complete=True if found else None)
+            labels = ["diagnosis", "lesson"]
+            answers.append(dict(identity, relevant_labels=required,
+                                distractor_labels=["distract_espresso", "distract_lunch"],
+                                search_top_ids=["both"], search_top_labels=[labels],
+                                search_top_locators=[coordinates["both"]], pack_evidence_ids=["both"],
+                                pack_items=[dict(locator=coordinates["both"], labels=labels)],
+                                citation_ids=["both"], citation_locators=[coordinates["both"]],
+                                concepts=dict(search=verdict, pack=verdict, citation=verdict, abstained=False)))
+        totals = _grade_evidence(answers, instances, questions, coordinates, bindings)
+        expected = dict(eligible=3, covered=3, missing=0, excluded=1, repeat_slots=0, no_supply=1,
+                        multi=dict(tasks=1, complete=1), single=dict(tasks=1, complete=1))
+        check("independent zero, one and two-concept controls", totals == dict(
+            search=expected, pack=expected, citation=expected))
+        checks = [dict(check=f"real_corpus_{stage}_concept_completeness", observed=expected)
+                  for stage in ("search", "pack")]
+        _verify_concept_floors(totals, checks)
+        crowded = copy.deepcopy(answers)
+        ids = [str(n) for n in range(1, 6)]
+        crowded[0].update(search_top_ids=ids, search_top_labels=[["lesson"]] * 5,
+                          search_top_locators=[coordinates[k] for k in ids])
+        crowded[0]["concepts"]["search"] = dict(eligible=["diagnosis", "lesson"], excluded=[],
+                                                missing=["diagnosis"], covered=["lesson"],
+                                                complete=False, repeat_slots=4)
+        totals = _grade_evidence(crowded, instances, questions, coordinates, bindings)
+        try:
+            _verify_concept_floors(totals, [dict(row, observed=totals[stage])
+                                           for stage, row in zip(("search", "pack"), checks)])
+        except ValueError as exc:
+            check("independent duplicate-only control fails", "search concept coverage" in str(exc))
+        else:
+            check("independent duplicate-only control fails", False)
+        for label, ids, locs in (("shifted", ["both"], [["a", 2, 3]]),
+                                 ("denied", ["denied"], [["a", 3, 3]]),
+                                 ("absent", ["other"], [["a", 1, 2]])):
+            changed = copy.deepcopy(answers)
+            changed[0].update(search_top_ids=ids, search_top_locators=locs)
+            try:
+                _grade_evidence(changed, instances, questions, coordinates, bindings)
+            except ValueError as exc:
+                check(f"independent {label} evidence rejected", "unsupported label" in str(exc))
+            else:
+                check(f"independent {label} evidence rejected", False)
 
         static = {
             "schema": "ee.static_qualification.v1", "commit": sha_a, "passed": 2,

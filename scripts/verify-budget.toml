@@ -1812,6 +1812,8 @@ corpus_checks = [
     "real_corpus_admission_far",
     "real_corpus_top5_no_distractors",
     "real_corpus_scenario_hit_at_5",
+    "real_corpus_search_concept_completeness",
+    "real_corpus_pack_concept_completeness",
     "real_corpus_pack_relevance_survival",
     "real_corpus_learn_quality",
     "real_corpus_latency",

@@ -33,13 +33,16 @@ Keep all work private until the owner approves the exact candidate.
 
    Keep the static log as the `static` stage. On the verification worker,
    run the private candidate with an independently pinned CASS executable.
-   Keep the generated `summary.json` as the `real-corpus` stage.
+   Keep the generated `summary.json` as the `real-corpus` stage. Retain its
+   private run root through verification so the verifier can check the session
+   and evidence snapshots against the generated judgments. Keep that directory
+   out of published assets.
 
    ```bash
    ./scripts/verify.sh --static-only > "$static_log" 2>&1
    python3 scripts/real_shape_corpus/probe.py --ee "$candidate_binary" \
      --real-cass "$cass_binary" --cass-sha256 "$cass_sha256" \
-     --target-records 4009 --enforce --enforce-latency --qualify-retention \
+     --target-records 4009 --keep --enforce --enforce-latency --qualify-retention \
      --out "$corpus_output"
    ```
 

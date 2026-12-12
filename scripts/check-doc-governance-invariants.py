@@ -337,9 +337,10 @@ def check_repo(
         add_violation("publish_order", "PUBLISH_CHECKLIST.md",
                       "Require private DSR verification and exact written approval before any publication step")
     if (len(probes) != 1 or not has_arguments(probes[0], "--ee", "--real-cass", "--cass-sha256")
-            or any(flag not in probes[0] for flag in ("--enforce", "--enforce-latency", "--qualify-retention"))):
+            or any(probes[0].count(flag) != 1
+                   for flag in ("--keep", "--enforce", "--enforce-latency", "--qualify-retention"))):
         add_violation("publish_corpus_command", "PUBLISH_CHECKLIST.md",
-                      "The candidate probe needs the real connector, its independent digest, latency and retention")
+                      "Include the real connector, independent digest, --keep, latency and retention")
     if re.search(r"(?:do not carry .*SLSA attestations|require-provenance.{0,8}remains unsatisfied)",
                  " ".join(checklist.split()), re.I):
         add_violation("publish_provenance", "PUBLISH_CHECKLIST.md",
@@ -600,7 +601,7 @@ def build_synthetic_clean_tree(root: pathlib.Path) -> None:
         "# Publish Checklist\n\n"
         "```bash\n"
         "python3 scripts/real_shape_corpus/probe.py --ee $candidate_binary --real-cass $cass_binary "
-        "--cass-sha256 $cass_sha256 --enforce --enforce-latency --qualify-retention\n"
+        "--cass-sha256 $cass_sha256 --keep --enforce --enforce-latency --qualify-retention\n"
         "python3 scripts/lib/emit_proof_capsule.py --verify-capsule $capsule "
         "--dsr-manifest $dsr_manifest --staging-dir $stage_dir\n```\n"
         "## Obtain written authorization\nbd-reality-core-convergence-1azkt.20\n"
@@ -740,6 +741,7 @@ def run_self_test() -> int:
     assert_arm("no_staging", lambda r: change_checklist(r, "--staging-dir", ""), "publish_order")
     assert_arm("echoed_staging", lambda r: change_checklist(r, "python3 scripts/lib/", "echo python3 scripts/lib/"), "publish_order")
     assert_arm("missing_real_connector", lambda r: change_checklist(r, "--real-cass", ""), "publish_corpus_command")
+    assert_arm("missing_inventory", lambda r: change_checklist(r, "--keep", ""), "publish_corpus_command")
     assert_arm("commented_connector", lambda r: change_checklist(r, "--real-cass", "# --real-cass"), "publish_corpus_command")
     assert_arm("echoed_connector", lambda r: change_checklist(r, "--real-cass", "&& echo --real-cass"), "publish_corpus_command")
     assert_arm("echoed_staging_flag", lambda r: change_checklist(r, " --staging-dir", ";echo --staging-dir"), "publish_order")

@@ -59,6 +59,7 @@ import concurrent.futures
 import datetime
 import glob
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -1625,7 +1626,7 @@ def main():
             raise Harness("corpus shape precheck failed: " + "; ".join(problems[:5]))
         with open(os.path.join(corpus, "judgments.json"), encoding="utf-8") as stream:
             judgments = json.load(stream)
-        if args.real_cass and recovery_digest(judgments["retrieval"]) != RETRIEVAL_DIGEST:
+        if args.real_cass and not hmac.compare_digest(recovery_digest(judgments["retrieval"]), RETRIEVAL_DIGEST):
             raise Harness("unreviewed retrieval judgments", SUPPLY_UNKNOWN)
         locators = manifest["labels"]
         originals = label_index({label: [where] for label, where in locators.items()})
@@ -1680,9 +1681,9 @@ def main():
             except OSError:
                 raise Harness("cannot identify the candidate executable", SUPPLY_UNKNOWN) from None
         v_code, v_payload, _, _ = run_ee(ee, ["version", "--json"], env, workspace)
-        if v_code == 0 and isinstance(v_payload, dict):
-            v_data = v_payload.get("data") or {}
-            build = v_data.get("build") or {}
+        if v_code == 0 and isinstance(v_payload, dict) and isinstance(v_payload.get("data"), dict):
+            v_data = v_payload["data"]
+            build = v_data["build"] if isinstance(v_data.get("build"), dict) else {}
             summary["candidate_identity"] = {
                 "version": v_data.get("version"),
                 "targetTriple": build.get("targetTriple"),
@@ -1691,7 +1692,7 @@ def main():
             }
         if args.real_cass:
             if (v_code or not isinstance(v_payload, dict) or v_payload.get("success") is not True
-                    or not isinstance(summary["candidate_identity"].get("source"), dict)):
+                    or not isinstance(summary.get("candidate_identity", {}).get("source"), dict)):
                 raise Harness("missing candidate version", SUPPLY_UNKNOWN)
             summary["candidate_identity"]["binary_sha256"] = binary_hash
             summary["grading"]["probe_sha256"] = file_sha256(__file__)
@@ -1759,8 +1760,13 @@ def main():
                 # Only the isolated run keeps the inspection rows. Excerpts and
                 # source paths do not belong in aggregate evidence or events.
                 if args.keep:
-                    with open(os.path.join(root, "evidence.json"), "x", encoding="utf-8") as stream:
-                        json.dump(evidence, stream)
+                    witnesses = {"sessions": inspected["sessions"], "evidence": evidence}
+                    for name, witness in witnesses.items():
+                        path = os.path.join(root, name + ".json")
+                        with open(path, "x", encoding="utf-8") as stream:
+                            json.dump(witness, stream, allow_nan=False)
+                        summary["grading"]["supply"][name + "_sha256"] = file_sha256(path)
+                    del witnesses, witness
                 del evidence
 
         def check_model(phase):
@@ -2141,7 +2147,7 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     with open(os.path.join(corpus, "judgments.json"), encoding="utf-8") as stream:
         judgments = json.load(stream)
     arm("reviewed retrieval roster and grades",
-        recovery_digest(judgments["retrieval"]) == RETRIEVAL_DIGEST)
+        hmac.compare_digest(recovery_digest(judgments["retrieval"]), RETRIEVAL_DIGEST))
     query = judgments["retrieval"][0]
     relevant = set(query["relevant"])
     label = sorted(relevant)[0]
