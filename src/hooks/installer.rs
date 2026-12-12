@@ -2074,19 +2074,7 @@ fn read_harness_settings_for_audit(
         Ok(value)
             if value.is_object()
                 && value.get("hooks").is_none_or(|hooks| {
-                    hooks.is_object()
-                        && snippets
-                            .iter()
-                            .filter(|snippet| snippet.installable)
-                            .flat_map(|snippet| {
-                                std::iter::once(snippet.event.as_str())
-                                    .chain(legacy_journal_event(snippet))
-                            })
-                            .all(|event| {
-                                hooks
-                                    .get(event)
-                                    .is_none_or(harness_hook_event_has_auditable_shape)
-                            })
+                    hooks.is_object() && malformed_harness_event(hooks, snippets).is_none()
                 }) =>
         {
             Ok(Some(value))
@@ -2119,6 +2107,25 @@ fn read_harness_settings_for_audit(
             Err(())
         }
     }
+}
+
+// Status and install inspect exactly the events the merge can edit.
+// Check every group before removing anything, including managed singletons.
+fn malformed_harness_event<'a>(
+    hooks: &serde_json::Value,
+    snippets: &'a [HarnessHookSnippet],
+) -> Option<&'a str> {
+    snippets
+        .iter()
+        .filter(|snippet| snippet.installable)
+        .flat_map(|snippet| {
+            std::iter::once(snippet.event.as_str()).chain(legacy_journal_event(snippet))
+        })
+        .find(|event| {
+            hooks
+                .get(*event)
+                .is_some_and(|entries| !harness_hook_event_has_auditable_shape(entries))
+        })
 }
 
 // Count only a structurally inspectable event. Unknown custom hook types may
@@ -3801,6 +3808,17 @@ fn merge_harness_hooks(
             repair: Some("Move non-hook settings out of the `hooks` key and retry.".to_owned()),
         });
     }
+    if let Some(event) = malformed_harness_event(hooks_value, snippets) {
+        return Err(DomainError::Configuration {
+            message: format!(
+                "Harness hook event `{event}` must be an array of hook groups with valid hooks."
+            ),
+            repair: Some(
+                "Check that each group has a hooks array and each command hook has a string command, then retry."
+                    .to_owned(),
+            ),
+        });
+    }
     let hooks = hooks_value
         .as_object_mut()
         .expect("checked hooks object above");
@@ -3809,14 +3827,6 @@ fn merge_harness_hooks(
         if let Some(event) = legacy_journal_event(snippet)
             && let Some(previous) = hooks.get_mut(event)
         {
-            if !harness_hook_event_has_auditable_shape(previous) {
-                return Err(DomainError::Configuration {
-                    message: format!(
-                        "Harness hook event `{event}` must be an array of hook groups with valid hooks."
-                    ),
-                    repair: Some("Fix the harness hooks JSON shape and retry.".to_owned()),
-                });
-            }
             retain_user_hook_groups(
                 previous.as_array_mut().expect("checked legacy hook array"),
                 snippet,
@@ -3826,15 +3836,9 @@ fn merge_harness_hooks(
         let event_entries = hooks
             .entry(snippet.event.clone())
             .or_insert_with(|| serde_json::json!([]));
-        if !event_entries.is_array() {
-            return Err(DomainError::Configuration {
-                message: format!("Harness hook event `{}` must be an array.", snippet.event),
-                repair: Some("Fix the harness hooks JSON shape and retry.".to_owned()),
-            });
-        }
         let array = event_entries
             .as_array_mut()
-            .expect("checked hook event array above");
+            .expect("validated or created hook event array");
         retain_user_hook_groups(array, snippet);
         array.push(entry);
     }
@@ -7147,6 +7151,68 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
         );
         assert!(post_bash_failure_python().contains("if not isinstance(tool_input, dict):"));
         assert!(post_bash_failure_python().contains("if not isinstance(response, dict):"));
+    }
+
+    #[test]
+    fn harness_install_checks_all_groups_before_changing_settings_or_backups() -> TestResult {
+        for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+            let snippets = harness_hook_snippets(target, &fixed_ee_binary());
+            let events = snippets
+                .iter()
+                .filter(|snippet| snippet.installable)
+                .map(|snippet| snippet.event.as_str())
+                .chain((target == HarnessHookTarget::ClaudeCode).then_some("PostToolUse"));
+            for event in events {
+                let temp = TempDir::new().map_err(|error| error.to_string())?;
+                let settings = temp.path().join("settings.json");
+                let backup = harness_backup_path(&settings);
+                let receipt = harness_sibling_path(&backup, ".receipt.json");
+                let install =
+                    || install_harness_settings_document(target, &settings, &backup, &snippets);
+                let read = |path: &Path| fs::read(path).map_err(|error| error.to_string());
+                for bad in [
+                    serde_json::json!([{"hooks": null}]),
+                    serde_json::json!([{"eeManaged": HARNESS_HOOK_MARKER,
+                        "hooks": [{"type": "command", "command": 42}]}]),
+                ] {
+                    let original = serde_json::json!({"hooks": {(event): bad}});
+                    let mut attempted = original.clone();
+                    let error = merge_harness_hooks(target, &mut attempted, &snippets)
+                        .expect_err("invalid active or legacy group");
+                    assert_eq!(error.code(), "configuration");
+                    assert!(error.message().contains(event));
+                    assert_eq!(attempted, original);
+
+                    let bytes = original.to_string();
+                    fs::write(&settings, &bytes).map_err(|error| error.to_string())?;
+                    assert!(install().is_err());
+                    assert_eq!(read(&settings)?, bytes.as_bytes());
+                    assert!(!backup.exists() && !receipt.exists());
+                }
+                // Unrelated custom events and non-command hook types survive.
+                let custom = serde_json::json!({"hooks": {
+                    "UnrelatedEvent": {"custom": true},
+                    (event): [{"hooks": [{"type": "custom", "value": 7}]}]
+                }});
+                fs::write(&settings, custom.to_string()).map_err(|error| error.to_string())?;
+                assert!(install().map_err(|error| error.message())?);
+                let installed: serde_json::Value =
+                    serde_json::from_slice(&read(&settings)?).map_err(|error| error.to_string())?;
+                assert_eq!(installed["hooks"][event][0], custom["hooks"][event][0]);
+                assert_eq!(
+                    installed["hooks"]["UnrelatedEvent"],
+                    custom["hooks"]["UnrelatedEvent"]
+                );
+                assert!(!install().map_err(|error| error.message())?);
+                let recovery = (read(&backup)?, read(&receipt)?);
+                let invalid = serde_json::json!({"hooks": {(event): [false]}}).to_string();
+                fs::write(&settings, &invalid).map_err(|error| error.to_string())?;
+                assert!(install().is_err());
+                assert_eq!(read(&settings)?, invalid.as_bytes());
+                assert_eq!((read(&backup)?, read(&receipt)?), recovery);
+            }
+        }
+        Ok(())
     }
 
     #[test]
