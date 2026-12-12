@@ -1835,6 +1835,42 @@ struct StubCassPaths {
 }
 
 #[cfg(unix)]
+impl StubCassPaths {
+    fn environment(
+        &self,
+        home: &Path,
+        codex_home: &Path,
+        data: &Path,
+    ) -> Result<Vec<(&'static str, OsString)>, String> {
+        Ok(vec![
+            ("HOME", home.as_os_str().to_owned()),
+            ("CODEX_HOME", codex_home.as_os_str().to_owned()),
+            ("CASS_DATA_DIR", data.as_os_str().to_owned()),
+            ("CASS_IGNORE_SOURCES_CONFIG", OsString::from("1")),
+            ("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", OsString::from("1")),
+            ("CASS_INDEX_NO_PROGRESS_EVENTS", OsString::from("1")),
+            // Exercise the offline lexical/hash fallback without a model download.
+            ("EE_EMBED_DOWNLOAD", OsString::from("off")),
+            ("NO_COLOR", OsString::from("1")),
+            ("EE_CASS_BINARY", self.binary.as_os_str().to_owned()),
+            (
+                "CASS_STUB_SESSIONS_JSON",
+                self.sessions_json.as_os_str().to_owned(),
+            ),
+            (
+                "CASS_STUB_VIEW_JSONL",
+                self.view_jsonl.as_os_str().to_owned(),
+            ),
+            (
+                "CASS_STUB_INVOCATION_LOG",
+                self.invocation_log.as_os_str().to_owned(),
+            ),
+            ("PATH", path_with_binary_parent(&self.binary)?),
+        ])
+    }
+}
+
+#[cfg(unix)]
 fn write_stub_cass_binary(
     binary_dir: &Path,
     payload_dir: &Path,
@@ -2806,40 +2842,12 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &session_path,
         &workspace,
     )?;
-    let cass_binary = stub_cass.binary.clone();
-    let cass_path = path_with_binary_parent(&cass_binary)?;
     let workspace_arg = workspace.display().to_string();
     let database_path = workspace.join(".ee").join("ee.db");
     let database_arg = database_path.display().to_string();
     let cass_data_arg = cass_data_dir.display().to_string();
     let session_arg = session_path.display().to_string();
-    let envs = vec![
-        ("HOME", home.as_os_str().to_owned()),
-        ("CODEX_HOME", codex_home.as_os_str().to_owned()),
-        ("CASS_DATA_DIR", cass_data_dir.as_os_str().to_owned()),
-        ("CASS_IGNORE_SOURCES_CONFIG", OsString::from("1")),
-        ("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", OsString::from("1")),
-        ("CASS_INDEX_NO_PROGRESS_EVENTS", OsString::from("1")),
-        // This fixture proves the offline lexical/hash-fallback lifecycle. It
-        // must never depend on a worker's model cache or initiate a 506 MB
-        // first-use model download while publishing the imported documents.
-        ("EE_EMBED_DOWNLOAD", OsString::from("off")),
-        ("NO_COLOR", OsString::from("1")),
-        ("EE_CASS_BINARY", cass_binary.as_os_str().to_owned()),
-        (
-            "CASS_STUB_SESSIONS_JSON",
-            stub_cass.sessions_json.as_os_str().to_owned(),
-        ),
-        (
-            "CASS_STUB_VIEW_JSONL",
-            stub_cass.view_jsonl.as_os_str().to_owned(),
-        ),
-        (
-            "CASS_STUB_INVOCATION_LOG",
-            stub_cass.invocation_log.as_os_str().to_owned(),
-        ),
-        ("PATH", cass_path),
-    ];
+    let envs = stub_cass.environment(&home, &codex_home, &cass_data_dir)?;
 
     let cass_index = run_cass_json(
         &[
@@ -4140,6 +4148,51 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         },
         &envs,
     )?;
+    // A session from the first workspace must be refused before publication.
+    let import_args = vec![
+        "--workspace".to_owned(),
+        failure_workspace_arg.clone(),
+        "--json".to_owned(),
+        "import".to_owned(),
+        "cass".to_owned(),
+        "--database".to_owned(),
+        failure_database_arg,
+        "--limit".to_owned(),
+        "5".to_owned(),
+    ];
+    let (_, foreign) = run_step_with_env(
+        scenario_id,
+        &events_path,
+        &artifact_dir,
+        &failure_workspace,
+        StepSpec {
+            name: "08b_reject_unrelated_cass_session",
+            args: import_args.clone(),
+            expected_exit_code: ee::models::ProcessExitCode::Import as i32,
+            expected_schema: "ee.error.v2",
+            expect_clean_stderr: true,
+        },
+        &envs,
+    )?;
+    ensure(
+        foreign["error"]["code"] == "import"
+            && foreign["error"]["message"].as_str().is_some_and(|message| {
+                message.contains("outside the requested workspace ancestry")
+            }),
+        "sibling workspace must not import the original session",
+    )?;
+
+    // Give the retry its own session metadata and transcript so the failing
+    // index is the only obstacle to publishing the newly committed rows.
+    let retry_home = log_dir.join("retry-codex-home");
+    let retry_session = write_codex_cass_fixture_session(&retry_home, &failure_workspace)?;
+    let retry_cass = write_stub_cass_binary(
+        &cass_stub_dir.path().join("retry"),
+        &log_dir.join("retry-cass-payloads"),
+        &retry_session,
+        &failure_workspace,
+    )?;
+    let envs = retry_cass.environment(&home, &retry_home, &cass_data_dir)?;
     let blocked_index_path = failure_workspace.join(".ee").join("index");
     let preserved_initial_index = failure_workspace.join(".ee").join("index-before-failure");
     fs::rename(&blocked_index_path, &preserved_initial_index).map_err(|error| {
@@ -4163,17 +4216,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &failure_workspace,
         StepSpec {
             name: "09_import_commits_when_index_publish_fails",
-            args: vec![
-                "--workspace".to_owned(),
-                failure_workspace_arg.clone(),
-                "--json".to_owned(),
-                "import".to_owned(),
-                "cass".to_owned(),
-                "--database".to_owned(),
-                failure_database_arg.clone(),
-                "--limit".to_owned(),
-                "5".to_owned(),
-            ],
+            args: import_args.clone(),
             expected_exit_code: 0,
             expected_schema: "ee.response.v2",
             expect_clean_stderr: true,
@@ -4306,17 +4349,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &failure_workspace,
         StepSpec {
             name: "10_reimport_retries_failed_index_publication",
-            args: vec![
-                "--workspace".to_owned(),
-                failure_workspace_arg.clone(),
-                "--json".to_owned(),
-                "import".to_owned(),
-                "cass".to_owned(),
-                "--database".to_owned(),
-                failure_database_arg.clone(),
-                "--limit".to_owned(),
-                "5".to_owned(),
-            ],
+            args: import_args,
             expected_exit_code: 0,
             expected_schema: "ee.response.v2",
             expect_clean_stderr: true,
