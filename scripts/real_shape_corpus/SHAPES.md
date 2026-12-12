@@ -26,7 +26,7 @@ is what measurements run against.
 
 Measure an `ee` binary against it (report mode, see `probe.py --help`):
 
-    python3 scripts/real_shape_corpus/probe.py --ee target/debug/ee [--target-records 5000]
+    python3 scripts/real_shape_corpus/probe.py --ee /path/to/ee --target-records 5000
 
 By default the probe serves the corpus through `scripts/real_shape_corpus/cass_fixture.py`,
 a `cass` emulator for the `sessions`/`view`/`index`/`health` robot commands. Its
@@ -40,7 +40,7 @@ executable extracted from the published `cass-linux-amd64.tar.gz`:
     python3 scripts/real_shape_corpus/probe.py --ee /path/to/ee \
         --real-cass /path/to/cass \
         --cass-sha256 97ad59c2abb5442a0bccf883d43695c1424f455c5c882b7b72bb3231cc3c2e98 \
-        --target-records 4000 --enforce --out /tmp/ee-corpus-report
+        --target-records 4000 --enforce --keep
 
 The probe indexes a copy of the generated Claude and Codex transcripts in
 a private home and checks that CASS discovers each expected source. EE
@@ -109,6 +109,37 @@ invalid or missing locators, missing variant concepts, and inconsistent
 labeled/unlabeled counts. It also checks query references and rejects concepts
 listed as both relevant and distractors. Session and instance ordering do not
 change identity.
+
+## Which concepts could the agent have retrieved?
+
+On real CASS runs the probe reads every `evidence_spans` row with `ee db inspect`
+before querying. Each authored record must map to one stored span in the
+expected workspace and session. The probe checks the inclusive line, stored
+hash, provenance revision and policy epoch against the span's security
+metadata. Incomplete supply raises `real_corpus_insufficient_evidence` and exits 2.
+`--keep` retains the private inspection in `evidence.json` under the reported run
+root. Keep that file and the original synthetic transcripts out of public logs.
+
+For each task, `per_query[].concepts` lists the eligible, excluded, covered
+and missing concepts for the first five search hits, the selected pack and
+the answer citations. Search uses search admission. Packs and citations use
+pack admission. An abstention earns no citation credit. A repeated hit
+consumes a slot without covering another concept. Tasks without eligible
+evidence have a null completeness verdict and their own count.
+
+`metrics.eligible_concepts` separates tasks with zero, one and multiple
+eligible concepts. Real connector enforcement requires complete answers for
+at least half the single-concept tasks and at least one multi-concept task
+in each of search and pack. Missing either control group prevents a verdict.
+Citation counts remain diagnostic. Use report mode to inspect a failing
+measurement or `--enforce` to exit 1 on a missed threshold.
+
+The reviewed roster has 40 questions and 70 required query–concept pairs.
+The probe pins the digest of the original grades, distractors and query splits.
+The additional `incident_split` groups the timeout, storage, migration, Python
+fixture and borrow-error incidents with all their copies and corrections for
+replication. These incidents have prior measurements. A claim of improved
+ranking needs a separate, unseen sample.
 
 ## Record shapes (mirrors Claude Code 2.0.x, Codex CLI 0.46)
 

@@ -431,6 +431,14 @@ def install_cass_fixture(root):
     return target
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def provision_real_cass(binary, expected_digest, corpus, root, workspace, env, manifest):
     """Index a private copy and read the session inventory from that same CASS."""
     binary = os.path.abspath(binary)
@@ -443,11 +451,8 @@ def provision_real_cass(binary, expected_digest, corpus, root, workspace, env, m
     env["CASS_DATA_DIR"] = os.path.join(root, "cass-data")
     env["CASS_IGNORE_SOURCES_CONFIG"] = "1"
     try:
-        digest = hashlib.sha256()
-        with open(binary, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != expected_digest:
+        digest = file_sha256(binary)
+        if digest != expected_digest:
             raise Harness("real CASS executable does not match --cass-sha256", code=CASS_UNAVAILABLE)
         index = subprocess.run(
             [os.path.join(HERE, "index_with_real_cass.sh"), "--cass", binary,
@@ -473,7 +478,7 @@ def provision_real_cass(binary, expected_digest, corpus, root, workspace, env, m
             raise Harness(f"real CASS session listing failed ({listing.returncode}): "
                           f"{listing.stderr[-1500:]}", code=CASS_UNAVAILABLE)
         counts = indexed_session_counts(json.loads(listing.stdout), root, manifest)
-        receipt["binary_sha256"] = digest.hexdigest()
+        receipt["binary_sha256"] = digest
         return receipt, counts
     except (OSError, subprocess.TimeoutExpired, ValueError) as error:
         raise Harness(f"real CASS provisioning failed: {error}", code=CASS_UNAVAILABLE) from error
@@ -607,11 +612,12 @@ def locate(node, path_by_session, record_counts):
     """
     if not isinstance(node, dict):
         identity_error("retrieval item is not an object")
-    metadata = node.get("metadata") or {}
+    metadata = node.get("metadata", {})
     if not isinstance(metadata, dict):
         identity_error("retrieval metadata is not an object")
     evidence = (node.get("entityKind") == "evidence_span"
                 or metadata.get("entity_kind") == "evidence_span"
+                or metadata.get("kind") == "evidence_span"
                 or str(node.get("docId", "")).startswith("ev_")
                 or node.get("evidenceSpanId") is not None
                 or node.get("evidenceId") is not None)
@@ -636,7 +642,7 @@ def locate(node, path_by_session, record_counts):
                         identity_error("invalid typed evidence line number")
                 witnesses[kind].add(value)
     uris = [node.get("provenanceUri"), metadata.get("provenance_uri")]
-    provenance = node.get("provenance") or []
+    provenance = node.get("provenance", [])
     if not isinstance(provenance, list) or any(not isinstance(p, dict) for p in provenance):
         identity_error("invalid evidence provenance list")
     uris.extend(p.get("uri") for p in provenance)
@@ -689,6 +695,111 @@ def labels_hit(loc, indexed):
     return labels
 
 
+RETRIEVAL_DIGEST = "6f36e084194a54bab0c980f4ea67871b0c736adddf16d16c33f71efa6aade190"
+REPLICATION_INCIDENTS = frozenset({
+    "flaky-timeout-test", "storage-decision", "migration-not-null",
+    "codex-pytest-fixture", "rustc-borrow-error",
+})
+SUPPLY_UNKNOWN = "real_corpus_insufficient_evidence"
+
+
+def inspect_supply(payload, workspace_id, path_by_session, record_counts, equivalents, spans):
+    """Join the full public inventory before any retrieval, including excluded rows.
+
+    This fixture imports one CASS record per line. Missing rows, partial pages
+    and ambiguous identities cannot establish that a concept was unavailable.
+    """
+    if (type(spans) is not int or spans <= 0 or spans != sum(record_counts.values())
+            or not isinstance(workspace_id, str) or not workspace_id
+            or any(not re.fullmatch(r"sess_[0-7][0-9A-HJKMNP-TV-Z]{25}", sid)
+                   for sid in path_by_session)
+            or set(path_by_session.values()) != set(record_counts)
+            or len(path_by_session) != len(record_counts)):
+        raise Harness("incomplete CASS source coverage", SUPPLY_UNKNOWN)
+    try:
+        rows = inspection_rows(payload, "evidence_spans", spans)
+    except Harness as error:
+        raise Harness(str(error), SUPPLY_UNKNOWN) from None
+    inventory, seen = {}, set()
+    supply = {"search": set(), "pack": set()}
+    for row in rows:
+        sid, key = row.get("session_id"), row.get("id")
+        start, end = row.get("start_line"), row.get("end_line")
+        path = path_by_session.get(sid) if isinstance(sid, str) else None
+        if (row.get("workspace_id") != workspace_id or not path
+                or not isinstance(key, str) or not re.fullmatch(r"ev_[0-7][0-9A-HJKMNP-TV-Z]{25}", key)
+                or key in inventory or type(start) is not int or type(end) is not int
+                or not 1 <= start == end <= record_counts[path] or (path, start) in seen):
+            raise Harness("missing or conflicting CASS record identity", SUPPLY_UNKNOWN)
+        seen.add((path, start))
+        try:
+            policy = json.loads(row.get("metadata_json"))
+        except (TypeError, ValueError):
+            raise Harness("missing evidence policy", SUPPLY_UNKNOWN) from None
+        binding = {"producerKind": row.get("producer_kind"),
+                   "securityPolicyEpoch": row.get("security_policy_epoch"),
+                   "canonicalProvenanceRevision": row.get("canonical_provenance_revision"),
+                   "canonicalExcerptHash": row.get("canonical_excerpt_hash"),
+                   "searchEligibility": row.get("search_eligibility"),
+                   "packEligibility": row.get("pack_eligibility")}
+        if (not isinstance(policy, dict) or policy.get("schema") != "ee.evidence.security_metadata.v1"
+                or binding["producerKind"] != "cass_import"
+                or any(type(v) is not type(policy.get(k)) or v != policy.get(k)
+                       for k, v in binding.items())
+                or any(type(binding[k]) is not int or binding[k] < 1
+                       for k in ("securityPolicyEpoch", "canonicalProvenanceRevision"))
+                or not isinstance(row.get("content_hash"), str)
+                or not re.fullmatch(r"blake3:[a-f0-9]{64}", row["content_hash"])
+                or binding["canonicalExcerptHash"] != row["content_hash"]):
+            raise Harness("unverified evidence policy, hash or revision", SUPPLY_UNKNOWN)
+        inventory[key] = dict(binding, sessionId=sid, startLine=start, endLine=end,
+                              contentHash=row["content_hash"])
+        for stage in supply:
+            decision = binding[stage + "Eligibility"]
+            if decision == "admitted":
+                supply[stage].update(labels_hit((path, start, end), equivalents))
+            elif decision not in ("denied", "quarantined"):
+                raise Harness("unknown evidence eligibility", SUPPLY_UNKNOWN)
+    return inventory, supply
+
+
+def concept_outcome(required, admitted, ranks):
+    """Count distinct concepts. Repeating a hit costs a slot without adding coverage."""
+    eligible = required & admitted
+    found, repeats = set(), 0
+    for labels in ranks:
+        hits = required & labels
+        if not hits <= eligible:
+            raise Harness("selected evidence has no admitted support", SUPPLY_UNKNOWN)
+        repeats += bool(hits and hits <= found)
+        found.update(hits)
+    return {"eligible": sorted(eligible), "excluded": sorted(required - eligible),
+            "covered": sorted(found), "missing": sorted(eligible - found),
+            "repeat_slots": repeats, "complete": found == eligible if eligible else None}
+
+
+def concept_totals(queries):
+    """Group by available supply independently for each retrieval surface."""
+    totals = {}
+    for stage in ("search", "pack", "citation"):
+        rows = [q["concepts"][stage] for q in queries]
+        groups = {name: {"tasks": 0, "complete": 0} for name in ("single", "multi")}
+        counts = collections.Counter()
+        for row in rows:
+            size = len(row["eligible"])
+            for field in ("eligible", "excluded", "covered", "missing"):
+                counts[field] += len(row[field])
+            counts["repeat_slots"] += row["repeat_slots"]
+            if not size:
+                counts["no_supply"] += 1
+                continue
+            group = groups["single" if size == 1 else "multi"]
+            group["tasks"] += 1
+            group["complete"] += row["complete"]
+        totals[stage] = {"no_supply": 0, **counts, **groups}
+    return totals
+
+
 def scaffold_ratio(text):
     if not text:
         return 0.0
@@ -714,12 +825,15 @@ def measured_data(command, code, payload, err):
 def measured_rows(command, code, payload, err):
     data = measured_data(command, code, payload, err)
     if command == "pack":
-        return checked_pack_items(data.get("pack"))
-    rows = data.get("results")
-    if (not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows)
-            or type(data.get("resultCount")) is not int or data["resultCount"] != len(rows)):
-        raise Harness("search lacks a complete results list")
-    return rows
+        items = checked_pack_items(data.get("pack"))
+        # Recovery counts repeated selections independently. A retrieval
+        # measurement must not award two precision hits to the same entity.
+        keys = {(row.get("memoryId"), row.get("ruleId"), row.get("evidenceSpanId")) for row in items}
+        if len(keys) != len(items):
+            raise Harness("duplicate identity in pack selection")
+        return items
+    checked_search(data)
+    return data["results"]
 
 
 def checked_pack_items(pack):
@@ -875,18 +989,31 @@ def recovery_diff(before, after):
 
 
 def check_recovered_evidence(inventory, surface, items):
-    """Check actual public hits against this store's export, including revoked rows."""
+    """Bind public evidence to this store's inventory, including revoked rows."""
     count = 0
     for item in items:
-        if surface == "pack":
+        if surface == "citation":
+            key = item.get("evidenceId")
+            if key is None and item.get("entityKind") != "evidence_span":
+                continue
+            if (item.get("entityKind") != "evidence_span" or item.get("entityId") != key
+                    or not isinstance(item.get("entityRevision"), str)
+                    or not re.fullmatch(r"blake3:[0-9a-f]{64}", item["entityRevision"])):
+                raise Harness("inconsistent cited evidence identity")
+            binding = {}
+        elif surface == "pack":
             key = item.get("evidenceSpanId")
             if not key and item.get("entityKind") != "evidence_span":
                 continue
             binding = {k: item.get(k) for k in ("sessionId", "startLine", "endLine")}
         else:
             key = item.get("docId")
-            metadata = item.get("metadata") or {}
-            if not str(key).startswith("ev_") and metadata.get("kind") != "evidence_span":
+            metadata = item.get("metadata", {})
+            if not isinstance(metadata, dict):
+                raise Harness("invalid search metadata")
+            if (not str(key).startswith("ev_") and metadata.get("kind") != "evidence_span"
+                    and metadata.get("entity_kind") != "evidence_span"
+                    and item.get("entityKind") != "evidence_span"):
                 continue
             binding = {
                 "sessionId": metadata.get("session_id"), "startLine": metadata.get("start_line"),
@@ -894,16 +1021,22 @@ def check_recovered_evidence(inventory, surface, items):
                 "securityPolicyEpoch": metadata.get("security_policy_epoch"),
                 "canonicalProvenanceRevision": metadata.get("canonical_provenance_revision"),
             }
-        span = inventory.get(key)
-        if not span or span[surface + "Eligibility"] != "admitted":
-            raise Harness(f"{surface} returned unknown or ineligible recovery evidence")
+        span = inventory.get(key) if isinstance(key, str) else None
+        stage = "pack" if surface == "citation" else surface
+        if not span or span[stage + "Eligibility"] != "admitted":
+            raise Harness(f"{surface} returned unknown or ineligible evidence")
         if (span["securityPolicyEpoch"] <= 0 or span["canonicalProvenanceRevision"] <= 0
                 or span["canonicalExcerptHash"] != span["contentHash"]
                 or any(str(span[k]) != str(v) for k, v in binding.items())):
-            raise Harness(f"{surface} recovery evidence binding changed")
-        if surface == "pack" and span["producerKind"] == "cass_import":
+            raise Harness(f"{surface} evidence binding changed")
+        if surface in ("pack", "citation") and span["producerKind"] == "cass_import":
             locator = f"L{span['startLine']}-{span['endLine']}"
             uri = f"cass-session://{span['sessionId']}#{locator}"
+            if surface == "citation":
+                if item.get("provenanceUri") != uri:
+                    raise Harness("citation locator disagrees with its source")
+                count += 1
+                continue
             citations = item.get("provenance")
             if (not isinstance(citations, list) or not any(
                     isinstance(c, dict) and c.get("scheme") == "cass-session"
@@ -993,28 +1126,29 @@ def recovery_support_diff(source, restored, inventory):
             "concept_version_pairs_gained": len(new_versions - old_versions)}
 
 
-def recovery_search(data):
-    """Project only stable fields from an independent public search."""
+def checked_search(data):
+    """Check a public search and return its ordered identities and stable scores."""
     hits = data.get("results")
     if (not isinstance(hits, list) or type(data.get("resultCount")) is not int
             or data["resultCount"] != len(hits)):
-        raise Harness("incomplete recovery search result list")
+        raise Harness("incomplete search result list")
     ranked, scores = [], {}
     for hit in hits:
         identity = hit.get("docId") if isinstance(hit, dict) else None
-        if not isinstance(identity, str) or not identity or identity in scores:
-            raise Harness("missing or duplicate recovery search identity")
+        if (not isinstance(identity, str) or not identity or identity in scores
+                or not identity.isprintable() or any(c.isspace() for c in identity)):
+            raise Harness("missing or duplicate search identity")
         values = {}
         for field in ("lexicalScore", "fastScore", "relevanceScore", "score"):
             value = hit.get(field)
             if field in ("score", "relevanceScore") and value is None:
-                raise Harness(f"missing required recovery search {field}")
+                raise Harness(f"missing required search {field}")
             # A hybrid result may come from only one lane. Preserve omission
             # independently of an explicit null and of a numeric zero.
             if field not in hit:
                 continue
             if value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
-                raise Harness("invalid recovery search score")
+                raise Harness("invalid search score")
             values[field] = value
         ranked.append(identity)
         scores[identity] = values
@@ -1212,7 +1346,7 @@ def compare_recovery(ee, workspace, env, queries, report, *, path_by_session, re
         responses = query_stores(f"search.{q['id']}", "search", q["query"],
                                  "--as-of", instant, "--limit", "60")
         for name, data in responses.items():
-            observed[name] = recovery_search(data)
+            observed[name] = checked_search(data)
             checked[name]["search"] += check_recovered_evidence(inventories[name], "search", data["results"])
         for mode in ("none", "minimal"):
             row = rows[q["id"], mode]
@@ -1333,6 +1467,16 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
     scen_hit = (metrics.get("scenario_hit_at_5") or {}).get("value")
     record("real_corpus_scenario_hit_at_5", "enforce", scen_hit, ">= 0.85",
            type(scen_hit) in (int, float) and 0.85 <= scen_hit <= 1)
+
+    if "eligible_concepts" in metrics:
+        for stage in ("search", "pack"):
+            counts = metrics["eligible_concepts"][stage]
+            single, multi = counts["single"], counts["multi"]
+            record(f"real_corpus_{stage}_concept_completeness", "enforce", counts,
+                   "at least half of single and at least one multi-concept task complete",
+                   single["tasks"] > 0 and 2 * single["complete"] >= single["tasks"]
+                   and multi["complete"] >= 1
+                   and single["tasks"] + multi["tasks"] + counts["no_supply"] == query_count)
 
     exact_prec = (metrics.get("pack_exact_precision") or {}).get("value")
     coverage = metrics.get("pack_query_coverage") or {}
@@ -1481,6 +1625,8 @@ def main():
             raise Harness("corpus shape precheck failed: " + "; ".join(problems[:5]))
         with open(os.path.join(corpus, "judgments.json"), encoding="utf-8") as stream:
             judgments = json.load(stream)
+        if args.real_cass and recovery_digest(judgments["retrieval"]) != RETRIEVAL_DIGEST:
+            raise Harness("unreviewed retrieval judgments", SUPPLY_UNKNOWN)
         locators = manifest["labels"]
         originals = label_index({label: [where] for label, where in locators.items()})
         equivalents = label_index(manifest["label_instances"])
@@ -1528,6 +1674,11 @@ def main():
         env.update(embedding)
         summary["embedding"] = {"configured": embedding or "ee defaults (nothing set)"}
 
+        if args.real_cass:
+            try:
+                binary_hash = file_sha256(ee)
+            except OSError:
+                raise Harness("cannot identify the candidate executable", SUPPLY_UNKNOWN) from None
         v_code, v_payload, _, _ = run_ee(ee, ["version", "--json"], env, workspace)
         if v_code == 0 and isinstance(v_payload, dict):
             v_data = v_payload.get("data") or {}
@@ -1538,12 +1689,19 @@ def main():
                 "source": v_data.get("source"),
                 "frankenStack": build.get("frankenStack"),
             }
+        if args.real_cass:
+            if (v_code or not isinstance(v_payload, dict) or v_payload.get("success") is not True
+                    or not isinstance(summary["candidate_identity"].get("source"), dict)):
+                raise Harness("missing candidate version", SUPPLY_UNKNOWN)
+            summary["candidate_identity"]["binary_sha256"] = binary_hash
+            summary["grading"]["probe_sha256"] = file_sha256(__file__)
 
         code, payload, elapsed, err = run_ee(ee, ["init", "--workspace", workspace, "--json"], env, workspace)
         event("init", exit=code, seconds=round(elapsed, 3))
-        if code != 0:
+        if code != 0 or not isinstance(payload, dict) or payload.get("success") is not True:
             raise Harness(f"ee init failed ({code}): {describe_envelope(payload, err)}")
 
+        inventory = None
         if args.negative_control:
             # Deliberately leave the store empty while the corpus on disk stays
             # non-empty. Every downstream metric is then a legitimate zero, which
@@ -1559,7 +1717,7 @@ def main():
             with open(os.path.join(out, "import.json"), "w", encoding="utf-8") as stream:
                 json.dump(payload, stream, indent=1)
             event("import", exit=code, seconds=round(elapsed, 3))
-            if code != 0 or payload is None:
+            if code != 0 or not isinstance(payload, dict) or payload.get("success") is not True:
                 raise Harness(f"ee import cass failed ({code}): {describe_envelope(payload, err)}")
             inspected = {}
             for table, count in (("workspaces", 1), ("sessions", len(manifest["sessions"]))):
@@ -1584,6 +1742,26 @@ def main():
                                  "admission": surface_or_unavailable(
                                      payload, "evidence_admission", "evidenceAdmission",
                                      surface="evidence admission")}
+            if args.real_cass:
+                code, evidence, seconds, _ = run_ee(
+                    ee, ["db", "inspect", "evidence_spans", "--workspace", workspace,
+                         "--limit", str(manifest["total_records"] + 1), "--json"], env, workspace)
+                event("evidence_inventory", exit=code, seconds=seconds, expected=spans)
+                if code:
+                    raise Harness("evidence inspection failed", SUPPLY_UNKNOWN)
+                inventory, supply = inspect_supply(evidence, stored_workspace["id"], path_by_session,
+                                                   record_counts, equivalents, spans)
+                summary["grading"]["supply"] = {
+                    "spans": len(inventory), "inventory_sha256": recovery_digest(inventory),
+                    "judgments_sha256": RETRIEVAL_DIGEST, "exit": code, "seconds": seconds,
+                    "admission": {stage: dict(collections.Counter(row[stage + "Eligibility"]
+                                  for row in inventory.values())) for stage in supply}}
+                # Only the isolated run keeps the inspection rows. Excerpts and
+                # source paths do not belong in aggregate evidence or events.
+                if args.keep:
+                    with open(os.path.join(root, "evidence.json"), "x", encoding="utf-8") as stream:
+                        json.dump(evidence, stream)
+                del evidence
 
         def check_model(phase):
             expected = args.expect_fast_model_id
@@ -1607,10 +1785,13 @@ def main():
         pack_relevant_queries = 0
         per_query = []
         for q in queries:
-            code, sp, elapsed, err = run_ee(ee, ["search", q["query"], "--workspace", workspace, "--limit", "10", "--json"], env, workspace)
+            search_code, sp, elapsed, err = run_ee(ee, ["search", q["query"], "--workspace", workspace, "--limit", "10", "--json"], env, workspace)
             search_times.append(elapsed)
-            hits = measured_rows("search", code, sp, err)
+            hits = measured_rows("search", search_code, sp, err)
             hit_locs = [locate(h, path_by_session, record_counts) for h in hits]
+            if inventory is not None and check_recovered_evidence(inventory, "search", hits) != sum(
+                    loc is not None for loc in hit_locs):
+                identity_error("unbound search hit")
             original_hit_labels = [labels_hit(loc, originals) for loc in hit_locs]
             hit_labels = [labels_hit(loc, equivalents) for loc in hit_locs]
             original_top5 = set().union(*original_hit_labels[:5]) if original_hit_labels else set()
@@ -1632,6 +1813,8 @@ def main():
                                                  "--max-tokens", str(args.pack_tokens), "--json"], env, workspace)
             pack_times.append(elapsed)
             items = measured_rows("pack", code, pk, err)
+            if inventory is not None:
+                check_recovered_evidence(inventory, "pack", items)
             if args.expect_fast_model_id is not None and "embed_model_unavailable" in degraded_codes(
                     [sp.get("degraded"), pk.get("degraded")]):
                 raise Harness(f"embedding unavailable during query {q['id']}", "embedding_identity_mismatch")
@@ -1682,7 +1865,20 @@ def main():
                               "search_top_labels": [sorted(l) for l in hit_labels[:5]],
                               "search_top_locators": hit_locs[:5],
                               "pack_items": q_items, "pack_degraded": sorted(degraded_codes(pk.get("degraded", [])))})
-            event("query", id=q["id"], original_recall_at_5=recall5[-1],
+            if inventory is not None:
+                held_out = relevant_scenarios & REPLICATION_INCIDENTS
+                if held_out and held_out != relevant_scenarios:
+                    raise Harness("cross-partition incident", SUPPLY_UNKNOWN)
+                per_query[-1]["concepts"] = {
+                    "incident_split": "replication" if held_out else "development",
+                    "search": concept_outcome(relevant, supply["search"], hit_labels[:5]),
+                    "pack": concept_outcome(relevant, supply["pack"],
+                                            [set(row["labels"]) for row in q_items]),
+                }
+                per_query[-1]["search_top_ids"] = [hit["docId"] for hit in hits[:5]]
+                per_query[-1]["pack_evidence_ids"] = [item.get("evidenceSpanId") for item in items]
+            event("query", id=q["id"], search_seconds=search_times[-1], pack_seconds=pack_times[-1],
+                  search_exit=search_code, pack_exit=code, original_recall_at_5=recall5[-1],
                   equivalent_recall_at_5=equivalent_recall5[-1],
                   retrieved_relevant_labels=len(top5 & relevant), relevant_labels=len(relevant),
                   pack_relevant=bool(q_relevant), pack_items=len(items))
@@ -1690,16 +1886,27 @@ def main():
         check_model("after_retrieval")
         # ask: answered with a citation from a judged scenario, or abstained.
         ask_answered, ask_cited_relevant, ask_negative_abstained = 0, 0, 0
-        for q in queries:
+        for q, result in zip(queries, per_query, strict=True):
             code, ap, elapsed, err = run_ee(ee, ["ask", q["query"], "--workspace", workspace, "--json"], env, workspace)
             data = measured_data("ask", code, ap, err)
+            citations = data.get("citations")
+            if not isinstance(citations, list) or not all(isinstance(c, dict) for c in citations):
+                raise Harness("ask lacks a citation list")
+            citation_locs = [locate(c, path_by_session, record_counts) for c in citations]
+            cited = [labels_hit(loc, equivalents) for loc in citation_locs]
+            if inventory is not None:
+                if check_recovered_evidence(inventory, "citation", citations) != sum(
+                        loc is not None for loc in citation_locs):
+                    identity_error("unbound citation")
+                result["concepts"]["citation"] = concept_outcome(
+                    set(q["relevant"]), supply["pack"], [] if data["abstained"] else cited)
+                result["concepts"]["abstained"] = data["abstained"]
+                result["citation_locators"] = citation_locs
+                result["citation_ids"] = [c.get("evidenceId") for c in citations]
+                result["ask_seconds"] = elapsed
             if not data["abstained"]:
                 ask_answered += 1
-                for citation in data.get("citations") or []:
-                    loc = locate(citation, path_by_session, record_counts)
-                    if labels_hit(loc, equivalents) & set(q["relevant"]):
-                        ask_cited_relevant += 1
-                        break
+                ask_cited_relevant += any(labels & set(q["relevant"]) for labels in cited)
         for query in judgments["negative_queries"]:
             code, ap, elapsed, err = run_ee(ee, ["ask", query, "--workspace", workspace, "--json"], env, workspace)
             if measured_data("ask", code, ap, err)["abstained"]:
@@ -1731,6 +1938,15 @@ def main():
             return round(xs[len(xs) // 2], 3) if xs else None
 
         m = summary["metrics"]
+        if inventory is not None:
+            m["eligible_concepts"] = concept_totals(per_query)
+            summary["per_query"] = per_query
+            event("concepts", queries=len(per_query), spans=len(inventory),
+                  inventory_sha256=summary["grading"]["supply"]["inventory_sha256"],
+                  totals=m["eligible_concepts"])
+            if any(not m["eligible_concepts"][stage][group]["tasks"]
+                   for stage in ("search", "pack") for group in ("single", "multi")):
+                raise Harness("no eligible controls for a required stratum", SUPPLY_UNKNOWN)
         # Keep threshold inputs at full precision. Display rounding must not turn
         # an over-budget query or an insufficient useful fraction into a pass.
         m["UTR"] = {"value": useful_chars / total_chars if total_chars else None,
@@ -1810,6 +2026,14 @@ def main():
             enforce_latency=args.enforce_latency,
         )
         summary["enforced_checks"] = enforced
+        if args.real_cass:
+            try:
+                if (file_sha256(ee) != binary_hash
+                        or file_sha256(args.real_cass) != args.cass_sha256.lower()
+                        or file_sha256(__file__) != summary["grading"]["probe_sha256"]):
+                    raise Harness("candidate, connector or probe changed during measurement", SUPPLY_UNKNOWN)
+            except OSError:
+                raise Harness("cannot recheck measured executables", SUPPLY_UNKNOWN) from None
     except Harness as error:
         summary["harness_error"] = str(error)
         if error.code:
@@ -1916,6 +2140,8 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     arm("scaled corpus passes strict shape and identity validation", generate.validate(corpus) == [])
     with open(os.path.join(corpus, "judgments.json"), encoding="utf-8") as stream:
         judgments = json.load(stream)
+    arm("reviewed retrieval roster and grades",
+        recovery_digest(judgments["retrieval"]) == RETRIEVAL_DIGEST)
     query = judgments["retrieval"][0]
     relevant = set(query["relevant"])
     label = sorted(relevant)[0]
@@ -1935,6 +2161,70 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
             "tableRowCount": len(rows), "returnedRowCount": len(rows),
             "rows": [{"values": row} for row in rows],
         }}}
+
+    # A small explicit inventory makes coverage expectations independent of
+    # how the scaled fixture happens to be admitted on a particular release.
+    sid = "sess_00000000000000000000000001"
+    indexed = {"a": [(1, "lesson"), (2, "diagnosis"), (3, "denied"), (4, "lesson")]}
+    spans = []
+    for line, status in enumerate(("admitted", "admitted", "quarantined", "admitted"), 1):
+        digest = "blake3:" + str(line) * 64
+        binding = dict(schema="ee.evidence.security_metadata.v1", producerKind="cass_import",
+                       securityPolicyEpoch=1, canonicalProvenanceRevision=1, canonicalExcerptHash=digest,
+                       searchEligibility=status, packEligibility=status)
+        spans.append(dict(id=f"ev_{line:026d}", session_id=sid, workspace_id=workspace_id,
+                          start_line=line, end_line=line, producer_kind="cass_import",
+                          content_hash=digest, canonical_excerpt_hash=digest,
+                          security_policy_epoch=1, canonical_provenance_revision=1,
+                          search_eligibility=status, pack_eligibility=status, metadata_json=json.dumps(binding)))
+
+    def inspect(rows):
+        payload = inspection(rows)
+        payload["data"]["report"]["table"] = "evidence_spans"
+        return inspect_supply(payload, workspace_id, {sid: "a"}, {"a": 4}, indexed, 4)
+
+    inventory, supply = inspect(spans)
+    admitted = {"lesson", "diagnosis"}
+    arm("equivalent copies count once and withheld-only concepts stay excluded",
+        len(inventory) == 4 and supply == {"search": admitted, "pack": admitted})
+    arm("inspection is invariant to row order", inspect(spans[::-1]) == (inventory, supply))
+    for name, change in [
+        ("absent page", spans[:-1]), ("duplicate", spans[:3] + spans[:1]),
+        ("missing join", [dict(spans[0], session_id="other")] + spans[1:]),
+        ("line shift", [dict(spans[0], start_line=2, end_line=2)] + spans[1:]),
+        ("boolean revision", [dict(spans[0], canonical_provenance_revision=True)] + spans[1:]),
+        ("changed revision", [dict(spans[0], canonical_provenance_revision=2)] + spans[1:]),
+        ("changed hash", [dict(spans[0], content_hash=spans[1]["content_hash"])] + spans[1:]),
+        ("changed decision", [dict(spans[0], pack_eligibility="denied")] + spans[1:]),
+    ]:
+        try:
+            inspect(change)
+        except Harness as error:
+            arm(f"insufficient evidence on {name}", error.code == SUPPLY_UNKNOWN)
+        else:
+            arm(f"insufficient evidence on {name}", False)
+    absent = concept_outcome({"denied"}, admitted, [])
+    single = concept_outcome({"lesson"}, admitted, [{"lesson"}])
+    crowded = concept_outcome(admitted, admitted, [{"lesson"}] * 5)
+    both = concept_outcome(admitted, admitted, [labels_hit(("a", 1, 2), indexed)])
+    arm("zero supply cannot be a complete answer", absent["complete"] is None
+        and absent["excluded"] == ["denied"])
+    arm("one inclusive span may cover two concepts", both["complete"] and both["repeat_slots"] == 0)
+    arm("adjacent lines and lookalikes earn no credit",
+        not concept_outcome(admitted, admitted, [labels_hit(("a", 3, 3), indexed), {"lessonX"}])["covered"])
+    arm("empty positive retrieval is a miss", concept_outcome(admitted, admitted, [])["complete"] is False)
+    arm("duplicate crowding remains visible", crowded["missing"] == ["diagnosis"]
+        and crowded["repeat_slots"] == 4 and not crowded["complete"])
+    for expected, multi in ((False, crowded), (True, both)):
+        grouped = concept_totals([dict(concepts=dict(search=row, pack=row, citation=row))
+                                  for row in (single, multi, absent)])
+        metrics = dict(healthy_metrics, eligible_concepts=grouped, scenario_hit_at_5={"value": 1.0})
+        checks = evaluate_enforced_metrics(metrics, 4, 3)["checks"]
+        outcomes = {c["check"]: c["passed"] for c in checks}
+        arm(f"scenario success with multi-concept completeness {expected}",
+            outcomes["real_corpus_scenario_hit_at_5"]
+            and outcomes["real_corpus_search_concept_completeness"] == expected
+            and outcomes["real_corpus_pack_concept_completeness"] == expected)
 
     rows = [{"id": sid, "workspace_id": workspace_id,
              "cass_session_id": os.path.join(corpus, path),
@@ -2202,6 +2492,12 @@ def self_test(ee=None, keep=False):
         retained = dict(item, evidenceSpanId="ev_b", content="use 0.9.0")
         memory = dict(fields, memoryId="m", content="note", provenance=[{"uri": "memory://m"}])
         items = [lost, retained, memory, retained]
+        try:
+            measured_rows("pack", 0, {"success": True, "data": {"pack": selection(items)}}, "")
+        except Harness:
+            arm("duplicate identity cannot inflate pack precision", True)
+        else:
+            arm("duplicate identity cannot inflate pack precision", False)
         inventory = {"ev_a": denied, "ev_b": original}
         source = recovery_selection(selection(items))
         other = recovery_selection(selection([retained, dict(memory, content="use 0.9.1")]))
@@ -2258,18 +2554,18 @@ def self_test(ee=None, keep=False):
             and changed["concept_version_pairs_lost"] == changed["concept_version_pairs_gained"] == 2)
         hit = dict(docId="a", lexicalScore=0.5, fastScore=0.4, relevanceScore=0.3, score=0.2)
         sibling = dict(hit, docId="b", lexicalScore=0.2)
-        search = recovery_search(dict(results=[hit, sibling], resultCount=2))
-        reversed_search = recovery_search(dict(results=[sibling, hit], resultCount=2))
+        search = checked_search(dict(results=[hit, sibling], resultCount=2))
+        reversed_search = checked_search(dict(results=[sibling, hit], resultCount=2))
         order = recovery_search_diff(search, reversed_search)
         arm("search rank swap preserves per-ID scores",
             order["first_rank_delta"] == 1 and not any(order["changed_scores"].values()))
         single_lane = {k: v for k, v in hit.items() if k != "lexicalScore"}
-        one = recovery_search(dict(results=[single_lane], resultCount=1))
+        one = checked_search(dict(results=[single_lane], resultCount=1))
         for label, score in [("null", None), ("zero", 0)]:
-            other = recovery_search(dict(results=[dict(hit, lexicalScore=score)], resultCount=1))
+            other = checked_search(dict(results=[dict(hit, lexicalScore=score)], resultCount=1))
             arm(f"omitted lexical score differs from {label}",
                 recovery_search_diff(one, other)["changed_scores"]["lexicalScore"] == 1)
-        altered_hit = recovery_search(dict(results=[dict(hit, lexicalScore=0.7)], resultCount=1))
+        altered_hit = checked_search(dict(results=[dict(hit, lexicalScore=0.7)], resultCount=1))
         delta = recovery_search_diff(search, altered_hit)
         arm("search isolates changed component and missing tail",
             delta["first_rank_delta"] == 2 and delta["missing"] == 1 and
@@ -2277,7 +2573,8 @@ def self_test(ee=None, keep=False):
         for label, hits in [("duplicate", [hit, hit]), ("invalid", [dict(hit, score=float("nan"))]),
                             ("incomplete", [{"docId": "a", "score": 1}])]:
             try:
-                recovery_search(dict(results=hits, resultCount=len(hits)))
+                measured_rows("search", 0, {"success": True, "data": dict(
+                    results=hits, resultCount=len(hits))}, "")
             except Harness:
                 arm(f"recovery search rejects {label} results", True)
             else:
