@@ -1879,7 +1879,8 @@ mod tests {
         let connection = crate::db::DbConnection::open_memory().expect("open db");
         connection.migrate().expect("migrations");
         let dir = tempfile::tempdir().expect("workspace");
-        let workspace_id = "wsp_cache_freshness";
+        let workspace_id = crate::core::workspace::stable_workspace_id(dir.path());
+        let workspace_id = workspace_id.as_str();
         connection
             .insert_workspace(
                 workspace_id,
@@ -1962,7 +1963,8 @@ mod tests {
         let workspace = dir.path();
         let connection = crate::db::DbConnection::open_memory().expect("open db");
         connection.migrate().expect("migrations");
-        let workspace_id = "wsp_cached_body_hash_test";
+        let workspace_id = crate::core::workspace::stable_workspace_id(workspace);
+        let workspace_id = workspace_id.as_str();
         connection
             .insert_workspace(
                 workspace_id,
@@ -2031,7 +2033,9 @@ mod tests {
                 .expect("write good body");
             // Intentionally use a distinct salted commitment as content_hash to prove
             // valid team-shared bodies never trigger false positives.
-            let salted_commitment = blake3_content_hash(b"salted-nonce-plus-body");
+            let salted_commitment =
+                crate::mesh::origin_stream::body_commitment(&[7_u8; 32], good_bytes);
+            assert_ne!(salted_commitment, good_hash);
             connection
                 .upsert_mesh_body_cache_metadata(&crate::db::UpsertMeshBodyCacheMetadataInput {
                     workspace_id: workspace_id.to_owned(),
