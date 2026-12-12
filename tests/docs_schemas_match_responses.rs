@@ -236,6 +236,104 @@ fn schema_doc(schema_id: &str) -> Result<Value, String> {
 }
 
 #[test]
+fn local_team_results_match_their_public_schema_exports() -> TestResult {
+    let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).map_err(|error| error.to_string())?;
+    let run = |args: &[&str], success: bool| -> Result<Value, String> {
+        let output = crate::isolated_ee::isolated_ee_command(root.path())?
+            .current_dir(&workspace)
+            .env_remove("EE_DATABASE_PATH")
+            .env_remove("EE_INDEX_DIR")
+            .args(["--json", "--workspace"])
+            .arg(&workspace)
+            .args(args)
+            .output()
+            .map_err(|error| error.to_string())?;
+        let value: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("{args:?} returned invalid JSON: {error}"))?;
+        if output.status.success() != success {
+            return Err(format!(
+                "{args:?} exited {:?}, code {}",
+                output.status.code(),
+                value["error"]["code"]
+            ));
+        }
+        Ok(value)
+    };
+    run(&["init"], true)?;
+    let registry = run(&["schema", "list"], true)?;
+    let entries = registry["data"]["schemas"].as_array().ok_or("no schemas")?;
+    let refused = run(&["team", "activity"], false)?;
+    assert_eq!(refused["schema"], "ee.error.v2");
+    assert_eq!(refused["error"]["code"], "usage");
+    assert!(refused.get("data").is_none());
+
+    // One local origin with no remote peers. Exercise the inactive view,
+    // a real membership, previews, and the skipped steward variant.
+    for (command, options) in [
+        ("team status", &[][..]),
+        ("team create", &["--name", "Example"]),
+        ("team members list", &[]),
+        ("team projects list", &[]),
+        ("team share history", &[]),
+        ("team share bodies", &[]),
+        ("team doctor", &[]),
+        ("team port show", &[]),
+        ("team idp status", &[]),
+        ("team activity", &["--as-of", "2026-01-01T00:00:00Z"]),
+        ("team steward once", &[]),
+        ("team fetch body", &["--key", "missing"]),
+    ] {
+        let mut args: Vec<_> = command.split_whitespace().collect();
+        args.extend_from_slice(options);
+        let response = run(&args, true)?;
+        assert_eq!(response["schema"], "ee.response.v2", "{command}");
+        assert_eq!(response["success"], true, "{command}");
+        let data = &response["data"];
+        assert_eq!(data["command"], command);
+        let id = format!("ee.{}.v1", command.replace(' ', "."));
+        assert_eq!(data["schema"], id);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry["id"] == id && entry["category"] == "team")
+                .count(),
+            1,
+            "{command}"
+        );
+        let schema = run(&["schema", "export", &id], true)?;
+        assert_eq!(schema["title"], id);
+        let validate = |v: &Value| validate_json_schema(v, &schema, &schema, command);
+        validate(data)?;
+        match command {
+            "team status" => assert_eq!(data["teamCount"], 0),
+            "team create" => assert_eq!(data["created"], true),
+            "team members list" => {
+                assert_eq!(data["members"][0]["isSelf"], true);
+                assert_eq!(data["members"][0]["state"], "active");
+                for (pointer, invalid) in [
+                    ("/command", json!("team status")),
+                    ("/schema", json!("ee.team.status.v1")),
+                    ("/members/0/state", json!("unknown")),
+                    ("/admission/peerSnapshotCount", json!("many")),
+                    ("/budgets/schema", json!("ee.team.status.v1")),
+                ] {
+                    let mut changed = data.clone();
+                    *changed.pointer_mut(pointer).ok_or(pointer)? = invalid;
+                    assert!(validate(&changed).is_err(), "accepted {pointer}");
+                }
+            }
+            "team share history" | "team share bodies" => assert_eq!(data["confirmed"], false),
+            "team steward once" => assert_eq!(data["variant"], "skipped"),
+            "team fetch body" => assert!(data.get("bodyHex").is_none()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn docs_schema_files_are_strict_draft_2020_12_documents() -> TestResult {
     for (schema_id, file_name) in SCHEMA_DOCS {
         let schema = read_json(&schema_path(file_name))?;

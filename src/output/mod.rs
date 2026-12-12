@@ -11959,10 +11959,24 @@ fn team_result_definition(id: &str, command: &str) -> String {
         "team status" | "team members list" => object(json!({
             "teamCount": count, "teams": array(team()),
             "members": array(object(json!({
-                "memberId": text, "teamId": text, "displayName": text, "isSelf": flag,
-                "originNodeId": text, "state": text, "joinedAt": text
+                "memberId": text, "teamId": text, "workspaceId": text, "displayName": text,
+                "isSelf": flag, "originNodeId": text, "boundVia": text, "joinedAt": text,
+                "state": {"enum": ["active", "removed"]}
             }))),
-            "admission": {"type": "object"}, "budgets": {"type": "object"},
+            "admission": object(json!({
+                "maxEventBatchCount": count, "maxEventBatchBytes": count,
+                "maxBodyFetchBytes": count, "maxIndexJobsPerRound": count,
+                "localTier1Unaffected": flag, "peerSnapshotCount": count,
+                "throttledPeerCount": count, "budgetExhaustedPeerCount": count,
+                "coalescedExhaustion": flag
+            })),
+            "budgets": object(json!({
+                "schema": {"const": crate::mesh::team::TEAM_BUDGETS_SCHEMA_V1},
+                "joinEventBatchCount": count, "signedRelayEventBatchBytes": count,
+                "bodyFetchBytes": count, "indexJobsPerRound": count,
+                "concurrentRequestsPerPeer": count, "freeSpaceFloorBytes": count,
+                "localTier1Unaffected": flag
+            })),
             "paused": flag, "stewardWouldSync": flag
         })),
         "team invite" => object(json!({
