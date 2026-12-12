@@ -933,6 +933,37 @@ def recovery_omissions(items, source, restored, inventory):
             "distinct_versions_gained": len(after - before)}
 
 
+def recovery_support(items, required, path_by_session, record_counts, equivalents):
+    """Use the same exact record judgments as the primary pack measurement."""
+    spans = collections.defaultdict(set)
+    versions = set()
+    for item in items:
+        loc = locate(item, path_by_session, record_counts)
+        for label in labels_hit(loc, equivalents) & required:
+            spans[label].add(item["evidenceSpanId"])
+            versions.update((label, v) for v in recovery_versions(item["content"]))
+    return spans, versions
+
+
+def recovery_support_diff(source, restored, inventory):
+    """Only classify evidence actually selected in the source pack.
+
+    A missing fact may still have other eligible support outside either pack.
+    Repeated citations count once. A version change within one concept must
+    stay visible even if another concept mentions the displaced version.
+    """
+    before, old_versions = source
+    after, new_versions = restored
+    lost = before.keys() - after.keys()
+    still_admitted = sum(any(inventory[key]["packEligibility"] == "admitted" for key in before[label])
+                         for label in lost)
+    return {"source": len(before), "restored": len(after), "gained": len(after.keys() - before.keys()),
+            "lost": len(lost), "lost_with_admitted_source_hit": still_admitted,
+            "lost_only_withheld_source_hits": len(lost) - still_admitted,
+            "concept_version_pairs_lost": len(old_versions - new_versions),
+            "concept_version_pairs_gained": len(new_versions - old_versions)}
+
+
 def recovery_search(data):
     """Project only stable fields from an independent public search."""
     hits = data.get("results")
@@ -1001,7 +1032,8 @@ def recovery_observation(phase, rc, body, seconds):
     return receipt, None
 
 
-def compare_recovery(ee, workspace, env, queries, report, *, workers=1):
+def compare_recovery(ee, workspace, env, queries, report, *, path_by_session, record_counts,
+                     equivalents, workers=1):
     """Exercise both backup modes on generated data. Never change the source policy."""
     if workers not in (1, 2, 3):
         raise Harness("recovery requires one to three isolated stores in flight")
@@ -1104,8 +1136,13 @@ def compare_recovery(ee, workspace, env, queries, report, *, workers=1):
                     raise Harness(f"non-repeatable recovery pack for {name} on {q['id']}")
                 selections[name] = selection
         source = selections["source"]
+        required = set(q["relevant"])
+        support = {name: recovery_support(data["pack"]["items"], required, path_by_session,
+                                          record_counts, equivalents)
+                   for name, data in responses.items()}
         for mode in ("none", "minimal"):
             other = selections[mode]
+            concepts = recovery_support_diff(support["source"], support[mode], inventories[mode])
             a, b = source["ranked"], other["ranked"]
             first = next((i for i, (x, y) in enumerate(zip(a, b), 1) if x != y),
                          min(len(a), len(b)) + 1 if len(a) != len(b) else None)
@@ -1117,6 +1154,7 @@ def compare_recovery(ee, workspace, env, queries, report, *, workers=1):
                                 "missing": sum((collections.Counter(a) - collections.Counter(b)).values()),
                                 **recovery_omissions(responses["source"]["pack"]["items"], source,
                                                      other, inventories[mode]),
+                                "required_concepts": {"required": len(required), **concepts},
                                 "different": [k for k in source if source[k] != other[k]],
                                 "source_digests": {k: recovery_digest(v) for k, v in source.items()},
                                 "restored_digests": {k: recovery_digest(v) for k, v in other.items()}})
@@ -1698,7 +1736,9 @@ def main():
             raise Harness(problem)
         if args.compare_recovery:
             summary["recovery"] = {}
-            compare_recovery(ee, workspace, env, queries, summary["recovery"], workers=args.recovery_workers)
+            compare_recovery(ee, workspace, env, queries, summary["recovery"],
+                             path_by_session=path_by_session, record_counts=record_counts,
+                             equivalents=equivalents, workers=args.recovery_workers)
             if mode == "enforce" and summary["recovery"]["divergent"]:
                 raise Harness("recovered selection differs from source", "recovery_selection_drift")
             if mode == "enforce" and summary["recovery"]["search_divergent"]:
@@ -2126,6 +2166,39 @@ def self_test(ee=None, keep=False):
             arm("a missing inventory row cannot explain a withdrawn selection", True)
         else:
             arm("a missing inventory row cannot explain a withdrawn selection", False)
+        # Two equivalent decisions and a separate confirmation. Losing the
+        # confirmation while retaining two decisions still loses one fact.
+        judged = {"decision", "confirmation"}
+        args = (judged, {"test": "s"}, {"s": 4},
+                {"s": [(1, "decision"), (2, "decision"), (3, "confirmation"), (4, "other")]})
+        decision, copy, confirmation, noise = [
+            dict(item, evidenceSpanId=key, sessionId="test", startLine=i, endLine=i,
+                 content=version, provenance=[])
+            for i, (key, version) in enumerate(
+                [("a", "0.8.4"), ("b", "0.8.4"), ("c", "0.9.0"), ("d", "0.9.1")], 1)]
+        baseline = recovery_support([decision, copy, confirmation, noise], *args)
+        reduced = recovery_support([copy, decision], *args)
+        policy = dict.fromkeys(("a", "b", "c", "d"), original)
+        diff = recovery_support_diff(baseline, reduced, policy)
+        arm("duplicate decisions cannot hide a missing eligible confirmation",
+            diff == {"source": 2, "restored": 1, "gained": 0, "lost": 1,
+                     "lost_with_admitted_source_hit": 1, "lost_only_withheld_source_hits": 0,
+                     "concept_version_pairs_lost": 1, "concept_version_pairs_gained": 0})
+        revoked = recovery_support_diff(baseline, reduced, dict(policy, c=denied))
+        arm("loss of explicitly withdrawn support stays visible",
+            revoked["lost_only_withheld_source_hits"] == 1 and not revoked["lost_with_admitted_source_hit"])
+        mixed = recovery_support_diff(baseline, recovery_support([confirmation], *args), dict(policy, a=denied))
+        arm("one admitted equivalent prevents attributing the loss to withdrawal",
+            mixed["lost_with_admitted_source_hit"] == 1 and not mixed["lost_only_withheld_source_hits"])
+        equivalent = recovery_support([copy, confirmation], *args)
+        arm("exact equivalents preserve coverage without counting unrelated versions",
+            not any(v for k, v in recovery_support_diff(baseline, equivalent, policy).items()
+                    if k not in {"source", "restored"}))
+        swapped = recovery_support([dict(copy, content="0.9.0"), dict(confirmation, content="0.8.4")], *args)
+        changed = recovery_support_diff(baseline, swapped, policy)
+        arm("versions exchanged between two facts cannot cancel",
+            changed["lost"] == changed["gained"] == 0
+            and changed["concept_version_pairs_lost"] == changed["concept_version_pairs_gained"] == 2)
         hit = dict(docId="a", lexicalScore=0.5, fastScore=0.4, relevanceScore=0.3, score=0.2)
         sibling = dict(hit, docId="b", lexicalScore=0.2)
         search = recovery_search(dict(results=[hit, sibling], resultCount=2))
