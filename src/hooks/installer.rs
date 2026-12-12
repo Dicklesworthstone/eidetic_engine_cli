@@ -2078,9 +2078,13 @@ fn read_harness_settings_for_audit(
                         && snippets
                             .iter()
                             .filter(|snippet| snippet.installable)
-                            .all(|snippet| {
+                            .flat_map(|snippet| {
+                                std::iter::once(snippet.event.as_str())
+                                    .chain(legacy_journal_event(snippet))
+                            })
+                            .all(|event| {
                                 hooks
-                                    .get(&snippet.event)
+                                    .get(event)
                                     .is_none_or(harness_hook_event_has_auditable_shape)
                             })
                 }) =>
@@ -2326,6 +2330,13 @@ fn nearest_existing_ancestor(path: &Path) -> Option<&Path> {
     None
 }
 
+// Claude moved failure logging to a separate event. Codex still uses
+// PostToolUse as the current event and must only count it once.
+fn legacy_journal_event(snippet: &HarnessHookSnippet) -> Option<&'static str> {
+    (snippet.id == "ee-journal-bash-failure" && snippet.event == "PostToolUseFailure")
+        .then_some("PostToolUse")
+}
+
 fn audit_harness_hook_snippet(
     target: HarnessHookTarget,
     settings_path: Option<&Path>,
@@ -2355,17 +2366,10 @@ fn audit_harness_hook_snippet(
     // An upgrade from the old Claude Code hook must show "stale" rather
     // than "missing": the old PostToolUse registration is still active and
     // invokes a no-op interpreter after every successful Bash call.
-    let current_entries = document
-        .pointer(&format!("/hooks/{}", snippet.event))
-        .and_then(serde_json::Value::as_array);
-    let legacy_entries = if target == HarnessHookTarget::ClaudeCode
-        && snippet.id == "ee-journal-bash-failure"
-    {
-        document.pointer("/hooks/PostToolUse").and_then(serde_json::Value::as_array)
-    } else {
-        None
-    };
-    let Some(entries) = current_entries.or(legacy_entries) else {
+    let entries_for = |event: &str| document.get("hooks")?.get(event)?.as_array();
+    let current_entries = entries_for(&snippet.event);
+    let legacy_entries = legacy_journal_event(snippet).and_then(entries_for);
+    if current_entries.is_none() && legacy_entries.is_none() {
         return HarnessHookInstallAuditFinding {
             code: "missing_hook".to_owned(),
             status: "missing_hook".to_owned(),
@@ -2379,10 +2383,14 @@ fn audit_harness_hook_snippet(
                 target.as_str()
             ),
         };
-    };
+    }
 
     let mut counts = HarnessHookCounts::default();
-    for entry in entries {
+    let mut legacy_event_present = false;
+    let entries = [(false, current_entries), (true, legacy_entries)]
+        .into_iter()
+        .flat_map(|(old, groups)| groups.into_iter().flatten().map(move |entry| (old, entry)));
+    for (from_legacy_event, entry) in entries {
         let Some(hooks) = entry.get("hooks").and_then(serde_json::Value::as_array) else {
             continue;
         };
@@ -2402,8 +2410,9 @@ fn audit_harness_hook_snippet(
                 HarnessHookOwnership::LegacyUnmanagedEe => {
                     counts.legacy_unmanaged_count = counts.legacy_unmanaged_count.saturating_add(1);
                 }
-                HarnessHookOwnership::UserCustom => {}
+                HarnessHookOwnership::UserCustom => continue,
             }
+            legacy_event_present |= from_legacy_event;
         }
     }
     counts.ee_hook_count = counts
@@ -2432,6 +2441,17 @@ fn audit_harness_hook_snippet(
         } else {
             String::new()
         };
+        let message = if legacy_event_present {
+            format!(
+                "{} ee-managed journal hooks are configured{legacy_note}. At least one remains on PostToolUse. Only PostToolUseFailure should record Claude Bash failures.",
+                counts.ee_hook_count
+            )
+        } else {
+            format!(
+                "{} ee-managed {} hooks are configured{legacy_note}; duplicate hooks can run more than once per event.",
+                counts.ee_hook_count, snippet.event
+            )
+        };
         return HarnessHookInstallAuditFinding {
             code: "duplicate_hook".to_owned(),
             status: "stale_hook".to_owned(),
@@ -2439,10 +2459,7 @@ fn audit_harness_hook_snippet(
             matcher: snippet.matcher.clone(),
             target_path,
             hook_counts: Some(counts),
-            message: format!(
-                "{} ee-managed {} hooks are configured{legacy_note}; duplicate hooks can run more than once per event.",
-                counts.ee_hook_count, snippet.event
-            ),
+            message,
             repair: format!(
                 "Run `ee hook {} --install --workspace . --json` to replace duplicates with one current hook.",
                 target.as_str()
@@ -2451,7 +2468,9 @@ fn audit_harness_hook_snippet(
     }
 
     let expected = harness_hook_entry(target, snippet);
-    if counts.legacy_unmanaged_count == 0 && entries.iter().any(|entry| entry == &expected) {
+    if counts.legacy_unmanaged_count == 0
+        && current_entries.is_some_and(|entries| entries.contains(&expected))
+    {
         HarnessHookInstallAuditFinding {
             code: "hook_present_fresh".to_owned(),
             status: "fresh".to_owned(),
@@ -2463,7 +2482,9 @@ fn audit_harness_hook_snippet(
             repair: "No repair needed.".to_owned(),
         }
     } else {
-        let message = if counts.legacy_unmanaged_count > 0 {
+        let message = if legacy_event_present {
+            "The Claude Bash journal hook is still registered on PostToolUse. Move it to PostToolUseFailure.".to_owned()
+        } else if counts.legacy_unmanaged_count > 0 {
             format!(
                 "Legacy unmanaged ee {} hook is present without eeManaged metadata.",
                 snippet.event
@@ -3784,38 +3805,23 @@ fn merge_harness_hooks(
         .as_object_mut()
         .expect("checked hooks object above");
 
-    // Move previously installed Claude failure hooks off PostToolUse. Leaving
-    // them there invokes Python on every successful Bash call without logging
-    // failures, and duplicates the managed hook after an upgrade.
-    if target == HarnessHookTarget::ClaudeCode
-        && let Some(journal) = snippets.iter().find(|snippet| snippet.id == "ee-journal-bash-failure")
-        && let Some(old_groups) = hooks.get_mut("PostToolUse").and_then(serde_json::Value::as_array_mut)
-    {
-        old_groups.retain_mut(|group| {
-            let managed = has_harness_hook_marker(group);
-            let custom_marker = has_custom_harness_hook_marker(group);
-            let Some(group_hooks) = group.get_mut("hooks").and_then(serde_json::Value::as_array_mut) else {
-                return true;
-            };
-            let original_count = group_hooks.len();
-            group_hooks.retain(|hook| {
-                classify_harness_hook(hook, managed, custom_marker, original_count, journal)
-                    == HarnessHookOwnership::UserCustom
-            });
-            if group_hooks.len() == original_count {
-                return true;
-            }
-            if group_hooks.is_empty() {
-                return false;
-            }
-            if managed && let Some(object) = group.as_object_mut() {
-                object.remove("eeManaged");
-            }
-            true
-        });
-    }
-
     for snippet in snippets.iter().filter(|snippet| snippet.installable) {
+        if let Some(event) = legacy_journal_event(snippet)
+            && let Some(previous) = hooks.get_mut(event)
+        {
+            if !harness_hook_event_has_auditable_shape(previous) {
+                return Err(DomainError::Configuration {
+                    message: format!(
+                        "Harness hook event `{event}` must be an array of hook groups with valid hooks."
+                    ),
+                    repair: Some("Fix the harness hooks JSON shape and retry.".to_owned()),
+                });
+            }
+            retain_user_hook_groups(
+                previous.as_array_mut().expect("checked legacy hook array"),
+                snippet,
+            );
+        }
         let entry = harness_hook_entry(target, snippet);
         let event_entries = hooks
             .entry(snippet.event.clone())
@@ -3829,41 +3835,40 @@ fn merge_harness_hooks(
         let array = event_entries
             .as_array_mut()
             .expect("checked hook event array above");
-        array.retain_mut(|group| {
-            let group_managed = has_harness_hook_marker(group);
-            let group_custom_marker = has_custom_harness_hook_marker(group);
-            let Some(group_hooks) = group
-                .get_mut("hooks")
-                .and_then(serde_json::Value::as_array_mut)
-            else {
-                return true;
-            };
-            let original_count = group_hooks.len();
-            group_hooks.retain(|hook| {
-                classify_harness_hook(
-                    hook,
-                    group_managed,
-                    group_custom_marker,
-                    original_count,
-                    snippet,
-                ) == HarnessHookOwnership::UserCustom
-            });
-            if group_hooks.len() == original_count {
-                return true;
-            }
-            if group_hooks.is_empty() {
-                return false;
-            }
-            // Remaining hooks belong to the user. Keeping our group marker
-            // would incorrectly claim a remaining singleton on the next install.
-            if group_managed && let Some(object) = group.as_object_mut() {
-                object.remove("eeManaged");
-            }
-            true
-        });
+        retain_user_hook_groups(array, snippet);
         array.push(entry);
     }
     Ok(())
+}
+
+fn retain_user_hook_groups(groups: &mut Vec<serde_json::Value>, snippet: &HarnessHookSnippet) {
+    groups.retain_mut(|group| {
+        let managed = has_harness_hook_marker(group);
+        let custom_marker = has_custom_harness_hook_marker(group);
+        let Some(hooks) = group
+            .get_mut("hooks")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return true;
+        };
+        let original_count = hooks.len();
+        hooks.retain(|hook| {
+            classify_harness_hook(hook, managed, custom_marker, original_count, snippet)
+                == HarnessHookOwnership::UserCustom
+        });
+        if hooks.len() == original_count {
+            return true;
+        }
+        if hooks.is_empty() {
+            return false;
+        }
+        // A surviving user command must not become an EE-owned singleton
+        // when the installer runs again.
+        if managed && let Some(object) = group.as_object_mut() {
+            object.remove("eeManaged");
+        }
+        true
+    });
 }
 
 fn harness_hook_entry(
@@ -7052,25 +7057,38 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
             "error": "Exit code 2\nls: missing: No such file or directory",
             "cwd": temp.path()
         });
-        let output = run_python_hook_probe(post_bash_failure_python(), &event, temp.path(), &binary)?;
+        let output =
+            run_python_hook_probe(post_bash_failure_python(), &event, temp.path(), &binary)?;
         assert!(output.stdout.is_empty());
         assert!(output.stderr.is_empty());
         let captured: serde_json::Value = serde_json::from_slice(
-            &fs::read(temp.path().join("journal-hook-capture.json")).map_err(|error| error.to_string())?
-        ).map_err(|error| error.to_string())?;
+            &fs::read(temp.path().join("journal-hook-capture.json"))
+                .map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
         let entry: serde_json::Value = serde_json::from_str(
-            captured["stdin"].as_str().ok_or("missing journal payload")?.trim()
-        ).map_err(|error| error.to_string())?;
+            captured["stdin"]
+                .as_str()
+                .ok_or("missing journal payload")?
+                .trim(),
+        )
+        .map_err(|error| error.to_string())?;
         assert_eq!(entry["exitCode"], 2);
         assert_eq!(entry["cmd"], "ls missing");
-        assert_eq!(entry["stderrTail"], "ls: missing: No such file or directory");
+        assert_eq!(
+            entry["stderrTail"],
+            "ls: missing: No such file or directory"
+        );
         Ok(())
     }
 
     #[test]
     fn claude_journal_hook_installs_on_failure_only_and_migrates_old_event() -> TestResult {
         let snippets = harness_hook_snippets(HarnessHookTarget::ClaudeCode, Path::new("ee"));
-        let journal = snippets.iter().find(|snippet| snippet.id == "ee-journal-bash-failure").ok_or("journal hook missing")?;
+        let journal = snippets
+            .iter()
+            .find(|snippet| snippet.id == "ee-journal-bash-failure")
+            .ok_or("journal hook missing")?;
         assert_eq!(journal.event, "PostToolUseFailure");
         let mut settings = serde_json::json!({"hooks": {
             "PostToolUse": [{
@@ -7084,9 +7102,24 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
         }});
         merge_harness_hooks(HarnessHookTarget::ClaudeCode, &mut settings, &snippets)
             .map_err(|error| error.to_string())?;
-        assert_eq!(settings["hooks"]["PostToolUse"].as_array().ok_or("post event missing")?.len(), 1);
-        assert_eq!(settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "echo user-hook");
-        assert_eq!(settings["hooks"]["PostToolUseFailure"].as_array().ok_or("failure event missing")?.len(), 1);
+        assert_eq!(
+            settings["hooks"]["PostToolUse"]
+                .as_array()
+                .ok_or("post event missing")?
+                .len(),
+            1
+        );
+        assert_eq!(
+            settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+            "echo user-hook"
+        );
+        assert_eq!(
+            settings["hooks"]["PostToolUseFailure"]
+                .as_array()
+                .ok_or("failure event missing")?
+                .len(),
+            1
+        );
         Ok(())
     }
 

@@ -1450,6 +1450,7 @@ fn install_audit_distinguishes_empty_counts_from_unavailable_settings() -> TestR
             br#"{"hooks":{"PreToolUse":[{"hooks":[42]}]}}"#.as_slice(),
             br#"{"hooks":{"PreToolUse":[{"hooks":[{}]}]}}"#.as_slice(),
             br#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command"}]}]}}"#.as_slice(),
+            br#"{"hooks":{"PostToolUse":[{"hooks":null}]}}"#.as_slice(),
             b"\xff".as_slice(),
         ] {
             fs::write(&settings_path, contents).map_err(|error| error.to_string())?;
@@ -1530,6 +1531,10 @@ fn install_audit_rejects_malformed_settings_without_rewriting_them() -> TestResu
             r#"{"hooks":{"PostToolUse":{}}}"#,
             "`PostToolUse` must be an array",
         ),
+        (
+            r#"{"hooks":{"PostToolUse":[{"hooks":null}]}}"#,
+            "`PostToolUse` must be an array",
+        ),
     ] {
         let temp = TempDir::new().map_err(|error| error.to_string())?;
         let settings_path = temp.path().join("settings.json");
@@ -1544,6 +1549,63 @@ fn install_audit_rejects_malformed_settings_without_rewriting_them() -> TestResu
         assert_eq!(error.code(), "configuration");
         assert!(error.message().contains(message), "{}", error.message());
         assert_eq!(fs::read_to_string(&settings_path).unwrap(), contents);
+    }
+    Ok(())
+}
+
+#[test]
+fn install_audit_counts_both_claude_journal_events_and_repairs_only_owned_hooks() -> TestResult {
+    let target = HarnessHookTarget::ClaudeCode;
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let baseline = temp.path().join("baseline.json");
+    generate_harness_hook_install(&options(target, &baseline, true, false))
+        .map_err(|error| error.message())?;
+    let read = |path: &Path| fs::read(path).map_err(|error| error.to_string());
+    let fresh: Value = serde_json::from_slice(&read(&baseline)?).map_err(|e| e.to_string())?;
+    let current = "PostToolUseFailure";
+    let legacy = "PostToolUse";
+    let owned = &fresh["hooks"][current][0];
+    assert!(owned["hooks"][0]["command"].is_string());
+    let user = serde_json::json!({
+        "matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-me"}]
+    });
+    for (name, current_groups, duplicates) in [
+        ("absent", None, 0),
+        ("empty", Some(serde_json::json!([])), 0),
+        ("custom", Some(serde_json::json!([user])), 0),
+        ("both", Some(serde_json::json!([owned])), 1),
+    ] {
+        let settings = temp.path().join(format!("{name}.json"));
+        let mut document = fresh.clone();
+        let hooks = document["hooks"].as_object_mut().ok_or("missing hooks")?;
+        hooks.insert(legacy.to_owned(), serde_json::json!([owned, user]));
+        if let Some(groups) = current_groups {
+            hooks.insert(current.to_owned(), groups);
+        } else {
+            hooks.remove(current);
+        }
+        let original = serde_json::to_vec(&document).map_err(|e| e.to_string())?;
+        fs::write(&settings, &original).map_err(|e| e.to_string())?;
+        let report = generate_harness_hook_install(&options(target, &settings, false, false))
+            .map_err(|error| error.message())?;
+        assert_eq!(read(&settings)?, original, "{name}");
+        assert_eq!(report.install_audit.status, "stale_hook", "{name}");
+        assert_eq!(report.install_audit.duplicate_hook_count, Some(duplicates));
+        assert!(report.install_audit.findings.iter().any(|finding| {
+            finding.event.as_deref() == Some(current) && finding.message.contains("on PostToolUse.")
+        }));
+        let installed = generate_harness_hook_install(&options(target, &settings, true, false))
+            .map_err(|error| error.message())?;
+        assert_eq!(installed.install_audit.status, "fresh", "{name}");
+        let repaired: Value =
+            serde_json::from_slice(&read(&settings)?).map_err(|e| e.to_string())?;
+        assert_eq!(repaired["hooks"][legacy], serde_json::json!([user]));
+        let expected = if name == "custom" {
+            serde_json::json!([user, owned])
+        } else {
+            serde_json::json!([owned])
+        };
+        assert_eq!(repaired["hooks"][current], expected, "{name}");
     }
     Ok(())
 }
