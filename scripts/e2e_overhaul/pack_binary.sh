@@ -10,23 +10,33 @@ require_jq
 START_SECONDS="$(python3 -c 'import time; print(time.monotonic())')"
 epic_setup "pack_binary"
 
+MEMORY="Binary pack smoke item alpha should be retrievable by the binary pack harness."
 ee_workspace remember \
     --level procedural \
     --kind rule \
-    "Binary pack smoke item alpha should be retrievable by the binary pack harness." \
-    --json >/dev/null 2>&1
+    "$MEMORY" --json >/dev/null
 
+PACK_STANDARD="$EPIC_WORKSPACE/pack_binary_standard.eepk"
 PACK_ONE="$EPIC_WORKSPACE/pack_binary_one.eepk"
 PACK_TWO="$EPIC_WORKSPACE/pack_binary_two.eepk"
 
-"$EE_BINARY" --format binary context "binary pack smoke item alpha" \
-    --workspace "$EPIC_WORKSPACE" \
-    --max-tokens 600 \
-    --output "$PACK_ONE" >/dev/null 2>&1
-"$EE_BINARY" --format binary context "binary pack smoke item alpha" \
-    --workspace "$EPIC_WORKSPACE" \
-    --max-tokens 600 \
-    --output "$PACK_TWO" >/dev/null 2>&1
+# Pin the decision instant after the write, including subsecond precision.
+# A read must not add another ledger selection to the next read's inputs.
+AS_OF="$(python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())')"
+write_pack() {
+    local destination="$1"
+    shift
+    "$EE_BINARY" --format binary context "binary pack smoke item alpha" \
+        --workspace "$EPIC_WORKSPACE" --max-tokens 600 --as-of "$AS_OF" \
+        --read-only "$@" --output "$destination" >/dev/null
+}
+
+# The standard JSON footer includes live slo.actuals.elapsedMs. Keep testing
+# that frame, and compare complete compact frames (including their hashes)
+# without normalizing or skipping any bytes.
+write_pack "$PACK_STANDARD"
+write_pack "$PACK_ONE" --compact
+write_pack "$PACK_TWO" --compact
 
 if cmp -s "$PACK_ONE" "$PACK_TWO"; then
     e2e_log_assert_eq "identical" "identical" "pack_binary_deterministic_bytes"
@@ -34,11 +44,13 @@ else
     e2e_log_assert_eq "different" "identical" "pack_binary_deterministic_bytes" || true
 fi
 
-READER_JSON="$(python3 "$REPO_ROOT/examples/pack_binary_reader.py" "$PACK_ONE" --item 0)"
+READER_JSON="$(python3 "$REPO_ROOT/examples/pack_binary_reader.py" "$PACK_STANDARD" --item 0)"
 assert_jq "$READER_JSON" ".schema" "ee.pack.bin.v1" "pack_binary_reader_schema" || true
 assert_jq "$READER_JSON" ".version" "1" "pack_binary_reader_version" || true
 assert_jq "$READER_JSON" ".items > 0" "true" "pack_binary_reader_nonempty_items" || true
-assert_jq_nonempty "$READER_JSON" ".slices[0].content" "pack_binary_reader_zero_copy_slice" || true
+assert_jq "$READER_JSON" ".slices[0].content" "$MEMORY" "pack_binary_reader_zero_copy_slice" || true
+COMPACT_JSON="$(python3 "$REPO_ROOT/examples/pack_binary_reader.py" "$PACK_ONE" --item 0)"
+assert_jq "$COMPACT_JSON" ".slices[0].content" "$MEMORY" "pack_binary_compact_slice" || true
 
 ELAPSED_MS="$(python3 -c "import time; print(int((time.monotonic() - float('$START_SECONDS')) * 1000))")"
 e2e_log_note "pack_binary_summary passed=${EE_TEST_LOG_ASSERTS_PASS} failed=${EE_TEST_LOG_ASSERTS_FAIL} elapsed_ms=${ELAPSED_MS}"

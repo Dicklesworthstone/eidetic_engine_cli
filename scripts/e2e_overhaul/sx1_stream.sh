@@ -16,39 +16,6 @@ require_jq() {
     fi
 }
 
-resolve_ee_binary() {
-    if [ -n "${EE_BINARY:-}" ]; then
-        printf '%s\n' "$EE_BINARY"
-        return 0
-    fi
-    if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -x "${CARGO_TARGET_DIR%/}/debug/ee" ]; then
-        printf '%s\n' "${CARGO_TARGET_DIR%/}/debug/ee"
-        return 0
-    fi
-    if [ -n "${CARGO_TARGET_DIR:-}" ] && [ -x "${CARGO_TARGET_DIR%/}/release/ee" ]; then
-        printf '%s\n' "${CARGO_TARGET_DIR%/}/release/ee"
-        return 0
-    fi
-    echo "sx1_stream: set EE_BINARY or CARGO_TARGET_DIR to an ee binary" >&2
-    exit 2
-}
-
-validate_ee_binary() {
-    if [ ! -x "$EE_BINARY" ]; then
-        echo "sx1_stream: resolved EE_BINARY is not executable: $EE_BINARY" >&2
-        exit 2
-    fi
-    local version_output
-    if version_output="$(env -u EE_WORKSPACE -u EE_WORKSPACE_REGISTRY "$EE_BINARY" --version 2>&1)"; then
-        return 0
-    else
-        rc=$?
-    fi
-    echo "sx1_stream: resolved EE_BINARY is not runnable: $EE_BINARY (exit $rc)" >&2
-    printf '%s\n' "$version_output" >&2
-    exit 2
-}
-
 json_event() {
     local kind="${1:?kind required}"
     shift
@@ -94,22 +61,26 @@ run_ee_json() {
     local label="${1:?label required}"
     shift
     json_event "command_start" "label" "$label" "command" "$EE_BINARY $* --workspace $WORKSPACE"
-    local output
-    if output="$(env -u EE_WORKSPACE -u EE_WORKSPACE_REGISTRY "$EE_BINARY" "$@" --workspace "$WORKSPACE" 2>&1)"; then
+    # Diagnostics on stderr can be valid JSON too. Only stdout is the wire
+    # protocol. Retain stderr separately, including warnings on success.
+    local diagnostics rc
+    diagnostics="$(mktemp "$WORKSPACE/$label.stderr.XXXXXXXX")"
+    if env -u EE_WORKSPACE -u EE_WORKSPACE_REGISTRY "$EE_BINARY" "$@" --workspace "$WORKSPACE" 2>"$diagnostics"; then
         json_event "command_end" "label" "$label" "exit_code" "0"
-        printf '%s\n' "$output"
         return 0
     else
         rc=$?
     fi
-    json_event "command_end" "label" "$label" "exit_code" "$rc" "stderr_excerpt" "$output"
-    printf '%s\n' "$output" >&2
+    json_event "command_end" "label" "$label" "exit_code" "$rc" "stderr_path" "$diagnostics"
+    cat "$diagnostics" >&2
     exit "$rc"
 }
 
 require_jq
-EE_BINARY="$(resolve_ee_binary)"
-validate_ee_binary
+# shellcheck source=scripts/lib/ee_binary_resolution.sh
+source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
+EE_BINARY="$(ee_resolve_binary)"
+ee_require_current_binary "$EE_BINARY" "sx1_stream" || exit 2
 ASSERTS_PASS=0
 ASSERTS_FAIL=0
 QUERY="stream release guardrail"
@@ -117,10 +88,7 @@ TMP_ROOT="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
 case "$TMP_ROOT" in
     /Volumes/*) TMP_ROOT="/tmp" ;;
 esac
-WORKSPACE="${TMP_ROOT%/}/ee-e2e-sx1-stream.$$"
-mkdir -p "$WORKSPACE"
-# shellcheck source=scripts/lib/ee_binary_resolution.sh
-source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
+WORKSPACE="$(mktemp -d "${TMP_ROOT%/}/ee-e2e-sx1-stream.XXXXXXXX")"
 ee_isolate_data_dirs "$WORKSPACE"
 export EE_TEST_LOG_PATH="${EE_TEST_LOG_PATH:-$WORKSPACE/sx1_stream.jsonl}"
 STREAM_PATH="$WORKSPACE/context_stream.ndjson"
@@ -142,7 +110,9 @@ do
     run_ee_json "remember" remember --level procedural --kind rule "$content" --json >/dev/null
 done
 
-BATCH_JSON="$(run_ee_json "context_batch" --format json context "$QUERY" --max-tokens 900)"
+AS_OF="$(python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat())')"
+CONTEXT=(--format json context "$QUERY" --max-tokens 900 --read-only --as-of "$AS_OF")
+BATCH_JSON="$(run_ee_json "context_batch" "${CONTEXT[@]}")"
 BATCH_HASH="$(printf '%s' "$BATCH_JSON" | jq -r '.data.pack.hash // empty')"
 BATCH_IDS="$(printf '%s' "$BATCH_JSON" | jq -r '[.data.pack.items[]?.memoryId] | join(",")')"
 BATCH_COUNT="$(printf '%s' "$BATCH_JSON" | jq -r '.data.pack.items | length')"
@@ -154,7 +124,7 @@ if [ "$BATCH_COUNT" = "0" ]; then
     assert_eq "0" "nonzero batch item count" "sx1_stream_batch_items_present"
 fi
 
-run_ee_json "context_stream" --format json context "$QUERY" --max-tokens 900 --stream >"$STREAM_PATH"
+run_ee_json "context_stream" "${CONTEXT[@]}" --stream >"$STREAM_PATH"
 FRAME_COUNT="$(wc -l <"$STREAM_PATH" | tr -d ' ')"
 HEADER_KIND="$(sed -n '1p' "$STREAM_PATH" | jq -r '.kind // empty')"
 TRAILER_KIND="$(tail -n 1 "$STREAM_PATH" | jq -r '.kind // empty')"

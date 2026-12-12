@@ -2964,6 +2964,11 @@ if [ "$CI_SMOKE" != "true" ]; then
     # audit fails on a stale baseline entry as well as on a new orphan.
     run_stage "Swarm Fixture Suite E2E (bd-udjrq)" "./scripts/e2e_swarm_fixture_suite.sh"
 
+    # Exercise the public mmap reader on standard and compact packs. Compact
+    # frames must also be byte-identical on repeated reads at one instant.
+    run_stage "Binary Pack Roundtrip E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/pack_binary.sh"
+    run_stage "Context Stream Parity E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/sx1_stream.sh"
+
     # Gate 6.6: Graph determinism harness (F4.a). This is separate from the J4
     # epic registry because it tracks the GraphAccretion surfaces while they are
     # landing incrementally.

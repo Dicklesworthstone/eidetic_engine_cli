@@ -14,7 +14,11 @@ source "$SCRIPT_DIR/lib/shared.sh"
 require_jq
 epic_setup "sx7_adaptive_budget"
 
-enable_json="$(ee_workspace config set pack.adaptive_budget true --json 2>/dev/null || true)"
+if ! enable_json="$(ee_workspace config set pack.adaptive_budget true --json)"; then
+    e2e_log_assert_eq "rejected" "accepted" "sx7_config_set_success" || true
+    printf '%s\n' "$enable_json" >&2
+    exit 1
+fi
 assert_jq "$enable_json" '.success // false' "true" "sx7_config_set_success"
 
 seed_memory() {
@@ -25,18 +29,13 @@ seed_memory() {
         --level procedural \
         --kind rule \
         --no-propose-candidates \
-        --json >/dev/null 2>&1 || true
+        --json >/dev/null
 }
-
-for ordinal in $(seq 1 20); do
-    seed_memory "$ordinal"
-done
-e2e_log_note "sx7_seeded_memories count=20"
 
 context_json() {
     local query="${1:?query required}"
     shift
-    ee_workspace context "$query" --explain --json "$@" 2>/dev/null || true
+    ee_workspace context "$query" --explain --json --read-only "$@"
 }
 
 budget_signature() {
@@ -49,6 +48,8 @@ budget_signature() {
         }' 2>/dev/null
 }
 
+# Measure the base before seeding. With twenty similarly scored hits even a
+# simple query can earn the full retrieval entropy contribution.
 simple_json="$(context_json "simple lookup")"
 assert_jq "$simple_json" '.schema' "ee.response.v2" "sx7_simple_schema"
 assert_jq "$simple_json" '.success' "true" "sx7_simple_success"
@@ -61,9 +62,12 @@ assert_jq "$simple_json" '.data.pack.budget.adaptive // false' \
 assert_jq "$simple_json" '(.data.pack.budget.computedTokens == .data.pack.budget.maxTokens)' \
     "true" \
     "sx7_simple_computed_budget_applied"
-assert_jq "$simple_json" '(.data.pack.budget.computedTokens >= 1000 and .data.pack.budget.computedTokens <= 1200)' \
-    "true" \
-    "sx7_simple_budget_near_base"
+assert_jq "$simple_json" '.data.pack.budget.computedTokens' "1000" "sx7_simple_budget_at_base"
+
+for ordinal in $(seq 1 20); do
+    seed_memory "$ordinal"
+done
+e2e_log_note "sx7_seeded_memories count=20"
 
 complex_query="refactor performance audit verification adaptive budget retrieval"
 complex_json="$(context_json "$complex_query")"
@@ -78,6 +82,9 @@ assert_jq "$complex_json" '(.data.pack.budget.computedTokens > 1000)' \
 assert_jq "$complex_json" '(.data.pack.budget.classifierContributions.taskKeywordScore > 0)' \
     "true" \
     "sx7_complex_keyword_contribution"
+assert_jq "$complex_json" '(.data.pack.budget.classifierContributions.retrievalEntropy > 0)' \
+    "true" \
+    "sx7_complex_entropy_contribution"
 
 simple_tokens="$(printf '%s' "$simple_json" | jq -r '.data.pack.budget.computedTokens // 0')"
 complex_tokens="$(printf '%s' "$complex_json" | jq -r '.data.pack.budget.computedTokens // 0')"
@@ -101,3 +108,6 @@ complex_sig_2="$(printf '%s' "$complex_again_json" | budget_signature)"
 e2e_log_assert_eq "$complex_sig_1" "$complex_sig_2" "sx7_budget_signature_deterministic"
 
 e2e_log_note "sx7_summary simple_tokens=${simple_tokens} complex_tokens=${complex_tokens}"
+if [ "${EE_TEST_LOG_ASSERTS_FAIL:-0}" -gt 0 ]; then
+    exit 1
+fi

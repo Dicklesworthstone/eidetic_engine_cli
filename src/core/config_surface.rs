@@ -1555,6 +1555,11 @@ fn config_key_spec(key: &str) -> Option<GraphKeySpec> {
             path: &["scoring", "anchor_match_bias_cap"],
             kind: GraphValueKind::ScoringFloat,
         }),
+        crate::config::merge::PACK_ADAPTIVE_BUDGET_KEY => Some(GraphKeySpec {
+            key: crate::config::merge::PACK_ADAPTIVE_BUDGET_KEY,
+            path: &["pack", "adaptive_budget"],
+            kind: GraphValueKind::Bool,
+        }),
         PACK_CANDIDATE_POOL_KEY => Some(GraphKeySpec {
             key: PACK_CANDIDATE_POOL_KEY,
             path: &["pack", "candidate_pool"],
@@ -2078,6 +2083,29 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert!(preview.would_write && !preview.applied);
         assert_eq!(fs::read(path).map_err(|error| error.to_string())?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn adaptive_budget_set_previews_and_round_trips_only_booleans() -> TestResult {
+        let temp = workspace()?;
+        let options = options(temp.path());
+        let key = "pack.adaptive_budget";
+        let path = temp.path().join(".ee/config.toml");
+        let preview = set_config(&options, key, "true", true).map_err(|e| e.to_string())?;
+        assert!(preview.would_write && !preview.applied);
+        assert!(!path.exists());
+        for value in ["true", "false"] {
+            let report = set_config(&options, key, value, false).map_err(|e| e.to_string())?;
+            assert!(report.applied);
+            let configured = get_config(&options, key).map_err(|e| e.to_string())?;
+            assert_eq!(configured.value, value);
+            let before = fs::read(&path).map_err(|e| e.to_string())?;
+            for invalid in ["", "1", "yes", "false\n[storage]"] {
+                assert!(set_config(&options, key, invalid, false).is_err());
+                assert_eq!(fs::read(&path).map_err(|e| e.to_string())?, before);
+            }
+        }
         Ok(())
     }
 
