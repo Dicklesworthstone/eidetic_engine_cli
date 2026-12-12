@@ -31,12 +31,14 @@ write_pack() {
         --read-only "$@" --output "$destination" >/dev/null
 }
 
-# The standard JSON footer includes live slo.actuals.elapsedMs. Keep testing
-# that frame, and compare complete compact frames (including their hashes)
-# without normalizing or skipping any bytes.
+# The standard JSON footer includes live slo.actuals.elapsedMs. Compact packs
+# omit actuals but still report the measured time in an over-budget warning.
+# Keep default coverage and use the existing 2 s warning profile for the
+# byte comparison. Debug builds can take >500 ms even for this one item.
+# Retain every byte, including the content digest and any warning.
 write_pack "$PACK_STANDARD"
-write_pack "$PACK_ONE" --compact
-write_pack "$PACK_TWO" --compact
+write_pack "$PACK_ONE" --compact --resource-profile swarm_heavy
+write_pack "$PACK_TWO" --compact --resource-profile swarm_heavy
 
 if cmp -s "$PACK_ONE" "$PACK_TWO"; then
     e2e_log_assert_eq "identical" "identical" "pack_binary_deterministic_bytes"
