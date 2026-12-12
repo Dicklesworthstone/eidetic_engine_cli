@@ -2049,6 +2049,7 @@ def _grade_evidence(queries: list, instances: dict, judgments: list, by_id: dict
         for instance in occurrences:
             by_line[(instance["path"], instance["line"])].add(label)
     allowed = {"search": {}, "pack": {}}
+    sessions = {b.get("sessionId") for b in bindings.values() if b.get("sessionId")}
     for eid, (path, start, end) in by_id.items():
         for stage in allowed:
             if bindings[eid][stage + "Eligibility"] == "admitted":
@@ -2087,6 +2088,10 @@ def _grade_evidence(queries: list, instances: dict, judgments: list, by_id: dict
                 raise ValueError("duplicate or incomplete concept evidence")
             reached, repeats = set(), 0
             for rank, eid in enumerate(ids):
+                if stage == "search" and eid in sessions:
+                    if locs[rank] is not None or labels[rank] != []:
+                        raise ValueError("session summary claimed evidence")
+                    continue
                 if (eid not in admitted or _judgment_digest(locs[rank]) != _judgment_digest(by_id[eid])
                         or (labels is not None and labels[rank] != sorted(admitted[eid]))):
                     raise ValueError("unsupported label, evidence locator or admission")
@@ -2588,7 +2593,8 @@ def self_test() -> int:
                        **{str(n): ["b", n, n] for n in range(1, 6)}}
         instances = {"diagnosis": [dict(path="a", line=1)], "withheld": [dict(path="a", line=3)],
                      "lesson": [dict(path="a", line=2)] + [dict(path="b", line=n) for n in range(1, 6)]}
-        bindings = {k: dict(searchEligibility="admitted", packEligibility="admitted") for k in coordinates}
+        bindings = {k: dict(searchEligibility="admitted", packEligibility="admitted", sessionId="sess_test")
+                    for k in coordinates}
         bindings["denied"] = dict(searchEligibility="denied", packEligibility="denied")
         questions, answers = [], []
         for qid, required, found, excluded in (
@@ -2616,6 +2622,19 @@ def self_test() -> int:
         checks = [dict(check=f"real_corpus_{stage}_concept_completeness", observed=expected)
                   for stage in ("search", "pack")]
         _verify_concept_floors(totals, checks)
+        mixed = copy.deepcopy(answers)
+        mixed[0]["search_top_ids"].append("sess_test")
+        mixed[0]["search_top_labels"].append([])
+        mixed[0]["search_top_locators"].append(None)
+        check("session summary has no concept credit",
+              _grade_evidence(mixed, instances, questions, coordinates, bindings) == totals)
+        mixed[0]["search_top_labels"][-1] = ["diagnosis"]
+        try:
+            _grade_evidence(mixed, instances, questions, coordinates, bindings)
+        except ValueError as exc:
+            check("session summary cannot claim a concept", "session summary" in str(exc))
+        else:
+            check("session summary cannot claim a concept", False)
         crowded = copy.deepcopy(answers)
         ids = [str(n) for n in range(1, 6)]
         crowded[0].update(search_top_ids=ids, search_top_labels=[["lesson"]] * 5,

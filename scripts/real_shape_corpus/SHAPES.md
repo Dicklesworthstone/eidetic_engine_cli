@@ -156,6 +156,8 @@ rank order, then refill open slots in the original order. Truncated, protected
 and unclassified records stay separate. Session diversity alone says nothing
 about two records being interchangeable. Each group lists one-based positions
 in `ranked_ids` and `locators` so every item can be traced to its own source.
+An imported session summary keeps its original slot and receives no line-level
+credit. Unknown session identities stop the measurement.
 
 For each depth, `available` counts required concepts present in that prefix.
 `displaced` counts those that did not reach the five selected slots. Compare
@@ -166,6 +168,14 @@ adds a required concept. `useful_pack_tokens` sums the CLI token estimates
 for those hits only when all were also selected by the pack. Missing estimates
 stay null. Response byte counts and p95 elapsed seconds come from the actual
 CLI requests, including process startup.
+
+`selection_replay.content_at_40` reports paired changes for the preselected
+depth. Each incident contributes its mean change in distinct required concepts.
+The 95% interval resamples whole incidents 10,000 times with seed 43. Clippy
+and rustfmt share one block because a question spans both. The interval stays
+null with fewer than two independent blocks. Review `new_off_incident` and
+`changed_version_mentions` alongside `lost_required`. A larger count can
+coexist with unrelated advice entering the five slots.
 
 ## Record shapes (mirrors Claude Code 2.0.x, Codex CLI 0.46)
 

@@ -63,6 +63,7 @@ import hmac
 import json
 import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1069,8 +1070,14 @@ def replay_ranks(hits, mode):
     """Pick five slots using public fields only. Every source keeps its own rank."""
     if mode not in REPLAY_ARMS:
         raise Harness("unknown search replay mode")
-    groups = {}
+    groups, fixed = {}, set()
     for rank, hit in enumerate(hits, 1):
+        # A verified session summary is not a span. It can neither supply
+        # a concept nor fill a slot vacated by an equivalent evidence hit.
+        if hit["docId"].startswith("sess_"):
+            fixed.add(rank)
+            groups[rank] = [rank]
+            continue
         md = hit["metadata"]
         if md.get("search_eligibility") != "admitted":
             raise Harness("replay requires independently admitted search hits")
@@ -1089,9 +1096,11 @@ def replay_ranks(hits, mode):
         else:
             key = (scope, value)
         groups.setdefault(key, []).append(rank)
-    first = [members[0] for members in groups.values()]
+    first = [members[0] for members in groups.values() if members[0] not in fixed]
     skipped = sorted(rank for members in groups.values() for rank in members[1:])
-    return {"ranks": (first + skipped)[:5], "groups": list(groups.values())}
+    movable = iter(first + skipped)
+    ranks = [r if r in fixed else next(movable) for r in range(1, min(len(hits), 5) + 1)]
+    return {"ranks": ranks, "groups": list(groups.values())}
 
 
 def replay_selection(hits, labels, required, distractors, pack_costs):
@@ -1102,7 +1111,7 @@ def replay_selection(hits, labels, required, distractors, pack_costs):
         for rank in ranks:
             hit, concepts = hits[rank - 1], labels[rank - 1]
             noise += bool(concepts & distractors)
-            body = hit["metadata"].get("content") or ""
+            body = hit.get("metadata", {}).get("content") or ""
             versions.update(recovery_versions(body))
             if (concepts & required) - covered:
                 # Count lexical units only on the first hit for a needed concept.
@@ -1141,12 +1150,14 @@ def measure_replay(ee, workspace, env, query, inventory, path_by_session, record
             ee, ["search", query["query"], "--workspace", workspace, "--limit", str(limit), "--json"],
             env, workspace, capture=capture, capture_path=path)
         hits = measured_rows("search", code, payload, err)
-        if len(hits) > limit or check_recovered_evidence(inventory, "search", hits) != len(hits):
-            raise Harness("invalid or unbound replay candidates")
         # Check every URI witness, even for ranks that are never selected.
         locs = [locate(hit, path_by_session, record_counts) for hit in hits]
-        if any(loc is None for loc in locs):
-            identity_error("replay hit without a CASS locator")
+        if (len(hits) > limit or check_recovered_evidence(inventory, "search", hits)
+                != sum(loc is not None for loc in locs)):
+            raise Harness("invalid or unbound replay candidates")
+        for hit, loc in zip(hits, locs, strict=True):
+            if loc is None and hit["docId"] not in path_by_session:
+                identity_error("replay hit without a CASS source")
         capture.update(count=len(hits), fallback=payload["data"].get("fallbackReason"),
                        degraded=sorted(degraded_codes(payload.get("degraded"))))
         costs[str(limit)] = capture
@@ -1167,7 +1178,20 @@ def measure_replay(ee, workspace, env, query, inventory, path_by_session, record
             "depths": replay_selection(hits, labels, required, distractors, pack_costs)}
 
 
-def replay_summary(rows):
+def incident_deltas(blocks):
+    """Paired bootstrap over whole incidents. Copies never become new samples."""
+    values = [sum(deltas) / len(deltas) for _, deltas in sorted(blocks.items()) if deltas]
+    result = dict(incidents=len(values), wins=sum(v > 0 for v in values),
+                  losses=sum(v < 0 for v in values), ties=values.count(0),
+                  mean=sum(values) / len(values) if values else None, interval95=None)
+    if len(values) >= 2:
+        rng = random.Random(43)
+        samples = sorted(sum(rng.choices(values, k=len(values))) / len(values) for _ in range(10000))
+        result["interval95"] = [samples[249], samples[9749]]
+    return result
+
+
+def replay_summary(rows, scenario_of, locators):
     observations = [q["replay"] for q in rows]
     totals = {}
     for d in map(str, REPLAY_DEPTHS):
@@ -1186,7 +1210,33 @@ def replay_summary(rows):
         costs[limit] = dict(p95_seconds=sorted(s["seconds"] for s in samples)[math.ceil(.95 * len(samples)) - 1],
                             bytes=sum(s["bytes"] for s in samples),
                             fallbacks=sum(bool(s["fallback"]) for s in samples))
-    return {"queries": len(rows), "costs": costs, "depths": totals}
+    # Only grade the frozen selection after rankings are final. A gain in
+    # mean coverage cannot justify surfacing unrelated or obsolete advice.
+    blocks = collections.defaultdict(dict)
+    unrelated, lost, changed_versions = [], [], []
+    for q in rows:
+        replay = q["replay"]
+        arm = replay["depths"]["40"]["arms"]["content"]
+        incidents = {locators[label]["slug"] for label in q["relevant_labels"]}
+        # One question spans Clippy and rustfmt. Keep both source families in
+        # one resampling block for all questions, including the singletons.
+        block = {"lint" if slug in ("clippy-deny-warnings", "fmt-rule-and-noise") else slug
+                 for slug in incidents}
+        if len(block) != 1:
+            raise Harness("unreviewed cross-incident query", SUPPLY_UNKNOWN)
+        split = q["concepts"]["incident_split"]
+        blocks[split].setdefault(block.pop(), []).append(len(arm["gained"]) - len(arm["lost"]))
+        if any(r > 5 and scenario_of[replay["locators"][r - 1][0]] not in incidents
+               for r in arm["ranks"]):
+            unrelated.append(q["id"])
+        if arm["lost"]:
+            lost.append(q["id"])
+        if arm["version_mentions_lost"] or arm["version_mentions_gained"]:
+            changed_versions.append(q["id"])
+    paired = {name: incident_deltas(block) for name, block in blocks.items()}
+    return {"queries": len(rows), "costs": costs, "depths": totals,
+            "content_at_40": {"paired": paired, "new_off_incident": unrelated,
+                              "lost_required": lost, "changed_version_mentions": changed_versions}}
 
 
 def recovery_selection(pack):
@@ -2093,7 +2143,7 @@ def main():
             m["eligible_concepts"] = concept_totals(per_query)
             summary["per_query"] = per_query
             if args.selection_replay:
-                summary["selection_replay"] = replay_summary(per_query)
+                summary["selection_replay"] = replay_summary(per_query, scenario_of, locators)
             event("concepts", queries=len(per_query), spans=len(inventory),
                   inventory_sha256=summary["grading"]["supply"]["inventory_sha256"],
                   totals=m["eligible_concepts"])
@@ -2380,6 +2430,11 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
         selected == {"ranks": [1, 6, 2, 3, 4], "groups": [[1, 2, 3, 4, 5], [6]]})
     arm("short and empty candidate sets keep their actual size",
         replay_ranks([], "content")["ranks"] == [] and replay_ranks(hits[:2], "content")["ranks"] == [1, 2])
+    summary_hit = {"docId": sid, "metadata": {}}
+    mixed = hits[:2] + [summary_hit] + hits[2:]
+    arm("session summaries cannot gain evidence slots",
+        replay_ranks(mixed, "content")["ranks"] == [1, 7, 3, 2, 4]
+        and replay_ranks(hits[:5] + [summary_hit], "content")["ranks"] == [1, 2, 3, 4, 5])
     for mode in ("raw", "hash", "session"):
         arm(f"distinct {mode} keys preserve original ranks",
             replay_ranks(hits, mode)["ranks"] == [1, 2, 3, 4, 5])
@@ -2391,7 +2446,7 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
         arm(f"separate {field} witness {value}", replay_ranks(
             [hits[0], changed], "content")["groups"] == [[1], [2]])
     try:
-        replay_ranks([dict(metadata=dict(public, search_eligibility="denied"))], "content")
+        replay_ranks([dict(docId="denied", metadata=dict(public, search_eligibility="denied"))], "content")
     except Harness:
         arm("no authorization through equivalence", True)
     else:
@@ -2404,6 +2459,20 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     arm("judgments cannot change chosen ranks",
         replay_selection(hits, [set()] * 6, admitted, set(), {})["20"]["arms"]["content"]["ranks"]
         == selected["ranks"])
+    arm("one incident cannot yield a confidence interval",
+        incident_deltas({"a": [1] * 20})["interval95"] is None)
+    comparison = incident_deltas({"a": [1] * 20, "b": [-1], "c": [0]})
+    arm("copies do not outweigh a lost incident",
+        comparison == incident_deltas({"b": [-1], "a": [1], "c": [0]})
+        and comparison["mean"] == 0 and comparison["wins"] == comparison["losses"] == 1
+        and comparison["interval95"][0] < 0 < comparison["interval95"][1])
+    for status in ("expired", "revoked", "quarantined"):
+        try:
+            replay_ranks([hits[0], dict(docId="other", metadata=dict(public, search_eligibility=status))], "content")
+        except Harness:
+            arm(f"equivalent {status} evidence cannot join a group", True)
+        else:
+            arm(f"equivalent {status} evidence cannot join a group", False)
     for expected, multi in ((False, crowded), (True, both)):
         grouped = concept_totals([dict(concepts=dict(search=row, pack=row, citation=row))
                                   for row in (single, multi, absent)])
