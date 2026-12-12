@@ -7698,14 +7698,9 @@ async fn build_empty_index(
 /// frankensearch d117ce1f ("make Quill the lexical feature backend") left
 /// `IndexBuilder` without a Tantivy write arm for the `lexical-tantivy`
 /// (cass-compat) lane ee stays on, so full rebuilds stopped producing
-/// `<index_dir>/lexical`. This replicates the retired
-/// `lexical`-without-`quill` builder arm exactly: skip when there are no
-/// staged documents (the old arm never created the directory then), admit
-/// every source document with per-document failures logged and non-fatal
-/// (they surface later as a persisted-count mismatch in
-/// `verify_published_tier_counts`, matching the old ignored-receipt
-/// semantics), and keep create/commit failures fatal — a half-written
-/// lexical index is worse than an absent arm.
+/// `<index_dir>/lexical`. Build the complete staged generation in a stable
+/// physical order before publishing the adapter's ordinal table. A failed
+/// insertion must abort the generation before the publication barrier.
 #[cfg(feature = "lexical-bm25")]
 pub(crate) async fn build_lexical_tier(
     cx: &asupersync::Cx,
@@ -7717,37 +7712,15 @@ pub(crate) async fn build_lexical_tier(
         return Ok(());
     }
     let lexical_path = index_dir.join(LEXICAL_INDEX_SUBDIR);
-    let lexical = crate::search::create_lexical_index(&lexical_path).map_err(|error| {
-        IndexRebuildError::Index(format!("failed to create lexical tier: {error}"))
-    })?;
-    for document in documents {
-        match lexical.index_document(cx, document).await {
-            Ok(()) => {}
-            Err(error @ SearchError::Cancelled { .. }) => {
-                return Err(map_index_search_error(
-                    cx,
-                    "lexical indexing cancelled",
-                    error,
-                ));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    doc_id = %document.id,
-                    error = %error,
-                    "lexical indexing failed for document"
-                );
-            }
-        }
-        index_checkpoint(cx)?;
-    }
-    lexical
+    crate::search::write_ordered_lexical_generation(cx, &lexical_path, documents)
+        .map_err(|error| map_index_search_error(cx, "failed to build lexical tier", error))?;
+    // Frankensearch reconstructs the dense ID table from the stored ordinal
+    // column on open. Let the adapter own its sidecar format and validation.
+    crate::search::open_lexical_index(&lexical_path)
+        .map_err(|error| map_index_search_error(cx, "failed to reopen lexical tier", error))?
         .commit(cx)
         .await
         .map_err(|error| map_index_search_error(cx, "failed to commit lexical tier", error))?;
-    drop(lexical);
-    crate::search::consolidate_lexical_segments(&lexical_path).map_err(|error| {
-        map_index_search_error(cx, "failed to consolidate lexical tier segments", error)
-    })?;
     index_checkpoint(cx)
 }
 
