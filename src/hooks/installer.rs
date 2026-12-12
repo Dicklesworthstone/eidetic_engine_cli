@@ -2352,10 +2352,20 @@ fn audit_harness_hook_snippet(
         };
     };
 
-    let Some(entries) = document
+    // An upgrade from the old Claude Code hook must show "stale" rather
+    // than "missing": the old PostToolUse registration is still active and
+    // invokes a no-op interpreter after every successful Bash call.
+    let current_entries = document
         .pointer(&format!("/hooks/{}", snippet.event))
-        .and_then(serde_json::Value::as_array)
-    else {
+        .and_then(serde_json::Value::as_array);
+    let legacy_entries = if target == HarnessHookTarget::ClaudeCode
+        && snippet.id == "ee-journal-bash-failure"
+    {
+        document.pointer("/hooks/PostToolUse").and_then(serde_json::Value::as_array)
+    } else {
+        None
+    };
+    let Some(entries) = current_entries.or(legacy_entries) else {
         return HarnessHookInstallAuditFinding {
             code: "missing_hook".to_owned(),
             status: "missing_hook".to_owned(),
