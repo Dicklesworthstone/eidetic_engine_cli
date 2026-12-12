@@ -771,13 +771,17 @@ def recovery_spans(backup):
     rows = {}
     for path in sorted(glob.glob(os.path.join(glob.escape(backup["backupPath"]), "derived",
                                               "cass", "evidence-spans-*.json"))):
-        with open(path, encoding="utf-8") as stream:
-            chunk = json.load(stream)
-        if chunk.get("schema") != "ee.backup.derived.cass_evidence_spans.v1":
+        try:
+            with open(path, encoding="utf-8") as stream:
+                chunk = json.load(stream)
+        except (OSError, ValueError):
+            raise Harness("unreadable recovery evidence chunk") from None
+        if (not isinstance(chunk, dict) or chunk.get("schema") != "ee.backup.derived.cass_evidence_spans.v1"
+                or not isinstance(chunk.get("evidenceSpans"), list)):
             raise Harness("unexpected recovery evidence schema")
         for row in chunk["evidenceSpans"]:
-            key = row["id"]
-            if not key or key in rows:
+            key = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(key, str) or not key or key in rows:
                 raise Harness("missing or duplicate evidence identity")
             rows[key] = row
     inventory = backup["recoveryInventory"]
@@ -811,7 +815,8 @@ def recovery_diff(before, after):
             transitions[f"{surface}.{a}.{b}"] += 1
             # backup_evidence_export::redact_evidence deliberately clears the
             # original provenance binding. Re-admission requires new evidence.
-            if not (b == "denied" and new["secretRedactionStatus"] == "redacted"
+            redaction_status = new.get("secretRedactionStatus")
+            if not (b == "denied" and redaction_status == "redacted"
                     and new["searchEligibility"] == new["packEligibility"] == "denied"
                     and new["redactionClassesJson"] == '["backup_redaction"]'
                     and new["canonicalProvenanceRevision"] == 0
@@ -1784,10 +1789,12 @@ def self_test(ee=None, keep=False):
                         securityPolicyEpoch=1, sessionId="test", startLine=1, endLine=1,
                         excerpt="use version 1", searchEligibility="admitted", packEligibility="admitted")
         quarantined = dict(original, searchEligibility="quarantined", packEligibility="quarantined")
-        denied = dict(original, searchEligibility="denied", packEligibility="denied",
-                      canonicalProvenanceRevision=0, securityPolicyEpoch=0, canonicalExcerptHash=None,
-                      contentHash="h2", excerpt="[redacted]", secretRedactionStatus="redacted",
-                      redactionClassesJson='["backup_redaction"]')
+        denied = {
+            **original, "searchEligibility": "denied", "packEligibility": "denied",
+            "canonicalProvenanceRevision": 0, "securityPolicyEpoch": 0, "canonicalExcerptHash": None,
+            "contentHash": "h2", "excerpt": "[redacted]", "secretRedactionStatus": "redacted",
+            "redactionClassesJson": '["backup_redaction"]',
+        }
         before = {"a": original, "b": quarantined}
         arm("unchanged restored inventory", not any(recovery_diff(before, before).values()))
         delta = recovery_diff(before, {"a": denied, "b": denied})
