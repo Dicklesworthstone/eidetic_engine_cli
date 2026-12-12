@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[path = "support/isolated_ee.rs"]
@@ -372,8 +372,14 @@ fn pack_quality_ignores_unrelated_global_writes_without_a_model() -> TestResult 
         Ok(value)
     };
     let empty = evaluate()?;
-    let write = isolated_ee::isolated_ee_command(&root)?
-        .current_dir(&root)
+    write_unrelated_global(&root)?;
+    assert_eq!(empty, evaluate()?);
+    Ok(())
+}
+
+fn write_unrelated_global(root: &Path) -> TestResult {
+    let write = isolated_ee::isolated_ee_command(root)?
+        .current_dir(root)
         .args([
             "remember",
             "--global",
@@ -391,13 +397,12 @@ fn pack_quality_ignores_unrelated_global_writes_without_a_model() -> TestResult 
             "failed to seed the isolated global store: {write:?}"
         ));
     }
-    assert_eq!(empty, evaluate()?);
     Ok(())
 }
 
 #[test]
 fn pack_quality_batch_reports_every_case_and_propagates_regressions() -> TestResult {
-    let root = Path::new("tests/fixtures/eval");
+    let root = &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval");
     let mut expected = BTreeSet::new();
     for fixture in ee::eval::discover_fixtures(root).map_err(|error| error.to_string())? {
         let scenario =
@@ -408,19 +413,66 @@ fn pack_quality_batch_reports_every_case_and_propagates_regressions() -> TestRes
             }
         }
     }
-    assert!(!expected.is_empty());
-    let output = run_ee(&[
-        "--json",
-        "eval",
-        "run",
-        "--pack-quality",
-        "--fixture-dir",
-        root.to_str().ok_or("fixture path is not UTF-8")?,
-    ])?;
+    assert_eq!(expected.len(), 13, "review changes to the evaluated corpus");
+    let mut binary = std::fs::File::open(env!("CARGO_BIN_EXE_ee")).map_err(|e| e.to_string())?;
+    let mut digest = blake3::Hasher::new();
+    std::io::copy(&mut binary, &mut digest).map_err(|e| e.to_string())?;
+    let binary_hash = digest.finalize().to_hex().to_string();
+    let mut baseline: Option<BTreeMap<String, Value>> = None;
+    for populated in [false, true] {
+        let home = isolated_ee::outside_workspace_tempdir()?.keep();
+        let global = home.join("xdg-data/ee/global/ee.db");
+        if populated {
+            write_unrelated_global(&home)?;
+        }
+        for attempt in 1..=2 {
+            assert_eq!(global.is_file(), populated);
+            let started = std::time::Instant::now();
+            let output = isolated_ee::isolated_ee_command(&home)?
+                .current_dir(&home)
+                .args(["--json", "eval", "run", "--pack-quality", "--fixture-dir"])
+                .arg(root)
+                .output()
+                .map_err(|error| format!("run quality matrix: {error}"))?;
+            let elapsed = started.elapsed().as_millis();
+            let (cases, artifacts) = checked_batch(&output, expected.clone())?;
+            let receipt = serde_json::json!({
+                "binaryBlake3": binary_hash, "populated": populated, "attempt": attempt,
+                "elapsedMs": elapsed, "exit": output.status.code(), "artifacts": artifacts,
+                "cases": cases.len(), "stderrBytes": output.stderr.len()
+            });
+            eprintln!("EE_QUALITY_BATCH={receipt}");
+            assert_eq!(global.is_file(), populated);
+            if let Some(original) = &baseline {
+                for (id, case) in &cases {
+                    assert_eq!(original.get(id), Some(case), "judgment changed for {id}");
+                }
+            } else {
+                baseline = Some(cases);
+            }
+        }
+    }
+    Ok(())
+}
+
+type BatchEvidence = (BTreeMap<String, Value>, BTreeMap<String, String>);
+
+fn checked_batch(
+    output: &std::process::Output,
+    mut expected: BTreeSet<(String, String)>,
+) -> Result<BatchEvidence, String> {
     let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
     let reports = value["data"]["reports"]
         .as_array()
         .ok_or("missing reports")?;
+    let paths = value["data"]["artifactPaths"]
+        .as_array()
+        .ok_or("missing batch artifacts")?;
+    if expected.is_empty() || reports.is_empty() || paths.len() != expected.len() {
+        return Err("empty or incomplete quality batch".into());
+    }
+    let mut cases = BTreeMap::new();
+    let mut artifacts = BTreeMap::new();
     let mut regression = false;
     for report in reports {
         let id = report["fixture_id"].as_str().ok_or("missing fixture ID")?;
@@ -431,6 +483,33 @@ fn pack_quality_batch_reports_every_case_and_propagates_regressions() -> TestRes
         for case in comparisons {
             let case_id = case["case_id"].as_str().ok_or("missing case ID")?;
             assert!(expected.remove(&(id.to_owned(), case_id.to_owned())));
+            let artifact = paths
+                .iter()
+                .find(|entry| entry["fixtureId"] == id && entry["caseId"] == case_id)
+                .ok_or_else(|| format!("missing artifact for {case_id}"))?;
+            let path = Path::new(artifact["stdout"].as_str().ok_or("missing pack path")?);
+            let workspace = Path::new(artifact["workspace"].as_str().ok_or("missing workspace")?);
+            assert_eq!(path, workspace.join("pack.json"));
+            assert_eq!(
+                artifact["workspaceId"],
+                ee::core::workspace::stable_workspace_id(workspace)
+            );
+            let bytes = std::fs::read(path).map_err(|error| format!("read {case_id}: {error}"))?;
+            let pack: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let items = pack["data"]["pack"]["items"]
+                .as_array()
+                .ok_or("missing pack items")?;
+            let ids: Vec<_> = items.iter().map(|item| item["memoryId"].clone()).collect();
+            assert_eq!(case["actual_selected_ids"], Value::Array(ids), "{case_id}");
+            assert_eq!(
+                case["actual_tokens_used"],
+                pack["data"]["pack"]["budget"]["usedTokens"]
+            );
+            artifacts.insert(
+                case_id.to_owned(),
+                blake3::hash(&bytes).to_hex().to_string(),
+            );
+            assert!(cases.insert(case_id.to_owned(), case.clone()).is_none());
             regression |= case["verdict"] == "regression";
             eprintln!("EE_PACK_QUALITY_CASE={case}");
             assert_eq!(case["token_budget_passed"], true, "{case_id}");
@@ -470,7 +549,7 @@ fn pack_quality_batch_reports_every_case_and_propagates_regressions() -> TestRes
             Some(ee::models::ProcessExitCode::EvalFailure as i32)
         );
     }
-    Ok(())
+    Ok((cases, artifacts))
 }
 
 #[test]
