@@ -284,7 +284,8 @@ def model_env(model_cache, download=None):
 
 def registered_env_names(path=None):
     """Every `"EE_*"` string literal in src/config/env_registry.rs."""
-    source = open(path or ENV_REGISTRY).read()
+    with open(path or ENV_REGISTRY, encoding="utf-8") as registry:
+        source = registry.read()
     return set(re.findall(r'"(EE_[A-Z0-9_]+)"', source))
 
 
@@ -801,31 +802,73 @@ def recovery_spans(backup):
 def recovery_diff(before, after):
     """Count transitions by stable ID. Equal counts do not establish equal policy."""
     transitions = collections.Counter()
-    changed = unexplained = 0
-    revision = ("contentHash", "canonicalExcerptHash", "canonicalProvenanceRevision",
-                "securityPolicyEpoch", "sessionId", "startLine", "endLine", "excerpt")
+    changed = unexplained = unexpected = 0
+    # Only these fields can change in backup_evidence_export::redact_evidence.
+    # A redaction label cannot explain a changed subject, source or line range.
+    redacted_fields = {
+        "cassSpanId", "upstreamRefHash", "role", "metadataJson", "excerpt", "contentHash",
+        "canonicalExcerptHash", "canonicalProvenanceRevision", "securityPolicyEpoch",
+        "secretRedactionStatus", "redactionClassesJson", "searchEligibility", "packEligibility",
+    }
     for key in before.keys() & after.keys():
         old, new = before[key], after[key]
-        different = any(old[k] != new[k] for k in revision)
-        changed += different
+        if old == new:
+            continue
+        changed += 1
+        redacted = (
+            old.keys() == new.keys()
+            and all(old[k] == new[k] for k in old.keys() - redacted_fields)
+            and old["canonicalProvenanceRevision"] > 0 and old["securityPolicyEpoch"] > 0
+            and old["canonicalExcerptHash"] == old["contentHash"]
+            and old["excerpt"] != new["excerpt"] and old["contentHash"] != new["contentHash"]
+            and new["searchEligibility"] == new["packEligibility"] == "denied"
+            and new.get("secretRedactionStatus") == "redacted"
+            and new.get("redactionClassesJson") == '["backup_redaction"]'
+            and new["canonicalProvenanceRevision"] == 0 and new["securityPolicyEpoch"] == 0
+            and new["canonicalExcerptHash"] is None and new.get("metadataJson") is None
+        )
+        unexpected += not redacted
         for surface in ("search", "pack"):
             a, b = old[surface + "Eligibility"], new[surface + "Eligibility"]
             if a == b:
                 continue
             transitions[f"{surface}.{a}.{b}"] += 1
-            # backup_evidence_export::redact_evidence deliberately clears the
-            # original provenance binding. Re-admission requires new evidence.
-            redaction_status = new.get("secretRedactionStatus")
-            if not (b == "denied" and redaction_status == "redacted"
-                    and new["searchEligibility"] == new["packEligibility"] == "denied"
-                    and new["redactionClassesJson"] == '["backup_redaction"]'
-                    and new["canonicalProvenanceRevision"] == 0
-                    and new["securityPolicyEpoch"] == 0
-                    and new["canonicalExcerptHash"] is None):
-                unexplained += 1
+            unexplained += not redacted
     return {"missing": len(before.keys() - after.keys()), "added": len(after.keys() - before.keys()),
             "changed_revisions": changed, "transitions": dict(sorted(transitions.items())),
+            "unexpected_revisions": unexpected,
             "unexplained_transitions": unexplained}
+
+
+def check_recovered_evidence(inventory, surface, items):
+    """Check actual public hits against this store's export, including revoked rows."""
+    count = 0
+    for item in items:
+        if surface == "pack":
+            key = item.get("evidenceSpanId")
+            if not key and item.get("entityKind") != "evidence_span":
+                continue
+            binding = {k: item.get(k) for k in ("sessionId", "startLine", "endLine")}
+        else:
+            key = item.get("docId")
+            metadata = item.get("metadata") or {}
+            if not str(key).startswith("ev_") and metadata.get("kind") != "evidence_span":
+                continue
+            binding = {
+                "sessionId": metadata.get("session_id"), "startLine": metadata.get("start_line"),
+                "endLine": metadata.get("end_line"), "contentHash": metadata.get("content_hash"),
+                "securityPolicyEpoch": metadata.get("security_policy_epoch"),
+                "canonicalProvenanceRevision": metadata.get("canonical_provenance_revision"),
+            }
+        span = inventory.get(key)
+        if not span or span[surface + "Eligibility"] != "admitted":
+            raise Harness(f"{surface} returned unknown or ineligible recovery evidence")
+        if (span["securityPolicyEpoch"] <= 0 or span["canonicalProvenanceRevision"] <= 0
+                or span["canonicalExcerptHash"] != span["contentHash"]
+                or any(str(span[k]) != str(v) for k, v in binding.items())):
+            raise Harness(f"{surface} recovery evidence binding changed")
+        count += 1
+    return count
 
 
 def recovery_selection(pack):
@@ -908,6 +951,8 @@ def compare_recovery(ee, workspace, env, queries, report):
         return data
 
     stores = {"source": workspace}
+    inventories = {}
+    checked = report["checked_evidence"] = {}
     original = None
     for mode in ("none", "minimal"):
         backup = call(mode + ".create", workspace, "backup", "create", "--redaction", mode)
@@ -916,13 +961,16 @@ def compare_recovery(ee, workspace, env, queries, report):
         rows = recovery_spans(backup)
         if original is None:
             original = rows
+            inventories["source"] = rows
+        inventories[mode] = rows
         delta = recovery_diff(original, rows)
         report[mode] = {"export": delta, "inventory": backup["recoveryInventory"]["evidenceAdmission"]}
         for surface in ("search", "pack"):
             source_counts = collections.Counter(r[surface + "Eligibility"] for r in original.values())
             if source_counts != collections.Counter(report[mode]["inventory"]["source" + surface.title()]):
                 raise Harness("source admission counts disagree with the private evidence inventory")
-        if delta["missing"] or delta["added"] or delta["unexplained_transitions"]:
+        if (delta["missing"] or delta["added"] or delta["unexpected_revisions"]
+                or delta["unexplained_transitions"]):
             raise Harness("export lost evidence or changed eligibility without a redaction revision")
         verified = call(mode + ".verify", workspace, "backup", "verify", backup["backupPath"])
         issues = sorted(degraded_codes(verified.get("issues")))
@@ -950,6 +998,7 @@ def compare_recovery(ee, workspace, env, queries, report):
         if any(actual.values()):
             raise Harness("restored identities, revisions or policy differ from the export")
     for name, ws in stores.items():
+        checked[name] = {"pack": 0, "search": 0}
         if call(name + ".rebuild", ws, "index", "rebuild").get("status") != "success":
             raise Harness("recovered index rebuild did not succeed")
     instant = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -961,6 +1010,7 @@ def compare_recovery(ee, workspace, env, queries, report):
                 data = call(f"{name}.pack.{q['id']}.{attempt}", ws, "pack", q["query"], "--read-only",
                             "--as-of", instant, "--max-tokens", "1600")
                 selection = recovery_selection(data["pack"])
+                checked[name]["pack"] += check_recovered_evidence(inventories[name], "pack", data["pack"]["items"])
                 if attempt == 2 and selections[name] != selection:
                     raise Harness(f"non-repeatable recovery pack for {name} on {q['id']}")
                 selections[name] = selection
@@ -994,6 +1044,7 @@ def compare_recovery(ee, workspace, env, queries, report):
             data = call(f"{name}.search.{q['id']}", ws, "search", q["query"],
                         "--as-of", instant, "--limit", "60")
             observed[name] = recovery_search(data)
+            checked[name]["search"] += check_recovered_evidence(inventories[name], "search", data["results"])
         for mode in ("none", "minimal"):
             row = rows[q["id"], mode]
             delta = recovery_search_diff(observed["source"], observed[mode])
@@ -1004,6 +1055,8 @@ def compare_recovery(ee, workspace, env, queries, report):
     report["search_divergent"] = sum(row["first_observed_difference"] == "search" for row in comparisons)
     if not any(row["search"]["shared"] for row in comparisons if row["mode"] == "none"):
         raise Harness("recovery lacks a shared private search result")
+    if any(count == 0 for store in checked.values() for count in store.values()):
+        raise Harness("recovery lacks a positive evidence control on a required surface")
 
 
 def apply_plausible_irrelevant_control(metrics):
@@ -1239,7 +1292,8 @@ def main():
         problems = generate.validate(corpus)
         if problems:
             raise Harness("corpus shape precheck failed: " + "; ".join(problems[:5]))
-        judgments = json.load(open(os.path.join(corpus, "judgments.json")))
+        with open(os.path.join(corpus, "judgments.json"), encoding="utf-8") as stream:
+            judgments = json.load(stream)
         locators = manifest["labels"]
         originals = label_index({label: [where] for label, where in locators.items()})
         equivalents = label_index(manifest["label_instances"])
@@ -1315,7 +1369,8 @@ def main():
         else:
             code, payload, elapsed, err = run_ee(
                 ee, ["import", "cass", "--workspace", workspace, "--limit", "100000", "--json"], env, workspace, timeout=7200)
-            json.dump(payload, open(os.path.join(out, "import.json"), "w"), indent=1)
+            with open(os.path.join(out, "import.json"), "w", encoding="utf-8") as stream:
+                json.dump(payload, stream, indent=1)
             event("import", exit=code, seconds=round(elapsed, 3))
             if code != 0 or payload is None:
                 raise Harness(f"ee import cass failed ({code}): {describe_envelope(payload, err)}")
@@ -1673,7 +1728,8 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
         manifest["total_records"] == 4009
         and sum(map(len, manifest["label_instances"].values())) == 1485)
     arm("scaled corpus passes strict shape and identity validation", generate.validate(corpus) == [])
-    judgments = json.load(open(os.path.join(corpus, "judgments.json")))
+    with open(os.path.join(corpus, "judgments.json"), encoding="utf-8") as stream:
+        judgments = json.load(stream)
     query = judgments["retrieval"][0]
     relevant = set(query["relevant"])
     label = sorted(relevant)[0]
@@ -1863,6 +1919,7 @@ def self_test(ee=None, keep=False):
         print("RECOVERY arms:")
         original = dict(contentHash="h1", canonicalExcerptHash="h1", canonicalProvenanceRevision=1,
                         securityPolicyEpoch=1, sessionId="test", startLine=1, endLine=1,
+                        workspaceId="test", secretRedactionStatus="clean", redactionClassesJson="[]",
                         excerpt="use version 1", searchEligibility="admitted", packEligibility="admitted")
         quarantined = dict(original, searchEligibility="quarantined", packEligibility="quarantined")
         denied = {
@@ -1886,6 +1943,31 @@ def self_test(ee=None, keep=False):
         arm("denial without explicit policy marker",
             recovery_diff({"a": original}, {"a": dict(denied, redactionClassesJson="[]")})[
                 "unexplained_transitions"] == 2)
+        for field, value in (("workspaceId", "other"), ("sessionId", "other"),
+                             ("startLine", 7), ("securityPolicyEpoch", 2)):
+            tampered = recovery_diff({"a": original}, {"a": dict(denied, **{field: value})})
+            arm(f"redaction does not explain a changed {field}",
+                tampered["unexpected_revisions"] == 1 and tampered["unexplained_transitions"] == 2)
+        arm("unrelated revision with stable admission refused",
+            recovery_diff(before, dict(before, a=dict(original, securityPolicyEpoch=2)))[
+                "unexpected_revisions"] == 1)
+        for surface, hit in [
+            ("pack", dict(evidenceSpanId="ev_a", sessionId="test", startLine=1, endLine=1)),
+            ("search", dict(docId="ev_a", metadata=dict(
+                session_id="test", start_line="1", end_line="1", content_hash="h1",
+                security_policy_epoch="1", canonical_provenance_revision="1"))),
+        ]:
+            arm(f"{surface} checks admitted source", check_recovered_evidence(
+                {"ev_a": original}, surface, [hit]) == 1)
+            for label, bad in [("revoked", denied), ("quarantined", quarantined),
+                               ("other subject", dict(original, sessionId="other")),
+                               ("stale epoch", dict(original, securityPolicyEpoch=0))]:
+                try:
+                    check_recovered_evidence({"ev_a": bad}, surface, [hit])
+                except Harness:
+                    arm(f"{surface} rejects {label} evidence", True)
+                else:
+                    arm(f"{surface} rejects {label} evidence", False)
         item = dict(content="use version 1", evidenceSpanId="a", entityRevision="r1", provenance=["p"])
         pack = dict(items=[item], selectionAudit={"candidateCount": 1}, skippedTotal=0)
         selected = recovery_selection(pack)
