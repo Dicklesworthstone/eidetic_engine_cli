@@ -54,6 +54,9 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import collections
+import datetime
+import glob
 import hashlib
 import json
 import math
@@ -759,6 +762,171 @@ def checked_embedding(status, expected):
             ("fast_model_id", "mode", "semantic", "source", "vector_coverage")}
 
 
+def recovery_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def recovery_spans(backup):
+    """Read only evidence chunks under the synthetic corpus backup."""
+    rows = {}
+    for path in sorted(glob.glob(os.path.join(glob.escape(backup["backupPath"]), "derived",
+                                              "cass", "evidence-spans-*.json"))):
+        with open(path, encoding="utf-8") as stream:
+            chunk = json.load(stream)
+        if chunk.get("schema") != "ee.backup.derived.cass_evidence_spans.v1":
+            raise Harness("unexpected recovery evidence schema")
+        for row in chunk["evidenceSpans"]:
+            key = row["id"]
+            if not key or key in rows:
+                raise Harness("missing or duplicate evidence identity")
+            rows[key] = row
+    inventory = backup["recoveryInventory"]
+    if (not rows or inventory.get("snapshotCoverageComplete") is not True
+            or inventory.get("schemaCoverageComplete") is not True):
+        raise Harness("missing or incomplete recovery inventory")
+    for surface in ("search", "pack"):
+        actual = collections.Counter(r[surface + "Eligibility"] for r in rows.values())
+        expected = inventory["evidenceAdmission"]["exported" + surface.title()]
+        if (set(expected) != {"admitted", "quarantined", "denied"}
+                or any(type(n) is not int or n < 0 for n in expected.values())
+                or actual != collections.Counter(expected)):
+            raise Harness("recovery spans disagree with exported admission counts")
+    return rows
+
+
+def recovery_diff(before, after):
+    """Count transitions by stable ID. Equal counts do not establish equal policy."""
+    transitions = collections.Counter()
+    changed = unexplained = 0
+    revision = ("contentHash", "canonicalExcerptHash", "canonicalProvenanceRevision",
+                "securityPolicyEpoch", "sessionId", "startLine", "endLine", "excerpt")
+    for key in before.keys() & after.keys():
+        old, new = before[key], after[key]
+        different = any(old[k] != new[k] for k in revision)
+        changed += different
+        for surface in ("search", "pack"):
+            a, b = old[surface + "Eligibility"], new[surface + "Eligibility"]
+            if a == b:
+                continue
+            transitions[f"{surface}.{a}.{b}"] += 1
+            # backup_evidence_export::redact_evidence deliberately clears the
+            # original provenance binding. Re-admission requires new evidence.
+            if not (b == "denied" and new["secretRedactionStatus"] == "redacted"
+                    and new["searchEligibility"] == new["packEligibility"] == "denied"
+                    and new["redactionClassesJson"] == '["backup_redaction"]'
+                    and new["canonicalProvenanceRevision"] == 0
+                    and new["securityPolicyEpoch"] == 0
+                    and new["canonicalExcerptHash"] is None):
+                unexplained += 1
+    return {"missing": len(before.keys() - after.keys()), "added": len(after.keys() - before.keys()),
+            "changed_revisions": changed, "transitions": dict(sorted(transitions.items())),
+            "unexplained_transitions": unexplained}
+
+
+def recovery_selection(pack):
+    """Retain order and exact revisions, never raw excerpts, paths or query text."""
+    ranked, scores, citations = [], [], []
+    for row in pack["items"]:
+        identity = row.get("evidenceSpanId") or row.get("memoryId") or row.get("ruleId")
+        if not identity or not row.get("provenance") or not row.get("content"):
+            raise Harness("recovery item lacks identity, content or citation")
+        if row.get("evidenceSpanId") and not row.get("entityRevision"):
+            raise Harness("recovered evidence lacks revision")
+        ranked.append(recovery_digest([identity, row.get("entityRevision"), row["content"]]))
+        citations.append(recovery_digest(row["provenance"]))
+        scores.append(recovery_digest(row.get("scores")))
+    return {"ranked": ranked, "scores": scores, "citations": citations,
+            "candidates": pack["selectionAudit"]["candidateCount"],
+            "omissions": recovery_digest([pack["skippedTotal"], pack.get("skipped")])}
+
+
+def compare_recovery(ee, workspace, env, queries, report):
+    """Exercise both backup modes on generated data. Never change the source policy."""
+    receipts = report["commands"] = []
+
+    def call(phase, ws, *args):
+        rc, body, seconds, _ = run_ee(ee, [*args, "--workspace", ws, "--json"], env, ws)
+        data = body.get("data") if isinstance(body, dict) else None
+        status = data.get("status") if isinstance(data, dict) else None
+        receipts.append({"phase": phase, "exit": rc, "status": status, "seconds": seconds})
+        if rc or not isinstance(data, dict) or body.get("success") is not True:
+            raise Harness(f"recovery command failed at {phase} (exit {rc})")
+        return data
+
+    stores = {"source": workspace}
+    original = None
+    for mode in ("none", "minimal"):
+        backup = call(mode + ".create", workspace, "backup", "create", "--redaction", mode)
+        if backup.get("status") != "completed" or backup.get("redactionLevel") != mode:
+            raise Harness("backup did not honor requested redaction")
+        rows = recovery_spans(backup)
+        if original is None:
+            original = rows
+        delta = recovery_diff(original, rows)
+        report[mode] = {"export": delta, "inventory": backup["recoveryInventory"]["evidenceAdmission"]}
+        for surface in ("search", "pack"):
+            source_counts = collections.Counter(r[surface + "Eligibility"] for r in original.values())
+            if source_counts != collections.Counter(report[mode]["inventory"]["source" + surface.title()]):
+                raise Harness("source admission counts disagree with the private evidence inventory")
+        if delta["missing"] or delta["added"] or delta["unexplained_transitions"]:
+            raise Harness("export lost evidence or changed eligibility without a redaction revision")
+        verified = call(mode + ".verify", workspace, "backup", "verify", backup["backupPath"])
+        issues = sorted(degraded_codes(verified.get("issues")))
+        report[mode]["verify_issues"] = issues
+        reduced = bool(delta["transitions"])
+        expected_status = "degraded" if reduced else "verified"
+        if (verified.get("manifestHash") != backup["manifestHash"] or verified.get("status") != expected_status
+                or issues != (["backup_evidence_admission_reduced"] if reduced else [])):
+            raise Harness("backup verification status or issues did not match the actual policy delta")
+        side = stores[mode] = tempfile.mkdtemp(prefix="restore-" + mode + "-",
+                                              dir=os.path.dirname(workspace))
+        restored = call(mode + ".restore", workspace, "backup", "restore", backup["backupPath"],
+                        "--side-path", side)
+        if (restored.get("sourceManifestHash") != backup["manifestHash"]
+                or restored.get("status") != ("degraded" if reduced else "completed")
+                or restored.get("importStatus") != "completed"
+                or sorted(degraded_codes(restored.get("degraded"))) != issues
+                or restored["counts"].get("evidenceSpansRestored") != len(rows)):
+            raise Harness("restore status, source manifest or evidence count mismatch")
+        reread = call(mode + ".inventory", side, "backup", "create", "--redaction", "none")
+        if reread.get("redactionLevel") != "none" or reread.get("status") != "completed":
+            raise Harness("missing restored private inventory")
+        actual = recovery_diff(rows, recovery_spans(reread))
+        report[mode]["restore"] = actual
+        if any(actual.values()):
+            raise Harness("restored identities, revisions or policy differ from the export")
+    for name, ws in stores.items():
+        if call(name + ".rebuild", ws, "index", "rebuild").get("status") != "success":
+            raise Harness("recovered index rebuild did not succeed")
+    instant = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    comparisons = report["comparisons"] = []
+    for q in queries:
+        selections = {}
+        for name, ws in stores.items():
+            for attempt in (1, 2):
+                data = call(f"{name}.pack.{q['id']}.{attempt}", ws, "pack", q["query"], "--read-only",
+                            "--as-of", instant, "--max-tokens", "1600")
+                selection = recovery_selection(data["pack"])
+                if attempt == 2 and selections[name] != selection:
+                    raise Harness(f"non-repeatable recovery pack for {name} on {q['id']}")
+                selections[name] = selection
+        source = selections["source"]
+        for mode in ("none", "minimal"):
+            other = selections[mode]
+            a, b = source["ranked"], other["ranked"]
+            first = next((i for i, (x, y) in enumerate(zip(a, b), 1) if x != y),
+                         min(len(a), len(b)) + 1 if len(a) != len(b) else None)
+            comparisons.append({"query_id": q["id"], "mode": mode, "first_rank_delta": first,
+                                "source_count": len(a), "restored_count": len(b),
+                                "added": sum((collections.Counter(b) - collections.Counter(a)).values()),
+                                "missing": sum((collections.Counter(a) - collections.Counter(b)).values()),
+                                "different": [k for k in source if source[k] != other[k]],
+                                "source_digests": {k: recovery_digest(v) for k, v in source.items()},
+                                "restored_digests": {k: recovery_digest(v) for k, v in other.items()}})
+        event("recovery_query", id=q["id"], comparisons=len(comparisons))
+    report["divergent"] = sum(bool(row["different"]) for row in comparisons)
+
+
 def apply_plausible_irrelevant_control(metrics):
     """Mutate a metric summary as if packs were flooded with readable, plausible
     but judged-irrelevant prose (bd-reality-core-convergence-1azkt.50).
@@ -945,6 +1113,8 @@ def main():
                         help="enforce TTFUC <= 2.0s cold latency check (for release binaries)")
     parser.add_argument("--qualify-retention", action="store_true",
                         help="perform 200 additional writes on the isolated store after measuring quality")
+    parser.add_argument("--compare-recovery", action="store_true",
+                        help="restore private and minimal exports and compare repeated fixed-time packs")
     parser.add_argument("--plausible-irrelevant-control", action="store_true",
                         help="negative control (.50): flood packs with readable, plausible but "
                              "judged-irrelevant prose while leaving UTR and named-distractor FAR "
@@ -1296,6 +1466,11 @@ def main():
         problem = zero_guard(m, per_query, manifest["total_records"], len(queries))
         if problem:
             raise Harness(problem)
+        if args.compare_recovery:
+            summary["recovery"] = {}
+            compare_recovery(ee, workspace, env, queries, summary["recovery"])
+            if mode == "enforce" and summary["recovery"]["divergent"]:
+                raise Harness("recovered selection differs from source", "recovery_selection_drift")
         if args.qualify_retention:
             m["retention"] = measure_retention(ee, env, workspace)
             event("retention", writes=len(m["retention"]),
@@ -1604,6 +1779,43 @@ def self_test(ee=None, keep=False):
 
     scratch = allocate_physical_root(prefix="ee-probe-selftest-")
     try:
+        print("RECOVERY arms:")
+        original = dict(contentHash="h1", canonicalExcerptHash="h1", canonicalProvenanceRevision=1,
+                        securityPolicyEpoch=1, sessionId="test", startLine=1, endLine=1,
+                        excerpt="use version 1", searchEligibility="admitted", packEligibility="admitted")
+        quarantined = dict(original, searchEligibility="quarantined", packEligibility="quarantined")
+        denied = dict(original, searchEligibility="denied", packEligibility="denied",
+                      canonicalProvenanceRevision=0, securityPolicyEpoch=0, canonicalExcerptHash=None,
+                      contentHash="h2", excerpt="[redacted]", secretRedactionStatus="redacted",
+                      redactionClassesJson='["backup_redaction"]')
+        before = {"a": original, "b": quarantined}
+        arm("unchanged restored inventory", not any(recovery_diff(before, before).values()))
+        delta = recovery_diff(before, {"a": denied, "b": denied})
+        arm("both admission classes become explicitly denied",
+            delta["changed_revisions"] == 2 and delta["unexplained_transitions"] == 0
+            and len(delta["transitions"]) == 4)
+        arm("silent policy promotion rejected",
+            recovery_diff({"a": denied}, {"a": original})["unexplained_transitions"] == 2)
+        arm("unchanged counts do not excuse missing identities",
+            recovery_diff(before, {"a": original, "c": quarantined})["missing"] == 1)
+        arm("version change with unchanged identity",
+            recovery_diff(before, dict(before, a=dict(original, excerpt="use version 2")))["changed_revisions"] == 1)
+        arm("denial without explicit policy marker",
+            recovery_diff({"a": original}, {"a": dict(denied, redactionClassesJson="[]")})[
+                "unexplained_transitions"] == 2)
+        item = dict(content="use version 1", evidenceSpanId="a", entityRevision="r1", provenance=["p"])
+        pack = dict(items=[item], selectionAudit={"candidateCount": 1}, skippedTotal=0)
+        selected = recovery_selection(pack)
+        for field, value, component in (("entityRevision", "r2", "ranked"), ("content", "use version 2", "ranked"),
+                                        ("provenance", ["other"], "citations")):
+            altered = recovery_selection(dict(pack, items=[dict(item, **{field: value})]))
+            arm(f"selection distinguishes {field}", altered[component] != selected[component])
+        try:
+            recovery_selection(dict(pack, items=[dict(item, provenance=[])]))
+        except Harness:
+            arm("missing citation refused", True)
+        else:
+            arm("missing citation refused", False)
         print("RANK and EMBEDDING arms:")
         relevant = {"a", "b"}
         arm("ideal order gives unit scores", rank_quality_at_10([{"a"}, {"b"}], relevant) == (1, 1))

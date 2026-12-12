@@ -79,11 +79,43 @@ assert_jq "$cr" '(.data.backupId // "") | startswith("bk_")' \
 
 step "ee backup verify re-hashes the manifest and reports verified"
 if [ -n "$backup_path" ]; then
-    vf="$(ee_json backup verify "$backup_path" --workspace "$WS" --json)"
+    vf="$("$EE_BIN" backup verify "$backup_path" --workspace "$WS" --json)"
+    assert_eq "$?" "0" "clean backup verification exits zero"
     assert_jq "$vf" '.success == true' "backup verify succeeds"
     assert_jq "$vf" '.data.status == "verified"' "verify reports verified integrity"
+    assert_jq "$vf" '.data.issues == []' "clean backup has no verification issues"
     assert_jq "$vf" '(.data.manifestHash // "") == '"$(printf '%s' "$cr" | jq '.data.manifestHash')" \
         "verify reproduces the create-time manifest hash (no drift)"
+
+    step "same-size change to a copied record fails integrity verification"
+    # Keep the authentic backup intact for restore. Write a new records file
+    # once, preserving the manifest and the original byte count.
+    if corrupt="$(python3 - "$backup_path" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+
+source = Path(sys.argv[1])
+records = (source / "records.jsonl").read_bytes()
+changed = records.replace(b"ranks hybrid", b"ranks Hybrid", 1)
+if changed == records:
+    raise SystemExit("expected seeded memory missing from records")
+target = Path(tempfile.mkdtemp(dir=source.parent, prefix="tamper-")) / source.name
+shutil.copytree(source, target, ignore=shutil.ignore_patterns("records.jsonl"))
+with (target / "records.jsonl").open("xb") as stream:
+    stream.write(changed)
+print(target)
+PY
+)"; then
+        bad="$("$EE_BIN" backup verify "$corrupt" --workspace "$WS" --json)"
+        assert_eq "$?" "5" "altered records fail verification"
+        assert_jq "$bad" '.success == false and .data.status == "failed"' "tamper status is failed"
+        assert_jq "$bad" 'any(.data.issues[]; .code == "artifact_hash_mismatch") and
+            all(.data.issues[]; .code != "artifact_size_mismatch")' "content hash detects same-size tamper"
+    else
+        assert_eq "unavailable" "ready" "same-size tamper control setup"
+    fi
 else
     log_drop 1 "backup verify skipped: create did not return a backupPath"
 fi
@@ -109,8 +141,12 @@ step "ee backup restore materializes an isolated copy (round-trip)"
 # side path is real and the restore runs for real.
 side="${WS%/}.restored"
 mkdir -p "$side"
-rs="$(ee_json backup restore --side-path "$side" "$backup_path" --workspace "$WS" --json)"
+rs="$("$EE_BIN" backup restore --side-path "$side" "$backup_path" --workspace "$WS" --json)"
+restore_rc=$?
 if printf '%s' "$rs" | jq -e '.success == true' >/dev/null 2>&1; then
+    assert_eq "$restore_rc" "0" "clean restore exits zero"
+    assert_jq "$rs" '.data.status == "completed" and .data.importStatus == "completed"' \
+        "restore and import both completed"
     assert_jq "$rs" '.success == true' "backup restore succeeds"
     assert_jq "$rs" 'all((.data.degraded // [])[]?; has("code") and has("message"))' \
         "restore degraded rows are structured (never silent loss)"
