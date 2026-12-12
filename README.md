@@ -280,6 +280,15 @@ use `reranked`. Relevance floors, score summaries, calibration intervals, and
 context packing all consume the normalized relevance projection rather than
 comparing those native scales.
 
+If every slot in an `ee search` page repeats the same user prompt from
+different CASS sessions, the last slot can show a reply instead. At least two
+of those sessions must contain the same complete reply with a query term.
+Conflicting matches in the retrieved pool leave the page unchanged. The
+reply keeps its score and provenance. Its `metadata.selectionReason` is
+`repeated_prompt_reply`, and `why` explains the choice.
+Request the limit you intend to display. The first five hits of a
+longer page can differ from `--limit 5`. A one-hit request keeps the top hit.
+
 Optional reranking has a 20-second inference budget. If it cannot complete,
 search preserves the fusion results and reports `rerank_model_unavailable`
 with the runtime reason. Reduce `search.rerank_top_k` for expensive documents,
@@ -832,6 +841,13 @@ change together. Leave the cap disabled when identical optional detail matters.
 and extra EE command counts in `data.installAudit.findings[].hookCounts`.
 `duplicateEventCount` counts affected events; `duplicateHookCount` counts
 extra commands. Counts are `null` when settings cannot be inspected.
+
+If `--install` reports a malformed event, check every group under that
+event, including older managed entries. Each group needs a `hooks` array
+and each command hook needs a string `command`. Claude Code upgrades also
+check the old `PostToolUse` event before moving failure logging to
+`PostToolUseFailure`. A shape error leaves settings, backup and undo receipt
+unchanged. Use `--print --json` to inspect the plan before retrying.
 
 ### JSON output and exit codes
 
