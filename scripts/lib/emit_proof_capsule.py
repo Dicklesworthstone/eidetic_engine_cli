@@ -1354,6 +1354,26 @@ def verify_release_artifact(
     ]
 
 
+def passed_libtest_cases(lines: list[str], result: dict[str, Any]) -> set[str]:
+    """Reconcile one libtest run without crediting echoed or adjacent output."""
+    from grade_test_log import SUMMARY, strip_ansi
+
+    # parse() uses one-based line numbers and tolerates old summaries without
+    # selection counts. Release evidence must establish that nothing vanished.
+    end = result["line"] - 1
+    summary = SUMMARY.match(strip_ansi(lines[end]))
+    if not summary or summary["filtered"] is None or summary["measured"] != "0":
+        raise ValueError("libtest summary lacks explicit selection counts or includes benchmarks")
+    names = [
+        match[1] for line in lines[result["announce_line"]:end]
+        if (match := re.fullmatch(r"test (\S+)(?: - should panic)? \.\.\. ok", strip_ansi(line).strip()))
+    ]
+    passed = set(names)
+    if not passed or len(passed) != len(names) or len(passed) != result["passed"]:
+        raise ValueError("distinct named executions do not match the libtest pass count")
+    return passed
+
+
 def verify_retained_test_counts(
     capsule: dict[str, Any], repo_root: pathlib.Path,
 ) -> list[str]:
@@ -1382,6 +1402,10 @@ def verify_retained_test_counts(
         if len(running) != 1 or target not in (running[0]["what"], running[0]["bin"]):
             problems.append(f"stage {stage} did not execute its declared test target")
         actual = pairs[0]
+        try:
+            passed_libtest_cases(lines, actual)
+        except ValueError as exc:
+            problems.append(f"stage {stage}: {exc}")
         if (
             actual["verdict"] != "ok"
             or actual["passed"] != row.get("announced")
@@ -1559,21 +1583,18 @@ def verify_rch_stage(
             or row.get("target") != test_target):
         raise ValueError("RCH receipt lacks one complete result for the required libtest target")
     stage = row["stage"]
+    actual = pairs[0]
+    passed = passed_libtest_cases(lines, actual)
+    if selective and not all(case.startswith("mcp::") for case in passed):
+        raise ValueError("MCP receipt includes cases outside the declared module filter")
     required_cases = set(REQUIRED_RUST_CASES.get(stage, ()))
     if stage in TRACKER_CASES:
         required_cases.add(TRACKER_CASES[stage])
     if required_cases:
-        passed = {
-            match[1] for line in lines
-            if (match := re.fullmatch(r"test (\S+) \.\.\. ok", strip_ansi(line).strip()))
-        }
         missing = required_cases - passed
         if missing:
             reason = " (check tracker access under GH #94)" if TRACKER_CASES.get(stage) in missing else ""
             raise ValueError(f"missing executed Rust cases {sorted(missing)}{reason}")
-        if len(passed) > pairs[0]["passed"]:
-            raise ValueError("more distinct passing cases than the libtest result")
-    actual = pairs[0]
     # Only the MCP module filter and the single child-process helper may
     # reduce a test population. Do not let other ignored tests disappear.
     filtered = actual["filtered"]
@@ -1583,6 +1604,7 @@ def verify_rch_stage(
         or actual["verdict"] != "ok"
         or actual["failed"] != 0
         or actual["ignored"] != 0
+        or not all(_is_strict_int(row.get(field)) for field in ("announced", "executed", "filteredOut"))
         or actual["passed"] != actual["announced"]
         or actual["passed"] != row.get("executed")
         or actual["announced"] != row.get("announced")
@@ -2084,6 +2106,10 @@ def verify_corpus_grading(report: dict[str, Any], policy: dict[str, Any]) -> Non
 
 GREEN_LOG = """     Running unittests src/lib.rs (target/debug/deps/ee-aaa)
 running 4 tests
+test sample::first ... ok
+test sample::second ... ok
+test sample::third ... ok
+test sample::fourth - should panic ... ok
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out
 """
 ZERO_LOG = """     Running unittests src/lib.rs (target/debug/deps/ee-aaa)
@@ -2552,6 +2578,43 @@ def self_test() -> int:
             return None
 
         check("retained RCH receipt reconciles source and test output", rch_problem(receipt) is None)
+        # Keep lengths and digests valid so each refusal tests the transcript,
+        # rather than a stale checksum on the synthetic fixture.
+        def replace_stdout(text):
+            data = text.encode()
+            pathlib.Path(streams[1]["path"]).write_bytes(data)
+            streams[1].update(sha256=_sha256_bytes(data), bytes=len(data))
+
+        transcript = "".join(split_log[1:])
+        first = "test sample::first ... ok\n"
+        for label, changed, expected in (
+            ("summary only", split_log[1] + split_log[-1], "named executions"),
+            ("duplicate success", transcript.replace("sample::first", "sample::second"), "named executions"),
+            ("echoed success", transcript.replace(first, "echo " + first), "named executions"),
+            ("success before announcement", first + transcript.replace(first, ""), "named executions"),
+            ("success after summary", transcript.replace(first, "") + first, "named executions"),
+            ("missing filter count", transcript.replace("; 0 filtered out", ""), "selection counts"),
+            ("nonzero measured", transcript.replace("0 measured", "1 measured"), "selection counts"),
+        ):
+            replace_stdout(changed)
+            check(f"RCH refuses {label}", expected in (rch_problem(receipt) or ""))
+            log_path.write_text(split_log[0] + changed, encoding="utf-8")
+            check(f"native log refuses {label}", bool(verify_retained_test_counts(populated, cand_repo)))
+        log_path.write_text(GREEN_LOG, encoding="utf-8")
+        command, test_target, selective = commands["mcp-lib"]
+        receipt["command"] = command
+        row.update(stage="mcp-lib", filteredOut=10)
+        mcp_log = transcript.replace("0 filtered out", "10 filtered out").replace("sample::", "mcp::")
+        replace_stdout(mcp_log)
+        check("RCH accepts named MCP executions", rch_problem(receipt) is None)
+        replace_stdout(mcp_log.replace("mcp::first", "other_mcp::first"))
+        check("RCH refuses unrelated MCP names", "module filter" in (rch_problem(receipt) or ""))
+        command, test_target, selective = commands["lib"]
+        receipt["command"] = command
+        replace_stdout(transcript)
+        row.update(stage="lib", filteredOut=False)
+        check("RCH refuses boolean filtered count", "selection policy" in (rch_problem(receipt) or ""))
+        row["filteredOut"] = 0
         for stage in sorted(TRACKER_CASES.keys() | REQUIRED_RUST_CASES.keys()):
             row["stage"] = stage
             check(f"RCH requires a named execution for {stage}",
