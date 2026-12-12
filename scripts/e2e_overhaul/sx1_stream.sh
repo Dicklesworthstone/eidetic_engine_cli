@@ -114,7 +114,6 @@ AS_OF="$(python3 -c 'from datetime import datetime, timezone; print(datetime.now
 CONTEXT=(--format json context "$QUERY" --max-tokens 900 --read-only --as-of "$AS_OF")
 BATCH_JSON="$(run_ee_json "context_batch" "${CONTEXT[@]}")"
 BATCH_HASH="$(printf '%s' "$BATCH_JSON" | jq -r '.data.pack.hash // empty')"
-BATCH_IDS="$(printf '%s' "$BATCH_JSON" | jq -r '[.data.pack.items[]?.memoryId] | join(",")')"
 BATCH_COUNT="$(printf '%s' "$BATCH_JSON" | jq -r '.data.pack.items | length')"
 assert_eq "$(printf '%s' "$BATCH_JSON" | jq -r '.success // false')" "true" "sx1_stream_batch_success"
 if [ -z "$BATCH_HASH" ]; then
@@ -130,7 +129,22 @@ HEADER_KIND="$(sed -n '1p' "$STREAM_PATH" | jq -r '.kind // empty')"
 TRAILER_KIND="$(tail -n 1 "$STREAM_PATH" | jq -r '.kind // empty')"
 TRAILER_HASH="$(tail -n 1 "$STREAM_PATH" | jq -r '.packHash // empty')"
 TRAILER_TOTAL="$(tail -n 1 "$STREAM_PATH" | jq -r '.totalItems // -1')"
-STREAM_IDS="$(sed '1d;$d' "$STREAM_PATH" | jq -rs '[.[] | .memoryId] | join(",")')"
+# Missing IDs in both responses used to compare equal after join(",").
+# Inspect the actual selection and keep the content out of assertion logs.
+PARITY="$(printf '%s' "$BATCH_JSON" | jq -r --slurpfile frames "$STREAM_PATH" '
+    def selected: {rank, memoryId, section, content, estimatedTokens, why, provenance};
+    .data.pack.items as $items |
+    $frames[0].packId as $id |
+    ($id | type == "string" and length > 0)
+    and (.data | has("ledgerPackId") | not)
+    and all($frames[]; .schema == "ee.pack.stream.v1" and .packId == $id
+            and (has("ledgerPackId") | not))
+    and all($frames[1:-1][]; .kind == "item"
+            and (.memoryId | type == "string" and startswith("mem_"))
+            and (.why | type == "string" and length > 0)
+            and (.provenance | type == "array" and length > 0))
+    and ($items | map(selected)) == ($frames[1:-1] | map(selected))
+')"
 BAD_SEQ_COUNT="$(sed '1d;$d' "$STREAM_PATH" | jq -rs '[to_entries[] | select(.value.seq != .key or .value.rank != (.key + 1))] | length')"
 TERMINAL_COUNT="$(jq -r '.kind' "$STREAM_PATH" | grep -Ec '^(trailer|error|cancelled)$' || true)"
 
@@ -138,7 +152,7 @@ assert_eq "$HEADER_KIND" "header" "sx1_stream_header_first"
 assert_eq "$TRAILER_KIND" "trailer" "sx1_stream_trailer_last"
 assert_eq "$TRAILER_HASH" "$BATCH_HASH" "sx1_stream_trailer_hash_matches_batch"
 assert_eq "$TRAILER_TOTAL" "$BATCH_COUNT" "sx1_stream_trailer_total_matches_batch"
-assert_eq "$STREAM_IDS" "$BATCH_IDS" "sx1_stream_item_order_matches_batch"
+assert_eq "$PARITY" "true" "sx1_stream_item_order_matches_batch"
 assert_eq "$BAD_SEQ_COUNT" "0" "sx1_stream_item_seq_rank_monotone"
 assert_eq "$TERMINAL_COUNT" "1" "sx1_stream_exactly_one_terminal_frame"
 assert_eq "$FRAME_COUNT" "$((BATCH_COUNT + 2))" "sx1_stream_header_items_trailer_count"

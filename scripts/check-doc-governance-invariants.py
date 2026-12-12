@@ -298,8 +298,18 @@ def check_repo(
         for line in block.replace("\\\n", " ").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     ]
+    def first_command(line: str) -> list[str]:
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()<>")
+        lexer.whitespace_split = True
+        args = []
+        for token in lexer:
+            if token == "--" or (token and token[0] in lexer.punctuation_chars):
+                break
+            args.append(token)
+        return args
+
     try:
-        invocations = [shlex.split(line, comments=True) for line in commands]
+        invocations = [first_command(line) for line in commands]
     except ValueError:
         invocations = []
 
@@ -731,6 +741,8 @@ def run_self_test() -> int:
     assert_arm("echoed_staging", lambda r: change_checklist(r, "python3 scripts/lib/", "echo python3 scripts/lib/"), "publish_order")
     assert_arm("missing_real_connector", lambda r: change_checklist(r, "--real-cass", ""), "publish_corpus_command")
     assert_arm("commented_connector", lambda r: change_checklist(r, "--real-cass", "# --real-cass"), "publish_corpus_command")
+    assert_arm("echoed_connector", lambda r: change_checklist(r, "--real-cass", "&& echo --real-cass"), "publish_corpus_command")
+    assert_arm("echoed_staging_flag", lambda r: change_checklist(r, " --staging-dir", ";echo --staging-dir"), "publish_order")
     assert_arm("missing_connector_digest", lambda r: change_checklist(r, "$cass_sha256", ""), "publish_corpus_command")
     assert_arm("wrong_provenance", lambda r: change_checklist(
         r, "# Publish Checklist", "Current releases do not carry Sigstore bundles or SLSA attestations."

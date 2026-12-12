@@ -13,6 +13,7 @@ source "$SCRIPT_DIR/lib/shared.sh"
 
 require_jq
 epic_setup "sx7_adaptive_budget"
+set -e
 
 if ! enable_json="$(ee_workspace config set pack.adaptive_budget true --json)"; then
     e2e_log_assert_eq "rejected" "accepted" "sx7_config_set_success" || true

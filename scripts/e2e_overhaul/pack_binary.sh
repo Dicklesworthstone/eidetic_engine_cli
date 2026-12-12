@@ -9,6 +9,9 @@ source "$SCRIPT_DIR/lib/shared.sh"
 require_jq
 START_SECONDS="$(python3 -c 'import time; print(time.monotonic())')"
 epic_setup "pack_binary"
+# epic_setup relaxes errexit for assertions. Failed writers and readers
+# must still fail the run even when they left usable bytes on disk.
+set -e
 
 MEMORY="Binary pack smoke item alpha should be retrievable by the binary pack harness."
 ee_workspace remember \
