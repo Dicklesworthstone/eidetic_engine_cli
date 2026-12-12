@@ -785,6 +785,93 @@ pub struct SwarmWorkPacketCandidateEditScope {
     pub source_refs: Vec<String>,
 }
 
+/// Explicit operator input for one exact Bead lookup. Free text in the
+/// tracker cannot supply this authority. Only existing repository files
+/// are supported, so every component can be checked for aliases.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReviewedEditScope {
+    candidate_id: String,
+    workspace: String,
+    tracker_sha256: String,
+    paths: Vec<String>,
+}
+
+impl ReviewedEditScope {
+    pub(crate) fn parse(
+        json: &str,
+        workspace: &Path,
+        candidate: Option<&str>,
+    ) -> Result<Self, &'static str> {
+        if json.len() > 16_384 {
+            return Err("Reviewed edit scope exceeds 16 KiB.");
+        }
+        let mut scope: Self = serde_json::from_str(json)
+            .map_err(|_| "Expected candidateId, workspace, trackerSha256 and paths.")?;
+        if scope.candidate_id.is_empty() || Some(scope.candidate_id.as_str()) != candidate {
+            return Err("Reviewed scope must match the requested candidate exactly.");
+        }
+        if !(1..=32).contains(&scope.paths.len()) {
+            return Err("Review between 1 and 32 exact file paths.");
+        }
+        scope.paths.sort();
+        scope.validate(workspace)?;
+        Ok(scope)
+    }
+
+    pub(crate) fn validate(&self, workspace: &Path) -> Result<(), &'static str> {
+        use std::io::Read;
+
+        let root = workspace
+            .canonicalize()
+            .map_err(|_| "Cannot resolve the workspace.")?;
+        if root.to_str() != Some(self.workspace.as_str()) {
+            return Err("Reviewed scope belongs to a different workspace.");
+        }
+        let mut unique = BTreeSet::new();
+        for path in &self.paths {
+            if path.len() > 512
+                || !unique.insert(path.to_ascii_lowercase())
+                || path.split('/').any(|part| {
+                    part.is_empty()
+                        || part.ends_with('.')
+                        || part.eq_ignore_ascii_case(".git")
+                        || part.eq_ignore_ascii_case(".beads")
+                        || !part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                })
+            {
+                return Err("Expected distinct, literal repository-relative file paths.");
+            }
+            let file = root.join(path);
+            if !file.is_file() || file.canonicalize().as_ref().ok() != Some(&file) {
+                return Err("Reviewed paths must name existing files without symlinks.");
+            }
+        }
+        let tracker = root.join(".beads/issues.jsonl");
+        if !tracker.is_file() || tracker.canonicalize().as_ref().ok() != Some(&tracker) {
+            return Err("Cannot bind review to the workspace tracker.");
+        }
+        let mut input = std::fs::File::open(tracker).map_err(|_| "Cannot open the tracker.")?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let size = input
+                .read(&mut buffer)
+                .map_err(|_| "Cannot read the tracker.")?;
+            if size == 0 {
+                break;
+            }
+            hash.update(&buffer[..size]);
+        }
+        if format!("{:x}", hash.finalize()) != self.tracker_sha256 {
+            return Err("Tracker changed since review. Inspect the current Bead and paths again.");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SwarmWorkPacketClaimGate {
@@ -1815,6 +1902,22 @@ pub fn collect_swarm_work_packet_with_verifier_evidence(
     verifier_evidence: &[SwarmNextActionRecentFirstError],
     requested_candidate_id: Option<&str>,
 ) -> SwarmWorkPacket {
+    collect_swarm_work_packet_with_review(
+        options,
+        runner,
+        verifier_evidence,
+        requested_candidate_id,
+        None,
+    )
+}
+
+pub(crate) fn collect_swarm_work_packet_with_review(
+    options: &SwarmBriefCollectOptions,
+    runner: &impl SwarmBriefCommandRunner,
+    verifier_evidence: &[SwarmNextActionRecentFirstError],
+    requested_candidate_id: Option<&str>,
+    reviewed: Option<&ReviewedEditScope>,
+) -> SwarmWorkPacket {
     let brief = collect_swarm_brief(options, runner);
     let tracker_integrity = collect_work_packet_tracker_integrity(options, runner, &brief);
     let actionable_queue = collect_work_packet_actionable_queue_evidence(options, runner, &brief);
@@ -1842,6 +1945,7 @@ pub fn collect_swarm_work_packet_with_verifier_evidence(
             &brief,
             &snapshot,
             &packet,
+            reviewed,
         );
         packet.apply_claim_gate_requested_candidate(evidence);
     }
@@ -3863,6 +3967,7 @@ impl SwarmWorkPacket {
             requested_candidate_id,
             verdict,
             safe_to_claim,
+            selected_candidate.as_ref().map(|row| &row.edit_scope),
         );
         let recovery_actions = work_packet_claim_gate_recovery_actions(
             install_freshness,
@@ -4264,7 +4369,7 @@ fn swarm_repair_plan_actions(
             "reservation_evidence_not_authoritative",
             "source_authority_agent_mail",
         ],
-    ) || gate.source_authority.agent_mail_status != "ready"
+    ) || agent_mail_authoritative_flag(gate.source_authority.agent_mail_status) != Some(true)
     {
         actions.push(swarm_repair_plan_action(
             20,
@@ -4804,9 +4909,22 @@ fn work_packet_claim_gate_id(
     requested_candidate_id: Option<&str>,
     verdict: &str,
     safe_to_claim: bool,
+    scope: Option<&SwarmWorkPacketCandidateEditScope>,
 ) -> String {
     let candidate = requested_candidate_id.unwrap_or("recommended");
-    let material = format!("{packet_id}:{candidate}:{verdict}:{safe_to_claim}");
+    let mut material = format!("{packet_id}:{candidate}:{verdict}:{safe_to_claim}");
+    if let Some(scope) = scope
+        && let Some(source) = scope
+            .source_refs
+            .iter()
+            .find(|r| r.starts_with("reviewed_scope."))
+    {
+        material.push_str(source);
+        for path in &scope.paths {
+            material.push('\0');
+            material.push_str(path);
+        }
+    }
     let digest = blake3::hash(material.as_bytes()).to_hex().to_string();
     format!("swarm_work_packet_claim_gate_{}", &digest[..24])
 }
@@ -6445,6 +6563,7 @@ fn work_packet_candidates(
                 brief,
                 snapshot,
                 current_agent_name,
+                None,
             )
         })
         .collect()
@@ -6459,10 +6578,25 @@ fn work_packet_candidate_from_next_action(
     brief: &SwarmBriefReport,
     snapshot: &SwarmNextActionSnapshot,
     current_agent_name: Option<&str>,
+    reviewed: Option<&ReviewedEditScope>,
 ) -> SwarmWorkPacketCandidate {
     let ownership =
         work_packet_candidate_ownership(candidate.assignee.as_deref(), current_agent_name);
-    let edit_scope = work_packet_candidate_edit_scope(candidate, brief);
+    let mut edit_scope = work_packet_candidate_edit_scope(candidate, brief);
+    if let Some(review) = reviewed.filter(|review| review.candidate_id == candidate.id) {
+        edit_scope.state = "known";
+        edit_scope.paths.extend(review.paths.iter().cloned());
+        edit_scope.paths.sort();
+        edit_scope.paths.dedup();
+        edit_scope
+            .source_refs
+            .retain(|source| source != "candidate_edit_scope.no_matching_bounded_surface");
+        edit_scope.source_refs.push(format!(
+            "reviewed_scope.tracker_sha256={}",
+            review.tracker_sha256
+        ));
+        edit_scope.source_refs.sort();
+    }
     let decision = work_packet_candidate_decision(
         candidate,
         card_decision,
@@ -6520,12 +6654,71 @@ fn work_packet_candidate_from_next_action(
     }
 }
 
+/// The explicit review only supplies paths. It cannot replace an authoritative
+/// lookup, the complete actionable queue, a live source or a clear checkout.
+fn check_reviewed_scope_authority(
+    requested: &str,
+    candidate: &mut SwarmWorkPacketCandidate,
+    brief: &SwarmBriefReport,
+    packet: &SwarmWorkPacket,
+) {
+    let mail = &packet.coordination.agent_mail;
+    let git_ready = brief.sources.iter().any(|source| {
+        source.source == SwarmBriefSourceKind::Git && source.status == SwarmBriefSourceStatus::Ready
+    });
+    if candidate.id != requested
+        || !git_ready
+        || !packet.tracker_integrity.br_reads_authoritative
+        || packet.claim_gate_actionable_queue.queue_state != ACTIONABLE_QUEUE_STATE_READY
+        || !packet
+            .claim_gate_actionable_queue
+            .candidate_ids
+            .contains(&candidate.id)
+        || mail.agent_name.is_none()
+        || mail.status != "fresh"
+        || mail.reservation_authoritative != Some(true)
+        || mail.inbox_authoritative != Some(true)
+        || packet.rch_proof_posture.safe_to_launch_cargo_verification != Some(true)
+    {
+        candidate
+            .unsafe_reasons
+            .push("reviewed_scope_source_unavailable".to_owned());
+        if candidate.decision == "safe_to_claim" {
+            candidate.decision = "external_state_required";
+        }
+    }
+    // Also inspect individual reservations. A single foreign holder need
+    // not appear in the summary of competing reservations.
+    for path in &candidate.edit_scope.paths {
+        let dirty = brief.dirty_files.iter().any(|entry| {
+            path_patterns_overlap(path, &entry.path)
+                || (entry.path.ends_with('/') && path.starts_with(&entry.path))
+        });
+        let reserved = brief.file_reservations.iter().any(|entry| {
+            mail.agent_name.as_deref() != Some(entry.holder.as_str())
+                && path_patterns_overlap(path, &entry.path_pattern)
+        });
+        if dirty || reserved {
+            candidate.collision_risk = "high";
+            candidate
+                .unsafe_reasons
+                .push(format!("reviewed_scope_conflict:{path}"));
+            if candidate.decision == "safe_to_claim" {
+                candidate.decision = "unsafe_due_to_conflict";
+            }
+        }
+    }
+    candidate.unsafe_reasons.sort();
+    candidate.unsafe_reasons.dedup();
+}
+
 fn work_packet_requested_candidate_evidence_from_lookup(
     candidate_id: &str,
     lookup: RequestedCandidateLookup,
     brief: &SwarmBriefReport,
     snapshot: &SwarmNextActionSnapshot,
     packet: &SwarmWorkPacket,
+    reviewed: Option<&ReviewedEditScope>,
 ) -> SwarmWorkPacketRequestedCandidateEvidence {
     match lookup {
         RequestedCandidateLookup::Present { bead, blocked_by } => {
@@ -6553,7 +6746,11 @@ fn work_packet_requested_candidate_evidence_from_lookup(
                 brief,
                 snapshot,
                 packet.coordination.agent_mail.agent_name.as_deref(),
+                reviewed,
             );
+            if reviewed.is_some() {
+                check_reviewed_scope_authority(candidate_id, &mut candidate, brief, packet);
+            }
             apply_candidate_coordination_collision_downgrade(
                 &mut candidate,
                 snapshot,
@@ -16233,6 +16430,144 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_scope_binds_exact_candidate_workspace_revision_and_files() -> Result<(), String> {
+        let root = tempfile::tempdir()
+            .map_err(|error| error.to_string())?
+            .keep()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let tracker = root.join(".beads/issues.jsonl");
+        let record = b"{\"id\":\"bd-example.123\"}\n";
+        std::fs::create_dir(root.join(".beads")).map_err(|error| error.to_string())?;
+        std::fs::write(&tracker, record).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(root.join("src/mesh")).map_err(|error| error.to_string())?;
+        for path in ["src/mesh/team.rs", "src/mesh/cache.rs"] {
+            std::fs::write(root.join(path), "").map_err(|error| error.to_string())?;
+        }
+        let id = "bd-example.123";
+        let mut input = serde_json::json!({
+            "candidateId": id, "workspace": root,
+            "trackerSha256": format!("{:x}", Sha256::digest(record)),
+            "paths": ["src/mesh/team.rs", "src/mesh/cache.rs"]
+        });
+        let review = ReviewedEditScope::parse(&input.to_string(), &root, Some(id))?;
+        assert_eq!(review.paths, ["src/mesh/cache.rs", "src/mesh/team.rs"]);
+        assert!(ReviewedEditScope::parse(&input.to_string(), &root, Some("bd-other")).is_err());
+        assert!(review.validate(&root.join("src")).is_err());
+        for paths in [
+            vec![],
+            vec!["src/mesh/cache.rs"; 33],
+            vec!["src/mesh/team.rs", "src/mesh/team.rs"],
+            vec!["src/mesh/../mesh/team.rs"],
+            vec!["src/mesh//team.rs"],
+            vec!["src/mesh/**"],
+            vec![".beads/issues.jsonl"],
+            vec!["/src/mesh/team.rs"],
+            vec!["src/mesh/absent.rs"],
+        ] {
+            input["paths"] = serde_json::json!(paths);
+            assert!(ReviewedEditScope::parse(&input.to_string(), &root, Some(id)).is_err());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("src/mesh"), root.join("alias"))
+                .map_err(|error| error.to_string())?;
+            input["paths"] = serde_json::json!(["alias/team.rs"]);
+            assert!(ReviewedEditScope::parse(&input.to_string(), &root, Some(id)).is_err());
+        }
+        let changed = ReviewedEditScope {
+            tracker_sha256: "0".repeat(64),
+            ..review
+        };
+        assert!(changed.validate(&root).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reviewed_mesh_scope_still_needs_clear_paths_and_current_authorities() {
+        let id = "bd-example.123";
+        let title = "Restore the default library build at the mesh cached_at freshness call sites";
+        let review = ReviewedEditScope {
+            candidate_id: id.to_owned(),
+            workspace: "/tmp/project".to_owned(),
+            tracker_sha256: "a".repeat(64),
+            paths: vec![
+                "src/mesh/cache.rs".to_owned(),
+                "src/mesh/team.rs".to_owned(),
+            ],
+        };
+        let mut brief = SwarmBriefReport::empty(Path::new("/tmp/project"));
+        set_fresh_agent_identity(&mut brief, "CurrentAgent");
+        brief.sources.push(SwarmBriefSourceSnapshot {
+            source: SwarmBriefSourceKind::Git,
+            status: SwarmBriefSourceStatus::Ready,
+            freshness: SwarmBriefSourceFreshness::current(),
+            provenance: SwarmBriefSourceProvenance::local_probe(),
+            item_count: 0,
+            degraded: Vec::new(),
+        });
+        let snapshot = snapshot_with_candidates(vec![candidate(id, title, "beads_ready", Some(2))]);
+        let packet = SwarmWorkPacket::from_brief_and_next_action(&brief, &snapshot);
+        let unknown = packet.claim_gate(Some(id));
+        assert_eq!(unknown.source_authority.agent_mail_status, "fresh");
+        let plan = build_swarm_repair_plan_from_claim_gate(&packet, &unknown);
+        assert!(!repair_plan_action_kinds(&plan).contains("rerun_snapshot"));
+        let gate = |brief: &SwarmBriefReport, scope: Option<&ReviewedEditScope>, rch| {
+            let mut packet = SwarmWorkPacket::from_brief_and_next_action(brief, &snapshot);
+            packet.rch_proof_posture.safe_to_launch_cargo_verification = rch;
+            packet.apply_claim_gate_actionable_queue(actionable_queue_evidence_from_script_stdout(
+                &serde_json::json!([{"id": id}]).to_string(),
+                brief,
+            ));
+            let evidence = work_packet_requested_candidate_evidence_from_lookup(
+                id,
+                RequestedCandidateLookup::Present {
+                    bead: requested_candidate_bead(id, title, "open", None),
+                    blocked_by: vec![],
+                },
+                brief,
+                &snapshot,
+                &packet,
+                scope,
+            );
+            packet.apply_claim_gate_requested_candidate(evidence);
+            packet.claim_gate(Some(id))
+        };
+        let refused = |result: SwarmWorkPacketClaimGate| {
+            assert!(!result.safe_to_claim);
+            assert!(result.claim_command_action.is_none());
+        };
+        refused(gate(&brief, None, Some(true)));
+        let clear = gate(&brief, Some(&review), Some(true));
+        assert!(clear.safe_to_claim, "{:?}", clear.unsafe_reasons);
+        assert!(clear.claim_command_action.is_some());
+        assert_eq!(
+            clear
+                .selected_candidate
+                .as_ref()
+                .map(|row| &row.edit_scope.paths),
+            Some(&review.paths)
+        );
+        refused(gate(&brief, Some(&review), None));
+        let mut missing_mail = brief.clone();
+        missing_mail.agent_mail_agent_name = None;
+        refused(gate(&missing_mail, Some(&review), Some(true)));
+        brief.dirty_files.push(SwarmBriefDirtyFile {
+            path: "src/mesh/team.rs".to_owned(),
+            status: " M".to_owned(),
+        });
+        refused(gate(&brief, Some(&review), Some(true)));
+        brief.dirty_files.clear();
+        brief.file_reservations.push(SwarmBriefFileReservation {
+            path_pattern: "src/mesh/cache.rs".to_owned(),
+            holder: "PeerAgent".to_owned(),
+            exclusive: true,
+            expires_at: None,
+        });
+        refused(gate(&brief, Some(&review), Some(true)));
+    }
+
+    #[test]
     fn candidate_edit_scope_unions_brief_and_specialized_surfaces_deterministically() {
         let mut brief = SwarmBriefReport::empty(Path::new("/tmp/project"));
         brief.ready_reservation_pressure = vec![
@@ -17086,6 +17421,7 @@ mod tests {
             brief,
             snapshot,
             packet,
+            None,
         );
         packet.apply_claim_gate_requested_candidate(evidence);
     }

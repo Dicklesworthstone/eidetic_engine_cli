@@ -250,7 +250,9 @@ pub fn categorize_unsafe_claim_reason(reason: &str) -> UnsafeClaimReasonCategory
         // the candidate would edit a file already changed by source-complete but
         // Cargo-unproved peer work. That is a source overlap (decompose into the
         // surface the peer does not hold), not a reservation lease (bd-1n3x1.16.7).
-        "unproved_same_file_source_debt" => UnsafeClaimReasonCategory::SourceOverlap,
+        "unproved_same_file_source_debt" | "reviewed_scope_conflict" => {
+            UnsafeClaimReasonCategory::SourceOverlap
+        }
         // BV ranking staleness or contradiction.
         "bv_advisory_contradiction"
         | "bv_command_timeout"
@@ -478,12 +480,26 @@ pub fn rank_unsafe_claim_actions(
             }
         }
         if !refs.is_empty() {
+            let needs_scope = groups.iter().any(|group| {
+                group.reason_codes.iter().any(|code| {
+                    matches!(
+                        code.as_str(),
+                        "candidate_edit_scope_unknown"
+                            | "inspect_candidate_before_edit_scope_resolution"
+                    )
+                })
+            });
             actions.push(UnsafeClaimPlannerAction {
                 kind: UnsafeClaimActionKind::Inspect,
-                rationale: "Freshness, drift, or unrecognized evidence is present; inspect \
-                            (ee diag environment-attestation, ee doctor) before trusting any \
-                            other action family."
-                    .to_owned(),
+                rationale: if needs_scope {
+                    "Inspect the Bead and all affected files. Supply --candidate and \
+                     --reviewed-edit-scope with the workspace and reviewed tracker digest. \
+                     Check the fresh gate before claiming."
+                } else {
+                    "Inspect ee diag environment-attestation and ee doctor for stale or \
+                     unrecognized evidence before acting."
+                }
+                .to_owned(),
                 reason_group_refs: refs,
                 advisory_only: true,
                 mutates_state: false,
@@ -1955,6 +1971,18 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), String>;
+
+    #[test]
+    fn unknown_edit_scope_recommends_review_without_authorizing_a_claim() {
+        let advice =
+            classify_unsafe_claim_evidence(&strings(&["candidate_edit_scope_unknown"]), &[]);
+        assert!(advice.planner_actions.iter().any(|action| {
+            action.kind == UnsafeClaimActionKind::Inspect
+                && action.rationale.contains("--reviewed-edit-scope")
+                && action.advisory_only
+                && !action.mutates_state
+        }));
+    }
 
     fn ensure(condition: bool, message: impl Into<String>) -> TestResult {
         if condition {

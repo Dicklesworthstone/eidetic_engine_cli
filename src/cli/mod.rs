@@ -13902,6 +13902,11 @@ pub struct SwarmWorkPacketArgs {
     #[arg(long, value_name = "BEAD_ID")]
     pub candidate: Option<String>,
 
+    /// Add reviewed file paths for this candidate. JSON fields are candidateId,
+    /// workspace (canonical absolute path), trackerSha256 and paths (1-32 files).
+    #[arg(long, value_name = "JSON", requires = "candidate")]
+    pub reviewed_edit_scope: Option<String>,
+
     /// When the claim gate is unsafe (safeToClaim=false), emit the companion
     /// ee.swarm.unsafe_claim_plan.v1 envelope: classified blockers, advisory
     /// next-action families, and read-only commands. Advisory only; never claims.
@@ -72238,13 +72243,45 @@ where
         Ok(evidence) => evidence,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
+    let invalid_review = |message: &str| DomainError::Usage {
+        message: message.to_owned(),
+        repair: Some(
+            "Review br show <id> --json, the workspace root and .beads/issues.jsonl digest again."
+                .to_owned(),
+        ),
+    };
+    let review = match args
+        .reviewed_edit_scope
+        .as_deref()
+        .map(|json| {
+            crate::core::swarm_next_action::ReviewedEditScope::parse(
+                json,
+                &options.workspace,
+                args.candidate.as_deref(),
+            )
+        })
+        .transpose()
+    {
+        Ok(review) => review,
+        Err(reason) => {
+            return write_domain_error(&invalid_review(reason), cli.renderer(), stdout, stderr);
+        }
+    };
     let runner = SystemSwarmBriefCommandRunner;
-    let packet = collect_swarm_work_packet_with_verifier_evidence(
+    let packet = crate::core::swarm_next_action::collect_swarm_work_packet_with_review(
         &options,
         &runner,
         &verifier_evidence,
         args.candidate.as_deref(),
+        review.as_ref(),
     );
+    // Source collection can take seconds. Discard stale reviews before any
+    // renderer can expose an action, including the unsafe-plan surface.
+    if let Some(review) = &review
+        && let Err(reason) = review.validate(&options.workspace)
+    {
+        return write_domain_error(&invalid_review(reason), cli.renderer(), stdout, stderr);
+    }
     let unavailable_sources = swarm_work_packet_unavailable_sources(&packet);
     if args.require_sources && !unavailable_sources.is_empty() {
         let error = DomainError::UnsatisfiedDegradedMode {
@@ -73083,6 +73120,18 @@ fn render_swarm_work_packet_claim_gate_markdown(gate: &SwarmWorkPacketClaimGate)
         gate.safe_to_claim,
         gate.next_command_actions.len()
     ));
+    if let Some(selected) = &gate.selected_candidate {
+        let scope = &selected.edit_scope;
+        if scope.state == "unknown" {
+            output.push_str("Inspect the Bead and use --candidate with --reviewed-edit-scope for exact paths.\n");
+        } else {
+            output.push_str(&format!(
+                "Edit paths include `{}` from `{}`.\n",
+                scope.paths.join("`, `"),
+                scope.source_refs.join("`, `")
+            ));
+        }
+    }
     if let Some(action) = &gate.claim_command_action {
         output.push_str(&format!(
             "Claim action is available after inspection: `{}`\n",
@@ -79881,6 +79930,8 @@ mod tests {
             "--claim-gate",
             "--candidate",
             "bd-safe",
+            "--reviewed-edit-scope",
+            "{}",
             "--agent-inventory-only",
             "codex,claude",
             "--max-recent-commits",
@@ -79899,6 +79950,7 @@ mod tests {
                 verifier_evidence,
                 claim_gate,
                 candidate,
+                reviewed_edit_scope,
                 agent_inventory_only,
                 max_recent_commits,
                 command_timeout_ms,
@@ -79918,6 +79970,7 @@ mod tests {
                     "verifier evidence path",
                 )?;
                 ensure_equal(&claim_gate, &true, "claim gate")?;
+                ensure_equal(&reviewed_edit_scope.as_deref(), &Some("{}"), "scope input")?;
                 ensure_equal(
                     &candidate,
                     &Some("bd-safe".to_string()),

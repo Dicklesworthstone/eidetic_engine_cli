@@ -71,6 +71,7 @@
     },
     "candidateEditScope": {
       "type": "object",
+      "description": "Bounded path hints for coordination. An exact candidate claim gate can add operator-reviewed files with a reviewed_scope.tracker_sha256= source reference. A general work packet never applies a review to another candidate.",
       "required": ["state", "paths", "sourceRefs"],
       "additionalProperties": false,
       "properties": {
