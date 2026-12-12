@@ -21394,7 +21394,7 @@ mod tests {
         )
         .expect("publish index");
 
-        let options = test_coalesce_context_options(
+        let mut options = test_coalesce_context_options(
             &workspace,
             None,
             None,
@@ -21402,6 +21402,10 @@ mod tests {
             true,
             true,
         );
+        // Only the two explicit, verified workspace memories participate.
+        // With swarm scope, --no-global on a host with a global store emits
+        // a live advisory that correctly prevents reuse of a cached response.
+        options.memory_scope = MemoryScope::Verified;
 
         // 1. Capture uncoalesced baseline (read-only copy of exact pack bytes).
         let mut baseline_opts = options.clone();
@@ -21632,13 +21636,6 @@ mod tests {
         // by the coalesced leader with the exact same pack hash.
         let mut ro_opts = options.clone();
         ro_opts.persist_pack = false;
-        let _cache_trace = tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_env_filter("ee::pack_l2=debug")
-                .with_test_writer()
-                .with_ansi(false)
-                .finish(),
-        );
         let l2_hit_run = run_context_pack_with_runtime_and_performance_controlled(
             &ro_opts,
             "pack",
