@@ -1289,8 +1289,53 @@ mod tests {
                     .list_recent_pack_record_ids_for_workspace(&workspace_id, 2)
                     .map_err(|error| error.to_string())?;
                 assert_eq!(records.len(), usize::from(persist_pack));
+                assert_eq!(run.response.data.ledger_pack_id.as_ref(), records.first());
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn pack_id_collision_never_returns_another_calls_replay_handle() -> TestResult {
+        let (mut options, workspace_id, _, _guard) = daemon_pack_retrieval_fixture()?;
+        options.memory_scope = MemoryScope::Workspace;
+        options.persist_pack = true;
+        options.as_of = Some(Utc::now() + chrono::Duration::minutes(1));
+        let database = options.database_path.clone().ok_or("fixture database")?;
+        // Reuse the same ID stream for a different query in this database.
+        // The second insert must collide with the first record's primary key.
+        let run = |options: &super::ContextPackOptions| {
+            super::run_context_pack_seeded(
+                options,
+                crate::runtime::determinism::Deterministic::from_seed(77),
+            )
+            .map_err(|error| error.to_string())
+        };
+        let first = run(&options)?;
+        let id = first.data.ledger_pack_id.ok_or("missing committed ID")?;
+        let original_query = options.query.clone();
+        options.query.push_str(" another task");
+        let second = run(&options)?;
+        assert!(second.data.ledger_pack_id.is_none());
+        assert!(
+            second
+                .data
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "context_pack_persist_failed")
+        );
+        let db = DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
+        let records = db
+            .list_recent_pack_record_ids_for_workspace(&workspace_id, 2)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(records.as_slice(), std::slice::from_ref(&id));
+        let stored = db
+            .get_pack_record(&id)
+            .map_err(|error| error.to_string())?
+            .ok_or("original pack lost after rollback")?;
+        assert_eq!(stored.query, original_query);
+        assert_eq!(Some(stored.pack_hash), first.data.pack.hash);
         Ok(())
     }
 
@@ -10975,6 +11020,10 @@ pub fn unrelated_context() -> u64 {{
                 .list_pack_records_for_memory(&memory_id, 10)
                 .map_err(|error| error.to_string())?;
             assert_eq!(history.len(), 1);
+            assert_eq!(
+                response.data.ledger_pack_id.as_ref(),
+                Some(&history[0].0.id)
+            );
             assert_eq!(
                 response.data.pack.hash.as_deref(),
                 Some(history[0].0.pack_hash.as_str())
