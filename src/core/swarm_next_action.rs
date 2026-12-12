@@ -865,7 +865,7 @@ impl ReviewedEditScope {
             }
             hash.update(&buffer[..size]);
         }
-        if format!("{:x}", hash.finalize()) != self.tracker_sha256 {
+        if finalized_sha256_hex(hash) != self.tracker_sha256 {
             return Err("Tracker changed since review. Inspect the current Bead and paths again.");
         }
         Ok(())
@@ -9508,12 +9508,15 @@ fn synthesized_known_blocker_fingerprint(
     hasher.update(degraded_codes.join(",").as_bytes());
     hasher.update(b"\0");
     hasher.update(error_codes.join(",").as_bytes());
-    let hex: String = hasher
+    format!("sha256:{}", finalized_sha256_hex(hasher))
+}
+
+fn finalized_sha256_hex(hasher: Sha256) -> String {
+    hasher
         .finalize()
         .iter()
         .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("sha256:{hex}")
+        .collect()
 }
 
 fn normalize_remote_repo_path(path: &str) -> String {
@@ -16447,7 +16450,8 @@ mod tests {
         let id = "bd-example.123";
         let mut input = serde_json::json!({
             "candidateId": id, "workspace": root,
-            "trackerSha256": format!("{:x}", Sha256::digest(record)),
+            // shasum -a 256 over the exact record, including its newline.
+            "trackerSha256": "92fc8cb2e897a77b970ab2313ea9eb5d9cbed545f9311a7829aacd0bb6aff542",
             "paths": ["src/mesh/team.rs", "src/mesh/cache.rs"]
         });
         let review = ReviewedEditScope::parse(&input.to_string(), &root, Some(id))?;
