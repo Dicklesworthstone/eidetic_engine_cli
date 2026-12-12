@@ -18248,9 +18248,9 @@ fn pack_quality_actuals_for_cases(
         };
         // File evidence belongs to the fixture, not the fresh evaluation
         // workspace. Resolve it before seeding both the store and index so
-        // freshness checks still inspect the actual source. Malformed and
-        // missing evidence remains visible to the production pack evaluator.
-        resolve_pack_quality_provenance(fixture_path, &mut case_memories)?;
+        // freshness checks still inspect the actual source. Carry any input
+        // errors the store cannot represent into this case's verdict.
+        let input_degradations = resolve_pack_quality_provenance(fixture_path, &mut case_memories)?;
         let workspace_path = run_root.join(format!("case-{case_index}"));
         std::fs::create_dir(&workspace_path).map_err(|error| {
             pack_quality_execution_error(format!("create eval workspace: {error}"))
@@ -18400,6 +18400,7 @@ fn pack_quality_actuals_for_cases(
                         && !crate::pack::is_non_canonical_telemetry_degradation_code(&entry.code)
                 })
                 .map(|entry| entry.code.to_string())
+                .chain(input_degradations)
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
@@ -18590,14 +18591,24 @@ fn resolve_pack_quality_input(fixture_path: &Path, raw_path: &str) -> PathBuf {
 fn resolve_pack_quality_provenance(
     fixture_path: &Path,
     memories: &mut [crate::eval::SourceMemory],
-) -> Result<(), DomainError> {
+) -> Result<BTreeSet<String>, DomainError> {
+    let mut degradations = BTreeSet::new();
     for memory in memories {
-        let Some(Ok(crate::models::ProvenanceUri::File { path, span })) = memory
+        let (path, span) = match memory
             .provenance_uri
             .as_deref()
             .map(str::parse::<crate::models::ProvenanceUri>)
-        else {
-            continue;
+        {
+            Some(Ok(crate::models::ProvenanceUri::File { path, span })) => (path, span),
+            Some(Err(crate::models::ProvenanceUriError::Empty)) => {
+                // SQLite rejects blank URIs. Preserve the explicit error before
+                // seeding NULL, which by itself means provenance was omitted.
+                degradations.insert("context_invalid_provenance".to_owned());
+                memory.provenance_uri = None;
+                continue;
+            }
+            // Nonempty invalid URIs are representable and graded by context.
+            _ => continue,
         };
         if Path::new(&path).is_absolute() {
             continue;
@@ -18616,7 +18627,7 @@ fn resolve_pack_quality_provenance(
             .to_string(),
         );
     }
-    Ok(())
+    Ok(degradations)
 }
 
 fn query_file_error_to_domain(error: QueryFileError) -> DomainError {
@@ -102676,6 +102687,31 @@ mod tests {
             super::resolve_pack_quality_input(root, "missing/source_memory.json"),
             root.join("missing/source_memory.json")
         );
+    }
+
+    #[test]
+    fn pack_quality_distinguishes_blank_omitted_and_malformed_provenance() -> TestResult {
+        let mut source: crate::eval::SourceMemoryFile = serde_json::from_str(include_str!(
+            "../../tests/fixtures/eval/release_failure/source_memory.json"
+        ))
+        .map_err(|error| error.to_string())?;
+        let memory = &mut source.memories[0];
+        for uri in [None, Some(""), Some(" \t "), Some("file://bad#memory-1")] {
+            memory.provenance_uri = uri.map(str::to_owned);
+            let codes = super::resolve_pack_quality_provenance(
+                Path::new("tests/fixtures/eval/release_failure"),
+                std::slice::from_mut(memory),
+            )
+            .map_err(|error| error.to_string())?;
+            if uri.is_some_and(|value| value.trim().is_empty()) {
+                assert_eq!(codes, BTreeSet::from(["context_invalid_provenance".into()]));
+                assert!(memory.provenance_uri.is_none());
+            } else {
+                assert!(codes.is_empty());
+                assert_eq!(memory.provenance_uri.as_deref(), uri);
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -396,9 +396,63 @@ fn pack_quality_ignores_unrelated_global_writes_without_a_model() -> TestResult 
 }
 
 #[test]
+fn pack_quality_batch_reports_every_case_and_propagates_regressions() -> TestResult {
+    let root = Path::new("tests/fixtures/eval");
+    let mut expected = BTreeSet::new();
+    for fixture in ee::eval::discover_fixtures(root).map_err(|error| error.to_string())? {
+        let scenario =
+            ee::eval::load_scenario(&fixture.scenario_path).map_err(|error| error.to_string())?;
+        if let Some(quality) = scenario.pack_quality_expectations {
+            for case in quality.cases {
+                assert!(expected.insert((fixture.fixture_id.clone(), case.case_id)));
+            }
+        }
+    }
+    assert!(!expected.is_empty());
+    let output = run_ee(&[
+        "--json",
+        "eval",
+        "run",
+        "--pack-quality",
+        "--fixture-dir",
+        root.to_str().ok_or("fixture path is not UTF-8")?,
+    ])?;
+    let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+    let reports = value["data"]["reports"]
+        .as_array()
+        .ok_or("missing reports")?;
+    let mut regression = false;
+    for report in reports {
+        let id = report["fixture_id"].as_str().ok_or("missing fixture ID")?;
+        let comparisons = report["comparisons"]
+            .as_array()
+            .ok_or("missing comparisons")?;
+        assert_eq!(report["cases_total"], comparisons.len());
+        for case in comparisons {
+            let case_id = case["case_id"].as_str().ok_or("missing case ID")?;
+            assert!(expected.remove(&(id.to_owned(), case_id.to_owned())));
+            regression |= case["verdict"] == "regression";
+            eprintln!("EE_PACK_QUALITY_CASE={case}");
+            assert_eq!(case["token_budget_passed"], true, "{case_id}");
+            assert_eq!(case["provenance_density_passed"], true, "{case_id}");
+        }
+    }
+    assert!(expected.is_empty(), "unreported cases {expected:?}");
+    assert_eq!(value["success"], output.status.success());
+    if regression {
+        assert_eq!(
+            output.status.code(),
+            Some(ee::models::ProcessExitCode::EvalFailure as i32)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn pack_quality_rejects_broken_provenance_and_retains_failed_output() -> TestResult {
     for (uri, expected_code) in [
         ("", "context_invalid_provenance"),
+        ("   ", "context_invalid_provenance"),
         (
             "file://missing-evidence.txt#L1",
             "context_evidence_freshness_missing_source",
