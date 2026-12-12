@@ -72,7 +72,9 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
+sys.path.insert(1, os.path.dirname(HERE))
 import generate  # noqa: E402
+from agent_consume_pack import item_identity  # noqa: E402
 
 # The registered name in src/config/env_registry.rs. EE_MODEL_DIR -- what this
 # probe used to export -- appears zero times there and zero times in
@@ -711,11 +713,38 @@ def measured_data(command, code, payload, err):
 
 def measured_rows(command, code, payload, err):
     data = measured_data(command, code, payload, err)
-    container, key = (data, "results") if command == "search" else (data.get("pack"), "items")
-    rows = container.get(key) if isinstance(container, dict) else None
-    if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
-        raise Harness(f"{command} lacks a valid {key} list")
+    if command == "pack":
+        return checked_pack_items(data.get("pack"))
+    rows = data.get("results")
+    if (not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows)
+            or type(data.get("resultCount")) is not int or data["resultCount"] != len(rows)):
+        raise Harness("search lacks a complete results list")
     return rows
+
+
+def checked_pack_items(pack):
+    """Verify the public selection before using it as evidence for either store."""
+    items = pack.get("items") if isinstance(pack, dict) else None
+    audit = pack.get("selectionAudit") if isinstance(pack, dict) else None
+    if (not isinstance(items, list) or not isinstance(audit, dict)
+            or type(audit.get("selectedCount")) is not int or audit["selectedCount"] != len(items)
+            or type(audit.get("candidateCount")) is not int or audit["candidateCount"] < len(items)):
+        raise Harness("incomplete pack selection or inconsistent audit counts")
+    for rank, row in enumerate(items, 1):
+        if (not isinstance(row, dict) or not item_identity(row)
+                or type(row.get("rank")) is not int or row["rank"] != rank):
+            raise Harness("invalid pack identity, revision or rank")
+        scores = row.get("scores")
+        if (not isinstance(scores, dict) or not {"relevance", "utility"} <= scores.keys()
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in scores.values())):
+            raise Harness("missing or invalid pack scores")
+        sources = row.get("provenance")
+        if (not all(isinstance(row.get(k), str) and row[k].strip() for k in ("content", "why", "section"))
+                or not isinstance(sources, list) or not sources
+                or not all(isinstance(c, dict) and isinstance(c.get("uri"), str)
+                           and c["uri"].strip() for c in sources)):
+            raise Harness("pack item lacks content, explanation or citation")
+    return items
 
 
 def degraded_codes(payload):
@@ -893,15 +922,11 @@ def recovery_versions(content):
 def recovery_selection(pack):
     """Retain order and exact revisions, never raw excerpts, paths or query text."""
     ranked, scores, citations, versions = [], [], [], []
-    for row in pack["items"]:
+    for row in checked_pack_items(pack):
         identity = row.get("evidenceSpanId") or row.get("memoryId") or row.get("ruleId")
-        if not identity or not row.get("provenance") or not row.get("content"):
-            raise Harness("recovery item lacks identity, content or citation")
-        if row.get("evidenceSpanId") and not row.get("entityRevision"):
-            raise Harness("recovered evidence lacks revision")
-        ranked.append(recovery_digest([identity, row.get("entityRevision"), row["content"]]))
+        ranked.append(recovery_digest([identity, row.get("entityRevision"), row["section"], row["content"]]))
         citations.append(recovery_digest(row["provenance"]))
-        scores.append(recovery_digest(row.get("scores")))
+        scores.append(recovery_digest(row["scores"]))
         versions.extend(recovery_versions(row["content"]))
     return {"ranked": ranked, "scores": scores, "citations": citations,
             "versions": versions,
@@ -971,7 +996,8 @@ def recovery_support_diff(source, restored, inventory):
 def recovery_search(data):
     """Project only stable fields from an independent public search."""
     hits = data.get("results")
-    if not isinstance(hits, list) or data.get("resultCount") != len(hits):
+    if (not isinstance(hits, list) or type(data.get("resultCount")) is not int
+            or data["resultCount"] != len(hits)):
         raise Harness("incomplete recovery search result list")
     ranked, scores = [], {}
     for hit in hits:
@@ -1042,6 +1068,9 @@ def compare_recovery(ee, workspace, env, queries, report, *, path_by_session, re
     if workers not in (1, 2, 3):
         raise Harness("recovery requires one to three isolated stores in flight")
     report["workers"] = workers
+    # The recovery regression was observed at this fixed budget. It is a
+    # separate workload from the main retrieval run's --pack-tokens.
+    report["pack_tokens"] = 1600
     pin_override = env.get("EE_READ_POOL_MAX_PIN_SECONDS")
     if pin_override is not None and not re.fullmatch("[0-9]{1,12}", pin_override):
         raise Harness("invalid recovery read snapshot lifetime")
@@ -1137,9 +1166,11 @@ def compare_recovery(ee, workspace, env, queries, report, *, path_by_session, re
         selections = {}
         for attempt in (1, 2):
             responses = query_stores(f"pack.{q['id']}.{attempt}", "pack", q["query"], "--read-only",
-                                     "--as-of", instant, "--max-tokens", "1600")
+                                     "--as-of", instant, "--max-tokens", str(report["pack_tokens"]))
             for name, data in responses.items():
-                selection = recovery_selection(data["pack"])
+                if "ledgerPackId" in data:
+                    raise Harness("read-only recovery pack returned a persisted receipt")
+                selection = recovery_selection(data.get("pack"))
                 checked[name]["pack"] += check_recovered_evidence(inventories[name], "pack", data["pack"]["items"])
                 if attempt == 2 and selections[name] != selection:
                     raise Harness(f"non-repeatable recovery pack for {name} on {q['id']}")
@@ -2150,23 +2181,30 @@ def self_test(ee=None, keep=False):
                 arm(f"reject {label} recovery citation", True)
             else:
                 arm(f"reject {label} recovery citation", False)
-        item = dict(content="use version 1", evidenceSpanId="a", entityRevision="r1", provenance=["p"])
-        pack = dict(items=[item], selectionAudit={"candidateCount": 1}, skippedTotal=0)
+        def selection(rows):
+            return {"items": [dict(row, rank=i) for i, row in enumerate(rows, 1)],
+                    "selectionAudit": {"selectedCount": len(rows), "candidateCount": len(rows)},
+                    "skippedTotal": 0}
+
+        fields = dict(section="evidence", why="query match", scores={"relevance": 1, "utility": 1})
+        item = dict(packed, **fields, content="use version 1", entityKind="evidence_span",
+                    entityRevision="blake3:" + "a" * 64, rank=1)
+        pack = selection([item])
         selected = recovery_selection(pack)
         arm("additional unversioned evidence never counts as a version change",
-            not recovery_selection(dict(pack, items=[item, dict(item, evidenceSpanId="b")]))["versions"])
+            not recovery_selection(selection([item, dict(item, evidenceSpanId="ev_b")]))["versions"])
         for version, expected in [("0.9.0", True), ("0.8.4", False)]:
             before_version = recovery_selection(dict(pack, items=[dict(item, content="use 0.8.4")]))
             after_version = recovery_selection(dict(pack, items=[dict(item, content="use " + version)]))
             arm(f"version change classified {expected}",
                 (before_version["versions"] != after_version["versions"]) == expected)
         lost = dict(item, content="use 0.8.4")
-        retained = dict(item, evidenceSpanId="b", content="use 0.9.0")
-        memory = dict(memoryId="m", content="note", provenance=["p"])
+        retained = dict(item, evidenceSpanId="ev_b", content="use 0.9.0")
+        memory = dict(fields, memoryId="m", content="note", provenance=[{"uri": "memory://m"}])
         items = [lost, retained, memory, retained]
-        inventory = {"a": denied, "b": original}
-        source = recovery_selection(dict(pack, items=items))
-        other = recovery_selection(dict(pack, items=[retained, dict(memory, content="use 0.9.1")]))
+        inventory = {"ev_a": denied, "ev_b": original}
+        source = recovery_selection(selection(items))
+        other = recovery_selection(selection([retained, dict(memory, content="use 0.9.1")]))
         omissions = recovery_omissions(items, source, other, inventory)
         arm("withheld and still eligible versions stay distinct, including duplicate selections",
             omissions == {"missing_by_eligibility": {
@@ -2174,13 +2212,13 @@ def self_test(ee=None, keep=False):
                 "still_admitted": {"items": 1, "versioned": 1},
                 "non_evidence": {"items": 1, "versioned": 0}},
                 "distinct_versions_lost": 1, "distinct_versions_gained": 1})
-        moved = recovery_selection(dict(pack, items=list(reversed(items))))
-        same = recovery_omissions(items, source, moved, {"a": original, "b": original})
+        moved = recovery_selection(selection(list(reversed(items))))
+        same = recovery_omissions(items, source, moved, {"ev_a": original, "ev_b": original})
         arm("rank-only differences lose no evidence or versions",
             not any(row["items"] for row in same["missing_by_eligibility"].values())
             and not (same["distinct_versions_lost"] or same["distinct_versions_gained"]))
         try:
-            recovery_omissions(items, source, other, {"b": original})
+            recovery_omissions(items, source, other, {"ev_b": original})
         except Harness:
             arm("a missing inventory row cannot explain a withdrawn selection", True)
         else:
@@ -2244,16 +2282,25 @@ def self_test(ee=None, keep=False):
                 arm(f"recovery search rejects {label} results", True)
             else:
                 arm(f"recovery search rejects {label} results", False)
-        for field, value, component in (("entityRevision", "r2", "ranked"), ("content", "use version 2", "ranked"),
-                                        ("provenance", ["other"], "citations")):
+        for field, value, component in (("entityRevision", "blake3:" + "b" * 64, "ranked"),
+                                        ("content", "use version 2", "ranked"),
+                                        ("section", "other", "ranked"),
+                                        ("provenance", [{"uri": "other"}], "citations")):
             altered = recovery_selection(dict(pack, items=[dict(item, **{field: value})]))
             arm(f"selection distinguishes {field}", altered[component] != selected[component])
-        try:
-            recovery_selection(dict(pack, items=[dict(item, provenance=[])]))
-        except Harness:
-            arm("missing citation refused", True)
-        else:
-            arm("missing citation refused", False)
+        for field, value in (("provenance", []), ("provenance", [{}]), ("entityRevision", "r2"),
+                             ("memoryId", "mem_extra"), ("rank", 2), ("rank", True),
+                             ("why", ""), ("scores", None), ("scores", {"utility": 1}),
+                             ("selectedCount", True), ("candidateCount", 0)):
+            altered = selection([item])
+            target = altered["selectionAudit"] if field.endswith("Count") else altered["items"][0]
+            target[field] = value
+            try:
+                recovery_selection(altered)
+            except Harness:
+                arm(f"reject incomplete selection {field}={value}", True)
+            else:
+                arm(f"reject incomplete selection {field}={value}", False)
         print("RANK and EMBEDDING arms:")
         relevant = {"a", "b"}
         arm("ideal order gives unit scores", rank_quality_at_10([{"a"}, {"b"}], relevant) == (1, 1))
@@ -2496,10 +2543,11 @@ def self_test(ee=None, keep=False):
             rejected = evaluate_enforced_metrics(altered, 123, 40)["failures"]
             arm(f"grade 100/{count} before rounding",
                 [f["check"] for f in rejected] == (["real_corpus_" + failed] if failed else []))
-        empty = {"success": True, "data": {"results": []}}
+        empty = {"success": True, "data": {"results": [], "resultCount": 0}}
         arm("an explicit empty search is valid", measured_rows("search", 0, empty, "") == [])
         for label, command, code, payload in (
             ("failed search", "search", 1, empty),
+            ("boolean count", "search", 0, {"success": True, "data": {"results": [], "resultCount": False}}),
             ("missing search results", "search", 0, {"success": True, "data": {}}),
             ("failed envelope", "search", 0, dict(empty, success=False)),
             ("missing pack items", "pack", 0, {"success": True, "data": {"pack": {}}}),

@@ -1896,6 +1896,41 @@ def verify_hook_and_recovery(observations: dict[str, Any], imported: dict[str, A
                 raise ValueError(f"missing or different recovered evidence for {job}")
 
 
+def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str]) -> None:
+    """A diagnostic comparison can contradict, but never replace, authenticated recovery."""
+    if not isinstance(recovery, dict) or any(
+        not _is_strict_int(recovery.get(key)) or recovery[key] != 0
+        for key in ("divergent", "search_divergent")
+    ):
+        raise ValueError("recovery comparison is incomplete or diverged")
+    required = {(query, mode) for query in query_ids for mode in ("none", "minimal")}
+    rows = recovery.get("comparisons")
+    if not isinstance(rows, list) or len(rows) != len(required):
+        raise ValueError("recovery lacks both comparisons for every query")
+    components = {"ranked", "citations", "versions", "scores", "omissions", "candidates"}
+    for row in rows:
+        key = row.get("query_id"), row.get("mode")
+        if key not in required:
+            raise ValueError("unexpected or duplicate recovery query and mode")
+        required.remove(key)
+        source = row["source_digests"]
+        search = row["search"]
+        if (row.get("different") != [] or row.get("first_observed_difference") is not None
+                or not isinstance(source, dict) or set(source) != components
+                or row["restored_digests"] != source
+                or search["source_digest"] != search["restored_digest"]
+                or any(not isinstance(d, str) or not HEX64_RE.fullmatch(d) or d == "0" * 64
+                       for d in (*source.values(), search["source_digest"]))):
+            raise ValueError("recovery summary disagrees with retained pack or search digests")
+        for comparison in (row, search):
+            if (any(not _is_strict_int(comparison.get(k)) or comparison[k] < 0
+                    for k in ("source_count", "restored_count", "missing", "added"))
+                    or comparison["source_count"] != comparison["restored_count"]
+                    or comparison["missing"] or comparison["added"]
+                    or comparison.get("first_rank_delta") is not None):
+                raise ValueError("recovery summary disagrees with result counts or order")
+
+
 def verify_corpus_receipt(
     report: dict[str, Any], capsule: dict[str, Any], policy: dict[str, Any], repo_root: pathlib.Path,
 ) -> None:
@@ -1944,10 +1979,7 @@ def verify_corpus_receipt(
     observations = {row["check"]: row["observed"] for row in checks}
     verify_hook_and_recovery(observations, import_summary)
     if "recovery" in report:
-        recovery = report["recovery"]
-        if any(not _is_strict_int(recovery.get(key)) or recovery[key] != 0
-               for key in ("divergent", "search_divergent")):
-            raise ValueError("recovery comparison is incomplete or diverged")
+        verify_recovery_comparisons(report["recovery"], query_ids)
     if "real_corpus_retention" in observations:
         verify_retention_samples(report["metrics"].get("retention"), observations["real_corpus_retention"])
     # Check the numeric observation as well as the producer's decision.
@@ -2476,7 +2508,20 @@ def self_test() -> int:
         measured["metrics"]["PAP"] = pap
         measured["metrics"]["TTFUC"] = {"pack_p50_seconds": 2.0, "pack_max_seconds": 2.0}
         measured["metrics"]["equivalent_recall_at_5"]["distractors_in_top5"] = 0
-        measured["recovery"] = {"divergent": 0, "search_divergent": 0}
+        digests = {name: _sha256_bytes(name.encode()) for name in (
+            "ranked", "citations", "versions", "scores", "omissions", "candidates"
+        )}
+        counts = dict(source_count=1, restored_count=1, missing=0, added=0, first_rank_delta=None)
+        search_digest = _sha256_bytes(b"search")
+        measured["recovery"] = {
+            "divergent": 0, "search_divergent": 0,
+            "comparisons": [
+                dict(counts, query_id=q, mode=mode, different=[], source_digests=digests,
+                     restored_digests=dict(digests), search=dict(counts, source_digest=search_digest,
+                                                                 restored_digest=search_digest))
+                for q in ("one", "two") for mode in ("none", "minimal")
+            ],
+        }
         for name, value in (
             ("pack_relevance_survival", {"pack_exact_precision": 1.0, "queries": 2, "relevant_queries": 2}),
             ("learn_quality", dict(pap)), ("top5_no_distractors", 0), ("latency", 2.0),
@@ -2490,6 +2535,11 @@ def self_test() -> int:
         for label, path, value in (
             ("recovery drift", ("recovery", "divergent"), 1),
             ("search drift", ("recovery", "search_divergent"), 1),
+            ("empty recovery", ("recovery", "comparisons"), []),
+            ("duplicate mode", ("recovery", "comparisons", 1, "mode"), "none"),
+            ("hidden pack drift", ("recovery", "comparisons", 0, "restored_digests", "ranked"), "f" * 64),
+            ("hidden search drift", ("recovery", "comparisons", 1, "search", "restored_digest"), "e" * 64),
+            ("hidden missing row", ("recovery", "comparisons", 0, "missing"), 1),
             ("error code without prose", ("harness_error_code",), "recovery_selection_drift"),
             ("missing timing", ("per_query", 0, "pack_seconds"), None),
             ("rounded latency just over budget", ("per_query", 1, "pack_seconds"), 2.00001),
