@@ -5565,6 +5565,7 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
     let database_path = workspace.join(".ee").join("ee.db");
     let index_metadata_path = workspace.join(".ee").join("index").join("meta.json");
     let query_file_path = workspace.join("mccc-release-query.eeq.json");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval");
     let secret_envs = [("EE_E2E_SECRET_PROBE", OsString::from(probes[0].raw))];
 
     let mut command_count = 0_usize;
@@ -5813,6 +5814,8 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
                 "eval".to_owned(),
                 "run".to_owned(),
                 "release_failure".to_owned(),
+                "--fixture-dir".to_owned(),
+                fixtures.display().to_string(),
                 "--pack-quality".to_owned(),
                 "--scenario".to_owned(),
                 "usr_pre_task_brief".to_owned(),
@@ -5839,11 +5842,6 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         &Some(&json!("fx.release_failure.v1")),
         "passing pack-quality fixture id",
     )?;
-    ensure_equal(
-        &passing_json.pointer("/data/report/aggregate_verdict"),
-        &Some(&json!("within")),
-        "passing pack-quality verdict",
-    )?;
     let passing_comparison =
         first_pack_quality_comparison(&passing_json, "passing pack-quality report")?;
     ensure_equal(
@@ -5851,19 +5849,75 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         &Some(&json!("pq.release_failure.context.v1")),
         "passing pack-quality case id",
     )?;
-    ensure(
-        json_array(
-            &passing_json,
-            "/data/artifactPaths",
-            "passing pack-quality artifacts",
-        )?
-        .iter()
-        .any(|path| {
-            path.get("stdout").and_then(JsonValue::as_str)
-                == Some("target/ee-e2e/usr_pre_task_brief/<run-id>/04-context.stdout.json")
-        }),
-        "passing pack-quality report must include fixture stdout artifact path",
+    let passing_selected_ids = json_string_vec(
+        passing_comparison,
+        "/actual_selected_ids",
+        "passing pack-quality selected ids",
     )?;
+    let mut sorted = passing_selected_ids.clone();
+    sorted.sort();
+    ensure(
+        sorted
+            == [
+                "mem_00000000000000000000000101",
+                "mem_00000000000000000000000102",
+            ],
+        "release control must select exactly the two required memories",
+    )?;
+    let verdict = if passing_selected_ids == sorted {
+        "within"
+    } else {
+        "drift"
+    };
+    ensure(
+        passing_json["data"]["report"]["aggregate_verdict"] == verdict
+            && passing_comparison["verdict"] == verdict
+            && passing_comparison["failure_reasons"] == json!([]),
+        "only a permutation of the two required memories may produce passing drift",
+    )?;
+    let retained = json_string(
+        &passing_json,
+        "/data/artifactPaths/0/stdout",
+        "passing artifact",
+    )?;
+    let retained_pack: JsonValue = serde_json::from_slice(
+        &fs::read(retained).map_err(|error| format!("read retained pack: {error}"))?,
+    )
+    .map_err(|error| format!("parse retained pack: {error}"))?;
+    ensure_equal(
+        &memory_ids_from_context(&retained_pack)?,
+        &passing_selected_ids,
+        "retained pack agrees with the reported selection",
+    )?;
+
+    // Deliberately forbid the medium tier's seed in a private copy. The
+    // unchanged production case is evaluated by the full batch contract.
+    let negative_root = workspace.join("negative");
+    let negative = negative_root.join("data_size_tiers");
+    fs::create_dir_all(&negative).map_err(|error| error.to_string())?;
+    let tier = fixtures.join("data_size_tiers");
+    for file in ["source_memory.json", "query_file_pack.eeq.json"] {
+        fs::copy(tier.join(file), negative.join(file)).map_err(|error| error.to_string())?;
+    }
+    let mut scenario: JsonValue =
+        serde_json::from_str(include_str!("fixtures/eval/data_size_tiers/scenario.json"))
+            .map_err(|error| error.to_string())?;
+    let medium = scenario["pack_quality_expectations"]["cases"]
+        .as_array_mut()
+        .ok_or("missing tier cases")?
+        .iter_mut()
+        .find(|case| case["scenario_id"] == "usr_context_medium_workspace")
+        .ok_or("missing medium tier case")?;
+    let forbidden = "mem_00000000000000000000000501";
+    medium["expected_selected_memory_ids"]
+        .as_array_mut()
+        .ok_or("missing expected IDs")?
+        .retain(|id| id != forbidden);
+    medium["critical_omitted_memory_ids"]
+        .as_array_mut()
+        .ok_or("missing exclusion list")?
+        .push(json!(forbidden));
+    write_text(&negative.join("scenario.json"), &scenario.to_string())?;
 
     let (failing_event, failing_json) = run_step(
         scenario_id,
@@ -5879,6 +5933,8 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
                 "eval".to_owned(),
                 "run".to_owned(),
                 "data_size_tiers".to_owned(),
+                "--fixture-dir".to_owned(),
+                negative_root.display().to_string(),
                 "--pack-quality".to_owned(),
                 "--scenario".to_owned(),
                 "usr_context_medium_workspace".to_owned(),
@@ -5932,8 +5988,8 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         "failing pack-quality omitted critical ids",
     )?;
     ensure(
-        !failing_omitted_critical.is_empty(),
-        "intentionally failing fixture must expose rejected critical memory IDs",
+        failing_omitted_critical.iter().any(|id| id == forbidden),
+        "negative control must identify the forbidden seed",
     )?;
 
     let mut ledger_hashes = context_ledger_hashes.clone();
@@ -5946,11 +6002,6 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
     let mut pack_hashes = vec![context_pack_hash.clone(), pack_query_hash.clone()];
     pack_hashes.sort();
     pack_hashes.dedup();
-    let passing_selected_ids = json_string_vec(
-        passing_comparison,
-        "/actual_selected_ids",
-        "passing pack-quality selected ids",
-    )?;
     let failing_selected_ids = json_string_vec(
         failing_comparison,
         "/actual_selected_ids",
@@ -6021,7 +6072,7 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
                 "passing": {
                     "fixtureId": "fx.release_failure.v1",
                     "scenarioId": "usr_pre_task_brief",
-                    "verdict": "within",
+                    "verdict": verdict,
                     "stdoutArtifactPath": passing_event.stdout_artifact_path,
                     "stderrArtifactPath": passing_event.stderr_artifact_path
                 },

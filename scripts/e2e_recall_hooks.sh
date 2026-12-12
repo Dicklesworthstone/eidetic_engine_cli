@@ -71,7 +71,7 @@ def run(label, ws, env, args, *, event=None, refused=False):
     body = json.loads(out.stdout) if out.stdout.strip() else {}
     code = body.get("error", {}).get("code")
     if refused:
-        require(out.returncode == 2 and body.get("success") is False and code == "configuration",
+        require(out.returncode == 2 and body.get("schema") == "ee.error.v2" and code == "configuration",
                 label + ".configuration")
     else:
         require(out.returncode == 0, label + ".exit")
