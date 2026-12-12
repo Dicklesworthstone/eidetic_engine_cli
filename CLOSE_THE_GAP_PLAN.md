@@ -4923,6 +4923,14 @@ Part III remains active under §15.
 
 ## 25. Comprehensive reality check — 2026-12-11
 
+**Decision — keep Part III open.** The shipped local loop is useful. The
+audited source fails to compile, short search results routinely miss the
+second necessary fact, and the evidence checks can reject valid inputs
+while accepting invalid measurements. For the measured outcomes start
+with §§25.1–25.3 and 25.6. For the implementation order and outstanding
+owners see §§25.8, 25.10–25.11 and 25.15. §§25.12–25.14 give the
+experiments that changed the plan.
+
 ### 25.1 What an agent can rely on
 
 **The checkout cannot currently build the default library.** The pinned
@@ -4991,7 +4999,7 @@ completion percentage.
 | 4 | Real session ingestion | **Partial.** Real connector indexed and imported all authored sessions. Deferred recall, private recovery, source drift and privacy exclusions need separate assertions in `.88`. |
 | 5 | Default hybrid | **Partial.** Cached strict hybrid yielded `neural_local`, `rrf_fused` and the expected ID. A missing model fell back explicitly. The global lane reported `global_index_unavailable` on the hybrid run. Prove both scopes and complete answers. |
 | 6 | Repeatability | **Worked within one snapshot.** Two read-only packs at a fixed instant agreed (`blake3:a3792c76…`). Compare item identity, rank, revision and reasons separately across rebuilds. |
-| 7 | Quality and scoring | **Open.** Answer checks passed 7/7. Pack comparisons failed 13/13. The real connector cleared the existing thresholds while returning duplicates. Resolve both measurement and selection. |
+| 7 | Quality and scoring | **Partial.** Answer checks passed 7/7. Pack comparisons failed 13/13. The real connector cleared the existing thresholds while returning duplicates. Resolve both measurement and selection. |
 | 8 | Explanation and provenance | **Partial.** Typed rule and span items, scores, sources and selection reasons were visible. Replay needed a separate lookup for a durable ID. Missing-source warnings affected the fixture suite. |
 | 9 | Evidence → applied procedure | **Partial.** Five proposals, precision 1.0 and recall 0.8333 on authored incidents. Prove review, reject, apply, repeat discovery and later use by a second agent in `.76` and `.88`. |
 | 10 | Maintain | **Partial.** Linked memories, computed PageRank, rebuilt the index and verified audit state. Four declared doctor fixers have only test references. Exercise job safety, interruption and repeated convergence under `.83` and `.76`. |
@@ -5349,11 +5357,342 @@ python3 -I scripts/real_shape_corpus/probe.py \
    `locate` and `labels_hit` from the probe on actual result nodes.
    Preserve raw reports and unredacted recovery copies privately.
 
-The tracker gained **23 open children** (`.102–.124`, including 12
+The first inventory added **23 open children** (`.102–.124`, including 12
 verification tasks). Blocking edges from `.22` reach all 23, with 19
 required through `.76` and another two before authorization. The two
 architecture tasks join at final review. The export holds 5,058 issues,
 38 open, eight in progress, 32 deferred and 4,980 closed. The active
 dependency cycle count is zero. The actionable query returned 18 leaves,
 11 new. BV's broader count includes work that cannot be claimed directly.
-Always refresh eligibility and the claim gate. **Start at `.123`.**
+Always refresh eligibility and the claim gate. **Prioritize coordination
+on `.123`.** On the clean checkout the installed work packet returned
+`coordinate_first`, `safeToClaim=false`, no claim command and
+`candidate_edit_scope.no_matching_bounded_surface`. The title heuristic
+in `src/core/swarm_next_action.rs:9910–9995` cannot establish ownership
+from paths in the description. Review both mesh files and conflicting
+reservations, then require a fresh affirmative gate for the exact candidate
+before claiming it. Do not rewrite a title to manufacture authorization.
+
+### 25.10 Would completing the active queue deliver the vision?
+
+**No, even after the first 23 additions.** The original queue lacked
+specific work on several user outcomes. The expanded queue still allowed
+contradictory release tests, ambiguous completion of a team join and a
+prune operation that covers only one snapshot family. Counting a parent
+that says “all tests” as coverage would hide those gaps.
+
+Use the same numbers and observed outcomes as §25.2. The second column
+references `COMPREHENSIVE_PLAN.md` unless otherwise marked. Coverage
+means sufficient instructions in the **pre-review** open or in-progress
+queue, including existing acceptance criteria and dependencies. “Yes”
+still needs execution. “Some” identifies a missing outcome, detailed in
+§§25.5–25.8 or below. NO_BEAD marks an unowned requirement, including
+specific omissions within a broadly covered goal. Sizes estimate remaining
+work, ranging from a focused assertion (S) through a component (M) and
+multiple components (L) to a coordinated system qualification (XL).
+Source paths below start at `src/`, test witnesses at `tests/`, with
+`.rs` implicit. A test name identifies where to verify the result. No
+Rust target passed on the failed build in §25.1. WORKING applies only to
+the bounded shipped experiment.
+
+| Goal | Promise | State | Coverage | Implementation → test witness | Remaining decision and owner |
+| --- | --- | --- | --- | --- | --- |
+| 1 | §§0–3, 5, 29 | WORKING | Yes | cli/mod, core/memory → e2e_core_workflow | S · repeat cold with no listener or network in .76 |
+| 2 | §§6–11, A | PARTIAL | Some | core/mod:641, core/budget:39, core/effect, db/mod → contracts/dependency_contract_matrix, contracts/asupersync_budget, db_inspection_integration | L · run resolved features, cancellation and quiescence in .76, isolate direct SQL in .121–122 |
+| 3 | §§4, 12–13, 19 | WORKING | Yes | core/memory, core/search, core/context → e2e_core_workflow | S · retain same ID, negative workspace and empty-query controls in .76 |
+| 4 | §15 | PARTIAL | Some | cass/mod, core/cass_review → contracts/cass_robot, cass_import_concurrency, e2e_cass_import_redaction | L · authenticate CASS, vary source revision, preserve admission and interrupted-import atomicity in .88/.119–120 |
+| 5 | §13 | PARTIAL | Some | core/search → conformance/query_v1_matrix, e2e_core_workflow:555 | L · distinguish model-backed local and global from fallback and show tier parity in .104–106 |
+| 6 | §19, ADR 0036 | WORKING | Some | core/context:2424 → pack_hash_property, graph_determinism:1043 | M · compare full decisions after rebuild, opt-in DNA and alias in .112/.120 |
+| 7 | §§27–28 | PARTIAL | Some | eval, core/search → eval_report_e2e, pack_quality_contracts, bench_contracts | XL · separate grader, supply, order and judgment errors in .102–106 |
+| 8 | §§19–21 | PARTIAL | NO_BEAD for direct replay | core/context, output/mod → contracts/pack_stream_conformance_v1 | M · bind returned ledger ID, revision and selection atomically in .107–108 |
+| 9 | §§4, 16–18 | PARTIAL | Some | core/curate, core/rule → e2e_curate_review_actions, export_playbook_e2e | L · demonstrate a reviewed lesson changing another agent's next turn in .120 |
+| 10 | §§14, 21B | PARTIAL | Some | steward/mod, core/doctor → contracts/doctor_undo_replay_e2e, graph_scale_degradation | L · prove actual detection, bounded maintenance and retry in .83 and the graph and doctor tasks below |
+| 11 | §§10–11, A | PARTIAL | Some | db/mod, core/backup → contracts/schema_drift, e2e_migration_boundary | XL · re-init is insufficient. Upgrade populated predecessor data, restore alternate path, verify continuing writes and replay in .88/.119 |
+| 12 | §§13, 23 | WORKING | Yes | core/search, core/context → e2e_core_workflow | M · pin deferred-write freshness through queue drain and losing-daemon retry in .76 |
+| 13 | §§20–21B, B | PARTIAL | Some | cli/mod, output/mod, core/doctor → degraded_honesty | L · exercise flags, errors and every public schema via .111–112, bd-kuavc and bd-uhq97 |
+| 14 | §§4, 29–31, C | UNPROVEN | Some | core/context, core/curate → north_star_context_e2e:716, e2e_north_star_distillation:1148, e2e_appendix_c_agent_flow:545 | L · enumerate eight outcomes separately, including distillation and coordinated writes, in .115–116/.76 |
+| 15 | §§22–23, 25–26 | PARTIAL | NO_BEAD for first use | policy, config, hooks, core/config_explain → contracts/workspace_secret_risk_no_leak, harness_hook_install_audit, workspace_resolution_cli_e2e | L · prove inert untrusted, explicitly trusted and revoked states plus isolated children in .109–110/.113–114 |
+| 16 | §§14, 24 | PARTIAL | Some | graph/ppr, mcp, serve → graph_run_with_budget_cancellation, mcp_parity, contracts/mcp_parity_required_coverage | L · prove bounded graph cancellation, optional adapter parity and default-off operation in .76 |
+| 17 | §§8, 10, 30 | PARTIAL | Some | core/index, db/mod → e2e_multi_agent_writers:44,157,399 | L · compare committed set, publication fence, leased generation and crash recovery in .76/.88 |
+| 18 | ADR 0086, team plan | PARTIAL | Some | cli/team, mesh/team → inline join, relay and reconcile tests | XL · prove the five distinct missing outcomes in §25.11 alongside .123–124 |
+| 19 | §31, testing strategy | REGRESSED | NO_BEAD for E0599 | mesh/cache:1153,1166 and mesh/team:3608,3633 → .124 then e2e_core_workflow | XL · .123 first, then .115–116, .89 and .76 on the corrected revision |
+| 20 | §28, Part III §16 | PARTIAL | Some | core/index, core/search → bench_contracts, index_retention_e2e | XL · isolate tokenizer startup, daemon and hook timing, write slope and read amplification in .79/.88 and §25.11 |
+| 21 | §31, Part III §15 | PARTIAL | Some | scripts/release_binary_probe.sh → install_workflows | XL · reconcile platform-specific proof, check private stage and verify channels under .7/.117–118/.20/.27/.21 |
+| 22 | §§4, 29 | WORKING | Yes | cli/mod, core/context → e2e_core_workflow | S · re-run the full executable journey under .76, including provisioned neural arm |
+| 23 | §§23, 25–26, C | PARTIAL | Some | config, hooks → e2e_appendix_c_agent_flow, workspace_resolution_cli_e2e | L · distinguish first use, older store and resumed work, include fail-open limits in .88/.110/.120 |
+| 24 | §§12, 16–18 | PARTIAL | Some | core/memory_lifecycle, core/preflight → contracts/lifecycle_automata, g5_curate_decay_e2e, e2e_trauma_guard | L · demonstrate harmful feedback, inversion, expiry and retained advisory-only semantics in .119–120 |
+
+### 25.11 Specific omissions and order of work
+
+These rows cover the remaining omissions after `.102–124`. Each NO_BEAD
+decision concerns a specific outcome missing from the then-active queue.
+Closed implementation records supply history. They cannot assign unfinished
+work. An implementation and a separate verification task share each row.
+Numbers indicate the Part III child suffixes. Keep the accepted two-host
+amendment (.8) and the approval/publication split (.20/.27) wherever older
+text says otherwise.
+
+| Goals · size | Missing outcome | Changes and decisive test | Join |
+| --- | --- | --- | --- |
+| 13, 19 · M | NO_BEAD · bounded claim scope | .125–126 · resolve reviewed candidate paths, preserve unknown and conflict refusals, retest the mesh example without claiming | .22 |
+| 19, 21 · M | NO_BEAD · native check agreement | .127–128 · reconcile shell and verifier inventories, then submit one genuine stage to both. Mutate near-tie independently | .89 and .160 |
+| 14, 19 · M | Partial · runnable inventory | .129–130 · bind exact executed identities across normal, ignored, platform and diagnostic jobs. Prove disjointness and completeness | .89 |
+| 7, 19, 20 · L | Partial · trust in numeric results | .131–132 · recompute metric decisions from actual observations. Reject a green flag attached to a missing or failing measurement | .89 |
+| 11, 17 · L | NO_BEAD · shard authority | .133–134 · make the advertised mode and the actual reader/writer agree or refuse unsafe transitions. Verify unchanged legacy data and side restore | .76 |
+| 18 · M | NO_BEAD · committed grant with failed sync | .135–136 · return precise incomplete phase and resume, prove a single redemption after interruption | .76 |
+| 15, 18 · L | NO_BEAD · invite and preview | .137–138 · route by default, bound input, preview without redeeming, exercise broker and foreground modes | .76 |
+| 15, 18 · L | NO_BEAD · removal confirmation | .139–140 · bind target, audience and cutoff to the preview, enforce freshness at commit | .76 |
+| 15, 18 · L | NO_BEAD · withdrawn body | .141–142 · withdraw all local visibility immediately, separate pending purge from completed eviction, retest after restart | .76 |
+| 13, 18 · M | NO_BEAD · every team result | .143–144 · identify and validate every executable leaf independently, keep the inverse registry test | .76 |
+| 10, 13 · L | NO_BEAD · high-priority doctor incidents | .145–146 · build observable failures, distinguish guidance and repairs, verify bounded undo and healthy controls | .76 |
+| 10, 16 · M | NO_BEAD · operational graph families | .147–148 · extend the prune selector, lock and measure real producers at 5k, preserve graph-independent retrieval | .22 |
+| 17, 20, 23 · XL | Partial · scale denominators | .149–150 · retain paired cold/warm hooks, read and write slopes and real generation histories, fail a planted slow path | .88 and .132 |
+| 5, 19, 21 · L | NO_BEAD · reranker comparison | .151–152 · separate model parity from archive policy and run platform-specific scoring controls | .89 |
+| 5, 20 · M | NO_BEAD · cache benefit | .153–154 · measure reuse within the owning process and keep short-lived CLI claims honest | measurement follow-up |
+| 10, 13 · M | Partial · remaining doctor cases | .155–156 after .145 · separate detector coverage, guidance, refusal, unresolved states and explicit non-goals for P1 and P2 | .22 |
+| 11, 17 · XL | UNPROVEN · proposed shard routing | .157–158 after .134 · require an adoption decision and actual open, write, attach, audit, backup, contention and side-restore evidence before claiming fan-out | optional |
+| 19, 21 · M | Partial · aggregate target admission | .159–160 with .128 · check one strict six-target directory and reject role substitutions independently of model tests | .89 |
+| 5, 7 · L | Partial · selection experiment | .104 → .163 → .161 → .162 · independently test eligible supply, then measure five-slot selection on held-out incidents | .105 |
+
+### 25.12 Revision 1 — Prove what the next caller can rely on
+
+**Repeatability.** The shipped CLI produced one decision per cohort across
+300 fresh processes. Each invocation used read-only pack, a pinned clock
+and explanation. Within each cohort the pack hash, ordered IDs, ranks,
+scores, provenance, reasons and DNA matched 100 times. The instant cohort
+selected two items and reported `future_validity_filtered`. Its cutoff
+preceded the last note. The default and DNA-enabled cohorts each selected
+three items with `embed_model_unavailable`. These are within-cohort checks.
+They establish neither neural repeatability nor parity across time or
+publication. Repeat on the candidate across minute rollover, fixed
+`--as-of`, live feedback, expiry, reader leases, writer crash and rebuild.
+
+README:883,1018,1044 needs the actual opt-in condition from
+`src/core/context.rs:2424`. With default settings `packDna` was null.
+After setting `graph.feature.pack_dna.enabled=true` the object was present.
+`--no-pack-dna` omitted the field. The context alias returned the same
+hash with a deprecation warning. Align ADR 0036, the stale alias comment
+in `tests/graph_determinism.rs:1043` and the opt-in example in
+`scripts/e2e_overhaul/g2_pack_dna.sh` through .111–112.
+
+**Doctor.** Six isolated CLI invocations covered concise and full
+diagnosis in three roots. No store and an empty marker directory both
+returned `EE-E200` and `degraded_recoverable`. A synthetic 4,096-byte
+malformed store returned `EE-E202` and `blocked`. All six reported
+`healthy=false` with exit zero. Both missing stores stayed absent and
+the malformed file retained its digest. Test the nested check and posture
+separately from the success of running the diagnostic. This narrows the
+P0 gap to retained coverage and correct response to real failures.
+
+Of 25 manifest cases, six say REPAIR, six GUIDANCE-ONLY, seven
+NOT-DETECTED, three UNCLASSIFIED, one UNRESOLVED and two OUT-OF-SCOPE.
+The independent score file has nine P0 incidents with four missing
+fixture mappings, 31 P1 with 14 missing and six P2 with none mapped.
+Join by ID before counting.
+Do not count a text marker as an induced failure. Follow .145–146 with
+.155–156 for lower-priority detectors and dispositions. Keep unsupported
+automatic repairs guidance-only.
+
+**Data authority.** On synthetic data the shard flag and an absent
+catalog produced `migration_required` and `shard_fanout_catalog_missing`
+in full status. Search returned the legacy ID. Concise doctor reported
+`healthy=true`. Help described planning only, although
+`src/cli/mod.rs:48724–48730` reaches apply without the flag.
+Dry-run stopped on a nonempty WAL (exit 3). Neither migration nor
+truncation ran. No data loss is established. Require one explicit decision
+about layout authority before writes, plus a distinct qualification of
+the proposed full fan-out in .157–158. A refusal proves safety only.
+
+**Lifecycle.** Refresh reported five graph families. After a real link,
+memory links and revision DAG refreshed, three stayed empty. Dry-run
+pruning selected only memory links, seven days, no lock. Exercise live
+nonempty builders for all five. Separately, two searches in different
+processes cannot establish cache hits. A fresh `diag plan-cache` reported
+capacity 1,024 and zero hits and misses. Capacity zero reported
+`plan_cache_disabled`. Keep the in-process benchmark optional.
+
+**Consent.** Use the current plural `team members remove` command.
+ADR 0086:974–984,998–1082,1197–1218,1544–1556 and the team plan require
+five independently observable outcomes. A plain invite needs a listener
+or an acknowledged broker route. The handler at `src/cli/team.rs:980`
+uses seven days where the decision says 72 hours. Preview can send an
+ordinary secret-free hello. The grant in `src/mesh/team.rs:7073–7128`
+survives a failed sync, yet the error is swallowed. Removal lacks the
+preview binding. Pending purge advances to evicted in metadata without
+demonstrated withdrawal from every hydrated path. Finally a dispatched
+command needs a matching result schema. Test the public effect of each
+transition, including a real second reader after restart. These source
+observations establish neither disclosure nor successful live federation.
+
+**Beyond recall.** Extend .120 with a synthetic episode through recorder,
+situation, advisory risk, procedure, economy, learning experiment, causal
+proposal and counterfactual replay. The installed situation classifier
+gave 0.95 for the release case and 0.35 for a weak one-word input.
+Recommendation reported `semantic_search_unavailable`. Preserve uncertainty.
+Use ADRs 0020–0022 and 0028 and the mounted tests in
+`tests/contracts.rs:215–297`. Require a stale claim to fail verification,
+a reviewed candidate to remain unapplied until consent, a single frozen
+counterfactual swap and no hidden live retrieval. Replace only the
+episode, then revoke its evidence. Explain exactly which downstream
+decisions must change. The archive's historical CLI spellings and
+superseded policy examples introduce no additional release requirements.
+
+### 25.13 Revision 2 — Can a valid candidate pass and an invalid one fail?
+
+**Two independent failure directions exist.** A truthful producer cannot
+currently satisfy some checks. Other checks trust what the producer says
+about its measurements. Fix both before interpreting any green summary.
+
+| Boundary | Reproduction on the audited source | Required control |
+| --- | --- | --- |
+| Native evidence | Extract the 15 literal `row` IDs and kinds from `scripts/release_binary_probe.sh`. The 14-key `RELEASE_PROBE_CHECKS` in `scripts/lib/emit_proof_capsule.py:67–82` omits exactly `pack_near_tie_determinism`. In-memory input with all 15 failed as unknown, 14 advanced to the next identity check. Strict shell validation at 1294–1306 requires exactly one passing near-tie. | .127–128 must accept one complete native run in both consumers. Missing, duplicate, failed, unknown, stale or wrong-kind observations must fail independently. Retain the neural precondition. |
+| Test counts | `scripts/verify-budget.toml:1737` requires `integration_n_r`. Its mount at `tests/suites/integration_n_r.rs:156–157` contains deliberate ignores at `tests/retrieval_index_regression_oracle.rs:2323,3375`. The command and log checks at `emit_proof_capsule.py:1415–1424,1442,1497,1501` forbid ignored and filtered outcomes. | .129–130 must reconcile full names, features and platform with separate exact jobs or a narrow reviewed diagnostic disposition. Union must match the inventory once. No blanket skip permission. |
+| Targets | The strict shell loop at 1282–1306 and 1465 demands native proof for every included archive. `verify_dsr_artifacts` at 1543–1618 requires all six, independently hashes Windows and expects native probes for five. | .159–160 must join exactly six artifacts, five native probes and the explicit Windows compile-only row from committed policy. Do not remove an archive, invent a native probe or weaken the global rule for arbitrary inputs. |
+| Model | `docs/testing-strategy.md:686–724` requires both macOS and both GNU Linux architectures plus native Windows. The archive five substitute musl for Windows. | .151–152 must verify exact model and dependency identity and five distinct native vectors with identical ordering and score deltas ≤0.01 versus GNU Linux x86_64. Neither compile-only Windows nor musl fills that role. |
+
+**Test with the actual retained corpus.** Call `verify_corpus_receipt`
+directly on a fresh in-memory copy of the real 4,009-span report from
+§25.3. Bind its actual tag commit and executable digest as the identity
+inputs and use the checkout's `release_aux` policy. This isolates one
+function. It does not validate the release, the signature or the full
+capsule. The original report was accepted. Each row below starts over.
+
+| Independent change | Observed decision |
+| --- | --- |
+| Remove just UTR, PAP and TTFUC together | accepted |
+| UTR value 0, PAP precision 0 or pack p50 99 seconds, one change per run | each accepted |
+| Change the enforced usefulness observation to 0 with its pass flag intact | accepted |
+| Switch the connector mode to emulator | accepted by existing policy |
+| FAR 1 or packed-item count 2 | each rejected against retained judgments |
+| Failed latency flag, zero spans or wrong source commit | each rejected |
+
+Keep the successful checks. Extend independent recomputation to useful
+tokens, reviewed proposals, observed timings, actual stage identity,
+policy thresholds and sample completeness. A character ratio of 0.9997
+in this run cannot prove a token ratio. A green 4,009-span run cannot
+establish 5k cold and warm limits. Test a deliberately slow hook and a
+planted full scan alongside the fast path. Count 1,100 library publishes,
+60 process writes, 999 seeded generations and the independent 200-write
+qualification separately. Eight publishes in `index_retention_e2e:90`
+are useful narrower evidence.
+
+**Avoid a circular release gate.** Build private inputs once for a clean
+candidate and retain immutable hashes. .89 exercises the verifier with a
+known complete input and one change at a time. .76 independently assembles
+and verifies the real candidate. .7 binds the already verified bytes,
+provenance and installer behavior to the private staging decision. Any
+subsequent rebuild invalidates dependent results. A test fixture cannot
+authorize publication. Neither an unavailable host nor a missing tracker
+export qualifies as a pass. Report the precise DSR or RCH blocker.
+
+The observed inventory is 532 top-level Rust test files, seven
+`integration_*` suite files plus their inventory helper and 46 manifest
+targets. Update `docs/testing-strategy.md:54–63` with recomputable counts.
+Use the actual compiled tests and executed names for eligibility.
+The earlier sweep report and literal checks at
+`tests/plan_doc_completeness.rs:145–195` measure document text.
+
+### 25.14 Revision 3 — Measure the benefit available from selection alone
+
+**The first five miss recoverable evidence. An exact-content-hash filter
+alone made no difference.** Replayed the 40 retained depth-50 result lists
+from §25.6 in memory. All 2,000 locations matched one admitted source by
+session and inclusive line range, content hash and provenance revision.
+The 4,009 source locators were unique. The calculation changed no index,
+ranking implementation, evidence, policy or user-visible output.
+
+For each query let E be the set of requested concepts with an admitted
+source. At depth d, count the union of matched labels intersected with E.
+This is an upper bound on the number of concepts any selection from that
+prefix can recover. In this fixture each question has at most two eligible
+concepts, so five positions suffice to attain that bound if an oracle knows
+the labels. The deployable selector must never see those labels.
+
+In the experiment, keep the first representative of each distinct group in
+rank order, then refill from skipped rows in original order until there are
+five results. Group by the full returned `metadata.content`, source role,
+span and producer kinds, security policy epoch, screening version and
+instruction risk. Join source fields before grouping. Grade only after
+selection. All 40 lists kept five entries. The comparison with the raw
+prefix shows where selection alone cannot recover the missing evidence.
+
+| Candidate depth | Eligible pairs present / 53 | Pairs selected / 53 | Both selected / 14 | Every eligible concept selected / 39 |
+| ---: | ---: | ---: | ---: | ---: |
+| 5, 10 or 15 | 26 | 26 | 0 | 17 |
+| 20 | 31 | 31 | 4 | 21 |
+| 25 | 38 | 38 | 7 | 27 |
+| 30 | 39 | 38 | 7 | 27 |
+| 40 or 50 | 44 | 43 | 8 | 30 |
+
+At depth 50, 17 queries gained a concept, 23 tied, none lost a previously
+matched label, and no judged distractor appeared. Grouping by stored
+content hash, canonical excerpt hash or session alone left coverage at
+26/53. Pure suppression without refill left fewer than five entries in 35
+lists when using displayed text. Of the 2,000 hits, 144 were truncated.
+Never use a matching preview, a shared session or number stripping as proof
+of identity. Retain independent provenance and contradictory versions.
+
+The nine pairs absent at depth 50 need work on candidate generation or
+source availability. One more pair is lost during selection. The release
+example still needs its diagnosis at rank 29. The original packs supplied
+both concepts in all eight improved cases and three other queries, under
+a different budget. The 17 quarantined pairs stay outside the denominator.
+This single authored seed is exploratory. Repeated incidents and copies
+do not supply independent confidence. No production gain is claimed.
+
+Use .161–162 before .105 to test this hypothesis against independent
+incidents. Freeze membership and thresholds before scoring. Compare
+paired differences by incident, with an interval obtained by resampling
+whole incidents. Compare utility, p95 and bytes at depths 5, 20, 25, 40
+and 50. Do not pick a depth on the evaluation set. Reject any variant that
+weakens policy, loses a required correction, silently merges sources or
+exceeds the agreed budget. If none qualifies, retain the baseline, report
+which stage failed and test the next hypothesis in .105. Keep fusion,
+lexical scoring and vector search in Frankensearch.
+
+### 25.15 Final queue and verification of the plan
+
+The review covers the two root plans, team plan, architecture documents,
+doctor repair specifications, search cache, swarm and triad plans, testing
+strategy, sweep report, corresponding design decisions and both archived
+plans. Superseded examples remain historical. In particular, the triad
+spike cannot replace today's CLI parity check. The lexical RAM tier promises
+heap warmload and stable lexical output. A new process per sample cannot
+establish a persistent cache speedup or OS-level pinning.
+
+The first 23 children were followed by 39 more. **62 open tasks**
+(`.102–.163`) contain 227 acceptance items. Thirty cover changes or
+investigations. Each has a direct verification successor. Of the 32
+verification tasks, .119 independently tests evolved recovery and feeds
+both .88 and .120. The changes added 74 blocking links and 62 parent
+links. The review preserved every earlier issue, comment and dependency.
+No operational task was claimed, implemented or closed by this review.
+
+| Review | Change made before moving on |
+| --- | --- |
+| 1 · user outcomes | Required exact decision fields, Pack DNA behavior, the later agent's action, revoked sources, recovery and explicit coordination on .123. |
+| 2 · dependencies | Joined .112 to shard and invitation behavior, .88 to relevance and recovery, and .132 to real scale measurements. Separated private preparation, verification, distribution approval and public actions. |
+| 3 · execution | Named companion unit cases and existing E2E scripts. Added positive controls, one-change failure cases, typed verdicts, actual process status, source identity, elapsed time and redacted per-arm evidence. |
+| 4 · scope | Distinguished optional work and platform roles. Required a paired incident split, preserved triad aliases and kept diagnostic, warmload and claim-planning effects bounded. |
+| 5 · test independence | Found that .104's first independent check came after selection. Added .163 ahead of .161, with a separately enumerated oracle, interval boundaries and denied-only controls. |
+| 6 · final review | Checked the exported records, named files, companion edges, missing or duplicated criteria, preserved history and closure paths. No further material change. |
+
+The export has 5,097 records, 4,980 closed, 77 open, eight in progress
+and 32 deferred. Following **blocking edges only**, .76 reaches 48 of
+the additions, .20 reaches 50 and .22 reaches all 58 required additions.
+The optional pairs .153–154 and .157–158 stay outside those gates.
+Neither the cache benchmark nor an unaccepted storage expansion should
+delay core recovery work. Closure lint examined 234 labeled records and
+reported zero outstanding violations after applying its baseline. This
+is a narrower check than .83's evidence review.
+
+`br` and BV found zero active cycles. Robot triage ranked .123, .115
+and .145 first. Robot planning returned six tracks and selected .115 as
+the highest-impact unblocker. BV counted 38 actionable records, while
+the repository's actionable view returned 32 leaves, 25 from this audit.
+Use the narrower list and a fresh work packet for each claim. Begin with
+the mesh compile failure as soon as coordination permits. Evidence
+inventory, grader isolation and doctor fixtures can proceed independently.
+Use the same corrected source revision for final qualification. Closing
+all required work would supply tests for every identified outcome. Only
+their actual results can establish that the product delivers them.
