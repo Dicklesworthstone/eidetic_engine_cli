@@ -16,6 +16,12 @@ learning checks. A single run records three raw write timings at one scale.
 Release qualification additionally needs the cross-scale slope, hook timings
 and recovered-state comparison. Those outcomes cannot be inferred here.
 
+For model comparisons, use --queries evaluation --expect-fast-model-id ID.
+The index must identify that local neural model before and after the queries.
+Pair the same seed and query IDs across runs. The report retains fresh-process
+timings, the ten ranked label sets, reciprocal rank and discounted gain. An
+index check does not prove which search tier supplied each individual hit.
+
 Writes ``ee.real_corpus_probe.v2`` JSON to stdout (and DIR/summary.json), plus
 one ``ee.test_event.v1`` line per step on stderr. A metric whose surface is
 missing reports {"status": "unavailable", "reason": ...}; never zero.
@@ -50,6 +56,7 @@ import argparse
 import bisect
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -710,6 +717,48 @@ def degraded_codes(payload):
     return codes
 
 
+def rank_quality_at_10(hit_labels, relevant):
+    """Binary gain per rank that introduces a new judged concept.
+
+    A repeated concept consumes a rank without earning credit. A span that
+    covers several new concepts earns one hit and retires all of them.
+    """
+    unseen = set(relevant)
+    if not unseen:
+        raise Harness("rank quality requires at least one relevant label")
+    ideal = sum(1 / math.log2(rank + 1) for rank in range(1, min(10, len(unseen)) + 1))
+    reciprocal_rank = dcg = 0.0
+    for rank, labels in enumerate(hit_labels[:10], start=1):
+        if unseen.isdisjoint(labels):
+            continue
+        unseen.difference_update(labels)
+        if not reciprocal_rank:
+            reciprocal_rank = 1 / rank
+        dcg += 1 / math.log2(rank + 1)
+    return reciprocal_rank, dcg / ideal
+
+
+def checked_embedding(status, expected):
+    """The configured cache directory alone cannot distinguish a hash fallback."""
+    data = status.get("data") if isinstance(status, dict) else None
+    observed = data.get("embedding") if isinstance(data, dict) else None
+    if not isinstance(observed, dict) or status.get("success") is not True:
+        raise Harness("index status did not report an embedding", "missing_embedding_identity")
+    coverage = observed.get("vector_coverage")
+    if not isinstance(coverage, dict):
+        raise Harness("missing embedding coverage", "embedding_identity_mismatch")
+    total = coverage.get("total")
+    if (observed.get("fast_model_id") != expected or observed.get("mode") != "neural_local"
+            or observed.get("semantic") is not True or type(total) is not int or total <= 0
+            or type(coverage.get("embedded")) is not int or coverage["embedded"] != total
+            or "embed_model_unavailable" in degraded_codes(status.get("degraded"))):
+        raise Harness(f"expected a fully embedded local index for {expected}, observed "
+                      f"{observed.get('fast_model_id')} ({observed.get('mode')})",
+                      "embedding_identity_mismatch")
+    return {key: observed.get(key) for key in
+            ("fast_model_id", "mode", "semantic", "source", "vector_coverage")}
+
+
 def apply_plausible_irrelevant_control(metrics):
     """Mutate a metric summary as if packs were flooded with readable, plausible
     but judged-irrelevant prose (bd-reality-core-convergence-1azkt.50).
@@ -882,6 +931,9 @@ def main():
     parser.add_argument("--seed", type=int, default=43)
     parser.add_argument("--out")
     parser.add_argument("--queries", choices=["all", "evaluation"], default="all")
+    parser.add_argument("--expect-fast-model-id", metavar="ID",
+                        help="require this exact neural_local index model and full vector coverage "
+                             "before and after retrieval. This checks the model, it does not select it")
     parser.add_argument("--pack-tokens", type=int, default=3000)
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--mode", choices=["report", "enforce"], default="report",
@@ -909,6 +961,8 @@ def main():
         parser.error("--real-cass and --cass-sha256 must be supplied together")
     if args.cass_sha256 and not re.fullmatch("[a-fA-F0-9]{64}", args.cass_sha256):
         parser.error("--cass-sha256 must be a 64-digit hexadecimal SHA-256")
+    if args.expect_fast_model_id is not None and (not args.expect_fast_model_id.strip() or args.self_test):
+        parser.error("--expect-fast-model-id requires a nonempty ID and a probe run with --ee")
     if args.self_test:
         if args.real_cass:
             parser.error("--real-cass requires a probe run with --ee")
@@ -1040,6 +1094,18 @@ def main():
                                      payload, "evidence_admission", "evidenceAdmission",
                                      surface="evidence admission")}
 
+        def check_model(phase):
+            expected = args.expect_fast_model_id
+            if expected is None:
+                return
+            summary["embedding"]["expected_fast_model_id"] = expected
+            code, status, _, err = run_ee(
+                ee, ["index", "status", "--workspace", workspace, "--json"], env, workspace)
+            if code != 0:
+                raise Harness(f"index status failed ({code}): {describe_envelope(status, err)}")
+            summary["embedding"][phase] = checked_embedding(status, expected)
+
+        check_model("before_retrieval")
         queries = [q for q in judgments["retrieval"] if args.queries == "all" or q["split"] == "evaluation"]
         recall5, distractor_hits, search_times = [], 0, []
         equivalent_recall5, equivalent_hit5, equivalent_distractors = [], [], 0
@@ -1061,6 +1127,7 @@ def main():
             original_top5 = set().union(*original_hit_labels[:5]) if original_hit_labels else set()
             top5 = set().union(*hit_labels[:5]) if hit_labels else set()
             relevant = set(q["relevant"])
+            rr, ndcg = rank_quality_at_10(hit_labels, relevant)
             distractors = set(q["distractors"]) | {"distract_espresso", "distract_lunch"}
             recall5.append(len(original_top5 & relevant) / len(relevant))
             equivalent_recall5.append(len(top5 & relevant) / len(relevant))
@@ -1077,6 +1144,9 @@ def main():
             pack_times.append(elapsed)
             if code != 0 or pk is None or pk.get("success") is not True:
                 raise Harness(f"pack failed ({code}): {describe_envelope(pk, err)}")
+            if args.expect_fast_model_id is not None and "embed_model_unavailable" in degraded_codes(
+                    [sp.get("degraded"), pk.get("degraded")]):
+                raise Harness(f"embedding unavailable during query {q['id']}", "embedding_identity_mismatch")
             items = pack_items(pk)
             relevant_paths = {locators[label]["path"] for label in relevant}
             q_items = []
@@ -1113,6 +1183,9 @@ def main():
                                 "preview": content[:120]})
             pack_relevant_queries += bool(q_relevant)
             per_query.append({"id": q["id"], "query": q["query"], "recall_at_5": recall5[-1],
+                              "search_seconds": search_times[-1], "pack_seconds": pack_times[-1],
+                              "split": q["split"], "reciprocal_rank_at_10": rr, "ndcg_at_10": ndcg,
+                              "search_top_10_labels": [sorted(labels) for labels in hit_labels[:10]],
                               "equivalent_recall_at_5": equivalent_recall5[-1],
                               "relevant_labels": sorted(relevant), "distractor_labels": sorted(distractors),
                               "relevant_label_count": len(relevant),
@@ -1127,6 +1200,7 @@ def main():
                   retrieved_relevant_labels=len(top5 & relevant), relevant_labels=len(relevant),
                   pack_relevant=bool(q_relevant), pack_items=len(items))
 
+        check_model("after_retrieval")
         # ask: answered with a citation from a judged scenario, or abstained.
         ask_answered, ask_cited_relevant, ask_negative_abstained = 0, 0, 0
         for q in queries:
@@ -1175,6 +1249,12 @@ def main():
         m["TTFUC"] = {"pack_p50_seconds": med(pack_times), "pack_max_seconds": round(max(pack_times), 3) if pack_times else None,
                       "target": "<= 2 s cold"}
         m["search_latency"] = {"p50_seconds": med(search_times)}
+        for metric, field in (("mrr_at_10", "reciprocal_rank_at_10"), ("ndcg_at_10", "ndcg_at_10")):
+            m[metric] = {
+                "mean": sum(row[field] for row in per_query) / len(per_query) if per_query else None,
+                "queries": len(per_query), "split": args.queries,
+                "gain": "one per rank introducing a distinct original or equivalent relevant concept",
+            }
         m["recall_at_5"] = {"mean": round(sum(recall5) / len(recall5), 4) if recall5 else None,
                             "queries": len(recall5), "distractors_in_top5": distractor_hits,
                             "label_scope": "original_records_only", "status": "diagnostic"}
@@ -1524,6 +1604,42 @@ def self_test(ee=None, keep=False):
 
     scratch = allocate_physical_root(prefix="ee-probe-selftest-")
     try:
+        print("RANK and EMBEDDING arms:")
+        relevant = {"a", "b"}
+        arm("ideal order gives unit scores", rank_quality_at_10([{"a"}, {"b"}], relevant) == (1, 1))
+        rr, gain = rank_quality_at_10([set(), {"a"}, {"a"}, {"b"}], relevant)
+        expected_gain = (1 / math.log2(3) + 1 / math.log2(5)) / (1 + 1 / math.log2(3))
+        arm("misses and duplicate hits consume ranks", rr == 0.5 and math.isclose(gain, expected_gain))
+        arm("multi-label hits earn at most one gain per rank",
+            rank_quality_at_10([relevant, relevant], relevant) == rank_quality_at_10([{"a"}], relevant))
+        arm("rank ten is included", rank_quality_at_10([set()] * 9 + [relevant], relevant)[0] == 0.1)
+        arm("rank eleven is excluded", rank_quality_at_10([set()] * 10 + [relevant], relevant) == (0, 0))
+        arm("empty hit lists contribute zero", rank_quality_at_10([], relevant) == (0, 0))
+        observed = {"fast_model_id": "baseline", "mode": "neural_local", "semantic": True,
+                    "vector_coverage": {"total": 2, "embedded": 2}}
+        status = {"success": True, "data": {"embedding": observed}}
+        arm("accept the actual neural model", checked_embedding(status, "baseline")["semantic"])
+        for name, bad in (
+            ("missing status", None),
+            ("error status", dict(status, success=False)),
+            ("fallback warning", dict(status, degraded=[{"code": "embed_model_unavailable"}])),
+            ("wrong model", dict(status, data={"embedding": dict(observed, fast_model_id="other")})),
+            ("hash fallback", dict(status, data={"embedding": dict(observed, mode="deterministic_hash")})),
+            ("nonsemantic", dict(status, data={"embedding": dict(observed, semantic=False)})),
+            ("no vectors", dict(status, data={"embedding": dict(observed, vector_coverage=None)})),
+            ("empty index", dict(status, data={"embedding": dict(
+                observed, vector_coverage={"total": 0, "embedded": 0})})),
+            ("malformed counts", dict(status, data={"embedding": dict(
+                observed, vector_coverage={"total": 1, "embedded": True})})),
+            ("partial coverage", dict(status, data={"embedding": dict(
+                observed, vector_coverage={"total": 2, "embedded": 1})})),
+        ):
+            try:
+                checked_embedding(bad, "baseline")
+            except Harness as error:
+                arm(f"reject {name}", error.code in {"embedding_identity_mismatch", "missing_embedding_identity"})
+            else:
+                arm(f"reject {name}", False)
         print("PLATFORM arms -- the macOS /var symlink refusal must be impossible:")
         alias_base = os.path.join(scratch, "alias-base")
         physical = os.path.join(scratch, "physical")
