@@ -435,10 +435,22 @@ fn pack_quality_batch_reports_every_case_and_propagates_regressions() -> TestRes
             eprintln!("EE_PACK_QUALITY_CASE={case}");
             assert_eq!(case["token_budget_passed"], true, "{case_id}");
             assert_eq!(case["provenance_density_passed"], true, "{case_id}");
+            let codes = case["actual_degradation_codes"]
+                .as_array()
+                .ok_or("missing case diagnostics")?;
+            if matches!(
+                id,
+                "fx.dangerous_cleanup.v1" | "fx.data_size_tiers.v1" | "fx.structural_recall.v1"
+            ) {
+                // These hybrid requests use the fixture hash embedder. An
+                // explicitly disabled model is a different registry state.
+                assert!(
+                    codes.iter().any(|c| c == "embed_model_unavailable"),
+                    "{case_id}"
+                );
+                assert!(!codes.iter().any(|c| c == "semantic_disabled"), "{case_id}");
+            }
             if id == "fx.data_size_tiers.v1" {
-                let codes = case["actual_degradation_codes"]
-                    .as_array()
-                    .ok_or("missing tier diagnostics")?;
                 assert!(
                     !codes.iter().any(|code| {
                         code == "context_evidence_freshness_changed_source"

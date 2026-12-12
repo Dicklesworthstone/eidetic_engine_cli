@@ -94,7 +94,7 @@
         "expected_selected_memory_ids": ["mem_00000000000000000000001101"],
         "critical_omitted_memory_ids": [],
         "min_provenance_density": 1.0,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 4000,
@@ -114,7 +114,7 @@
         "expected_selected_memory_ids": ["mem_00000000000000000000001102"],
         "critical_omitted_memory_ids": [],
         "min_provenance_density": 1.0,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 4000,
@@ -134,7 +134,7 @@
         "expected_selected_memory_ids": ["mem_00000000000000000000001104"],
         "critical_omitted_memory_ids": [],
         "min_provenance_density": 1.0,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 4000,
@@ -154,7 +154,7 @@
         "expected_selected_memory_ids": ["mem_00000000000000000000001106"],
         "critical_omitted_memory_ids": ["mem_00000000000000000000001105"],
         "min_provenance_density": 1.0,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 4000,
@@ -174,7 +174,7 @@
         "expected_selected_memory_ids": ["mem_00000000000000000000001107"],
         "critical_omitted_memory_ids": [],
         "min_provenance_density": 1.0,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 4000,
@@ -198,7 +198,7 @@
         ],
         "critical_omitted_memory_ids": [],
         "min_provenance_density": 1.0,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 4000,
@@ -227,7 +227,7 @@
   },
   "degraded_branches": [
     {
-      "code": "semantic_disabled",
+      "code": "embed_model_unavailable",
       "description": "Semantic retrieval unavailable; lexical expectations still exercise pack-quality report plumbing.",
       "repair_action": "ee index rebuild --workspace <workspace>",
       "preserves_success_signal": true

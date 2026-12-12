@@ -912,8 +912,8 @@ fn dangerous_cleanup_scenario_contract_is_complete() -> TestResult {
         .filter_map(|branch| branch.get("code").and_then(Value::as_str))
         .collect();
     ensure(
-        degraded_codes.contains(&"semantic_disabled"),
-        "semantic_disabled branch",
+        degraded_codes.contains(&"embed_model_unavailable"),
+        "hash embedder reports model unavailability",
     )?;
     ensure(
         degraded_codes.contains(&"graph_snapshot_stale"),
@@ -1683,7 +1683,7 @@ fn data_size_tiers_scenario_contract_is_complete() -> TestResult {
         .filter_map(|branch| branch.get("code").and_then(Value::as_str))
         .collect();
     for required in [
-        "semantic_disabled",
+        "embed_model_unavailable",
         "pack_budget_exceeded",
         "graph_snapshot_stale",
     ] {

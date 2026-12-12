@@ -282,7 +282,7 @@
         ],
         "critical_omitted_memory_ids": [],
         "min_provenance_density": 1.0,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 800,
@@ -306,7 +306,7 @@
         ],
         "critical_omitted_memory_ids": ["mem_00000000000000000000000505"],
         "min_provenance_density": 0.8,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 2400,
@@ -331,7 +331,7 @@
         "critical_omitted_memory_ids": ["mem_00000000000000000000000507"],
         "min_provenance_density": 0.65,
         "allowed_degradation_codes": [
-          "semantic_disabled",
+          "embed_model_unavailable",
           "pack_budget_exceeded",
           "graph_snapshot_stale"
         ],
@@ -359,7 +359,7 @@
         ],
         "critical_omitted_memory_ids": ["mem_00000000000000000000000507"],
         "min_provenance_density": 0.9,
-        "allowed_degradation_codes": ["semantic_disabled", "graph_snapshot_stale"],
+        "allowed_degradation_codes": ["embed_model_unavailable", "graph_snapshot_stale"],
         "forbidden_redaction_leaks": ["secret", "token"],
         "token_budget": {
           "max_tokens": 1200,
@@ -372,7 +372,7 @@
   },
   "degraded_branches": [
     {
-      "code": "semantic_disabled",
+      "code": "embed_model_unavailable",
       "description": "Semantic retrieval unavailable; lexical retrieval still exercises each data-size tier with deterministic ranking and provenance.",
       "repair_action": "ee index rebuild --workspace <workspace>",
       "preserves_success_signal": true
