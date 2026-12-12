@@ -605,6 +605,10 @@ pub struct SourceMemoryTierGenerator {
     #[serde(default)]
     pub template: String,
     #[serde(default)]
+    pub distractor_template: String,
+    #[serde(default)]
+    pub background_template: String,
+    #[serde(default)]
     pub relevant_every: u32,
     #[serde(default)]
     pub distractor_every: u32,
@@ -970,7 +974,7 @@ pub(crate) fn materialize_source_memories_with_evidence(
                 continue;
             }
             let ordinal = offset + 1;
-            let content = tier_generated_content(tier, &id, ordinal);
+            let (content, relevant) = tier_generated_content(tier, &id, ordinal)?;
             let provenance_uri = if let Some(path) = evidence_path {
                 let end = line + content.matches('\n').count() as u64;
                 let span = crate::models::LineSpan::range(line, end)
@@ -1006,7 +1010,11 @@ pub(crate) fn materialize_source_memories_with_evidence(
                 ],
                 content,
                 provenance_uri: Some(provenance_uri),
-                expected_query_match: tier.expected_query_match.clone(),
+                expected_query_match: if relevant {
+                    tier.expected_query_match.clone()
+                } else {
+                    Vec::new()
+                },
             });
         }
     }
@@ -1025,22 +1033,52 @@ pub(crate) fn materialize_source_memories_with_evidence(
     Ok(memories)
 }
 
-fn tier_generated_content(tier: &SourceMemoryTier, id: &str, ordinal: usize) -> String {
-    let template = tier
-        .generator
-        .as_ref()
-        .map(|generator| generator.template.as_str())
-        .filter(|template| !template.trim().is_empty())
-        .unwrap_or("Synthetic {tier} eval memory {n}: deterministic source record {id}.");
+fn tier_generated_content(
+    tier: &SourceMemoryTier,
+    id: &str,
+    ordinal: usize,
+) -> Result<(String, bool), DomainError> {
+    // Cadence is relative to the declared range, including IDs occupied by
+    // the seed or an earlier tier. A distractor wins a collision so it can
+    // never receive positive judgments. No judgments enter the indexed text.
+    let scheduled = |period: u32| period != 0 && ordinal.is_multiple_of(period as usize);
+    let (template, relevant) = match &tier.generator {
+        None => (
+            "Synthetic {tier} eval memory {n}: deterministic source record {id}.",
+            true,
+        ),
+        Some(g) if scheduled(g.distractor_every) => {
+            // In an all-noise profile the primary template is itself noise.
+            if g.relevant_every == 0 && g.distractor_template.is_empty() {
+                (g.template.as_str(), false)
+            } else {
+                (g.distractor_template.as_str(), false)
+            }
+        }
+        Some(g)
+            if scheduled(g.relevant_every)
+                || (g.relevant_every == 0 && g.distractor_every == 0) =>
+        {
+            (g.template.as_str(), true)
+        }
+        Some(g) => (g.background_template.as_str(), false),
+    };
+    if template.trim().is_empty() {
+        return Err(fixture_validation_error(format!(
+            "source tier `{}` has no template for generated row {ordinal}",
+            tier.name
+        )));
+    }
     let module = format!("module_{}", ordinal % 7);
     let bucket = format!("{}", ordinal % 11);
 
-    template
+    let content = template
         .replace("{n}", &ordinal.to_string())
         .replace("{id}", id)
         .replace("{tier}", &tier.name)
         .replace("{module}", &module)
-        .replace("{bucket}", &bucket)
+        .replace("{bucket}", &bucket);
+    Ok((content, relevant))
 }
 
 /// Validate cross-file fixture expectations that cannot be checked by JSON syntax alone.
@@ -3509,6 +3547,37 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), String>;
+
+    #[test]
+    fn pack_quality_tier_cadence_keeps_noise_out_of_judgments() -> TestResult {
+        let mut tier: SourceMemoryTier = serde_json::from_value(serde_json::json!({
+            "name": "sample",
+            "generator": {"template": "item {n}", "distractor_every": 1}
+        }))
+        .map_err(|error| error.to_string())?;
+        let row = |tier: &SourceMemoryTier, n| {
+            tier_generated_content(tier, "id", n).map_err(|error| error.to_string())
+        };
+        assert_eq!(row(&tier, 1)?, ("item 1".to_owned(), false));
+        tier.generator
+            .as_mut()
+            .ok_or("missing generator")?
+            .distractor_every = 0;
+        assert_eq!(row(&tier, 1)?, ("item 1".to_owned(), true));
+        let generator = tier.generator.as_mut().ok_or("missing generator")?;
+        generator.relevant_every = 2;
+        generator.distractor_every = 3;
+        assert_eq!(row(&tier, 2)?, ("item 2".to_owned(), true));
+        // Missing text must not silently repeat the positive template.
+        assert!(row(&tier, 1).is_err());
+        assert!(row(&tier, 3).is_err());
+        let generator = tier.generator.as_mut().ok_or("missing generator")?;
+        generator.background_template = "other {n}".into();
+        generator.distractor_template = "near miss {n}".into();
+        assert_eq!(row(&tier, 1)?, ("other 1".to_owned(), false));
+        assert_eq!(row(&tier, 6)?, ("near miss 6".to_owned(), false));
+        Ok(())
+    }
 
     #[test]
     fn pack_quality_tier_evidence_cites_only_the_realized_generator_rows() -> TestResult {

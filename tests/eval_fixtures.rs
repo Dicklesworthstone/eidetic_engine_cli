@@ -1894,6 +1894,57 @@ fn data_size_tiers_materialize_the_declared_workload() -> TestResult {
 }
 
 #[test]
+fn data_size_tiers_generate_the_declared_mix_before_indexing() -> TestResult {
+    let source = parse_source_model(DATA_SIZE_TIERS_SOURCE, "data_size_tiers source")?;
+    let seed = source.seed_memory.as_ref().ok_or("missing seed")?;
+    for (name, positive, distractors, background) in [
+        ("small", 5, 0, 0),
+        ("medium", 24, 12, 23),
+        ("large", 172, 85, 342),
+    ] {
+        let mut standalone = source.clone();
+        standalone.tiers.retain(|tier| tier.name == name);
+        let tier = standalone.tiers.first().ok_or("missing tier")?;
+        let rows = materialize_source_memories(&standalone).map_err(|error| error.to_string())?;
+        let (first, generated) = rows.split_first().ok_or("empty tier")?;
+        assert_eq!(first.content, seed.content);
+        assert_eq!(first.expected_query_match, seed.expected_query_match);
+        let mut counts = (0, 0, 0);
+        for row in generated {
+            if row.content.contains("release") {
+                assert_eq!(row.expected_query_match, tier.expected_query_match);
+                counts.0 += 1;
+            } else {
+                assert!(row.expected_query_match.is_empty(), "{}", row.id);
+                if row.content.contains("tier") {
+                    counts.1 += 1;
+                } else {
+                    counts.2 += 1;
+                }
+            }
+        }
+        assert_eq!(counts, (positive, distractors, background), "{name}");
+    }
+    let combined = materialize_source_memories(&source).map_err(|error| error.to_string())?;
+    // The first six IDs belong to small, the next 54 to medium. The first
+    // large distractor after the overlap is position 63, not position 67.
+    for (ordinal, fragment) in [
+        (6, "Small tier release memory 6"),
+        (7, "Editor settings 7"),
+        (10, "Medium tier status note 10"),
+        (60, "Medium tier status note 60"),
+        (61, "Design review 61"),
+        (63, "Large tier draft 63"),
+        (66, "Large tier memory 66"),
+    ] {
+        let row = combined.get(ordinal - 1).ok_or("missing tier row")?;
+        assert_eq!(row.id, format!("mem_{:026}", 500 + ordinal));
+        assert!(row.content.starts_with(fragment), "{}", row.content);
+    }
+    Ok(())
+}
+
+#[test]
 fn data_size_tiers_reject_incomplete_generated_corpus() -> TestResult {
     let mut source = parse_source_model(DATA_SIZE_TIERS_SOURCE, "data_size_tiers source")?;
     let large = source.tiers.last_mut().ok_or("missing large tier")?;

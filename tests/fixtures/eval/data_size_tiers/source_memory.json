@@ -45,6 +45,8 @@
       "generator": {
         "profile": "profile.data_size_tiers.medium.v1",
         "template": "Medium tier memory {n}: release workflow evidence with module tag {module}, section quotas, repeated checks, and occasional redundant status notes.",
+        "distractor_template": "Medium tier status note {n}: the {module} dashboard repeated yesterday's progress update without recording any new checks.",
+        "background_template": "Editor settings {n}: contributors to {module} prefer spaces for indentation in sample files.",
         "relevant_every": 2,
         "distractor_every": 5
       },
@@ -64,6 +66,8 @@
       "generator": {
         "profile": "profile.data_size_tiers.large.v1",
         "template": "Large tier memory {n}: release, migration, search, graph, and policy evidence with deterministic priority bucket {bucket}.",
+        "distractor_template": "Large tier draft {n}: the graph search tutorial still needs a diagram for the policy appendix.",
+        "background_template": "Design review {n}: the {module} sidebar uses a narrow navigation icon in theme {bucket}.",
         "relevant_every": 3,
         "distractor_every": 7
       },
