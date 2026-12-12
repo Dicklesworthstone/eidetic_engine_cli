@@ -864,8 +864,13 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
         ])
     };
     let ambiguous = preview(&first_hash)?;
+    let refusal = stdout_json(&ambiguous)?;
     ensure(
-        !ambiguous.status.success() && stdout_string(&ambiguous)?.contains("ledgerPackId"),
+        !ambiguous.status.success()
+            && refusal["error"]["message"] == "Multiple selections share this pack hash."
+            && refusal["error"]["repair"]
+                .as_str()
+                .is_some_and(|repair| repair.contains("data.ledgerPackId")),
         "a shared hash cannot identify the intended outcome record",
     )?;
     for id in [&first_pack_id, &second_pack_id] {
