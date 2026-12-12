@@ -18263,7 +18263,11 @@ fn pack_quality_actuals_for_cases(
         // workspace. Resolve it before seeding both the store and index so
         // freshness checks still inspect the actual source. Carry any input
         // errors the store cannot represent into this case's verdict.
-        let input_degradations = resolve_pack_quality_provenance(fixture_path, &mut case_memories)?;
+        let input_degradations = resolve_pack_quality_provenance(
+            fixture_path,
+            &mut case_memories,
+            Some(&evidence_path),
+        )?;
         let config_dir = workspace_path.join(".ee");
         std::fs::create_dir(&config_dir)
             .map_err(|error| pack_quality_execution_error(error.to_string()))?;
@@ -18348,7 +18352,7 @@ fn pack_quality_actuals_for_cases(
                 case.query_surface.path.as_deref().ok_or_else(|| {
                     pack_quality_execution_error("missing query file path".into())
                 })?,
-            );
+            )?;
             let request = load_query_file(&query_path).map_err(query_file_error_to_domain)?;
             options.query = request.query;
             options.profile = request.profile;
@@ -18568,7 +18572,7 @@ fn pack_quality_case_query(
                         ),
                         repair: Some("Fix the eval fixture query_surface.path field.".into()),
                     })?;
-            let query_path = resolve_pack_quality_input(fixture_path, raw_path);
+            let query_path = resolve_pack_quality_input(fixture_path, raw_path)?;
             load_query_file(&query_path)
                 .map(|request| request.query)
                 .map_err(query_file_error_to_domain)
@@ -18583,7 +18587,7 @@ fn pack_quality_case_query(
     }
 }
 
-fn resolve_pack_quality_input(fixture_path: &Path, raw_path: &str) -> PathBuf {
+fn resolve_pack_quality_input(fixture_path: &Path, raw_path: &str) -> Result<PathBuf, DomainError> {
     // A copied fixture owns its queries and evidence. Falling through to
     // the caller's checkout can silently turn a missing file into a success.
     let path = Path::new(raw_path);
@@ -18594,12 +18598,27 @@ fn resolve_pack_quality_input(fixture_path: &Path, raw_path: &str) -> PathBuf {
                 .ok()
         })
         .unwrap_or(path);
-    fixture_path.join(relative)
+    let invalid = || DomainError::Configuration {
+        message: "Pack-quality inputs must be files inside their fixture directory.".into(),
+        repair: Some("Use a fixture-local file without parent traversal or symlinks.".into()),
+    };
+    let root = fixture_path.canonicalize().map_err(|_| invalid())?;
+    let boundary = crate::util::FsBoundary::new(&root).map_err(|_| invalid())?;
+    let resolved = boundary
+        .ensure_within(&root.join(relative))
+        .map_err(|_| invalid())?;
+    if resolved == root
+        || crate::core::path_safety::path_has_symlink_component(&resolved).map_err(|_| invalid())?
+    {
+        return Err(invalid());
+    }
+    Ok(resolved)
 }
 
 fn resolve_pack_quality_provenance(
     fixture_path: &Path,
     memories: &mut [crate::eval::SourceMemory],
+    generated_evidence: Option<&Path>,
 ) -> Result<BTreeSet<String>, DomainError> {
     let mut degradations = BTreeSet::new();
     for memory in memories {
@@ -18619,12 +18638,12 @@ fn resolve_pack_quality_provenance(
             // Nonempty invalid URIs are representable and graded by context.
             _ => continue,
         };
-        if Path::new(&path).is_absolute() {
+        // The case-local generator already issued an absolute citation.
+        // All other file references belong to the declared fixture root.
+        if generated_evidence == Some(Path::new(&path)) {
             continue;
         }
-        let resolved = resolve_pack_quality_input(fixture_path, &path);
-        let path = std::path::absolute(resolved)
-            .map_err(|error| pack_quality_execution_error(error.to_string()))?;
+        let path = resolve_pack_quality_input(fixture_path, &path)?;
         let path = path.to_str().ok_or_else(|| {
             pack_quality_execution_error("fixture evidence path is not UTF-8".into())
         })?;
@@ -102647,18 +102666,30 @@ mod tests {
     }
 
     #[test]
-    fn pack_quality_uses_the_copied_fixture_even_when_a_checkout_exists() {
-        let root = Path::new("copy/release_failure");
+    fn pack_quality_uses_the_copied_fixture_even_when_a_checkout_exists() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let parent = temp.path().canonicalize().map_err(|e| e.to_string())?;
+        let root = parent.join("release_failure");
+        std::fs::create_dir(&root).map_err(|e| e.to_string())?;
         let original = "tests/fixtures/eval/release_failure/source_memory.json";
         assert!(Path::new(original).is_file());
+        let resolve = |path| super::resolve_pack_quality_input(&root, path);
         assert_eq!(
-            super::resolve_pack_quality_input(root, original),
+            resolve(original).map_err(|e| e.to_string())?,
             root.join("source_memory.json")
         );
         assert_eq!(
-            super::resolve_pack_quality_input(root, "missing/source_memory.json"),
+            resolve("missing/source_memory.json").map_err(|e| e.to_string())?,
             root.join("missing/source_memory.json")
         );
+        assert!(resolve("../other.json").is_err());
+        assert!(resolve(parent.to_str().ok_or("non-UTF-8 parent")?).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&parent, root.join("alias")).map_err(|e| e.to_string())?;
+            assert!(resolve("alias/other.json").is_err());
+        }
+        Ok(())
     }
 
     #[test]
@@ -102673,6 +102704,7 @@ mod tests {
             let codes = super::resolve_pack_quality_provenance(
                 Path::new("tests/fixtures/eval/release_failure"),
                 std::slice::from_mut(memory),
+                None,
             )
             .map_err(|error| error.to_string())?;
             if uri.is_some_and(|value| value.trim().is_empty()) {
@@ -102709,6 +102741,7 @@ mod tests {
         super::resolve_pack_quality_provenance(
             Path::new("tests/fixtures/eval/release_failure"),
             &mut source.memories,
+            None,
         )
         .map_err(|error| error.to_string())?;
         let workspace_id = super::seed_pack_quality_workspace(
