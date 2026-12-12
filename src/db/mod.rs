@@ -15549,28 +15549,30 @@ impl DbConnection {
     }
 
     /// Visit session metadata in bounded keyset pages while the caller holds
-    /// the corpus source transaction.
+    /// the corpus source transaction. Use the durable document ID for both
+    /// ordering and pagination. Restore replaces private CASS locators with
+    /// portable ones, so ordering by locator changes lexical insertion order
+    /// even when every indexed document is identical.
     pub(crate) fn visit_sessions_for_workspace_in_current_snapshot(
         &self,
         workspace_id: &str,
         mut visitor: impl FnMut(StoredSession) -> Result<()>,
     ) -> Result<SessionReadScan> {
-        let mut cursor: Option<(String, String)> = None;
+        let mut cursor: Option<String> = None;
         let mut scan = SessionReadScan::default();
         loop {
             let (sql, params) = match cursor.as_ref() {
                 None => (
-                    "SELECT id, workspace_id, cass_session_id, source_path, agent_name, model, started_at, ended_at, message_count, token_count, content_hash, metadata_json, imported_at, updated_at FROM sessions WHERE workspace_id = ?1 ORDER BY cass_session_id ASC, id ASC LIMIT ?2",
+                    "SELECT id, workspace_id, cass_session_id, source_path, agent_name, model, started_at, ended_at, message_count, token_count, content_hash, metadata_json, imported_at, updated_at FROM sessions WHERE workspace_id = ?1 ORDER BY id ASC LIMIT ?2",
                     vec![
                         Value::Text(workspace_id.to_owned()),
                         Value::BigInt(i64::from(INDEX_SOURCE_READ_PAGE_SIZE)),
                     ],
                 ),
-                Some((cass_session_id, id)) => (
-                    "SELECT id, workspace_id, cass_session_id, source_path, agent_name, model, started_at, ended_at, message_count, token_count, content_hash, metadata_json, imported_at, updated_at FROM sessions WHERE workspace_id = ?1 AND (cass_session_id > ?2 OR (cass_session_id = ?2 AND id > ?3)) ORDER BY cass_session_id ASC, id ASC LIMIT ?4",
+                Some(id) => (
+                    "SELECT id, workspace_id, cass_session_id, source_path, agent_name, model, started_at, ended_at, message_count, token_count, content_hash, metadata_json, imported_at, updated_at FROM sessions WHERE workspace_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
                     vec![
                         Value::Text(workspace_id.to_owned()),
-                        Value::Text(cass_session_id.clone()),
                         Value::Text(id.clone()),
                         Value::BigInt(i64::from(INDEX_SOURCE_READ_PAGE_SIZE)),
                     ],
@@ -15590,7 +15592,7 @@ impl DbConnection {
                 .max(u32::try_from(page_len).unwrap_or(u32::MAX));
             for row in &rows {
                 let session = stored_session_from_row(row)?;
-                cursor = Some((session.cass_session_id.clone(), session.id.clone()));
+                cursor = Some(session.id.clone());
                 visitor(session)?;
             }
             if page_len < usize::try_from(INDEX_SOURCE_READ_PAGE_SIZE).unwrap_or(usize::MAX) {
@@ -62916,20 +62918,25 @@ UPDATE memories
         connection.insert_session(&session_id, &session_input("paged-evidence-session"))?;
 
         let session_total = super::INDEX_SOURCE_READ_PAGE_SIZE.saturating_add(3);
-        for index in 1..session_total {
+        // Make physical order and locator order disagree with the durable
+        // IDs across the page boundary, as they can after a private restore.
+        let mut expected_ids = vec![session_id.clone()];
+        for index in (1..session_total).rev() {
             let paged_session_id = crate::models::SessionId::from_uuid(uuid::Uuid::from_u128(
                 0x850_b00 + u128::from(index),
             ))
             .to_string();
             connection.insert_session(
                 &paged_session_id,
-                &session_input(&format!("paged-session-{index:03}")),
+                &session_input(&format!("paged-session-{:03}", session_total - index)),
             )?;
+            expected_ids.push(paged_session_id);
         }
-        let mut sessions_visited = 0_u32;
+        expected_ids.sort();
+        let mut sessions_visited = Vec::new();
         let session_scan = connection.with_transaction_error(|| {
-            connection.visit_sessions_for_workspace_in_current_snapshot(workspace_id, |_| {
-                sessions_visited = sessions_visited.saturating_add(1);
+            connection.visit_sessions_for_workspace_in_current_snapshot(workspace_id, |session| {
+                sessions_visited.push(session.id);
                 Ok(())
             })
         })?;
@@ -62950,8 +62957,8 @@ UPDATE memories
         )?;
         ensure_equal(
             &sessions_visited,
-            &session_total,
-            "session visitor streams every row without a workspace snapshot vector",
+            &expected_ids,
+            "session visitor streams every durable ID once in canonical order",
         )?;
 
         let total = super::EVIDENCE_SOURCE_READ_PAGE_SIZE.saturating_add(3);
