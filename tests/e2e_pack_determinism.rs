@@ -373,12 +373,17 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
         ensure_command_success(&remember, &format!("remember '{content}'"))?;
     }
 
-    // Step 3: Run context query multiple times
+    // These are repeated decisions over the same inputs. Keep the clock
+    // fixed even if the five processes straddle a UTC minute boundary.
+    let decision = chrono::Utc::now();
+    let as_of = decision.to_rfc3339();
     let query_args = [
         "--workspace",
         &workspace,
         "pack",
         "code review and testing",
+        "--as-of",
+        &as_of,
         "--max-tokens",
         "2000",
         "--json",
@@ -394,6 +399,11 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
 
         let stdout = stdout_string(&output)?;
         let json = stdout_json(&output)?;
+        ensure(
+            json["data"]["request"]["recencyReferenceUnixMinute"]
+                == decision.timestamp().div_euclid(60),
+            format!("run {i}: pack did not honor the fixed decision minute"),
+        )?;
         let hash =
             extract_pack_hash(&json).ok_or_else(|| format!("run {i}: missing pack.hash field"))?;
         let id = json
@@ -547,11 +557,14 @@ fn pack_item_ordering_is_deterministic() -> TestResult {
     }
 
     // Run context multiple times and collect item orderings
+    let as_of = chrono::Utc::now().to_rfc3339();
     let query_args = [
         "--workspace",
         &workspace,
         "pack",
         "testing rules",
+        "--as-of",
+        &as_of,
         "--max-tokens",
         "4000",
         "--json",
@@ -565,6 +578,7 @@ fn pack_item_ordering_is_deterministic() -> TestResult {
 
         let json = stdout_json(&output)?;
         let item_ids = extract_item_ids(&json);
+        ensure(!item_ids.is_empty(), format!("run {i}: no items to order"))?;
         orderings.push(item_ids);
     }
 
@@ -940,11 +954,14 @@ fn low_match_pack_is_deterministic() -> TestResult {
     ensure_command_success(&remember, "remember")?;
 
     // Run context query for unrelated topic
+    let as_of = chrono::Utc::now().to_rfc3339();
     let query_args = [
         "--workspace",
         &workspace,
         "pack",
         "quantum physics formulas xyz123",
+        "--as-of",
+        &as_of,
         "--json",
     ];
 
@@ -955,20 +972,15 @@ fn low_match_pack_is_deterministic() -> TestResult {
         ensure_command_success(&output, &format!("context run {i}"))?;
 
         let json = stdout_json(&output)?;
-        if let Some(hash) = extract_pack_hash(&json) {
-            hashes.push(hash);
-        }
+        hashes.push(extract_pack_hash(&json).ok_or_else(|| format!("run {i}: missing hash"))?);
     }
 
-    // If hashes exist, they should be identical
-    if hashes.len() > 1 {
-        let first = &hashes[0];
-        for (i, hash) in hashes.iter().enumerate().skip(1) {
-            ensure(
-                hash == first,
-                format!("low-match pack hash mismatch: run 0 = {first}, run {i} = {hash}"),
-            )?;
-        }
+    let first = &hashes[0];
+    for (i, hash) in hashes.iter().enumerate().skip(1) {
+        ensure(
+            hash == first,
+            format!("low-match pack hash mismatch: run 0 = {first}, run {i} = {hash}"),
+        )?;
     }
 
     Ok(())
