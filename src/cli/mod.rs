@@ -44184,37 +44184,14 @@ where
         }
     };
 
-    let record = match conn.get_pack_record(&args.pack_id) {
-        Ok(Some(record)) => record,
-        Ok(None) => {
-            let domain_error = DomainError::NotFound {
-                resource: "pack".to_owned(),
-                id: crate::models::public_pack_id(&args.pack_id),
-                repair: Some("ee context <query>  # create a fresh pack".to_owned()),
-            };
-            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
-        }
-        Err(error) => {
-            let domain_error = DomainError::Storage {
-                message: format!("Failed to query pack: {error}"),
-                repair: Some("ee doctor".to_string()),
-            };
-            return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
-        }
-    };
-
     let expected_workspace_id = match resolve_database_workspace_id(&conn, &workspace_path) {
         Ok(workspace_id) => workspace_id,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
-    if record.workspace_id != expected_workspace_id {
-        let domain_error = DomainError::NotFound {
-            resource: "pack".to_owned(),
-            id: crate::models::public_pack_id(&args.pack_id),
-            repair: Some("Use a pack ID from the current workspace.".to_owned()),
-        };
-        return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
-    }
+    let record = match load_pack_record(&conn, &expected_workspace_id, &args.pack_id) {
+        Ok(record) => record,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let parsed = crate::db::parse_stored_pack_ledger(&record);
     let Some(ledger) = parsed.available_ledger() else {
         let domain_error = DomainError::Storage {
@@ -49608,6 +49585,7 @@ fn resolve_database_workspace_id(
 
 fn load_pack_record(
     connection: &crate::db::DbConnection,
+    workspace_id: &str,
     pack_id: &str,
 ) -> Result<crate::db::StoredPackRecord, DomainError> {
     let public_pack_id = crate::models::public_pack_id(pack_id);
@@ -49617,6 +49595,9 @@ fn load_pack_record(
             message: format!("Failed to retrieve pack {public_pack_id}: {error}"),
             repair: Some("Run `ee doctor --json` to inspect database health.".to_string()),
         })?
+        // Shared stores must give the same repair and error for an absent ID
+        // and an ID belonging to a different workspace, including in a diff.
+        .filter(|record| record.workspace_id == workspace_id)
         .ok_or_else(|| DomainError::NotFound {
             resource: "pack".to_string(),
             id: public_pack_id,
@@ -50323,23 +50304,15 @@ where
         Ok(connection) => connection,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
-    let record = match load_pack_record(&connection, &args.pack_id) {
-        Ok(record) => record,
-        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-    };
     let expected_workspace_id =
         match resolve_database_workspace_id(&connection, &cli.resolve_workspace()) {
             Ok(workspace_id) => workspace_id,
             Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
         };
-    if record.workspace_id != expected_workspace_id {
-        let error = DomainError::NotFound {
-            resource: "pack".to_owned(),
-            id: crate::models::public_pack_id(&record.id),
-            repair: Some("Use a pack ID from the current workspace.".to_owned()),
-        };
-        return write_domain_error(&error, cli.renderer(), stdout, stderr);
-    }
+    let record = match load_pack_record(&connection, &expected_workspace_id, &args.pack_id) {
+        Ok(record) => record,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let ledger = parse_pack_ledger(&record);
     let ledger_value = available_pack_ledger(&ledger).map(public_pack_ledger_projection);
     let selected_items = ledger_value
@@ -50445,29 +50418,19 @@ where
         Ok(connection) => connection,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
-    let record_a = match load_pack_record(&connection, &args.pack_a) {
-        Ok(record) => record,
-        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-    };
-    let record_b = match load_pack_record(&connection, &args.pack_b) {
-        Ok(record) => record,
-        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-    };
     let expected_workspace_id =
         match resolve_database_workspace_id(&connection, &cli.resolve_workspace()) {
             Ok(workspace_id) => workspace_id,
             Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
         };
-    if record_a.workspace_id != expected_workspace_id
-        || record_b.workspace_id != expected_workspace_id
-    {
-        let error = DomainError::NotFound {
-            resource: "pack".to_owned(),
-            id: "requested pack pair".to_owned(),
-            repair: Some("Use pack IDs from the current workspace.".to_owned()),
-        };
-        return write_domain_error(&error, cli.renderer(), stdout, stderr);
-    }
+    let record_a = match load_pack_record(&connection, &expected_workspace_id, &args.pack_a) {
+        Ok(record) => record,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let record_b = match load_pack_record(&connection, &expected_workspace_id, &args.pack_b) {
+        Ok(record) => record,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let ledger_a = parse_pack_ledger(&record_a);
     let ledger_b = parse_pack_ledger(&record_b);
     let diff = collect_pack_diff(&record_a, &ledger_a, &record_b, &ledger_b);
@@ -54034,8 +53997,8 @@ fn resolve_outcome_pack_item_target(
                 "Re-run the pack without --read-only, or pass the memory id directly.".to_owned(),
             ),
         })?;
-        let candidate = load_pack_record(&connection, candidate_id)?;
-        if candidate.workspace_id != expected_workspace_id || candidate.pack_hash != pack_id {
+        let candidate = load_pack_record(&connection, &expected_workspace_id, candidate_id)?;
+        if candidate.pack_hash != pack_id {
             return Err(DomainError::Usage {
                 message: format!(
                     "{PACK_LEDGER_MISSING_CODE}: matching pack changed identity during hash resolution"
@@ -110762,7 +110725,7 @@ demos:
             .migrate()
             .expect("migrations for missing pack lookup regression");
 
-        let error = super::load_pack_record(&connection, &hostile_id)
+        let error = super::load_pack_record(&connection, "workspace", &hostile_id)
             .expect_err("missing hostile pack ID must return NotFound");
         match error {
             crate::models::DomainError::NotFound { id, .. } => {

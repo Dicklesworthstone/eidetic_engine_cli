@@ -891,6 +891,57 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
         ensure_command_success(&preview(id)?, "preview by committed ledger ID")?;
     }
 
+    // A later selection with the same hash must not redirect the first handle.
+    let original = run_ee(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "pack",
+        "replay",
+        &first_pack_id,
+    ])?;
+    ensure_command_success(&original, "replay first selection after second write")?;
+    ensure(
+        stdout_json(&original)?["data"]["replay"]["ledger"]
+            == replay_json["data"]["replay"]["ledger"],
+        "the first handle must still replay its original ledger",
+    )?;
+
+    // Ask for exactly the same IDs against an empty store and a shared store
+    // that has the rows under another workspace. Neither may return evidence.
+    let other = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let other_root = other.path().to_string_lossy().into_owned();
+    ensure_command_success(
+        &run_ee(&["--workspace", &other_root, "init", "--json"])?,
+        "init second workspace",
+    )?;
+    let database = tempdir.path().join(".ee/ee.db");
+    let database = database.to_str().ok_or("database path is not UTF-8")?;
+    for lookup in [
+        &["pack", "replay", first_pack_id.as_str()][..],
+        &["pack", "diff", &first_pack_id, &second_pack_id],
+        &["context-show", &first_pack_id],
+    ] {
+        let mut args = vec!["--json", "--workspace", &other_root];
+        args.extend_from_slice(lookup);
+        let missing = run_ee(&args)?;
+        args.extend_from_slice(&["--database", database]);
+        let foreign = run_ee(&args)?;
+        let absent = stdout_json(&missing)?;
+        let denied = stdout_json(&foreign)?;
+        ensure(
+            !missing.status.success()
+                && missing.status.code() == foreign.status.code()
+                && absent["error"]["code"] == "not_found"
+                && absent["error"]["repair"]
+                    .as_str()
+                    .is_some_and(|repair| repair.contains("data.ledgerPackId"))
+                && denied["error"] == absent["error"]
+                && denied["data"].is_null(),
+            format!("missing and out-of-scope lookups must agree for {lookup:?}"),
+        )?;
+    }
+
     let diff = run_ee(&[
         "--json",
         "--workspace",
