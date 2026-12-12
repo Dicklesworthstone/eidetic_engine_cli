@@ -2532,7 +2532,7 @@ fn harness_install_audit_docs() -> Vec<HarnessHookInstallAuditDocLink> {
             id: "journal_hooks".to_owned(),
             title: "Agent journal command-failure capture".to_owned(),
             path: "README.md#agent-operating-loop".to_owned(),
-            hook_surface: "PostToolUse journal".to_owned(),
+            hook_surface: "PostToolUseFailure journal".to_owned(),
         },
     ]
 }
@@ -2678,7 +2678,11 @@ fn harness_hook_snippets(target: HarnessHookTarget, ee_binary: &Path) -> Vec<Har
         },
         HarnessHookSnippet {
             id: "ee-journal-bash-failure".to_owned(),
-            event: "PostToolUse".to_owned(),
+            event: if target == HarnessHookTarget::ClaudeCode {
+                "PostToolUseFailure".to_owned()
+            } else {
+                "PostToolUse".to_owned()
+            },
             matcher: Some("Bash".to_owned()),
             command: python_hook_command(post_bash_failure_python(), ee_binary),
             timeout_seconds: 10,
@@ -3169,17 +3173,28 @@ if not isinstance(tool_input, dict):
 response = data.get("tool_response") or {}
 if not isinstance(response, dict):
     sys.exit(0)
-exit_code = response.get("exit_code", response.get("exitCode", response.get("status")))
-if isinstance(exit_code, bool) or not isinstance(exit_code, (int, str)):
-    sys.exit(0)
-try:
-    exit_code = int(exit_code)
-except Exception:
-    sys.exit(0)
+# Claude Code emits failures on PostToolUseFailure, with "Exit code N"
+# in the top-level error string and no tool_response object.
+error = data.get("error")
+if isinstance(error, str) and error.startswith("Exit code "):
+    first_line, separator, remainder = error.partition("\n")
+    try:
+        exit_code = int(first_line[len("Exit code "):])
+    except ValueError:
+        sys.exit(0)
+    stderr_tail = remainder if separator else ""
+else:
+    exit_code = response.get("exit_code", response.get("exitCode", response.get("status")))
+    if isinstance(exit_code, bool) or not isinstance(exit_code, (int, str)):
+        sys.exit(0)
+    try:
+        exit_code = int(exit_code)
+    except Exception:
+        sys.exit(0)
+    stderr_tail = str(response.get("stderr") or response.get("stderr_tail") or response.get("output") or "")
 if exit_code == 0 or not -(1 << 63) <= exit_code < (1 << 63):
     sys.exit(0)
 command = str(tool_input.get("command") or "")
-stderr_tail = str(response.get("stderr") or response.get("stderr_tail") or response.get("output") or "")
 cwd = data.get("cwd") or ""
 if not isinstance(cwd, str):
     sys.exit(0)
@@ -3758,6 +3773,37 @@ fn merge_harness_hooks(
     let hooks = hooks_value
         .as_object_mut()
         .expect("checked hooks object above");
+
+    // Move previously installed Claude failure hooks off PostToolUse. Leaving
+    // them there invokes Python on every successful Bash call without logging
+    // failures, and duplicates the managed hook after an upgrade.
+    if target == HarnessHookTarget::ClaudeCode
+        && let Some(journal) = snippets.iter().find(|snippet| snippet.id == "ee-journal-bash-failure")
+        && let Some(old_groups) = hooks.get_mut("PostToolUse").and_then(serde_json::Value::as_array_mut)
+    {
+        old_groups.retain_mut(|group| {
+            let managed = has_harness_hook_marker(group);
+            let custom_marker = has_custom_harness_hook_marker(group);
+            let Some(group_hooks) = group.get_mut("hooks").and_then(serde_json::Value::as_array_mut) else {
+                return true;
+            };
+            let original_count = group_hooks.len();
+            group_hooks.retain(|hook| {
+                classify_harness_hook(hook, managed, custom_marker, original_count, journal)
+                    == HarnessHookOwnership::UserCustom
+            });
+            if group_hooks.len() == original_count {
+                return true;
+            }
+            if group_hooks.is_empty() {
+                return false;
+            }
+            if managed && let Some(object) = group.as_object_mut() {
+                object.remove("eeManaged");
+            }
+            true
+        });
+    }
 
     for snippet in snippets.iter().filter(|snippet| snippet.installable) {
         let entry = harness_hook_entry(target, snippet);
@@ -6981,6 +7027,56 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
         let output = run_python_hook_state_probe(post_bash_failure_python(), &event, temp.path())?;
         assert!(output.stdout.is_empty());
         assert!(output.stderr.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_failure_event_journals_exit_code_and_error_tail() -> TestResult {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let binary = journal_hook_probe_binary(temp.path())?;
+        let event = serde_json::json!({
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls missing"},
+            "error": "Exit code 2\nls: missing: No such file or directory",
+            "cwd": temp.path()
+        });
+        let output = run_python_hook_probe(post_bash_failure_python(), &event, temp.path(), &binary)?;
+        assert!(output.stdout.is_empty());
+        assert!(output.stderr.is_empty());
+        let captured: serde_json::Value = serde_json::from_slice(
+            &fs::read(temp.path().join("journal-hook-capture.json")).map_err(|error| error.to_string())?
+        ).map_err(|error| error.to_string())?;
+        let entry: serde_json::Value = serde_json::from_str(
+            captured["stdin"].as_str().ok_or("missing journal payload")?.trim()
+        ).map_err(|error| error.to_string())?;
+        assert_eq!(entry["exitCode"], 2);
+        assert_eq!(entry["cmd"], "ls missing");
+        assert_eq!(entry["stderrTail"], "ls: missing: No such file or directory");
+        Ok(())
+    }
+
+    #[test]
+    fn claude_journal_hook_installs_on_failure_only_and_migrates_old_event() -> TestResult {
+        let snippets = harness_hook_snippets(HarnessHookTarget::ClaudeCode, Path::new("ee"));
+        let journal = snippets.iter().find(|snippet| snippet.id == "ee-journal-bash-failure").ok_or("journal hook missing")?;
+        assert_eq!(journal.event, "PostToolUseFailure");
+        let mut settings = serde_json::json!({"hooks": {
+            "PostToolUse": [{
+                "matcher": "Bash",
+                "eeManaged": HARNESS_HOOK_MARKER,
+                "hooks": [{"type":"command", "command": journal.command, "timeout":10}]
+            }, {
+                "matcher": "Bash",
+                "hooks": [{"type":"command", "command":"echo user-hook"}]
+            }]
+        }});
+        merge_harness_hooks(HarnessHookTarget::ClaudeCode, &mut settings, &snippets)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(settings["hooks"]["PostToolUse"].as_array().ok_or("post event missing")?.len(), 1);
+        assert_eq!(settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "echo user-hook");
+        assert_eq!(settings["hooks"]["PostToolUseFailure"].as_array().ok_or("failure event missing")?.len(), 1);
         Ok(())
     }
 
