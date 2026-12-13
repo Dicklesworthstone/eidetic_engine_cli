@@ -13005,22 +13005,24 @@ mod tests {
 
         // Keep the exact same index and source text. Only the cache authority
         // changes, so a stale reader cannot pass because of an empty index.
+        // Pin a real moment when the row and the team both existed. A
+        // pre-creation query would have no positive result to withdraw.
+        search_options.include_expired = true;
+        search_options.include_stale = true;
+        let expiry = chrono::Utc::now();
+        search_options.as_of = Some(expiry - chrono::Duration::nanoseconds(1));
+        let live = crate::core::search::run_search(&search_options)
+            .expect("historical search while cache is live");
+        assert!(
+            live.results.iter().any(|hit| hit.doc_id == stub_id),
+            "live peer must be visible at the pinned instant: {live:?}"
+        );
         let mut retired = UpsertMeshBodyCacheMetadataInput::from(&row);
         if store_dir == ".ee" {
-            retired.expires_at = Some("2000-01-02T00:00:00Z".to_owned());
+            retired.expires_at = Some(expiry.to_rfc3339());
         } else {
             retired.cache_status = "invalidated_pending_purge".to_owned();
         }
-        search_options.include_expired = true;
-        search_options.include_stale = true;
-        search_options.as_of = Some("2000-01-01T00:00:00Z".parse().unwrap());
-        assert!(
-            crate::core::search::run_search(&search_options)
-                .expect("historical search while cache is live")
-                .results
-                .iter()
-                .any(|hit| hit.doc_id == stub_id)
-        );
         connection
             .upsert_mesh_body_cache_metadata(&retired)
             .unwrap();
