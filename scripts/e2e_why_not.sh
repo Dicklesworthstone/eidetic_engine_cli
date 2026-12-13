@@ -286,20 +286,27 @@ assert_eq \
     "$(printf '%s' "$selected_second" | jq -c '.data')" \
     "why-not selected output is deterministic"
 
-# With the candidate pool (20) larger than the seeded memory count, every
-# memory reaches the selection ledger, so the unrelated memory gets an
-# authoritative omitted_by_score_floor verdict rather than the reconstructed
-# not_retrieved path (which needs a memory absent from the candidate universe).
-step "unrelated memory reports authoritative omitted_by_score_floor"
+# A large candidate pool cannot guarantee a lexical match. Prove that the
+# weaker hit is selected, then change only the requested relevance floor.
+step "explicit cutoff reports authoritative omitted_by_score_floor"
+floor_args=(
+    why-not "$unrelated_memory_id"
+    --task "prepare release verification gate smoothie"
+    --workspace "$workspace"
+    --candidate-pool 20
+    --max-tokens 1000
+    --json
+)
+included_output=""
+run_ee_capture included_output \
+    "why-not without cutoff" \
+    "${floor_args[@]}" --relevance-floor 0
+assert_json "$included_output" '.data.selected' "true" "weak hit selected without cutoff"
+assert_json "$included_output" '.data.memoryId' "$unrelated_memory_id" "weak hit memory id"
 unretrieved_output=""
 run_ee_capture unretrieved_output \
     "why-not low-score" \
-    why-not "$unrelated_memory_id" \
-    --task "prepare release verification gate" \
-    --workspace "$workspace" \
-    --candidate-pool 20 \
-    --max-tokens 1000 \
-    --json
+    "${floor_args[@]}" --relevance-floor 0.95
 assert_json "$unretrieved_output" '.schema' "ee.response.v2" "why-not low-score envelope"
 assert_json "$unretrieved_output" '.success' "true" "why-not low-score succeeds"
 assert_json "$unretrieved_output" '.data.schema' "ee.why_not_selected.v1" "why-not low-score data schema"
@@ -307,6 +314,8 @@ assert_json "$unretrieved_output" '.data.memoryId' "$unrelated_memory_id" "why-n
 assert_json "$unretrieved_output" '.data.selected' "false" "why-not low-score selected flag"
 assert_json "$unretrieved_output" '.data.primaryReason' "omitted_by_score_floor" "why-not low-score primary reason"
 assert_json "$unretrieved_output" '.data.reasonSource' "authoritative" "why-not low-score reason source"
+assert_jq "$unretrieved_output" 'any(.data.filtersApplied[]; .code == "below_relevance_floor" and .passed == false)' \
+    "why-not records the failed score filter"
 assert_jq "$unretrieved_output" '.data.counterfactualHints | length >= 1' "why-not low-score offers hint"
 
 step "missing memory id fails closed"
@@ -330,6 +339,7 @@ run_ee_capture rule_add_output \
     "rule add fixture" \
     rule add \
     --workspace "$workspace" \
+    --source-memory "$release_memory_id" \
     --maturity validated \
     --json \
     "Run checksum verification on every release artifact."

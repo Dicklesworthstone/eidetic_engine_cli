@@ -608,6 +608,33 @@ fn why_not_native_targets_match_the_live_pack_and_never_persist() -> TestResult 
 
 #[cfg(feature = "lexical-bm25")]
 #[test]
+fn why_not_distinguishes_a_retrieval_floor_from_a_missing_hit() -> TestResult {
+    let fixture = Fixture::new()?;
+    fixture.evidence(0x487, "Quasar release checksum verification for Linux.")?;
+    let weak = fixture.evidence(0x488, "Quasar telescope calibration notes.")?;
+    let target = PackEntityRef::EvidenceSpan(weak);
+    fixture.index()?;
+    let counts = fixture.counts()?;
+    let mut options = fixture.options.clone();
+    let included = explain_why_not_entity_default(&options, target)?;
+    assert!(included.selected);
+    options.relevance_floor = Some(1.0);
+    let excluded = explain_why_not_entity_default(&options, target)?;
+    assert!(!excluded.selected);
+    assert_eq!(excluded.primary_reason, "omitted_by_score_floor");
+    assert_eq!(excluded.reason_source, "authoritative");
+    assert!(excluded.candidate_pool_cutoff.is_none());
+
+    options.query = "unrelatedlyricxyz".to_owned();
+    let absent = explain_why_not_entity_default(&options, target)?;
+    assert!(!absent.selected);
+    assert_eq!(absent.reason_source, "reconstructed");
+    assert_eq!(fixture.counts()?, counts);
+    Ok(())
+}
+
+#[cfg(feature = "lexical-bm25")]
+#[test]
 fn why_not_observes_rank_outside_pool_without_changing_the_pack() -> TestResult {
     let fixture = Fixture::new()?;
     let left = fixture.evidence(0x491, "Quasar release checksum verification for Linux.")?;

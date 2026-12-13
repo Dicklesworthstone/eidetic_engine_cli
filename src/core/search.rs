@@ -11566,6 +11566,7 @@ pub struct CandidatePoolCutoff {
 pub(crate) struct CandidatePoolProbe {
     pub target: String,
     pub cutoff: Option<CandidatePoolCutoff>,
+    pub below_floor: Option<f32>,
 }
 
 enum SearchSelection<'a> {
@@ -11941,7 +11942,7 @@ async fn run_search_inner_with_performance(
     mut preloaded_memories: Option<&mut BTreeMap<String, StoredMemory>>,
     fast_embedder_override: Option<Arc<dyn crate::search::Embedder>>,
     prepared_generation: Option<PreparedSearchGeneration>,
-    selection: SearchSelection<'_>,
+    mut selection: SearchSelection<'_>,
 ) -> Result<SearchPerformanceRun, SearchError> {
     let retrieval_only = matches!(selection, SearchSelection::Candidates(_));
     let model_free_empty_generation = matches!(
@@ -12726,6 +12727,17 @@ async fn run_search_inner_with_performance(
             let (above_floor, below_floor): (Vec<_>, Vec<_>) = raw_hits
                 .into_iter()
                 .partition(|hit| search_hit_meets_relevance_floor(hit, user_floor_override));
+            // Observe the actual rejection, before the hit is discarded.
+            // Only an explicit threshold and a finite admission score can
+            // establish this cause. Visibility is checked by the pack probe.
+            if let SearchSelection::Candidates(Some(probe)) = &mut selection {
+                probe.below_floor = user_floor_override.and_then(|floor| {
+                    let hit = below_floor.iter().find(|hit| hit.doc_id == probe.target)?;
+                    let score = calibrated_relevance_lower_bound(hit)
+                        .unwrap_or_else(|| hit.relevance_score());
+                    (0.0..floor).contains(&score).then_some(score)
+                });
+            }
             let floor_counts = RelevanceFloorCounts::new(pre_floor_count, above_floor.len());
             let dropped = below_floor.len();
             trace.record_elapsed("search::relevanceFloor", relevance_floor_start);
@@ -32649,6 +32661,7 @@ mod tests {
             let mut probe = CandidatePoolProbe {
                 target: target.to_owned(),
                 cutoff: None,
+                below_floor: None,
             };
             let mut pool = repeated_question_candidates();
             let mut baseline = repeated_question_candidates();
@@ -32671,6 +32684,7 @@ mod tests {
         let mut probe = CandidatePoolProbe {
             target: "ev_5".to_owned(),
             cutoff: None,
+            below_floor: None,
         };
         SearchSelection::Candidates(Some(&mut probe)).select(&mut pool, 3, "settings loader");
         assert_eq!(pool.last().map(|hit| hit.doc_id.as_str()), Some("ev_3"));

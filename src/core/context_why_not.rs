@@ -204,6 +204,18 @@ fn memory_report(
         let mut hint = cause.hint();
         hint.kind.clone_from(&report.primary_reason);
         report.counterfactual_hints = vec![hint];
+        if matches!(cause, OmissionCause::ScoreFloor)
+            && let (Some(score), Some(floor)) = (observation.below_floor, options.relevance_floor)
+        {
+            report.filters_applied.push(WhyNotSelectionFilterReport {
+                stage: cause.stage().to_owned(),
+                code: "below_relevance_floor".to_owned(),
+                passed: false,
+                detail: format!(
+                    "Retrieval admission score {score} is below the requested floor {floor}."
+                ),
+            });
+        }
         if matches!(cause, OmissionCause::Duplicate) {
             report.filters_applied.push(WhyNotSelectionFilterReport {
                 stage: "selection".to_owned(),
@@ -448,6 +460,7 @@ struct WhyNotObservation {
     cause: Option<OmissionCause>,
     represented_by: Option<WhyNotEntity>,
     pool_cutoff: Option<CandidatePoolCutoff>,
+    below_floor: Option<f32>,
 }
 
 struct NativeDetails {
@@ -478,16 +491,22 @@ impl WhyNotSelectionProbe {
         )
     }
 
-    pub(super) fn pool_probe(&self) -> Option<CandidatePoolProbe> {
-        // Memory explanations retain their v1 vocabulary.
-        (!matches!(self.target, PackEntityRef::Memory(_))).then(|| CandidatePoolProbe {
+    pub(super) fn pool_probe(&self) -> CandidatePoolProbe {
+        CandidatePoolProbe {
             target: self.target.id_string(),
             cutoff: None,
-        })
+            below_floor: None,
+        }
     }
 
-    pub(super) fn observe_pool_cutoff(&self, cutoff: CandidatePoolCutoff) {
-        self.with_state(|state| state.pool_cutoff = Some(cutoff));
+    pub(super) fn observe_retrieval(&self, result: CandidatePoolProbe) {
+        self.with_state(|state| {
+            state.below_floor = result.below_floor;
+            // Memory v1 supports the score floor but has no pool-rank field.
+            if !matches!(self.target, PackEntityRef::Memory(_)) {
+                state.pool_cutoff = result.cutoff;
+            }
+        });
     }
 
     fn into_observation(self) -> WhyNotObservation {
@@ -497,13 +516,19 @@ impl WhyNotSelectionProbe {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         // An anchor can reintroduce a trimmed hit as an unscored companion.
         // Prefer any observed admission, representation or selection decision.
-        if state.native.is_some()
-            && state.pool_cutoff.is_some()
-            && !state.retrieved
-            && !state.reached_candidates
-            && state.cause.is_none()
-        {
-            state.cause = Some(OmissionCause::CandidatePool);
+        if !state.retrieved && !state.reached_candidates && state.cause.is_none() {
+            if let Some(score) = state.below_floor
+                && (state.native.is_some() || state.memory.is_some())
+            {
+                state.cause = Some(OmissionCause::ScoreFloor);
+                if let Some(memory) = &mut state.memory
+                    && let Ok(relevance) = UnitScore::parse(score)
+                {
+                    memory.relevance = relevance;
+                }
+            } else if state.native.is_some() && state.pool_cutoff.is_some() {
+                state.cause = Some(OmissionCause::CandidatePool);
+            }
         }
         state
     }

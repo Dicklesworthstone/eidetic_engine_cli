@@ -3806,7 +3806,9 @@ async fn run_context_pack_attempt(
     let mut search_calibration_identity = None;
     let mut search_fusion_weights = None;
     let mut search_audit_facts = None;
-    let mut pool_probe = control.why_not.and_then(|probe| probe.pool_probe());
+    let mut pool_probe = control
+        .why_not
+        .map(why_not::WhyNotSelectionProbe::pool_probe);
     let decision_time;
     let mut search_report = if let Some(mut handoff) = remote_search.take() {
         decision_time = handoff.scoring_reference_time();
@@ -4090,8 +4092,8 @@ async fn run_context_pack_attempt(
             &search_report,
             &search_preloaded_memories,
         )?;
-        if let Some(cutoff) = pool_probe.and_then(|probe| probe.cutoff) {
-            probe.observe_pool_cutoff(cutoff);
+        if let Some(result) = pool_probe {
+            probe.observe_retrieval(result);
         }
     }
 
