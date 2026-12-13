@@ -3966,7 +3966,7 @@ where
         return write_domain_error(
             &DomainError::Usage {
                 message: "hello-responder run needs an enrolled team peer".to_owned(),
-                repair: Some("ee team join --invite <code> --workspace . --json".to_owned()),
+                repair: Some("ee team join --invite-stdin --workspace . --json".to_owned()),
             },
             cli.renderer(),
             stdout,
@@ -4192,6 +4192,7 @@ where
         let request = ResponderControlRequest {
             schema: RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
             op,
+            invite_id: None,
             nonce: uuid::Uuid::now_v7().as_simple().to_string(),
             workspace_id: snapshot.workspace_id.clone(),
             team_id: args.team_id.clone(),
@@ -4232,6 +4233,7 @@ where
                         ResponderControlOp::Register => "register",
                         ResponderControlOp::Unregister => "unregister",
                         ResponderControlOp::Status => "status",
+                        ResponderControlOp::InviteRoute => "invite_route",
                     },
                     response.registered_routes
                 );

@@ -1936,6 +1936,7 @@ fn same_euid_control_register_rejects_relative_paths_before_connect() -> TestRes
     let relative = ResponderControlRequest {
         schema: ee::mesh::responder_broker::RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
         op: ResponderControlOp::Register,
+        invite_id: None,
         nonce: "0123456789abcdef".to_owned(),
         workspace_id: "wsp_control".to_owned(),
         team_id: "team_control".to_owned(),
@@ -2392,6 +2393,7 @@ impl ControlRouteFixture {
         ResponderControlRequest {
             schema: ee::mesh::responder_broker::RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
             op,
+            invite_id: None,
             nonce: "0123456789abcdef".to_owned(),
             workspace_id: self.workspace_id.clone(),
             team_id: "team_loopback".to_owned(),

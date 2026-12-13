@@ -23140,15 +23140,37 @@ impl DbConnection {
         floor_at: &str,
         updated_at: &str,
     ) -> Result<()> {
-        self.execute_for(
+        // RFC3339 offsets and optional fractions do not sort as instants.
+        // Compare parsed times, then replace only the value we observed.
+        let parse = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s).map_err(|_| DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "invalid invite authorization clock floor".to_owned(),
+            })
+        };
+        let next = parse(floor_at)?;
+        let current = self.team_invite_auth_floor(team_id)?;
+        if let Some(old) = current.as_deref()
+            && next <= parse(old)?
+        {
+            return Ok(());
+        }
+        let changed = self.execute_for(
             DbOperation::Execute,
-            "INSERT INTO team_invite_auth_floor (team_id, floor_at, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(team_id) DO UPDATE SET floor_at = excluded.floor_at, updated_at = excluded.updated_at WHERE excluded.floor_at > team_invite_auth_floor.floor_at",
+            "INSERT INTO team_invite_auth_floor (team_id, floor_at, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(team_id) DO UPDATE SET floor_at = excluded.floor_at, updated_at = excluded.updated_at WHERE team_invite_auth_floor.floor_at = ?4",
             &[
                 Value::Text(team_id.to_owned()),
                 Value::Text(floor_at.to_owned()),
                 Value::Text(updated_at.to_owned()),
+                current.map_or(Value::Null, Value::Text),
             ],
         )?;
+        if changed != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "invite authorization clock changed during update".to_owned(),
+            });
+        }
         Ok(())
     }
 

@@ -11,11 +11,12 @@ the daemon. JSON is the agent-facing surface.
 ee team create --name "Analysts" --workspace . --json
 ee team invite --workspace . --json
 # or pin the locator: ee team invite --endpoint "$HANA_ADDR" --workspace . --json
-# Without a running responder, start the waiter using data.inviteId.
+# Only after interruption, resume with data.inviteId
 ee team invite --wait --resume "$INVITE_ID" --workspace . --json
 
-# Priya — run the command, paste the invite on stdin and press Enter
-ee team join --invite-stdin --workspace . --json
+# Priya — paste at the hidden Unix terminal prompt for each command
+ee team join --dry-run --workspace . --json
+ee team join --workspace . --json
 
 # Either side — status, members, health
 ee team status --workspace . --json
@@ -35,6 +36,19 @@ ee mesh hello-responder run --workspace .
 # status.members[] carry reachability + lastSeenAt (Hana: synced 4m ago)
 # status.pendingInvites[] carries inviteId for ee team revoke --invite-id
 ```
+
+Hana shares only `data.inviteCode` over a private channel. Keep that
+terminal open while `data.waiting` is true. The command prints one JSON
+object before waiting. A later failure goes to stderr and exits nonzero.
+Use `--wait` to wait even with a broker or `--no-wait` to require an
+acknowledged broker route. The default is 72 hours. Use `--ttl 30m` for a
+shorter window. Any admitted holder can redeem the code once. A label
+such as `--for Priya` does not restrict access. Revoke unused invites.
+
+For automation, pipe one line to `ee team join --invite-stdin --json`.
+Keep codes out of arguments, environment variables and logs. The local
+preview checks the code and its embedded expiry. Only a real join can
+confirm revocation, prior use, server-side expiry and authorization.
 
 If Priya sees `team_join_incomplete` (exit 6), the grant is saved. Check
 `error.details.firstSync.failure` and make sure Hana's responder is running.

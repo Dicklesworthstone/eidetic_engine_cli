@@ -411,13 +411,6 @@ const INVENTORY_RULES: &[InventoryRule] = &[
         "Two adjacent sites, multiplicity 2: a memory with no team provenance and no producer agent gets an empty display name, which is then used to look up an origin node id. That lookup CANNOT mis-attribute, and the proof is in the schema rather than in this file: team member display_name is `TEXT NOT NULL CHECK (length(trim(display_name)) > 0)`, so no member can carry an empty name and `find(|m| m.display_name == \"\")` matches nothing. The result is an unattributed activity row, which is the honest rendering of a memory whose producer is unknown.",
     ),
     allowed_in(
-        "NSF-MESH-TEAM-INVITE-AUTH-FLOOR-ABSENT",
-        "src/mesh/team.rs",
-        "invite_auth_floor",
-        ".unwrap_or_default())",
-        "An absent authorization clock floor becomes \"\", and that is a NO-OP rather than a bypass. All three consumers test `timestamp < floor` to reject events that precede the floor; \"\" is the minimum of the lexicographic order over RFC3339 strings, so `x < \"\"` is false for every non-empty timestamp and nothing is rejected -- which is exactly what \"no floor has been recorded\" should do. It cannot weaken a floor that EXISTS, because a recorded floor is returned intact and db errors propagate through `?`. The diagnostic path at the same file keeps the Option instead, because counting invites below the floor genuinely needs to tell absent from present.",
-    ),
-    allowed_in(
         "NSF-CORE-RESUME-SESSION-BOUNDS",
         "src/core/resume.rs",
         // bd-amhns key repair, BOTH halves. group_sessions gained a projection
@@ -511,13 +504,6 @@ const INVENTORY_RULES: &[InventoryRule] = &[
         "handle_team_activity",
         ".map(|since| format!(\" since {since}\"))",
         "The default is an empty SUFFIX for a report with no `since` filter, not an erased value. An unfiltered report should say nothing about a filter.",
-    ),
-    allowed_in(
-        "NSF-CLI-TEAM-JOIN-MISSING-INVITE",
-        "src/cli/team.rs",
-        "handle_team_join",
-        "args.invite.clone().unwrap_or_default()",
-        "Immediately guarded: `if invite_code.is_empty() { return write_domain_error(..) }`. A missing invite becomes an empty string only long enough to be rejected with a structured error on the next line.",
     ),
     // RETIRED (2bad70949): NSF-CORE-GRAPH-DIFF-ABSENT-ARRAYS — parse_snapshot_graph now uses snapshot_array(&metrics, "nodes" | "edges")? instead of .unwrap_or_default().
     allowed_in(
@@ -3242,23 +3228,6 @@ const INVENTORY_RULES: &[InventoryRule] = &[
         "serve_single_connection_exchange_with_state",
         "let response_status_line = rendered.wire.lines().next().unwrap_or_default().to_owned();",
         "The status line recorded for the exchange log is the first line of the rendered wire bytes. An empty wire has no first line, and the response itself is written from `rendered` on the next statement regardless -- so this affects what is logged, never what is sent.",
-    ),
-    // THE LAST THREE. Both remaining traces finished; neither turned out to be a
-    // defect, and in both cases the empty value is a SENTINEL the consumer
-    // explicitly tests for rather than a value that silently flows on.
-    allowed_in(
-        "NSF-MESH-TEAM-INVITE-ORIGIN-WORKSPACE",
-        "src/mesh/team.rs",
-        "mint_team_invite_with_store",
-        "let origin_workspace_id = self_workspace_id(connection)?.unwrap_or_default();",
-        "bd-coxn1, RESOLVED. self_workspace_id's db error propagates through `?`, so the default means only \"no team member row is marked is_self yet\" -- the real state of a node that has not registered itself. The empty string is then an EXPLICIT SENTINEL at the consumer: join_team_with_code_on_store passes `if granted.origin_workspace_id.is_empty() { parsed.origin_workspace_id } else { granted.origin_workspace_id }` into enroll_team_pair_peer, so the mint-side value from the invite code is used when the redeem-side value is absent. Two independent sources, non-empty preferred. THE FILING CONCERN WAS ALSO RULED OUT: this value cannot reach the mesh cache's withdrawal equality -- team.rs never hands the cache an origin id and MeshWithdrawalPurgeInput has no producer outside cache.rs. RESIDUAL, named rather than hidden: if BOTH sources are empty the peer enrols with an empty origin id, and the sibling representation in anti_entropy_protocol.rs is Option<String> matched on, which remains the cleaner spelling.",
-    ),
-    allowed_in(
-        "NSF-MESH-TEAM-REDEEM-ORIGIN-WORKSPACE",
-        "src/mesh/team.rs",
-        "redeem_team_invite",
-        "origin_workspace_id: self_workspace_id(connection)?.unwrap_or_default(),",
-        "The redeem-side half of the same pair, and the half the explicit is_empty() check at the consumer is written for -- when this one is empty the invite code's value is substituted. Separate rule rather than a multiplicity-2 group because the two sites are 600 lines apart and play different roles: one supplies the fallback, the other is the value that may need it.",
     ),
     allowed_in(
         "NSF-STEWARD-PACK-L2-ROOT-SENTINEL",

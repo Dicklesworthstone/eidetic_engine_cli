@@ -11995,15 +11995,23 @@ fn team_result_definition(id: &str, command: &str) -> String {
         })),
         "team invite" => object(json!({
             "teamId": text, "inviteId": text, "endpoint": text, "helloPort": port,
-            "expiresAt": text, "inviteCode": text, "firstSyncServed": flag
+            "expiresAt": text, "inviteCode": text, "firstSyncServed": flag, "unboundWarning": text
         })),
-        "team join" => object(json!({
-            "joined": flag, "team": team(),
-            "firstSync": object(json!({
-                "phase": {"const": "first_sync_complete"},
-                "complete": {"const": true}, "importedEvents": count
+        "team join" => json!({"oneOf": [
+            object(json!({
+                "joined": flag, "team": team(),
+                "firstSync": object(json!({
+                    "phase": {"const": "first_sync_complete"},
+                    "complete": {"const": true}, "importedEvents": count
+                }))
+            })),
+            object(json!({
+                "dryRun": {"const": true}, "localChecksPassed": {"const": true},
+                "checksumValid": {"const": true}, "expiresAt": text,
+                "route": {"enum": ["loopback", "tailnet"]},
+                "serverContacted": {"const": false}, "redeemed": {"const": false}, "warning": text
             }))
-        })),
+        ]}),
         "team revoke" => json!({"oneOf": [
             object(json!({"variant": {"const": "invite"}, "inviteId": text, "revoked": {"const": true}, "revokedAt": text})),
             object(json!({"variant": {"const": "before_floor"}, "allBeforeFloor": {"const": true}, "revokedCount": count, "revokedAt": text}))

@@ -1562,7 +1562,8 @@ and [`docs/agent-ux/team.md`](docs/agent-ux/team.md).
 | Command | Purpose |
 |---|---|
 | `ee team create --name <name> --json` | Create the origin team and turn mesh on unless explicitly disabled |
-| `ee team invite --json` | Mint a one-use invite. Use `ee team invite --wait --resume <invite-id>` to serve it without a running responder |
+| `ee team invite --json` | Print a private one-use code and serve it until redemption or expiry unless a broker confirms the route |
+| `ee team join --dry-run --invite-stdin --json` | Check the checksum, embedded expiry and local prerequisites without contacting the inviter or consuming the code |
 | `ee team join --invite-stdin --json` | Read the invite from stdin, redeem it over TCP and verify the first metadata sync |
 | `ee team status --json` | Members, pending invites, budgets, last-sync, and reachability |
 | `ee team members list --json` | Receiver-derived membership; not a config nickname list |
@@ -1576,7 +1577,16 @@ and [`docs/agent-ux/team.md`](docs/agent-ux/team.md).
 | `ee search "<q>" --memory-scope team --json` | Recall hydrated teammate text with `teamProvenance` |
 | `ee pack "<task>" --memory-scope team --json` | Pack the same teammate memories with provenance |
 
-Exit zero from `ee team join` means membership and the first metadata sync
+Keep the invite output private. The default lifetime is 72 hours.
+Use `--ttl 30m` to shorten it. Any admitted holder can redeem it, even
+when you give it a display label with `--for`. After an interruption use
+`ee team invite --wait --resume <invite-id>` to serve the same pending
+invite without printing the code again. On a Unix terminal, run
+`ee team join` and paste at the hidden prompt. For automation, pipe a
+single line to `--invite-stdin`. Keep codes out of arguments and environment
+variables. Older codes without checksums need to be reissued.
+
+Exit zero from a live `ee team join` means membership and the first metadata sync
 are saved. If the grant is saved but sync is incomplete, the CLI exits 6
 with `team_join_incomplete` and `error.details.phase` set to `granted`.
 Make sure the inviter's responder is running, then repeat

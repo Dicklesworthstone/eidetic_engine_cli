@@ -827,6 +827,8 @@ pub enum ResponderControlOp {
     Register,
     Unregister,
     Status,
+    /// Confirm the actual bootstrap store, optionally checking one pending ID.
+    InviteRoute,
 }
 
 /// Bounded local registration request. Paths are revalidated against the
@@ -837,6 +839,8 @@ pub struct ResponderControlRequest {
     pub schema: String,
     pub op: ResponderControlOp,
     pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_id: Option<String>,
     pub workspace_id: String,
     pub team_id: String,
     pub responder_node_id: String,
@@ -2388,16 +2392,23 @@ impl<A: TailscaleLocalApi> ResponderBrokerOwner<A> {
     ) -> ResponderControlResponse {
         let nonce = request.nonce.clone();
         let outcome = match request.op {
-            ResponderControlOp::Status => Ok(()),
-            ResponderControlOp::Register => self.apply_control_register(cx, &request).await,
-            ResponderControlOp::Unregister => self.apply_control_unregister(cx, &request).await,
+            ResponderControlOp::Status => Ok(None),
+            ResponderControlOp::Register => self
+                .apply_control_register(cx, &request)
+                .await
+                .map(|()| None),
+            ResponderControlOp::Unregister => self
+                .apply_control_unregister(cx, &request)
+                .await
+                .map(|()| None),
+            ResponderControlOp::InviteRoute => self.routes.confirm_invite_route(&request).map(Some),
         };
         match outcome {
-            Ok(()) => ResponderControlResponse {
+            Ok(code) => ResponderControlResponse {
                 schema: RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
                 ok: true,
                 nonce,
-                code: None,
+                code,
                 message: None,
                 bound_addresses: self
                     .bound_addresses
@@ -2744,8 +2755,17 @@ pub fn submit_responder_control_request(
     if peer != current_responder_euid() {
         return Err(ResponderBrokerError::InvalidConfiguration);
     }
+    let timeout = Some(Duration::from_secs(3));
+    stream
+        .set_read_timeout(timeout)
+        .and_then(|()| stream.set_write_timeout(timeout))
+        .map_err(|_| ResponderBrokerError::TransportUnavailable)?;
     write_control_frame(&mut stream, request)?;
-    read_control_frame(&mut stream)
+    let response: ResponderControlResponse = read_control_frame(&mut stream)?;
+    if response.schema != RESPONDER_CONTROL_SCHEMA_V1 || response.nonce != request.nonce {
+        return Err(ResponderBrokerError::InvalidConfiguration);
+    }
+    Ok(response)
 }
 
 #[cfg(unix)]
@@ -2930,6 +2950,7 @@ pub fn responder_control_status_request() -> ResponderControlRequest {
     ResponderControlRequest {
         schema: RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
         op: ResponderControlOp::Status,
+        invite_id: None,
         nonce: "0".repeat(CONTROL_NONCE_HEX_LEN),
         workspace_id: String::new(),
         team_id: String::new(),
@@ -2948,6 +2969,12 @@ fn validate_control_request(request: &ResponderControlRequest) -> Result<(), Res
     {
         return Err(ResponderBrokerError::InvalidConfiguration);
     }
+    if let Some(id) = request.invite_id.as_deref()
+        && (request.op != ResponderControlOp::InviteRoute
+            || !crate::mesh::team::valid_invite_id(id))
+    {
+        return Err(ResponderBrokerError::InvalidConfiguration);
+    }
     if request.op == ResponderControlOp::Status {
         return Ok(());
     }
@@ -2955,7 +2982,7 @@ fn validate_control_request(request: &ResponderControlRequest) -> Result<(), Res
         || !valid_identity(&request.team_id)
         || !valid_identity(&request.responder_node_id)
         || request.committed_port < 1024
-        || request.peer_handles.is_empty()
+        || (request.peer_handles.is_empty() != (request.op == ResponderControlOp::InviteRoute))
         || request.peer_handles.len() > 32
         || !request
             .peer_handles
@@ -2965,6 +2992,58 @@ fn validate_control_request(request: &ResponderControlRequest) -> Result<(), Res
         return Err(ResponderBrokerError::InvalidConfiguration);
     }
     revalidate_control_paths(request)
+}
+
+impl ResponderRouteRegistry {
+    fn confirm_invite_route(
+        &self,
+        request: &ResponderControlRequest,
+    ) -> Result<String, ResponderBrokerError> {
+        // The bootstrap packet carries no authenticated workspace selector.
+        // Never acknowledge a different registration sharing the listener.
+        let route = self
+            .first_store_route()
+            .ok_or(ResponderBrokerError::RouteUnavailable)?;
+        let database = route
+            .database_path
+            .as_deref()
+            .ok_or(ResponderBrokerError::RouteUnavailable)?;
+        if !cfg!(unix)
+            || route.expectations.team_id != request.team_id
+            || route.expectations.responder_node_id != request.responder_node_id
+            || route.expectations.responder_workspace_id != request.workspace_id
+            || route.committed_port != request.committed_port
+            || !paths_are_same_location(&route.workspace_path, &request.workspace_path)
+            || !paths_are_same_location(database, &request.database_path)
+        {
+            return Err(ResponderBrokerError::RouteUnavailable);
+        }
+        let Some(id) = &request.invite_id else {
+            return Ok("invite_route".to_owned());
+        };
+        let db = DbConnection::open_file_read_only(database)
+            .map_err(|_| ResponderBrokerError::RouteUnavailable)?;
+        let invite = db
+            .get_team_pending_invite(id)
+            .map_err(|_| ResponderBrokerError::RouteUnavailable)?
+            .ok_or(ResponderBrokerError::RouteUnavailable)?;
+        if invite.team_id != request.team_id
+            || invite.origin_node_id != request.responder_node_id
+            || invite.hello_port != route.committed_port
+        {
+            return Err(ResponderBrokerError::RouteUnavailable);
+        }
+        match invite.status.as_str() {
+            "pending"
+                if chrono::DateTime::parse_from_rfc3339(&invite.expires_at)
+                    .is_ok_and(|expiry| chrono::Utc::now() < expiry) =>
+            {
+                Ok("invite_pending".to_owned())
+            }
+            "redeemed" => Ok("invite_redeemed".to_owned()),
+            _ => Err(ResponderBrokerError::RouteUnavailable),
+        }
+    }
 }
 
 fn revalidate_control_paths(request: &ResponderControlRequest) -> Result<(), ResponderBrokerError> {
@@ -3662,7 +3741,7 @@ async fn answer_bootstrap_join(
             return write_bootstrap_decline(cx, stream, io_timeout, "bootstrap_malformed").await;
         }
     };
-    let Some(route) = routes.routes.values().next() else {
+    let Some(route) = routes.first_store_route() else {
         return write_bootstrap_decline(cx, stream, io_timeout, "bootstrap_malformed").await;
     };
     let Some(database_path) = route.database_path.clone() else {
@@ -3715,68 +3794,25 @@ async fn answer_bootstrap_join(
             return write_bootstrap_decline(cx, stream, io_timeout, "bootstrap_malformed").await;
         }
     };
-    if prove.invite_id != hello.invite_id
-        || prove.joiner_nonce != hello.joiner_nonce
-        || prove.inviter_nonce != challenge.inviter_nonce
-    {
-        return write_bootstrap_decline(cx, stream, io_timeout, "bootstrap_malformed").await;
-    }
-    let redeemed_at = chrono::Utc::now().to_rfc3339();
-    let mut granted = match crate::mesh::team::redeem_team_invite(
-        &connection,
-        &prove.invite_id,
-        &prove.secret,
-        &redeemed_at,
-    ) {
-        Ok(granted) => granted,
-        Err(_) => {
-            return write_bootstrap_decline(cx, stream, io_timeout, "bootstrap_malformed").await;
-        }
-    };
-    let pair = crate::mesh::team::derive_team_pair_key(
-        &prove.secret,
-        &granted.team_id,
-        &prove.invite_id,
-        &prove.joiner_node_id,
-        &granted.origin_node_id,
-        &prove.joiner_nonce,
-        &prove.inviter_nonce,
-    );
-    granted.pair_confirmation = crate::mesh::team::pair_confirmation(&pair);
     let requested = crate::core::workspace::stable_workspace_id(&route.workspace_path);
-    if let Ok(workspace_id) = crate::core::workspace::bound_workspace_id_or_hash(
+    let Ok(workspace_id) = crate::core::workspace::bound_workspace_id_or_hash(
         &connection,
         &requested,
         &[route.workspace_path.as_path()],
-    ) {
-        let _ = crate::mesh::team::record_inviter_side_join_member(
-            &connection,
-            &workspace_id,
-            &granted,
-            &prove.joiner_node_id,
-            &prove.joiner_display_name,
-            &redeemed_at,
-            Some(hello.joiner_verifying_key.as_str()).filter(|key| key.len() == 64),
-        );
-        let _ = crate::mesh::team::enroll_joiner_from_accept(
-            &connection,
-            &workspace_id,
-            &granted.team_id,
-            &prove.joiner_node_id,
-            &prove.joiner_display_name,
-            joiner_addr,
-            &hello.joiner_workspace_id,
-            hello.joiner_hello_port,
-            &redeemed_at,
-        );
-    }
-    let _ = crate::mesh::team::persist_pair_key(
+    ) else {
+        return write_bootstrap_decline(cx, stream, io_timeout, "bootstrap_malformed").await;
+    };
+    let Ok(granted) = crate::mesh::team::accept_team_join(
+        &connection,
+        &workspace_id,
         &route.workspace_path,
-        &granted.team_id,
-        &prove.joiner_node_id,
-        &pair,
-        &redeemed_at,
-    );
+        joiner_addr,
+        &hello,
+        &challenge,
+        &prove,
+    ) else {
+        return write_bootstrap_decline(cx, stream, io_timeout, "bootstrap_malformed").await;
+    };
     let payload =
         serde_json::to_value(&granted).map_err(|_| ResponderBrokerError::TransportUnavailable)?;
     let reply = encode_envelope(BootstrapCapability::Join, payload)
@@ -4248,6 +4284,39 @@ mod tests {
             responder_stable_id: route.expectations.responder_stable_id.clone(),
             session_id: "session-authenticated".to_owned(),
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn invite_route_requires_the_exact_bootstrap_store_and_identity() {
+        let path = fixture_abs_path("ee-invite-route");
+        let mut registered = route(path.clone(), 41888);
+        registered.database_path = Some(path.join(".ee/ee.db"));
+        let mut request = ResponderControlRequest {
+            op: ResponderControlOp::InviteRoute,
+            workspace_id: registered.expectations.responder_workspace_id.clone(),
+            responder_node_id: registered.expectations.responder_node_id.clone(),
+            team_id: registered.expectations.team_id.clone(),
+            committed_port: registered.committed_port,
+            workspace_path: path.clone(),
+            database_path: path.join(".ee/ee.db"),
+            ..responder_control_status_request()
+        };
+        let routes = ResponderRouteRegistry::new([registered]).unwrap();
+        assert_eq!(
+            routes.confirm_invite_route(&request).unwrap(),
+            "invite_route"
+        );
+        request.committed_port += 1;
+        assert!(routes.confirm_invite_route(&request).is_err());
+        request.committed_port -= 1;
+        request.database_path = path.join("other.db");
+        assert!(routes.confirm_invite_route(&request).is_err());
+        request.database_path = path.join(".ee/ee.db");
+        request.workspace_id.push('x');
+        assert!(routes.confirm_invite_route(&request).is_err());
+        request.invite_id = Some("invalid".to_owned());
+        assert!(validate_control_request(&request).is_err());
     }
 
     #[test]
@@ -4834,6 +4903,7 @@ mod tests {
         let request = ResponderControlRequest {
             schema: RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
             op: ResponderControlOp::Register,
+            invite_id: None,
             nonce: "0123456789abcdef".to_owned(),
             workspace_id: "wsp_wincontrol".to_owned(),
             team_id: "team_wincontrol".to_owned(),
@@ -4867,6 +4937,7 @@ mod tests {
         let request = ResponderControlRequest {
             schema: RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
             op: ResponderControlOp::Register,
+            invite_id: None,
             nonce: "0123456789abcdef".to_owned(),
             workspace_id: "wsp_test".to_owned(),
             team_id: "team_test".to_owned(),

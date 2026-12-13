@@ -99,6 +99,9 @@ pub const TEAM_IDP_ATTEST_SCHEMA_V1: &str = "ee.team.idp.attest.v1";
 pub const TEAM_IDP_POLICY_SET_OPERATION: &str = "teamIdpPolicySet";
 pub const TEAM_IDP_ATTESTED_OPERATION: &str = "identityAttested";
 pub const TEAM_INVITE_CODE_PREFIX: &str = "eeteam1-";
+/// The text form, including its checksum, must fit one bootstrap-sized line.
+pub const MAX_INVITE_CODE_BYTES: usize =
+    crate::mesh::bootstrap_envelope::BOOTSTRAP_MAX_ENVELOPE_BYTES;
 pub const TEAM_ACTIVITY_CLOCK_SKEW_SECS: i64 = 600;
 
 /// Workspace-local origin MAC used only when no hardened key store is present.
@@ -1327,6 +1330,7 @@ pub struct TeamInviteCodeV1 {
     pub origin_node_id: String,
     pub hello_port: u16,
     pub endpoint: String,
+    pub expires_at: String,
     pub genesis_event_hash: String,
     pub secret: String,
     pub inviter_verifying_key: String,
@@ -1346,6 +1350,9 @@ pub struct TeamInviteReport {
     pub endpoint: String,
     pub expires_at: String,
     pub invite_code: String,
+    pub unbound_warning: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub granted: Option<TeamJoinGrantedV1>,
     pub first_sync_served: bool,
@@ -1500,31 +1507,30 @@ pub fn mint_team_invite_with_store(
         .ok_or_else(|| {
             OriginStreamError::Encode("no local team genesis to invite into".to_owned())
         })?;
-    if produced_at < invite_auth_floor(connection, &team.team_id)?.as_str() {
+    if invite_time(expires_at)? <= invite_time(produced_at)? {
         return Err(OriginStreamError::Encode(
-            "invite mint is below the authorization clock floor".to_owned(),
+            "invite expiry must follow its creation".to_owned(),
         ));
     }
+    check_invite_floor(connection, &team.team_id, produced_at)?;
     let invite_id = random_hex_32()?;
-    let secret = random_hex_32()?;
+    let mut secret_bytes = zeroize::Zeroizing::new([0_u8; 32]);
+    getrandom::fill(&mut *secret_bytes)
+        .map_err(|error| OriginStreamError::Encode(format!("csprng unavailable: {error}")))?;
+    let secret = hex_encode(&*secret_bytes);
     let secret_hash = format!("blake3:{}", blake3::hash(secret.as_bytes()).to_hex());
-    connection
-        .insert_team_pending_invite(&InsertTeamPendingInviteInput {
-            invite_id: invite_id.clone(),
-            team_id: team.team_id.clone(),
-            origin_node_id: team.origin_node_id.clone(),
-            hello_port: team.hello_port,
-            endpoint: endpoint.to_owned(),
-            genesis_event_hash: team.genesis_event_hash.clone(),
-            secret_hash,
-            status: "pending".to_owned(),
-            created_at: produced_at.to_owned(),
-            expires_at: expires_at.to_owned(),
-        })
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    connection
-        .raise_team_invite_auth_floor(&team.team_id, produced_at, produced_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let pending = InsertTeamPendingInviteInput {
+        invite_id: invite_id.clone(),
+        team_id: team.team_id.clone(),
+        origin_node_id: team.origin_node_id.clone(),
+        hello_port: team.hello_port,
+        endpoint: endpoint.to_owned(),
+        genesis_event_hash: team.genesis_event_hash.clone(),
+        secret_hash,
+        status: "pending".to_owned(),
+        created_at: produced_at.to_owned(),
+        expires_at: expires_at.to_owned(),
+    };
     let inviter_verifying_key = match workspace_path {
         Some(path) => {
             let signer =
@@ -1533,7 +1539,7 @@ pub fn mint_team_invite_with_store(
         }
         None => String::new(),
     };
-    let origin_workspace_id = self_workspace_id(connection)?.unwrap_or_default();
+    let origin_workspace_id = invite_workspace_id(connection, &team.team_id)?;
     let code = encode_invite_code(&TeamInviteCodeV1 {
         schema: TEAM_INVITE_SCHEMA_V1.to_owned(),
         invite_id: invite_id.clone(),
@@ -1541,10 +1547,19 @@ pub fn mint_team_invite_with_store(
         origin_node_id: team.origin_node_id,
         hello_port: team.hello_port,
         endpoint: endpoint.to_owned(),
+        expires_at: expires_at.to_owned(),
         genesis_event_hash: team.genesis_event_hash,
         secret,
         inviter_verifying_key,
         origin_workspace_id,
+    })?;
+    // Build the key and bounded code first. A failed mint must not leave
+    // either a pending row without a usable code or a stale clock floor.
+    connection.with_transaction_error(|| {
+        check_invite_floor(connection, &team.team_id, produced_at)?;
+        connection.insert_team_pending_invite(&pending)?;
+        connection.raise_team_invite_auth_floor(&team.team_id, produced_at, produced_at)?;
+        Ok::<_, OriginStreamError>(())
     })?;
     Ok(TeamInviteReport {
         schema: TEAM_INVITE_SCHEMA_V1,
@@ -1555,26 +1570,72 @@ pub fn mint_team_invite_with_store(
         endpoint: endpoint.to_owned(),
         expires_at: expires_at.to_owned(),
         invite_code: code,
+        unbound_warning: UNBOUND_INVITE_WARNING,
+        display_label: None,
         granted: None,
         first_sync_served: false,
         mesh_primitives: vec!["team_pending_invites.insert", "eeteam1"],
     })
 }
 
+const UNBOUND_INVITE_WARNING: &str = "Any admitted holder can redeem this invite once. A display label does not restrict access. Share privately and revoke unused invites.";
+
+pub(crate) fn valid_invite_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn invite_workspace_id(
+    connection: &DbConnection,
+    team_id: &str,
+) -> Result<String, OriginStreamError> {
+    connection
+        .list_team_members(team_id)?
+        .into_iter()
+        .find(|member| member.is_self && member.state == "active")
+        .map(|member| member.workspace_id)
+        .ok_or_else(|| OriginStreamError::Encode("no active inviter workspace".to_owned()))
+}
+
+fn with_pending_invite<T>(
+    connection: &DbConnection,
+    invite_id: &str,
+    now: &str,
+    apply: impl FnOnce(crate::db::StoredTeamPendingInvite) -> Result<T, OriginStreamError>,
+) -> Result<T, OriginStreamError> {
+    if !valid_invite_id(invite_id) {
+        return Err(OriginStreamError::Encode("invalid invite ID".to_owned()));
+    }
+    let result = connection.with_transaction_error(|| {
+        let invite = connection
+            .get_team_pending_invite(invite_id)?
+            .ok_or_else(|| OriginStreamError::Encode("unknown invite".to_owned()))?;
+        check_invite_floor(connection, &invite.team_id, now)?;
+        if invite.status != "pending" {
+            return Err(OriginStreamError::Encode(
+                "invite is not pending".to_owned(),
+            ));
+        }
+        connection.raise_team_invite_auth_floor(&invite.team_id, now, now)?;
+        // Commit the observation even on expiry. Rolling the clock back
+        // after a restart must never make the same code usable again.
+        if invite_time(now)? >= invite_time(&invite.expires_at)? {
+            return Ok(None);
+        }
+        apply(invite).map(Some)
+    })?;
+    result.ok_or_else(|| OriginStreamError::Encode("invite expired".to_owned()))
+}
+
 /// Reload a pending invite locator without re-emitting the secret.
 pub fn resume_pending_invite(
     connection: &DbConnection,
     invite_id: &str,
+    now: &str,
 ) -> Result<TeamInviteReport, OriginStreamError> {
-    let invite = connection
-        .get_team_pending_invite(invite_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .ok_or_else(|| OriginStreamError::Encode("unknown invite".to_owned()))?;
-    if invite.status != "pending" {
-        return Err(OriginStreamError::Encode(
-            "invite is not pending".to_owned(),
-        ));
-    }
+    let invite = with_pending_invite(connection, invite_id, now, Ok)?;
     Ok(TeamInviteReport {
         schema: TEAM_INVITE_SCHEMA_V1,
         command: "team invite",
@@ -1584,6 +1645,8 @@ pub fn resume_pending_invite(
         endpoint: invite.endpoint,
         expires_at: invite.expires_at,
         invite_code: String::new(),
+        unbound_warning: UNBOUND_INVITE_WARNING,
+        display_label: None,
         granted: None,
         first_sync_served: false,
         mesh_primitives: vec!["team_pending_invites", "team_join_attempts"],
@@ -1597,7 +1660,7 @@ pub fn serve_one_bootstrap_join(
     listener: &std::net::TcpListener,
     timeout: std::time::Duration,
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
-    serve_one_bootstrap_join_with_store(connection, workspace_id, listener, timeout, None)
+    serve_one_bootstrap_join_with_store(connection, workspace_id, listener, timeout, None, None)
 }
 
 /// Accept one join, signing the challenge from the workspace key store.
@@ -1607,16 +1670,16 @@ pub fn serve_one_bootstrap_join_with_store(
     listener: &std::net::TcpListener,
     timeout: std::time::Duration,
     workspace_path: Option<&std::path::Path>,
+    expected_invite_id: Option<&str>,
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
-    listener
-        .set_nonblocking(false)
-        .map_err(|error| OriginStreamError::Encode(format!("join listen: {error}")))?;
-    let (mut stream, joiner_addr) = listener
-        .accept()
-        .map_err(|error| OriginStreamError::Encode(format!("join accept: {error}")))?;
+    let started = std::time::Instant::now();
+    let (mut stream, joiner_addr) = accept_one_with_timeout(listener, timeout)?;
+    let io_timeout = timeout
+        .saturating_sub(started.elapsed())
+        .min(std::time::Duration::from_secs(10));
     stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .set_read_timeout(Some(io_timeout))
+        .and_then(|()| stream.set_write_timeout(Some(io_timeout)))
         .map_err(|error| OriginStreamError::Encode(format!("join timeout: {error}")))?;
     let hello = match serde_json::from_value::<TeamJoinHelloV1>(read_join_payload(&mut stream)?) {
         Ok(hello) if hello.schema == TEAM_JOIN_HELLO_SCHEMA_V1 => hello,
@@ -1627,6 +1690,10 @@ pub fn serve_one_bootstrap_join_with_store(
             ));
         }
     };
+    if expected_invite_id.is_some_and(|id| id != hello.invite_id) {
+        write_join_decline(&mut stream, "bootstrap_malformed")?;
+        return Err(OriginStreamError::Encode("unexpected invite id".to_owned()));
+    }
     let Some(path) = workspace_path else {
         write_join_decline(&mut stream, "bootstrap_malformed")?;
         return Err(OriginStreamError::Encode(
@@ -1660,70 +1727,99 @@ pub fn serve_one_bootstrap_join_with_store(
             ));
         }
     };
-    if prove.invite_id != hello.invite_id
-        || prove.joiner_nonce != hello.joiner_nonce
-        || prove.inviter_nonce != challenge.inviter_nonce
-    {
-        write_join_decline(&mut stream, "bootstrap_malformed")?;
+    if started.elapsed() >= timeout {
         return Err(OriginStreamError::Encode(
-            "join prove does not match the signed challenge".to_owned(),
+            "invite deadline elapsed".to_owned(),
         ));
     }
-    let redeemed_at = chrono::Utc::now().to_rfc3339();
-    let mut granted =
-        match redeem_team_invite(connection, &prove.invite_id, &prove.secret, &redeemed_at) {
-            Ok(granted) => granted,
-            Err(error) => {
-                write_join_decline(&mut stream, "bootstrap_malformed")?;
-                return Err(error);
-            }
-        };
-    let pair = derive_team_pair_key(
-        &prove.secret,
-        &granted.team_id,
-        &prove.invite_id,
-        &prove.joiner_node_id,
-        &granted.origin_node_id,
-        &prove.joiner_nonce,
-        &prove.inviter_nonce,
-    );
-    granted.pair_confirmation = pair_confirmation(&pair);
-    record_inviter_side_join_member(
+    let granted = match accept_team_join(
         connection,
         workspace_id,
-        &granted,
-        &prove.joiner_node_id,
-        &prove.joiner_display_name,
-        &redeemed_at,
-        Some(hello.joiner_verifying_key.as_str()).filter(|key| key.len() == 64),
-    )?;
-    persist_pair_key(
         path,
-        &granted.team_id,
-        &prove.joiner_node_id,
-        &pair,
-        &redeemed_at,
-    )?;
+        joiner_addr,
+        &hello,
+        &challenge,
+        &prove,
+    ) {
+        Ok(granted) => granted,
+        Err(error) => {
+            write_join_decline(&mut stream, "bootstrap_malformed")?;
+            return Err(error);
+        }
+    };
     write_join_payload(
         &mut stream,
         serde_json::to_value(&granted)
             .map_err(|error| OriginStreamError::Encode(error.to_string()))?,
     )?;
-    // Grant is already on the wire. Enroll must still succeed so the
-    // inviter can hello-responder / EventFetch back; do not swallow FK
-    // or path-id failures.
-    enroll_joiner_from_accept(
-        connection,
-        workspace_id,
-        &granted.team_id,
-        &prove.joiner_node_id,
-        &prove.joiner_display_name,
-        joiner_addr,
-        &hello.joiner_workspace_id,
-        hello.joiner_hello_port,
-        &redeemed_at,
-    )?;
     Ok(granted)
+}
+
+/// The broker and foreground listener must commit the same enrollment
+/// before acknowledging redemption. A failed key write rolls back the DB.
+pub(crate) fn accept_team_join(
+    connection: &DbConnection,
+    workspace_id: &str,
+    workspace: &std::path::Path,
+    joiner_addr: std::net::SocketAddr,
+    hello: &TeamJoinHelloV1,
+    challenge: &TeamJoinChallengeV1,
+    prove: &TeamJoinProveV1,
+) -> Result<TeamJoinGrantedV1, OriginStreamError> {
+    if prove.invite_id != hello.invite_id
+        || prove.joiner_node_id != hello.joiner_node_id
+        || prove.joiner_display_name != hello.joiner_display_name
+        || prove.joiner_nonce != hello.joiner_nonce
+        || prove.inviter_nonce != challenge.inviter_nonce
+    {
+        return Err(OriginStreamError::Encode(
+            "join proof does not match the signed challenge".to_owned(),
+        ));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    with_pending_invite(connection, &prove.invite_id, &now, |invite| {
+        let mut grant = redeem_in_transaction(connection, invite, &prove.secret, &now)?;
+        let pair = derive_team_pair_key(
+            &prove.secret,
+            &grant.team_id,
+            &prove.invite_id,
+            &prove.joiner_node_id,
+            &grant.origin_node_id,
+            &prove.joiner_nonce,
+            &prove.inviter_nonce,
+        );
+        grant.pair_confirmation = pair_confirmation(&pair);
+        persist_team_member(
+            connection,
+            workspace_id,
+            &grant.team_id,
+            &hello.joiner_node_id,
+            &hello.joiner_display_name,
+            false,
+            "invite_ceremony",
+            &now,
+            Some(&hello.joiner_verifying_key),
+        )?;
+        enroll_pair_in_transaction(
+            connection,
+            workspace_id,
+            &grant.team_id,
+            &hello.joiner_node_id,
+            &hello.joiner_display_name,
+            &joiner_addr.ip().to_string(),
+            advertised_join_port(hello.joiner_hello_port),
+            &now,
+            &hello.joiner_workspace_id,
+        )?;
+        persist_pair_key(
+            workspace,
+            &grant.team_id,
+            &hello.joiner_node_id,
+            &pair,
+            &now,
+        )?;
+        Ok(grant)
+    })
 }
 
 /// Accept one unsigned hello+sync so the joiner's first metadata round
@@ -2046,13 +2142,7 @@ pub fn verify_join_challenge(
             "join challenge does not bind the invite".to_owned(),
         ));
     }
-    let key_bytes = hex_decode(expected_verifying_key)
-        .ok_or_else(|| OriginStreamError::Encode("invite verifying key is not hex".to_owned()))?;
-    let key_array: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| {
-        OriginStreamError::Encode("invite verifying key must be 32 bytes".to_owned())
-    })?;
-    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&key_array)
-        .map_err(|error| OriginStreamError::Encode(format!("verifying key: {error}")))?;
+    let verifying_key = invite_verifying_key(expected_verifying_key)?;
     if !crate::mesh::origin_stream::verify_ed25519_origin_signature(
         &verifying_key,
         TEAM_JOIN_CHALLENGE_DOMAIN,
@@ -2079,19 +2169,59 @@ fn write_join_decline(
     write_std_framed(stream, &bytes).map_err(|error| OriginStreamError::Encode(error.to_string()))
 }
 
+fn invite_verifying_key(key: &str) -> Result<ed25519_dalek::VerifyingKey, OriginStreamError> {
+    hex_decode(key)
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|bytes| ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok())
+        .filter(|key| !key.is_weak())
+        .ok_or_else(|| OriginStreamError::Encode("invalid invite verifying key".to_owned()))
+}
+
 /// Parse an `eeteam1-` invite code.
 pub fn parse_team_invite_code(code: &str) -> Result<TeamInviteCodeV1, OriginStreamError> {
+    use sha2::Digest;
+    if code.len() > MAX_INVITE_CODE_BYTES {
+        return Err(OriginStreamError::Encode(
+            "invite exceeds input limit".to_owned(),
+        ));
+    }
     let rest = code
         .strip_prefix(TEAM_INVITE_CODE_PREFIX)
         .ok_or_else(|| OriginStreamError::Encode("invite must start with eeteam1-".to_owned()))?;
-    let bytes = hex_decode(rest)
-        .ok_or_else(|| OriginStreamError::Encode("invite payload is not hex".to_owned()))?;
-    let parsed = serde_json::from_slice::<TeamInviteCodeV1>(&bytes)
-        .map_err(|error| OriginStreamError::Encode(format!("invite decode: {error}")))?;
-    if parsed.schema != TEAM_INVITE_SCHEMA_V1 {
+    let (payload, checksum) = rest
+        .rsplit_once('.')
+        .ok_or_else(|| OriginStreamError::Encode("invite lacks checksum".to_owned()))?;
+    let bytes = zeroize::Zeroizing::new(
+        hex_decode(payload)
+            .ok_or_else(|| OriginStreamError::Encode("invite payload is not hex".to_owned()))?,
+    );
+    if checksum != hex_encode(&sha2::Sha256::digest(&*bytes)) {
         return Err(OriginStreamError::Encode(
-            "invite schema is not ee.team.invite.v1".to_owned(),
+            "invite checksum mismatch".to_owned(),
         ));
+    }
+    let parsed = serde_json::from_slice::<TeamInviteCodeV1>(&bytes)
+        .map_err(|_| OriginStreamError::Encode("malformed invite".to_owned()))?;
+    let hex32 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if parsed.schema != TEAM_INVITE_SCHEMA_V1
+        || !valid_invite_id(&parsed.invite_id)
+        || !hex32(&parsed.secret)
+        || !parsed.team_id.starts_with("team_")
+        || !parsed.origin_node_id.starts_with("node_")
+        || !parsed.origin_workspace_id.starts_with("wsp_")
+        || parsed.origin_workspace_id.len() != 30
+        || !parsed
+            .genesis_event_hash
+            .strip_prefix("blake3:")
+            .is_some_and(hex32)
+    {
+        return Err(OriginStreamError::Encode(
+            "invalid invite fields".to_owned(),
+        ));
+    }
+    invite_time(&parsed.expires_at)?;
+    if !parsed.inviter_verifying_key.is_empty() {
+        invite_verifying_key(&parsed.inviter_verifying_key)?;
     }
     Ok(parsed)
 }
@@ -2106,20 +2236,14 @@ pub fn revoke_team_invite(
         .get_team_pending_invite(invite_id)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
         .ok_or_else(|| OriginStreamError::Encode("unknown invite".to_owned()))?;
-    if revoked_at < invite_auth_floor(connection, &invite.team_id)?.as_str() {
-        return Err(OriginStreamError::Encode(
-            "invite revoke is below the authorization clock floor".to_owned(),
-        ));
-    }
-    let changed = connection
-        .revoke_team_pending_invite(invite_id, revoked_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    if changed {
-        connection
-            .raise_team_invite_auth_floor(&invite.team_id, revoked_at, revoked_at)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    }
-    Ok(changed)
+    connection.with_transaction_error(|| {
+        check_invite_floor(connection, &invite.team_id, revoked_at)?;
+        let changed = connection.revoke_team_pending_invite(invite_id, revoked_at)?;
+        if changed {
+            connection.raise_team_invite_auth_floor(&invite.team_id, revoked_at, revoked_at)?;
+        }
+        Ok::<_, OriginStreamError>(changed)
+    })
 }
 
 /// Revoke every pending invite created before the authorization floor.
@@ -2142,7 +2266,8 @@ pub fn revoke_team_invites_before_floor(
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut revoked = 0_usize;
     for invite in invites {
-        if invite.status != "pending" || invite.created_at.as_str() >= floor_at.as_str() {
+        if invite.status != "pending" || invite_time(&invite.created_at)? >= invite_time(&floor_at)?
+        {
             continue;
         }
         if revoke_team_invite(connection, &invite.invite_id, produced_at)? {
@@ -2159,40 +2284,29 @@ pub fn redeem_team_invite(
     secret: &str,
     redeemed_at: &str,
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
-    let invite = connection
-        .get_team_pending_invite(invite_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .ok_or_else(|| OriginStreamError::Encode("unknown invite".to_owned()))?;
-    if invite.status != "pending" {
-        return Err(OriginStreamError::Encode(
-            "invite is not pending".to_owned(),
-        ));
-    }
-    if redeemed_at >= invite.expires_at.as_str() {
-        return Err(OriginStreamError::Encode("invite expired".to_owned()));
-    }
+    with_pending_invite(connection, invite_id, redeemed_at, |invite| {
+        redeem_in_transaction(connection, invite, secret, redeemed_at)
+    })
+}
+
+fn redeem_in_transaction(
+    connection: &DbConnection,
+    invite: crate::db::StoredTeamPendingInvite,
+    secret: &str,
+    redeemed_at: &str,
+) -> Result<TeamJoinGrantedV1, OriginStreamError> {
     let expected = format!("blake3:{}", blake3::hash(secret.as_bytes()).to_hex());
     if expected != invite.secret_hash {
         return Err(OriginStreamError::Encode(
             "invite secret mismatch".to_owned(),
         ));
     }
-    if redeemed_at < invite_auth_floor(connection, &invite.team_id)?.as_str() {
-        return Err(OriginStreamError::Encode(
-            "invite redeem is below the authorization clock floor".to_owned(),
-        ));
-    }
-    let changed = connection
-        .redeem_team_pending_invite(invite_id, redeemed_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    if !changed {
+    if !connection.redeem_team_pending_invite(&invite.invite_id, redeemed_at)? {
         return Err(OriginStreamError::Encode(
             "invite already redeemed".to_owned(),
         ));
     }
-    connection
-        .raise_team_invite_auth_floor(&invite.team_id, redeemed_at, redeemed_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let origin_workspace_id = invite_workspace_id(connection, &invite.team_id)?;
     let display_name = load_local_teams(connection)?
         .into_iter()
         .find(|team| team.team_id == invite.team_id)
@@ -2206,7 +2320,7 @@ pub fn redeem_team_invite(
         hello_port: invite.hello_port,
         genesis_event_hash: invite.genesis_event_hash,
         pair_confirmation: String::new(),
-        origin_workspace_id: self_workspace_id(connection)?.unwrap_or_default(),
+        origin_workspace_id,
     })
 }
 
@@ -2906,7 +3020,9 @@ pub fn enroll_team_pair_peer(
     produced_at: &str,
     origin_workspace_id: &str,
 ) -> Result<String, OriginStreamError> {
-    let peer_id = team_pair_peer_handle(team_id, remote_node_id);
+    // A joiner already holds a grant. Preserve its membership even if
+    // the follow-up enrollment needs repair. An inviter instead commits
+    // both together in accept_team_join before sending the grant.
     persist_team_member(
         connection,
         workspace_id,
@@ -2918,6 +3034,33 @@ pub fn enroll_team_pair_peer(
         produced_at,
         None,
     )?;
+    connection.with_transaction_error(|| {
+        enroll_pair_in_transaction(
+            connection,
+            workspace_id,
+            team_id,
+            remote_node_id,
+            display_name,
+            endpoint,
+            hello_port,
+            produced_at,
+            origin_workspace_id,
+        )
+    })
+}
+
+fn enroll_pair_in_transaction(
+    connection: &DbConnection,
+    workspace_id: &str,
+    team_id: &str,
+    remote_node_id: &str,
+    display_name: &str,
+    endpoint: &str,
+    hello_port: u16,
+    produced_at: &str,
+    origin_workspace_id: &str,
+) -> Result<String, OriginStreamError> {
+    let peer_id = team_pair_peer_handle(team_id, remote_node_id);
     if connection
         .get_mesh_peer(workspace_id, &peer_id)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
@@ -2936,8 +3079,7 @@ pub fn enroll_team_pair_peer(
     // `responder_workspace_id must contain 1..=N bytes` on every session with
     // this peer, forever, while the cause is this enrollment -- written in
     // another module, possibly days earlier, from an invite minted or redeemed
-    // before this node had a self team-member row (mint_team_invite_with_store
-    // and redeem_team_invite both default that id to "").
+    // before this node had a self team-member row.
     //
     // A peer stored with an empty origin workspace id can never hold a session,
     // so declining to store it loses no working capability; it moves the
@@ -2953,10 +3095,10 @@ pub fn enroll_team_pair_peer(
              validation). Re-enroll this peer once local team membership exists."
         )));
     }
-    let locator = if endpoint.contains(':') {
-        endpoint.to_owned()
-    } else {
-        format!("{endpoint}:{hello_port}")
+    let locator = match endpoint.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, hello_port).to_string(),
+        Err(_) if endpoint.contains(':') => endpoint.to_owned(),
+        Err(_) => format!("{endpoint}:{hello_port}"),
     };
     let record = crate::mesh::peer::MeshPeerRecord {
         schema: crate::mesh::peer::MESH_PEER_RECORD_SCHEMA_V1.to_owned(),
@@ -2997,7 +3139,7 @@ pub fn enroll_team_pair_peer(
     let policy_summary_json = serde_json::to_string(&record)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
     connection
-        .upsert_mesh_peer(&UpsertMeshPeerInput {
+        .upsert_mesh_peer_with_grant_invalidation_in_current_transaction(&UpsertMeshPeerInput {
             workspace_id: workspace_id.to_owned(),
             peer_id: peer_id.clone(),
             origin_node_id: remote_node_id.to_owned(),
@@ -3008,6 +3150,14 @@ pub fn enroll_team_pair_peer(
         })
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     Ok(peer_id)
+}
+
+fn advertised_join_port(port: u16) -> u16 {
+    if port >= 1024 {
+        port
+    } else {
+        configured_hello_port()
+    }
 }
 
 /// Enroll the accepted joiner using the join TCP source IP and the joiner's
@@ -3023,11 +3173,6 @@ pub fn enroll_joiner_from_accept(
     joiner_hello_port: u16,
     produced_at: &str,
 ) -> Result<String, OriginStreamError> {
-    let hello_port = if joiner_hello_port >= 1024 {
-        joiner_hello_port
-    } else {
-        configured_hello_port()
-    };
     enroll_team_pair_peer(
         connection,
         workspace_id,
@@ -3035,7 +3180,7 @@ pub fn enroll_joiner_from_accept(
         joiner_node_id,
         joiner_display_name,
         &joiner_addr.ip().to_string(),
-        hello_port,
+        advertised_join_port(joiner_hello_port),
         produced_at,
         joiner_workspace_id,
     )
@@ -4314,22 +4459,20 @@ pub fn inspect_team_health(
         .iter()
         .filter(|invite| invite.status == "pending")
         .count();
-    let now = chrono::Utc::now().to_rfc3339();
-    let expired_pending = invites
-        .iter()
-        .filter(|invite| invite.status == "pending" && invite.expires_at.as_str() < now.as_str())
-        .count();
-    let below_floor = floor
-        .as_ref()
-        .map(|floor_at| {
-            invites
-                .iter()
-                .filter(|invite| {
-                    invite.status == "pending" && invite.created_at.as_str() < floor_at.as_str()
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let now = chrono::Utc::now();
+    let floor_time = floor.as_deref().map(invite_time).transpose()?;
+    let mut expired_pending = 0_usize;
+    let mut below_floor = 0_usize;
+    for invite in invites.iter().filter(|row| row.status == "pending") {
+        if invite_time(&invite.expires_at)? <= now {
+            expired_pending += 1;
+        }
+        if let Some(floor_at) = floor_time
+            && invite_time(&invite.created_at)? < floor_at
+        {
+            below_floor += 1;
+        }
+    }
     checks.push(TeamDoctorCheck {
         name: "invite_auth_floor".to_owned(),
         status: if below_floor == 0 {
@@ -6818,38 +6961,25 @@ pub fn adopt_team_project(
     })
 }
 
-/// Record the joining node on the inviter after a successful redeem.
-pub fn record_inviter_side_join_member(
-    connection: &DbConnection,
-    workspace_id: &str,
-    granted: &TeamJoinGrantedV1,
-    joiner_node_id: &str,
-    display_name: &str,
-    joined_at: &str,
-    joiner_verifying_key: Option<&str>,
-) -> Result<(), OriginStreamError> {
-    persist_team_member(
-        connection,
-        workspace_id,
-        &granted.team_id,
-        joiner_node_id,
-        display_name,
-        false,
-        "invite_ceremony",
-        joined_at,
-        joiner_verifying_key,
-    )?;
-    Ok(())
+fn invite_time(raw: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, OriginStreamError> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map_err(|_| OriginStreamError::Encode("invalid invite timestamp".to_owned()))
 }
 
-fn invite_auth_floor(
+fn check_invite_floor(
     connection: &DbConnection,
     team_id: &str,
-) -> Result<String, OriginStreamError> {
-    Ok(connection
-        .team_invite_auth_floor(team_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .unwrap_or_default())
+    raw: &str,
+) -> Result<(), OriginStreamError> {
+    let now = invite_time(raw)?;
+    if let Some(floor) = connection.team_invite_auth_floor(team_id)?
+        && now < invite_time(&floor)?
+    {
+        return Err(OriginStreamError::Encode(
+            "team_invite_clock_rollback: below the authorization clock floor".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse an invite, prove it over TCP join, and persist the granted team.
@@ -6929,6 +7059,10 @@ pub fn join_team_with_code_on_store(
             timeout,
             report,
         );
+    }
+    // Expiry limits new redemption. It cannot undo a confirmed grant.
+    if invite_time(produced_at)? >= invite_time(&parsed.expires_at)? {
+        return Err(OriginStreamError::Encode("invite expired".to_owned()));
     }
     if parsed.inviter_verifying_key.len() != 64 {
         return Err(OriginStreamError::Encode(
@@ -7711,9 +7845,18 @@ fn random_hex_32() -> Result<String, OriginStreamError> {
 }
 
 fn encode_invite_code(invite: &TeamInviteCodeV1) -> Result<String, OriginStreamError> {
-    let bytes =
-        serde_json::to_vec(invite).map_err(|error| OriginStreamError::Encode(error.to_string()))?;
-    Ok(format!("{TEAM_INVITE_CODE_PREFIX}{}", hex_encode(&bytes)))
+    use sha2::Digest;
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(invite).map_err(|error| OriginStreamError::Encode(error.to_string()))?,
+    );
+    let checksum = hex_encode(&sha2::Sha256::digest(&*bytes));
+    let code = format!("{TEAM_INVITE_CODE_PREFIX}{}.{checksum}", hex_encode(&bytes));
+    if code.len() > MAX_INVITE_CODE_BYTES {
+        return Err(OriginStreamError::Encode(
+            "invite exceeds input limit".to_owned(),
+        ));
+    }
+    Ok(code)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -7991,6 +8134,15 @@ mod tests {
         );
         let parsed = parse_team_invite_code(&minted.invite_code).expect("parse");
         assert_eq!(parsed.invite_id, minted.invite_id);
+        assert_eq!(parsed.invite_id.len(), 32);
+        assert_eq!(parsed.secret.len(), 64);
+        assert_eq!(parsed.expires_at, minted.expires_at);
+        let (body, checksum) = minted.invite_code.split_once('.').unwrap();
+        assert!(parse_team_invite_code(body).is_err());
+        let corrupt = format!("{body}00.{checksum}");
+        let error = parse_team_invite_code(&corrupt).unwrap_err().to_string();
+        assert!(error.contains("checksum") && !error.contains(body));
+        assert!(parse_team_invite_code(&"a".repeat(MAX_INVITE_CODE_BYTES + 1)).is_err());
         assert_eq!(parsed.origin_workspace_id, "wsp_persistfixture000000000001");
         let granted = redeem_team_invite(
             &connection,
@@ -8024,6 +8176,94 @@ mod tests {
     }
 
     #[test]
+    fn invite_floor_survives_offsets_fractional_seconds_expiry_and_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ee.db");
+        let db = DbConnection::open_file(&path).unwrap();
+        db.migrate().unwrap();
+        let start = "2026-08-13T00:00:00Z";
+        let later = "2026-08-13T00:00:00.1+00:00";
+        let expiry = "2026-08-13T00:00:01Z";
+        create_local_team(&db, "wsp_persistfixture000000000001", "Review", start).unwrap();
+        assert!(mint_team_invite(&db, "127.0.0.1", start, start).is_err());
+        let minted = mint_team_invite(&db, "127.0.0.1", start, expiry).unwrap();
+        let id = &minted.invite_id;
+        let parsed = parse_team_invite_code(&minted.invite_code).unwrap();
+        resume_pending_invite(&db, id, later).expect("fraction after whole second");
+        let rollback = "2026-08-13T01:00:00+01:00";
+        assert!(revoke_team_invite(&db, id, rollback).is_err());
+        assert!(redeem_team_invite(&db, id, &parsed.secret, rollback).is_err());
+        assert!(redeem_team_invite(&db, id, &parsed.secret, expiry).is_err());
+        drop(db);
+        let db = DbConnection::open_file(&path).unwrap();
+        let floor = db.team_invite_auth_floor(&minted.team_id).unwrap();
+        assert_eq!(floor.as_deref(), Some(expiry));
+        assert!(resume_pending_invite(&db, id, later).is_err());
+        assert!(redeem_team_invite(&db, id, &parsed.secret, later).is_err());
+        assert!(resume_pending_invite(&db, id, expiry).is_err());
+    }
+
+    #[test]
+    fn invite_failed_enrollment_rolls_back_redemption_and_membership() {
+        let db = open_db();
+        let workspace = "wsp_persistfixture000000000001";
+        let keys = tempfile::tempdir().unwrap();
+        let start = "2020-01-01T00:00:00Z";
+        create_local_team(&db, workspace, "Review", start).unwrap();
+        let minted = mint_team_invite(&db, "127.0.0.1", start, "9999-12-31T23:59:59Z").unwrap();
+        let parsed = parse_team_invite_code(&minted.invite_code).unwrap();
+        let invite = db
+            .get_team_pending_invite(&minted.invite_id)
+            .unwrap()
+            .unwrap();
+        let signer =
+            Ed25519OriginSigner::load_or_create(keys.path(), &invite.origin_node_id, start)
+                .unwrap();
+        let hello = TeamJoinHelloV1 {
+            schema: TEAM_JOIN_HELLO_SCHEMA_V1.to_owned(),
+            invite_id: minted.invite_id.clone(),
+            joiner_node_id: format!("node_{}", random_hex_32().unwrap()),
+            joiner_display_name: "Joiner".to_owned(),
+            joiner_nonce: random_hex_32().unwrap(),
+            joiner_verifying_key: String::new(),
+            joiner_workspace_id: String::new(),
+            joiner_hello_port: 41888,
+        };
+        let challenge = sign_join_challenge(&signer, &invite, &hello).unwrap();
+        let mut proof = TeamJoinProveV1 {
+            schema: TEAM_JOIN_PROVE_SCHEMA_V1.to_owned(),
+            invite_id: hello.invite_id.clone(),
+            secret: parsed.secret,
+            joiner_node_id: hello.joiner_node_id.clone(),
+            joiner_display_name: "Wrong".to_owned(),
+            joiner_nonce: hello.joiner_nonce.clone(),
+            inviter_nonce: challenge.inviter_nonce.clone(),
+        };
+        let accept = |proof: &TeamJoinProveV1| {
+            accept_team_join(
+                &db,
+                workspace,
+                keys.path(),
+                "127.0.0.1:41888".parse().unwrap(),
+                &hello,
+                &challenge,
+                proof,
+            )
+        };
+        let mismatch = accept(&proof).unwrap_err();
+        assert!(mismatch.to_string().contains("challenge"));
+        proof
+            .joiner_display_name
+            .clone_from(&hello.joiner_display_name);
+        let failed = accept(&proof).unwrap_err();
+        assert!(failed.to_string().contains("empty origin_workspace_id"));
+        assert_eq!(db.list_team_members(&minted.team_id).unwrap().len(), 1);
+        let floor = db.team_invite_auth_floor(&minted.team_id).unwrap();
+        assert_eq!(floor.as_deref(), Some(start));
+        resume_pending_invite(&db, &minted.invite_id, start).expect("still pending");
+    }
+
+    #[test]
     fn resume_pending_invite_omits_the_secret() {
         let connection = open_db();
         create_local_team(
@@ -8040,13 +8280,16 @@ mod tests {
             "2026-08-20T00:00:00Z",
         )
         .expect("mint");
-        let resumed = resume_pending_invite(&connection, &minted.invite_id).expect("resume");
+        let resumed = resume_pending_invite(&connection, &minted.invite_id, "2026-08-13T00:15:00Z")
+            .expect("resume");
         assert_eq!(resumed.invite_id, minted.invite_id);
         assert_eq!(resumed.endpoint, minted.endpoint);
         assert_eq!(resumed.hello_port, minted.hello_port);
         assert!(resumed.invite_code.is_empty());
         revoke_team_invite(&connection, &minted.invite_id, "2026-08-13T00:30:00Z").expect("revoke");
-        assert!(resume_pending_invite(&connection, &minted.invite_id).is_err());
+        assert!(
+            resume_pending_invite(&connection, &minted.invite_id, "2026-08-13T00:45:00Z").is_err()
+        );
     }
 
     #[test]
@@ -9957,6 +10200,7 @@ mod tests {
             &listener,
             std::time::Duration::from_secs(5),
             Some(keys.path()),
+            Some(&minted.invite_id),
         )
         .expect("serve");
         if disconnect {

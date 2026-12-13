@@ -367,6 +367,7 @@ mod mesh;
 mod sandbox;
 mod share;
 mod team;
+pub use team::invite_in_arguments;
 
 const MIGRATION_REPAIR_COMMAND: &str = "ee migrate run --workspace . --json";
 
@@ -14192,6 +14193,19 @@ impl CliProcess {
         E: Write,
     {
         let args: Vec<OsString> = args.into_iter().collect();
+        // Reject bearer material before either Clap's diagnostics or the
+        // workload recorder can copy it. This also covers malformed argv.
+        if team::invite_in_arguments(&args) {
+            return write_domain_error(
+                &DomainError::Usage {
+                    message: "Team invite codes cannot be passed on the command line.".to_owned(),
+                    repair: Some("ee team join --invite-stdin --workspace .".to_owned()),
+                },
+                args_request_json_slice(&args),
+                stdout,
+                stderr,
+            );
+        }
         let recorded_args = crate::core::status::flight_recorder_enabled().then(|| args.clone());
         let started = Instant::now();
         let mut counted_stdout = ByteCountingWriter {

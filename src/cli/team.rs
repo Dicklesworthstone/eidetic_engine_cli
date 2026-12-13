@@ -1,6 +1,6 @@
 //! Product-level `ee team` commands over mesh primitives.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -35,7 +35,7 @@ pub enum TeamCommand {
     Create(TeamCreateArgs),
     /// Show locally recorded team genesis events.
     Status(TeamStatusArgs),
-    /// Mint a single-use invite for the local team.
+    /// Mint an invite and serve it in the foreground unless a broker confirms its route.
     Invite(TeamInviteArgs),
     /// Join a team by proving an invite over live TCP.
     Join(TeamJoinArgs),
@@ -204,12 +204,24 @@ pub struct TeamInviteArgs {
     #[arg(long)]
     pub endpoint: Option<String>,
 
-    /// Bind the advertised locator and accept one join before exiting.
-    #[arg(long)]
+    /// Wait for redemption even if the responder broker owns the listener.
+    #[arg(long, conflicts_with = "no_wait")]
     pub wait: bool,
 
+    /// Return immediately only when the broker acknowledges this route.
+    #[arg(long, conflicts_with = "resume")]
+    pub no_wait: bool,
+
+    /// Lifetime such as 30m or 72h. Defaults to 72h.
+    #[arg(long, value_parser = parse_invite_ttl, conflicts_with = "resume")]
+    pub ttl: Option<u32>,
+
+    /// Display label only. The invite remains usable by any admitted holder.
+    #[arg(long = "for", value_name = "LABEL", conflicts_with = "resume")]
+    pub label: Option<String>,
+
     /// Resume waiting on an existing pending invite without re-emitting the secret.
-    #[arg(long, value_name = "INVITE_ID")]
+    #[arg(long, value_name = "INVITE_ID", conflicts_with = "endpoint")]
     pub resume: Option<String>,
 
     /// Database path. Defaults to <workspace>/.ee/ee.db.
@@ -220,13 +232,13 @@ pub struct TeamInviteArgs {
 /// Arguments for `ee team join`.
 #[derive(Clone, Debug, Eq, Parser, PartialEq)]
 pub struct TeamJoinArgs {
-    /// `eeteam1-` invite code.
-    #[arg(long, required_unless_present = "invite_stdin")]
-    pub invite: Option<String>,
-
-    /// Read the invite code from stdin (no-echo TTY, or a pipe for agents).
+    /// Read a single invite line from stdin. Otherwise prompt on a terminal without echo.
     #[arg(long)]
     pub invite_stdin: bool,
+
+    /// Check the invite and local prerequisites without contacting the inviter.
+    #[arg(long)]
+    pub dry_run: bool,
 
     /// Display name the inviter should record for this node.
     #[arg(long, default_value = "joiner")]
@@ -865,102 +877,209 @@ where
     }
 }
 
-fn wait_for_invite_join<W, E>(
-    cli: &Cli,
-    connection: &crate::db::DbConnection,
-    workspace_id: &str,
-    workspace_path: &std::path::Path,
-    mut report: TeamInviteReport,
-    stdout: &mut W,
-    stderr: &mut E,
-) -> ProcessExitCode
-where
-    W: Write,
-    E: Write,
-{
-    let Some(bind) = crate::mesh::bootstrap_envelope::parse_live_peer_endpoint(
-        &report.endpoint,
-        report.hello_port,
-    ) else {
-        return write_domain_error(
-            &DomainError::Storage {
-                message: "Invite wait needs a live TCP endpoint".to_owned(),
-                repair: Some("ee team invite --endpoint <ip-or-ip:port> --wait".to_owned()),
-            },
-            cli.renderer(),
-            stdout,
-            stderr,
-        );
+const DEFAULT_INVITE_TTL_SECS: u32 = 72 * 60 * 60;
+
+fn parse_invite_ttl(raw: &str) -> Result<u32, &'static str> {
+    let (digits, scale) = match raw.as_bytes().last() {
+        Some(b's') => (&raw[..raw.len() - 1], 1),
+        Some(b'm') => (&raw[..raw.len() - 1], 60),
+        Some(b'h') => (&raw[..raw.len() - 1], 3600),
+        Some(b'd') => (&raw[..raw.len() - 1], 86400),
+        _ => return Err("expected a lifetime such as 30m or 72h"),
     };
-    let listener = match std::net::TcpListener::bind(bind) {
-        Ok(listener) => listener,
-        Err(error) => {
-            return write_domain_error(
-                &DomainError::Storage {
-                    message: format!("Failed to bind invite waiter: {error}"),
-                    repair: Some("ee mesh hello-responder run --workspace .".to_owned()),
-                },
-                cli.renderer(),
-                stdout,
-                stderr,
-            );
-        }
-    };
-    match serve_one_bootstrap_join_with_store(
-        connection,
-        workspace_id,
-        &listener,
-        std::time::Duration::from_secs(300),
-        Some(workspace_path),
-    ) {
-        Ok(granted) => report.granted = Some(granted),
-        Err(error) => {
-            return write_domain_error(
-                &DomainError::Storage {
-                    message: format!("Invite wait failed: {error}"),
-                    repair: Some(
-                        "ee team invite --wait --resume <invite-id> --workspace .".to_owned(),
-                    ),
-                },
-                cli.renderer(),
-                stdout,
-                stderr,
-            );
-        }
+    digits
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|seconds| *seconds > 0 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("expected a positive lifetime representable in seconds")
+}
+
+fn invite_route_error() -> DomainError {
+    DomainError::Storage {
+        message: "No responder confirmed this invite's workspace and endpoint.".to_owned(),
+        repair: Some("Check the listener address and retry without --no-wait.".to_owned()),
     }
-    if let Ok(_served) = serve_one_invite_first_sync(
-        connection,
-        workspace_id,
-        &listener,
-        std::time::Duration::from_secs(15),
-    ) {
-        report.first_sync_served = true;
-        if !report
-            .mesh_primitives
-            .iter()
-            .any(|item| *item == "mesh_sync")
+}
+
+struct InviteBroker {
+    request: crate::mesh::responder_broker::ResponderControlRequest,
+    address: std::net::SocketAddr,
+}
+
+impl InviteBroker {
+    fn confirm(&mut self, invite_id: Option<&str>) -> Result<bool, DomainError> {
+        use crate::mesh::responder_broker::{
+            default_responder_control_socket_path, submit_responder_control_request,
+        };
+        self.request.invite_id = invite_id.map(str::to_owned);
+        self.request.nonce = uuid::Uuid::now_v7().as_simple().to_string();
+        let response = submit_responder_control_request(
+            &default_responder_control_socket_path(),
+            &self.request,
+        )
+        .map_err(|_| invite_route_error())?;
+        if !response.ok
+            || response.nonce != self.request.nonce
+            || response.registered_routes == 0
+            || !response.bound_addresses.contains(&self.address.to_string())
         {
-            report.mesh_primitives.push("mesh_sync");
+            return Err(invite_route_error());
+        }
+        match (invite_id, response.code.as_deref()) {
+            (None, Some("invite_route")) | (Some(_), Some("invite_pending")) => Ok(false),
+            (Some(_), Some("invite_redeemed")) => Ok(true),
+            _ => Err(invite_route_error()),
         }
     }
-    let human = match &report.granted {
-        Some(granted) => format!(
-            "Invite redeemed by join\n  invite_id: {}\n  team_id: {}\n  joiner recorded for {}\n  first_sync: {}\n",
-            report.invite_id,
-            granted.team_id,
-            granted.display_name,
-            if report.first_sync_served {
-                "served"
-            } else {
-                "joiner did not fetch — start ee mesh hello-responder run"
-            }
-        ),
-        None => format!(
-            "Resumed invite waiter\n  invite_id: {}\n  endpoint: {}:{}\n",
-            report.invite_id, report.endpoint, report.hello_port
-        ),
+}
+
+enum InviteRoute {
+    Foreground(std::net::TcpListener),
+    Broker(Box<InviteBroker>),
+}
+
+fn prepare_invite(
+    cli: &Cli,
+    args: &TeamInviteArgs,
+    connection: &DbConnection,
+    workspace_id: &str,
+) -> Result<(TeamInviteReport, InviteRoute, std::time::Instant), DomainError> {
+    use crate::mesh::responder_broker::{
+        RESPONDER_CONTROL_SCHEMA_V1, ResponderControlOp, ResponderControlRequest,
     };
-    write_team_report(cli, &report, &human, stdout)
+    let workspace = cli.resolve_workspace();
+    let failure = |error: crate::mesh::origin_stream::OriginStreamError| DomainError::Storage {
+        message: format!("Cannot prepare the team invite. {error}"),
+        repair: Some("ee team status --workspace . --json".to_owned()),
+    };
+    let team = crate::mesh::team::load_local_teams(connection)
+        .map_err(failure)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| DomainError::Storage {
+            message: "Create a team before issuing an invite.".to_owned(),
+            repair: Some("ee team create --name <name> --workspace .".to_owned()),
+        })?;
+    if let Some(label) = &args.label
+        && (label.trim().is_empty() || label.chars().any(char::is_control))
+    {
+        return Err(DomainError::Usage {
+            message: "The display label must be nonempty and contain no control characters."
+                .to_owned(),
+            repair: None,
+        });
+    }
+    let resumed = args
+        .resume
+        .as_deref()
+        .map(|id| resume_pending_invite(connection, id, &chrono::Utc::now().to_rfc3339()))
+        .transpose()
+        .map_err(failure)?;
+    let endpoint = resumed
+        .as_ref()
+        .map(|r| r.endpoint.clone())
+        .or_else(|| args.endpoint.clone())
+        .or_else(|| probe_local_tailscale_for_team().self_tailscale_ip)
+        .ok_or_else(|| DomainError::Usage {
+            message: "An endpoint or a local Tailscale address is required.".to_owned(),
+            repair: Some("ee team invite --endpoint <ip-or-ip:port> --workspace .".to_owned()),
+        })?;
+    let address =
+        crate::mesh::bootstrap_envelope::parse_live_peer_endpoint(&endpoint, team.hello_port)
+            .filter(|addr| addr.port() != 0)
+            .ok_or_else(|| DomainError::Usage {
+                message: "The invite needs a usable TCP address and a nonzero port.".to_owned(),
+                repair: None,
+            })?;
+    if resumed
+        .as_ref()
+        .is_some_and(|r| r.team_id != team.team_id || r.hello_port != team.hello_port)
+    {
+        return Err(invite_route_error());
+    }
+    // Bind before minting. A busy port alone says nothing about who owns it.
+    let listener = if args.no_wait {
+        None
+    } else {
+        match std::net::TcpListener::bind(address) {
+            Ok(listener) => Some(listener),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+            Err(error) => {
+                return Err(DomainError::Storage {
+                    message: format!("Cannot bind the invite listener. {error}"),
+                    repair: Some("Check the local address and port.".to_owned()),
+                });
+            }
+        }
+    };
+    let mut route = if let Some(listener) = listener {
+        InviteRoute::Foreground(listener)
+    } else {
+        let mut broker = InviteBroker {
+            address,
+            request: ResponderControlRequest {
+                schema: RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
+                op: ResponderControlOp::InviteRoute,
+                nonce: String::new(),
+                invite_id: None,
+                workspace_id: workspace_id.to_owned(),
+                team_id: team.team_id,
+                responder_node_id: team.origin_node_id,
+                workspace_path: workspace.canonicalize().map_err(|_| invite_route_error())?,
+                database_path: std::path::Path::new(connection.path())
+                    .canonicalize()
+                    .map_err(|_| invite_route_error())?,
+                peer_handles: Vec::new(),
+                committed_port: team.hello_port,
+            },
+        };
+        broker.confirm(None)?;
+        InviteRoute::Broker(Box::new(broker))
+    };
+    let started = std::time::Instant::now();
+    let now = chrono::Utc::now();
+    let mut report = if let Some(report) = resumed {
+        report
+    } else {
+        let seconds = args.ttl.unwrap_or(DEFAULT_INVITE_TTL_SECS);
+        let expiry = now + chrono::Duration::seconds(i64::from(seconds));
+        mint_team_invite_with_store(
+            connection,
+            &endpoint,
+            &now.to_rfc3339(),
+            &expiry.to_rfc3339(),
+            Some(&workspace),
+        )
+        .map_err(failure)?
+    };
+    let remaining = (chrono::DateTime::parse_from_rfc3339(&report.expires_at)
+        .map_err(|_| invite_route_error())?
+        - now)
+        .to_std()
+        .map_err(|_| invite_route_error())?;
+    let deadline = started
+        .checked_add(remaining)
+        .ok_or_else(invite_route_error)?;
+    let ready = match &mut route {
+        InviteRoute::Broker(broker) => matches!(broker.confirm(Some(&report.invite_id)), Ok(false)),
+        InviteRoute::Foreground(_) => true,
+    };
+    if !ready || std::time::Instant::now() >= deadline {
+        // The broker can disappear between the route preflight and mint.
+        // Revoke only a new, undisclosed invite. Never revoke a resumed one.
+        if args.resume.is_none() {
+            revoke_team_invite(
+                connection,
+                &report.invite_id,
+                &chrono::Utc::now().to_rfc3339(),
+            )
+            .map_err(failure)?;
+        }
+        return Err(invite_route_error());
+    }
+    report.display_label.clone_from(&args.label);
+    Ok((report, route, deadline))
 }
 
 fn handle_team_invite<W, E>(
@@ -977,119 +1096,102 @@ where
         Ok(opened) => opened,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
-    let produced_at = chrono::Utc::now().to_rfc3339();
-    let expires_at = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
-    let workspace_path = cli.resolve_workspace();
-    if let Some(invite_id) = args
-        .resume
-        .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
+    let (mut report, route, deadline) = match prepare_invite(cli, args, &connection, &workspace_id)
     {
-        if !args.wait {
-            return write_domain_error(
-                &DomainError::Usage {
-                    message: "invite --resume requires --wait".to_owned(),
-                    repair: Some(
-                        "ee team invite --wait --resume <invite-id> --workspace .".to_owned(),
-                    ),
-                },
-                cli.renderer(),
-                stdout,
-                stderr,
-            );
+        Ok(prepared) => prepared,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let foreground = matches!(route, InviteRoute::Foreground(_));
+    let wait = foreground || args.wait || args.resume.is_some();
+    let resume = format!(
+        "ee team invite --wait --resume {} --workspace .",
+        report.invite_id
+    );
+    let human = matches!(
+        cli.renderer(),
+        output::Renderer::Human | output::Renderer::Markdown
+    );
+    if args.resume.is_none() {
+        // A fresh invite has exactly one secret-bearing output. Flush it
+        // before accepting the join. A resumed waiter emits only its result.
+        let mut ready = json!(&report);
+        ready["route"] = json!(if foreground { "foreground" } else { "broker" });
+        ready["waiting"] = json!(wait);
+        ready["resumeCommand"] = json!(resume);
+        let label = report.display_label.as_deref().unwrap_or("unbound");
+        let message = format!(
+            "Invite for {} ({label})\n{}\nExpires {}\nCode  {}\nJoin with ee team join --invite-stdin --workspace .\nResume with {resume}\n",
+            report.team_id, report.unbound_warning, report.expires_at, report.invite_code,
+        );
+        let exit = write_team_report(cli, &ready, &message, stdout);
+        zeroize::Zeroize::zeroize(&mut report.invite_code);
+        if exit != ProcessExitCode::Success || stdout.flush().is_err() {
+            return ProcessExitCode::Usage;
         }
-        return match resume_pending_invite(&connection, invite_id) {
-            Ok(report) => wait_for_invite_join(
-                cli,
+        if !wait {
+            return ProcessExitCode::Success;
+        }
+    }
+    let result = match route {
+        InviteRoute::Foreground(listener) => serve_one_bootstrap_join_with_store(
+            &connection,
+            &workspace_id,
+            &listener,
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            Some(&cli.resolve_workspace()),
+            Some(&report.invite_id),
+        )
+        .map(|grant| {
+            report.granted = Some(grant);
+            if serve_one_invite_first_sync(
                 &connection,
                 &workspace_id,
-                &workspace_path,
-                report,
-                stdout,
-                stderr,
-            ),
-            Err(error) => write_domain_error(
-                &DomainError::Storage {
-                    message: format!("Failed to resume invite: {error}"),
-                    repair: Some("ee team status --workspace . --json".to_owned()),
-                },
-                cli.renderer(),
-                stdout,
-                stderr,
-            ),
-        };
-    }
-    let endpoint = match args
-        .endpoint
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(explicit) => explicit.to_owned(),
-        None => match probe_local_tailscale_for_team().self_tailscale_ip {
-            Some(ip) if !ip.is_empty() => ip,
-            _ => {
-                return write_domain_error(
-                    &DomainError::Usage {
-                        message: "invite needs --endpoint or a reachable Tailscale self IP"
-                            .to_owned(),
-                        repair: Some(
-                            "ee team invite --endpoint <tailscale-ip> --workspace .".to_owned(),
-                        ),
-                    },
-                    cli.renderer(),
-                    stdout,
-                    stderr,
-                );
+                &listener,
+                std::time::Duration::from_secs(15),
+            )
+            .is_ok()
+            {
+                report.first_sync_served = true;
+                report.mesh_primitives.push("mesh_sync");
+            }
+        })
+        .map_err(|_| ()),
+        InviteRoute::Broker(mut broker) => loop {
+            if std::time::Instant::now() >= deadline {
+                break Err(());
+            }
+            match broker.confirm(Some(&report.invite_id)) {
+                Ok(true) => break Ok(()),
+                Ok(false) => std::thread::sleep(std::time::Duration::from_millis(250)),
+                Err(_) => break Err(()),
             }
         },
     };
-    match mint_team_invite_with_store(
-        &connection,
-        &endpoint,
-        &produced_at,
-        &expires_at,
-        Some(&workspace_path),
-    ) {
-        Ok(report) => {
-            if args.wait {
-                return wait_for_invite_join(
-                    cli,
-                    &connection,
-                    &workspace_id,
-                    &workspace_path,
-                    report,
-                    stdout,
-                    stderr,
-                );
-            }
-            write_team_report(
-                cli,
-                &report,
-                &format!(
-                    "Invite minted for {}\n  invite_id: {}\n  endpoint: {}:{}\n  expires: {}\n  code: {}\nNext:\n  ee team join --invite <code> --workspace . --json\n  ee team invite --wait --resume {} --workspace .\n",
-                    report.team_id,
-                    report.invite_id,
-                    report.endpoint,
-                    report.hello_port,
-                    report.expires_at,
-                    report.invite_code,
-                    report.invite_id
-                ),
-                stdout,
-            )
+    if result.is_err() {
+        let error = DomainError::Storage {
+            message: "Could not confirm invite redemption. Check the invite status.".to_owned(),
+            repair: Some(format!("If still pending, resume with {resume}")),
+        };
+        if args.resume.is_none() && !human {
+            let _ = writeln!(stderr, "{}", output::error_response_json(&error));
+            return error.exit_code();
         }
-        Err(error) => write_domain_error(
-            &DomainError::Storage {
-                message: format!("Failed to mint team invite: {error}"),
-                repair: Some("ee team create --name \"<team>\" --workspace .".to_owned()),
-            },
-            cli.renderer(),
-            stdout,
-            stderr,
-        ),
+        return write_domain_error(&error, cli.renderer(), stdout, stderr);
     }
+    if args.resume.is_none() && !human {
+        return ProcessExitCode::Success;
+    }
+    let sync = if report.first_sync_served {
+        "served"
+    } else {
+        "not confirmed"
+    };
+    write_team_report(
+        cli,
+        &report,
+        &format!("Invite redeemed. First sync {sync}.\n"),
+        stdout,
+    )
 }
 
 fn handle_team_revoke<W, E>(
@@ -2573,8 +2675,8 @@ where
             stderr,
         );
     }
-    let passphrase = match read_invite_code_from_stdin() {
-        Ok(value) => value,
+    let passphrase = match read_private_line(64 * 1024, "Passphrase") {
+        Ok(value) => zeroize::Zeroizing::new(value.trim().to_owned()),
         Err(error) => {
             return write_domain_error(
                 &DomainError::Usage {
@@ -2645,8 +2747,8 @@ where
             stderr,
         );
     }
-    let passphrase = match read_invite_code_from_stdin() {
-        Ok(value) => value,
+    let passphrase = match read_private_line(64 * 1024, "Passphrase") {
+        Ok(value) => zeroize::Zeroizing::new(value.trim().to_owned()),
         Err(error) => {
             return write_domain_error(
                 &DomainError::Usage {
@@ -3015,6 +3117,104 @@ fn write_incomplete_join(
     ProcessExitCode::UnsatisfiedDegradedMode
 }
 
+/// Check unparsed team arguments before diagnostics or startup logging.
+pub fn invite_in_arguments(args: &[std::ffi::OsString]) -> bool {
+    args.iter().any(|arg| arg == "team")
+        && args.iter().any(|arg| {
+            let bytes = arg.as_encoded_bytes();
+            bytes == b"--invite"
+                || bytes.starts_with(b"--invite=")
+                || bytes
+                    .windows(crate::mesh::team::TEAM_INVITE_CODE_PREFIX.len())
+                    .any(|window| window == crate::mesh::team::TEAM_INVITE_CODE_PREFIX.as_bytes())
+        })
+}
+
+fn preview_team_join<W: Write, E: Write>(
+    cli: &Cli,
+    args: &TeamJoinArgs,
+    invite: &crate::mesh::team::TeamInviteCodeV1,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ProcessExitCode {
+    let check = || -> Result<_, DomainError> {
+        let invalid = || DomainError::Usage {
+            message: "This invite has expired or lacks a usable locator or signing identity."
+                .to_owned(),
+            repair: Some("Ask the inviter for a fresh code.".to_owned()),
+        };
+        let expiry =
+            chrono::DateTime::parse_from_rfc3339(&invite.expires_at).map_err(|_| invalid())?;
+        let endpoint = crate::mesh::bootstrap_envelope::parse_live_peer_endpoint(
+            &invite.endpoint,
+            invite.hello_port,
+        )
+        .ok_or_else(invalid)?;
+        if expiry <= chrono::Utc::now()
+            || endpoint.port() == 0
+            || invite.inviter_verifying_key.is_empty()
+            || invite.origin_workspace_id.is_empty()
+        {
+            return Err(invalid());
+        }
+        let workspace = cli.resolve_workspace();
+        let path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+            &workspace,
+            args.database.as_deref(),
+        )?;
+        let unavailable = || DomainError::Storage {
+            message: "Local workspace or team tables are unavailable for preview.".to_owned(),
+            repair: Some("ee doctor --workspace . --json".to_owned()),
+        };
+        let db = DbConnection::open_file_read_only(&path).map_err(|_| unavailable())?;
+        let workspace_id = crate::mesh::foreground_cli::resolve_store_workspace_id(&db, &workspace)
+            .map_err(|_| unavailable())?;
+        db.get_workspace(&workspace_id)
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        db.get_team_join_attempt(&invite.invite_id)
+            .map_err(|_| unavailable())?;
+        drop(db);
+        let loopback = endpoint.ip().is_loopback();
+        if !loopback {
+            let local = probe_local_tailscale_for_team();
+            if !local.daemon_reachable
+                || !local.authenticated
+                || !local.peers.iter().any(|peer| {
+                    peer.tailscale_ips
+                        .iter()
+                        .any(|ip| ip.parse::<std::net::IpAddr>() == Ok(endpoint.ip()))
+                })
+            {
+                return Err(DomainError::Usage {
+                    message: "Local Tailscale status cannot confirm the advertised peer address.".to_owned(),
+                    repair: Some("Check the local tailnet connection and ask the inviter to confirm the route.".to_owned()),
+                });
+            }
+        }
+        Ok(loopback)
+    };
+    let loopback = match check() {
+        Ok(local) => local,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let note = "The inviter was not contacted. Revocation, prior use, server-side expiry and authorization remain unverified.";
+    write_team_report(
+        cli,
+        &json!({
+            "dryRun": true, "localChecksPassed": true, "checksumValid": true,
+            "route": if loopback { "loopback" } else { "tailnet" },
+            "expiresAt": invite.expires_at, "serverContacted": false,
+            "redeemed": false, "warning": note,
+        }),
+        &format!(
+            "Local invite checks passed. Embedded expiry {}. {note}\n",
+            invite.expires_at
+        ),
+        stdout,
+    )
+}
+
 fn handle_team_join<W, E>(
     cli: &Cli,
     args: &TeamJoinArgs,
@@ -3025,40 +3225,61 @@ where
     W: Write,
     E: Write,
 {
-    let (connection, workspace_id) = match open_team_store(cli, args.database.as_deref()) {
-        Ok(opened) => opened,
-        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    let usage = |message: &str| DomainError::Usage {
+        message: message.to_owned(),
+        repair: Some("ee team join --invite-stdin --workspace .".to_owned()),
     };
-    let produced_at = chrono::Utc::now().to_rfc3339();
-    let invite_code = if args.invite_stdin {
-        match read_invite_code_from_stdin() {
-            Ok(code) => code,
-            Err(error) => {
-                return write_domain_error(
-                    &DomainError::Storage {
-                        message: format!("Failed to read invite from stdin: {error}"),
-                        repair: Some("ee team join --invite-stdin --workspace .".to_owned()),
-                    },
-                    cli.renderer(),
-                    stdout,
-                    stderr,
-                );
-            }
-        }
-    } else {
-        args.invite.clone().unwrap_or_default()
-    };
-    if invite_code.is_empty() {
+    if ["EE_TEAM_INVITE", "EE_TEAM_INVITE_CODE", "EE_INVITE_CODE"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    {
         return write_domain_error(
-            &DomainError::Storage {
-                message: "Join needs --invite or --invite-stdin".to_owned(),
-                repair: Some("ee team join --invite-stdin --workspace .".to_owned()),
-            },
+            &usage("Remove the invite from the environment and supply it on stdin."),
             cli.renderer(),
             stdout,
             stderr,
         );
     }
+    if !args.invite_stdin && !std::io::stdin().is_terminal() {
+        return write_domain_error(
+            &usage("A noninteractive join requires --invite-stdin."),
+            cli.renderer(),
+            stdout,
+            stderr,
+        );
+    }
+    let invite_code = match read_private_line(crate::mesh::team::MAX_INVITE_CODE_BYTES, "Invite") {
+        Ok(code) => zeroize::Zeroizing::new(code),
+        Err(error) => return write_domain_error(&usage(&error), cli.renderer(), stdout, stderr),
+    };
+    let produced_at = chrono::Utc::now().to_rfc3339();
+    let parsed = match crate::mesh::team::parse_team_invite_code(&invite_code) {
+        Ok(invite) => invite,
+        Err(_) => {
+            return write_domain_error(
+                &usage("Malformed invite or invalid checksum. Ask the inviter for a fresh code."),
+                cli.renderer(),
+                stdout,
+                stderr,
+            );
+        }
+    };
+    if args.name.trim().is_empty() {
+        return write_domain_error(
+            &usage("Join needs a display name."),
+            cli.renderer(),
+            stdout,
+            stderr,
+        );
+    }
+    if args.dry_run {
+        return preview_team_join(cli, args, &parsed, stdout, stderr);
+    }
+    drop(parsed);
+    let (connection, workspace_id) = match open_team_store(cli, args.database.as_deref()) {
+        Ok(opened) => opened,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     let workspace_path = cli.resolve_workspace();
     match join_team_with_code_on_store(
         &connection,
@@ -3097,81 +3318,114 @@ where
 }
 
 #[cfg(unix)]
-struct StdinEchoGuard;
+struct StdinEchoGuard(rustix::termios::Termios);
 
 #[cfg(unix)]
 impl Drop for StdinEchoGuard {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("stty").arg("echo").status();
+        // Discard any partial secret on cancellation, and restore even a
+        // terminal whose echo was disabled before this command started.
+        let _ = rustix::termios::tcsetattr(
+            std::io::stdin(),
+            rustix::termios::OptionalActions::Flush,
+            &self.0,
+        );
     }
 }
 
-fn read_invite_code_from_stdin() -> Result<String, String> {
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    #[cfg(unix)]
-    let _guard = if tty {
-        std::process::Command::new("stty")
-            .arg("-echo")
-            .status()
-            .map_err(|error| format!("disable stdin echo: {error}"))?;
-        Some(StdinEchoGuard)
-    } else {
-        None
-    };
-    let mut raw = String::new();
-    std::io::stdin()
-        .read_line(&mut raw)
-        .map_err(|error| error.to_string())?;
-    if tty {
-        let _ = writeln!(std::io::stderr());
+fn read_bounded_line(
+    mut reader: impl BufRead,
+    limit: usize,
+    label: &str,
+) -> Result<String, String> {
+    // Allow CRLF outside the payload budget. Never collect an unbounded
+    // line or wait for EOF after a complete line on a still-open pipe.
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    let too_long = || format!("{label} exceeds the {limit}-byte input limit.");
+    loop {
+        let chunk = reader
+            .fill_buf()
+            .map_err(|_| format!("Could not read {label} from stdin."))?;
+        if chunk.is_empty() {
+            break;
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let count = newline.unwrap_or(chunk.len());
+        if count > limit.saturating_add(1).saturating_sub(bytes.len()) {
+            return Err(too_long());
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+        reader.consume(count + usize::from(newline.is_some()));
+        if newline.is_some() {
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+            break;
+        }
+        if bytes.len() > limit && bytes.last() != Some(&b'\r') {
+            return Err(too_long());
+        }
     }
-    Ok(raw.trim().to_owned())
+    if bytes.len() > limit {
+        return Err(too_long());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| format!("{label} must be UTF-8."))?;
+    if text.trim().is_empty() {
+        return Err(format!("{label} cannot be empty."));
+    }
+    Ok(text.to_owned())
+}
+
+fn read_private_line(limit: usize, label: &str) -> Result<String, String> {
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        return read_bounded_line(stdin.lock(), limit, label);
+    }
+    #[cfg(not(unix))]
+    return Err(format!(
+        "Use a pipe for {label}. Private terminal input is unavailable."
+    ));
+    #[cfg(unix)]
+    {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+        use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
+        let mut signals =
+            signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP])
+                .map_err(|_| "Cannot protect terminal input during interruption.")?;
+        let original = tcgetattr(&stdin).map_err(|_| "Cannot read terminal settings.")?;
+        let mut private = original.clone();
+        private
+            .local_modes
+            .remove(LocalModes::ECHO | LocalModes::ECHONL);
+        private.local_modes.insert(LocalModes::ICANON);
+        tcsetattr(&stdin, OptionalActions::Now, &private)
+            .map_err(|_| "Cannot disable terminal echo.")?;
+        let guard = StdinEchoGuard(original);
+        let _ = writeln!(std::io::stderr(), "{label} (hidden)");
+        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
+        let interval = Timespec {
+            tv_sec: 0,
+            tv_nsec: 100_000_000,
+        };
+        loop {
+            if signals.pending().next().is_some() {
+                return Err(format!("{label} input interrupted."));
+            }
+            match poll(&mut fds, Some(&interval)) {
+                Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+                Ok(_) => break,
+                Err(_) => return Err("Could not read the terminal.".to_owned()),
+            }
+        }
+        let result = read_bounded_line(stdin.lock(), limit, label);
+        drop(guard);
+        result
+    }
 }
 
 fn read_bounded_id_token_from_stdin() -> Result<String, String> {
-    const MAX_ID_TOKEN_INPUT_BYTES: usize = 64 * 1024;
-
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    #[cfg(unix)]
-    let _guard = if tty {
-        std::process::Command::new("stty")
-            .arg("-echo")
-            .status()
-            .map_err(|error| format!("disable stdin echo: {error}"))?;
-        Some(StdinEchoGuard)
-    } else {
-        None
-    };
-    let stdin = std::io::stdin();
-    let mut reader = stdin.lock();
-    let mut bytes = Vec::with_capacity(4096);
-    loop {
-        let available = reader.fill_buf().map_err(|error| error.to_string())?;
-        if available.is_empty() {
-            break;
-        }
-        let consumed = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(available.len(), |index| index.saturating_add(1));
-        if bytes.len().saturating_add(consumed) > MAX_ID_TOKEN_INPUT_BYTES {
-            return Err(format!(
-                "id token exceeds the {MAX_ID_TOKEN_INPUT_BYTES}-byte input limit"
-            ));
-        }
-        bytes.extend_from_slice(&available[..consumed]);
-        let found_newline = available.get(consumed.saturating_sub(1)) == Some(&b'\n');
-        reader.consume(consumed);
-        if found_newline {
-            break;
-        }
-    }
-    if tty {
-        let _ = writeln!(std::io::stderr());
-    }
-    String::from_utf8(bytes)
-        .map(|raw| raw.trim().to_owned())
-        .map_err(|_| "id token input must be UTF-8".to_owned())
+    read_private_line(64 * 1024, "ID token").map(|value| value.trim().to_owned())
 }
 
 fn parse_stdin_sentinel(value: &str) -> Result<String, String> {
@@ -3511,6 +3765,80 @@ mod tests {
         let connection = DbConnection::open_memory().expect("open");
         connection.migrate().expect("migrate");
         connection
+    }
+
+    #[test]
+    fn private_input_is_one_bounded_line_even_when_split_across_buffers() {
+        let mut input = std::io::BufReader::with_capacity(1, &b"1234\r\nnext"[..]);
+        assert_eq!(read_bounded_line(&mut input, 4, "test").unwrap(), "1234");
+        assert_eq!(read_bounded_line(input, 4, "test").unwrap(), "next");
+        for bad in ["", "\n", " \r\n", "12345", "12345\n", "1234\r"] {
+            assert!(read_bounded_line(bad.as_bytes(), 4, "test").is_err());
+        }
+        assert!(read_bounded_line(&b"\xff\n"[..], 4, "test").is_err());
+        let limit = crate::mesh::team::MAX_INVITE_CODE_BYTES;
+        let exact = "x".repeat(limit);
+        assert_eq!(
+            read_bounded_line(exact.as_bytes(), limit, "test").unwrap(),
+            exact
+        );
+        let too_long = format!("{exact}x");
+        assert!(read_bounded_line(too_long.as_bytes(), limit, "test").is_err());
+    }
+
+    #[test]
+    fn invite_ttl_is_positive_bounded_and_incompatible_with_resume() {
+        assert_eq!(parse_invite_ttl("72h"), Ok(DEFAULT_INVITE_TTL_SECS));
+        assert_eq!(parse_invite_ttl("3d"), Ok(259200));
+        assert_eq!(parse_invite_ttl("30m"), Ok(1800));
+        assert_eq!(parse_invite_ttl("1s"), Ok(1));
+        assert_eq!(parse_invite_ttl("4294967295s"), Ok(u32::MAX));
+        let invalid = [
+            "",
+            "1",
+            "s",
+            "+1s",
+            "-2h",
+            "0d",
+            "1.5m",
+            "4294967296s",
+            "50000d",
+        ];
+        for bad in invalid {
+            assert!(parse_invite_ttl(bad).is_err());
+        }
+        for extra in [
+            "--ttl=1s",
+            "--endpoint=127.0.0.1",
+            "--no-wait",
+            "--for=label",
+        ] {
+            assert!(TeamInviteArgs::try_parse_from(["invite", "--resume", "id", extra]).is_err());
+        }
+        assert!(TeamInviteArgs::try_parse_from(["invite", "--wait", "--no-wait"]).is_err());
+    }
+
+    #[test]
+    fn invite_argv_diagnostics_never_render_the_supplied_material() {
+        for attempt in [
+            vec!["--invite", "private-sentinel"],
+            vec!["--invite=private-sentinel"],
+            vec!["--name=eeteam1-private-sentinel"],
+            vec!["--bad-flag", "eeteam1-private-sentinel"],
+        ] {
+            let args = ["ee", "team", "join", "--json"]
+                .into_iter()
+                .chain(attempt)
+                .map(std::ffi::OsString::from);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = crate::cli::run(args, &mut out, &mut err);
+            assert_eq!(code, ProcessExitCode::Usage);
+            assert!(err.is_empty());
+            let message = String::from_utf8(out).unwrap();
+            assert!(message.contains("--invite-stdin"));
+            assert!(!message.contains("private-sentinel"));
+        }
     }
 
     #[test]

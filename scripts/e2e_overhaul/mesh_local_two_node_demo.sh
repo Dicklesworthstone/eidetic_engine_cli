@@ -24,6 +24,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -113,6 +114,19 @@ def rows(home, sql):
     db, = home.rglob("ee.db")
     with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
         return conn.execute(sql).fetchall()
+
+
+def preview_state():
+    return [rows(home, "SELECT * FROM " + table + " ORDER BY 1")
+            for home in (owner, member)
+            for table in ("team_pending_invites", "team_invite_auth_floor", "team_join_attempts",
+                          "team_members", "mesh_origin_events", "mesh_peers")]
+
+
+def stop_process(proc):
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 def snapshot(result, phase):
@@ -212,13 +226,45 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
         with socket.socket() as target:
             target.bind(("127.0.0.1", 0))
             endpoint = target.getsockname()
-        minted = invoke(owner, "team", "invite", "--endpoint", f"127.0.0.1:{endpoint[1]}", result=result)
+        issuer = subprocess.Popen(**command(owner, "team", "invite", "--endpoint",
+                                            f"127.0.0.1:{endpoint[1]}", "--for", "Verifier"),
+                                  stdin=subprocess.DEVNULL)
+        stack.callback(stop_process, issuer)
+        require(select.select([issuer.stdout], [], [], timeout(60))[0], "invite not flushed")
+        line = issuer.stdout.readline(16384)
+        ready = json.loads(line)
+        require(ready["schema"] == "ee.response.v2" and ready["success"] is True, "no ready response")
+        minted = ready["data"]
+        require(issuer.poll() is None and minted["waiting"] is True and minted["route"] == "foreground"
+                and minted["displayLabel"] == "Verifier" and "holder" in minted["unboundWarning"]
+                and minted["inviteId"] in minted["resumeCommand"], "missing safe waiting route")
         original = minted["inviteCode"]
-        invite = json.loads(bytes.fromhex(original.removeprefix("eeteam1-")))
+        require(line.count(original.encode()) == 1, "repeated disclosure")
+        payload, checksum = original.removeprefix("eeteam1-").rsplit(".", 1)
+        raw = bytes.fromhex(payload)
+        require(hashlib.sha256(raw).hexdigest() == checksum, "invalid invite checksum")
+        invite = json.loads(raw)
+        private.extend([original.encode(), invite["secret"].encode()])
+        issuer.send_signal(signal.SIGINT)
+        tail, err = issuer.communicate(timeout=timeout(10))
+        scrub(tail, err)
+        require(issuer.returncode == -signal.SIGINT and not tail, "waiter not interrupted")
+        created, expires, status = rows(owner, "SELECT created_at, expires_at, status FROM team_pending_invites")[0]
+        require(status == "pending" and expires == invite["expiresAt"] and
+                datetime.datetime.fromisoformat(expires) - datetime.datetime.fromisoformat(created)
+                == datetime.timedelta(hours=72), "incorrect default lifetime")
         invite["endpoint"] = f"127.0.0.1:{gate.getsockname()[1]}"
-        token = b"eeteam1-" + json.dumps(invite, separators=(",", ":")).encode().hex().encode()
-        private.extend([original.encode(), token, invite["secret"].encode()])
+        raw = json.dumps(invite, separators=(",", ":")).encode()
+        token = b"eeteam1-" + raw.hex().encode() + b"." + hashlib.sha256(raw).hexdigest().encode()
+        private.append(token)
         info["inputSha256"] = hashlib.sha256(token + b"\n").hexdigest()
+        untouched = preview_state()
+        preview = invoke(member, "team", "join", "--dry-run", "--invite-stdin", stdin=token + b"\n", result=result)
+        require(preview["dryRun"] and preview["checksumValid"] and preview["localChecksPassed"]
+                and preview["serverContacted"] is False and preview["redeemed"] is False
+                and "unverified" in preview["warning"], "preview overclaimed")
+        require(not select.select([gate], [], [], 0)[0] and preview_state() == untouched,
+                "preview contacted the server or changed team state")
         result["stores"] = 2
         faults = []
         worker = threading.Thread(target=relay, args=(gate, endpoint, faults), daemon=True)
@@ -235,12 +281,7 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
         responder = subprocess.Popen(**command(owner, "team", "invite", "--wait", "--resume", minted["inviteId"]),
                                      stdin=subprocess.DEVNULL)
 
-        def stop_responder():
-            if responder.poll() is None:
-                responder.kill()
-                responder.wait(timeout=5)
-
-        stack.callback(stop_responder)
+        stack.callback(stop_process, responder)
         error = join(result)
         require(error.get("code") == "team_join_incomplete", "expected incomplete join")
         detail = error["details"]
@@ -267,7 +308,8 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
         gate.close()
         out, err = responder.communicate(timeout=timeout(20))
         scrub(out, err)
-        require(responder.returncode == 0 and json.loads(out)["data"]["firstSyncServed"] is True,
+        require(responder.returncode == 0 and json.loads(out)["data"]["firstSyncServed"] is True
+                and json.loads(out)["data"]["inviteCode"] == "",
                 "responder did not serve first sync")
         completed = snapshot(result, "first_sync_complete")
         require(completed[:2] == granted[:2], "changed ceremony")

@@ -147,7 +147,7 @@ fn inferred_command_name(args: &[OsString]) -> String {
 }
 
 fn write_start_log<W: Write>(args: &[OsString], stderr: &mut W) {
-    if !json_log_enabled() {
+    if !json_log_enabled() || ee::cli::invite_in_arguments(args) {
         return;
     }
     let envelope = LogEnvelope::new(now_rfc3339_nanos(), LogLevel::Info, "ee.cli")

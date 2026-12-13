@@ -1297,6 +1297,7 @@ pub(crate) const DRY_RUN_CAPABLE: &[&str] = &[
     "task-frame create",
     "task-frame subgoal add",
     "task-frame update",
+    "team join",
     "tripwire check",
     "verification provenance",
     "verify provenance",
@@ -2296,7 +2297,7 @@ impl EffectManifest {
             //
             //   team fetch body          peer body fetch on a cache miss
             //                            (foreground_cli::fetch_pending_team_bodies_from_paths)
-            //   team invite --wait       binds a TcpListener and serves one
+            //   team invite              binds a TcpListener and serves one
             //                            bootstrap join plus first sync
             //   team join                TcpStream::connect_timeout to the inviter
             //   team members revalidate  tailscale socket + CLI probe
@@ -2340,10 +2341,10 @@ impl EffectManifest {
                 ],
                 vec![
                     "<workspace>/.ee/keys/mesh/",
-                    "bootstrap join TCP listener (--wait)",
+                    "bootstrap join TCP listener or responder control socket",
                 ],
                 "team id plus invite endpoint plus invite expiry",
-                "Mint a team invite, and with --wait serve one bootstrap join and first sync over a bound TCP listener",
+                "Mint a team invite and serve it unless a running broker confirms its route",
             ),
             CommandEffect::external_io_write(
                 "team join",
