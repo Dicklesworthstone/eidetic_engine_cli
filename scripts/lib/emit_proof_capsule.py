@@ -1967,18 +1967,93 @@ def verify_hook_and_recovery(observations: dict[str, Any], imported: dict[str, A
                 raise ValueError(f"missing or different recovered evidence for {job}")
 
 
-def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str]) -> None:
+def _recovery_reductions(recovery: dict[str, Any], mode: str) -> dict[str, int]:
+    """Recompute transitions from both inventories. Redaction can only move spans to denied."""
+    inventory = recovery[mode]["inventory"]
+    revisions = recovery[mode]["export"]["changed_revisions"]
+    if not _is_strict_int(revisions):
+        raise ValueError("invalid recovery revision count")
+    changes = {}
+    for surface in ("Search", "Pack"):
+        before, after = inventory["source" + surface], inventory["exported" + surface]
+        for counts in (before, after):
+            if (set(counts) != {"admitted", "quarantined", "denied"}
+                    or any(not _is_strict_int(n) or n < 0 for n in counts.values())
+                    or sum(counts.values()) != recovery["source_spans_checked"]):
+                raise ValueError("inconsistent recovery admission population")
+        if before != recovery["none"]["inventory"]["source" + surface]:
+            raise ValueError("recovery modes disagree about source admission")
+        for decision in ("admitted", "quarantined"):
+            delta = before[decision] - after[decision]
+            if delta < 0:
+                raise ValueError("backup promoted evidence")
+            if delta:
+                changes[f"{surface.lower()}.{decision}.denied"] = delta
+        if not after["denied"] - before["denied"] <= revisions <= after["denied"]:
+            raise ValueError("recovery revisions disagree with denied evidence")
+    return changes
+
+
+def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> None:
+    """Require one successful observation per store and operation, including both pack attempts."""
+    expected = {}
+    for mode in ("none", "minimal"):
+        arm = recovery[mode]
+        export = arm["export"]
+        reductions = _recovery_reductions(recovery, mode)
+        reduced = bool(reductions)
+        if (any(not _is_strict_int(export.get(k)) or export[k] != 0
+                for k in ("added", "missing", "unexpected_revisions", "unexplained_transitions"))
+                or _judgment_digest(export["transitions"]) != _judgment_digest(reductions)
+                or (mode == "none" and (reduced or export["changed_revisions"]))
+                or arm["verify_issues"] != (["backup_evidence_admission_reduced"] if reduced else [])):
+            raise ValueError("inconsistent recovery export or admission reduction")
+        restored = arm["restore"]
+        if (_judgment_digest(restored) != _judgment_digest(dict(
+                missing=0, added=0, changed_revisions=0, transitions={},
+                unexpected_revisions=0, unexplained_transitions=0))):
+            raise ValueError("restored inventory differs from its export")
+        expected[f"{mode}.create"] = expected[f"{mode}.inventory"] = "completed"
+        expected[f"{mode}.verify"] = "degraded" if reduced else "verified"
+        expected[f"{mode}.restore"] = "degraded" if reduced else "completed"
+    for store in ("source", "none", "minimal"):
+        for surface in ("pack", "search"):
+            count = recovery["checked_evidence"][store][surface]
+            if not _is_strict_int(count) or count <= 0:
+                raise ValueError("missing positive recovery evidence control")
+        expected[f"{store}.rebuild"] = "success"
+        for query in query_ids:
+            expected[f"{store}.search.{query}"] = "success"
+            for attempt in (1, 2):
+                # Successful pack responses have no data.status.
+                expected[f"{store}.pack.{query}.{attempt}"] = None
+    commands = recovery.get("commands")
+    if not isinstance(commands, list) or len(commands) != len(expected):
+        raise ValueError("incomplete recovery command coverage")
+    for command in commands:
+        phase, seconds = command["phase"], command["seconds"]
+        if (phase not in expected or command["status"] != expected.pop(phase)
+                or not _is_strict_int(command["exit"]) or command["exit"] != 0 or "error_code" in command
+                or type(seconds) not in (float, int) or not 0 <= seconds < math.inf):
+            raise ValueError("inconsistent recovery command outcome")
+
+
+def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], spans: int) -> None:
     """A diagnostic comparison can contradict, but never replace, authenticated recovery."""
     if not isinstance(recovery, dict) or any(
         not _is_strict_int(recovery.get(key)) or recovery[key] != 0
         for key in ("divergent", "search_divergent")
     ):
         raise ValueError("recovery comparison is incomplete or diverged")
+    if not _is_strict_int(recovery.get("source_spans_checked")) or recovery["source_spans_checked"] != spans:
+        raise ValueError("recovery did not check the complete inspected source")
+    verify_recovery_commands(recovery, query_ids)
     required = {(query, mode) for query in query_ids for mode in ("none", "minimal")}
     rows = recovery.get("comparisons")
     if not isinstance(rows, list) or len(rows) != len(required):
         raise ValueError("recovery lacks both comparisons for every query")
     components = {"ranked", "citations", "versions", "scores", "omissions", "candidates"}
+    sources = {}
     for row in rows:
         key = row.get("query_id"), row.get("mode")
         if key not in required:
@@ -1986,7 +2061,16 @@ def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str]) 
         required.remove(key)
         source = row["source_digests"]
         search = row["search"]
+        # Both restores use the same source query. Matching each restore to
+        # a different baseline cannot establish repeatability.
+        baseline = (source, row["source_count"], search["source_digest"], search["source_count"])
+        if sources.setdefault(key[0], baseline) != baseline:
+            raise ValueError("recovery modes disagree about the source query")
         if (row.get("different") != [] or row.get("first_observed_difference") is not None
+                or row.get("version_multiset_changed") is not False
+                or _judgment_digest(search.get("changed_scores")) != _judgment_digest(
+                    dict(lexicalScore=0, fastScore=0, relevanceScore=0, score=0))
+                or not _is_strict_int(search.get("shared")) or search["shared"] != search["source_count"]
                 or not isinstance(source, dict) or set(source) != components
                 or row["restored_digests"] != source
                 or search["source_digest"] != search["restored_digest"]
@@ -2255,7 +2339,7 @@ def verify_corpus_receipt(
     observations = {row["check"]: row["observed"] for row in checks}
     verify_hook_and_recovery(observations, import_summary)
     if "recovery" in report:
-        verify_recovery_comparisons(report["recovery"], query_ids)
+        verify_recovery_comparisons(report["recovery"], query_ids, spans)
     if "real_corpus_retention" in observations:
         verify_retention_samples(report["metrics"].get("retention"), observations["real_corpus_retention"])
     # Check the numeric observation as well as the producer's decision.
@@ -2947,12 +3031,40 @@ def self_test() -> int:
         )}
         counts = dict(source_count=1, restored_count=1, missing=0, added=0, first_rank_delta=None)
         search_digest = _sha256_bytes(b"search")
+        unchanged = dict(missing=0, added=0, changed_revisions=0, transitions={},
+                         unexpected_revisions=0, unexplained_transitions=0)
+        phases = {
+            "none.create": "completed", "none.verify": "verified", "none.restore": "completed",
+            "none.inventory": "completed", "minimal.create": "completed", "minimal.verify": "degraded",
+            "minimal.restore": "degraded", "minimal.inventory": "completed",
+        }
+        stores = ("source", "none", "minimal")
+        original_counts = dict(admitted=3, quarantined=1, denied=0)
+        reduced_counts = dict(admitted=3, quarantined=0, denied=1)
+        inventory = dict(sourceSearch=original_counts, sourcePack=original_counts,
+                         exportedSearch=original_counts, exportedPack=original_counts)
+        for store in stores:
+            phases[f"{store}.rebuild"] = "success"
+            for query in ("one", "two"):
+                phases[f"{store}.pack.{query}.1"] = phases[f"{store}.pack.{query}.2"] = None
+                phases[f"{store}.search.{query}"] = "success"
         measured["recovery"] = {
-            "divergent": 0, "search_divergent": 0,
+            "divergent": 0, "search_divergent": 0, "source_spans_checked": 4,
+            "checked_evidence": {store: dict(pack=2, search=2) for store in stores},
+            "commands": [dict(phase=phase, status=status, exit=0, seconds=0.1)
+                         for phase, status in phases.items()],
+            "none": dict(export=unchanged, restore=unchanged, verify_issues=[], inventory=inventory),
+            "minimal": dict(
+                inventory=dict(inventory, exportedSearch=reduced_counts, exportedPack=reduced_counts),
+                export=dict(unchanged, changed_revisions=1, transitions={
+                    "pack.quarantined.denied": 1, "search.quarantined.denied": 1,
+                }), restore=unchanged, verify_issues=["backup_evidence_admission_reduced"],
+            ),
             "comparisons": [
                 dict(counts, query_id=q, mode=mode, different=[], source_digests=digests,
-                     restored_digests=dict(digests), search=dict(counts, source_digest=search_digest,
-                                                                 restored_digest=search_digest))
+                     restored_digests=dict(digests), version_multiset_changed=False,
+                     search=dict(counts, source_digest=search_digest, restored_digest=search_digest, shared=1,
+                                 changed_scores=dict(lexicalScore=0, fastScore=0, relevanceScore=0, score=0)))
                 for q in ("one", "two") for mode in ("none", "minimal")
             ],
         }
@@ -2966,6 +3078,10 @@ def self_test() -> int:
             measured["enforced_checks"]["enforced_count"] += 1
         verify_corpus_receipt(measured, populated, auxiliary, cand_repo)
         check("reconciled per-query timing at the exact budget passes", True)
+        split = copy.deepcopy(measured)
+        other = split["recovery"]["comparisons"][1]
+        other["source_digests"] = other["restored_digests"] = dict(digests, ranked="e" * 64)
+        corpus_refused("both recovery modes must use one source ranking", split)
         for label, path, value in (
             ("recovery drift", ("recovery", "divergent"), 1),
             ("search drift", ("recovery", "search_divergent"), 1),
@@ -2974,6 +3090,26 @@ def self_test() -> int:
             ("hidden pack drift", ("recovery", "comparisons", 0, "restored_digests", "ranked"), "f" * 64),
             ("hidden search drift", ("recovery", "comparisons", 1, "search", "restored_digest"), "e" * 64),
             ("hidden missing row", ("recovery", "comparisons", 0, "missing"), 1),
+            ("unchecked source span", ("recovery", "source_spans_checked"), 3),
+            ("missing positive control", ("recovery", "checked_evidence", "none", "pack"), 0),
+            ("changed restore", ("recovery", "minimal", "restore", "changed_revisions"), 1),
+            ("unexplained denial", ("recovery", "minimal", "export", "unexplained_transitions"), 1),
+            ("wrong denial counts", ("recovery", "minimal", "export", "transitions"), {}),
+            ("fabricated revision count", ("recovery", "minimal", "export", "changed_revisions"), 0),
+            ("extra revisions", ("recovery", "minimal", "export", "changed_revisions"), 2),
+            ("boolean revisions", ("recovery", "minimal", "export", "changed_revisions"), True),
+            ("swapped source population", ("recovery", "minimal", "inventory", "sourceSearch"), reduced_counts),
+            ("promoted evidence", ("recovery", "minimal", "inventory", "exportedPack"),
+             dict(admitted=4, quarantined=0, denied=0)),
+            ("unreported reduction", ("recovery", "minimal", "verify_issues"), []),
+            ("hidden degraded verify", ("recovery", "commands", 5, "status"), "verified"),
+            ("missing repeat", ("recovery", "commands"), measured["recovery"]["commands"][:-1]),
+            ("duplicate command", ("recovery", "commands", 2, "phase"), "none.create"),
+            ("failed command", ("recovery", "commands", 1, "exit"), 3),
+            ("boolean exit", ("recovery", "commands", 1, "exit"), False),
+            ("invalid duration", ("recovery", "commands", 0, "seconds"), float("nan")),
+            ("inconsistent versions", ("recovery", "comparisons", 0, "version_multiset_changed"), True),
+            ("hidden score delta", ("recovery", "comparisons", 0, "search", "changed_scores", "score"), 1),
             ("error code without prose", ("harness_error_code",), "recovery_selection_drift"),
             ("missing timing", ("per_query", 0, "pack_seconds"), None),
             ("rounded latency just over budget", ("per_query", 1, "pack_seconds"), 2.00001),
