@@ -6680,20 +6680,11 @@ max_bytes = 1048576
         assert_eq!(reconcile().applied_removals, 0);
         assert_eq!(cache(), repaired);
         assert!(!team::TeamBodyVisibility::default().allows(&receiver, &current));
-        team::reconcile_team_body_cache(&receiver, ws, Some(root), "2026-08-14T00:00:00Z").unwrap();
-        assert!(
-            receiver
-                .get_memory(&id)
-                .unwrap()
-                .unwrap()
-                .content
-                .starts_with("[ee.team.history]")
-        );
         let remaining = team::fetch_local_team_body(&receiver, ws, root, &key).unwrap();
         assert_eq!(remaining.cache_status, "invalidated_pending_purge");
         assert!(remaining.body_hex.is_none() && remaining.nonce_hex.is_none());
 
-        // Model a missing cache row without removing the retained object.
+        // Lose the cache row before either the text or the object is retired.
         // A concurrent fetch must never see a fresh metadata_only placeholder.
         assert_eq!(
             receiver
@@ -6721,6 +6712,20 @@ max_bytes = 1048576
         let late = team::apply_fetched_team_body(&receiver, ws, root, &bytes).unwrap();
         assert!(late.body_hex.is_none() && late.nonce_hex.is_none());
         assert_eq!(reconcile().applied_removals, 0);
+        let recovered = cache();
+        assert!(recovered.local_body_hash.is_none());
+        assert_eq!(receiver.get_memory(&id).unwrap().unwrap().content, "peer");
+        let repair = || {
+            team::reconcile_team_body_cache(&receiver, ws, Some(root), "2026-08-14T00:00:00Z")
+                .unwrap()
+        };
+        repair();
+        let retired = receiver.get_memory(&id).unwrap().unwrap();
+        assert!(retired.content.starts_with("[ee.team.history]"));
+        assert_eq!(repair(), 0);
+        assert_eq!(receiver.get_memory(&id).unwrap().unwrap(), retired);
+        assert_eq!(cache(), recovered);
+        check_why(false);
 
         // An earlier bad receipt must neither make its missing body
         // fetchable nor prevent a later valid withdrawal from taking effect.
@@ -6743,6 +6748,11 @@ max_bytes = 1048576
         team::apply_fetched_team_body(&receiver, ws, root, &other_bytes).unwrap();
         let live = other_body();
         assert_eq!(live.cache_status, "available");
+        let reference: serde_json::Value =
+            serde_json::from_str(live.body_ref_json.as_deref().unwrap()).unwrap();
+        let other_id = reference["localMemoryId"].as_str().unwrap();
+        let other_text = || receiver.get_memory(other_id).unwrap().unwrap().content;
+        assert_eq!(other_text(), "peer");
         assert_eq!(
             receive(send(other, MemoryEventOperation::ShareWithdraw)).events_accepted,
             1
@@ -6775,6 +6785,12 @@ max_bytes = 1048576
                 team::reconcile_inbound_team_memories(&receiver, ws),
                 Err(crate::mesh::origin_stream::OriginStreamError::PayloadInvalid(_))
             ));
+            assert_eq!(other_body().cache_status, "invalidated_pending_purge");
+            assert!(matches!(
+                team::execute_team_steward_once(&receiver, Some(root)),
+                Err(crate::mesh::origin_stream::OriginStreamError::PayloadInvalid(_))
+            ));
+            assert!(other_text().starts_with("[ee.team.history]"));
             assert_eq!(other_body().cache_status, "invalidated_pending_purge");
             assert!(
                 receiver
