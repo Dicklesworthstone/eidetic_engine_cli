@@ -516,7 +516,6 @@
 # gate fails on, and which is the dead-rule state bd-epvc1 names.
 3	NSF-MESH-TEAM-IDENTITY-USER-ID-ROUNDTRIP
 2	NSF-MESH-TEAM-ACTIVITY-UNATTRIBUTED
-1	NSF-MESH-TEAM-INVITE-AUTH-FLOOR-ABSENT
 2	NSF-CORE-RESUME-SESSION-BOUNDS
 0	NSF-CORE-RESUME-STALENESS-UNTAGGED
 
@@ -541,7 +540,6 @@
 1	NSF-MESH-RESPONDER-BODY-FETCH-KEY
 1	NSF-MESH-FOREGROUND-COMMAND-MODE-DEFAULT
 1	NSF-CLI-TEAM-ACTIVITY-SINCE-SUFFIX
-1	NSF-CLI-TEAM-JOIN-MISSING-INVITE
 1	NSF-CORE-ASK-MISS-EMPTY-RESULTS
 1	NSF-CORE-ASK-ASSIST-EMPTY-EVIDENCE
 1	NSF-CORE-WRITE-OWNER-UNRECORDED-COUNTERS
@@ -810,8 +808,6 @@
 #               `if config.root.as_os_str().is_empty() { default_root() }`.
 # Worth stating because both looked like the bd-xwzeh shape from the call site
 # alone; only the consumer showed the sentinel.
-1	NSF-MESH-TEAM-INVITE-ORIGIN-WORKSPACE
-1	NSF-MESH-TEAM-REDEEM-ORIGIN-WORKSPACE
 1	NSF-STEWARD-PACK-L2-ROOT-SENTINEL
 #
 # bd-amhns, 2026-10-11 -- the judged remainder of the unclassified population.
