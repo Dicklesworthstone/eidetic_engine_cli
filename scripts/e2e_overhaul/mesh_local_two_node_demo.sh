@@ -367,10 +367,20 @@ def removal_scenarios():
                 and "--preview" in error["details"]["previewCommand"], "wrong stale refusal")
         return result["exit"]
 
-    with step("review", dict(exit=0, nodes=1, audience=1, unchanged=True)) as result:
+    with step("review", dict(exit=0, nodes=1, audience=1, genesisGeneration=1, unchanged=True)) as result:
         before = preview_state()
         old = review()
         require(review() == old and old["acknowledgementAudience"] == [actor[0]], "unstable review")
+        # A joining member's local genesis is a different event. It must
+        # still review the same root and the actual admitted signing key.
+        peer, = rows(member, "SELECT member_id FROM team_members WHERE is_self=0")
+        reverse = invoke(member, *args[:-1], peer[0], "--preview")
+        genesis = old["genesisEventHash"]
+        require(reverse["genesisEventHash"] == genesis, "joiner reviewed a different root")
+        cutoff, = [c for c in reverse["originCutoffs"] if c["peerId"] is not None
+                   and c["originNodeId"] == reverse["originNodeId"] and c["seq"] == 0
+                   and c["eventHash"] == genesis]
+        result["genesisGeneration"] = cutoff["signingKeyGeneration"]
         info["inputSha256"] = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
         result.update(exit=0, nodes=len(old["targetNodeIds"]), audience=len(old["remainingMembers"]),
                       unchanged=before == preview_state())
