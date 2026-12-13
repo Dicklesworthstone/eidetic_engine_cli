@@ -6777,10 +6777,12 @@ fn verified_peer_event(
     event: &InboundOriginEvent,
 ) -> Result<bool, OriginStreamError> {
     let own_origin = resolve_own_origin_node_id(connection)?.unwrap_or_default();
-    if !connection
-        .get_team_member_node(&event.origin_node_id, event.signing_key_generation)?
-        .is_some_and(|node| node.team_id == event.team_id)
-    {
+    // Key lineage rows describe a generation and may carry no team ID.
+    // Membership binds the origin to this team. The signature verifier
+    // independently checks the exact active signing generation below.
+    if !find_member_by_origin_node(connection, &event.origin_node_id)?.is_some_and(|member| {
+        member.team_id == event.team_id && member.state == "active" && !member.is_self
+    }) {
         return Ok(false);
     }
     Ok(crate::mesh::origin_stream::classify_inbound(
