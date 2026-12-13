@@ -2943,11 +2943,8 @@ pub fn enroll_team_pair_peer(
     // so declining to store it loses no working capability; it moves the
     // failure to the point where the cause can be named.
     //
-    // Deliberately placed AFTER persist_team_member above. That call's caller
-    // comments that "a missing workspace row must not drop the membership
-    // persist", and that still holds: membership is already written, and the
-    // sole join-path caller takes this result as `let _ =`, so refusing here
-    // cannot abort a join that is already on the wire.
+    // The join path records the grant and membership before enrollment.
+    // A failed enrollment can therefore resume without redeeming again.
     if origin_workspace_id.is_empty() {
         return Err(OriginStreamError::Db(format!(
             "refusing to enroll mesh peer {peer_id} with an empty origin_workspace_id: the \
@@ -6924,6 +6921,7 @@ pub fn join_team_with_code_on_store(
             connection,
             workspace_id,
             address,
+            workspace_path.map(|_| parsed.endpoint.as_str()),
             &parsed.invite_id,
             &granted,
             &attempt.joiner_node_id,
@@ -7041,23 +7039,6 @@ pub fn join_team_with_code_on_store(
             &pair,
             produced_at,
         )?;
-        // Grant is already on the wire. Enroll is how this node EventFetch/BodyFetch
-        // the inviter; a missing workspace row must not drop the membership persist.
-        let _ = enroll_team_pair_peer(
-            connection,
-            workspace_id,
-            &granted.team_id,
-            &granted.origin_node_id,
-            &granted.display_name,
-            &parsed.endpoint,
-            granted.hello_port,
-            produced_at,
-            if granted.origin_workspace_id.is_empty() {
-                parsed.origin_workspace_id.as_str()
-            } else {
-                granted.origin_workspace_id.as_str()
-            },
-        );
     }
     let granted_json = serde_json::to_string(&granted)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
@@ -7087,6 +7068,7 @@ pub fn join_team_with_code_on_store(
         connection,
         workspace_id,
         address,
+        workspace_path.map(|_| parsed.endpoint.as_str()),
         &parsed.invite_id,
         &granted,
         &joiner_node_id,
@@ -7119,6 +7101,7 @@ fn complete_join_first_sync(
     connection: &DbConnection,
     workspace_id: &str,
     address: std::net::SocketAddr,
+    enrollment_endpoint: Option<&str>,
     invite_id: &str,
     granted: &TeamJoinGrantedV1,
     joiner_node_id: &str,
@@ -7165,21 +7148,37 @@ fn complete_join_first_sync(
             ));
         }
     } else {
-        let imported = match run_join_first_sync(
+        // The store-backed CLI needs the peer row for a durable cursor.
+        // Do this only after checking both active memberships. Enrollment
+        // must never reactivate a removed member on a retry.
+        if let Some(endpoint) = enrollment_endpoint
+            && let Err(error) = enroll_team_pair_peer(
+                connection,
+                workspace_id,
+                &granted.team_id,
+                &granted.origin_node_id,
+                &granted.display_name,
+                endpoint,
+                granted.hello_port,
+                produced_at,
+                &granted.origin_workspace_id,
+            )
+        {
+            report.first_sync.failure = Some(error.into());
+            return Ok(report);
+        }
+        if let Err(failure) = run_join_first_sync(
             connection,
             workspace_id,
             address,
             granted,
             joiner_node_id,
             timeout,
+            &mut report.first_sync.imported_events,
         ) {
-            Ok(count) => count,
-            Err(failure) => {
-                report.first_sync.failure = Some(failure);
-                return Ok(report);
-            }
-        };
-        report.first_sync.imported_events = imported;
+            report.first_sync.failure = Some(failure);
+            return Ok(report);
+        }
         if connection
             .upsert_team_join_attempt(&UpsertTeamJoinAttemptInput {
                 invite_id: attempt.invite_id,
@@ -7212,7 +7211,8 @@ fn run_join_first_sync(
     granted: &TeamJoinGrantedV1,
     joiner_node_id: &str,
     timeout: std::time::Duration,
-) -> Result<u32, TeamJoinSyncFailure> {
+    imported: &mut u32,
+) -> Result<(), TeamJoinSyncFailure> {
     // A previous invocation can have committed a prefix before losing the
     // connection or the final phase write. Resume after that exact prefix.
     let mut cursor = SyncRoundTip {
@@ -7264,7 +7264,7 @@ fn run_join_first_sync(
     {
         return Err(TeamJoinSyncFailure::Metadata);
     }
-    apply_join_first_sync_events(connection, workspace_id, granted, &cursor, &sync)
+    apply_join_first_sync_events(connection, workspace_id, granted, &cursor, &sync, imported)
 }
 
 /// This node's own origin node id, for the ingest no-echo guard (bd-1jpg7).
@@ -7322,7 +7322,8 @@ fn apply_join_first_sync_events(
     granted: &TeamJoinGrantedV1,
     cursor: &SyncRoundTip,
     sync: &SyncRoundResponse,
-) -> Result<u32, TeamJoinSyncFailure> {
+    imported: &mut u32,
+) -> Result<(), TeamJoinSyncFailure> {
     let [tip] = sync.tips.as_slice() else {
         return Err(TeamJoinSyncFailure::Metadata);
     };
@@ -7338,7 +7339,6 @@ fn apply_join_first_sync_events(
     let producer_peer_id = team_pair_peer_handle(&granted.team_id, &granted.origin_node_id);
     let own_origin = resolve_own_origin_node_id(connection)?.ok_or(TeamJoinSyncFailure::Storage)?;
     let now = chrono::Utc::now().to_rfc3339();
-    let mut imported = 0_u32;
     let mut last_seq = cursor.last_seq;
     let mut previous = cursor.tip_event_hash.as_deref();
     for event in &sync.events {
@@ -7401,14 +7401,14 @@ fn apply_join_first_sync_events(
             event_json: event.payload_json.clone(),
             imported_at: None,
         })?;
-        imported += 1;
+        *imported += 1;
         last_seq = event.seq;
         previous = Some(&event.event_hash);
     }
-    if imported > 0 {
+    if *imported > 0 {
         let mut details = crate::mesh::audit::MeshAuditDetails::default();
         if let Err(error) = details
-            .insert_count("imported_event_count", u64::from(imported))
+            .insert_count("imported_event_count", u64::from(*imported))
             .and_then(|()| {
                 details.insert_digest(
                     "peer_id_hash",
@@ -7475,7 +7475,7 @@ fn apply_join_first_sync_events(
     if last_seq != tip.last_seq {
         return Err(TeamJoinSyncFailure::MoreEvents);
     }
-    Ok(imported)
+    Ok(())
 }
 
 /// Persist a granted join as a local `teamJoined` origin event.
@@ -10072,13 +10072,19 @@ mod tests {
             tips: vec![tip.clone()],
         };
         let apply = |cursor: &SyncRoundTip, response: &SyncRoundResponse| {
-            apply_join_first_sync_events(
+            let mut imported = 0;
+            let result = apply_join_first_sync_events(
                 &joiner,
                 "wsp_joinworkspace0000000000001",
                 &granted,
                 cursor,
                 response,
-            )
+                &mut imported,
+            );
+            if result == Err(TeamJoinSyncFailure::MoreEvents) {
+                assert_eq!(imported, 1);
+            }
+            result.map(|()| imported)
         };
         assert_eq!(apply(&initial, &page), Err(TeamJoinSyncFailure::Metadata));
         page.events = load_invite_first_sync_events(

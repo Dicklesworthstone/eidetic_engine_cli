@@ -1719,6 +1719,11 @@ fn persist_sync_round_cursor(
     let Some(last) = sync.events.last() else {
         return;
     };
+    let behind = sync.tips.iter().any(|tip| {
+        tip.origin_node_id == last.origin_node_id
+            && tip.origin_workspace_id == last.origin_workspace_id
+            && tip.last_seq > last.seq
+    });
     let Ok(connection) = DbConnection::open_file(&snapshot.database_path) else {
         return;
     };
@@ -1730,7 +1735,7 @@ fn persist_sync_round_cursor(
         last_seq: last.seq,
         tip_event_hash: Some(last.event_hash.clone()),
         tip_audit_hash: None,
-        status: "current".to_owned(),
+        status: if behind { "behind" } else { "current" }.to_owned(),
         updated_at: None,
     });
 }
@@ -6159,8 +6164,36 @@ max_bytes = 1048576
             event_hash: inbound.event_hash.clone(),
             payload_json: serde_json::to_string(&inbound).expect("serialize inbound"),
         };
-        let accepted = persist_sync_round_events(&snapshot, "peer_live", &[event]);
-        assert_eq!(accepted, 1);
+        let mut wrong_header = event.clone();
+        wrong_header.seq += 1;
+        assert_eq!(
+            persist_sync_round_events(&snapshot, "peer_live", &[wrong_header]),
+            0
+        );
+        crate::mesh::team::migrate_local_team_port(
+            &producer,
+            PERSIST_WORKSPACE_ID,
+            if created.team.hello_port == 41999 {
+                42000
+            } else {
+                41999
+            },
+            "2026-08-13T01:00:00Z",
+            Some(producer_dir.path()),
+        )
+        .expect("publish second event");
+        let second = producer
+            .list_mesh_origin_events(&created.team.team_id, &created.team.origin_node_id, 1, 1)
+            .expect("second event");
+        let next = crate::mesh::origin_stream::inbound_from_stored(&second[0]).expect("inbound");
+        let later = crate::mesh::bootstrap_envelope::SyncRoundEvent {
+            seq: next.seq,
+            event_hash: next.event_hash.clone(),
+            payload_json: serde_json::to_string(&next).expect("serialize second event"),
+            ..event.clone()
+        };
+        let accepted = persist_sync_round_events(&snapshot, "peer_live", &[event, later]);
+        assert_eq!(accepted, 2);
         let rows = DbConnection::open_file(&database_path)
             .expect("reopen")
             .list_mesh_import_ledger_events(
@@ -6169,7 +6202,9 @@ max_bytes = 1048576
                 "wsp_peer",
             )
             .expect("ledger");
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].seq, rows[1].seq), (1, 2));
+        assert_eq!(rows[1].prev_event_hash.as_ref(), Some(&inbound.event_hash));
         assert_eq!(rows[0].import_decision, "allow");
     }
 
