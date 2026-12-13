@@ -6761,7 +6761,9 @@ max_bytes = 1048576
         let mut wrong_position: serde_json::Value =
             serde_json::from_str(&withdraw.payload_json).unwrap();
         wrong_position["seq"] = serde_json::json!(withdraw.seq + 1);
-        for invalid in [broken, wrong_position] {
+        let mut incomplete = wrong_position.clone();
+        incomplete.as_object_mut().unwrap().remove("signature");
+        for invalid in [broken, wrong_position, incomplete] {
             set_receipt("allow", &invalid.to_string());
             receiver
                 .upsert_mesh_body_cache_metadata(
@@ -6786,6 +6788,18 @@ max_bytes = 1048576
                     .is_empty()
             );
         }
+        // The newer explicit index must not contradict the wire operation.
+        receiver
+            .execute(
+                "UPDATE mesh_import_ledger SET event_kind = 'shareWithdraw' WHERE event_hash = ?1",
+                &[sqlmodel_core::Value::Text(withdraw.event_hash.clone())],
+            )
+            .unwrap();
+        set_receipt(
+            "allow",
+            &withdraw.payload_json.replace("shareWithdraw", "create"),
+        );
+        assert!(team::reconcile_inbound_team_memories(&receiver, ws).is_err());
         set_receipt("allow", &withdraw.payload_json);
         assert_eq!(reconcile().applied_removals, 1);
         assert_eq!(cache().cache_status, "invalidated_pending_purge");

@@ -7101,6 +7101,23 @@ fn inbound_team_memory_id(event_hash: &str) -> Option<String> {
     Some(crate::models::MemoryId::from_uuid(uuid::Uuid::from_bytes(bytes)).to_string())
 }
 
+/// A damaged control is not evidence of a withdrawal, but neither is it
+/// permission to recreate a fetchable body. Legacy receipts used "create"
+/// for every operation, so check the JSON even if the typed decode failed.
+fn identifies_withdrawal(row: &StoredMeshImportLedgerEvent) -> bool {
+    row.event_kind == "shareWithdraw"
+        || serde_json::from_str::<serde_json::Value>(&row.event_json).is_ok_and(|value| {
+            value
+                .get("payloadSchema")
+                .and_then(serde_json::Value::as_str)
+                == Some(crate::mesh::origin_stream::MEMORY_EVENT_PAYLOAD_SCHEMA_V1)
+                && value
+                    .pointer("/payload/operation")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("shareWithdraw")
+        })
+}
+
 /// Pages are ordered by stream and sequence. Visit controls separately so a
 /// withdrawal on a later page still precedes the first fetchable projection.
 fn visit_admitted_memories(
@@ -7117,19 +7134,44 @@ fn visit_admitted_memories(
     const PAGE: u32 = 128;
     let mut cursor = None;
     let mut inspected = 0_usize;
+    let controls = operation == MemoryEventOperation::ShareWithdraw;
+    let mut first_invalid = None;
     loop {
         let mut rows = connection.admitted_mesh_import_page(workspace_id, cursor.as_ref(), PAGE)?;
         for row in &rows {
-            if let Some((event, payload)) = admitted_memory_event(row)
-                && event.team_id == team_id
-                && payload.operation == operation
-            {
-                inspected = inspected.saturating_add(1);
-                visit(row, &event, &payload)?;
+            let result = match admitted_memory_event(row) {
+                Some((event, payload))
+                    if event.team_id == team_id && payload.operation == operation =>
+                {
+                    inspected = inspected.saturating_add(1);
+                    visit(row, &event, &payload)
+                }
+                Some((event, _))
+                    if controls
+                        && event.team_id == team_id
+                        && row.event_kind == "shareWithdraw" =>
+                {
+                    Err(OriginStreamError::PayloadInvalid(
+                        "withdrawal receipt has conflicting operations".to_owned(),
+                    ))
+                }
+                None if controls && identifies_withdrawal(row) => Err(
+                    OriginStreamError::PayloadInvalid("unbound withdrawal receipt".to_owned()),
+                ),
+                _ => continue,
+            };
+            // Each control has its own transaction. Finish independent
+            // invalidations, then fail before the create pass. Storage errors
+            // still stop the scan immediately.
+            if let Err(error) = result {
+                if !controls || !matches!(error, OriginStreamError::PayloadInvalid(_)) {
+                    return Err(error);
+                }
+                first_invalid.get_or_insert(error);
             }
         }
         if rows.len() < PAGE as usize {
-            return Ok(inspected);
+            return first_invalid.map_or(Ok(inspected), Err);
         }
         cursor = rows.pop();
     }
