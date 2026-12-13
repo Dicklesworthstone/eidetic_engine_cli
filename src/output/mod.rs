@@ -12050,10 +12050,38 @@ fn team_result_definition(id: &str, command: &str) -> String {
                 })))
             }))
         }
-        "team members remove"
-        | "team members add-node"
-        | "team members rotate-key"
-        | "team leave" => {
+        "team members remove" => {
+            let mut result = object(json!({
+                "teamId": text, "memberId": text, "originNodeId": text, "displayName": text,
+                "genesisEventHash": text, "manifestGeneration": text, "materializerGeneration": text,
+                "state": {"enum": ["preview", "removed"]},
+                "previewHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "targetNodeIds": array(text.clone()),
+                "activeSigningKeys": array(object(json!({
+                    "nodeId": text, "memberId": text, "teamId": text, "state": {"const": "active"},
+                    "verifyingKeyHex": text, "signingKeyGeneration": count, "boundAt": text
+                }))),
+                "originCutoffs": array(object(json!({
+                    "originNodeId": text, "originWorkspaceId": nullable, "peerId": nullable,
+                    "seq": count, "eventHash": nullable, "auditHash": nullable, "status": text
+                }))),
+                "remainingMembers": array(object(json!({
+                    "memberId": text, "teamId": text, "workspaceId": text, "displayName": text,
+                    "isSelf": flag, "originNodeId": text, "boundVia": text, "joinedAt": text,
+                    "state": {"const": "active"}
+                }))),
+                "acknowledgementAudience": array(text.clone()), "affectedPeerIds": array(text.clone()),
+                "invalidatedInviteIds": array(text.clone()), "warning": text,
+                "removalEventHash": nullable, "acknowledgedMemberIds": array(text.clone()),
+                "pendingMemberIds": array(text.clone())
+            }));
+            result["oneOf"] = json!([
+                {"properties": {"state": {"const": "preview"}, "removalEventHash": {"type": "null"}}},
+                {"properties": {"state": {"const": "removed"}, "removalEventHash": {"type": "string"}}}
+            ]);
+            result
+        }
+        "team members add-node" | "team members rotate-key" | "team leave" => {
             let state = match command {
                 "team members add-node" => json!({"const": "active"}),
                 "team members rotate-key" => {

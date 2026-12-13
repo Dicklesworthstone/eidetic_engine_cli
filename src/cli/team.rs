@@ -338,6 +338,14 @@ pub struct TeamMembersRemoveArgs {
     #[arg(long)]
     pub member_id: String,
 
+    /// Show the complete removal decision without changing the store.
+    #[arg(long, conflicts_with = "preview_hash")]
+    pub preview: bool,
+
+    /// Apply exactly the reviewed preview. Required for automation.
+    #[arg(long, value_name = "HASH")]
+    pub preview_hash: Option<String>,
+
     /// Database path. Defaults to <workspace>/.ee/ee.db.
     #[arg(long, value_name = "PATH")]
     pub database: Option<PathBuf>,
@@ -1535,6 +1543,43 @@ where
     )
 }
 
+fn removal_refusal(
+    cli: &Cli,
+    args: &TeamMembersRemoveArgs,
+    code: &str,
+    message: &str,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> ProcessExitCode {
+    let id = if args.member_id.starts_with("mbr_")
+        && args.member_id.len() == 36
+        && args.member_id[4..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        args.member_id.as_str()
+    } else {
+        "<member-id>"
+    };
+    let preview = format!("ee team members remove --member-id {id} --preview --workspace . --json");
+    let repair = format!(
+        "Check ee team members list and team pause status. In the same workspace and database, review {preview} and pass data.previewHash with --preview-hash."
+    );
+    let mode = super::ErrorRenderMode::from(cli.renderer());
+    if mode == super::ErrorRenderMode::Human {
+        let _ = writeln!(stderr, "{code}  {message}\n{repair}");
+    } else {
+        let error = json!({
+            "schema": crate::models::ERROR_SCHEMA_V2,
+            "error": {
+                "code": code, "severity": "medium", "message": message,
+                "repair": repair, "repairKind": "actionable",
+                "details": {"previewCommand": preview}
+            }
+        });
+        super::write_machine_error_payload(mode, &error, stdout);
+    }
+    ProcessExitCode::Usage
+}
+
 fn handle_team_members_remove<W, E>(
     cli: &Cli,
     args: &TeamMembersRemoveArgs,
@@ -1545,32 +1590,123 @@ where
     W: Write,
     E: Write,
 {
+    let interactive = matches!(cli.renderer(), output::Renderer::Human)
+        && std::io::stdin().is_terminal()
+        && std::io::stderr().is_terminal();
+    if !args.preview && args.preview_hash.is_none() && !interactive {
+        return removal_refusal(
+            cli,
+            args,
+            "team_member_removal_confirmation_required",
+            "Removal requires a reviewed --preview-hash or terminal confirmation.",
+            stdout,
+            stderr,
+        );
+    }
+    let workspace_path = cli.resolve_workspace();
+    let review = || -> Result<_, DomainError> {
+        let path = crate::core::config_surface::resolve_workspace_database_path_or_domain(
+            &workspace_path,
+            args.database.as_deref(),
+        )?;
+        let unavailable = || DomainError::Storage {
+            message: "Could not read team membership for removal.".to_owned(),
+            repair: Some("ee team doctor --workspace . --json".to_owned()),
+        };
+        let db = DbConnection::open_file_read_only(&path).map_err(|_| unavailable())?;
+        let id = crate::mesh::foreground_cli::resolve_store_workspace_id(&db, &workspace_path)
+            .map_err(|_| unavailable())?;
+        crate::mesh::team::preview_team_member_removal(&db, &id, &args.member_id)
+            .map_err(|_| unavailable())
+    };
+    let stale = |out: &mut W, err: &mut E| {
+        removal_refusal(
+            cli,
+            args,
+            "team_member_removal_preview_stale",
+            "The reviewed removal no longer matches this team. Nothing was removed.",
+            out,
+            err,
+        )
+    };
+    let report = match review() {
+        Ok(Some(report)) => report,
+        Ok(None) if args.preview_hash.is_some() => return stale(stdout, stderr),
+        Ok(None) => {
+            return removal_refusal(
+                cli,
+                args,
+                "team_member_removal_unavailable",
+                "Choose an active peer on an unpaused local team. To leave yourself, use ee team leave.",
+                stdout,
+                stderr,
+            );
+        }
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    if args
+        .preview_hash
+        .as_deref()
+        .is_some_and(|hash| hash != report.preview_hash)
+    {
+        return stale(stdout, stderr);
+    }
+    if args.preview || interactive {
+        let Ok(review_text) = serde_json::to_string_pretty(&report) else {
+            return removal_refusal(
+                cli,
+                args,
+                "team_member_removal_unavailable",
+                "Could not render the complete review.",
+                stdout,
+                stderr,
+            );
+        };
+        if args.preview {
+            return write_team_report(cli, &report, &format!("{review_text}\n"), stdout);
+        }
+        if write!(stderr, "{review_text}\nType yes to remove this member: ").is_err()
+            || stderr.flush().is_err()
+            || read_bounded_line(std::io::stdin().lock(), 3, "confirmation").as_deref() != Ok("yes")
+        {
+            return removal_refusal(
+                cli,
+                args,
+                "team_member_removal_confirmation_required",
+                "Removal cancelled. Nothing was changed.",
+                stdout,
+                stderr,
+            );
+        }
+    }
     let (connection, workspace_id) = match open_team_store(cli, args.database.as_deref()) {
         Ok(opened) => opened,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let produced_at = chrono::Utc::now().to_rfc3339();
-    let workspace_path = cli.resolve_workspace();
     match remove_team_member(
         &connection,
         &workspace_id,
         &args.member_id,
+        &report.preview_hash,
         &produced_at,
         Some(&workspace_path),
     ) {
-        Ok(report) => write_team_report(
+        Ok(None) => stale(stdout, stderr),
+        Ok(Some(report)) => write_team_report(
             cli,
             &report,
             &format!(
-                "Member {} now {}\n  team_id: {}\n",
-                report.member_id, report.state, report.team_id
+                "Removed {} from {}.\nAcknowledged {:?}\nPending {:?}\n{}\n",
+                report.member_id, report.team_id, report.acknowledged_member_ids,
+                report.pending_member_ids, report.warning
             ),
             stdout,
         ),
-        Err(error) => write_domain_error(
+        Err(_) => write_domain_error(
             &DomainError::Storage {
-                message: format!("Failed to remove member: {error}"),
-                repair: Some("ee team members list --workspace . --json".to_owned()),
+                message: "Could not commit the signed team removal.".to_owned(),
+                repair: Some("Check the local signing key and clock with ee team doctor --workspace . --json, then preview again.".to_owned()),
             },
             cli.renderer(),
             stdout,

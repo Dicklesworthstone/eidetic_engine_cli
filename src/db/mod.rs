@@ -22388,7 +22388,23 @@ impl DbConnection {
         rows.iter().map(stored_mesh_origin_event_from_row).collect()
     }
 
-    /// List locally originated manifest events, newest first.
+    /// All local manifest events for a single team in stable stream order.
+    /// Membership decisions must never use a truncated global history.
+    pub(crate) fn team_manifest_events(&self, team_id: &str) -> Result<Vec<StoredMeshOriginEvent>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT event_id, team_id, origin_node_id, signing_key_generation, seq,
+                    prev_event_hash, event_hash, signature, payload_schema, payload_json,
+                    required_features_json, produced_at
+               FROM mesh_origin_events
+              WHERE team_id = ?1 AND payload_schema = 'ee.team.manifest_event.v1'
+              ORDER BY origin_node_id, seq",
+            &[Value::Text(team_id.to_owned())],
+        )?;
+        rows.iter().map(stored_mesh_origin_event_from_row).collect()
+    }
+
+    /// List locally originated manifest events, oldest sequence first.
     pub fn list_mesh_manifest_origin_events(
         &self,
         limit: u32,
@@ -22547,6 +22563,22 @@ impl DbConnection {
 
     /// Revoke every signing binding for one member.
     pub fn revoke_team_member_nodes(&self, member_id: &str) -> Result<u64> {
+        // get_team_member_node consults the generation history first. Revoking
+        // only the primary binding leaves every rotated key usable.
+        let nodes = self.query_for(
+            DbOperation::Query,
+            "SELECT node_id FROM team_member_nodes WHERE member_id = ?1",
+            &[Value::Text(member_id.to_owned())],
+        )?;
+        for node in nodes {
+            let id = required_text(&node, 0, DbOperation::Query, "node_id")?;
+            self.execute_for(
+                DbOperation::Execute,
+                "UPDATE team_member_signing_keys SET state = 'revoked'
+                   WHERE node_id = ?1 AND state = 'active'",
+                &[Value::Text(id.to_owned())],
+            )?;
+        }
         let changed = self.execute_for(
             DbOperation::Execute,
             "UPDATE team_member_nodes SET state = 'revoked' WHERE member_id = ?1 AND state = 'active'",
@@ -23085,6 +23117,24 @@ impl DbConnection {
             .transpose()
     }
 
+    /// Find the confirmed grant that binds a local join to its team root.
+    pub(crate) fn confirmed_team_grant(
+        &self,
+        team_id: &str,
+        node_id: &str,
+    ) -> Result<Option<String>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT granted_json FROM team_join_attempts
+              WHERE team_id = ?1 AND joiner_node_id = ?2 AND phase IN ('granted', 'first_sync_complete')
+              ORDER BY updated_at DESC, invite_id LIMIT 1",
+            &[Value::Text(team_id.to_owned()), Value::Text(node_id.to_owned())],
+        )?;
+        rows.first()
+            .map(|row| required_text(row, 0, DbOperation::Query, "granted_json").map(str::to_owned))
+            .transpose()
+    }
+
     /// Record one history projection. Duplicate revision is a no-op.
     pub fn insert_team_history_projection(
         &self,
@@ -23121,6 +23171,21 @@ impl DbConnection {
             ],
         )?;
         Ok(!rows.is_empty())
+    }
+
+    /// Historical generations owned by the team's member nodes, including
+    /// generations that aren't reflected in the primary binding.
+    pub(crate) fn team_signing_keys(&self, team_id: &str) -> Result<Vec<StoredTeamMemberNode>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT n.node_id, n.member_id, n.team_id, k.verifying_key_hex,
+                    k.signing_key_generation, k.state, k.bound_at
+               FROM team_member_nodes AS n
+               JOIN team_member_signing_keys AS k ON k.node_id = n.node_id
+              WHERE n.team_id = ?1 ORDER BY n.node_id, k.signing_key_generation",
+            &[Value::Text(team_id.to_owned())],
+        )?;
+        rows.iter().map(stored_team_member_node_from_row).collect()
     }
 
     /// Load every local member-node signing binding.

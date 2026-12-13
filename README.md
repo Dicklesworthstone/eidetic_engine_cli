@@ -1567,6 +1567,7 @@ and [`docs/agent-ux/team.md`](docs/agent-ux/team.md).
 | `ee team join --invite-stdin --json` | Read the invite from stdin, redeem it over TCP and verify the first metadata sync |
 | `ee team status --json` | Members, pending invites, budgets, last-sync, and reachability |
 | `ee team members list --json` | Receiver-derived membership; not a config nickname list |
+| `ee team members remove --member-id <id> --preview --json` | Review a peer removal, then pass the returned `data.previewHash` as `--preview-hash`. Already-synced copies remain on the peer. |
 | `ee team doctor --json` | Team health: broker port, admission, invites, projects, rematerialize |
 | `ee team steward once --json` | Apply pending EventFetch/BodyFetch, hydrate stubs, enqueue index jobs |
 | `ee team share history --json` | Preview or share signed origin history (metadata) |

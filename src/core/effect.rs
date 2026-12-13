@@ -3389,8 +3389,10 @@ impl EffectManifest {
             CommandEffect::durable_write(
                 "team leave",
                 vec![
+                    "mesh_origin_events",
                     "team_members",
                     "team_member_nodes",
+                    "team_member_signing_keys",
                     "team_invite_auth_floor",
                     "team_removal_acknowledgements",
                 ],
@@ -3420,12 +3422,17 @@ impl EffectManifest {
             CommandEffect::durable_write(
                 "team members remove",
                 vec![
+                    "mesh_origin_events",
+                    "mesh_peers",
+                    "mesh_lane_grant_states",
                     "team_members",
                     "team_member_nodes",
+                    "team_member_signing_keys",
+                    "team_pending_invites",
                     "team_invite_auth_floor",
                     "team_removal_acknowledgements",
                 ],
-                "Retire a member and its nodes, raise the invite auth floor, and record the removal acknowledgement",
+                "Preview without writing, or confirm the reviewed removal to revoke peer routes, signing keys and pending invites and record acknowledgements",
             ),
             CommandEffect::durable_write_with_workspace_files(
                 "team members rotate-key",

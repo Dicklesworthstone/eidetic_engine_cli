@@ -99,6 +99,26 @@ ee team resume --confirm --workspace . --json
 ee team leave --confirm --workspace . --json
 ```
 
+## Remove a peer
+
+Use the peer's member ID from `ee team members list`. In a terminal, run
+`ee team members remove --member-id "$MEMBER_ID"`, check the review, and
+type `yes` to confirm. For automation, review the JSON first and save its
+`data.previewHash` as `PREVIEW_HASH`.
+
+```bash
+ee team members remove --member-id "$MEMBER_ID" --preview --workspace . --json
+ee team members remove --member-id "$MEMBER_ID" --preview-hash "$PREVIEW_HASH" --workspace . --json
+```
+
+Check the target nodes, signing keys, origin cutoffs, remaining members,
+routes and pending invitations. Removal disables those routes and revokes
+pending invitations. A stale review returns `team_member_removal_preview_stale`.
+Review the new state before retrying. The receipt lists members still
+awaiting acknowledgement. Offline members can remain exposed until they
+apply the event. Already-synced copies remain on the removed machine.
+Other members keep their shares.
+
 ## Identity (optional)
 
 Tailnet-attested membership is the default trusted-team arm. OIDC

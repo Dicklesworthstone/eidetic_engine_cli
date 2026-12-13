@@ -68,7 +68,7 @@ pub const TEAM_CREATED_OPERATION: &str = "teamCreated";
 pub const TEAM_JOINED_OPERATION: &str = "teamJoined";
 pub const TEAM_MEMBER_REMOVED_OPERATION: &str = "teamMemberRemoved";
 pub const TEAM_LEFT_OPERATION: &str = "teamLeft";
-pub const TEAM_MEMBER_REMOVE_SCHEMA_V1: &str = "ee.team.member_remove.v1";
+pub const TEAM_MEMBER_REMOVE_SCHEMA_V1: &str = "ee.team.members.remove.v1";
 pub const TEAM_LEAVE_SCHEMA_V1: &str = "ee.team.leave.v1";
 pub const TEAM_POSTURE_SCHEMA_V1: &str = "ee.team.posture.v1";
 pub const TEAM_ADD_NODE_SCHEMA_V1: &str = "ee.team.add_node.v1";
@@ -369,6 +369,20 @@ pub struct TeamMemberNodeRecord {
     pub signing_key_generation: u64,
     pub state: String,
     pub bound_at: String,
+}
+
+impl From<crate::db::StoredTeamMemberNode> for TeamMemberNodeRecord {
+    fn from(row: crate::db::StoredTeamMemberNode) -> Self {
+        Self {
+            node_id: row.node_id,
+            member_id: row.member_id,
+            team_id: row.team_id,
+            verifying_key_hex: row.verifying_key_hex,
+            signing_key_generation: row.signing_key_generation,
+            state: row.state,
+            bound_at: row.bound_at,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1187,15 +1201,7 @@ pub fn local_team_status(connection: &DbConnection) -> Result<TeamStatusReport, 
         .list_all_team_member_nodes()
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
         .into_iter()
-        .map(|row| TeamMemberNodeRecord {
-            node_id: row.node_id,
-            member_id: row.member_id,
-            team_id: row.team_id,
-            verifying_key_hex: row.verifying_key_hex,
-            signing_key_generation: row.signing_key_generation,
-            state: row.state,
-            bound_at: row.bound_at,
-        })
+        .map(TeamMemberNodeRecord::from)
         .collect();
     let paused = any_local_team_paused(connection)?;
     let steward_would_sync = if teams.is_empty() {
@@ -5729,32 +5735,355 @@ pub fn set_local_team_paused(
     })
 }
 
-/// Remove a non-self member and revoke their signing bindings.
+/// Keep independent receipt streams distinct when they relay the same origin.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalCutoff {
+    origin_node_id: String,
+    origin_workspace_id: Option<String>,
+    peer_id: Option<String>,
+    seq: u64,
+    event_hash: Option<String>,
+    audit_hash: Option<String>,
+    status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRemovalReport {
+    pub schema: &'static str,
+    pub command: &'static str,
+    pub state: &'static str,
+    pub team_id: String,
+    pub member_id: String,
+    pub origin_node_id: String,
+    pub display_name: String,
+    pub genesis_event_hash: String,
+    pub manifest_generation: String,
+    pub materializer_generation: String,
+    pub target_node_ids: BTreeSet<String>,
+    pub active_signing_keys: Vec<TeamMemberNodeRecord>,
+    pub origin_cutoffs: Vec<RemovalCutoff>,
+    pub remaining_members: Vec<TeamMemberRecord>,
+    pub acknowledgement_audience: Vec<String>,
+    pub affected_peer_ids: Vec<String>,
+    pub invalidated_invite_ids: Vec<String>,
+    pub warning: &'static str,
+    pub preview_hash: String,
+    pub removal_event_hash: Option<String>,
+    pub acknowledged_member_ids: Vec<String>,
+    pub pending_member_ids: Vec<String>,
+}
+
+struct RemovalPlan {
+    report: TeamRemovalReport,
+    member: StoredTeamMember,
+    author: String,
+    audience: Vec<StoredTeamMember>,
+    peers: Vec<crate::db::StoredMeshPeer>,
+}
+
+fn removal_digest(value: &impl Serialize) -> Result<String, OriginStreamError> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn removal_cutoffs(
+    connection: &DbConnection,
+    team_id: &str,
+    workspace_id: &str,
+    origins: &BTreeSet<String>,
+) -> Result<Vec<RemovalCutoff>, OriginStreamError> {
+    let mut cutoffs = Vec::new();
+    for id in origins {
+        let tip = connection.mesh_origin_tip(team_id, id)?;
+        cutoffs.push(RemovalCutoff {
+            origin_node_id: id.clone(),
+            origin_workspace_id: None,
+            peer_id: None,
+            seq: tip.as_ref().map_or(0, |(seq, _)| *seq),
+            event_hash: tip.map(|(_, hash)| hash),
+            audit_hash: None,
+            status: "local".to_owned(),
+        });
+    }
+    for cursor in connection.list_mesh_peer_cursors(workspace_id)? {
+        if origins.contains(&cursor.origin_node_id) {
+            cutoffs.push(RemovalCutoff {
+                origin_node_id: cursor.origin_node_id,
+                origin_workspace_id: Some(cursor.origin_workspace_id),
+                peer_id: Some(cursor.peer_id),
+                seq: cursor.last_seq,
+                event_hash: cursor.tip_event_hash,
+                audit_hash: cursor.tip_audit_hash,
+                status: cursor.status,
+            });
+        }
+    }
+    Ok(cutoffs)
+}
+
+fn removal_plan(
+    connection: &DbConnection,
+    workspace_id: &str,
+    member_id: &str,
+) -> Result<Option<RemovalPlan>, OriginStreamError> {
+    let Some(member) = connection.get_team_member(member_id)? else {
+        return Ok(None);
+    };
+    let team_id = &member.team_id;
+    if member.is_self || member.state != "active" || team_is_paused(connection, team_id)? {
+        return Ok(None);
+    }
+    let members = connection.list_team_members(team_id)?;
+    let manifest = connection.team_manifest_events(team_id)?;
+    let mut roots = manifest.iter().filter(|event| {
+        event.seq == 0
+            && members.iter().any(|m| {
+                m.is_self
+                    && m.workspace_id == workspace_id
+                    && m.state == "active"
+                    && m.origin_node_id == event.origin_node_id
+            })
+    });
+    let Some(root) = roots.next() else {
+        return Ok(None);
+    };
+    if roots.next().is_some() {
+        return Ok(None);
+    }
+    let OriginEventPayload::Manifest(payload) = parse_stored_payload(root)? else {
+        return Ok(None);
+    };
+    let genesis_event_hash = match payload.operation.as_str() {
+        TEAM_CREATED_OPERATION => root.event_hash.clone(),
+        TEAM_JOINED_OPERATION => {
+            // A join event has its own hash. The confirmed grant carries
+            // the original team's genesis across the workspace boundary.
+            let Some(grant) = connection.confirmed_team_grant(team_id, &root.origin_node_id)?
+            else {
+                return Ok(None);
+            };
+            let grant = serde_json::from_str::<TeamJoinGrantedV1>(&grant)
+                .map_err(|error| OriginStreamError::PayloadInvalid(error.to_string()))?;
+            if grant.team_id != *team_id || grant.genesis_event_hash.is_empty() {
+                return Ok(None);
+            }
+            grant.genesis_event_hash
+        }
+        _ => return Ok(None),
+    };
+    let nodes = connection
+        .list_all_team_member_nodes()?
+        .into_iter()
+        .filter(|node| node.team_id == *team_id)
+        .map(TeamMemberNodeRecord::from)
+        .collect::<Vec<_>>();
+    let keys = connection
+        .team_signing_keys(team_id)?
+        .into_iter()
+        .map(TeamMemberNodeRecord::from)
+        .collect::<Vec<_>>();
+    let mut target_node_ids = BTreeSet::from([member.origin_node_id.clone()]);
+    target_node_ids.extend(
+        nodes
+            .iter()
+            .filter(|n| n.member_id == member_id)
+            .map(|n| n.node_id.clone()),
+    );
+    // Match get_team_member_node's precedence for a rotated or revoked key.
+    let mut bindings = std::collections::BTreeMap::new();
+    for node in nodes
+        .iter()
+        .chain(&keys)
+        .filter(|n| n.member_id == member_id)
+    {
+        bindings.insert((&node.node_id, node.signing_key_generation), node);
+    }
+    let active_signing_keys = bindings
+        .into_values()
+        .filter(|n| n.state == "active")
+        .cloned()
+        .collect();
+    let mut origins = members
+        .iter()
+        .filter(|m| m.state == "active")
+        .map(|m| m.origin_node_id.clone())
+        .collect::<BTreeSet<_>>();
+    origins.extend(
+        nodes
+            .iter()
+            .filter(|n| n.state == "active")
+            .map(|n| n.node_id.clone()),
+    );
+    origins.extend(target_node_ids.iter().cloned());
+    let mut peers = Vec::new();
+    let mut routes = Vec::new();
+    for peer in connection.list_mesh_peers(workspace_id)? {
+        if !origins.contains(&peer.origin_node_id) {
+            continue;
+        }
+        let transport = peer.transport_identity.as_ref().map(|t| {
+            (
+                &t.tailnet_id,
+                &t.stable_node_id,
+                &t.current_node_pubkey,
+                t.key_generation,
+            )
+        });
+        routes.push(removal_digest(&(
+            &peer.peer_id,
+            &peer.origin_node_id,
+            peer.enabled,
+            &peer.policy_summary_json,
+            transport,
+            connection.mesh_lane_grant_generation(workspace_id, &peer.peer_id)?,
+        ))?);
+        if peer.enabled && target_node_ids.contains(&peer.origin_node_id) {
+            peers.push(peer);
+        }
+    }
+    let invalidated_invite_ids = connection
+        .list_team_pending_invites(team_id)?
+        .into_iter()
+        .filter(|i| i.status == "pending")
+        .map(|i| i.invite_id)
+        .collect();
+    // No global revision counter exists. Hash the complete ordered revisions
+    // and exclude volatile observation times that have no authority effect.
+    let manifest_generation = removal_digest(
+        &manifest
+            .iter()
+            .map(|row| (&row.origin_node_id, row.seq, &row.event_hash))
+            .collect::<Vec<_>>(),
+    )?;
+    let materializer_generation = removal_digest(&(
+        workspace_id,
+        &root.origin_node_id,
+        members
+            .iter()
+            .cloned()
+            .map(team_member_record)
+            .collect::<Vec<_>>(),
+        nodes,
+        keys,
+        routes,
+        connection.team_pause_generation(team_id)?,
+        connection
+            .get_team_idp_policy(team_id)?
+            .map(|policy| policy.policy_generation),
+        connection.team_invite_auth_floor(team_id)?,
+    ))?;
+    let audience = members
+        .into_iter()
+        .filter(|m| m.state == "active" && m.member_id != member_id)
+        .collect::<Vec<_>>();
+    let mut report = TeamRemovalReport {
+        schema: TEAM_MEMBER_REMOVE_SCHEMA_V1,
+        command: "team members remove",
+        state: "preview",
+        member_id: member_id.to_owned(),
+        team_id: team_id.clone(),
+        origin_node_id: member.origin_node_id.clone(),
+        display_name: member.display_name.clone(),
+        genesis_event_hash,
+        manifest_generation,
+        materializer_generation,
+        target_node_ids,
+        active_signing_keys,
+        origin_cutoffs: removal_cutoffs(connection, team_id, workspace_id, &origins)?,
+        remaining_members: audience.iter().cloned().map(team_member_record).collect(),
+        acknowledgement_audience: audience.iter().map(|m| m.member_id.clone()).collect(),
+        affected_peer_ids: peers.iter().map(|p| p.peer_id.clone()).collect(),
+        invalidated_invite_ids,
+        warning: "Removal disables the listed routes and revokes pending invites. Already-synced copies cannot be erased. No shareWithdraw is sent. Other members remain exposed until they apply the removal.",
+        preview_hash: String::new(),
+        removal_event_hash: None,
+        acknowledged_member_ids: Vec::new(),
+        pending_member_ids: Vec::new(),
+    };
+    report.preview_hash = removal_digest(&report)?;
+    Ok(Some(RemovalPlan {
+        report,
+        member,
+        author: root.origin_node_id.clone(),
+        audience,
+        peers,
+    }))
+}
+
+/// Return one coherent review without opening a writer or loading private keys.
+pub fn preview_team_member_removal(
+    connection: &DbConnection,
+    workspace_id: &str,
+    member_id: &str,
+) -> Result<Option<TeamRemovalReport>, OriginStreamError> {
+    connection.begin_read_snapshot()?;
+    let plan = removal_plan(connection, workspace_id, member_id);
+    connection.rollback_read_snapshot()?;
+    Ok(plan?.map(|plan| plan.report))
+}
+
+/// A missing result means the review is stale, including a repeated apply.
 pub fn remove_team_member(
     connection: &DbConnection,
     workspace_id: &str,
     member_id: &str,
+    preview_hash: &str,
     produced_at: &str,
     workspace_path: Option<&std::path::Path>,
-) -> Result<TeamMemberMutationReport, OriginStreamError> {
-    let member = connection
-        .get_team_member(member_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .ok_or_else(|| OriginStreamError::Encode("unknown member".to_owned()))?;
-    if member.is_self {
-        return leave_local_team(connection, workspace_id, produced_at, workspace_path);
-    }
-    mutate_member_state(
-        connection,
-        workspace_id,
-        &member,
-        "removed",
-        TEAM_MEMBER_REMOVED_OPERATION,
-        TEAM_MEMBER_REMOVE_SCHEMA_V1,
-        "team members remove",
-        produced_at,
-        workspace_path,
-    )
+) -> Result<Option<TeamRemovalReport>, OriginStreamError> {
+    connection.with_transaction_error(|| {
+        let Some(plan) = removal_plan(connection, workspace_id, member_id)? else {
+            return Ok(None);
+        };
+        let mut report = plan.report;
+        if report.preview_hash != preview_hash {
+            return Ok(None);
+        }
+        check_invite_floor(connection, &report.team_id, produced_at)?;
+        let hash = append_member_removal(
+            connection,
+            workspace_id,
+            &plan.member,
+            &plan.author,
+            &plan.audience,
+            Some(&report),
+            produced_at,
+            workspace_path,
+        )?;
+        for peer in plan.peers {
+            connection.upsert_mesh_peer_with_grant_invalidation_in_current_transaction(
+                &UpsertMeshPeerInput {
+                    workspace_id: peer.workspace_id,
+                    peer_id: peer.peer_id,
+                    origin_node_id: peer.origin_node_id,
+                    display_name: peer.display_name,
+                    policy_summary_json: peer.policy_summary_json,
+                    enabled: false,
+                    last_seen_at: Some(peer.last_seen_at),
+                },
+            )?;
+        }
+        for id in &report.invalidated_invite_ids {
+            if !connection.revoke_team_pending_invite(id, produced_at)? {
+                return Err(OriginStreamError::Db(
+                    "pending invitation changed during removal".to_owned(),
+                ));
+            }
+        }
+        report.state = "removed";
+        report.removal_event_hash = Some(hash);
+        for m in plan.audience {
+            if m.is_self {
+                report.acknowledged_member_ids.push(m.member_id);
+            } else {
+                report.pending_member_ids.push(m.member_id);
+            }
+        }
+        Ok(Some(report))
+    })
 }
 
 /// Mark the local self member removed.
@@ -5764,131 +6093,149 @@ pub fn leave_local_team(
     produced_at: &str,
     workspace_path: Option<&std::path::Path>,
 ) -> Result<TeamMemberMutationReport, OriginStreamError> {
-    let member = connection
-        .list_all_team_members()
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .into_iter()
-        .find(|row| row.is_self)
-        .ok_or_else(|| OriginStreamError::Encode("no local self member".to_owned()))?;
-    mutate_member_state(
-        connection,
-        workspace_id,
-        &member,
-        "removed",
-        TEAM_LEFT_OPERATION,
-        TEAM_LEAVE_SCHEMA_V1,
-        "team leave",
-        produced_at,
-        workspace_path,
-    )
+    connection.with_transaction_error(|| {
+        let member = connection
+            .list_all_team_members()?
+            .into_iter()
+            .find(|row| {
+                row.is_self
+                    && row.workspace_id == workspace_id
+                    && row.bound_via != "member_added_node"
+            })
+            .ok_or_else(|| OriginStreamError::Encode("no local self member".to_owned()))?;
+        let mut mesh_primitives = vec!["team_members"];
+        if member.state != "removed" {
+            if team_is_paused(connection, &member.team_id)? {
+                return Err(OriginStreamError::Encode(
+                    "team is paused; resume before changing membership".to_owned(),
+                ));
+            }
+            let audience = connection
+                .list_team_members(&member.team_id)?
+                .into_iter()
+                .filter(|row| row.state == "active" && row.member_id != member.member_id)
+                .collect::<Vec<_>>();
+            append_member_removal(
+                connection,
+                workspace_id,
+                &member,
+                &member.origin_node_id,
+                &audience,
+                None,
+                produced_at,
+                workspace_path,
+            )?;
+            mesh_primitives.extend([
+                "mesh_origin_events.append",
+                "team_member_nodes",
+                "team_member_signing_keys",
+                "team_invite_auth_floor",
+                "team_removal_acknowledgements",
+            ]);
+        }
+        Ok(TeamMemberMutationReport {
+            schema: TEAM_LEAVE_SCHEMA_V1,
+            command: "team leave",
+            team_id: member.team_id,
+            member_id: member.member_id,
+            origin_node_id: member.origin_node_id,
+            state: "removed".to_owned(),
+            mesh_primitives,
+        })
+    })
 }
 
-fn mutate_member_state(
+fn append_member_removal(
     connection: &DbConnection,
     workspace_id: &str,
-    member: &crate::db::StoredTeamMember,
-    state: &str,
-    operation: &str,
-    schema: &'static str,
-    command: &'static str,
+    member: &StoredTeamMember,
+    local_origin: &str,
+    audience: &[StoredTeamMember],
+    review: Option<&TeamRemovalReport>,
     produced_at: &str,
     workspace_path: Option<&std::path::Path>,
-) -> Result<TeamMemberMutationReport, OriginStreamError> {
-    if member.state == state {
-        return Ok(TeamMemberMutationReport {
-            schema,
-            command,
-            team_id: member.team_id.clone(),
-            member_id: member.member_id.clone(),
-            origin_node_id: member.origin_node_id.clone(),
-            state: member.state.clone(),
-            mesh_primitives: vec!["team_members"],
-        });
-    }
-    if team_is_paused(connection, &member.team_id)? {
-        return Err(OriginStreamError::Encode(
-            "team is paused; resume before changing membership".to_owned(),
-        ));
-    }
-    let members = connection
-        .list_all_team_members()
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    let local_origin = members
-        .iter()
-        .find(|row| row.is_self)
-        .map(|row| row.origin_node_id.clone())
-        .unwrap_or_else(|| member.origin_node_id.clone());
-    let audience = members
-        .into_iter()
-        .filter(|row| row.state == "active" && row.member_id != member.member_id)
-        .collect::<Vec<_>>();
+) -> Result<String, OriginStreamError> {
+    let mut document_payload = serde_json::json!({
+        "memberId": member.member_id,
+        "originNodeId": member.origin_node_id,
+        "displayName": member.display_name,
+    });
+    let operation = if let Some(review) = review {
+        document_payload["previewHash"] = serde_json::json!(review.preview_hash);
+        document_payload["targetNodeIds"] = serde_json::json!(review.target_node_ids);
+        document_payload["originCutoffs"] = serde_json::json!(review.origin_cutoffs);
+        TEAM_MEMBER_REMOVED_OPERATION
+    } else {
+        TEAM_LEFT_OPERATION
+    };
     let hex = blake3::hash(format!("{}:{operation}:{}", member.member_id, produced_at).as_bytes())
         .to_hex();
     let payload = OriginEventPayload::Manifest(ManifestEventPayload {
         operation: operation.to_owned(),
         document_id: format!("tdoc_{}", &hex.as_str()[..24]),
         predecessor_revision_id: None,
-        document_payload: serde_json::json!({
-            "memberId": member.member_id,
-            "originNodeId": member.origin_node_id,
-            "displayName": member.display_name,
-        }),
+        document_payload,
     });
     let ed25519 = workspace_path
-        .map(|path| Ed25519OriginSigner::load_or_create(path, &local_origin, produced_at))
+        .map(|path| {
+            let unavailable =
+                || OriginStreamError::Encode("active team signing key unavailable".to_owned());
+            let store = crate::mesh::key_store::MeshKeyStore::open_existing(path)
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            let key = store
+                .load_signing_key(
+                    local_origin,
+                    crate::mesh::key_store::SigningKeyClass::Current,
+                )
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            let signer = Ed25519OriginSigner::from_seed(key.generation.get(), key.seed.as_bytes());
+            let binding = connection
+                .get_team_member_node(local_origin, key.generation.get())?
+                .ok_or_else(unavailable)?;
+            if binding.state != "active"
+                || binding.verifying_key_hex != hex_encode(&signer.verifying_key_bytes())
+            {
+                return Err(unavailable());
+            }
+            Ok(signer)
+        })
         .transpose()?;
     let mac = LocalOriginSigner::for_workspace(workspace_id);
     let signer: &dyn OriginSigner = ed25519
         .as_ref()
         .map(|signer| signer as &dyn OriginSigner)
         .unwrap_or(&mac);
-    let appended = append_origin_event(
+    let appended = append_origin_event_in_current_transaction(
         connection,
         signer,
         &OriginAppendRequest {
             team_id: &member.team_id,
-            origin_node_id: &local_origin,
+            origin_node_id: local_origin,
             payload,
             required_features: Vec::new(),
             produced_at,
             body_nonce: None,
         },
     )?;
-    connection
-        .set_team_member_state(&member.member_id, state)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    connection
-        .revoke_team_member_nodes(&member.member_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    connection
-        .raise_team_invite_auth_floor(&member.team_id, produced_at, produced_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    if state == "removed" {
-        seed_team_removal_acknowledgements(
-            connection,
-            &member.team_id,
-            &local_origin,
-            &appended.event_hash,
-            appended.seq,
-            &audience,
-            produced_at,
-        )?;
+    if !connection.set_team_member_state(&member.member_id, "removed")? {
+        return Err(OriginStreamError::Db(
+            "member disappeared during removal".to_owned(),
+        ));
     }
-    Ok(TeamMemberMutationReport {
-        schema,
-        command,
-        team_id: member.team_id.clone(),
-        member_id: member.member_id.clone(),
-        origin_node_id: member.origin_node_id.clone(),
-        state: state.to_owned(),
-        mesh_primitives: vec![
-            "mesh_origin_events.append",
-            "team_members",
-            "team_member_nodes",
-            "team_invite_auth_floor",
-            "team_removal_acknowledgements",
-        ],
-    })
+    connection.revoke_team_member_nodes(&member.member_id)?;
+    connection.raise_team_invite_auth_floor(&member.team_id, produced_at, produced_at)?;
+    seed_team_removal_acknowledgements(
+        connection,
+        &member.team_id,
+        local_origin,
+        &appended.event_hash,
+        appended.seq,
+        audience,
+        produced_at,
+    )?;
+    Ok(appended.event_hash)
 }
 
 fn seed_team_removal_acknowledgements(
@@ -6341,7 +6688,8 @@ pub fn rotate_local_signing_key(
     })
 }
 
-/// Replay local origin membership events onto `team_members` in seq order.
+/// Replay local membership events. A signed removal dominates additions
+/// regardless of cross-origin ordering.
 pub fn reconcile_local_team_membership(
     connection: &DbConnection,
     workspace_id: &str,
@@ -6351,9 +6699,17 @@ pub fn reconcile_local_team_membership(
         .next()
         .ok_or_else(|| OriginStreamError::Encode("no local team genesis".to_owned()))?;
     apply_imported_team_port_migrations(connection, workspace_id)?;
-    let rows = connection
-        .list_mesh_manifest_origin_events(256)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    // Reading the replay input inside the write fence prevents a stale
+    // addition from restoring a member removed by a concurrent command.
+    connection.with_transaction_error(|| reconcile_membership_rows(connection, workspace_id, team))
+}
+
+fn reconcile_membership_rows(
+    connection: &DbConnection,
+    workspace_id: &str,
+    team: TeamRecord,
+) -> Result<TeamReconcileReport, OriginStreamError> {
+    let rows = connection.team_manifest_events(&team.team_id)?;
     let mut desired: std::collections::BTreeMap<String, (String, String, String)> =
         std::collections::BTreeMap::new();
     let mut inspected = 0_usize;
@@ -6376,30 +6732,26 @@ pub fn reconcile_local_team_membership(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(team.display_name.as_str())
                     .to_owned();
-                desired.insert(
-                    origin_node_id,
-                    ("active".to_owned(), display_name, row.produced_at.clone()),
-                );
+                desired.entry(origin_node_id).or_insert_with(|| {
+                    ("active".to_owned(), display_name, row.produced_at.clone())
+                });
             }
             TEAM_MEMBER_REMOVED_OPERATION | TEAM_LEFT_OPERATION => {
-                let origin_node_id = payload
+                let mut origin_node_id = payload
                     .document_payload
                     .get("originNodeId")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        payload
-                            .document_payload
-                            .get("memberId")
-                            .and_then(serde_json::Value::as_str)
-                            .and_then(|member_id| {
-                                connection
-                                    .get_team_member(member_id)
-                                    .ok()
-                                    .flatten()
-                                    .map(|member| member.origin_node_id)
-                            })
-                    });
+                    .map(str::to_owned);
+                if origin_node_id.is_none()
+                    && let Some(id) = payload
+                        .document_payload
+                        .get("memberId")
+                        .and_then(serde_json::Value::as_str)
+                    && let Some(member) = connection.get_team_member(id)?
+                    && member.team_id == team.team_id
+                {
+                    origin_node_id = Some(member.origin_node_id);
+                }
                 let Some(origin_node_id) = origin_node_id else {
                     continue;
                 };
@@ -6421,16 +6773,12 @@ pub fn reconcile_local_team_membership(
     let mut applied_removals = 0_usize;
     for (origin_node_id, (state, display_name, produced_at)) in desired {
         if let Some(member) = find_member_by_origin_node(connection, &origin_node_id)? {
-            if member.state == state {
+            if member.team_id != team.team_id || member.state == state {
                 continue;
             }
-            connection
-                .set_team_member_state(&member.member_id, &state)
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+            connection.set_team_member_state(&member.member_id, &state)?;
             if state == "removed" {
-                connection
-                    .revoke_team_member_nodes(&member.member_id)
-                    .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+                connection.revoke_team_member_nodes(&member.member_id)?;
                 applied_removals = applied_removals.saturating_add(1);
             } else {
                 applied_additions = applied_additions.saturating_add(1);
@@ -6443,7 +6791,11 @@ pub fn reconcile_local_team_membership(
                 &origin_node_id,
                 &display_name,
                 origin_node_id == team.origin_node_id,
-                "reconcile",
+                if origin_node_id == team.origin_node_id {
+                    "team_genesis"
+                } else {
+                    "member_added_node"
+                },
                 &produced_at,
                 None,
             )?;
@@ -7854,10 +8206,10 @@ fn persist_team_member(
         ));
     }
     if let Some(existing) = find_member_by_origin_node(connection, origin_node_id)? {
-        if existing.state != "active" {
-            connection
-                .set_team_member_state(&existing.member_id, "active")
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+        if existing.team_id != team_id || existing.state != "active" {
+            return Err(OriginStreamError::Encode(
+                "node belongs to another team or was removed".to_owned(),
+            ));
         }
         if let Some(key) = verifying_key_hex.filter(|key| key.len() == 64) {
             connection
@@ -12665,6 +13017,157 @@ mod tests {
     }
 
     #[test]
+    fn removal_binds_key_lineage_cursors_invites_and_grants_and_rolls_back() {
+        let db = open_db();
+        let workspace = "wsp_persistfixture000000000001";
+        let other = "wsp_persistfixture000000000002";
+        let node = "node_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let start = "2026-08-13T01:00:00Z";
+        let now = "2026-08-13T02:00:00Z";
+        db.insert_workspace(
+            workspace,
+            &crate::db::CreateWorkspaceInput {
+                path: "/tmp/team-removal".to_owned(),
+                name: None,
+            },
+        )
+        .expect("workspace");
+        let team = create_local_team(&db, workspace, "Analysts", start)
+            .expect("team")
+            .team;
+        let own = db.list_team_members(&team.team_id).unwrap().remove(0);
+        let preview = |ws, id| preview_team_member_removal(&db, ws, id).expect("read");
+        assert!(preview(workspace, &own.member_id).is_none());
+        let enroll = || {
+            persist_team_member(
+                &db,
+                workspace,
+                &team.team_id,
+                node,
+                "Omar",
+                false,
+                "invite_ceremony",
+                start,
+                Some(&"ab".repeat(32)),
+            )
+        };
+        let id = enroll().expect("member");
+        assert!(preview(other, &id).is_none());
+        let review = || preview(workspace, &id).expect("active");
+        let apply = |hash| remove_team_member(&db, workspace, &id, hash, now, None);
+        let initial = review();
+        assert_eq!(initial.genesis_event_hash, team.genesis_event_hash);
+        assert_eq!(initial.active_signing_keys.len(), 1);
+        assert_eq!(initial.preview_hash, review().preview_hash);
+        assert!(apply("").unwrap().is_none());
+        db.insert_team_member_signing_key(node, 2, &"cd".repeat(32), start)
+            .unwrap();
+        assert!(apply(&initial.preview_hash).unwrap().is_none());
+        let rotated = review();
+        assert_eq!(rotated.active_signing_keys.len(), 2);
+        let peer = enroll_team_pair_peer(
+            &db,
+            workspace,
+            &team.team_id,
+            node,
+            "Omar",
+            "127.0.0.1",
+            48123,
+            start,
+            other,
+        )
+        .expect("enroll");
+        assert!(apply(&rotated.preview_hash).unwrap().is_none());
+        let routed = review();
+        assert_eq!(routed.affected_peer_ids, [peer.as_str()]);
+        db.upsert_mesh_peer_cursor(&crate::db::UpsertMeshPeerCursorInput {
+            workspace_id: workspace.to_owned(),
+            peer_id: peer.clone(),
+            origin_node_id: node.to_owned(),
+            origin_workspace_id: other.to_owned(),
+            last_seq: 4,
+            tip_event_hash: Some(format!("blake3:{}", "bc".repeat(32))),
+            tip_audit_hash: None,
+            status: "current".to_owned(),
+            updated_at: Some(start.to_owned()),
+        })
+        .unwrap();
+        assert!(apply(&routed.preview_hash).unwrap().is_none());
+        let synced = review();
+        assert!(synced.origin_cutoffs.iter().any(|c| c.seq == 4));
+        let pending =
+            mint_team_invite(&db, "127.0.0.1", start, "2026-08-14T00:00:00Z").expect("invite");
+        assert!(apply(&synced.preview_hash).unwrap().is_none());
+        let invited = review();
+        assert_eq!(invited.invalidated_invite_ids, [pending.invite_id.as_str()]);
+        set_local_team_paused(&db, true, start).unwrap();
+        assert!(apply(&invited.preview_hash).unwrap().is_none());
+        set_local_team_paused(&db, false, start).unwrap();
+        assert!(apply(&invited.preview_hash).unwrap().is_none());
+
+        // Exhaust the grant generation in this memory-only store. The error
+        // comes after append, member state, keys, floor and acknowledgements.
+        let mut route = UpsertMeshPeerInput {
+            workspace_id: workspace.to_owned(),
+            peer_id: peer.clone(),
+            origin_node_id: node.to_owned(),
+            display_name: None,
+            policy_summary_json: None,
+            enabled: false,
+            last_seen_at: Some(start.to_owned()),
+        };
+        db.upsert_mesh_peer(&route).unwrap();
+        route.enabled = true;
+        db.upsert_mesh_peer(&route).unwrap();
+        let generation = || db.mesh_lane_grant_generation(workspace, &peer).unwrap();
+        let before = generation();
+        assert!(before > 0);
+        let valid = review();
+        db.execute_raw("UPDATE mesh_lane_grant_states SET grant_generation = 9223372036854775807")
+            .unwrap();
+        assert!(apply(&valid.preview_hash).unwrap().is_none());
+        let exhausted = review();
+        assert!(apply(&exhausted.preview_hash).is_err());
+        assert_eq!(review().preview_hash, exhausted.preview_hash);
+        assert!(db.list_team_removal_acks(&team.team_id).unwrap().is_empty());
+        assert_eq!(db.team_manifest_events(&team.team_id).unwrap().len(), 1);
+        db.execute_raw(&format!(
+            "UPDATE mesh_lane_grant_states SET grant_generation = {before}"
+        ))
+        .unwrap();
+        let receipt = apply(&valid.preview_hash).unwrap().expect("commit");
+        assert_eq!(receipt.state, "removed");
+        assert_eq!(receipt.acknowledged_member_ids, [own.member_id]);
+        assert!(receipt.pending_member_ids.is_empty());
+        assert!(apply(&valid.preview_hash).unwrap().is_none());
+        assert!(enroll().is_err());
+        assert_eq!(generation(), before + 1);
+        assert!(!db.get_mesh_peer(workspace, &peer).unwrap().unwrap().enabled);
+        for key in [1, 2] {
+            assert_eq!(
+                db.get_team_member_node(node, key).unwrap().unwrap().state,
+                "revoked"
+            );
+        }
+        assert_eq!(
+            db.get_team_pending_invite(&pending.invite_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "revoked"
+        );
+        let events = db.list_all_mesh_origin_events(&team.team_id, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        let event = events.iter().find(|e| e.seq == 1).unwrap();
+        assert_eq!(Some(&event.event_hash), receipt.removal_event_hash.as_ref());
+        let OriginEventPayload::Manifest(payload) = parse_stored_payload(event).unwrap() else {
+            panic!("expected a signed manifest event");
+        };
+        assert_eq!(payload.operation, TEAM_MEMBER_REMOVED_OPERATION);
+        assert_eq!(payload.document_payload["previewHash"], valid.preview_hash);
+    }
+
+    #[test]
     fn removal_acknowledgement_matrix_stays_pending_until_audience_applies() {
         let connection = open_db();
         let created = create_local_team(
@@ -12698,14 +13201,24 @@ mod tests {
             None,
         )
         .expect("peer b");
-        remove_team_member(
+        let workspace = "wsp_persistfixture000000000001";
+        let review = preview_team_member_removal(&connection, workspace, &target)
+            .unwrap()
+            .expect("preview");
+        assert_eq!(review.acknowledgement_audience.len(), 2);
+        assert!(review.active_signing_keys.is_empty());
+        let receipt = remove_team_member(
             &connection,
             "wsp_persistfixture000000000001",
             &target,
+            &review.preview_hash,
             "2026-08-13T02:00:00Z",
             None,
         )
-        .expect("remove");
+        .expect("remove")
+        .expect("current");
+        assert_eq!(receipt.acknowledged_member_ids.len(), 1);
+        assert_eq!(receipt.pending_member_ids.len(), 1);
         let acks = connection
             .list_team_removal_acks(&created.team.team_id)
             .expect("acks");
