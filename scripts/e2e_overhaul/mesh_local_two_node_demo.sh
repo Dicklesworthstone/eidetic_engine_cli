@@ -6,8 +6,8 @@ set -euo pipefail
 # EE_BINARY=/path/to/ee mesh_local_two_node_demo.sh --live-join
 # Set EE_EXPECTED_SHA256 to pin the executable. The redacted ee.test_event.v1
 # stream goes to stdout or a fresh EE_TEST_LOG_PATH. Require exit zero and
-# the complete seven records ending in "complete". No arguments runs the
-# offline golden fixture.
+# all records ending in "complete" (7 for --live-join, 17 for --live-invites,
+# 13 for --live-removals). No arguments runs the offline golden fixture.
 if [[ ( "${1:-}" == --live-join || "${1:-}" == --live-invites || "${1:-}" == --live-removals ) && $# == 1 ]]; then
     : "${EE_BINARY:?live runs need an explicit ee executable}"
     if [[ -n "${EE_TEST_LOG_PATH:-}" ]]; then
@@ -299,7 +299,7 @@ def confirm_removal(args, response, during=None):
         cleanup.callback(os.close, controller)
         cleanup.callback(os.close, terminal)
         params = command(owner, *args, human=True)
-        params.update(stdin=terminal, stdout=terminal, stderr=terminal)
+        params.update(stdin=terminal, stderr=terminal)
         proc = subprocess.Popen(**params)
         cleanup.callback(stop_process, proc)
         output = bytearray()
@@ -315,13 +315,14 @@ def confirm_removal(args, response, during=None):
         if during:
             during()
         require(os.write(controller, response) == len(response), "short terminal input")
-        code = proc.wait(timeout=timeout(45))
+        out, _ = proc.communicate(timeout=timeout(45))
         while select.select([controller], [], [], 0)[0]:
             output.extend(os.read(controller, 8192))
-        scrub(output, b"")
+        scrub(out, output)
+        require(not out, "refusal on terminal stdout")
         require((b"team_member_removal_preview_stale" if during else b"cancelled") in output,
                 "wrong terminal refusal")
-        return code
+        return proc.returncode
 
 
 def pull_from(server, client):
@@ -359,9 +360,9 @@ def removal_scenarios():
                 and "Already-synced" in data["warning"], "incomplete removal preview")
         return data
 
-    def stale(preview):
+    def stale(preview, target_args=args):
         result = {}
-        error = invoke(owner, *args, "--preview-hash", preview["previewHash"], result=result)
+        error = invoke(owner, *target_args, "--preview-hash", preview["previewHash"], result=result)
         require(error["code"] == "team_member_removal_preview_stale"
                 and "--preview" in error["details"]["previewCommand"], "wrong stale refusal")
         return result["exit"]
@@ -374,11 +375,15 @@ def removal_scenarios():
         result.update(exit=0, nodes=len(old["targetNodeIds"]), audience=len(old["remainingMembers"]),
                       unchanged=before == preview_state())
 
-    with step("refusals", dict(exit=1, decline=1, eof=1, badArgs=1, selfTarget=1, unchanged=True)) as result:
+    with step("refusals", dict(exit=1, decline=1, eof=1, badArgs="usage", selfTarget=1,
+                               wrongTarget=1, unchanged=True)) as result:
         error = invoke(owner, *args, result=result)
         require(error["code"] == "team_member_removal_confirmation_required", "missing confirmation")
+        conflict = {}
+        bad = invoke(owner, *args, "--preview", "--preview-hash", old["previewHash"], result=conflict)
+        require(conflict["exit"] == 1, "wrong argument conflict exit")
         result.update(decline=confirm_removal(args, b"no\n"), eof=confirm_removal(args, b"\x04"),
-                      badArgs=refused(owner, *args, "--preview", "--preview-hash", old["previewHash"]),
+                      badArgs=bad["code"], wrongTarget=stale(old, (*args[:-1], actor[0])),
                       selfTarget=refused(owner, *args[:-1], actor[0], "--preview"))
         result["unchanged"] = before == preview_state()
 
@@ -422,8 +427,12 @@ def removal_scenarios():
         result["retry"] = stale(current)
         grants = dict(rows(owner, "SELECT peer_id, grant_generation FROM mesh_lane_grant_states"))
         events = dict(rows(owner, "SELECT event_hash, payload_json FROM mesh_origin_events"))
-        require(json.loads(events[receipt["removalEventHash"]])["operation"] == "teamMemberRemoved",
-                "missing signed removal")
+        signed = json.loads(events[receipt["removalEventHash"]])
+        doc = signed["documentPayload"]
+        require(signed["operation"] == "teamMemberRemoved" and doc["memberId"] == target[0]
+                and all(doc[k] == current[k] == receipt[k] for k in
+                        ("originNodeId", "targetNodeIds", "previewHash", "originCutoffs")),
+                "signed removal differs from the review")
         result.update(events=len(events) - len(prior), pending=len(receipt["pendingMemberIds"]),
                       acknowledged=len(receipt["acknowledgedMemberIds"]),
                       active=len(rows(owner, "SELECT member_id FROM team_members WHERE state='active'")),
