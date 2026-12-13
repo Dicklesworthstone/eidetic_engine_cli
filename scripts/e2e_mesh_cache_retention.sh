@@ -250,9 +250,10 @@ if peer_case:
     missing = ("--index-dir", str(peer / "never-built"))
     recall("indexed", True)
     recall("fallback", True, *missing)
-    # Leave the same foreground reader open across expiry. A short relative
-    # socket name works even under a long build path. All callers use cwd=peer.
-    endpoint = "RUNTIME/read.sock"
+    # The daemon requires an absolute socket under a private parent. Leave
+    # room for the temporary bind name even under a long build directory.
+    # Keep all store data in the receiver, including its runtime directory.
+    endpoint = str(Path(tempfile.mkdtemp(prefix="ee-reader-", dir="/tmp")) / "read.sock")
     peer_env["EE_DAEMON_SEARCH_TIMEOUT_MS"] = "75000"
     with subprocess.Popen(
         [binary, "--workspace", peer, "daemon", "start", "--foreground", "--socket", endpoint, "--json"],
@@ -261,10 +262,10 @@ if peer_case:
         try:
             with step("reader_start", exit=0, ready=True) as out:
                 deadline = time.monotonic() + 60
-                while reader.poll() is None and not (peer / endpoint).is_socket() and time.monotonic() < deadline:
+                while reader.poll() is None and not Path(endpoint).is_socket() and time.monotonic() < deadline:
                     time.sleep(0.05)
-                require(reader.poll() is None and (peer / endpoint).is_socket(), "reader did not start")
-                socket_id = (peer / endpoint).stat().st_ino
+                require(reader.poll() is None and Path(endpoint).is_socket(), "reader did not start")
+                socket_id = Path(endpoint).stat().st_ino
                 status = receive("daemon", "status", "--socket", endpoint, result=out)
                 out.update(ready=status["running"])
             recall("reader_live", True, daemon=reader)
@@ -279,7 +280,7 @@ if peer_case:
                            retained=(cache / original).read_bytes() == body)
             recall("reader_expired", False, daemon=reader)
             with step("reader_stop", exit=0, sameReader=True) as out:
-                out.update(sameReader=reader.poll() is None and (peer / endpoint).stat().st_ino == socket_id)
+                out.update(sameReader=reader.poll() is None and Path(endpoint).stat().st_ino == socket_id)
                 reader.terminate()
                 out.update(exit=reader.wait(timeout=20))
         finally:
