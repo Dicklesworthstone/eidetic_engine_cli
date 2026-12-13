@@ -67,6 +67,7 @@ pub const TEAM_BODIES_CONSENT_DOMAIN: &str = "ee.team.share_bodies.consent.v1";
 pub const TEAM_CREATED_OPERATION: &str = "teamCreated";
 pub const TEAM_JOINED_OPERATION: &str = "teamJoined";
 pub const TEAM_MEMBER_REMOVED_OPERATION: &str = "teamMemberRemoved";
+const TEAM_REMOVAL_APPLIED_OPERATION: &str = "teamRemovalApplied";
 pub const TEAM_LEFT_OPERATION: &str = "teamLeft";
 pub const TEAM_MEMBER_REMOVE_SCHEMA_V1: &str = "ee.team.members.remove.v1";
 pub const TEAM_LEAVE_SCHEMA_V1: &str = "ee.team.leave.v1";
@@ -4097,11 +4098,6 @@ pub fn execute_team_steward_once(
         None,
         &chrono::Utc::now().to_rfc3339(),
     )?;
-    advance_team_removal_acknowledgements(
-        connection,
-        &workspace_id,
-        &chrono::Utc::now().to_rfc3339(),
-    )?;
     if let Some(path) = workspace_path {
         let (deferred, promoted) = retry_deferred_pairings(connection, &workspace_id, path)?;
         report.deferred_pairings = deferred;
@@ -6053,19 +6049,7 @@ pub fn remove_team_member(
             produced_at,
             workspace_path,
         )?;
-        for peer in plan.peers {
-            connection.upsert_mesh_peer_with_grant_invalidation_in_current_transaction(
-                &UpsertMeshPeerInput {
-                    workspace_id: peer.workspace_id,
-                    peer_id: peer.peer_id,
-                    origin_node_id: peer.origin_node_id,
-                    display_name: peer.display_name,
-                    policy_summary_json: peer.policy_summary_json,
-                    enabled: false,
-                    last_seen_at: Some(peer.last_seen_at),
-                },
-            )?;
-        }
+        disable_removed_peers(connection, plan.peers)?;
         for id in &report.invalidated_invite_ids {
             if !connection.revoke_team_pending_invite(id, produced_at)? {
                 return Err(OriginStreamError::Db(
@@ -6145,6 +6129,54 @@ pub fn leave_local_team(
     })
 }
 
+fn disable_removed_peers(
+    connection: &DbConnection,
+    peers: Vec<crate::db::StoredMeshPeer>,
+) -> Result<(), OriginStreamError> {
+    for peer in peers {
+        connection.upsert_mesh_peer_with_grant_invalidation_in_current_transaction(
+            &UpsertMeshPeerInput {
+                workspace_id: peer.workspace_id,
+                peer_id: peer.peer_id,
+                origin_node_id: peer.origin_node_id,
+                display_name: peer.display_name,
+                policy_summary_json: peer.policy_summary_json,
+                enabled: false,
+                last_seen_at: Some(peer.last_seen_at),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn existing_member_signer(
+    connection: &DbConnection,
+    path: &std::path::Path,
+    local_origin: &str,
+) -> Result<Ed25519OriginSigner, OriginStreamError> {
+    use crate::mesh::key_store::{MeshKeyStore, SigningKeyClass};
+
+    let unavailable =
+        || OriginStreamError::Encode("active team signing key unavailable".to_owned());
+    let store = MeshKeyStore::open_existing(path)
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    let key = store
+        .load_signing_key(local_origin, SigningKeyClass::Current)
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    let signer = Ed25519OriginSigner::from_seed(key.generation.get(), key.seed.as_bytes());
+    let binding = connection
+        .get_team_member_node(local_origin, key.generation.get())?
+        .ok_or_else(unavailable)?;
+    if binding.state != "active"
+        || binding.verifying_key_hex != hex_encode(&signer.verifying_key_bytes())
+    {
+        return Err(unavailable());
+    }
+    Ok(signer)
+}
+
 fn append_member_removal(
     connection: &DbConnection,
     workspace_id: &str,
@@ -6177,30 +6209,7 @@ fn append_member_removal(
         document_payload,
     });
     let ed25519 = workspace_path
-        .map(|path| {
-            let unavailable =
-                || OriginStreamError::Encode("active team signing key unavailable".to_owned());
-            let store = crate::mesh::key_store::MeshKeyStore::open_existing(path)
-                .map_err(|_| unavailable())?
-                .ok_or_else(unavailable)?;
-            let key = store
-                .load_signing_key(
-                    local_origin,
-                    crate::mesh::key_store::SigningKeyClass::Current,
-                )
-                .map_err(|_| unavailable())?
-                .ok_or_else(unavailable)?;
-            let signer = Ed25519OriginSigner::from_seed(key.generation.get(), key.seed.as_bytes());
-            let binding = connection
-                .get_team_member_node(local_origin, key.generation.get())?
-                .ok_or_else(unavailable)?;
-            if binding.state != "active"
-                || binding.verifying_key_hex != hex_encode(&signer.verifying_key_bytes())
-            {
-                return Err(unavailable());
-            }
-            Ok(signer)
-        })
+        .map(|path| existing_member_signer(connection, path, local_origin))
         .transpose()?;
     let mac = LocalOriginSigner::for_workspace(workspace_id);
     let signer: &dyn OriginSigner = ed25519
@@ -6264,47 +6273,131 @@ fn seed_team_removal_acknowledgements(
     Ok(())
 }
 
-/// Mark audience rows applied once a peer cursor covers the removal seq.
-pub fn advance_team_removal_acknowledgements(
+/// Called only after admission and signature verification. A peer cursor
+/// measures what *we* read from that peer. Only its signed application
+/// receipt can acknowledge what it applied from our stream.
+pub(super) fn persist_admitted_manifest(
     connection: &DbConnection,
-    workspace_id: &str,
-    acknowledged_at: &str,
-) -> Result<usize, OriginStreamError> {
-    let cursors = connection
-        .list_mesh_peer_cursors(workspace_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    let mut marked = 0_usize;
-    for cursor in cursors {
-        if matches!(cursor.status.as_str(), "blocked" | "quarantined") {
-            continue;
-        }
-        marked = marked.saturating_add(
-            connection
-                .acknowledge_team_removal_acks_for_origin(
-                    &cursor.origin_node_id,
-                    cursor.last_seq,
-                    acknowledged_at,
-                )
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?,
-        );
+    workspace_path: &std::path::Path,
+    row: &InsertMeshImportLedgerEventInput,
+    event: &InboundOriginEvent,
+) -> Result<(), OriginStreamError> {
+    let manifest = serde_json::from_value::<ManifestEventPayload>(event.payload.clone())
+        .map_err(|error| OriginStreamError::PayloadInvalid(error.to_string()))?;
+    if !matches!(
+        manifest.operation.as_str(),
+        TEAM_MEMBER_REMOVED_OPERATION | TEAM_REMOVAL_APPLIED_OPERATION
+    ) {
+        connection.insert_mesh_import_ledger_event(row)?;
+        return Ok(());
     }
-    Ok(marked)
-}
+    let invalid = || OriginStreamError::PayloadInvalid("unbound team removal".to_owned());
+    let team_id = &event.team_id;
+    let workspace_id = &row.workspace_id;
+    let document = &manifest.document_payload;
+    connection.with_transaction_error(|| {
+        let members = connection.list_team_members(team_id)?;
+        let active = |m: &StoredTeamMember| m.workspace_id == *workspace_id && m.state == "active";
+        let author = members
+            .iter()
+            .find(|m| active(m) && !m.is_self && m.origin_node_id == event.origin_node_id)
+            .ok_or_else(invalid)?;
+        let local = members
+            .iter()
+            .find(|m| active(m) && m.is_self && m.bound_via != "member_added_node")
+            .ok_or_else(invalid)?;
+        if team_is_paused(connection, team_id)?
+            || row.import_decision != "allow"
+            || row.origin_node_id != author.origin_node_id
+            || row.event_hash != event.event_hash
+            || event.seq == 0
+        {
+            return Err(invalid());
+        }
+        // Signed streams start at zero. The prior event occupies ledger
+        // position event.seq. Never materialize a detached suffix.
+        let previous = connection
+            .get_mesh_import_ledger_event(
+                workspace_id,
+                &event.origin_node_id,
+                &row.origin_workspace_id,
+                event.seq,
+            )?
+            .ok_or_else(invalid)?;
+        if event.prev_event_hash.as_ref() != Some(&previous.event_hash) {
+            return Err(invalid());
+        }
+        let stored = connection.insert_mesh_import_ledger_event(row)?;
+        if stored.import_decision != "allow" {
+            return Err(invalid());
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        if manifest.operation == TEAM_REMOVAL_APPLIED_OPERATION {
+            let hash = document["removalEventHash"].as_str().ok_or_else(invalid)?;
+            connection.acknowledge_team_removal(team_id, hash, &author.origin_node_id, &now)?;
+            return Ok(());
+        }
 
-/// Mark audience rows applied for one origin without a peer-cursor row.
-pub fn acknowledge_team_removal_audience(
-    connection: &DbConnection,
-    audience_origin_node_id: &str,
-    applied_seq: u64,
-    acknowledged_at: &str,
-) -> Result<usize, OriginStreamError> {
-    connection
-        .acknowledge_team_removal_acks_for_origin(
-            audience_origin_node_id,
-            applied_seq,
-            acknowledged_at,
-        )
-        .map_err(|error| OriginStreamError::Db(error.to_string()))
+        // Member IDs are local surrogates. Match the signed origin and
+        // derive any additional keys and route effects from local bindings.
+        let target = document["originNodeId"].as_str().ok_or_else(invalid)?;
+        if !target.starts_with("node_")
+            || target == author.origin_node_id
+            || document["previewHash"].as_str().is_none()
+            || members
+                .iter()
+                .any(|m| m.is_self && m.origin_node_id == target)
+        {
+            return Err(invalid());
+        }
+        for existing in connection.team_manifest_events(team_id)? {
+            if let OriginEventPayload::Manifest(payload) = parse_stored_payload(&existing)?
+                && payload.operation == TEAM_REMOVAL_APPLIED_OPERATION
+                && payload.document_payload["removalEventHash"] == event.event_hash
+            {
+                return Ok(());
+            }
+        }
+        let signer = existing_member_signer(connection, workspace_path, &local.origin_node_id)?;
+        let mut targets = BTreeSet::from([target.to_owned()]);
+        if let Some(member) = members.iter().find(|m| m.origin_node_id == target) {
+            for node in connection.list_all_team_member_nodes()? {
+                if node.team_id == *team_id && node.member_id == member.member_id {
+                    targets.insert(node.node_id);
+                }
+            }
+            connection.set_team_member_state(&member.member_id, "removed")?;
+            connection.revoke_team_member_nodes(&member.member_id)?;
+        }
+        let peers = connection
+            .list_mesh_peers(workspace_id)?
+            .into_iter()
+            .filter(|peer| peer.enabled && targets.contains(&peer.origin_node_id))
+            .collect();
+        disable_removed_peers(connection, peers)?;
+        let payload = OriginEventPayload::Manifest(ManifestEventPayload {
+            operation: TEAM_REMOVAL_APPLIED_OPERATION.to_owned(),
+            document_id: manifest.document_id.clone(),
+            predecessor_revision_id: None,
+            document_payload: serde_json::json!({
+                "originNodeId": target,
+                "removalEventHash": event.event_hash,
+            }),
+        });
+        append_origin_event_in_current_transaction(
+            connection,
+            &signer,
+            &OriginAppendRequest {
+                team_id,
+                origin_node_id: &local.origin_node_id,
+                payload,
+                required_features: Vec::new(),
+                produced_at: &now,
+                body_nonce: None,
+            },
+        )?;
+        Ok(())
+    })
 }
 
 /// Project an applied inbound memory event into the local memory table.
@@ -6736,7 +6829,9 @@ fn reconcile_membership_rows(
                     ("active".to_owned(), display_name, row.produced_at.clone())
                 });
             }
-            TEAM_MEMBER_REMOVED_OPERATION | TEAM_LEFT_OPERATION => {
+            TEAM_MEMBER_REMOVED_OPERATION
+            | TEAM_LEFT_OPERATION
+            | TEAM_REMOVAL_APPLIED_OPERATION => {
                 let mut origin_node_id = payload
                     .document_payload
                     .get("originNodeId")
@@ -7491,6 +7586,7 @@ pub fn join_team_with_code_on_store(
             workspace_id,
             address,
             workspace_path.map(|_| parsed.endpoint.as_str()),
+            workspace_path,
             &parsed.invite_id,
             &granted,
             &attempt.joiner_node_id,
@@ -7642,6 +7738,7 @@ pub fn join_team_with_code_on_store(
         workspace_id,
         address,
         workspace_path.map(|_| parsed.endpoint.as_str()),
+        workspace_path,
         &parsed.invite_id,
         &granted,
         &joiner_node_id,
@@ -7675,6 +7772,7 @@ fn complete_join_first_sync(
     workspace_id: &str,
     address: std::net::SocketAddr,
     enrollment_endpoint: Option<&str>,
+    workspace_path: Option<&std::path::Path>,
     invite_id: &str,
     granted: &TeamJoinGrantedV1,
     joiner_node_id: &str,
@@ -7743,6 +7841,7 @@ fn complete_join_first_sync(
         if let Err(failure) = run_join_first_sync(
             connection,
             workspace_id,
+            workspace_path,
             address,
             granted,
             joiner_node_id,
@@ -7780,6 +7879,7 @@ const JOIN_SYNC_PAGE: u32 = 32;
 fn run_join_first_sync(
     connection: &DbConnection,
     workspace_id: &str,
+    workspace_path: Option<&std::path::Path>,
     address: std::net::SocketAddr,
     granted: &TeamJoinGrantedV1,
     joiner_node_id: &str,
@@ -7837,7 +7937,15 @@ fn run_join_first_sync(
     {
         return Err(TeamJoinSyncFailure::Metadata);
     }
-    apply_join_first_sync_events(connection, workspace_id, granted, &cursor, &sync, imported)
+    apply_join_first_sync_events(
+        connection,
+        workspace_id,
+        workspace_path,
+        granted,
+        &cursor,
+        &sync,
+        imported,
+    )
 }
 
 /// This node's own origin node id, for the ingest no-echo guard (bd-1jpg7).
@@ -7892,6 +8000,7 @@ pub(crate) fn resolve_own_origin_node_id(
 fn apply_join_first_sync_events(
     connection: &DbConnection,
     workspace_id: &str,
+    workspace_path: Option<&std::path::Path>,
     granted: &TeamJoinGrantedV1,
     cursor: &SyncRoundTip,
     sync: &SyncRoundResponse,
@@ -7943,7 +8052,7 @@ fn apply_join_first_sync_events(
             return Err(TeamJoinSyncFailure::Metadata);
         }
         project_inbound_team_memory(connection, workspace_id, &inbound)?;
-        let raw_event_id = inbound.event_id;
+        let raw_event_id = inbound.event_id.clone();
         let suffix = event.event_hash.trim_start_matches("blake3:");
         let compact = suffix.chars().take(24).collect::<String>();
         let event_id = if raw_event_id.starts_with("mesh_evt_") {
@@ -7951,14 +8060,14 @@ fn apply_join_first_sync_events(
         } else {
             format!("mesh_evt_{compact}")
         };
-        connection.insert_mesh_import_ledger_event(&InsertMeshImportLedgerEventInput {
+        let row = InsertMeshImportLedgerEventInput {
             workspace_id: workspace_id.to_owned(),
             event_id,
             origin_node_id: event.origin_node_id.clone(),
             origin_workspace_id: event.origin_workspace_id.clone(),
             producer_peer_id: Some(producer_peer_id.clone()),
             seq: event.seq + 1,
-            prev_event_hash: inbound.prev_event_hash,
+            prev_event_hash: inbound.prev_event_hash.clone(),
             event_hash: event.event_hash.clone(),
             event_kind: "create".to_owned(),
             logical_memory_id: format!("mem_{compact}"),
@@ -7973,7 +8082,15 @@ fn apply_join_first_sync_events(
             policy_decision_json: None,
             event_json: event.payload_json.clone(),
             imported_at: None,
-        })?;
+        };
+        if let Some(path) = workspace_path
+            && inbound.payload_schema
+                == crate::mesh::origin_stream::MANIFEST_EVENT_PAYLOAD_SCHEMA_V1
+        {
+            persist_admitted_manifest(connection, path, &row, &inbound)?;
+        } else {
+            connection.insert_mesh_import_ledger_event(&row)?;
+        }
         *imported += 1;
         last_seq = event.seq;
         previous = Some(&event.event_hash);
@@ -8204,6 +8321,21 @@ fn persist_team_member(
         return Err(OriginStreamError::Encode(
             "team member workspace_id must be wsp_ + 26 chars".to_owned(),
         ));
+    }
+    // A peer may have been offline through both admission and removal.
+    // The signed local receipt persists the tombstone even without a row.
+    for event in connection.team_manifest_events(team_id)? {
+        if let OriginEventPayload::Manifest(payload) = parse_stored_payload(&event)?
+            && matches!(
+                payload.operation.as_str(),
+                TEAM_MEMBER_REMOVED_OPERATION
+                    | TEAM_REMOVAL_APPLIED_OPERATION
+                    | TEAM_LEFT_OPERATION
+            )
+            && payload.document_payload["originNodeId"] == origin_node_id
+        {
+            return Err(OriginStreamError::Encode("node was removed".to_owned()));
+        }
     }
     if let Some(existing) = find_member_by_origin_node(connection, origin_node_id)? {
         if existing.team_id != team_id || existing.state != "active" {
@@ -10790,6 +10922,7 @@ mod tests {
             let result = apply_join_first_sync_events(
                 &joiner,
                 "wsp_joinworkspace0000000000001",
+                None,
                 &granted,
                 cursor,
                 response,
@@ -13245,14 +13378,22 @@ mod tests {
         assert!(listed.admission.local_tier1_unaffected);
         assert_eq!(listed.admission.max_event_batch_count, 512);
         assert_eq!(listed.admission.max_body_fetch_bytes, 512 * 1024);
-        let marked = acknowledge_team_removal_audience(
-            &connection,
-            "node_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            32,
-            "2026-08-13T02:30:00Z",
-        )
-        .expect("ack");
-        assert_eq!(marked, 1);
+        let hash = receipt
+            .removal_event_hash
+            .as_deref()
+            .expect("signed removal");
+        let acknowledge = |team, event, node| {
+            connection
+                .acknowledge_team_removal(team, event, node, "2026-08-13T02:30:00Z")
+                .expect("ack")
+        };
+        let team = &created.team.team_id;
+        let peer = "node_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(!acknowledge("team_other", hash, peer));
+        assert!(!acknowledge(team, &created.team.genesis_event_hash, peer));
+        assert!(!acknowledge(team, hash, &receipt.origin_node_id));
+        assert!(acknowledge(team, hash, peer));
+        assert!(!acknowledge(team, hash, peer));
         let healthy = inspect_team_health(&connection, "wsp_persistfixture000000000001", None)
             .expect("healthy");
         assert!(

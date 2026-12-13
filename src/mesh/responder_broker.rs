@@ -2633,6 +2633,37 @@ fn refresh_durable_route_authority(
     Ok(())
 }
 
+/// A session can wait for a request across a membership or grant change.
+/// Re-read the durable authority after the wait and before sending data.
+fn check_frame_authority(route: &RegisteredResponderRoute) -> Result<(), ResponderBrokerError> {
+    let Some(path) = route.database_path.as_ref() else {
+        return Ok(());
+    };
+    let unavailable = ResponderBrokerError::RouteUnavailable;
+    let db = DbConnection::open_file_read_only(path)
+        .map_err(|_| ResponderBrokerError::RouteUnavailable)?;
+    let workspace = &route.expectations.responder_workspace_id;
+    let peer = db
+        .get_mesh_peer(workspace, &route.peer_handle)
+        .map_err(|_| ResponderBrokerError::RouteUnavailable)?
+        .ok_or(ResponderBrokerError::RouteUnavailable)?;
+    if !peer.enabled
+        || peer.origin_node_id != route.expectations.initiator_node_id
+        || !peer.transport_identity.is_some_and(|identity| {
+            identity.key_generation == route.peer_transport_key_generation
+                && identity.stable_node_id == route.expectations.initiator_stable_id
+                && identity.tailnet_id == route.expectations.tailnet_id
+        })
+        || db
+            .mesh_lane_grant_generation(workspace, &route.peer_handle)
+            .map_err(|_| ResponderBrokerError::RouteUnavailable)?
+            != route.grant_generation
+    {
+        return Err(unavailable);
+    }
+    Ok(())
+}
+
 fn load_route_pair_key(
     route: &RegisteredResponderRoute,
 ) -> Result<crate::mesh::key_store::SecretBytes, ResponderBrokerError> {
@@ -3932,6 +3963,7 @@ async fn serve_authenticated_sync_round(
             break request;
         }
     };
+    check_frame_authority(&authenticated_route)?;
     let peer_id = session.binding().initiator_node_id.clone();
     {
         let mut state = admission
@@ -3976,6 +4008,7 @@ async fn serve_authenticated_sync_round(
             .map_err(ResponderBrokerError::Session)?;
         serde_json::to_value(&processed).map_err(|_| ResponderBrokerError::TransportUnavailable)?
     };
+    check_frame_authority(&authenticated_route)?;
     let result = session
         .send_response(
             cx,

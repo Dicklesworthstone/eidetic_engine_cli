@@ -1551,9 +1551,10 @@ fn removal_refusal(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> ProcessExitCode {
-    let id = if args.member_id.starts_with("mbr_")
-        && args.member_id.len() == 36
-        && args.member_id[4..].bytes().all(|b| b.is_ascii_hexdigit())
+    let id = if args
+        .member_id
+        .strip_prefix("mbr_")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         args.member_id.as_str()
     } else {
@@ -1561,7 +1562,7 @@ fn removal_refusal(
     };
     let preview = format!("ee team members remove --member-id {id} --preview --workspace . --json");
     let repair = format!(
-        "Check ee team members list and team pause status. In the same workspace and database, review {preview} and pass data.previewHash with --preview-hash."
+        "Check ee team status. In the same workspace and database, review {preview} and pass data.previewHash with --preview-hash."
     );
     let mode = super::ErrorRenderMode::from(cli.renderer());
     if mode == super::ErrorRenderMode::Human {

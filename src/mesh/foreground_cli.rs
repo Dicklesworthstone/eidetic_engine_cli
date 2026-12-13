@@ -1936,45 +1936,58 @@ fn persist_sync_round_events(
         {
             continue;
         }
-        if connection
-            .insert_mesh_import_ledger_event(&InsertMeshImportLedgerEventInput {
-                workspace_id: snapshot.workspace_id.clone(),
-                event_id,
-                origin_node_id: event.origin_node_id.clone(),
-                origin_workspace_id: event.origin_workspace_id.clone(),
-                producer_peer_id: Some(producer_peer_id.to_owned()),
-                seq,
-                prev_event_hash,
-                event_hash: event.event_hash.clone(),
-                event_kind: "create".to_owned(),
-                logical_memory_id: ledger_memory_id(&event.event_hash),
-                content_hash: event.event_hash.clone(),
-                material_lane: "metadata".to_owned(),
-                redaction_class: "metadataOnly".to_owned(),
-                trust_lane: "peerAgent".to_owned(),
-                import_decision: import_decision.to_owned(),
-                local_memory_id: None,
-                body_cache_key: inbound.as_ref().and_then(|event| {
-                    serde_json::from_value::<crate::mesh::origin_stream::MemoryEventPayload>(
-                        event.payload.clone(),
-                    )
-                    .ok()
-                    .filter(|payload| {
-                        matches!(
-                            payload.body_representation.as_deref(),
-                            Some("exact" | "already_redacted")
-                        ) && payload.logical_memory_id.starts_with("mem_")
-                    })
-                    .map(|payload| {
-                        crate::mesh::team::team_body_cache_key(&payload.logical_memory_id)
-                    })
-                }),
-                policy_failure_surface_json: None,
-                policy_decision_json: None,
-                event_json: event.payload_json.clone(),
-                imported_at: None,
-            })
-            .is_ok()
+        let persist = |row: &InsertMeshImportLedgerEventInput| {
+            if let Some(signed) = inbound.as_ref()
+                && may_append
+                && signed.payload_schema
+                    == crate::mesh::origin_stream::MANIFEST_EVENT_PAYLOAD_SCHEMA_V1
+            {
+                return crate::mesh::team::persist_admitted_manifest(
+                    &connection,
+                    std::path::Path::new(&snapshot.workspace_path),
+                    row,
+                    signed,
+                );
+            }
+            connection.insert_mesh_import_ledger_event(row)?;
+            Ok(())
+        };
+        if persist(&InsertMeshImportLedgerEventInput {
+            workspace_id: snapshot.workspace_id.clone(),
+            event_id,
+            origin_node_id: event.origin_node_id.clone(),
+            origin_workspace_id: event.origin_workspace_id.clone(),
+            producer_peer_id: Some(producer_peer_id.to_owned()),
+            seq,
+            prev_event_hash,
+            event_hash: event.event_hash.clone(),
+            event_kind: "create".to_owned(),
+            logical_memory_id: ledger_memory_id(&event.event_hash),
+            content_hash: event.event_hash.clone(),
+            material_lane: "metadata".to_owned(),
+            redaction_class: "metadataOnly".to_owned(),
+            trust_lane: "peerAgent".to_owned(),
+            import_decision: import_decision.to_owned(),
+            local_memory_id: None,
+            body_cache_key: inbound.as_ref().and_then(|event| {
+                serde_json::from_value::<crate::mesh::origin_stream::MemoryEventPayload>(
+                    event.payload.clone(),
+                )
+                .ok()
+                .filter(|payload| {
+                    matches!(
+                        payload.body_representation.as_deref(),
+                        Some("exact" | "already_redacted")
+                    ) && payload.logical_memory_id.starts_with("mem_")
+                })
+                .map(|payload| crate::mesh::team::team_body_cache_key(&payload.logical_memory_id))
+            }),
+            policy_failure_surface_json: None,
+            policy_decision_json: None,
+            event_json: event.payload_json.clone(),
+            imported_at: None,
+        })
+        .is_ok()
         {
             persisted = persisted.saturating_add(1);
             if may_append {
@@ -6104,6 +6117,182 @@ max_bytes = 1048576
         };
         let outcome = persist_sync_round_events(&snapshot, "peer_live", &[event]);
         assert_eq!(outcome, MeshForegroundSyncPeerOutcome::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signed_removal_survives_offline_replay_and_requires_the_exact_receipt() {
+        use crate::mesh::bootstrap_envelope::SyncRoundEvent;
+        use crate::mesh::team;
+
+        let start = "2026-08-13T00:00:00Z";
+        let now = "2026-08-13T01:00:00Z";
+        let ws = PERSIST_WORKSPACE_ID;
+        let other = "wsp_joinworkspace0000000000001";
+        let offline = "node_cccccccccccccccccccccccccccccccc";
+        let target = "node_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let (owner_path, owner_db) = persist_fixture_workspace("remover");
+        let (path, db) = persist_fixture_workspace("offline");
+        let owner = DbConnection::open_file(&owner_db).unwrap();
+        let remote = DbConnection::open_file(&db).unwrap();
+        let root =
+            team::create_local_team_with_store(&owner, ws, "Analysts", start, Some(&owner_path))
+                .unwrap()
+                .team;
+        let id = &root.team_id;
+        let key = |store: &DbConnection, node: &str| {
+            store
+                .get_team_member_node(node, 1)
+                .unwrap()
+                .unwrap()
+                .verifying_key_hex
+        };
+        let grant = team::TeamJoinGrantedV1 {
+            schema: team::TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
+            team_id: id.clone(),
+            origin_node_id: root.origin_node_id.clone(),
+            display_name: root.display_name.clone(),
+            hello_port: root.hello_port,
+            genesis_event_hash: root.genesis_event_hash.clone(),
+            pair_confirmation: String::new(),
+            origin_workspace_id: ws.to_owned(),
+        };
+        team::persist_granted_join_with_store(
+            &remote,
+            ws,
+            &grant,
+            offline,
+            "Offline",
+            start,
+            Some(&path),
+            Some(&key(&owner, &root.origin_node_id)),
+        )
+        .unwrap();
+        let enroll = |store: &DbConnection, node: &str| {
+            team::enroll_team_pair_peer(
+                store,
+                ws,
+                id,
+                node,
+                "Peer",
+                "127.0.0.1",
+                48123,
+                start,
+                other,
+            )
+            .unwrap()
+        };
+        let member = |store: &DbConnection, node: &str| {
+            store
+                .list_team_members(id)
+                .unwrap()
+                .into_iter()
+                .find(|m| m.origin_node_id == node)
+                .unwrap()
+        };
+        enroll(&owner, target);
+        let victim = member(&owner, target).member_id;
+        let preview = || {
+            team::preview_team_member_removal(&owner, ws, &victim)
+                .unwrap()
+                .unwrap()
+        };
+        let apply = |hash| {
+            team::remove_team_member(&owner, ws, &victim, hash, now, Some(&owner_path)).unwrap()
+        };
+        let old = preview();
+        let audience_peer = enroll(&owner, offline);
+        let sender_peer = enroll(&remote, &root.origin_node_id);
+        let removed_peer = enroll(&remote, target);
+        let audience = member(&owner, offline);
+        owner
+            .insert_team_member_node(&crate::db::InsertTeamMemberNodeInput {
+                node_id: offline.to_owned(),
+                member_id: audience.member_id.clone(),
+                team_id: id.clone(),
+                verifying_key_hex: key(&remote, offline),
+                signing_key_generation: 1,
+                state: "active".to_owned(),
+                bound_at: start.to_owned(),
+            })
+            .unwrap();
+        assert!(apply(&old.preview_hash).is_none());
+        assert_eq!(member(&owner, target).state, "active");
+        let receipt = apply(&preview().preview_hash).expect("current audience");
+        assert_eq!(receipt.pending_member_ids, [audience.member_id]);
+        assert_eq!(member(&remote, target).state, "active");
+        let page = |store: &DbConnection, node: &str| {
+            store
+                .list_mesh_origin_events(id, node, 0, 10)
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    let event = crate::mesh::origin_stream::inbound_from_stored(&row).unwrap();
+                    SyncRoundEvent {
+                        origin_node_id: node.to_owned(),
+                        origin_workspace_id: other.to_owned(),
+                        seq: row.seq,
+                        event_hash: row.event_hash,
+                        payload_json: serde_json::to_string(&event).unwrap(),
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let removal = page(&owner, &root.origin_node_id);
+        let observer = persist_snapshot(path, db);
+        let sender = persist_snapshot(owner_path.clone(), owner_db);
+        let pending = || {
+            DbConnection::open_file(&sender.database_path)
+                .unwrap()
+                .list_team_removal_acks(id)
+                .unwrap()
+                .iter()
+                .filter(|ack| ack.acknowledged_at.is_none())
+                .count()
+        };
+        drop(remote);
+        assert_eq!(removal.len(), 2);
+        let receive = |events: &[SyncRoundEvent]| {
+            super::persist_sync_round_events(&observer, &sender_peer, events)
+        };
+        // A detached suffix must not create a receipt.
+        assert_eq!(receive(&removal[1..]).events_accepted, 0);
+        assert_eq!(receive(&removal).events_accepted, 2);
+        assert_eq!(receive(&removal).events_duplicate, 2);
+        let remote = DbConnection::open_file(&observer.database_path).unwrap();
+        assert_eq!(member(&remote, target).state, "removed");
+        assert!(
+            !remote
+                .get_mesh_peer(ws, &removed_peer)
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            remote
+                .get_mesh_peer(ws, &sender_peer)
+                .unwrap()
+                .unwrap()
+                .enabled
+        );
+        let replies = page(&remote, offline);
+        assert_eq!(replies.len(), 2);
+        assert_eq!(pending(), 1);
+        let respond = |events: &[SyncRoundEvent]| {
+            super::persist_sync_round_events(&sender, &audience_peer, events)
+        };
+        assert_eq!(respond(&replies[..1]).events_accepted, 1);
+        assert_eq!(pending(), 1);
+        let mut forged = replies[1].clone();
+        let mut value: serde_json::Value = serde_json::from_str(&forged.payload_json).unwrap();
+        value["signature"] = serde_json::json!("invalid");
+        forged.payload_json = value.to_string();
+        assert_eq!(respond(&[forged]).events_accepted, 0);
+        assert_eq!(pending(), 1);
+        assert_eq!(respond(&replies[1..]).events_accepted, 1);
+        assert_eq!(pending(), 0);
+        assert_eq!(respond(&replies).events_duplicate, 2);
+        assert_eq!(page(&owner, &root.origin_node_id).len(), 2);
     }
 
     #[cfg(unix)]

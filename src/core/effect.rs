@@ -2197,6 +2197,31 @@ impl EffectManifest {
         effect
     }
 
+    fn foreground_sync_effect(command: &'static str) -> CommandEffect {
+        CommandEffect::external_io_write(
+            command,
+            vec![
+                "mesh_peers",
+                "mesh_peer_cursors",
+                "mesh_import_ledger",
+                "mesh_origin_events",
+                "mesh_origin_dispositions",
+                "mesh_lane_grant_states",
+                "team_members",
+                "team_member_nodes",
+                "team_member_signing_keys",
+                "team_removal_acknowledgements",
+                "memories",
+                "mesh_body_cache_metadata",
+                "search_index_jobs",
+                "audit_log",
+            ],
+            Vec::new(),
+            "origin peer cursor plus event content hash",
+            "Exchange foreground sync pages with peers and apply admitted events and signed removals",
+        )
+    }
+
     fn external_io_write_commands() -> Vec<CommandEffect> {
         let mut invite = CommandEffect::external_io_write(
             "team invite",
@@ -2242,6 +2267,8 @@ impl EffectManifest {
                 "team_join_attempts",
                 "team_invite_auth_floor",
                 "mesh_peers",
+                "mesh_lane_grant_states",
+                "team_removal_acknowledgements",
                 "mesh_origin_events",
                 "mesh_import_ledger",
                 "mesh_peer_cursors",
@@ -2402,6 +2429,10 @@ impl EffectManifest {
             ),
             invite,
             join,
+            // Both commands run the same foreground transport and apply
+            // signed membership changes together with the inbound ledger.
+            Self::foreground_sync_effect("mesh sync"),
+            Self::foreground_sync_effect("team sync"),
             CommandEffect::external_io_write(
                 "team members revalidate",
                 vec!["team_member_identity"],
@@ -2412,6 +2443,9 @@ impl EffectManifest {
             CommandEffect::external_io_write(
                 "team steward run-once",
                 vec![
+                    "mesh_origin_events",
+                    "mesh_peer_cursors",
+                    "mesh_lane_grant_states",
                     "team_members",
                     "team_member_nodes",
                     "team_member_signing_keys",
@@ -2634,27 +2668,6 @@ impl EffectManifest {
                 vec!["mesh_peers", "mesh_import_ledger", "search_index_jobs"],
                 "origin peer cursor plus event content hash",
                 "Import a mesh artifact by replaying idempotent peer events",
-            ),
-            // Honest classification (bd-6dmhw): the production sync transport
-            // is a deliberate no-op until M1 real transport lands
-            // (bd-tc-epic-qzk7o.3.x); the command performs no peer network
-            // I/O today. Restore external_io_write with the transport.
-            CommandEffect::append_only_write(
-                "mesh sync",
-                vec!["mesh_peers", "mesh_import_ledger", "search_index_jobs"],
-                "origin peer cursor plus event content hash",
-                "Run one foreground sync cycle over locally available peer state; network transport is deferred",
-            ),
-            // `ee team sync` checks team posture and then calls
-            // `handle_mesh_sync` directly (src/cli/team.rs), so its blast
-            // radius is `mesh sync`'s, not a separate one. Declared next to it
-            // deliberately: if the `mesh sync` surface changes, this row has to
-            // change with it (bd-qked7).
-            CommandEffect::append_only_write(
-                "team sync",
-                vec!["mesh_peers", "mesh_import_ledger", "search_index_jobs"],
-                "origin peer cursor plus event content hash",
-                "Refuse while the team is paused, then delegate one foreground mesh sync cycle",
             ),
             CommandEffect::append_only_write(
                 "verification ingest",

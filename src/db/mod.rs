@@ -22753,31 +22753,29 @@ impl DbConnection {
         rows.iter().map(stored_team_removal_ack_from_row).collect()
     }
 
-    /// Mark pending audience rows applied once `applied_seq` covers the removal.
-    pub fn acknowledge_team_removal_acks_for_origin(
+    /// A receipt identifies one signed removal and its audience signer.
+    /// Incoming cursor positions are unrelated to the local removal stream.
+    pub(crate) fn acknowledge_team_removal(
         &self,
+        team_id: &str,
+        removal_event_hash: &str,
         audience_origin_node_id: &str,
-        applied_seq: u64,
         acknowledged_at: &str,
-    ) -> Result<usize> {
-        let applied_seq = i64::try_from(applied_seq).map_err(|_| DbError::MalformedRow {
-            operation: DbOperation::Execute,
-            message: "applied_seq must fit i64".to_owned(),
-        })?;
+    ) -> Result<bool> {
         let changed = self.execute_for(
             DbOperation::Execute,
             "UPDATE team_removal_acknowledgements
-             SET acknowledged_at = ?3
-             WHERE audience_origin_node_id = ?1
-               AND acknowledged_at IS NULL
-               AND removal_seq <= ?2",
+             SET acknowledged_at = ?4
+             WHERE team_id = ?1 AND removal_event_hash = ?2
+               AND audience_origin_node_id = ?3 AND acknowledged_at IS NULL",
             &[
+                Value::Text(team_id.to_owned()),
+                Value::Text(removal_event_hash.to_owned()),
                 Value::Text(audience_origin_node_id.to_owned()),
-                Value::BigInt(applied_seq),
                 Value::Text(acknowledged_at.to_owned()),
             ],
         )?;
-        Ok(usize::try_from(changed).unwrap_or(0))
+        Ok(changed == 1)
     }
 
     /// Persist one authenticated admission peer snapshot.
