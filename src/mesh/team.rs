@@ -2904,7 +2904,10 @@ fn record_inbound_body_placeholder(
     Ok(())
 }
 
-fn body_ref_field(row: &crate::db::StoredMeshBodyCacheMetadata, field: &str) -> Option<String> {
+pub(super) fn body_ref_field(
+    row: &crate::db::StoredMeshBodyCacheMetadata,
+    field: &str,
+) -> Option<String> {
     row.body_ref_json
         .as_deref()
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
