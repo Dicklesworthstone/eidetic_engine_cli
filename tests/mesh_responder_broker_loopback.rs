@@ -176,20 +176,34 @@ where
         .map_err(|error| format!("asupersync runtime failed: {error}"))?
 }
 
-/// Keep the regression watchdog outside the runtime under test. An async
-/// timeout around the old broken accept would itself re-poll the socket and
-/// accidentally deliver the cancellation that the product failed to observe.
-fn lifecycle_test_child(test_name: &str) -> TestResult<bool> {
+fn lifecycle_parent_command(test_name: &str) -> TestResult<Option<Command>> {
     const CHILD_MARKER: &str = "EE_MESH_RESPONDER_LIFECYCLE_TEST_CHILD";
     if std::env::var(CHILD_MARKER).as_deref() == Ok(test_name) {
-        return Ok(true);
+        return Ok(None);
     }
-    let mut child = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
         .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
         .env(CHILD_MARKER, test_name)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(Some(command))
+}
+
+fn lifecycle_test_child(test_name: &str) -> TestResult<bool> {
+    let Some(command) = lifecycle_parent_command(test_name)? else {
+        return Ok(true);
+    };
+    watch_lifecycle_child(test_name, command)?;
+    Ok(false)
+}
+
+/// Keep the regression watchdog outside the runtime under test. An async
+/// timeout around the old broken accept would itself re-poll the socket and
+/// accidentally deliver the cancellation that the product failed to observe.
+fn watch_lifecycle_child(test_name: &str, mut command: Command) -> TestResult {
+    let mut child = command
         .spawn()
         .map_err(|error| format!("start lifecycle regression {test_name}: {error}"))?;
     let started = Instant::now();
@@ -215,7 +229,7 @@ fn lifecycle_test_child(test_name: &str) -> TestResult<bool> {
                     String::from_utf8_lossy(&output.stderr),
                 ));
             }
-            return Ok(false);
+            return Ok(());
         }
         if started.elapsed() >= watchdog {
             let _ = child.kill();
@@ -2234,6 +2248,7 @@ fn route_with_database(
     registered
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct ControlRouteFixture {
     workspace_path: PathBuf,
     database_path: PathBuf,
@@ -2440,15 +2455,26 @@ impl ControlRouteFixture {
 
 #[test]
 fn control_registration_rebinds_live_routes_on_the_same_listener_address() -> TestResult {
-    if !lifecycle_test_child(
-        "control_registration_rebinds_live_routes_on_the_same_listener_address",
-    )? {
-        return Ok(());
+    const TEST: &str = "control_registration_rebinds_live_routes_on_the_same_listener_address";
+    const ROUTES: &str = "EE_TEST_CONTROL_ROUTES";
+    if let Some(mut command) = lifecycle_parent_command(TEST)? {
+        // Both migrations can outlast the watchdog on a busy builder. Keep
+        // the stores alive in the parent and time only the live lifecycle.
+        let workspace_a = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace_b = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let routes = [
+            ControlRouteFixture::seed(workspace_a.path(), "a")?,
+            ControlRouteFixture::seed(workspace_b.path(), "b")?,
+        ];
+        command.env(
+            ROUTES,
+            serde_json::to_string(&routes).map_err(|error| error.to_string())?,
+        );
+        return watch_lifecycle_child(TEST, command);
     }
-    let workspace_a = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let workspace_b = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let route_a = ControlRouteFixture::seed(workspace_a.path(), "a")?;
-    let route_b = ControlRouteFixture::seed(workspace_b.path(), "b")?;
+    let [route_a, route_b]: [ControlRouteFixture; 2] =
+        serde_json::from_str(&std::env::var(ROUTES).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
     let local_api_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     let fake = FakeLocalApi::spawn_until_stopped(local_api_dir.path())?;
     let control_path = local_api_dir.path().join("responder.sock");
