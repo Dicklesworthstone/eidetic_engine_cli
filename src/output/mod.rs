@@ -12063,6 +12063,7 @@ fn team_result_definition(id: &str, command: &str) -> String {
                 }))),
                 "originCutoffs": array(object(json!({
                     "originNodeId": text, "originWorkspaceId": nullable, "peerId": nullable,
+                    "signingKeyGeneration": {"type": ["integer", "null"], "minimum": 0},
                     "seq": count, "eventHash": nullable, "auditHash": nullable, "status": text
                 }))),
                 "remainingMembers": array(object(json!({

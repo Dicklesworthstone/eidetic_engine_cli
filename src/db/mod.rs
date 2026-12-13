@@ -22282,7 +22282,7 @@ impl DbConnection {
         &self,
         input: &CreateMeshOriginEventInput,
     ) -> std::result::Result<(), MeshOriginAppendError> {
-        let tip = self.mesh_origin_tip_row(&input.team_id, &input.origin_node_id)?;
+        let tip = self.mesh_origin_tip(&input.team_id, &input.origin_node_id)?;
         let chain_ok = match &tip {
             None => input.seq == 0 && input.prev_event_hash.is_none(),
             Some((tip_seq, tip_hash)) => {
@@ -22335,14 +22335,16 @@ impl DbConnection {
         Ok(())
     }
 
-    fn mesh_origin_tip_row(
+    /// Read the generation from the tip itself. The current signer may
+    /// already have rotated since the last event.
+    pub(crate) fn mesh_origin_signing_tip(
         &self,
         team_id: &str,
         origin_node_id: &str,
-    ) -> Result<Option<(u64, String)>> {
+    ) -> Result<Option<(u64, String, u64)>> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT seq, event_hash FROM mesh_origin_events WHERE team_id = ?1 AND origin_node_id = ?2 ORDER BY seq DESC LIMIT 1",
+            "SELECT seq, event_hash, signing_key_generation FROM mesh_origin_events WHERE team_id = ?1 AND origin_node_id = ?2 ORDER BY seq DESC LIMIT 1",
             &[
                 Value::Text(team_id.to_string()),
                 Value::Text(origin_node_id.to_string()),
@@ -22353,6 +22355,7 @@ impl DbConnection {
                 Ok((
                     required_u64(row, 0, DbOperation::Query, "seq")?,
                     required_text(row, 1, DbOperation::Query, "event_hash")?.to_string(),
+                    required_u64(row, 2, DbOperation::Query, "signing_key_generation")?,
                 ))
             })
             .transpose()
@@ -22364,7 +22367,9 @@ impl DbConnection {
         team_id: &str,
         origin_node_id: &str,
     ) -> Result<Option<(u64, String)>> {
-        self.mesh_origin_tip_row(team_id, origin_node_id)
+        Ok(self
+            .mesh_origin_signing_tip(team_id, origin_node_id)?
+            .map(|(seq, hash, _)| (seq, hash)))
     }
 
     /// List origin events for one origin from `from_seq` (inclusive), ascending.

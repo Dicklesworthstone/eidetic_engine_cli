@@ -5738,6 +5738,7 @@ pub struct RemovalCutoff {
     origin_node_id: String,
     origin_workspace_id: Option<String>,
     peer_id: Option<String>,
+    signing_key_generation: Option<u64>,
     seq: u64,
     event_hash: Option<String>,
     audit_hash: Option<String>,
@@ -5793,23 +5794,46 @@ fn removal_cutoffs(
 ) -> Result<Vec<RemovalCutoff>, OriginStreamError> {
     let mut cutoffs = Vec::new();
     for id in origins {
-        let tip = connection.mesh_origin_tip(team_id, id)?;
+        let tip = connection.mesh_origin_signing_tip(team_id, id)?;
         cutoffs.push(RemovalCutoff {
             origin_node_id: id.clone(),
             origin_workspace_id: None,
             peer_id: None,
-            seq: tip.as_ref().map_or(0, |(seq, _)| *seq),
-            event_hash: tip.map(|(_, hash)| hash),
+            signing_key_generation: tip.as_ref().map(|(_, _, generation)| *generation),
+            seq: tip.as_ref().map_or(0, |(seq, _, _)| *seq),
+            event_hash: tip.map(|(_, hash, _)| hash),
             audit_hash: None,
             status: "local".to_owned(),
         });
     }
     for cursor in connection.list_mesh_peer_cursors(workspace_id)? {
         if origins.contains(&cursor.origin_node_id) {
+            // A peer cursor may be empty or refer to unsigned metadata. Only
+            // attribute a key to the exact admitted event at this frontier.
+            let mut signing_key_generation = None;
+            if let Some(hash) = &cursor.tip_event_hash
+                && let Some(position) = cursor.last_seq.checked_add(1)
+                && let Some(row) = connection.get_mesh_import_ledger_event(
+                    workspace_id,
+                    &cursor.origin_node_id,
+                    &cursor.origin_workspace_id,
+                    position,
+                )?
+                && row.import_decision == "allow"
+                && row.event_hash == *hash
+                && let Ok(event) = serde_json::from_str::<InboundOriginEvent>(&row.event_json)
+                && event.team_id == team_id
+                && event.origin_node_id == cursor.origin_node_id
+                && event.seq == cursor.last_seq
+                && event.event_hash == *hash
+            {
+                signing_key_generation = Some(event.signing_key_generation);
+            }
             cutoffs.push(RemovalCutoff {
                 origin_node_id: cursor.origin_node_id,
                 origin_workspace_id: Some(cursor.origin_workspace_id),
                 peer_id: Some(cursor.peer_id),
+                signing_key_generation,
                 seq: cursor.last_seq,
                 event_hash: cursor.tip_event_hash,
                 audit_hash: cursor.tip_audit_hash,
@@ -13190,6 +13214,10 @@ mod tests {
         let apply = |hash| remove_team_member(&db, workspace, &id, hash, now, None);
         let initial = review();
         assert_eq!(initial.genesis_event_hash, team.genesis_event_hash);
+        assert!(initial.origin_cutoffs.iter().any(|cutoff| {
+            cutoff.event_hash.as_ref() == Some(&team.genesis_event_hash)
+                && cutoff.signing_key_generation == Some(1)
+        }));
         assert_eq!(initial.active_signing_keys.len(), 1);
         assert_eq!(initial.preview_hash, review().preview_hash);
         assert!(apply("").unwrap().is_none());
@@ -13227,7 +13255,12 @@ mod tests {
         .unwrap();
         assert!(apply(&routed.preview_hash).unwrap().is_none());
         let synced = review();
-        assert!(synced.origin_cutoffs.iter().any(|c| c.seq == 4));
+        assert!(
+            synced
+                .origin_cutoffs
+                .iter()
+                .any(|c| c.seq == 4 && c.signing_key_generation.is_none())
+        );
         let pending =
             mint_team_invite(&db, "127.0.0.1", start, "2026-08-14T00:00:00Z").expect("invite");
         assert!(apply(&synced.preview_hash).unwrap().is_none());
@@ -13352,6 +13385,16 @@ mod tests {
         .expect("current");
         assert_eq!(receipt.acknowledged_member_ids.len(), 1);
         assert_eq!(receipt.pending_member_ids.len(), 1);
+        let schema = serde_json::from_str(&crate::output::render_schema_export_json(Some(
+            TEAM_MEMBER_REMOVE_SCHEMA_V1,
+        )))
+        .unwrap();
+        for report in [&review, &receipt] {
+            let mut value = serde_json::to_value(report).unwrap();
+            crate::testing::validate_json_schema_instance(&value, &schema).unwrap();
+            value["removalEventHash"] = serde_json::json!(42);
+            assert!(crate::testing::validate_json_schema_instance(&value, &schema).is_err());
+        }
         let acks = connection
             .list_team_removal_acks(&created.team.team_id)
             .expect("acks");
