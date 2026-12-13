@@ -6936,6 +6936,9 @@ pub fn assemble_draft_with_profile_and_options(
     )
 }
 
+// The attribute inspects the annotated function body. Guard the shared
+// selector and both MMR implementations as well as the entry points.
+#[determinism::required]
 pub fn assemble_draft_with_profile_and_options_seeded(
     profile: ContextPackProfile,
     query: impl Into<String>,
@@ -6955,6 +6958,7 @@ pub fn assemble_draft_with_profile_and_options_seeded(
     )
 }
 
+#[determinism::required]
 pub fn assemble_draft_with_profile_and_options_seeded_in_workspace(
     profile: ContextPackProfile,
     query: impl Into<String>,
@@ -6986,6 +6990,7 @@ pub fn assemble_draft_with_profile_and_options_seeded_in_workspace(
     }
 }
 
+#[determinism::required]
 fn assemble_draft_with_profile_and_options_seeded_inner(
     profile: ContextPackProfile,
     query: impl Into<String>,
@@ -7154,6 +7159,7 @@ fn ensure_vec_capacity<T>(values: &mut Vec<T>, candidate_count: usize) {
     }
 }
 
+#[determinism::required]
 fn assemble_mmr_draft(
     profile: ContextPackProfile,
     query: impl Into<String>,
@@ -7578,6 +7584,7 @@ fn assemble_mmr_draft(
     })
 }
 
+#[determinism::required]
 fn assemble_mmr_draft_reusing_workspace(
     profile: ContextPackProfile,
     query: impl Into<String>,
