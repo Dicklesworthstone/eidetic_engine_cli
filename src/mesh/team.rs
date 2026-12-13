@@ -10227,11 +10227,9 @@ mod tests {
         );
         let invite_code = minted.invite_code.clone();
         let invite_id = minted.invite_id.clone();
-        // An unrelated client can reach the listener before the real join.
-        drop(std::net::TcpStream::connect(address).expect("stray probe"));
-        let joiner_keys = tempfile::tempdir().unwrap();
-        let joiner_path = joiner_keys.path().to_path_buf();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let client = std::thread::spawn(move || {
+            let joiner_keys = tempfile::tempdir().unwrap();
             let joiner = open_db();
             joiner
                 .insert_workspace(
@@ -10242,6 +10240,9 @@ mod tests {
                     },
                 )
                 .expect("joiner workspace");
+            // An unrelated client can reach the listener before the real join.
+            drop(std::net::TcpStream::connect(address).expect("stray probe"));
+            ready_tx.send(()).expect("responder ready");
             let join = || {
                 join_team_with_code_on_store(
                     &joiner,
@@ -10250,7 +10251,7 @@ mod tests {
                     "Priya",
                     &joined_at_text,
                     std::time::Duration::from_secs(5),
-                    Some(joiner_path.as_path()),
+                    Some(joiner_keys.path()),
                 )
             };
             let attempt = || joiner.get_team_join_attempt(&invite_id).unwrap().unwrap();
@@ -10285,6 +10286,11 @@ mod tests {
             );
             joined
         });
+        // Migration runs on the client thread and can take much longer
+        // than a network exchange on a busy worker.
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("client setup");
         let granted = serve_one_bootstrap_join_with_store(
             &inviter,
             "wsp_persistfixture000000000001",
@@ -11703,22 +11709,34 @@ mod tests {
         let database = ee_dir.join("ee.db");
         let connection = crate::db::DbConnection::open_file(&database).expect("open");
         connection.migrate().expect("migrate");
-        connection
-            .insert_workspace(
+        let install_team = |store: &DbConnection| {
+            store
+                .insert_workspace(
+                    "wsp_persistfixture000000000001",
+                    &crate::db::CreateWorkspaceInput {
+                        path: workspace.path().display().to_string(),
+                        name: Some("hydrate-search".to_owned()),
+                    },
+                )
+                .expect("workspace");
+            create_local_team(
+                store,
                 "wsp_persistfixture000000000001",
-                &crate::db::CreateWorkspaceInput {
-                    path: workspace.path().display().to_string(),
-                    name: Some("hydrate-search".to_owned()),
-                },
+                "Analysts",
+                "2026-08-13T00:00:00Z",
             )
-            .expect("workspace");
-        create_local_team(
-            &connection,
-            "wsp_persistfixture000000000001",
-            "Analysts",
-            "2026-08-13T00:00:00Z",
-        )
-        .expect("create");
+            .expect("create");
+        };
+        install_team(&connection);
+        if store_dir != ".ee" {
+            // An alternate index supplies evidence. Only the workspace's
+            // own roster can authorize its producer for team search and pack.
+            let roster = DbConnection::open_file(&workspace.path().join(".ee/ee.db"))
+                .expect("workspace roster");
+            roster.migrate().expect("migrate roster");
+            install_team(&roster);
+            roster.close().expect("close roster");
+        }
         let stub_id = crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(0x11)).to_string();
         connection
             .insert_memory(
