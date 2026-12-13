@@ -4265,6 +4265,17 @@ PY
             if ! pinned_bundle_is_valid "$PINNED_BUNDLE_FINAL_ROOT"; then
                 return 1
             fi
+            # A concurrent run published this commit first, so our staging
+            # copy is a redundant duplicate of a valid bundle. Nothing reads
+            # it again: PROJECT_ROOT moves to the final root below, and on the
+            # published path the rename already retires every staging path.
+            # Left in place, each lost race leaked a full ~1.7 GiB bundle;
+            # nine of them filled a Mac's internal disk on 2026-12-12
+            # (bd-pinned-export-cache-unbounded-7ole2). Only our own mktemp
+            # staging directory can match the pattern.
+            case "$staging_root" in
+                */.pinned-staging.*) rm -rf -- "$staging_root" ;;
+            esac
             PINNED_BUNDLE_CACHE_STATUS="reused_after_race"
             ;;
         *)
