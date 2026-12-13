@@ -358,6 +358,35 @@ fn native_why_not_distinguishes_result_slots_from_token_budget() -> TestResult {
 }
 
 #[test]
+fn companion_probe_only_fills_missing_decisions_for_its_target() {
+    let target = EvidenceId::from_uuid(uuid::Uuid::from_u128(0x488));
+    let other = EvidenceId::from_uuid(uuid::Uuid::from_u128(0x489));
+    let probe = WhyNotSelectionProbe::new(PackEntityRef::EvidenceSpan(target));
+    probe.with_state(|state| state.exists = true);
+    probe.observe_companion(&other.to_string(), OmissionCause::ResultLimit, None);
+    probe.observe_companion(
+        &target.to_string(),
+        OmissionCause::Duplicate,
+        Some(&other.to_string()),
+    );
+    let observed = probe.into_observation();
+    assert!(matches!(observed.cause, Some(OmissionCause::Duplicate)));
+    assert_eq!(
+        observed.represented_by,
+        Some(PackEntityRef::EvidenceSpan(other).into())
+    );
+
+    let probe = WhyNotSelectionProbe::new(PackEntityRef::EvidenceSpan(target));
+    probe.with_state(|state| state.exists = true);
+    probe.reject(OmissionCause::Scope);
+    probe.observe_companion(&target.to_string(), OmissionCause::UnverifiedTurn, None);
+    assert!(matches!(
+        probe.into_observation().cause,
+        Some(OmissionCause::Scope)
+    ));
+}
+
+#[test]
 fn why_not_identity_parser_keeps_native_kinds_distinct() -> TestResult {
     let uuid = uuid::Uuid::from_u128(0x303);
     let identities = [
@@ -611,6 +640,114 @@ fn why_not_exact_duplicate_tracks_the_representative_through_selection() -> Test
         let winner = explain_why_not_entity_default(&options, PackEntityRef::EvidenceSpan(first))?;
         assert_eq!(winner.selected, selected);
         assert!(winner.represented_by.is_none());
+    }
+    assert_eq!(fixture.counts()?, counts);
+    Ok(())
+}
+
+#[cfg(feature = "lexical-bm25")]
+#[test]
+fn why_not_observes_the_companion_decision_after_direct_selection() -> TestResult {
+    let fixture = Fixture::new()?;
+    let answer = fixture.evidence(0x494, "Inspect the attached build log for details.")?;
+    let target = PackEntityRef::EvidenceSpan(answer);
+    let session = fixture
+        .db
+        .get_evidence_span(&answer.to_string())?
+        .ok_or("missing fixture evidence")?
+        .session_id;
+    let mut ids = Vec::new();
+    for (line, kind, role, content) in [
+        (
+            14_u32,
+            "message",
+            "user",
+            serde_json::json!("quasar release checksum verification"),
+        ),
+        (
+            15,
+            "tool_call",
+            "assistant",
+            serde_json::json!([{
+                "type": "tool_use", "id": "turn-check", "name": "Bash", "input": {"command": "cargo check"}
+            }]),
+        ),
+        (
+            16,
+            "tool_result",
+            "user",
+            serde_json::json!([{
+                "type": "tool_result", "tool_use_id": "turn-check",
+                "content": "private-tool-output", "is_error": false
+            }]),
+        ),
+    ] {
+        let id = EvidenceId::from_uuid(uuid::Uuid::from_u128(0x500 + u128::from(line))).to_string();
+        let excerpt = serde_json::json!({
+            "type": role, "message": {"role": role, "content": content}
+        })
+        .to_string();
+        fixture.db.insert_evidence_span(
+            &id,
+            &CreateEvidenceSpanInput {
+                workspace_id: fixture.workspace_id.clone(),
+                session_id: session.clone(),
+                memory_id: None,
+                producer_kind: EvidenceProducerKind::CassImport,
+                cass_span_id: format!("turn-{line}"),
+                span_kind: kind.to_owned(),
+                start_line: line,
+                end_line: line,
+                start_byte: None,
+                end_byte: None,
+                role: Some(role.to_owned()),
+                content_hash: format!("blake3:{}", blake3::hash(excerpt.as_bytes()).to_hex()),
+                excerpt,
+                metadata_json: None,
+                inherited_redaction_classes: Vec::new(),
+            },
+        )?;
+        ids.push(id);
+    }
+    fixture.index()?;
+    let pack = run_context_pack(&fixture.options)?.data.pack;
+    let [anchor, companion] = pack.evidence_items.as_slice() else {
+        return Err("expected a selected message and its unscored companion".into());
+    };
+    assert_eq!(anchor.evidence_id, ids[0]);
+    assert_eq!(companion.evidence_id, answer.to_string());
+    assert_eq!(companion.relevance.into_inner(), 0.0);
+    assert!(explain_why_not_entity_default(&fixture.options, target)?.selected);
+
+    let mut tight = fixture.options.clone();
+    tight.max_tokens = Some(pack.used_tokens - 1);
+    let budget = explain_why_not_entity_default(&tight, target)?;
+    assert_eq!(budget.primary_reason, "omitted_by_token_budget");
+    assert_eq!(
+        budget.token_budget_frontier.required_additional_tokens,
+        Some(1)
+    );
+
+    fixture.db.execute(
+        "UPDATE evidence_spans SET pack_eligibility = 'denied' WHERE id = ?1",
+        &[SqlValue::Text(ids[2].clone())],
+    )?;
+    let counts = fixture.counts()?;
+    let blocked = run_context_pack(&fixture.options)?.data.pack;
+    assert_eq!(
+        blocked.evidence_items.as_slice(),
+        std::slice::from_ref(anchor)
+    );
+    let report = explain_why_not_entity_default(&fixture.options, target)?;
+    assert!(!report.selected);
+    assert_eq!(report.primary_reason, "excluded_by_policy");
+    assert_eq!(report.reason_source, "authoritative");
+    assert!(report.message.contains("intervening tool records"));
+    assert!(report.represented_by.is_none());
+    let serialized = serde_json::to_string(&report)?;
+    assert!(!serialized.contains("private-tool-output"));
+    for tool in &ids[1..] {
+        assert!(!serialized.contains(tool));
     }
     assert_eq!(fixture.counts()?, counts);
     Ok(())

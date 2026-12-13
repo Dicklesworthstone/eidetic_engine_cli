@@ -203,6 +203,7 @@ fn admitted_companion(
     window: &PartnerWindow<'_>,
     filters: &crate::models::QueryFilters,
     selected_memories: &BTreeSet<String>,
+    why_not: Option<&why_not::WhyNotSelectionProbe>,
 ) -> crate::db::Result<Option<PackEvidenceItem>> {
     let ids = window
         .rows
@@ -308,6 +309,9 @@ fn admitted_companion(
             &projected[0].text,
             &projected[1].text,
         ) {
+            if let Some(probe) = why_not {
+                probe.observe_companion(&other.span.id, OmissionCause::UnverifiedTurn, None);
+            }
             return Ok(None);
         }
     }
@@ -355,6 +359,7 @@ pub(super) fn complete_selected_turns(
         relevance_excluded_evidence,
         draft,
         degraded,
+        None,
     );
 }
 
@@ -368,6 +373,7 @@ pub(super) fn complete_selected_turns_with_exclusions(
     relevance_excluded_evidence: &BTreeSet<String>,
     draft: &mut PackDraft,
     degraded: &mut Vec<ContextResponseDegradation>,
+    why_not: Option<&why_not::WhyNotSelectionProbe>,
 ) {
     let result_limit = request
         .max_results
@@ -457,6 +463,7 @@ pub(super) fn complete_selected_turns_with_exclusions(
                 &window,
                 filters,
                 &selected_memories,
+                why_not,
             ) {
                 Ok(Some(item)) => {
                     if exclusions.is_some_and(|exclusions| exclusions.matches(&item.content)) {
@@ -478,6 +485,10 @@ pub(super) fn complete_selected_turns_with_exclusions(
     });
     for (_, _, mut item) in additions {
         if draft.selected_item_count() >= result_limit {
+            if let Some(probe) = why_not {
+                probe.observe_companion(&item.evidence_id, OmissionCause::ResultLimit, None);
+                continue;
+            }
             break;
         }
         if item.estimated_tokens
@@ -485,10 +496,22 @@ pub(super) fn complete_selected_turns_with_exclusions(
                 .budget
                 .max_tokens()
                 .saturating_sub(draft.used_tokens)
-            || draft.evidence_items.iter().any(|selected| {
-                selected.evidence_id == item.evidence_id || selected.content == item.content
-            })
         {
+            if let Some(probe) = why_not {
+                probe.observe_companion(&item.evidence_id, OmissionCause::TokenBudget, None);
+            }
+            continue;
+        }
+        if let Some(selected) = draft.evidence_items.iter().find(|selected| {
+            selected.evidence_id == item.evidence_id || selected.content == item.content
+        }) {
+            if let Some(probe) = why_not {
+                probe.observe_companion(
+                    &item.evidence_id,
+                    OmissionCause::Duplicate,
+                    Some(&selected.evidence_id),
+                );
+            }
             continue;
         }
         item.rank = draft.selected_item_count().saturating_add(1) as u32;

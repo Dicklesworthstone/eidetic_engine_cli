@@ -4924,6 +4924,7 @@ async fn run_context_pack_attempt(
                 &relevance_excluded_evidence,
                 &mut draft,
                 &mut degraded,
+                control.why_not,
             );
         }
     }

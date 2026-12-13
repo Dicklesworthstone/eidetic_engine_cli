@@ -296,6 +296,7 @@ pub(super) enum OmissionCause {
     Policy,
     RuleAdmission,
     EvidenceAdmission,
+    UnverifiedTurn,
     ScoreFloor,
     Pagination,
     TokenBudget,
@@ -311,7 +312,9 @@ impl OmissionCause {
             Self::Scope => "excluded_by_scope",
             Self::Redaction => "excluded_by_redaction",
             Self::Validity => "excluded_by_validity_window",
-            Self::Policy | Self::RuleAdmission | Self::EvidenceAdmission => "excluded_by_policy",
+            Self::Policy | Self::RuleAdmission | Self::EvidenceAdmission | Self::UnverifiedTurn => {
+                "excluded_by_policy"
+            }
             Self::ScoreFloor => "omitted_by_score_floor",
             Self::Pagination => "omitted_by_pagination",
             Self::TokenBudget => "omitted_by_token_budget",
@@ -327,7 +330,7 @@ impl OmissionCause {
             Self::Redaction => "context_redaction_filtered_results",
             Self::Validity => "context_temporal_filtered_results",
             Self::RuleAdmission => "context_rule_hit_unhydrated",
-            Self::EvidenceAdmission => "context_evidence_hit_unhydrated",
+            Self::EvidenceAdmission | Self::UnverifiedTurn => "context_evidence_hit_unhydrated",
             Self::Pagination => "context_pagination_applied",
             Self::ResultLimit => "context_query_max_results_applied",
             _ => "context_filtered_results",
@@ -355,6 +358,9 @@ impl OmissionCause {
                 "The live rule or its required source could not be admitted to this pack."
             }
             Self::EvidenceAdmission => "The live evidence span could not be admitted to this pack.",
+            Self::UnverifiedTurn => {
+                "The pack could not verify the intervening tool records needed to include this conversational companion."
+            }
             Self::ScoreFloor => "The target fell below the pack's relevance floor.",
             Self::Pagination => "The target falls outside the requested page or result limit.",
             Self::TokenBudget => {
@@ -377,7 +383,7 @@ impl OmissionCause {
             Self::Scope => WhyNotSelectionExclusionKind::Scope,
             Self::Redaction => WhyNotSelectionExclusionKind::Redaction,
             Self::Validity => WhyNotSelectionExclusionKind::ValidityWindow,
-            Self::Policy | Self::RuleAdmission | Self::EvidenceAdmission => {
+            Self::Policy | Self::RuleAdmission | Self::EvidenceAdmission | Self::UnverifiedTurn => {
                 WhyNotSelectionExclusionKind::Policy
             }
             Self::Filter | Self::Pagination | Self::ResultLimit => {
@@ -406,6 +412,9 @@ impl OmissionCause {
             }
             Self::RuleAdmission | Self::EvidenceAdmission | Self::Policy => {
                 "Inspect the target with ee why and repair its source admission before repacking."
+            }
+            Self::UnverifiedTurn => {
+                "Check whether the imported conversation has a complete, verifiable tool history."
             }
             _ => "Inspect the task's filters and the target's current metadata.",
         };
@@ -822,6 +831,30 @@ impl WhyNotSelectionProbe {
             }
             _ => false,
         }
+    }
+
+    /// Turn completion can consider a neighbor that never ranked in search.
+    /// Preserve any direct selection decision and never name a tool record.
+    pub(super) fn observe_companion(
+        &self,
+        id: &str,
+        cause: OmissionCause,
+        representative: Option<&str>,
+    ) {
+        let PackEntityRef::EvidenceSpan(target) = self.target else {
+            return;
+        };
+        if target.to_string() != id {
+            return;
+        }
+        self.with_state(|state| {
+            if state.exists && state.cause.is_none() && !state.reached_candidates {
+                state.cause = Some(cause);
+                state.represented_by = representative
+                    .and_then(|id| EvidenceId::from_str(id).ok())
+                    .map(|id| PackEntityRef::EvidenceSpan(id).into());
+            }
+        });
     }
 
     pub(super) fn reject(&self, cause: OmissionCause) {
