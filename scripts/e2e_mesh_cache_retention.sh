@@ -218,16 +218,24 @@ if peer_case:
                 "WHERE body_cache_key=? AND cache_status='metadata_only' AND content_hash=?",
                 (local, len(body), original, commitment)).rowcount == 1, "staging failed")
         receive("team", "steward", "once", result=out)
-        out.update(hydrated=metadata()[original][0] == "available")
+        delivered = receive("team", "fetch", "body", "--key", original)
+        out.update(hydrated=metadata()[original][0] == delivered["cacheStatus"] == "available"
+                   and bytes.fromhex(delivered["bodyHex"]) == body)
 
-    def recall(label, visible, *index):
+    def recall(label, visible, *index, daemon=None):
         with step(label, exit=0, search=visible, pack=visible, searchText=visible, packText=visible) as out:
             args = ("mesh cache integrity", "--no-global", "--relevance-floor", "0", *index)
+            if daemon is not None:
+                require(daemon.poll() is None, "reader exited")
+                args += ("--use-daemon", "--daemon-socket", endpoint, "--speed", "instant")
             if index == missing:
                 require(not Path(index[1]).exists(), "fallback index already exists")
             search = invoke("search", *args, home=peer, environment=peer_env, result=out)
             pack = invoke("pack", *args, "--read-only", "--max-tokens", "4000", home=peer, environment=peer_env)
             for name, doc in (("search", search), ("pack", pack)):
+                if daemon is not None:
+                    require(doc["data"]["retrievalPath"] == "daemon" and
+                            doc["data"]["fallbackReason"] is None, "reader fallback for " + name)
                 codes = {item["code"] for item in doc.get("degraded", [])}
                 fallback = bool({"search_live_snapshot_lexical", "context_lexical_fallback"} & codes)
                 require(fallback == (index == missing), "unexpected retrieval path for " + name)
@@ -242,15 +250,42 @@ if peer_case:
     missing = ("--index-dir", str(peer / "never-built"))
     recall("indexed", True)
     recall("fallback", True, *missing)
-    with step("expire", exit=0, withheld=True, retained=True) as out:
-        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
-            require(conn.execute(
-                "UPDATE mesh_body_cache_metadata SET expires_at='2000-01-01T00:00:00Z' "
-                "WHERE body_cache_key=? AND cache_status='available'", (original,)).rowcount == 1,
-                "fixture expiry failed")
-        result = receive("team", "fetch", "body", "--key", original, result=out)
-        out.update(withheld=result["cacheStatus"] == "expired" and not {"bodyHex", "nonceHex"} & result.keys(),
-                   retained=(cache / original).read_bytes() == body)
+    # Leave the same foreground reader open across expiry. A short relative
+    # socket name works even under a long build path. All callers use cwd=peer.
+    endpoint = "RUNTIME/read.sock"
+    peer_env["EE_DAEMON_SEARCH_TIMEOUT_MS"] = "75000"
+    with subprocess.Popen(
+        [binary, "--workspace", peer, "daemon", "start", "--foreground", "--socket", endpoint, "--json"],
+        cwd=peer, env=peer_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as reader:
+        try:
+            with step("reader_start", exit=0, ready=True) as out:
+                deadline = time.monotonic() + 60
+                while reader.poll() is None and not (peer / endpoint).is_socket() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                require(reader.poll() is None and (peer / endpoint).is_socket(), "reader did not start")
+                socket_id = (peer / endpoint).stat().st_ino
+                status = receive("daemon", "status", "--socket", endpoint, result=out)
+                out.update(ready=status["running"])
+            recall("reader_live", True, daemon=reader)
+            with step("expire", exit=0, withheld=True, retained=True) as out:
+                with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+                    require(conn.execute(
+                        "UPDATE mesh_body_cache_metadata SET expires_at='2000-01-01T00:00:00Z' "
+                        "WHERE body_cache_key=? AND cache_status='available'", (original,)).rowcount == 1,
+                        "fixture expiry failed")
+                result = receive("team", "fetch", "body", "--key", original, result=out)
+                out.update(withheld=result["cacheStatus"] == "expired" and not {"bodyHex", "nonceHex"} & result.keys(),
+                           retained=(cache / original).read_bytes() == body)
+            recall("reader_expired", False, daemon=reader)
+            with step("reader_stop", exit=0, sameReader=True) as out:
+                out.update(sameReader=reader.poll() is None and (peer / endpoint).stat().st_ino == socket_id)
+                reader.terminate()
+                out.update(exit=reader.wait(timeout=20))
+        finally:
+            if reader.poll() is None:
+                reader.kill()
+                reader.wait(timeout=10)
     recall("stale_index", False)
     recall("stale_fallback", False, *missing)
     for label in ("repair", "restart"):
@@ -277,8 +312,9 @@ if peer_case:
         items = invoke("pack", "mesh cache integrity")["data"]["pack"]["items"]
         out.update(searchable=any(r["docId"] == source_id for r in hits),
                    packed=any(r["memoryId"] == source_id for r in items))
-    with step("complete", exit=0, arms=13) as out:
-        require(steps == ["publish", "join", "recover_staging", "indexed", "fallback", "expire",
+    with step("complete", exit=0, arms=17) as out:
+        require(steps == ["publish", "join", "recover_staging", "indexed", "fallback",
+                          "reader_start", "reader_live", "expire", "reader_expired", "reader_stop",
                           "stale_index", "stale_fallback", "repair", "restart", "rebuild", "rebuilt", "owner"],
                 "incomplete peer run")
         out.update(exit=0, arms=len(steps))
