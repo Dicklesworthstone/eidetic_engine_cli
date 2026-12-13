@@ -11656,6 +11656,15 @@ fn corroborated_evidence(
             let Some(i) = pair.iter().position(|(id, _)| md["session_id"] == *id) else {
                 continue;
             };
+            // CASS can append a session summary after the last reply. It
+            // is neither a turn boundary nor a witness for either answer.
+            if md["producer_kind"] == "cass_import"
+                && md["span_kind"] == "summary"
+                && md.get("role").is_none()
+                && same_scope(md)
+            {
+                continue;
+            }
             // A second possible explanation or another user turn makes
             // the association ambiguous. Keep the original page.
             let md = turn(hit, "assistant")?;
@@ -32447,6 +32456,34 @@ mod tests {
         assert!(result[2].why().contains("additional query term"));
         let md = result[2].metadata.as_ref().ok_or("missing selection")?;
         assert_eq!(md["selectionReason"], EARLIER_SESSION_EVIDENCE);
+        for rank in [3, 6] {
+            let mut summary = hits[5].clone();
+            summary.doc_id = "ev_7".into();
+            let md = summary.metadata.as_mut().ok_or("missing summary")?;
+            md.as_object_mut().ok_or("summary object")?.remove("role");
+            md["span_kind"] = "summary".into();
+            md["content"] = "summary: Updated settings".into();
+            md["start_line"] = "8".into();
+            md["end_line"] = "8".into();
+            let mut summarized = hits.clone();
+            summarized.insert(rank, summary.clone());
+            select_search_page(&mut summarized, 3, query);
+            assert_eq!(summarized[1].doc_id, "ev_2");
+            assert_eq!(summarized[2].doc_id, "ev_5");
+            for (key, value) in [
+                ("role", "user"),
+                ("role", "assistant"),
+                ("workspace_id", "other"),
+                ("span_kind", "message"),
+                ("producer_kind", "unknown"),
+            ] {
+                let mut ambiguous = hits.clone();
+                ambiguous.insert(rank, summary.clone());
+                ambiguous[rank].metadata.as_mut().ok_or("summary")?[key] = value.into();
+                select_search_page(&mut ambiguous, 3, query);
+                assert_eq!(ambiguous[1].doc_id, "ev_3");
+            }
+        }
         for (index, key, value) in [
             (0, "content", "assistant: Updated settings in 1.1."),
             (1, "session_id", "a"),
