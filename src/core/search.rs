@@ -11646,6 +11646,7 @@ fn corroborated_evidence(
         }
         let (slot, repeated, pair) = pair?;
         let mut witnesses = [None, None];
+        let mut openings = [None, None];
         for (offset, hit) in tail.iter().enumerate() {
             let Some(md) = hit.metadata.as_ref() else {
                 continue;
@@ -11665,19 +11666,41 @@ fn corroborated_evidence(
             {
                 continue;
             }
-            // A second possible explanation or another user turn makes
-            // the association ambiguous. Keep the original page.
+            // A deeper search can also return the opening request. Check
+            // its position against the witness after scanning both sessions,
+            // since ranking need not follow transcript order.
+            if md["role"] == "user" {
+                let md = turn(hit, "user")?;
+                let (start, end) = span(md)?;
+                let prompt = md["content"].as_str()?.strip_prefix("user: ")?;
+                if !same_scope(md)
+                    || start != 1
+                    || prompt.trim().is_empty()
+                    || openings[i].is_some()
+                {
+                    return None;
+                }
+                openings[i] = Some((prompt, end));
+                continue;
+            }
+            // A second possible explanation makes attribution ambiguous.
             let md = turn(hit, "assistant")?;
-            let (_, end) = span(md)?;
+            let (start, end) = span(md)?;
             if !same_scope(md) || end >= pair[i].1 || witnesses[i].is_some() {
                 return None;
             }
             let body = md["content"].as_str()?.strip_prefix("assistant: ")?;
-            witnesses[i] = Some((body, size + offset));
+            witnesses[i] = Some((body, size + offset, start));
         }
-        let [Some((left, a)), Some((right, b))] = witnesses else {
+        let [Some((left, a, start_a)), Some((right, b, start_b))] = witnesses else {
             return None;
         };
+        match openings {
+            [None, None] => {}
+            [Some((p, end_a)), Some((q, end_b))]
+                if p == q && end_a < start_a && end_b < start_b => {}
+            _ => return None,
+        }
         if left != right {
             return None;
         }
@@ -32433,8 +32456,7 @@ mod tests {
         ]
     }
 
-    #[test]
-    fn repeated_reply_keeps_versions_and_requires_two_earlier_accounts() -> TestResult {
+    fn repeated_reply_candidates() -> Result<Vec<SearchHit>, String> {
         let mut hits = repeated_question_candidates();
         hits.swap(1, 2);
         for hit in &mut hits[..3] {
@@ -32446,6 +32468,12 @@ mod tests {
         }
         hits[2].metadata.as_mut().ok_or("missing version")?["content"] =
             "assistant: Updated settings in 1.3.".into();
+        Ok(hits)
+    }
+
+    #[test]
+    fn repeated_reply_keeps_versions_and_requires_two_earlier_accounts() -> TestResult {
+        let hits = repeated_reply_candidates()?;
         let query = "settings loader";
         let mut result = hits.clone();
         select_search_page(&mut result, 3, query);
@@ -32506,6 +32534,47 @@ mod tests {
             let mut unchanged = hits.clone();
             select_search_page(&mut unchanged, 3, query);
             assert_eq!(unchanged[1].doc_id, "ev_3");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_reply_allows_only_matching_openings_before_both_witnesses() -> TestResult {
+        let hits = repeated_reply_candidates()?;
+        let query = "settings loader";
+        let mut prompts = repeated_question_candidates();
+        prompts[0].doc_id = "ev_7".to_owned();
+        prompts[2].doc_id = "ev_8".to_owned();
+        for rank in [3, 6] {
+            let mut paired = hits.clone();
+            paired.insert(rank, prompts[0].clone());
+            paired.insert(rank + 1, prompts[2].clone());
+            let mut result = paired.clone();
+            select_search_page(&mut result, 3, query);
+            assert_eq!(result[2].doc_id, "ev_5");
+            for (key, value) in [
+                ("session_id", "other"),
+                ("content", "user: Which settings should I change?"),
+                ("content", "user: "),
+                ("start_line", "unknown"),
+                ("end_line", "2"),
+                ("workspace_id", "other"),
+                ("pack_eligibility", "denied"),
+                ("content_truncated", "true"),
+            ] {
+                let mut ambiguous = paired.clone();
+                ambiguous[rank + 1].metadata.as_mut().ok_or("opening")?[key] = value.into();
+                select_search_page(&mut ambiguous, 3, query);
+                assert_eq!(ambiguous[1].doc_id, "ev_3", "{rank} {key}");
+            }
+            let mut intervening = prompts[0].clone();
+            intervening.doc_id = "ev_9".to_owned();
+            let md = intervening.metadata.as_mut().ok_or("next turn")?;
+            md["start_line"] = "5".into();
+            md["end_line"] = "5".into();
+            paired.insert(rank, intervening);
+            select_search_page(&mut paired, 3, query);
+            assert_eq!(paired[1].doc_id, "ev_3");
         }
         Ok(())
     }
