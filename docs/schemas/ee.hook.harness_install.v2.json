@@ -106,7 +106,7 @@
         "properties": {
           "id": { "type": "string", "minLength": 1 },
           "event": {
-            "enum": ["PreToolUse", "PostToolUse", "SessionStart", "Stop", "SessionEnd"]
+            "enum": ["PreToolUse", "PostToolUse", "PostToolUseFailure", "SessionStart", "Stop", "SessionEnd"]
           },
           "matcher": { "type": ["string", "null"] },
           "command": { "type": "string", "minLength": 1 },

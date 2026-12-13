@@ -7,7 +7,7 @@
 #   * `ee recall --path` and `ee recall --diff` find the ranked anchors
 #   * `ee hook claude-code --install` merges managed hooks into settings JSON
 #   * generated PreToolUse command emits additionalContext from `ee recall`
-#   * generated PostToolUse Bash-failure command appends a hook journal row
+#   * generated PostToolUseFailure command journals one failed Bash call
 #
 # NOTE: no `set -e`; the shared harness accumulates failures and emits a
 # structured ee.test_event.v1 log plus summary.
@@ -253,10 +253,14 @@ assert_jq "$install_out" '.data.harnessInstall.writtenPaths | length == 1' \
     "hook install records written settings path"
 assert_jq "$(cat "$HOOK_SETTINGS")" '.hooks.PreToolUse | length == 2' \
     "hook install preserves external PreToolUse entry"
-assert_jq "$(cat "$HOOK_SETTINGS")" 'any(.hooks.PreToolUse[]; .eeManaged | contains("bd-u875s.4"))' \
+assert_jq "$(cat "$HOOK_SETTINGS")" 'any(.hooks.PreToolUse[]; .eeManaged == "ee-managed-harness-hook:bd-u875s.4")' \
     "hook install writes managed PreToolUse entry"
-assert_jq "$(cat "$HOOK_SETTINGS")" 'any(.hooks.PostToolUse[]; .matcher == "Bash")' \
-    "hook install writes Bash failure capture entry"
+assert_jq "$(cat "$HOOK_SETTINGS")" '(.hooks.PostToolUse // []) | length == 0' \
+    "successful Claude Bash calls do not launch a journal hook"
+assert_jq "$(cat "$HOOK_SETTINGS")" '.hooks.PostToolUseFailure |
+    length == 1 and .[0].matcher == "Bash" and
+    .[0].eeManaged == "ee-managed-harness-hook:bd-u875s.4" and (.[0].hooks | length) == 1' \
+    "hook install writes one managed Bash failure command"
 assert_jq "$install_out" 'any(.data.harnessInstall.snippets[]?; .id == "ee-ambient-session-capture-suggest" and .event == "Stop" and (.command | contains("capture") and contains("suggest") and contains("--from-recent")))' \
     "hook install JSON exposes session-end capture suggest hook"
 log_event "recall_hooks_step" step hook_install command "ee hook claude-code --install" exit_code 0 elapsed_ms 0 \
@@ -265,11 +269,11 @@ log_event "recall_hooks_step" step hook_install_capture command "ee hook claude-
     assertion "session-end capture suggest hook advertised in JSON"
 
 pre_cmd="$(jq -r '.hooks.PreToolUse[] | select((.eeManaged // "") | contains("bd-u875s.4")) | .hooks[0].command' "$HOOK_SETTINGS" | head -n 1)"
-post_cmd="$(jq -r '.hooks.PostToolUse[] | select((.eeManaged // "") | contains("bd-u875s.4")) | .hooks[0].command' "$HOOK_SETTINGS" | head -n 1)"
+post_cmd="$(jq -r '.hooks.PostToolUseFailure[0].hooks[0].command // empty' "$HOOK_SETTINGS")"
 assert_eq "$([ -n "$pre_cmd" ] && echo present || echo missing)" "present" \
     "managed PreToolUse command extracted"
 assert_eq "$([ -n "$post_cmd" ] && echo present || echo missing)" "present" \
-    "managed PostToolUse command extracted"
+    "managed PostToolUseFailure command extracted"
 
 step "simulate Claude Code PreToolUse edit payload"
 pre_payload="$(jq -nc --arg cwd "$WS" '{hook_event_name:"PreToolUse",tool_name:"Edit",cwd:$cwd,tool_input:{file_path:"src/db/mod.rs"}}')"
@@ -286,25 +290,31 @@ assert_jq "$pre_out" '.hookSpecificOutput.additionalContext | contains("storage-
 assert_jq "$pre_out" '.hookSpecificOutput.additionalContext | contains("linker pressure")' \
     "PreToolUse hook includes failure memory"
 
-step "simulate Claude Code PostToolUse Bash failure payload"
+# Claude Code 2.1.346 sends no tool_response for failed Bash commands (#98).
+step "simulate Claude Code PostToolUseFailure Bash payload"
 post_payload="$(jq -nc --arg cwd "$WS" '{
+    hook_event_name:"PostToolUseFailure",
     tool_name:"Bash",
+    session_id:"recall-hooks-98",
     cwd:$cwd,
-    tool_input:{command:"cargo test --lib"},
-    tool_response:{exit_code:101, stderr:"compile failed in recall hook e2e"}
+    tool_input:{command:"ls not-here-dir"},
+    error:"Exit code 2\nls: not-here-dir: No such file or directory"
 }')"
-post_stdout="$LOG_DIR/post_tool_use.stdout.txt"
-post_stderr="$LOG_DIR/post_tool_use.stderr.txt"
-run_json_hook "post_tool_use" "$post_cmd" "$post_payload" "$post_stdout" "$post_stderr"
+post_stdout="$LOG_DIR/post_tool_use_failure.stdout.txt"
+post_stderr="$LOG_DIR/post_tool_use_failure.stderr.txt"
+run_json_hook "post_tool_use_failure" "$post_cmd" "$post_payload" "$post_stdout" "$post_stderr"
 post_rc=$?
-assert_eq "$post_rc" "0" "PostToolUse hook exits zero"
-journal_out="$(ee_json journal list --workspace "$WS" --json)"
-assert_jq "$journal_out" '.success == true' "journal list succeeds"
-assert_jq "$journal_out" 'any(.data.entries[]; .source == "hook" and .kind == "command_failure")' \
-    "PostToolUse hook records command_failure journal entry"
-assert_jq "$journal_out" 'any(.data.entries[]; .structured.exitCode == 101)' \
-    "journal sidecar records Bash exit code"
-log_event "recall_hooks_step" step post_tool_use command "generated PostToolUse command" exit_code "$post_rc" elapsed_ms 0 \
+assert_eq "$post_rc" "0" "PostToolUseFailure hook exits zero"
+assert_eq "$(cat "$post_stdout" "$post_stderr")" "" "failure hook stays silent"
+journal_out="$(ee_json journal list --workspace "$WS" --session recall-hooks-98 --json)"
+assert_jq "$journal_out" '.success == true and (.data.entries | length) == 1' \
+    "one failed Bash call stores exactly one session entry"
+assert_jq "$journal_out" '.data.entries[0] |
+    .source == "hook" and .kind == "command_failure" and .sessionKey == "recall-hooks-98" and
+    .structured.cmd == "ls not-here-dir" and .structured.exitCode == 2 and
+    .structured.stderrTail == "ls: not-here-dir: No such file or directory"' \
+    "journal records the command, exit code and diagnostic without the exit header"
+log_event "recall_hooks_step" step post_tool_use_failure command "generated PostToolUseFailure command" exit_code "$post_rc" elapsed_ms 0 \
     assertion "journal capture recorded"
 
 harness_summary

@@ -1554,6 +1554,41 @@ fn install_audit_rejects_malformed_settings_without_rewriting_them() -> TestResu
 }
 
 #[test]
+fn journal_event_matches_the_harness_audit_and_install_schema() -> TestResult {
+    let contract = include_str!("../docs/schemas/ee.hook.harness_install.v2.json");
+    let schema: Value = serde_json::from_str(contract).map_err(|error| error.to_string())?;
+    let events = schema
+        .pointer("/properties/snippets/items/properties/event/enum")
+        .and_then(Value::as_array)
+        .ok_or("missing snippet event enum")?;
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let path = temp.path().join("settings.json");
+    for (target, event) in [
+        (HarnessHookTarget::ClaudeCode, "PostToolUseFailure"),
+        (HarnessHookTarget::Codex, "PostToolUse"),
+    ] {
+        let report = generate_harness_hook_install(&options(target, &path, false, false))
+            .map_err(|error| error.message())?;
+        let journal = report
+            .snippets
+            .iter()
+            .find(|snippet| snippet.id == "ee-journal-bash-failure")
+            .ok_or("missing Bash journal snippet")?;
+        assert_eq!(journal.event, event);
+        assert_eq!(journal.matcher.as_deref(), Some("Bash"));
+        assert!(events.contains(&json!(event)), "schema rejects {event}");
+        let doc = report
+            .install_audit
+            .docs
+            .iter()
+            .find(|doc| doc.id == "journal_hooks")
+            .ok_or("missing journal audit help")?;
+        assert_eq!(doc.hook_surface, format!("{event} journal"));
+    }
+    Ok(())
+}
+
+#[test]
 fn install_audit_counts_both_claude_journal_events_and_repairs_only_owned_hooks() -> TestResult {
     let target = HarnessHookTarget::ClaudeCode;
     let temp = TempDir::new().map_err(|error| error.to_string())?;

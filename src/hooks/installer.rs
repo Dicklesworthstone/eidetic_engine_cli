@@ -2033,7 +2033,7 @@ fn audit_harness_hook_install(
         duplicate_hook_count: counts_available.then_some(duplicate_hook_count),
         findings,
         repair_plan: harness_install_audit_repair_plan(target, settings_path, status),
-        docs: harness_install_audit_docs(),
+        docs: harness_install_audit_docs(snippets),
     }
 }
 
@@ -2552,7 +2552,13 @@ fn harness_install_audit_repair_plan(
     }
 }
 
-fn harness_install_audit_docs() -> Vec<HarnessHookInstallAuditDocLink> {
+fn harness_install_audit_docs(
+    snippets: &[HarnessHookSnippet],
+) -> Vec<HarnessHookInstallAuditDocLink> {
+    let journal_event = snippets
+        .iter()
+        .find(|snippet| snippet.id == "ee-journal-bash-failure")
+        .map_or("Bash failure", |snippet| snippet.event.as_str());
     vec![
         HarnessHookInstallAuditDocLink {
             id: "recall_hooks".to_owned(),
@@ -2569,8 +2575,8 @@ fn harness_install_audit_docs() -> Vec<HarnessHookInstallAuditDocLink> {
         HarnessHookInstallAuditDocLink {
             id: "journal_hooks".to_owned(),
             title: "Agent journal command-failure capture".to_owned(),
-            path: "README.md#agent-operating-loop".to_owned(),
-            hook_surface: "PostToolUseFailure journal".to_owned(),
+            path: "docs/agent-ux/journal-capture.md#hook-fed-capture".to_owned(),
+            hook_surface: format!("{journal_event} journal"),
         },
     ]
 }
