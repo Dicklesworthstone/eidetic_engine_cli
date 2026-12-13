@@ -1053,9 +1053,9 @@ fn prepare_invite(
         )
         .map_err(failure)?
     };
-    let remaining = (chrono::DateTime::parse_from_rfc3339(&report.expires_at)
+    let remaining = chrono::DateTime::parse_from_rfc3339(&report.expires_at)
         .map_err(|_| invite_route_error())?
-        - now)
+        .signed_duration_since(now)
         .to_std()
         .map_err(|_| invite_route_error())?;
     let deadline = started
@@ -1168,9 +1168,30 @@ where
         },
     };
     if result.is_err() {
-        let error = DomainError::Storage {
-            message: "Could not confirm invite redemption. Check the invite status.".to_owned(),
-            repair: Some(format!("If still pending, resume with {resume}")),
+        // Record the deadline even if the host clock moved back while
+        // the foreground listener was waiting.
+        let error = if std::time::Instant::now() < deadline {
+            DomainError::Storage {
+                message: "Could not confirm invite redemption. Check the invite status.".to_owned(),
+                repair: Some(format!("If still pending, resume with {resume}")),
+            }
+        } else {
+            let recorded = connection.raise_team_invite_auth_floor(
+                &report.team_id,
+                &report.expires_at,
+                &report.expires_at,
+            );
+            let message = if recorded.is_ok() {
+                "The invite deadline elapsed before redemption could be confirmed."
+            } else {
+                "The invite deadline elapsed and its authorization clock could not be saved."
+            };
+            DomainError::Storage {
+                message: message.to_owned(),
+                repair: Some(
+                    "Check the invite status with ee team status --workspace .".to_owned(),
+                ),
+            }
         };
         if args.resume.is_none() && !human {
             let _ = writeln!(stderr, "{}", output::error_response_json(&error));

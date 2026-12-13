@@ -129,6 +129,17 @@ def stop_process(proc):
         proc.wait(timeout=5)
 
 
+def connect_responder(address):
+    until = time.monotonic() + timeout(10)
+    while True:
+        try:
+            return socket.create_connection(address, timeout=timeout(10))
+        except OSError:
+            if time.monotonic() >= until:
+                raise
+            time.sleep(0.05)
+
+
 def snapshot(result, phase):
     def read(sql):
         return rows(member, sql)
@@ -168,16 +179,7 @@ def relay(gate, target, faults):
                 if not forward:
                     require(client.recv(8192), "empty disconnect")
                     continue
-                until = time.monotonic() + 10
-                while True:
-                    try:
-                        server = socket.create_connection(target, timeout=10)
-                        break
-                    except OSError:
-                        if time.monotonic() >= until:
-                            raise
-                        time.sleep(0.05)
-                with server:
+                with connect_responder(target) as server:
                     peers = [client, server]
                     while peers:
                         ready = select.select(peers, [], [], 12)[0]
@@ -282,6 +284,10 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
                                      stdin=subprocess.DEVNULL)
 
         stack.callback(stop_process, responder)
+        # A probe that disappears before the hello must not steal the invite.
+        with connect_responder(endpoint) as probe:
+            probe.shutdown(socket.SHUT_WR)
+            require(not probe.recv(1), "unexpected data before hello")
         error = join(result)
         require(error.get("code") == "team_join_incomplete", "expected incomplete join")
         detail = error["details"]

@@ -11993,10 +11993,22 @@ fn team_result_definition(id: &str, command: &str) -> String {
             })),
             "paused": flag, "stewardWouldSync": flag
         })),
-        "team invite" => object(json!({
-            "teamId": text, "inviteId": text, "endpoint": text, "helloPort": port,
-            "expiresAt": text, "inviteCode": text, "firstSyncServed": flag, "unboundWarning": text
-        })),
+        "team invite" => {
+            let mut invite = object(json!({
+                "teamId": text, "inviteId": text, "endpoint": text, "helloPort": port,
+                "expiresAt": text, "inviteCode": text, "firstSyncServed": flag, "unboundWarning": text
+            }));
+            invite["properties"]["displayLabel"] = text.clone();
+            invite["oneOf"] = json!([
+                object(json!({
+                    "inviteCode": {"type": "string", "minLength": 1},
+                    "route": {"enum": ["foreground", "broker"]},
+                    "waiting": flag, "resumeCommand": text
+                })),
+                object(json!({"inviteCode": {"const": ""}}))
+            ]);
+            invite
+        }
         "team join" => json!({"oneOf": [
             object(json!({
                 "joined": flag, "team": team(),

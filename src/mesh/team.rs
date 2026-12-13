@@ -1334,8 +1334,7 @@ pub struct TeamInviteCodeV1 {
     pub genesis_event_hash: String,
     pub secret: String,
     pub inviter_verifying_key: String,
-    /// Inviter workspace. Empty on pre-campaign invites.
-    #[serde(default)]
+    /// Workspace of the active local member issuing this invite.
     pub origin_workspace_id: String,
 }
 
@@ -1578,7 +1577,7 @@ pub fn mint_team_invite_with_store(
     })
 }
 
-const UNBOUND_INVITE_WARNING: &str = "Any admitted holder can redeem this invite once. A display label does not restrict access. Share privately and revoke unused invites.";
+const UNBOUND_INVITE_WARNING: &str = "Any admitted holder can redeem this invite once. A display label does not restrict access. Share privately, use a short TTL and revoke unused invites.";
 
 pub(crate) fn valid_invite_id(id: &str) -> bool {
     id.len() == 32
@@ -1673,7 +1672,44 @@ pub fn serve_one_bootstrap_join_with_store(
     expected_invite_id: Option<&str>,
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
     let started = std::time::Instant::now();
-    let (mut stream, joiner_addr) = accept_one_with_timeout(listener, timeout)?;
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return Err(OriginStreamError::Encode(
+                "invite deadline elapsed".to_owned(),
+            ));
+        }
+        let (stream, addr) = accept_one_with_timeout(listener, remaining)?;
+        let result = answer_invite_join(
+            connection,
+            workspace_id,
+            stream,
+            addr,
+            timeout.saturating_sub(started.elapsed()),
+            workspace_path,
+            expected_invite_id,
+        );
+        // A health probe, disconnect or unrelated join must not consume
+        // the listener. Never retry a storage or post-grant error.
+        if expected_invite_id.is_none()
+            || !matches!(result, Err(OriginStreamError::PayloadInvalid(_)))
+        {
+            return result;
+        }
+    }
+}
+
+fn answer_invite_join(
+    connection: &DbConnection,
+    workspace_id: &str,
+    mut stream: std::net::TcpStream,
+    joiner_addr: std::net::SocketAddr,
+    timeout: std::time::Duration,
+    workspace_path: Option<&std::path::Path>,
+    expected_invite_id: Option<&str>,
+) -> Result<TeamJoinGrantedV1, OriginStreamError> {
+    let started = std::time::Instant::now();
+    let rejected = || OriginStreamError::PayloadInvalid("invalid bootstrap join".to_owned());
     let io_timeout = timeout
         .saturating_sub(started.elapsed())
         .min(std::time::Duration::from_secs(10));
@@ -1681,18 +1717,17 @@ pub fn serve_one_bootstrap_join_with_store(
         .set_read_timeout(Some(io_timeout))
         .and_then(|()| stream.set_write_timeout(Some(io_timeout)))
         .map_err(|error| OriginStreamError::Encode(format!("join timeout: {error}")))?;
-    let hello = match serde_json::from_value::<TeamJoinHelloV1>(read_join_payload(&mut stream)?) {
+    let payload = read_join_payload(&mut stream).map_err(|_| rejected())?;
+    let hello = match serde_json::from_value::<TeamJoinHelloV1>(payload) {
         Ok(hello) if hello.schema == TEAM_JOIN_HELLO_SCHEMA_V1 => hello,
         _ => {
-            write_join_decline(&mut stream, "bootstrap_malformed")?;
-            return Err(OriginStreamError::Encode(
-                "bootstrap join hello is malformed".to_owned(),
-            ));
+            let _ = write_join_decline(&mut stream, "bootstrap_malformed");
+            return Err(rejected());
         }
     };
     if expected_invite_id.is_some_and(|id| id != hello.invite_id) {
-        write_join_decline(&mut stream, "bootstrap_malformed")?;
-        return Err(OriginStreamError::Encode("unexpected invite id".to_owned()));
+        let _ = write_join_decline(&mut stream, "bootstrap_malformed");
+        return Err(rejected());
     }
     let Some(path) = workspace_path else {
         write_join_decline(&mut stream, "bootstrap_malformed")?;
@@ -1717,14 +1752,18 @@ pub fn serve_one_bootstrap_join_with_store(
         &mut stream,
         serde_json::to_value(&challenge)
             .map_err(|error| OriginStreamError::Encode(error.to_string()))?,
-    )?;
-    let prove = match serde_json::from_value::<TeamJoinProveV1>(read_join_payload(&mut stream)?) {
+    )
+    .map_err(|_| rejected())?;
+    let remaining = timeout.saturating_sub(started.elapsed()).min(io_timeout);
+    stream
+        .set_read_timeout(Some(remaining))
+        .map_err(|error| OriginStreamError::Encode(format!("join timeout: {error}")))?;
+    let payload = read_join_payload(&mut stream).map_err(|_| rejected())?;
+    let prove = match serde_json::from_value::<TeamJoinProveV1>(payload) {
         Ok(prove) if prove.schema == TEAM_JOIN_PROVE_SCHEMA_V1 => prove,
         _ => {
-            write_join_decline(&mut stream, "bootstrap_malformed")?;
-            return Err(OriginStreamError::Encode(
-                "bootstrap join prove is malformed".to_owned(),
-            ));
+            let _ = write_join_decline(&mut stream, "bootstrap_malformed");
+            return Err(rejected());
         }
     };
     if started.elapsed() >= timeout {
@@ -1743,7 +1782,7 @@ pub fn serve_one_bootstrap_join_with_store(
     ) {
         Ok(granted) => granted,
         Err(error) => {
-            write_join_decline(&mut stream, "bootstrap_malformed")?;
+            let _ = write_join_decline(&mut stream, "bootstrap_malformed");
             return Err(error);
         }
     };
@@ -1772,7 +1811,7 @@ pub(crate) fn accept_team_join(
         || prove.joiner_nonce != hello.joiner_nonce
         || prove.inviter_nonce != challenge.inviter_nonce
     {
-        return Err(OriginStreamError::Encode(
+        return Err(OriginStreamError::PayloadInvalid(
             "join proof does not match the signed challenge".to_owned(),
         ));
     }
@@ -1914,7 +1953,7 @@ fn accept_one_with_timeout(
     let started = std::time::Instant::now();
     listener
         .set_nonblocking(true)
-        .map_err(|error| OriginStreamError::Encode(format!("first-sync listen: {error}")))?;
+        .map_err(|error| OriginStreamError::Encode(format!("listener setup: {error}")))?;
     loop {
         match listener.accept() {
             Ok((stream, addr)) => {
@@ -1929,7 +1968,7 @@ fn accept_one_with_timeout(
                 if started.elapsed() >= timeout {
                     let _ = listener.set_nonblocking(false);
                     return Err(OriginStreamError::Encode(
-                        "first-sync accept timeout".to_owned(),
+                        "listener accept timeout".to_owned(),
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1937,7 +1976,7 @@ fn accept_one_with_timeout(
             Err(error) => {
                 let _ = listener.set_nonblocking(false);
                 return Err(OriginStreamError::Encode(format!(
-                    "first-sync accept: {error}"
+                    "listener accept: {error}"
                 )));
             }
         }
@@ -2297,7 +2336,7 @@ fn redeem_in_transaction(
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
     let expected = format!("blake3:{}", blake3::hash(secret.as_bytes()).to_hex());
     if expected != invite.secret_hash {
-        return Err(OriginStreamError::Encode(
+        return Err(OriginStreamError::PayloadInvalid(
             "invite secret mismatch".to_owned(),
         ));
     }
@@ -10138,6 +10177,8 @@ mod tests {
         );
         let invite_code = minted.invite_code.clone();
         let invite_id = minted.invite_id.clone();
+        // An unrelated client can reach the listener before the real join.
+        drop(std::net::TcpStream::connect(address).expect("stray probe"));
         let joiner_keys = tempfile::tempdir().unwrap();
         let joiner_path = joiner_keys.path().to_path_buf();
         let client = std::thread::spawn(move || {
