@@ -5073,14 +5073,17 @@ impl SearchHit {
                 )
             });
         if self.doc_id.starts_with("ev_")
-            && self
-                .metadata
-                .as_ref()
-                .is_some_and(|md| md["selectionReason"] == REPEATED_PROMPT_REPLY)
+            && let Some(md) = &self.metadata
         {
-            reason.push_str(
-                " Multiple sessions contain this response after the repeated prompt. It fills the last slot in place of another copy of the prompt.",
-            );
+            match md["selectionReason"].as_str() {
+                Some(REPEATED_PROMPT_REPLY) => reason.push_str(
+                    " Multiple sessions contain this response after the repeated prompt. It fills the last slot in place of another copy of the prompt.",
+                ),
+                Some(EARLIER_SESSION_EVIDENCE) => reason.push_str(
+                    " Two sessions contain this earlier message before identical replies. It replaces one duplicate and covers an additional query term.",
+                ),
+                _ => {}
+            }
         }
         reason
     }
@@ -11556,6 +11559,7 @@ fn truncate_hits_to_limit(hits: &mut Vec<SearchHit>, limit: u32) {
 }
 
 const REPEATED_PROMPT_REPLY: &str = "repeated_prompt_reply";
+const EARLIER_SESSION_EVIDENCE: &str = "earlier_session_evidence";
 
 /// A page full of copies of the same question can hide the answer even
 /// when the engine retrieved it. Only use the already admitted, quality-
@@ -11565,17 +11569,22 @@ fn select_search_page(hits: &mut Vec<SearchHit>, limit: u32, query: &str) {
     let size = limit as usize;
     if size >= 2
         && hits.len() > size
-        && let Some(index) = repeated_prompt_reply(hits, size, query)
+        && let Some((slot, index, reason)) = corroborated_evidence(hits, size, query)
     {
-        hits.swap(size - 1, index);
+        hits.swap(slot, index);
+        hits[slot..size].rotate_left(1);
         if let Some(metadata) = hits[size - 1].metadata.as_mut() {
-            metadata["selectionReason"] = serde_json::Value::from(REPEATED_PROMPT_REPLY);
+            metadata["selectionReason"] = serde_json::Value::from(reason);
         }
     }
     truncate_hits_to_limit(hits, limit);
 }
 
-fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option<usize> {
+fn corroborated_evidence(
+    hits: &[SearchHit],
+    size: usize,
+    query: &str,
+) -> Option<(usize, usize, &'static str)> {
     // Live evidence hydration owns these fields. A hash or a truncated
     // preview cannot establish that different sessions say the same thing.
     fn turn<'a>(hit: &'a SearchHit, role: &str) -> Option<&'a serde_json::Value> {
@@ -11603,8 +11612,7 @@ fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option
     }
 
     let (page, tail) = hits.split_at(size);
-    let first = turn(page.first()?, "user")?;
-    let prompt = first["content"].as_str()?;
+    let first = page.first()?.metadata.as_ref()?;
     let same_scope = |md: &serde_json::Value| {
         [
             "workspace_id",
@@ -11615,6 +11623,71 @@ fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option
         .iter()
         .all(|key| first[*key].as_str().is_some_and(|s| !s.is_empty()) && md[*key] == first[*key])
     };
+    if first["role"] == "assistant" {
+        // Preserve different versions verbatim. Only an exact repeat can
+        // give up its slot, and both sessions must agree on the earlier
+        // evidence too. Never replace a correction with an older version.
+        let mut seen = BTreeMap::new();
+        let mut sessions = BTreeSet::new();
+        let mut pair = None;
+        for (position, hit) in page.iter().enumerate() {
+            let md = turn(hit, "assistant")?;
+            let session = md["session_id"].as_str()?;
+            let body = md["content"].as_str()?.strip_prefix("assistant: ")?;
+            let (start, _) = span(md)?;
+            if !same_scope(md) || session.is_empty() || !sessions.insert(session) {
+                return None;
+            }
+            if let Some(previous) = seen.insert(body, (session, start))
+                && pair.is_none()
+            {
+                pair = Some((position, body, [previous, (session, start)]));
+            }
+        }
+        let (slot, repeated, pair) = pair?;
+        let mut witnesses = [None, None];
+        for (offset, hit) in tail.iter().enumerate() {
+            let Some(md) = hit.metadata.as_ref() else {
+                continue;
+            };
+            if !hit.doc_id.starts_with("ev_") || md["role"] == "tool" {
+                continue;
+            }
+            let Some(i) = pair.iter().position(|(id, _)| md["session_id"] == *id) else {
+                continue;
+            };
+            // A second possible explanation or another user turn makes
+            // the association ambiguous. Keep the original page.
+            let md = turn(hit, "assistant")?;
+            let (_, end) = span(md)?;
+            if !same_scope(md) || end >= pair[i].1 || witnesses[i].is_some() {
+                return None;
+            }
+            let body = md["content"].as_str()?.strip_prefix("assistant: ")?;
+            witnesses[i] = Some((body, size + offset));
+        }
+        let [Some((left, a)), Some((right, b))] = witnesses else {
+            return None;
+        };
+        if left != right {
+            return None;
+        }
+        let mut terms = normalized_lexical_terms(query);
+        let words = normalized_lexical_terms(left);
+        terms.retain(|term| words.contains(term));
+        if terms.is_disjoint(&normalized_lexical_terms(repeated)) {
+            return None;
+        }
+        for body in seen.keys() {
+            let covered = normalized_lexical_terms(body);
+            terms.retain(|term| !covered.contains(term));
+            if terms.is_empty() {
+                return None;
+            }
+        }
+        return Some((slot, a.min(b), EARLIER_SESSION_EVIDENCE));
+    }
+    let prompt = turn(page.first()?, "user")?["content"].as_str()?;
     let mut sessions = BTreeMap::new();
     for (position, hit) in page.iter().enumerate() {
         let md = turn(hit, "user")?;
@@ -11699,7 +11772,7 @@ fn repeated_prompt_reply(hits: &[SearchHit], size: usize, query: &str) -> Option
     if supporters.len() < 2 {
         return None;
     }
-    best
+    Some((size - 1, best?, REPEATED_PROMPT_REPLY))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32349,6 +32422,55 @@ mod tests {
             turn("ev_5", "c", "assistant", "2", answer, 0.7),
             turn("ev_6", "a", "assistant", "3", answer, 0.6),
         ]
+    }
+
+    #[test]
+    fn repeated_reply_keeps_versions_and_requires_two_earlier_accounts() -> TestResult {
+        let mut hits = repeated_question_candidates();
+        hits.swap(1, 2);
+        for hit in &mut hits[..3] {
+            let md = hit.metadata.as_mut().ok_or("missing reply")?;
+            md["role"] = "assistant".into();
+            md["content"] = "assistant: Updated settings in 1.2.".into();
+            md["start_line"] = "7".into();
+            md["end_line"] = "7".into();
+        }
+        hits[2].metadata.as_mut().ok_or("missing version")?["content"] =
+            "assistant: Updated settings in 1.3.".into();
+        let query = "settings loader";
+        let mut result = hits.clone();
+        select_search_page(&mut result, 3, query);
+        assert_eq!(result[0].doc_id, "ev_1");
+        assert_eq!(result[1].doc_id, "ev_2");
+        assert_eq!(result[2].doc_id, "ev_5");
+        assert_eq!(result[2].score, hits[4].score);
+        assert!(result[2].why().contains("additional query term"));
+        let md = result[2].metadata.as_ref().ok_or("missing selection")?;
+        assert_eq!(md["selectionReason"], EARLIER_SESSION_EVIDENCE);
+        for (index, key, value) in [
+            (0, "content", "assistant: Updated settings in 1.1."),
+            (1, "session_id", "a"),
+            (2, "content", "assistant: The settings loader changed."),
+            (3, "session_id", "a"),
+            (4, "content", "assistant: The loader reads new.toml."),
+            (4, "end_line", "7"),
+            (5, "workspace_id", "other"),
+            (5, "search_eligibility", "denied"),
+            (5, "secret_redaction_status", "redacted"),
+            (5, "content_truncated", "true"),
+        ] {
+            let mut uncertain = hits.clone();
+            uncertain[index].metadata.as_mut().ok_or("missing turn")?[key] = value.into();
+            select_search_page(&mut uncertain, 3, query);
+            assert_eq!(uncertain[1].doc_id, "ev_3", "{index} {key}");
+            assert_eq!(uncertain[2].doc_id, "ev_2");
+        }
+        for query in ["settings", "loader", "unrelated citrus"] {
+            let mut unchanged = hits.clone();
+            select_search_page(&mut unchanged, 3, query);
+            assert_eq!(unchanged[1].doc_id, "ev_3");
+        }
+        Ok(())
     }
 
     #[test]
