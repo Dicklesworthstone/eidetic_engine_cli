@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ "${1:-}" == --live-cache && $# == 1 ]]; then
+if [[ ( "${1:-}" == --live-cache || "${1:-}" == --live-peer-cache ) && $# == 1 ]]; then
   : "${EE_BINARY:?supply the candidate executable}"
   : "${EE_EXPECTED_COMMIT:?supply the full candidate commit}"
   : "${EE_EXPECTED_SHA256:?supply the candidate executable digest}"
@@ -10,7 +10,7 @@ if [[ "${1:-}" == --live-cache && $# == 1 ]]; then
     set -C
     exec > "$EE_TEST_LOG_PATH"
   fi
-  exec python3 -BI - "$EE_BINARY" <<'LIVE_CACHE'
+  exec python3 -BI - "$EE_BINARY" "$1" <<'LIVE_CACHE'
 import contextlib
 import datetime
 import hashlib
@@ -18,6 +18,8 @@ import json
 import os
 from pathlib import Path
 import re
+import select
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -26,6 +28,7 @@ import time
 
 os.umask(0o077)
 binary = Path(sys.argv[1]).resolve(strict=True)
+peer_case = sys.argv[2] == "--live-peer-cache"
 root = Path(tempfile.mkdtemp(prefix="ee-cache-", dir=os.getenv("EE_E2E_TMPDIR"))).resolve()
 # No agent store, external helper, service discovery or model download.
 env = dict(PATH=str(root / "no-helpers"), HOME=str(root), EE_EMBED_DOWNLOAD="off",
@@ -63,16 +66,17 @@ def step(label, **expected):
     finally:
         fields = dict(info, step=len(steps) + 1, label=label, expected=expected, actual=actual,
                       ok=reason is None, failureReason=reason)
-        print(json.dumps(dict(schema="ee.test_event.v1", test_id="mesh.cache.live",
+        print(json.dumps(dict(schema="ee.test_event.v1",
+                              test_id="mesh.cache.peer" if peer_case else "mesh.cache.live",
                               ts=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                               elapsed_ms=round((time.monotonic() - started) * 1000, 3),
                               kind="assert_fail" if reason else "assert_ok", fields=fields)), flush=True)
     steps.append(label)
 
 
-def invoke(*args, stdin=b"", result=None):
-    proc = subprocess.run([binary, "--workspace", root, *args, "--json"], input=stdin,
-                          cwd=root, env=env, capture_output=True, timeout=150)
+def invoke(*args, stdin=b"", result=None, home=root, environment=env):
+    proc = subprocess.run([binary, "--workspace", home, *args, "--json"], input=stdin,
+                          cwd=home, env=environment, capture_output=True, timeout=150)
     if result is not None:
         result["exit"] = proc.returncode
     require(proc.returncode == 0 and (not stdin or stdin.strip() not in proc.stdout + proc.stderr),
@@ -80,6 +84,12 @@ def invoke(*args, stdin=b"", result=None):
     doc = json.loads(proc.stdout)
     require(doc["schema"] == "ee.response.v2" and doc["success"] is True, "bad envelope")
     return doc
+
+
+def loopback_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return str(listener.getsockname()[1])
 
 
 def snapshot():
@@ -116,6 +126,8 @@ def diagnostics(label, expected):
 
 
 with step("publish", exit=0, published=1, salted=True) as out:
+    if peer_case:
+        env["EE_MESH_HELLO_PORT"] = loopback_port()
     digest = hashlib.sha256()
     with binary.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -144,6 +156,114 @@ with step("publish", exit=0, published=1, salted=True) as out:
     require(metadata() == {original: ("available", stamp)} and stamp and
             (cache / original).read_bytes() == body, "missing published source")
     out.update(published=report["publishedCount"], salted=bool(local) and local != commitment)
+
+
+if peer_case:
+    # Real invite and signed import, followed by a synthetic crash at staging.
+    # Only the two fresh fixtures below may supply bytes or database paths.
+    source_id = report["items"][0]["memoryId"]
+    peer = Path(tempfile.mkdtemp(prefix="ee-receiver-", dir=root.parent)).resolve()
+    peer_env = dict(env, HOME=str(peer), EE_WORKSPACE_REGISTRY=str(peer / "registry.json"),
+                    XDG_RUNTIME_DIR=str(peer / "RUNTIME"), EE_MESH_HELLO_PORT=loopback_port())
+    for name in ("CONFIG", "DATA", "CACHE", "STATE"):
+        peer_env["XDG_" + name + "_HOME"] = str(peer / name)
+    (peer / "RUNTIME").mkdir()
+
+    def receive(*args, **opts):
+        return invoke(*args, home=peer, environment=peer_env, **opts)["data"]
+
+    with step("join", exit=0, imported=1, placeholder=True) as out:
+        receive("init")
+        address = "127.0.0.1:" + env["EE_MESH_HELLO_PORT"]
+        with subprocess.Popen(
+            [binary, "--workspace", root, "team", "invite", "--endpoint", address, "--ttl", "10m", "--json"],
+            cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as issuer:
+            try:
+                require(select.select([issuer.stdout], [], [], 60)[0], "invite not ready")
+                offer = json.loads(issuer.stdout.readline(16384))["data"]
+                require(offer["route"] == "foreground" and offer["waiting"] is True, "wrong route")
+                invite = offer["inviteCode"].encode()
+                joined = receive("team", "join", "--invite-stdin", stdin=invite + b"\n", result=out)
+                require(joined["joined"] and joined["firstSync"]["complete"], "incomplete join")
+                stdout, stderr = issuer.communicate(timeout=60)
+                require(issuer.returncode == 0 and not stdout and invite not in stderr, "issuer failed")
+            finally:
+                if issuer.poll() is None:
+                    issuer.kill()
+                    issuer.communicate(timeout=10)
+        db, = peer.rglob("ee.db")
+        require(db.resolve().is_relative_to(peer), "unexpected receiver database")
+        with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            (peer_id,), = conn.execute("SELECT id FROM memories WHERE trust_class='peer_human_attested'")
+            (state, bound), = conn.execute(
+                "SELECT cache_status, content_hash FROM mesh_body_cache_metadata WHERE body_cache_key=?", (original,))
+        out.update(imported=int(peer_id != source_id), placeholder=state == "metadata_only" and bound == commitment)
+
+    with step("recover_staging", exit=0, hydrated=True) as out:
+        cache = peer / ".ee" / "mesh-body-cache"
+        cache.mkdir(mode=0o700, exist_ok=True)
+        require(cache.resolve().is_relative_to(peer) and re.fullmatch(r"body_[a-zA-Z0-9_]+", original),
+                "invalid fixture location")
+        with (cache / original).open("xb") as stream:
+            stream.write(body)
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            require(conn.execute(
+                "UPDATE mesh_body_cache_metadata SET cache_status='staging', local_body_hash=?, size_bytes=? "
+                "WHERE body_cache_key=? AND cache_status='metadata_only' AND content_hash=?",
+                (local, len(body), original, commitment)).rowcount == 1, "staging failed")
+        receive("team", "steward", "once", result=out)
+        out.update(hydrated=metadata()[original][0] == "available")
+
+    def recall(label, visible, *index):
+        with step(label, exit=0, search=visible, pack=visible, searchText=visible, packText=visible) as out:
+            args = ("mesh cache integrity", "--no-global", "--relevance-floor", "0", *index)
+            hits = receive("search", *args, result=out)["results"]
+            items = receive("pack", *args, "--max-tokens", "4000")["pack"]["items"]
+            out.update(search=any(r["docId"] == peer_id for r in hits),
+                       pack=any(r["memoryId"] == peer_id for r in items),
+                       searchText=body.decode() in json.dumps(hits), packText=body.decode() in json.dumps(items))
+
+    missing = ("--index-dir", str(peer / "never-built"))
+    recall("indexed", True)
+    recall("fallback", True, *missing)
+    with step("expire", exit=0, withheld=True, retained=True) as out:
+        with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+            require(conn.execute(
+                "UPDATE mesh_body_cache_metadata SET expires_at='2000-01-01T00:00:00Z' "
+                "WHERE body_cache_key=? AND cache_status='available'", (original,)).rowcount == 1,
+                "fixture expiry failed")
+        result = receive("team", "fetch", "body", "--key", original, result=out)
+        out.update(withheld=result["cacheStatus"] == "expired" and not {"bodyHex", "nonceHex"} & result.keys(),
+                   retained=(cache / original).read_bytes() == body)
+    recall("stale_index", False)
+    recall("stale_fallback", False, *missing)
+    for label in ("repair", "restart"):
+        with step(label, exit=0, status="expired", stub=True, stable=True) as out:
+            receive("team", "steward", "once", result=out)
+            with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+                (content, updated), = conn.execute("SELECT content, updated_at FROM memories WHERE id=?", (peer_id,))
+            observed = metadata(), updated
+            if label == "repair":
+                repaired = observed
+            out.update(status=metadata()[original][0], stub=content == "[ee.team.history] note " + commitment,
+                       stable=observed == repaired and (cache / original).read_bytes() == body)
+    rebuilt = ("--index-dir", str(peer / "rebuilt"))
+    with step("rebuild", exit=0, published=True) as out:
+        receive("index", "rebuild", *rebuilt, result=out)
+        out.update(published=(peer / "rebuilt" / "meta.json").is_file())
+    recall("rebuilt", False, *rebuilt)
+    with step("owner", exit=0, searchable=True, packed=True) as out:
+        hits = invoke("search", "mesh cache integrity", result=out)["data"]["results"]
+        items = invoke("pack", "mesh cache integrity")["data"]["pack"]["items"]
+        out.update(searchable=any(r["docId"] == source_id for r in hits),
+                   packed=any(r["memoryId"] == source_id for r in items))
+    with step("complete", exit=0, arms=13) as out:
+        require(steps == ["publish", "join", "recover_staging", "indexed", "fallback", "expire",
+                          "stale_index", "stale_fallback", "repair", "restart", "rebuild", "rebuilt", "owner"],
+                "incomplete peer run")
+        out.update(exit=0, arms=len(steps))
+    sys.exit(0)
 
 
 # Add independent fixtures to the fresh synthetic store. No source row or
@@ -198,7 +318,7 @@ with step("complete", exit=0, arms=11) as out:
     out.update(exit=0, arms=len(steps))
 LIVE_CACHE
 elif (( $# )); then
-  echo 'usage: e2e_mesh_cache_retention.sh [--live-cache]' >&2
+  echo 'usage: e2e_mesh_cache_retention.sh [--live-cache | --live-peer-cache]' >&2
   exit 2
 fi
 
