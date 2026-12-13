@@ -1365,6 +1365,58 @@ def recovery_omission_ranks(admitted, before, after):
             for rank, key, scored in admitted]
 
 
+def recovery_selected_ranks(items):
+    """Index the checked rows by raw typed identity, independent of revision."""
+    selected = {}
+    for item in items:
+        key = item.get("evidenceSpanId") or item.get("ruleId") or item["memoryId"]
+        selected.setdefault((item.get("entityKind", "memory"), key), item["rank"])
+    return selected
+
+
+def recovery_explanation(data, key, task_hash, budget, used, selected):
+    """Bind a native why-not result to its target and the observed restored pack.
+
+    Keep only closed-vocabulary decisions and a rank. Neither the CLI's free
+    text nor its entity IDs, provenance and repair commands enter the report.
+    """
+    frontier = data.get("tokenBudgetFrontier")
+    if (data.get("schema") != "ee.why_not_selected.v2"
+            or data.get("entity") != {"kind": "evidence_span", "id": key}
+            or data.get("taskHash") != task_hash or data.get("selected") is not False
+            or not isinstance(frontier, dict) or type(used) is not int or not 0 <= used <= budget
+            or type(frontier.get("maxTokens")) is not int or frontier["maxTokens"] != budget
+            or type(frontier.get("usedTokens")) is not int or frontier["usedTokens"] != used):
+        raise Harness("recovery explanation disagrees with its request or selection")
+    reason = data.get("primaryReason")
+    stages = {
+        "candidate_filter": ("excluded_by_filter", "excluded_by_scope", "excluded_by_redaction",
+                             "excluded_by_validity_window", "excluded_by_policy",
+                             "omitted_by_score_floor", "represented_by_incident_card"),
+        "selection": ("omitted_by_token_budget", "omitted_by_result_limit", "represented_by_other_item"),
+        "retrieval": ("not_retrieved",),
+        "degraded_index": ("not_retrieved_due_to_degraded_index",),
+    }
+    stage = data.get("retrievalStageReached")
+    source = "reconstructed" if stage in ("retrieval", "degraded_index") else "authoritative"
+    if (not isinstance(stage, str) or reason not in stages.get(stage, ())
+            or data.get("reasonSource") != source):
+        raise Harness("unrecognized or inconsistent recovery explanation")
+    result = dict(reason=reason, stage=stage, source=source)
+    if reason in ("represented_by_other_item", "represented_by_incident_card"):
+        rep = data.get("representedBy")
+        if (not isinstance(rep, dict) or rep.get("kind") not in ("memory", "rule", "evidence_span")
+                or not isinstance(rep.get("id"), str) or not rep["id"] or rep["id"] == key):
+            raise Harness("missing or invalid recovery representative")
+        rank = selected.get((rep["kind"], rep["id"]))
+        if data.get("representativeSelected") is not (rank is not None):
+            raise Harness("recovery representative disagrees with the restored selection")
+        result["representative_rank"] = rank
+    elif "representedBy" in data or "representativeSelected" in data:
+        raise Harness("unexpected recovery representative")
+    return result
+
+
 def recovery_support(items, required, path_by_session, record_counts, equivalents):
     """Use the same exact record judgments as the primary pack measurement."""
     spans = collections.defaultdict(set)
@@ -1567,6 +1619,7 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
     instant = report["as_of"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     comparisons = report["comparisons"] = []
     admitted = {}
+    restored_packs = {}
     for q in queries:
         selections = {}
         evidence = {}
@@ -1601,6 +1654,10 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
             concepts = recovery_support_diff(support["source"], support[mode], inventories[mode])
             omissions, admitted[q["id"], mode] = recovery_omissions(
                 responses["source"]["pack"]["items"], source, other, inventories[mode])
+            if admitted[q["id"], mode]:
+                pack = responses[mode]["pack"]
+                selected = recovery_selected_ranks(pack["items"])
+                restored_packs[q["id"], mode] = pack["selectionAudit"]["budgetUsed"], selected
             comparisons.append({"query_id": q["id"], "mode": mode, **recovery_pack_delta(source, other),
                                 "source_count": len(source["ranked"]), "restored_count": len(other["ranked"]),
                                 "source_evidence": evidence["source"], "restored_evidence": evidence[mode],
@@ -1642,6 +1699,30 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
         raise Harness("recovery lacks a shared private search result")
     if any(count == 0 for store in checked.values() for count in store.values()):
         raise Harness("recovery lacks a positive evidence control on a required surface")
+
+    # Run explanations last, only for still-admitted losses. A duplicate
+    # occurrence or a changed revision can disappear while the ID remains
+    # selected. An identity-level why-not cannot explain that difference.
+    for q in queries:
+        for mode in ("none", "minimal"):
+            missing = admitted[q["id"], mode]
+            if not missing:
+                continue
+            used, selected = restored_packs[q["id"], mode]
+            ranks = rows[q["id"], mode]["admitted_omission_ranks"]
+            task_hash = importlib.import_module("check-readme-invariants").blake3_hex(q["query"].encode())
+            for entry, (rank, key, _) in zip(ranks, missing, strict=True):
+                retained = selected.get(("evidence_span", key))
+                if retained is not None:
+                    entry["same_identity_rank"] = retained
+                    continue
+                receipt, data = observe(f"{mode}.why_not.{q['id']}.{rank}", stores[mode],
+                                        "why-not", key, "--task", q["query"], "--as-of", instant,
+                                        "--max-tokens", str(report["pack_tokens"]))
+                entry["command"] = receipt
+                entry["explanation"] = recovery_explanation(
+                    require_success(receipt, data), key, task_hash, report["pack_tokens"], used, selected)
+            event("recovery_explanations", id=q["id"], mode=mode, omissions=len(missing))
 
 
 def apply_plausible_irrelevant_control(metrics):
@@ -1854,7 +1935,8 @@ def main():
     parser.add_argument("--qualify-retention", action="store_true",
                         help="perform 200 additional writes on the isolated store after measuring quality")
     parser.add_argument("--compare-recovery", action="store_true",
-                        help="restore private and minimal exports and compare repeated fixed-time packs")
+                        help="compare fixed-time packs and searches after private and minimal restores, "
+                             "then explain still-admitted evidence omissions with why-not")
     parser.add_argument("--selection-replay", action="store_true",
                         help="compare five-slot choices on real CASS search prefixes and measure request costs")
     parser.add_argument("--recovery-workers", type=int, choices=(1, 2, 3), default=1,
@@ -2929,6 +3011,48 @@ def self_test(ee=None, keep=False):
         ranks = recovery_omission_ranks([(1, "ev_c", False)], ([], {}), ([], {}))
         arm("zero relevance and absence from both searches stay distinct",
             ranks == [dict(pack_rank=1, positive_relevance=False, source_search_rank=None, restored_search_rank=None)])
+        picked = recovery_selected_ranks(checked_pack_items(selection(items)))
+        arm("duplicate selections preserve the first rank of each typed identity",
+            picked == {("evidence_span", "ev_a"): 1, ("evidence_span", "ev_b"): 2, ("memory", "m"): 3})
+        why = dict(schema="ee.why_not_selected.v2", entity={"kind": "evidence_span", "id": "ev_c"},
+                   taskHash="a" * 64, selected=False, tokenBudgetFrontier=dict(maxTokens=1600, usedTokens=130),
+                   primaryReason="represented_by_other_item", retrievalStageReached="selection",
+                   reasonSource="authoritative", representedBy={"kind": "evidence_span", "id": "ev_b"},
+                   representativeSelected=True, message="private explanation detail")
+
+        def explain(data):
+            return recovery_explanation(data, "ev_c", "a" * 64, 1600, 130, picked)
+
+        arm("recovery reports the selected representative rank without identity or text",
+            explain(why) == dict(reason="represented_by_other_item", stage="selection",
+                                 source="authoritative", representative_rank=2))
+        unselected = dict(why, representedBy={"kind": "evidence_span", "id": "ev_d"},
+                          representativeSelected=False)
+        arm("a representative can itself lose selection", explain(unselected)["representative_rank"] is None)
+        miss = {k: v for k, v in why.items() if k not in ("representedBy", "representativeSelected")}
+        miss.update(primaryReason="not_retrieved", retrievalStageReached="retrieval", reasonSource="reconstructed")
+        arm("a reconstructed retrieval miss stays distinct from a proven filter",
+            explain(miss) == dict(reason="not_retrieved", stage="retrieval", source="reconstructed"))
+        for label, changed in (
+            ("foreign target", dict(why, entity=why["representedBy"])),
+            ("wrong query", dict(why, taskHash="b" * 64)),
+            ("different budget", dict(why, tokenBudgetFrontier=dict(maxTokens=4000, usedTokens=130))),
+            ("different selection", dict(why, tokenBudgetFrontier=dict(maxTokens=1600, usedTokens=121))),
+            ("selected target", dict(why, selected=True)),
+            ("missing representative", dict(why, representedBy=None)),
+            ("self representation", dict(why, representedBy=why["entity"])),
+            ("wrong rank witness", dict(why, representativeSelected=False)),
+            ("untyped selection flag", dict(why, representativeSelected=1)),
+            ("unknown decision", dict(why, primaryReason="private text")),
+            ("unearned authority", dict(miss, reasonSource="authoritative")),
+            ("unrelated representative", dict(miss, representativeSelected=False)),
+        ):
+            try:
+                explain(changed)
+            except Harness:
+                arm(f"reject {label} in restored why-not", True)
+            else:
+                arm(f"reject {label} in restored why-not", False)
         arm("withheld and still eligible versions stay distinct, including duplicate selections",
             omissions == {"missing_by_eligibility": {
                 "withheld": {"items": 1, "versioned": 1},

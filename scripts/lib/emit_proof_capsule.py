@@ -2053,6 +2053,9 @@ def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], 
     if not isinstance(rows, list) or len(rows) != len(required):
         raise ValueError("recovery lacks both comparisons for every query")
     components = {"ranked", "citations", "versions", "scores", "omissions", "candidates"}
+    no_losses = _judgment_digest({
+        group: dict(items=0, versioned=0) for group in ("withheld", "still_admitted", "non_evidence")
+    })
     sources = {}
     # Each query runs twice for packs and once for search. Both modes
     # share the same source observations, so count that store only once.
@@ -2064,13 +2067,30 @@ def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], 
         required.remove(key)
         source = row["source_digests"]
         search = row["search"]
+        # Rank agreement alone cannot establish that the same concepts or
+        # versions survived. In particular, one lost and one gained concept
+        # leave the total unchanged.
+        concepts = row.get("required_concepts")
+        if not isinstance(concepts, dict):
+            raise ValueError("missing recovery concept comparison")
+        needed, supported = concepts.get("required"), concepts.get("source")
+        if (not _is_strict_int(needed) or needed <= 0
+                or not _is_strict_int(supported) or not 0 <= supported <= needed
+                or _judgment_digest(concepts) != _judgment_digest(dict(
+                    required=needed, source=supported, restored=supported, lost=0, gained=0,
+                    lost_with_admitted_source_hit=0, lost_only_withheld_source_hits=0,
+                    concept_version_pairs_lost=0, concept_version_pairs_gained=0))
+                or _judgment_digest(row.get("missing_by_eligibility")) != no_losses
+                or any(not _is_strict_int(row.get(field)) or row[field] != 0
+                       for field in ("distinct_versions_lost", "distinct_versions_gained"))):
+            raise ValueError("recovery lost or changed concept, version or eligibility evidence")
         # Both restores use the same source query. Matching each restore to
         # a different baseline cannot establish repeatability.
-        baseline = (source, row["source_count"], row["source_evidence"],
+        baseline = (source, row["source_count"], row["source_evidence"], needed, supported,
                     search["source_digest"], search["source_count"], search["source_evidence"])
         if sources.setdefault(key[0], baseline) != baseline:
             raise ValueError("recovery modes disagree about the source query")
-        if (row.get("different") != [] or row.get("first_observed_difference") is not None
+        if (row.get("different") != [] or row.get("first_observed_difference", "missing") is not None
                 or row.get("admitted_omission_ranks") != []
                 or row.get("version_multiset_changed") is not False
                 or _judgment_digest(search.get("changed_scores")) != _judgment_digest(
@@ -2090,7 +2110,7 @@ def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], 
                     or comparison["source_evidence"] != comparison["restored_evidence"]
                     or comparison["source_evidence"] > comparison["source_count"]
                     or comparison["missing"] or comparison["added"]
-                    or comparison.get("first_rank_delta") is not None):
+                    or comparison.get("first_rank_delta", "missing") is not None):
                 raise ValueError("recovery summary disagrees with result counts or order")
             if key[1] == "none":
                 totals[surface] += comparison["source_evidence"] * (2 if surface == "pack" else 1)
@@ -2352,6 +2372,10 @@ def verify_corpus_receipt(
     verify_hook_and_recovery(observations, import_summary)
     if "recovery" in report:
         verify_recovery_comparisons(report["recovery"], query_ids, spans)
+        requirements = {row["id"]: row["relevant_label_count"] for row in report["per_query"]}
+        if any(row["required_concepts"]["required"] != requirements[row["query_id"]]
+               for row in report["recovery"]["comparisons"]):
+            raise ValueError("recovery comparison used different query requirements")
         admission = report["grading"]["supply"]["admission"]
         for surface in ("pack", "search"):
             expected = dict(admitted=0, quarantined=0, denied=0)
@@ -3084,6 +3108,12 @@ def self_test() -> int:
             ),
             "comparisons": [
                 dict(counts, query_id=q, mode=mode, different=[], admitted_omission_ranks=[], source_digests=digests,
+                     first_observed_difference=None, distinct_versions_lost=0, distinct_versions_gained=0,
+                     missing_by_eligibility={group: dict(items=0, versioned=0)
+                                             for group in ("withheld", "still_admitted", "non_evidence")},
+                     required_concepts=dict(required=1, source=1, restored=1, lost=0, gained=0,
+                                            lost_with_admitted_source_hit=0, lost_only_withheld_source_hits=0,
+                                            concept_version_pairs_lost=0, concept_version_pairs_gained=0),
                      restored_digests=dict(digests), version_multiset_changed=False,
                      search=dict(counts, source_digest=search_digest, restored_digest=search_digest, shared=1,
                                  changed_scores=dict(lexicalScore=0, fastScore=0, relevanceScore=0, score=0)))
@@ -3104,6 +3134,10 @@ def self_test() -> int:
         other = split["recovery"]["comparisons"][1]
         other["source_digests"] = other["restored_digests"] = dict(digests, ranked="e" * 64)
         corpus_refused("both recovery modes must use one source ranking", split)
+        mismatched = copy.deepcopy(measured)
+        for row in mismatched["recovery"]["comparisons"]:
+            row["required_concepts"]["required"] = 2
+        corpus_refused("recovery must use the measured query requirements", mismatched)
         for label, path, value in (
             ("recovery drift", ("recovery", "divergent"), 1),
             ("unstable pack", ("recovery", "repeat_mismatch"), {"store": "source"}),
@@ -3114,6 +3148,12 @@ def self_test() -> int:
             ("hidden search drift", ("recovery", "comparisons", 1, "search", "restored_digest"), "e" * 64),
             ("hidden missing row", ("recovery", "comparisons", 0, "missing"), 1),
             ("hidden admitted loss", ("recovery", "comparisons", 0, "admitted_omission_ranks"), [1]),
+            ("hidden withheld loss", ("recovery", "comparisons", 0, "missing_by_eligibility", "withheld", "items"), 1),
+            ("lost required fact", ("recovery", "comparisons", 0, "required_concepts", "lost"), 1),
+            ("boolean support", ("recovery", "comparisons", 0, "required_concepts", "restored"), True),
+            ("mixed versions", ("recovery", "comparisons", 0, "required_concepts", "concept_version_pairs_gained"), 1),
+            ("version loss", ("recovery", "comparisons", 0, "distinct_versions_lost"), 1),
+            ("boolean version gain", ("recovery", "comparisons", 0, "distinct_versions_gained"), False),
             ("missed repeat evidence", ("recovery", "checked_evidence", "minimal", "pack"), 2),
             ("inflated search evidence", ("recovery", "checked_evidence", "source", "search"), 3),
             ("boolean evidence", ("recovery", "comparisons", 0, "source_evidence"), True),
