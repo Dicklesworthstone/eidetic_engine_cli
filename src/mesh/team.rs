@@ -2598,6 +2598,21 @@ fn body_cache_key(memory_id: &str) -> String {
     team_body_cache_key(memory_id)
 }
 
+fn body_matches_cache_record(row: &crate::db::StoredMeshBodyCacheMetadata, bytes: &[u8]) -> bool {
+    row.size_bytes
+        .is_none_or(|expected| u64::try_from(bytes.len()).ok() == Some(expected))
+        && row
+            .local_body_hash
+            .as_ref()
+            .is_some_and(|expected| expected == &crate::mesh::cache::blake3_content_hash(bytes))
+}
+
+fn cache_record_expired(row: &crate::db::StoredMeshBodyCacheMetadata) -> bool {
+    row.expires_at.as_deref().is_some_and(|raw| {
+        !chrono::DateTime::parse_from_rfc3339(raw).is_ok_and(|expiry| expiry > chrono::Utc::now())
+    })
+}
+
 /// Read one published body from the hardened local cache. Unshared or
 /// missing rows stay metadata-only and never return bytes.
 pub fn fetch_local_team_body(
@@ -2627,6 +2642,9 @@ pub fn fetch_local_team_body(
     if row.cache_status != "available" {
         return Ok(empty(&row.cache_status, row.size_bytes.unwrap_or(0)));
     }
+    if cache_record_expired(&row) {
+        return Ok(empty("expired", 0));
+    }
     let cache_dir = workspace_path.join(".ee").join("mesh-body-cache");
     let cache = crate::mesh::key_store::SecureLocalDir::open_existing(workspace_path, &cache_dir)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
@@ -2635,12 +2653,7 @@ pub fn fetch_local_team_body(
     };
     match cache.read(body_cache_key) {
         Ok(Some(bytes)) => {
-            let actual_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
-            let hash_ok = row.local_body_hash.as_deref() == Some(actual_hash.as_str());
-            let size_ok = row
-                .size_bytes
-                .is_none_or(|expected| u64::try_from(bytes.len()).ok() == Some(expected));
-            if !hash_ok || !size_ok {
+            if !body_matches_cache_record(&row, &bytes) {
                 return Ok(empty("metadata_only", row.size_bytes.unwrap_or(0)));
             }
             let response = BodyFetchResponse {
@@ -2652,10 +2665,11 @@ pub fn fetch_local_team_body(
                 nonce_hex: nonce_hex_for_body_row(connection, &row),
             };
             // File reads and nonce lookup may span an invalidation.
-            if connection
-                .get_mesh_body_cache_metadata(workspace_id, body_cache_key)?
-                .as_ref()
-                != Some(&row)
+            if cache_record_expired(&row)
+                || connection
+                    .get_mesh_body_cache_metadata(workspace_id, body_cache_key)?
+                    .as_ref()
+                    != Some(&row)
             {
                 return Ok(empty("metadata_only", 0));
             }
@@ -2853,6 +2867,7 @@ fn hydrate_inbound_team_memory_body(
     };
     connection.with_transaction_error(|| {
         if row.cache_status != "available"
+            || cache_record_expired(row)
             || connection
                 .get_mesh_body_cache_metadata(workspace_id, &row.body_cache_key)?
                 .as_ref()
@@ -3015,6 +3030,9 @@ pub fn apply_fetched_team_body(
     }
     if row.cache_status != "metadata_only" {
         return Ok(withheld(&row.cache_status));
+    }
+    if cache_record_expired(&row) {
+        return Ok(withheld("expired"));
     }
     let expected = body_commitment(&nonce, &bytes);
     if expected != row.content_hash {
@@ -3901,46 +3919,20 @@ pub fn reconcile_team_body_cache(
                 #[cfg(not(unix))]
                 None
             }
-            "staging" => {
+            // Earlier versions recorded eviction before the object was
+            // removed. Restore the outstanding obligation without serving it.
+            "evicted" => cache
+                .as_ref()
+                .is_some_and(|dir| dir.exists(&row.body_cache_key).unwrap_or(false))
+                .then_some("invalidated_pending_purge"),
+            "staging" | "available" if cache_record_expired(&row) => Some("expired"),
+            "staging" | "available" => {
                 let bytes = cache
                     .as_ref()
                     .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten());
                 match bytes {
-                    Some(bytes) => {
-                        let mismatched = row.local_body_hash.as_deref().is_some_and(|expected| {
-                            crate::mesh::cache::cached_body_bytes_hash_mismatch(
-                                &row.body_cache_key,
-                                expected,
-                                &bytes,
-                                Some(row.cached_at.as_str()),
-                            )
-                        });
-                        Some(if mismatched {
-                            "quarantined"
-                        } else {
-                            "available"
-                        })
-                    }
-                    None => Some("metadata_only"),
-                }
-            }
-            "available" => {
-                let bytes = cache
-                    .as_ref()
-                    .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten());
-                match bytes {
-                    Some(bytes) => row
-                        .local_body_hash
-                        .as_deref()
-                        .is_some_and(|expected| {
-                            crate::mesh::cache::cached_body_bytes_hash_mismatch(
-                                &row.body_cache_key,
-                                expected,
-                                &bytes,
-                                Some(row.cached_at.as_str()),
-                            )
-                        })
-                        .then_some("quarantined"),
+                    Some(bytes) if body_matches_cache_record(&row, &bytes) => Some("available"),
+                    Some(_) => Some("quarantined"),
                     None if workspace_path.is_some() => Some("metadata_only"),
                     None => None,
                 }
@@ -14416,6 +14408,45 @@ mod tests {
             .expect("reload")
             .expect("present");
         assert_eq!(after.cache_status, "available");
+
+        let verify = |input: &UpsertMeshBodyCacheMetadataInput, status: &str| {
+            connection.upsert_mesh_body_cache_metadata(input).unwrap();
+            assert_eq!(
+                reconcile_team_body_cache(
+                    &connection,
+                    &after.workspace_id,
+                    Some(workspace.path()),
+                    "2026-08-13T14:06:00Z",
+                )
+                .unwrap(),
+                1
+            );
+            let fetched =
+                fetch_local_team_body(&connection, &after.workspace_id, workspace.path(), &key)
+                    .unwrap();
+            assert_eq!(fetched.cache_status, status);
+            assert!(fetched.body_hex.is_none() && fetched.nonce_hex.is_none());
+        };
+        let mut old = UpsertMeshBodyCacheMetadataInput::from(&after);
+        old.cache_status = "evicted".to_owned();
+        verify(&old, "invalidated_pending_purge");
+        old.cache_status = "staging".to_owned();
+        old.size_bytes = Some(1);
+        verify(&old, "quarantined");
+        old.size_bytes = after.size_bytes;
+        old.local_body_hash = None;
+        verify(&old, "quarantined");
+        let mut expired = UpsertMeshBodyCacheMetadataInput::from(&after);
+        expired.expires_at = Some("2000-01-01T00:00:00Z".to_owned());
+        connection
+            .upsert_mesh_body_cache_metadata(&expired)
+            .unwrap();
+        let denied =
+            fetch_local_team_body(&connection, &after.workspace_id, workspace.path(), &key)
+                .unwrap();
+        assert_eq!(denied.cache_status, "expired");
+        assert!(denied.body_hex.is_none() && denied.nonce_hex.is_none());
+        verify(&expired, "expired");
     }
 
     #[cfg(unix)]
