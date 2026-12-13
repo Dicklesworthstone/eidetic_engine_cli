@@ -1464,6 +1464,18 @@ pub struct MeshForegroundSyncPeerOutcome {
     pub imported_event_count: u32,
 }
 
+impl MeshForegroundSyncPeerOutcome {
+    fn into_round_outcome(self, peer_id: &str) -> MeshRoundPeerOutcome {
+        let mut peer = MeshRoundPeerOutcome::new(peer_id);
+        peer.events_accepted = self.events_accepted;
+        peer.events_duplicate = self.events_duplicate;
+        peer.events_forked = self.events_forked;
+        peer.ranges_requested = self.ranges_requested;
+        peer.ranges_fulfilled = self.ranges_fulfilled;
+        peer
+    }
+}
+
 pub trait MeshForegroundSyncTransport {
     fn contact_peer(
         &mut self,
@@ -1540,25 +1552,7 @@ impl MeshForegroundSyncTransport for TcpMeshForegroundSyncTransport {
         let sync_request =
             local_sync_round_request(request.snapshot, request.peer, request.peer_record);
         match exchange_live_mesh_round(address, self.timeout, payload, &sync_request) {
-            Ok((_, sync)) => {
-                let received = u32::try_from(sync.events.len()).unwrap_or(u32::MAX);
-                let accepted = persist_sync_round_events(
-                    request.snapshot,
-                    &request.peer.peer_id,
-                    &sync.events,
-                );
-                if accepted > 0 && accepted == received {
-                    persist_sync_round_cursor(request.snapshot, &request.peer.peer_id, &sync);
-                }
-                MeshForegroundSyncPeerOutcome {
-                    contacted: true,
-                    events_accepted: u64::from(accepted),
-                    ranges_requested: 1,
-                    ranges_fulfilled: u64::from(!sync.events.is_empty()),
-                    imported_event_count: received,
-                    ..MeshForegroundSyncPeerOutcome::default()
-                }
-            }
+            Ok((_, sync)) => persist_sync_round(request.snapshot, &request.peer.peer_id, &sync),
             Err(_) => match exchange_bootstrap_hello(address, self.timeout, {
                 serde_json::from_slice(&payload_bytes).unwrap_or_default()
             }) {
@@ -1709,6 +1703,25 @@ fn local_sync_round_request(
     SyncRoundRequest::new(tips, range_start, 512)
 }
 
+fn persist_sync_round(
+    snapshot: &MeshForegroundSnapshot,
+    peer_id: &str,
+    sync: &SyncRoundResponse,
+) -> MeshForegroundSyncPeerOutcome {
+    let mut outcome = persist_sync_round_events(snapshot, peer_id, &sync.events);
+    outcome.contacted = true;
+    outcome.ranges_requested = 1;
+    outcome.ranges_fulfilled = u64::from(!sync.events.is_empty());
+    // An already admitted prefix can repair a missing cursor after an
+    // interrupted page. A denial or a failed write cannot acknowledge it.
+    if !sync.events.is_empty()
+        && outcome.events_accepted + outcome.events_duplicate == sync.events.len() as u64
+    {
+        persist_sync_round_cursor(snapshot, peer_id, sync);
+    }
+    outcome
+}
+
 fn persist_sync_round_cursor(
     snapshot: &MeshForegroundSnapshot,
     peer_id: &str,
@@ -1727,6 +1740,22 @@ fn persist_sync_round_cursor(
     let Ok(connection) = DbConnection::open_file(&snapshot.database_path) else {
         return;
     };
+    let Ok(current) =
+        connection.get_mesh_peer_cursor(&snapshot.workspace_id, peer_id, &last.origin_workspace_id)
+    else {
+        return;
+    };
+    if let Some(current) = current
+        && (current.origin_node_id != last.origin_node_id
+            || current.last_seq > last.seq
+            || (current.last_seq == last.seq
+                && current
+                    .tip_event_hash
+                    .as_ref()
+                    .is_some_and(|hash| hash != &last.event_hash)))
+    {
+        return;
+    }
     let _ = connection.upsert_mesh_peer_cursor(&UpsertMeshPeerCursorInput {
         workspace_id: snapshot.workspace_id.clone(),
         peer_id: peer_id.to_owned(),
@@ -1759,40 +1788,27 @@ fn persist_sync_round_events(
     snapshot: &MeshForegroundSnapshot,
     producer_peer_id: &str,
     events: &[crate::mesh::bootstrap_envelope::SyncRoundEvent],
-) -> u32 {
+) -> MeshForegroundSyncPeerOutcome {
+    let mut outcome = MeshForegroundSyncPeerOutcome::default();
     if snapshot.database_path.is_empty() || events.is_empty() {
-        return 0;
+        return outcome;
     }
     let Ok(connection) = DbConnection::open_file(&snapshot.database_path) else {
-        return 0;
+        return outcome;
     };
-    if matches!(
+    if !matches!(
         crate::mesh::team::any_local_team_paused(&connection),
-        Ok(true)
+        Ok(false)
     ) {
-        return 0;
+        return outcome;
     }
     let bindings = workspace_config(std::path::Path::new(&snapshot.workspace_path))
         .and_then(|config| config.mesh.peer_group_bindings)
         .unwrap_or_default();
     // bd-1jpg7: resolve our own origin id ONCE, before importing anything, and
     // fail closed if the members table cannot be read.
-    //
-    // This function returns u32 and has no error channel, so it cannot
-    // propagate. `return 0` is the fail-closed answer and is already this
-    // function's idiom for a condition it cannot proceed under -- an empty
-    // database path, a failed open, and a paused team all return 0 above.
-    // What it must not do is what it did before: swallow the db error and
-    // continue with `""`, which compares unequal to every real origin id and
-    // silently disables the no-echo guard in classify_inbound for the whole
-    // batch. Importing nothing is a degradation; importing everything with the
-    // echo refusal switched off is a fail-open.
-    //
-    // Hoisted out of the per-event loop deliberately. It does not depend on the
-    // event, and resolving it here means a db failure refuses the round before
-    // the first import rather than part-way through it.
     let Ok(own_origin) = crate::mesh::team::resolve_own_origin_node_id(&connection) else {
-        return 0;
+        return outcome;
     };
     // `None` is the not-yet-enrolled case, which keeps the previous unmatched
     // guard for a sound reason rather than an accidental one: a node with no
@@ -1817,9 +1833,9 @@ fn persist_sync_round_events(
         } else {
             MeshEventValidity::Malformed
         };
-        if matches!(
+        if !matches!(
             crate::mesh::team::origin_node_is_active_member(&connection, &event.origin_node_id),
-            Ok(Some(false))
+            Ok(None | Some(true))
         ) {
             continue;
         }
@@ -1871,6 +1887,31 @@ fn persist_sync_round_events(
                 decision.workspace_scope_decision == MeshImportDecisionKind::Allow,
             ),
         };
+        // Signed origin events start at zero. Ledger positions are positive.
+        let seq = if inbound.is_some() {
+            event.seq.saturating_add(1)
+        } else {
+            event.seq.max(1)
+        };
+        // The idempotent insert returns the original row on replay. Inspect
+        // that row before projecting anything or crediting a new import.
+        match connection.get_mesh_import_ledger_event(
+            &snapshot.workspace_id,
+            &event.origin_node_id,
+            &event.origin_workspace_id,
+            seq,
+        ) {
+            Ok(Some(row)) => {
+                if row.event_hash != event.event_hash || row.content_hash != event.event_hash {
+                    outcome.events_forked += 1;
+                } else if may_append && row.import_decision == "allow" {
+                    outcome.events_duplicate += 1;
+                }
+                continue;
+            }
+            Err(_) => continue,
+            Ok(None) => {}
+        }
         let raw_event_id = parsed
             .as_ref()
             .and_then(|value| value.get("eventId").and_then(serde_json::Value::as_str))
@@ -1886,12 +1927,14 @@ fn persist_sync_round_events(
         // origin-owned only; echoing a peer's chain would re-serve it as ours.
         if let Some(inbound) = inbound.as_ref()
             && may_append
-        {
-            let _ = crate::mesh::team::project_inbound_team_memory(
+            && crate::mesh::team::project_inbound_team_memory(
                 &connection,
                 snapshot.workspace_id.as_str(),
                 inbound,
-            );
+            )
+            .is_err()
+        {
+            continue;
         }
         if connection
             .insert_mesh_import_ledger_event(&InsertMeshImportLedgerEventInput {
@@ -1900,13 +1943,7 @@ fn persist_sync_round_events(
                 origin_node_id: event.origin_node_id.clone(),
                 origin_workspace_id: event.origin_workspace_id.clone(),
                 producer_peer_id: Some(producer_peer_id.to_owned()),
-                // Signed origin events are zero-based. Clamping both 0
-                // and 1 to the ledger's first slot loses the second event.
-                seq: if inbound.is_some() {
-                    event.seq.saturating_add(1)
-                } else {
-                    event.seq.max(1)
-                },
+                seq,
                 prev_event_hash,
                 event_hash: event.event_hash.clone(),
                 event_kind: "create".to_owned(),
@@ -2003,7 +2040,11 @@ fn persist_sync_round_events(
             "failed to apply imported teamPortMigrated locators after mesh sync"
         );
     }
-    imported
+    // The storage counter counts ledger rows, including policy denials.
+    // Only newly allowed rows are admissions in the anti-entropy report.
+    outcome.imported_event_count = persisted;
+    outcome.events_accepted = u64::from(imported);
+    outcome
 }
 
 pub async fn run_mesh_sync_supervisor_supervised(
@@ -2269,17 +2310,9 @@ async fn try_authenticated_team_sync_round(
             continue;
         };
         contacted = true;
-        let received = u32::try_from(sync.events.len()).unwrap_or(u32::MAX);
-        let accepted = persist_sync_round_events(snapshot, &peer.peer_id, &sync.events);
-        if accepted > 0 && accepted == received {
-            persist_sync_round_cursor(snapshot, &peer.peer_id, &sync);
-        }
-        imported_event_count = imported_event_count.saturating_add(received);
-        let mut peer_outcome = MeshRoundPeerOutcome::new(&peer.peer_id);
-        peer_outcome.events_accepted = u64::from(accepted);
-        peer_outcome.ranges_requested = 1;
-        peer_outcome.ranges_fulfilled = u64::from(!sync.events.is_empty());
-        peer_outcomes.push(peer_outcome);
+        let outcome = persist_sync_round(snapshot, &peer.peer_id, &sync);
+        imported_event_count = imported_event_count.saturating_add(outcome.imported_event_count);
+        peer_outcomes.push(outcome.into_round_outcome(&peer.peer_id));
     }
     if !contacted {
         return None;
@@ -2345,13 +2378,7 @@ fn run_mesh_sync_transport_round(
             continue;
         }
         imported_event_count = imported_event_count.saturating_add(outcome.imported_event_count);
-        let mut peer_outcome = MeshRoundPeerOutcome::new(&peer.peer_id);
-        peer_outcome.events_accepted = outcome.events_accepted;
-        peer_outcome.events_duplicate = outcome.events_duplicate;
-        peer_outcome.events_forked = outcome.events_forked;
-        peer_outcome.ranges_requested = outcome.ranges_requested;
-        peer_outcome.ranges_fulfilled = outcome.ranges_fulfilled;
-        peer_outcomes.push(peer_outcome);
+        peer_outcomes.push(outcome.into_round_outcome(&peer.peer_id));
     }
 
     let summary = build_sync_summary(MeshSyncSummaryInput {
@@ -5937,18 +5964,12 @@ max_bytes = 1048576
                 serde_json::to_vec(&crate::mesh::bootstrap_envelope::SyncRoundResponse {
                     schema: crate::mesh::bootstrap_envelope::SYNC_ROUND_SCHEMA_V1.to_owned(),
                     tips: vec![crate::mesh::bootstrap_envelope::SyncRoundTip {
-                        origin_node_id: "peer_live-origin".to_owned(),
+                        origin_node_id: "node_peer".to_owned(),
                         origin_workspace_id: "wsp_peer".to_owned(),
-                        last_seq: 1,
-                        tip_event_hash: Some("blake3:tip".to_owned()),
+                        last_seq: 0,
+                        tip_event_hash: Some(persist_origin_event().event_hash),
                     }],
-                    events: vec![crate::mesh::bootstrap_envelope::SyncRoundEvent {
-                        origin_node_id: "peer_live-origin".to_owned(),
-                        origin_workspace_id: "wsp_peer".to_owned(),
-                        seq: 1,
-                        event_hash: "blake3:evt".to_owned(),
-                        payload_json: "{\"schema\":\"ee.mesh.event.v1\"}".to_owned(),
-                    }],
+                    events: vec![persist_origin_event()],
                 })
                 .expect("encode sync");
             write_std_framed(&mut stream, &sync_reply).expect("write sync");
@@ -5964,32 +5985,13 @@ max_bytes = 1048576
         record.endpoint.endpoint = address.to_string();
         peer.policy_summary_json =
             Some(serde_json::to_string(&record).expect("serialize live peer"));
-        let snapshot = MeshForegroundSnapshot {
-            workspace_id: "wsp_test".to_owned(),
-            workspace_path: "/tmp/ee-mesh-sync-test".to_owned(),
-            database_path: "/tmp/ee-mesh-sync-test.db".to_owned(),
-            initialized: true,
-            mesh_enabled: true,
-            mode: "foreground".to_owned(),
-            storage: MeshStorageCounts {
-                peer_count: 1,
-                cursor_count: 0,
-                imported_event_count: 0,
-                policy_decision_event_count: 0,
-                policy_failure_event_count: 0,
-                mapped_memory_count: 0,
-                cached_body_count: 0,
-            },
-            peers: vec![peer.clone()],
-            cursors: Vec::new(),
-            events: Vec::new(),
-            degraded: Vec::new(),
-        };
+        let (workspace, database) = persist_fixture_workspace("live-contact");
+        let snapshot = persist_snapshot(workspace, database.clone());
         let options = MeshSyncSupervisorOptions::default();
         let mut transport = TcpMeshForegroundSyncTransport {
             committed_port: address.port(),
-            requester_node_key: "wsp_test".to_owned(),
-            requester_workspace_ids: vec!["wsp_test".to_owned()],
+            requester_node_key: PERSIST_WORKSPACE_ID.to_owned(),
+            requester_workspace_ids: vec![PERSIST_WORKSPACE_ID.to_owned()],
             timeout: std::time::Duration::from_secs(2),
         };
         let outcome = transport.contact_peer(MeshForegroundSyncRequest {
@@ -6003,6 +6005,13 @@ max_bytes = 1048576
             "live TCP hello must count as contact, got {outcome:?}"
         );
         assert_eq!(outcome.imported_event_count, 1);
+        assert_eq!(outcome.events_accepted, 1);
+        let saved = DbConnection::open_file(&database)
+            .unwrap()
+            .list_mesh_import_ledger_events_for_workspace(PERSIST_WORKSPACE_ID)
+            .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].event_hash, persist_origin_event().event_hash);
         assert_eq!(outcome.ranges_requested, 1);
         assert_eq!(outcome.ranges_fulfilled, 1);
         server.join().expect("server");
@@ -6093,8 +6102,8 @@ max_bytes = 1048576
             event_hash: inbound.event_hash.clone(),
             payload_json: serde_json::to_string(&inbound).expect("serialize inbound"),
         };
-        let accepted = persist_sync_round_events(&snapshot, "peer_live", &[event]);
-        assert_eq!(accepted, 0);
+        let outcome = persist_sync_round_events(&snapshot, "peer_live", &[event]);
+        assert_eq!(outcome, MeshForegroundSyncPeerOutcome::default());
     }
 
     #[cfg(unix)]
@@ -6156,6 +6165,18 @@ max_bytes = 1048576
                 bound_at: "2026-08-13T00:00:00Z".to_owned(),
             })
             .expect("insert node");
+        receiver
+            .upsert_mesh_peer(&crate::db::UpsertMeshPeerInput {
+                workspace_id: PERSIST_WORKSPACE_ID.to_owned(),
+                peer_id: "peer_live".to_owned(),
+                origin_node_id: created.team.origin_node_id.clone(),
+                display_name: None,
+                policy_summary_json: None,
+                enabled: true,
+                last_seen_at: Some("2026-08-13T00:00:00Z".to_owned()),
+            })
+            .expect("persist peer for cursor");
+        drop(receiver);
         let snapshot = persist_snapshot(workspace, database_path.clone());
         let event = crate::mesh::bootstrap_envelope::SyncRoundEvent {
             origin_node_id: created.team.origin_node_id.clone(),
@@ -6166,10 +6187,28 @@ max_bytes = 1048576
         };
         let mut wrong_header = event.clone();
         wrong_header.seq += 1;
-        assert_eq!(
-            persist_sync_round_events(&snapshot, "peer_live", &[wrong_header]),
-            0
-        );
+        let cursor = || {
+            DbConnection::open_file(&database_path)
+                .unwrap()
+                .get_mesh_peer_cursor(PERSIST_WORKSPACE_ID, "peer_live", "wsp_peer")
+                .unwrap()
+        };
+        let mut page = SyncRoundResponse {
+            schema: crate::mesh::bootstrap_envelope::SYNC_ROUND_SCHEMA_V1.to_owned(),
+            events: vec![event.clone(), wrong_header],
+            tips: Vec::new(),
+        };
+        let partial = persist_sync_round(&snapshot, "peer_live", &page);
+        assert_eq!(partial.events_accepted, 1);
+        assert_eq!(partial.imported_event_count, 1);
+        assert!(cursor().is_none());
+        let mut unavailable = snapshot.clone();
+        unavailable.database_path.clear();
+        let failed = persist_sync_round(&unavailable, "peer_live", &page);
+        assert!(failed.contacted);
+        assert_eq!(failed.imported_event_count, 0);
+        assert_eq!(failed.events_accepted, 0);
+        assert_eq!(failed.events_duplicate, 0);
         crate::mesh::team::migrate_local_team_port(
             &producer,
             PERSIST_WORKSPACE_ID,
@@ -6192,8 +6231,18 @@ max_bytes = 1048576
             payload_json: serde_json::to_string(&next).expect("serialize second event"),
             ..event.clone()
         };
-        let accepted = persist_sync_round_events(&snapshot, "peer_live", &[event, later]);
-        assert_eq!(accepted, 2);
+        page.events[1] = later;
+        let resumed = persist_sync_round(&snapshot, "peer_live", &page);
+        assert_eq!(resumed.events_accepted, 1);
+        assert_eq!(resumed.events_duplicate, 1);
+        assert_eq!(resumed.imported_event_count, 1);
+        assert_eq!(cursor().unwrap().last_seq, 1);
+        page.events.truncate(1);
+        let replay = persist_sync_round(&snapshot, "peer_live", &page);
+        assert_eq!(replay.events_duplicate, 1);
+        assert_eq!(replay.events_accepted, 0);
+        assert_eq!(replay.imported_event_count, 0);
+        assert_eq!(cursor().unwrap().last_seq, 1);
         let rows = DbConnection::open_file(&database_path)
             .expect("reopen")
             .list_mesh_import_ledger_events(
@@ -6212,8 +6261,15 @@ max_bytes = 1048576
     fn persist_sync_round_events_bootstrap_allows_without_bindings() {
         let (workspace, database_path) = persist_fixture_workspace("allow");
         let snapshot = persist_snapshot(workspace, database_path.clone());
-        let accepted = persist_sync_round_events(&snapshot, "peer_live", &[persist_origin_event()]);
-        assert_eq!(accepted, 1);
+        let mut event = persist_origin_event();
+        let first = persist_sync_round_events(&snapshot, "peer_live", std::slice::from_ref(&event));
+        assert_eq!(first.events_accepted, 1);
+        assert_eq!(first.imported_event_count, 1);
+        event.event_hash = "blake3:conflict".to_owned();
+        let conflict = persist_sync_round_events(&snapshot, "peer_live", &[event]);
+        assert_eq!(conflict.events_forked, 1);
+        assert_eq!(conflict.imported_event_count, 0);
+        assert_eq!(conflict.events_accepted, 0);
         let connection = DbConnection::open_file(&database_path).expect("reopen");
         assert!(
             connection
@@ -6247,8 +6303,17 @@ metadata = "deny"
         )
         .expect("write deny binding");
         let snapshot = persist_snapshot(workspace, database_path.clone());
-        let accepted = persist_sync_round_events(&snapshot, "peer_live", &[persist_origin_event()]);
-        assert_eq!(accepted, 0);
+        let denied = persist_sync_round_events(&snapshot, "peer_live", &[persist_origin_event()]);
+        assert_eq!(denied.events_accepted, 0);
+        assert_eq!(denied.imported_event_count, 1);
+        let mut no_bindings = snapshot.clone();
+        no_bindings.workspace_path = std::path::Path::new(&snapshot.workspace_path)
+            .join("unconfigured")
+            .display()
+            .to_string();
+        let replay =
+            persist_sync_round_events(&no_bindings, "peer_live", &[persist_origin_event()]);
+        assert_eq!(replay, MeshForegroundSyncPeerOutcome::default());
         let connection = DbConnection::open_file(&database_path).expect("reopen");
         assert!(
             connection
