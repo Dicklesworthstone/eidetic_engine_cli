@@ -142,7 +142,7 @@ with step("publish", exit=0, published=1, salted=True) as out:
     info["features"] = sorted(f["name"] for f in version["features"] if f["enabled"])
     invoke("init")
     invoke("team", "create", "--name", "Synthetic")
-    invoke("remember", body.decode(), "--level", "semantic", "--kind", "note")
+    invoke("remember", body.decode(), "--level", "episodic" if peer_case else "semantic", "--kind", "note")
     share = ("team", "share", "bodies")
     token = invoke(*share, "--issue-token")["data"]["approvalToken"]
     require(token.startswith("eeap1_"), "missing approval")
@@ -204,7 +204,7 @@ if peer_case:
         # Keep the receiver nonempty even when its only peer is withheld.
         # An empty corpus can take a different path from live lexical recall.
         control = receive("remember", "Heliotrope calibration is local to this workspace.",
-                          "--level", "semantic", "--kind", "note")["memoryId"]
+                          "--level", "episodic", "--kind", "note")["memoryId"]
         require(control != peer_id, "local control aliases the peer")
         cache = peer / ".ee" / "mesh-body-cache"
         cache.mkdir(mode=0o700, exist_ok=True)
@@ -224,6 +224,22 @@ if peer_case:
 
     def recall(label, visible, *index, daemon=None):
         with step(label, exit=0, search=visible, pack=visible, searchText=visible, packText=visible) as out:
+            if label in ("indexed", "stale_index", "rebuilt"):
+                resumed = receive("resume")
+                entries = {item["memoryId"]: item["content"]
+                           for session in resumed["sessions"] for item in session["items"]}
+                require(control in entries and (peer_id in entries) == visible and
+                        (entries.get(peer_id) == body.decode()) == visible and
+                        (body.decode() in json.dumps(resumed)) == visible, "wrong resumed body")
+                if visible:
+                    require(receive("why", peer_id)["content"] == body.decode(), "missing explanation body")
+                else:
+                    why = subprocess.run([binary, "--workspace", peer, "why", peer_id, "--json"],
+                                         cwd=peer, env=peer_env, capture_output=True, timeout=150)
+                    error = json.loads(why.stdout)
+                    require(why.returncode != 0 and error["schema"] == "ee.error.v2" and
+                            error["error"]["code"] == "not_found" and body not in why.stdout + why.stderr,
+                            "explanation still admits unavailable peer")
             args = ("mesh cache integrity", "--no-global", "--relevance-floor", "0", *index)
             if daemon is not None:
                 require(daemon.poll() is None, "reader exited")

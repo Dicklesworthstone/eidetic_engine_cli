@@ -6547,6 +6547,23 @@ max_bytes = 1048576
         };
         let available = cache();
         assert_eq!(available.cache_status, "available");
+        let check_why = |visible: bool| {
+            use crate::core::why::{WhyOptions, explain_memory_with_connection};
+            for target in [id.clone(), format!("result:{id}")] {
+                let report = explain_memory_with_connection(
+                    &WhyOptions {
+                        database_path: &database_path,
+                        memory_id: &target,
+                        confidence_threshold: WhyOptions::DEFAULT_CONFIDENCE_THRESHOLD,
+                    },
+                    &open(),
+                );
+                assert!(report.error.is_none());
+                assert_eq!(report.found, visible);
+                assert_eq!(report.content.as_deref(), visible.then_some("peer"));
+            }
+        };
+        check_why(true);
         let mut damaged = withdraw.clone();
         damaged.payload_json = damaged.payload_json.replace("shareWithdraw", "tombstone");
         assert_ne!(damaged.payload_json, withdraw.payload_json);
@@ -6560,6 +6577,7 @@ max_bytes = 1048576
         assert_eq!(receive(withdraw.clone()).events_accepted, 1);
         let pending = cache();
         assert_eq!(pending.cache_status, "invalidated_pending_purge");
+        check_why(false);
         assert_eq!(receive(withdraw.clone()).events_duplicate, 1);
         assert_eq!(receive(create).events_duplicate, 1);
         assert_eq!(cache(), pending);

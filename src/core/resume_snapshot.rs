@@ -96,7 +96,11 @@ fn load_with_boundary(
         .filter(|(_, seal)| seal.is_sealed())
         .map(|(memory_id, _)| memory_id)
         .collect();
-        current_memories.retain(|memory| !closed.contains(&memory.id));
+        // Share the cache read across the bundle. Keep unavailable bodies
+        // out of session grouping, tag lookup and decision sidecars alike.
+        let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
+        current_memories
+            .retain(|memory| !closed.contains(&memory.id) && bodies.allows(connection, memory));
     }
     // The same current review hold enforced by search/ask must also apply to
     // the session bundle. Remove held identities before reading tags, typed
@@ -428,6 +432,59 @@ mod seal_authority_tests {
         assert!(state.all_live.iter().all(|memory| memory.id != SEALED));
         assert!(!state.tags.contains_key(SEALED));
         assert!(!state.typed_decision_fields.contains_key(SEALED));
+    }
+
+    #[test]
+    fn pending_peer_body_is_absent_from_sessions_and_decision_sidecars() {
+        let fixture = Fixture::new();
+        fixture.seed(PUBLIC, "Independent local note.", false);
+        let event = "mesh_oevt_00000000000000000000000061";
+        fixture
+            .writer
+            .execute(
+                "UPDATE memories SET trust_class = 'peer_human_attested', provenance_uri = ?1 WHERE id = ?2",
+                &[
+                    sqlmodel_core::Value::Text(event.to_owned()),
+                    sqlmodel_core::Value::Text(SEALED.to_owned()),
+                ],
+            )
+            .unwrap();
+        let mut cache = crate::db::UpsertMeshBodyCacheMetadataInput {
+            workspace_id: fixture.workspace_id.clone(),
+            body_cache_key: "body_resume_peer".to_owned(),
+            origin_node_id: "node_resume_peer".to_owned(),
+            origin_workspace_id: "wsp_resume_peer".to_owned(),
+            logical_memory_id: SEALED.to_owned(),
+            content_hash: "blake3:deadbeef".to_owned(),
+            body_ref_json: Some(
+                serde_json::json!({"originEventId": event, "localMemoryId": SEALED}).to_string(),
+            ),
+            preview_hash: None,
+            size_bytes: Some(PRIVATE_BODY.len() as u64),
+            cache_status: "available".to_owned(),
+            local_body_hash: Some(crate::mesh::cache::blake3_content_hash(
+                PRIVATE_BODY.as_bytes(),
+            )),
+            cached_at: Some(TIME.to_owned()),
+            expires_at: None,
+        };
+        let publish = |row: &crate::db::UpsertMeshBodyCacheMetadataInput| {
+            fixture.writer.upsert_mesh_body_cache_metadata(row).unwrap()
+        };
+        publish(&cache);
+        let live = fixture.load();
+        assert_eq!(live.all_live.len(), 2);
+        assert!(live.typed_decision_fields.contains_key(SEALED));
+        cache.cache_status = "invalidated_pending_purge".to_owned();
+        publish(&cache);
+        let withheld = fixture.load();
+        assert_hidden(&withheld);
+        assert_eq!(withheld.all_live.len(), 1);
+        assert_eq!(withheld.all_live[0].id, PUBLIC);
+        assert_eq!(
+            fixture.writer.get_memory(SEALED).unwrap().unwrap().content,
+            PRIVATE_BODY
+        );
     }
 
     #[test]
