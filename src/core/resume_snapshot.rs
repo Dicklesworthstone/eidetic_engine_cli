@@ -727,10 +727,12 @@ mod seal_authority_tests {
             ))
             .unwrap();
         assert_hidden(&fixture.load());
-        fixture
-            .writer
-            .execute_raw("ALTER TABLE feedback_quarantine RENAME TO private_unavailable_review")
-            .unwrap();
+        crate::core::search::simulate_ddl(
+            &fixture.writer,
+            "ALTER TABLE feedback_quarantine RENAME TO private_unavailable_review",
+            "hide review authority before loading the resume",
+        )
+        .unwrap();
         let error = load(
             &fixture.reader,
             &fixture.options(),
