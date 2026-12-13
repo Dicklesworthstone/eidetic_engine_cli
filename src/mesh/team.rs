@@ -4113,7 +4113,7 @@ pub fn execute_team_steward_once(
     reconcile_team_body_cache(
         connection,
         &workspace_id,
-        None,
+        workspace_path,
         &chrono::Utc::now().to_rfc3339(),
     )?;
     if let Some(path) = workspace_path {
@@ -14755,8 +14755,15 @@ mod tests {
         assert_eq!(retry(None), 0);
         #[cfg(unix)]
         {
-            assert_eq!(retry(Some(workspace.path())), 1);
+            execute_team_steward_once(&connection, Some(workspace.path())).expect("run steward");
             assert_eq!(retry(Some(workspace.path())), 0);
+            assert_eq!(
+                connection
+                    .get_mesh_body_cache_metadata(&pending.workspace_id, &key)
+                    .unwrap()
+                    .as_ref(),
+                Some(&pending)
+            );
             assert_eq!(
                 connection
                     .get_mesh_body_cache_metadata(&pending.workspace_id, &absent.body_cache_key)
