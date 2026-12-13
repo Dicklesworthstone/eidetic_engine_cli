@@ -6329,30 +6329,26 @@ max_bytes = 1048576
 
         let (workspace, database_path) = persist_fixture_workspace("signed-allow");
         let receiver = DbConnection::open_file(&database_path).expect("open receiver");
-        receiver
-            .insert_team_member(&crate::db::InsertTeamMemberInput {
-                member_id: "mbr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+        crate::mesh::team::persist_granted_join_with_store(
+            &receiver,
+            PERSIST_WORKSPACE_ID,
+            &crate::mesh::team::TeamJoinGrantedV1 {
+                schema: crate::mesh::team::TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
                 team_id: created.team.team_id.clone(),
-                workspace_id: PERSIST_WORKSPACE_ID.to_owned(),
-                display_name: "origin".to_owned(),
-                state: "active".to_owned(),
-                is_self: false,
                 origin_node_id: created.team.origin_node_id.clone(),
-                bound_via: "invite_ceremony".to_owned(),
-                joined_at: "2026-08-13T00:00:00Z".to_owned(),
-            })
-            .expect("insert member");
-        receiver
-            .insert_team_member_node(&crate::db::InsertTeamMemberNodeInput {
-                node_id: created.team.origin_node_id.clone(),
-                member_id: "mbr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                team_id: created.team.team_id.clone(),
-                verifying_key_hex: node.verifying_key_hex,
-                signing_key_generation: 1,
-                state: "active".to_owned(),
-                bound_at: "2026-08-13T00:00:00Z".to_owned(),
-            })
-            .expect("insert node");
+                display_name: created.team.display_name.clone(),
+                hello_port: created.team.hello_port,
+                genesis_event_hash: created.team.genesis_event_hash.clone(),
+                pair_confirmation: String::new(),
+                origin_workspace_id: "wsp_peer".to_owned(),
+            },
+            "node_joinpersist000000000000000001",
+            "Receiver",
+            "2026-08-13T00:00:00Z",
+            None,
+            Some(&node.verifying_key_hex),
+        )
+        .expect("join and bind the producer key");
         receiver
             .upsert_mesh_peer(&crate::db::UpsertMeshPeerInput {
                 workspace_id: PERSIST_WORKSPACE_ID.to_owned(),
@@ -6537,6 +6533,14 @@ max_bytes = 1048576
         assert_eq!(receipt.logical_memory_id, logical);
         team::apply_fetched_team_body(&open(), ws, root, &bytes).unwrap();
         assert_eq!(open().get_memory(&id).unwrap().unwrap().content, "peer");
+        let cache = || {
+            open()
+                .get_mesh_body_cache_metadata(ws, &key)
+                .unwrap()
+                .unwrap()
+        };
+        let available = cache();
+        assert_eq!(available.cache_status, "available");
         let mut damaged = withdraw.clone();
         damaged.payload_json = damaged.payload_json.replace("shareWithdraw", "tombstone");
         assert_ne!(damaged.payload_json, withdraw.payload_json);
@@ -6548,8 +6552,11 @@ max_bytes = 1048576
             bytes.body_hex
         );
         assert_eq!(receive(withdraw.clone()).events_accepted, 1);
+        let pending = cache();
+        assert_eq!(pending.cache_status, "invalidated_pending_purge");
         assert_eq!(receive(withdraw.clone()).events_duplicate, 1);
         assert_eq!(receive(create).events_duplicate, 1);
+        assert_eq!(cache(), pending);
         let receiver = open();
         assert_eq!(
             receiver
@@ -6564,6 +6571,65 @@ max_bytes = 1048576
         let late = team::apply_fetched_team_body(&receiver, ws, root, &bytes).unwrap();
         assert!(late.body_hex.is_none() && late.nonce_hex.is_none());
         assert_eq!(late.cache_status, "invalidated_pending_purge");
+
+        // Simulate a receiver with the admitted receipts but an older
+        // available projection. Redelivery must repair it without advancing
+        // the receipt count. A second delivery must leave the timestamp alone.
+        drop(receiver);
+        let restore = || {
+            let input = crate::db::UpsertMeshBodyCacheMetadataInput::from(&available);
+            open().upsert_mesh_body_cache_metadata(&input).unwrap();
+            assert_eq!(cache(), available);
+        };
+        restore();
+        let replay = receive(withdraw.clone());
+        assert_eq!(replay.events_duplicate, 1);
+        assert_eq!(replay.imported_event_count, 0);
+        let repaired = cache();
+        assert_eq!(repaired.cache_status, "invalidated_pending_purge");
+        assert_eq!(receive(withdraw.clone()).events_duplicate, 1);
+        assert_eq!(cache(), repaired);
+
+        // Older clients stored every receipt as a create with synthetic IDs.
+        // Keep the signed JSON, remove the optional lookup hints and restart.
+        restore();
+        let receiver = open();
+        assert_eq!(
+            receiver
+                .execute(
+                    "UPDATE mesh_import_ledger SET event_kind = 'create',
+                     logical_memory_id = 'mem_legacyreceipt', local_memory_id = NULL,
+                     body_cache_key = NULL WHERE origin_node_id = ?1",
+                    &[sqlmodel_core::Value::Text(origin.clone())],
+                )
+                .unwrap(),
+            4
+        );
+        let mut legacy = crate::db::UpsertMeshBodyCacheMetadataInput::from(&available);
+        legacy.body_ref_json = Some(
+            serde_json::json!({"originEventId": current.provenance_uri, "localMemoryId": id})
+                .to_string(),
+        );
+        receiver.upsert_mesh_body_cache_metadata(&legacy).unwrap();
+        drop(receiver);
+        let receiver = open();
+        let snapshot = cache();
+        let health = team::inspect_team_health(&receiver, ws, None).unwrap();
+        assert!(
+            health
+                .checks
+                .iter()
+                .any(|check| check.name == "inbound_memories" && check.status == "ok")
+        );
+        assert_eq!(cache(), snapshot, "doctor must be read-only");
+        let reconcile = || team::reconcile_inbound_team_memories(&receiver, ws).unwrap();
+        let report = reconcile();
+        assert_eq!((report.applied_additions, report.applied_removals), (0, 1));
+        let repaired = cache();
+        assert_eq!(repaired.cache_status, "invalidated_pending_purge");
+        assert_eq!(reconcile().applied_removals, 0);
+        assert_eq!(cache(), repaired);
+        assert!(!team::TeamBodyVisibility::default().allows(&receiver, &current));
         team::reconcile_team_body_cache(&receiver, ws, Some(root), "2026-08-14T00:00:00Z").unwrap();
         assert!(
             receiver
