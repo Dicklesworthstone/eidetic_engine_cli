@@ -282,10 +282,19 @@ comparing those native scales.
 
 If every slot in an `ee search` page repeats the same user prompt from
 different CASS sessions, the last slot can show a reply instead. At least two
-of those sessions must contain the same complete reply with a query term.
-Conflicting matches in the retrieved pool leave the page unchanged. The
-reply keeps its score and provenance. Its `metadata.selectionReason` is
+of those sessions must contain the same complete reply sharing a query term
+with the prompt. A later user turn in the retrieved pool ends the window
+for that session, even if the user turn ranks below the reply. The search
+can only check the turns it retrieved. Conflicting matches leave the page
+unchanged. The reply keeps its score and provenance. Its `metadata.selectionReason` is
 `repeated_prompt_reply`, and `why` explains the choice.
+
+On a page of assistant replies, two exact copies from different sessions
+can also hide an explanation. If both sessions contain the same earlier
+message and it covers an additional query term, search can show it in
+the last slot. It marks the message `earlier_session_evidence`. Distinct
+versions keep their order.
+
 Request the limit you intend to display. The first five hits of a
 longer page can differ from `--limit 5`. A one-hit request keeps the top hit.
 
@@ -1553,8 +1562,8 @@ and [`docs/agent-ux/team.md`](docs/agent-ux/team.md).
 | Command | Purpose |
 |---|---|
 | `ee team create --name <name> --json` | Create the origin team and turn mesh on unless explicitly disabled |
-| `ee team invite [--wait] --json` | Mint a one-use invite; `--wait` stays until the joiner's first sync |
-| `ee team join --invite <code> --json` | Redeem the invite over live TCP and import origin genesis |
+| `ee team invite --json` | Mint a one-use invite. Use `ee team invite --wait --resume <invite-id>` to serve it without a running responder |
+| `ee team join --invite-stdin --json` | Read the invite from stdin, redeem it over TCP and verify the first metadata sync |
 | `ee team status --json` | Members, pending invites, budgets, last-sync, and reachability |
 | `ee team members list --json` | Receiver-derived membership; not a config nickname list |
 | `ee team doctor --json` | Team health: broker port, admission, invites, projects, rematerialize |
@@ -1566,6 +1575,14 @@ and [`docs/agent-ux/team.md`](docs/agent-ux/team.md).
 | `ee team projects reconcile --json` | Rematerialize origin `teamProjectShared` rows |
 | `ee search "<q>" --memory-scope team --json` | Recall hydrated teammate text with `teamProvenance` |
 | `ee pack "<task>" --memory-scope team --json` | Pack the same teammate memories with provenance |
+
+Exit zero from `ee team join` means membership and the first metadata sync
+are saved. If the grant is saved but sync is incomplete, the CLI exits 6
+with `team_join_incomplete` and `error.details.phase` set to `granted`.
+Make sure the inviter's responder is running, then repeat
+`ee team join --invite-stdin --json` in the same workspace with the same
+options and the original invite on stdin. It resumes the saved grant.
+After completion, a retry can report zero new events without contacting the inviter.
 
 ### Import & ingestion
 

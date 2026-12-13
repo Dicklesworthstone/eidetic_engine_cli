@@ -11,11 +11,11 @@ the daemon. JSON is the agent-facing surface.
 ee team create --name "Analysts" --workspace . --json
 ee team invite --workspace . --json
 # or pin the locator: ee team invite --endpoint "$HANA_ADDR" --workspace . --json
-# crash-resume the waiter without re-emitting the secret:
-# ee team invite --wait --resume "$INVITE_ID" --workspace . --json
+# Without a running responder, start the waiter using data.inviteId.
+ee team invite --wait --resume "$INVITE_ID" --workspace . --json
 
-# Priya — join over live TCP using the invite code
-ee team join --invite "$INVITE" --workspace . --json
+# Priya — run the command, paste the invite on stdin and press Enter
+ee team join --invite-stdin --workspace . --json
 
 # Either side — status, members, health
 ee team status --workspace . --json
@@ -35,6 +35,12 @@ ee mesh hello-responder run --workspace .
 # status.members[] carry reachability + lastSeenAt (Hana: synced 4m ago)
 # status.pendingInvites[] carries inviteId for ee team revoke --invite-id
 ```
+
+If Priya sees `team_join_incomplete` (exit 6), the grant is saved. Check
+`error.details.firstSync.failure` and make sure Hana's responder is running.
+Retry the join from the same workspace with the original invite on stdin.
+Keep any custom `--database` and `--name` options. Priya can proceed once
+the command exits zero and `data.firstSync.phase` is `first_sync_complete`.
 
 Share metadata first. Bodies are a separate, confirm-gated publication.
 
