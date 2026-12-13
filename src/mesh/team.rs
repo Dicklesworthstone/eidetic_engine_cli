@@ -4191,6 +4191,7 @@ fn reconcile_body_cache_rows(
             .flatten()
     });
     let mut changed = 0_usize;
+    let mut local_origins = None;
     for row in rows {
         if pending_only && row.cache_status != "invalidated_pending_purge" {
             continue;
@@ -4235,9 +4236,32 @@ fn reconcile_body_cache_rows(
             retire_inbound_team_body(connection, &row, cache.as_ref())?;
             continue;
         };
-        if next == "evicted" && !retire_inbound_team_body(connection, &row, cache.as_ref())? {
-            // Keep the pending obligation if its source repair cannot commit.
-            continue;
+        if next == "evicted" {
+            if row.body_ref_json.is_none() {
+                // Early publishers could omit the whole revision reference.
+                // Only the local publisher has no peer projection to retire.
+                if local_origins.is_none() {
+                    local_origins = Some(
+                        connection
+                            .list_all_team_members()?
+                            .into_iter()
+                            .filter(|m| m.is_self && m.workspace_id == workspace_id)
+                            .map(|m| m.origin_node_id)
+                            .collect::<std::collections::BTreeSet<_>>(),
+                    );
+                }
+                if row.origin_workspace_id != workspace_id
+                    || row.origin_node_id.is_empty()
+                    || !local_origins
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&row.origin_node_id))
+                {
+                    continue;
+                }
+            } else if !retire_inbound_team_body(connection, &row, cache.as_ref())? {
+                // Keep the obligation if source repair cannot commit.
+                continue;
+            }
         }
         let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
         meta.cache_status = next.to_owned();
@@ -15671,6 +15695,18 @@ mod tests {
         let mut absent = UpsertMeshBodyCacheMetadataInput::from(&pending);
         absent.body_cache_key = "body_missing00000000000000001".to_owned();
         connection.upsert_mesh_body_cache_metadata(&absent).unwrap();
+        let mut legacy = absent.clone();
+        legacy.body_cache_key = "body_legacy000000000000000001".to_owned();
+        legacy.body_ref_json = None;
+        legacy.local_body_hash = None;
+        legacy.size_bytes = None;
+        connection.upsert_mesh_body_cache_metadata(&legacy).unwrap();
+        let mut unknown = legacy.clone();
+        unknown.body_cache_key = "body_unknown00000000000000001".to_owned();
+        unknown.origin_node_id = "node_peer000000000000000000000001".to_owned();
+        connection
+            .upsert_mesh_body_cache_metadata(&unknown)
+            .unwrap();
         let retry = |path| {
             reconcile_team_body_cache(
                 &connection,
@@ -15692,14 +15728,20 @@ mod tests {
                     .as_ref(),
                 Some(&pending)
             );
-            assert_eq!(
-                connection
-                    .get_mesh_body_cache_metadata(&pending.workspace_id, &absent.body_cache_key)
-                    .unwrap()
-                    .unwrap()
-                    .cache_status,
-                "evicted"
-            );
+            for (row, status) in [
+                (&absent, "evicted"),
+                (&legacy, "evicted"),
+                (&unknown, "invalidated_pending_purge"),
+            ] {
+                assert_eq!(
+                    connection
+                        .get_mesh_body_cache_metadata(&pending.workspace_id, &row.body_cache_key)
+                        .unwrap()
+                        .unwrap()
+                        .cache_status,
+                    status
+                );
+            }
         }
 
         connection
