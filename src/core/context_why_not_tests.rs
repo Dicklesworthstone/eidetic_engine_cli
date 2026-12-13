@@ -608,6 +608,50 @@ fn why_not_native_targets_match_the_live_pack_and_never_persist() -> TestResult 
 
 #[cfg(feature = "lexical-bm25")]
 #[test]
+fn why_not_observes_rank_outside_pool_without_changing_the_pack() -> TestResult {
+    let fixture = Fixture::new()?;
+    let left = fixture.evidence(0x491, "Quasar release checksum verification for Linux.")?;
+    let right = fixture.evidence(0x492, "Quasar release checksum verification for Windows.")?;
+    fixture.index()?;
+    let mut options = fixture.options.clone();
+    options.candidate_pool = Some(1);
+    let counts = fixture.counts()?;
+    let pack = run_context_pack(&options)?.data.pack;
+    let [winner] = pack.evidence_items.as_slice() else {
+        return Err("expected a single matching span in the narrow pool".into());
+    };
+    let missed = if winner.evidence_id == left.to_string() {
+        right
+    } else {
+        assert_eq!(winner.evidence_id, right.to_string());
+        left
+    };
+    let target = PackEntityRef::EvidenceSpan(missed);
+    let report = explain_why_not_entity_default(&options, target)?;
+    assert!(!report.selected);
+    assert_eq!(report.primary_reason, "omitted_by_candidate_pool");
+    assert_eq!(report.retrieval_stage_reached, "retrieval");
+    assert_eq!(report.reason_source, "authoritative");
+    assert_eq!(
+        serde_json::to_value(&report)?["candidatePoolCutoff"],
+        serde_json::json!({"rank": 2, "limit": 1})
+    );
+    assert_eq!(report.token_budget_frontier.used_tokens, pack.used_tokens);
+    assert!(report.scores.is_none());
+    assert!(report.represented_by.is_none());
+
+    options.candidate_pool = Some(2);
+    let wide = run_context_pack(&options)?.data.pack;
+    assert_eq!(wide.evidence_items.len(), 2);
+    let selected = explain_why_not_entity_default(&options, target)?;
+    assert!(selected.selected);
+    assert!(selected.candidate_pool_cutoff.is_none());
+    assert_eq!(fixture.counts()?, counts);
+    Ok(())
+}
+
+#[cfg(feature = "lexical-bm25")]
+#[test]
 fn why_not_exact_duplicate_tracks_the_representative_through_selection() -> TestResult {
     let fixture = Fixture::new()?;
     let text = "The quasar release checksum verification passed for version 1.2.0.";

@@ -55,6 +55,7 @@ inference. Inspect `degraded` for index problems before changing the task.
 | `represented_by_other_item` | Inspect `representedBy.id` and `representativeSelected`. A duplicate's representative can itself miss the final pack. |
 | `excluded_by_policy` | Read the v2 `message`. An eligible neighboring message can depend on intervening tool records that the packer could no longer verify after a redacted restore. |
 | `omitted_by_score_floor` | Check the original relevance cutoff. To test its effect, repeat both commands with `--relevance-floor 0`. |
+| `omitted_by_candidate_pool` | In v2, compare `candidatePoolCutoff.rank` with `candidatePoolCutoff.limit`. A rank of 109 with a limit of 96 means retrieval scored the item but trimmed it before pack selection. Try a larger `--candidate-pool` on both commands. A wider pool can change ranking, and later filters and budgets still apply. |
 | `omitted_by_token_budget` | Use `tokenBudgetFrontier.requiredAdditionalTokens`, when present, as an estimate. Repeat the pack to confirm inclusion because a new budget can change competing selections. |
 
 ## Worked example

@@ -9487,7 +9487,7 @@ async fn run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
                 None,
                 fast_embedder_override.clone(),
                 prepared_generation,
-                retrieval_only,
+                SearchSelection::for_request(retrieval_only),
             )
             .await
             .and_then(|mut run| {
@@ -9559,7 +9559,7 @@ async fn run_search_with_performance_and_filters_with_cx_and_reconcile_timeout(
         None,
         fast_embedder_override,
         None,
-        retrieval_only,
+        SearchSelection::for_request(retrieval_only),
     )
     .await?;
     request_trace.timings.append(&mut run.performance.timings);
@@ -10354,6 +10354,7 @@ pub async fn run_context_search_with_preloaded_memories_and_workspace_state_with
         rerank_seed,
         fast_embedder_override,
         None,
+        None,
     )
     .await
 }
@@ -10367,6 +10368,7 @@ pub(crate) async fn run_context_search_with_prepared_generation(
     rerank_seed: Deterministic<Seed>,
     fast_embedder_override: Option<Arc<dyn crate::search::Embedder>>,
     prepared_generation: Option<PreparedSearchGeneration>,
+    pool_probe: Option<&mut CandidatePoolProbe>,
 ) -> Result<ContextSearchReport, SearchError> {
     // Context candidate conversion batch-loads memories itself, so passthrough
     // swarm/workspace scopes do not need search-analysis metadata on every hit.
@@ -10385,7 +10387,10 @@ pub(crate) async fn run_context_search_with_prepared_generation(
         Some(&mut preloaded_memories),
         fast_embedder_override,
         prepared_generation,
-        audit_connection.is_none(),
+        // Recording the audit must not switch a saved pack to interactive
+        // search pagination. Read-only, deferred and saved packs all consume
+        // the ranked prefix and apply their own selection policy.
+        SearchSelection::Candidates(pool_probe),
     )
     .await?;
     Ok(ContextSearchReport {
@@ -11551,6 +11556,53 @@ fn ensure_rerank_model_dir_ready(model_dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// One-based position after visibility and quality scoring, before the
+/// pack's candidate limit. This says nothing about final pack admission.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+pub struct CandidatePoolCutoff {
+    pub rank: usize,
+    pub limit: u32,
+}
+
+pub(crate) struct CandidatePoolProbe {
+    pub target: String,
+    pub cutoff: Option<CandidatePoolCutoff>,
+}
+
+enum SearchSelection<'a> {
+    Page,
+    Candidates(Option<&'a mut CandidatePoolProbe>),
+}
+
+impl SearchSelection<'_> {
+    fn for_request(retrieval_only: bool) -> Self {
+        if retrieval_only {
+            Self::Candidates(None)
+        } else {
+            Self::Page
+        }
+    }
+
+    fn select(self, hits: &mut Vec<SearchHit>, limit: u32, query: &str) {
+        match self {
+            Self::Page => select_search_page(hits, limit, query),
+            Self::Candidates(probe) => {
+                if let Some(probe) = probe {
+                    probe.cutoff = hits
+                        .iter()
+                        .position(|hit| hit.doc_id == probe.target)
+                        .filter(|&index| index >= limit as usize)
+                        .map(|index| CandidatePoolCutoff {
+                            rank: index + 1,
+                            limit,
+                        });
+                }
+                truncate_hits_to_limit(hits, limit);
+            }
+        }
+    }
+}
+
 fn truncate_hits_to_limit(hits: &mut Vec<SearchHit>, limit: u32) {
     let limit = usize::try_from(limit).unwrap_or(usize::MAX);
     if hits.len() > limit {
@@ -11872,7 +11924,7 @@ async fn run_search_inner(
         preloaded_memories,
         None,
         None,
-        audit_connection.is_none(),
+        SearchSelection::for_request(audit_connection.is_none()),
     )
     .await
     .map(|run| run.report)
@@ -11891,8 +11943,9 @@ async fn run_search_inner_with_performance(
     mut preloaded_memories: Option<&mut BTreeMap<String, StoredMemory>>,
     fast_embedder_override: Option<Arc<dyn crate::search::Embedder>>,
     prepared_generation: Option<PreparedSearchGeneration>,
-    retrieval_only: bool,
+    selection: SearchSelection<'_>,
 ) -> Result<SearchPerformanceRun, SearchError> {
+    let retrieval_only = matches!(selection, SearchSelection::Candidates(_));
     let model_free_empty_generation = matches!(
         prepared_generation.as_ref(),
         Some(PreparedSearchGeneration::Empty(_))
@@ -12724,11 +12777,7 @@ async fn run_search_inner_with_performance(
             drop(global_feedback_snapshot);
             trace.record_elapsed("search::qualityScoring", quality_start);
             let truncate_start = Instant::now();
-            if retrieval_only {
-                truncate_hits_to_limit(&mut above_floor, effective_limit);
-            } else {
-                select_search_page(&mut above_floor, effective_limit, &options.query);
-            }
+            selection.select(&mut above_floor, effective_limit, &options.query);
             trace.record_elapsed("search::truncate", truncate_start);
             let preload_start = Instant::now();
             preload_returned_search_memories(
@@ -32583,6 +32632,40 @@ mod tests {
             assert_eq!(paired[1].doc_id, "ev_3");
         }
         Ok(())
+    }
+
+    #[test]
+    fn pack_candidate_cutoff_observes_the_prefix_before_interactive_replacement() {
+        let mut page = repeated_question_candidates();
+        SearchSelection::Page.select(&mut page, 3, "settings loader");
+        assert_eq!(page.last().map(|hit| hit.doc_id.as_str()), Some("ev_6"));
+
+        for (target, rank) in [
+            ("ev_3", None),
+            ("ev_4", Some(4)),
+            ("ev_6", Some(6)),
+            ("ev_missing", None),
+        ] {
+            let mut probe = CandidatePoolProbe {
+                target: target.to_owned(),
+                cutoff: None,
+            };
+            let mut pool = repeated_question_candidates();
+            let mut baseline = pool.clone();
+            SearchSelection::Candidates(None).select(&mut baseline, 3, "settings loader");
+            SearchSelection::Candidates(Some(&mut probe)).select(&mut pool, 3, "settings loader");
+            let ids = |hits: &[SearchHit]| {
+                hits.iter()
+                    .map(|hit| hit.doc_id.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ids(&pool), ["ev_1", "ev_2", "ev_3"]);
+            assert_eq!(ids(&baseline), ids(&pool));
+            assert_eq!(
+                probe.cutoff,
+                rank.map(|rank| CandidatePoolCutoff { rank, limit: 3 })
+            );
+        }
     }
 
     #[test]

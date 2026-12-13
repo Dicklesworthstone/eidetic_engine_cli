@@ -12,12 +12,21 @@
     "taskHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "selected": { "type": "boolean" },
     "retrievalStageReached": { "enum": ["retrieval", "degraded_index", "candidate_filter", "pagination", "selection", "selected"] },
-    "primaryReason": { "enum": ["selected", "not_retrieved", "not_retrieved_due_to_degraded_index", "excluded_by_filter", "excluded_by_scope", "excluded_by_redaction", "excluded_by_validity_window", "excluded_by_policy", "omitted_by_score_floor", "omitted_by_pagination", "omitted_by_token_budget", "omitted_by_result_limit", "represented_by_other_item", "represented_by_incident_card"] },
+    "primaryReason": { "enum": ["selected", "not_retrieved", "not_retrieved_due_to_degraded_index", "excluded_by_filter", "excluded_by_scope", "excluded_by_redaction", "excluded_by_validity_window", "excluded_by_policy", "omitted_by_score_floor", "omitted_by_candidate_pool", "omitted_by_pagination", "omitted_by_token_budget", "omitted_by_result_limit", "represented_by_other_item", "represented_by_incident_card"] },
     "reasonSource": { "enum": ["authoritative", "reconstructed"] },
     "reasonCodes": { "type": "array", "items": { "type": "string", "minLength": 1 }, "uniqueItems": true },
     "message": { "type": "string", "minLength": 1 },
     "representedBy": { "$ref": "#/$defs/entity" },
     "representativeSelected": { "type": "boolean" },
+    "candidatePoolCutoff": {
+      "description": "One-based rank after visibility and scoring, greater than the effective retrieval limit.",
+      "type": "object", "additionalProperties": false,
+      "required": ["rank", "limit"],
+      "properties": {
+        "rank": { "type": "integer", "minimum": 2 },
+        "limit": { "type": "integer", "minimum": 1 }
+      }
+    },
     "scores": {
       "type": "object", "additionalProperties": false,
       "required": ["targetRelevance", "targetUtility"],
@@ -41,6 +50,16 @@
     "counterfactualHints": { "type": "array", "items": { "$ref": "#/$defs/hint" } },
     "provenance": { "type": "array", "items": { "$ref": "#/$defs/provenance" } }
   },
+  "if": { "properties": { "primaryReason": { "const": "omitted_by_candidate_pool" } } },
+  "then": {
+    "required": ["candidatePoolCutoff"],
+    "properties": {
+      "selected": { "const": false },
+      "retrievalStageReached": { "const": "retrieval" },
+      "reasonSource": { "const": "authoritative" }
+    }
+  },
+  "else": { "not": { "required": ["candidatePoolCutoff"] } },
   "$defs": {
     "entity": {
       "type": "object", "additionalProperties": false, "required": ["kind", "id"],

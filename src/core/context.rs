@@ -3806,6 +3806,7 @@ async fn run_context_pack_attempt(
     let mut search_calibration_identity = None;
     let mut search_fusion_weights = None;
     let mut search_audit_facts = None;
+    let mut pool_probe = control.why_not.and_then(|probe| probe.pool_probe());
     let decision_time;
     let mut search_report = if let Some(mut handoff) = remote_search.take() {
         decision_time = handoff.scoring_reference_time();
@@ -3841,6 +3842,7 @@ async fn run_context_pack_attempt(
                     .map(|preparation| Arc::clone(&preparation.fast_embedder))
             }),
             prepared_generation,
+            pool_probe.as_mut(),
         )
         .await
         {
@@ -4088,6 +4090,9 @@ async fn run_context_pack_attempt(
             &search_report,
             &search_preloaded_memories,
         )?;
+        if let Some(cutoff) = pool_probe.and_then(|probe| probe.cutoff) {
+            probe.observe_pool_cutoff(cutoff);
+        }
     }
 
     // Apply metadata query filters to search results. Tag filters are applied

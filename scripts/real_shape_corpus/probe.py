@@ -1394,15 +1394,23 @@ def recovery_explanation(data, key, task_hash, budget, used, selected):
                              "excluded_by_validity_window", "excluded_by_policy",
                              "omitted_by_score_floor", "represented_by_incident_card"),
         "selection": ("omitted_by_token_budget", "omitted_by_result_limit", "represented_by_other_item"),
-        "retrieval": ("not_retrieved",),
+        "retrieval": ("not_retrieved", "omitted_by_candidate_pool"),
         "degraded_index": ("not_retrieved_due_to_degraded_index",),
     }
     stage = data.get("retrievalStageReached")
-    source = "reconstructed" if stage in ("retrieval", "degraded_index") else "authoritative"
+    source = "reconstructed" if reason in ("not_retrieved", "not_retrieved_due_to_degraded_index") else "authoritative"
     if (not isinstance(stage, str) or reason not in stages.get(stage, ())
             or data.get("reasonSource") != source):
         raise Harness("unrecognized or inconsistent recovery explanation")
     result = dict(reason=reason, stage=stage, source=source)
+    if reason == "omitted_by_candidate_pool":
+        cutoff = data.get("candidatePoolCutoff")
+        if (not isinstance(cutoff, dict) or type(cutoff.get("rank")) is not int
+                or type(cutoff.get("limit")) is not int or not 0 < cutoff["limit"] < cutoff["rank"]):
+            raise Harness("missing or inconsistent recovery candidate cutoff")
+        result.update(candidate_rank=cutoff["rank"], candidate_limit=cutoff["limit"])
+    elif "candidatePoolCutoff" in data:
+        raise Harness("unexpected recovery candidate cutoff")
     if reason in ("represented_by_other_item", "represented_by_incident_card"):
         rep = data.get("representedBy")
         if (not isinstance(rep, dict) or rep.get("kind") not in ("memory", "rule", "evidence_span")
@@ -3033,7 +3041,17 @@ def self_test(ee=None, keep=False):
         miss.update(primaryReason="not_retrieved", retrievalStageReached="retrieval", reasonSource="reconstructed")
         arm("a reconstructed retrieval miss stays distinct from a proven filter",
             explain(miss) == dict(reason="not_retrieved", stage="retrieval", source="reconstructed"))
+        trimmed = dict(miss, primaryReason="omitted_by_candidate_pool", reasonSource="authoritative",
+                       candidatePoolCutoff=dict(rank=97, limit=96))
+        arm("the first rank outside the pack pool is an observed retrieval decision",
+            explain(trimmed) == dict(reason="omitted_by_candidate_pool", stage="retrieval", source="authoritative",
+                                     candidate_rank=97, candidate_limit=96))
         for label, changed in (
+            ("missing cutoff", dict(trimmed, candidatePoolCutoff=None)),
+            ("inside pool", dict(trimmed, candidatePoolCutoff=dict(rank=96, limit=96))),
+            ("boolean limit", dict(trimmed, candidatePoolCutoff=dict(rank=97, limit=True))),
+            ("unexpected cutoff", dict(miss, candidatePoolCutoff=trimmed["candidatePoolCutoff"])),
+            ("inferred cutoff", dict(trimmed, reasonSource="reconstructed")),
             ("foreign target", dict(why, entity=why["representedBy"])),
             ("wrong query", dict(why, taskHash="b" * 64)),
             ("different budget", dict(why, tokenBudgetFrontier=dict(maxTokens=4000, usedTokens=130))),

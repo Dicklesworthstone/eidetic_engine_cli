@@ -5,6 +5,7 @@
 //! observations use the pack's own read snapshot.
 
 use super::*;
+use crate::core::search::{CandidatePoolCutoff, CandidatePoolProbe};
 use crate::pack::{
     PackEntityRef, RenderedPackProvenance, WhyNotCounterfactualHint,
     WhyNotSelectionDegradationReport, WhyNotSelectionExclusion, WhyNotSelectionExclusionKind,
@@ -48,6 +49,8 @@ pub struct TypedWhyNotSelectedReport {
     pub represented_by: Option<WhyNotEntity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub representative_selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_pool_cutoff: Option<CandidatePoolCutoff>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scores: Option<WhyNotEntityScores>,
     pub token_budget_frontier: WhyNotEntityTokenFrontier,
@@ -297,6 +300,7 @@ pub(super) enum OmissionCause {
     RuleAdmission,
     EvidenceAdmission,
     UnverifiedTurn,
+    CandidatePool,
     ScoreFloor,
     Pagination,
     TokenBudget,
@@ -316,6 +320,7 @@ impl OmissionCause {
                 "excluded_by_policy"
             }
             Self::ScoreFloor => "omitted_by_score_floor",
+            Self::CandidatePool => "omitted_by_candidate_pool",
             Self::Pagination => "omitted_by_pagination",
             Self::TokenBudget => "omitted_by_token_budget",
             Self::ResultLimit => "omitted_by_result_limit",
@@ -339,6 +344,7 @@ impl OmissionCause {
 
     fn stage(self) -> &'static str {
         match self {
+            Self::CandidatePool => "retrieval",
             Self::TokenBudget | Self::ResultLimit | Self::Duplicate => "selection",
             Self::Pagination => "pagination",
             _ => "candidate_filter",
@@ -362,6 +368,7 @@ impl OmissionCause {
                 "The pack could not verify the intervening tool records needed to include this conversational companion."
             }
             Self::ScoreFloor => "The target fell below the pack's relevance floor.",
+            Self::CandidatePool => "The target ranked outside the pack's retrieval candidate pool.",
             Self::Pagination => "The target falls outside the requested page or result limit.",
             Self::TokenBudget => {
                 "The target could not fit the shared budget while retaining higher-priority selected items."
@@ -406,6 +413,9 @@ impl OmissionCause {
                 "Increase the result limit or request the page containing the target."
             }
             Self::ScoreFloor => "Use a more specific task or inspect the caller's relevance floor.",
+            Self::CandidatePool => {
+                "Try a larger --candidate-pool or a more specific task. Later filters and the token budget still apply."
+            }
             Self::Scope => "Select the owning workspace and an appropriate --memory-scope.",
             Self::Duplicate | Self::IncidentCard => {
                 "Inspect the representative with ee why-not and follow its provenance."
@@ -437,6 +447,7 @@ struct WhyNotObservation {
     native: Option<NativeDetails>,
     cause: Option<OmissionCause>,
     represented_by: Option<WhyNotEntity>,
+    pool_cutoff: Option<CandidatePoolCutoff>,
 }
 
 struct NativeDetails {
@@ -467,10 +478,34 @@ impl WhyNotSelectionProbe {
         )
     }
 
+    pub(super) fn pool_probe(&self) -> Option<CandidatePoolProbe> {
+        // Memory explanations retain their v1 vocabulary.
+        (!matches!(self.target, PackEntityRef::Memory(_))).then(|| CandidatePoolProbe {
+            target: self.target.id_string(),
+            cutoff: None,
+        })
+    }
+
+    pub(super) fn observe_pool_cutoff(&self, cutoff: CandidatePoolCutoff) {
+        self.with_state(|state| state.pool_cutoff = Some(cutoff));
+    }
+
     fn into_observation(self) -> WhyNotObservation {
-        self.state
+        let mut state = self
+            .state
             .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An anchor can reintroduce a trimmed hit as an unscored companion.
+        // Prefer any observed admission, representation or selection decision.
+        if state.native.is_some()
+            && state.pool_cutoff.is_some()
+            && !state.retrieved
+            && !state.reached_candidates
+            && state.cause.is_none()
+        {
+            state.cause = Some(OmissionCause::CandidatePool);
+        }
+        state
     }
 
     pub(super) fn initialize(
@@ -485,6 +520,8 @@ impl WhyNotSelectionProbe {
         let id = self.target.id_string();
         let query_exclusions = QueryExclusions::from_query(&request.query);
         self.with_state(|state| {
+            // A retried pack owns a new source snapshot and search result.
+            *state = WhyNotObservation::default();
             state.retrieved = search.results.iter().any(|hit| hit.doc_id == id);
         });
         let mut local_degraded = Vec::new();
@@ -1056,6 +1093,13 @@ fn entity_report(
             None
         } else {
             representative_selected
+        },
+        candidate_pool_cutoff: if !selected
+            && matches!(observation.cause, Some(OmissionCause::CandidatePool))
+        {
+            observation.pool_cutoff
+        } else {
+            None
         },
         token_budget_frontier: WhyNotEntityTokenFrontier {
             max_tokens: pack.budget.max_tokens(),

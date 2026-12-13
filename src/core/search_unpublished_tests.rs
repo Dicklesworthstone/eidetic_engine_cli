@@ -478,7 +478,7 @@ fn unpublished_kind_filters_keep_native_rules_and_preserve_read_only_sources() {
                     None,
                     None,
                     None,
-                    true,
+                    SearchSelection::Candidates(None),
                 )
                 .await
             })
@@ -2669,6 +2669,7 @@ fn prepared_live_generation_is_bound_to_its_query_and_source_snapshot() {
                     Deterministic::from_seed(0).shared_child("search.rerank"),
                     None,
                     Some(prepared),
+                    None,
                 )
                 .await;
                 assert!(matches!(rejected, Err(SearchError::Index(message))
@@ -2685,6 +2686,7 @@ fn prepared_live_generation_is_bound_to_its_query_and_source_snapshot() {
                 Deterministic::from_seed(0).shared_child("search.rerank"),
                 None,
                 Some(prepared),
+                None,
             )
             .await;
             assert!(matches!(rejected, Err(SearchError::Index(message))
