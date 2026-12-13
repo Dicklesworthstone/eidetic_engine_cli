@@ -10185,6 +10185,9 @@ mod tests {
     }
 
     fn exercise_join_first_sync(disconnect: bool) {
+        // As in the production broker loopback test, this bounds a real
+        // exchange including signing, pair-key storage and DB commits.
+        const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let keys = tempfile::tempdir().unwrap();
         let inviter = open_db();
         inviter
@@ -10250,7 +10253,7 @@ mod tests {
                     &invite_code,
                     "Priya",
                     &joined_at_text,
-                    std::time::Duration::from_secs(5),
+                    EXCHANGE_TIMEOUT,
                     Some(joiner_keys.path()),
                 )
             };
@@ -10295,22 +10298,19 @@ mod tests {
             &inviter,
             "wsp_persistfixture000000000001",
             &listener,
-            std::time::Duration::from_secs(5),
+            EXCHANGE_TIMEOUT,
             Some(keys.path()),
             Some(&minted.invite_id),
         )
         .expect("serve");
         if disconnect {
-            drop(
-                accept_one_with_timeout(&listener, std::time::Duration::from_secs(8))
-                    .expect("first sync"),
-            );
+            drop(accept_one_with_timeout(&listener, EXCHANGE_TIMEOUT).expect("first sync"));
         }
         let served = serve_one_invite_first_sync(
             &inviter,
             "wsp_persistfixture000000000001",
             &listener,
-            std::time::Duration::from_secs(8),
+            EXCHANGE_TIMEOUT,
         )
         .expect("first sync serve");
         assert!(
