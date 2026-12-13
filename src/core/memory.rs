@@ -8974,8 +8974,10 @@ fn remember_reinforce_top_neighbor(
     // so the tail of the list is the most recent window.
     let window_start = memories.len().saturating_sub(REMEMBER_REINFORCE_SCAN_LIMIT);
     let query_fingerprint = crate::search::simhash::simhash_128(content);
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
     let mut gated: Vec<(u32, &StoredMemory)> = memories[window_start..]
         .iter()
+        .filter(|memory| bodies.allows(connection, memory))
         .filter_map(|memory| {
             let fingerprint = crate::search::simhash::simhash_128(&memory.content);
             let distance = crate::search::simhash::hamming_distance(query_fingerprint, fingerprint);
@@ -11183,8 +11185,10 @@ pub(crate) fn get_memory_details_with_workspace(
         Err(e) => return MemoryShowReport::error(format!("Failed to query memory: {e}")),
     };
 
-    // Check if tombstoned and whether to include it
-    if memory.tombstoned_at.is_some() && !options.include_tombstoned {
+    // Including a tombstone never authorizes an expired peer body.
+    if (memory.tombstoned_at.is_some() && !options.include_tombstoned)
+        || !crate::mesh::team::TeamBodyVisibility::default().allows(&conn, &memory)
+    {
         return MemoryShowReport::not_found();
     }
 
@@ -11531,12 +11535,13 @@ pub fn list_memories(options: &ListMemoriesOptions<'_>) -> MemoryListReport {
         Err(e) => return MemoryListReport::error(format!("Failed to list memories: {e}")),
     };
 
-    // Filter by tag if needed
-    let filtered: Vec<_> = if let Some(ref ids) = memory_ids {
-        stored.into_iter().filter(|m| ids.contains(&m.id)).collect()
-    } else {
-        stored
-    };
+    // Withhold unavailable peer bodies before counting and pagination.
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
+    let filtered: Vec<_> = stored
+        .into_iter()
+        .filter(|m| memory_ids.as_ref().is_none_or(|ids| ids.contains(&m.id)))
+        .filter(|m| bodies.allows(&conn, m))
+        .collect();
 
     let total_count = filtered.len() as u32;
     let truncated = total_count > options.limit;
@@ -13312,7 +13317,11 @@ pub fn build_memory_timeline(
         })?;
 
     let mut sources = Vec::new();
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
     for memory in stored {
+        if !bodies.allows(&conn, &memory) {
+            continue;
+        }
         let tags = conn
             .get_memory_tags(&memory.id)
             .map_err(|error| DomainError::Storage {
@@ -15111,11 +15120,13 @@ pub fn check_for_duplicates(options: &DedupeCheckOptions<'_>) -> DedupeCheckRepo
     let workspace_id = workspace_id_for_database(&conn, options.workspace_path);
 
     // List memories with optional level filter
-    let memories = match conn.list_memories(&workspace_id, options.level, false) {
+    let mut memories = match conn.list_memories(&workspace_id, options.level, false) {
         Ok(m) => m,
         Err(e) => return DedupeCheckReport::error(format!("Failed to list memories: {e}")),
     };
 
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
+    memories.retain(|m| bodies.allows(&conn, m));
     let memories_scanned = memories.len() as u32;
     let normalized_input = normalize_content(options.content);
     let mut warnings: Vec<DedupeWarning> = Vec::new();

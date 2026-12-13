@@ -7396,6 +7396,19 @@ pub fn list_team_activity(
         .transpose()?;
     let mut events = Vec::new();
     let mut clock_anomalies = Vec::new();
+    // An old signed representation describes what was offered then. Only
+    // the current cache entry can say whether it is still available.
+    let available: BTreeSet<_> = connection
+        .list_mesh_body_cache_metadata(workspace_id)?
+        .into_iter()
+        .filter(|body| {
+            body.origin_node_id == team.origin_node_id
+                && body.origin_workspace_id == workspace_id
+                && body.cache_status == "available"
+                && !cache_record_expired(body)
+        })
+        .filter_map(|body| body_ref_field(&body, "originEventId"))
+        .collect();
     let origin_rows = connection
         .list_all_mesh_origin_events(&team.team_id, 1000)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
@@ -7426,8 +7439,8 @@ pub fn list_team_activity(
                 kind: payload.memory_kind.unwrap_or_else(|| "note".to_owned()),
                 level: payload.level.unwrap_or_else(|| "semantic".to_owned()),
                 produced_at: row.produced_at.clone(),
-                body_available: payload.body_representation.as_deref() == Some("exact")
-                    || payload.body_representation.as_deref() == Some("already_redacted"),
+                body_available: inbound_body_is_fetchable(payload.body_representation.as_deref())
+                    && available.contains(&row.event_id),
                 source: "origin_event".to_owned(),
             },
             Ok(OriginEventPayload::Manifest(payload)) => TeamActivityItem {
@@ -7459,6 +7472,7 @@ pub fn list_team_activity(
     let memories = connection
         .list_memories(workspace_id, None, false)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let mut bodies = TeamBodyVisibility::default();
     for memory in memories {
         if memory.trust_class != "peer_human_attested" {
             continue;
@@ -7499,6 +7513,8 @@ pub fn list_team_activity(
         {
             continue;
         }
+        let body_available =
+            !memory.content.starts_with("[ee.team.history]") && bodies.allows(connection, &memory);
         let item = TeamActivityItem {
             event_id: memory
                 .provenance_uri
@@ -7512,7 +7528,7 @@ pub fn list_team_activity(
             kind: memory.kind,
             level: memory.level,
             produced_at,
-            body_available: !memory.content.starts_with("[ee.team.history]"),
+            body_available,
             source: "inbound_projection".to_owned(),
         };
         let is_anomaly = produced
@@ -12816,6 +12832,71 @@ mod tests {
                 "alternate-store hydration must not publish files in the default index"
             );
         }
+        let direct_reads = |visible: bool| {
+            use crate::core::memory::{
+                DedupeCheckOptions, GetMemoryOptions, ListMemoriesOptions, MemoryTimelineOptions,
+                build_memory_timeline, check_for_duplicates, get_memory_details, list_memories,
+            };
+            let db = ee_dir.join("ee.db");
+            let show = get_memory_details(&GetMemoryOptions {
+                database_path: &db,
+                memory_id: &stub_id,
+                include_tombstoned: true,
+            });
+            assert!(show.error.is_none(), "{:?}", show.error);
+            assert_eq!(show.found, visible);
+            let list = list_memories(&ListMemoriesOptions {
+                database_path: &db,
+                workspace_path: workspace.path(),
+                level: None,
+                tag: None,
+                limit: 1,
+                include_tombstoned: true,
+            });
+            assert!(list.error.is_none(), "{:?}", list.error);
+            assert_eq!(list.total_count, u32::from(visible));
+            assert_eq!(list.memories.iter().any(|m| m.id == stub_id), visible);
+            let timeline = build_memory_timeline(&MemoryTimelineOptions {
+                database_path: &db,
+                workspace_path: workspace.path(),
+                topic: "Acme Corp",
+                as_of: "2099-01-01T00:00:00Z",
+                limit: 10,
+            })
+            .unwrap();
+            assert_eq!(
+                timeline
+                    .memories_then
+                    .iter()
+                    .any(|m| m.memory_id == stub_id),
+                visible
+            );
+            let duplicates = check_for_duplicates(&DedupeCheckOptions::new(
+                &db,
+                workspace.path(),
+                "Acme Corp analysis from Priya",
+            ));
+            assert!(duplicates.error.is_none());
+            assert_eq!(duplicates.has_warnings, visible);
+            let activity = list_team_activity(
+                &connection,
+                &row.workspace_id,
+                "2026-08-15T00:00:00Z",
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let received = activity
+                .events
+                .iter()
+                .find(|item| item.event_id == "evt_teamhydratesearch")
+                .unwrap();
+            assert_eq!(received.body_available, visible);
+        };
+        direct_reads(true);
         let mut search_options = crate::core::search::SearchOptions {
             workspace_path: workspace.path().to_path_buf(),
             database_path: Some(database),
@@ -12943,6 +13024,7 @@ mod tests {
         connection
             .upsert_mesh_body_cache_metadata(&retired)
             .unwrap();
+        direct_reads(false);
         let check_hidden = || {
             let hits = crate::core::search::run_search(&search_options).expect("search again");
             assert!(hits.results.iter().all(|hit| hit.doc_id != stub_id));
@@ -14849,6 +14931,23 @@ mod tests {
         assert_eq!(fetched.cache_status, "available");
         let body = fetched.body_hex.expect("bytes");
         assert_eq!(body, hex_encode(b"body bytes stay in the hardened cache"));
+        let advertised = || {
+            list_team_activity(
+                &connection,
+                "wsp_persistfixture000000000001",
+                "2026-08-13T14:04:00Z",
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| event.body_available)
+        };
+        assert!(advertised());
         assert!(
             fetched
                 .nonce_hex
@@ -14881,6 +14980,7 @@ mod tests {
         assert_eq!(denied.cache_status, "invalidated_pending_purge");
         assert!(denied.body_hex.is_none());
         assert!(denied.nonce_hex.is_none());
+        assert!(!advertised());
         let key = team_body_cache_key("mem_teambodies0000000000000001");
         let existing = connection
             .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
