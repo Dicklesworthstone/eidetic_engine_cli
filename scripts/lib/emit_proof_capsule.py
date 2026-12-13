@@ -1562,6 +1562,24 @@ def required_rch_commands(
     return commands
 
 
+def verify_pinned_command(receipt: dict[str, Any], command: list[str], commit: str) -> None:
+    """Match rch_verify.sh's command_string and committed-tree build stamps."""
+    env = receipt.get("remote_env")
+    if (receipt.get("command") != command or receipt.get("command_kind") != f"cargo_{command[1]}"
+            or not isinstance(env, list)
+            or any(not isinstance(item, str) or "=" not in item for item in env)):
+        raise ValueError("RCH command differs from committed qualification policy")
+    # A negative provenance control can deliberately override these stamps.
+    # Neither a duplicate override nor a build for another tree qualifies.
+    for name, expected in (("EE_VERIFICATION_SOURCE_COMMIT", commit), ("VERGEN_GIT_SHA", commit),
+                           ("VERGEN_GIT_DIRTY", "false")):
+        if [v for v in env if v.startswith(name + "=")] != [f"{name}={expected}"]:
+            raise ValueError(f"RCH build stamp differs from candidate: {name}")
+    text = " ".join([*env, *command])
+    if receipt.get("command_text") != text or receipt.get("command_hash") != _sha256_bytes(text.encode()):
+        raise ValueError("RCH command text or digest differs from recorded invocation")
+
+
 def verify_rch_stage(
     row: dict[str, Any], command: list[str], test_target: str | None, selective: bool,
     source: dict[str, str], repo_root: pathlib.Path,
@@ -1582,10 +1600,13 @@ def verify_rch_stage(
         raise ValueError("RCH receipt was not bound to the candidate commit")
     if receipt.get("git_tree") != source["tree"] or receipt.get("verification_attribution") != "pinned_franken_stack":
         raise ValueError("RCH receipt did not use the candidate's pinned source tree")
-    if receipt.get("command") != command:
-        raise ValueError("RCH command differs from committed qualification policy")
+    verify_pinned_command(receipt, command, source["commit"])
+    # error_codes is a regex scan of the output tail, including printed
+    # examples and earlier attempts. The terminal wrapper status is decisive.
     if (
         receipt.get("schema") != "ee.rch.verify.v1"
+        or receipt.get("status") != "remote_pass"
+        or receipt.get("source_materialization") != "git_archive_with_pinned_franken_stack"
         or receipt.get("success") is not True
         or not _is_strict_int(receipt.get("exit_code"))
         or receipt["exit_code"] != 0
@@ -1594,7 +1615,7 @@ def verify_rch_stage(
         or receipt.get("remote_required") is not True
         or receipt.get("remote_source_materialized") is not True
         or receipt.get("would_offload") is not True
-        or not receipt.get("worker_id")
+        or not isinstance(receipt.get("worker_id"), str) or not receipt["worker_id"].strip()
     ):
         raise ValueError("RCH receipt lacks a completed remote pass")
     stack = receipt["franken_stack"]
@@ -1606,21 +1627,28 @@ def verify_rch_stage(
         or stack.get("lock_hash") != f"sha256:{source['franken_lock']}"
     ):
         raise ValueError("RCH receipt did not verify the candidate lockfiles")
-    artifacts = receipt["artifacts"]
-    attempt = "retry" if any(artifact["attempt"] == "retry" for artifact in artifacts) else "primary"
-    outputs = {}
-    for artifact in artifacts:
-        if artifact["attempt"] != attempt:
-            continue
+    # The wrapper totals both attempts. Verify both pairs, but credit only
+    # the final one so a prior pass cannot supply a missing retry result.
+    attempts: dict[str, dict[str, bytes]] = {"primary": {}}
+    for artifact in receipt["artifacts"]:
+        attempt = artifact["attempt"]
         kind = artifact["kind"]
-        if kind not in ("stdout", "stderr") or kind in outputs:
+        if attempt not in ("primary", "retry") or kind not in ("stdout", "stderr"):
+            raise ValueError("RCH receipt contains ambiguous terminal output")
+        pair = attempts.setdefault(attempt, {})
+        if kind in pair:
             raise ValueError("RCH receipt contains ambiguous terminal output")
         output = checked_bytes(artifact["path"], artifact["sha256"])
         if not _is_strict_int(artifact["bytes"]) or len(output) != artifact["bytes"]:
             raise ValueError("RCH terminal output size differs from its receipt")
-        outputs[kind] = output
-    if outputs.keys() != {"stdout", "stderr"} or not any(outputs.values()):
+        pair[kind] = output
+    outputs = attempts.get("retry", attempts["primary"])
+    if any(pair.keys() != {"stdout", "stderr"} for pair in attempts.values()) or not any(outputs.values()):
         raise ValueError("RCH receipt did not retain both terminal streams")
+    for kind in ("stdout", "stderr"):
+        total = receipt.get(f"{kind}_bytes")
+        if not _is_strict_int(total) or total != sum(len(pair[kind]) for pair in attempts.values()):
+            raise ValueError("RCH stream total differs from retained attempts")
 
     if test_target is None:
         if row.get("announced") is not None or row.get("executed") is not None:
@@ -3108,8 +3136,20 @@ def self_test() -> int:
             streams.append({"kind": kind, "path": str(path), "attempt": "primary",
                             "sha256": _sha256_bytes(data), "bytes": len(data)})
         source = {"commit": sha_a, "tree": sha_b, "cargo_lock": "c" * 64, "franken_lock": "d" * 64}
+        env = [f"EE_VERIFICATION_SOURCE_COMMIT={sha_a}", f"VERGEN_GIT_SHA={sha_a}",
+               f"VERGEN_GIT_DESCRIBE=rch-verify-{sha_a}", "VERGEN_GIT_DIRTY=false"]
+
+        def invocation(args, overrides=None):
+            if overrides is None:
+                overrides = env
+            text = " ".join([*overrides, *args])
+            return dict(command=args, command_text=text, command_hash=_sha256_bytes(text.encode()),
+                        command_kind="cargo_test", remote_env=overrides)
+
         receipt = {
-            "schema": "ee.rch.verify.v1", "command": command, "resolved_commit": sha_a,
+            "schema": "ee.rch.verify.v1", **invocation(command), "resolved_commit": sha_a,
+            "status": "remote_pass", "source_materialization": "git_archive_with_pinned_franken_stack",
+            "stderr_bytes": streams[0]["bytes"], "stdout_bytes": streams[1]["bytes"],
             "git_tree": sha_b, "verification_attribution": "pinned_franken_stack", "success": True,
             "exit_code": 0, "verdict": "passed", "timed_out": False, "remote_required": True,
             "would_offload": True, "remote_source_materialized": True, "worker_id": "worker-01",
@@ -3133,12 +3173,45 @@ def self_test() -> int:
             return None
 
         check("retained RCH receipt reconciles source and test output", rch_problem(receipt) is None)
+        for label, changed, expected in (
+            ("negative status despite pass fields", {"status": "remote_failure"}, "remote pass"),
+            ("blank worker", {"worker_id": " "}, "remote pass"),
+            ("unverified source", {"source_materialization": "none"}, "remote pass"),
+            ("different command kind", {"command_kind": "cargo_check"}, "command differs"),
+            ("different recorded command", {"command_text": receipt["command_text"] + " --no-run"}, "command text"),
+            ("stale command hash", {"command_hash": "0" * 64}, "command text"),
+            ("missing source stamp", invocation(command, env[1:]), "build stamp"),
+            ("duplicate build stamp", invocation(command, [*env, "VERGEN_GIT_DIRTY=true"]), "build stamp"),
+            ("stale build SHA", invocation(command, [item.replace(sha_a, sha_b) for item in env]), "build stamp"),
+            ("different stream total", {"stderr_bytes": 0}, "stream total"),
+            ("unknown attempt", {"artifacts": [*streams, dict(streams[0], attempt="other")]}, "ambiguous"),
+        ):
+            check("RCH refuses " + label, expected in (rch_problem(dict(receipt, **changed)) or ""))
+        # Only the retry actually ran tests. Reversing the two attempts
+        # preserves every byte and digest but leaves no qualifying final run.
+        primary = []
+        for kind, content in (("stderr", b"transport unavailable\n"), ("stdout", b"")):
+            path = root / f"primary-{kind}.log"
+            path.write_bytes(content)
+            primary.append(dict(kind=kind, attempt="primary", path=str(path),
+                                sha256=_sha256_bytes(content), bytes=len(content)))
+        retry = [dict(item, attempt="retry") for item in streams]
+        both = dict(receipt, artifacts=[*primary, *retry],
+                    stderr_bytes=primary[0]["bytes"] + receipt["stderr_bytes"])
+        check("RCH reconciles both attempts", rch_problem(both) is None)
+        swapped = [*streams, *(dict(item, attempt="retry") for item in primary)]
+        check("RCH refuses earlier success with empty retry", "complete result" in (
+            rch_problem(dict(both, artifacts=swapped)) or ""))
+        for label, partial in (("primary", primary[1:] + retry), ("retry", primary + retry[:1])):
+            check(f"RCH refuses incomplete {label}", "both terminal streams" in (
+                rch_problem(dict(both, artifacts=partial)) or ""))
         # Keep lengths and digests valid so each refusal tests the transcript,
         # rather than a stale checksum on the synthetic fixture.
         def replace_stdout(text):
             data = text.encode()
             pathlib.Path(streams[1]["path"]).write_bytes(data)
             streams[1].update(sha256=_sha256_bytes(data), bytes=len(data))
+            receipt["stdout_bytes"] = len(data)
 
         transcript = "".join(split_log[1:])
         first = "test sample::first ... ok\n"
@@ -3163,7 +3236,7 @@ def self_test() -> int:
             check(f"native log refuses {label}", bool(verify_retained_test_counts(populated, cand_repo)))
         log_path.write_text(GREEN_LOG, encoding="utf-8")
         command, test_target, selective = commands["mcp-lib"]
-        receipt["command"] = command
+        receipt.update(invocation(command))
         row.update(stage="mcp-lib", filteredOut=10)
         mcp_log = transcript.replace("0 filtered out", "10 filtered out").replace("sample::", "mcp::")
         replace_stdout(mcp_log)
@@ -3171,7 +3244,7 @@ def self_test() -> int:
         replace_stdout(mcp_log.replace("mcp::first", "other_mcp::first"))
         check("RCH refuses unrelated MCP names", "module filter" in (rch_problem(receipt) or ""))
         command, test_target, selective = commands["lib"]
-        receipt["command"] = command
+        receipt.update(invocation(command))
         replace_stdout(transcript)
         row.update(stage="lib", filteredOut=False)
         check("RCH refuses boolean filtered count", "selection policy" in (rch_problem(receipt) or ""))
