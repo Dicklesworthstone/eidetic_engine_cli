@@ -358,7 +358,15 @@ fn extract_readme_commands(readme: &str) -> BTreeSet<String> {
             if let Some(rest) = body.strip_prefix("ee ") {
                 let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
                 let first = &rest[..end];
-                if !first.is_empty() && !first.starts_with('<') && !first.starts_with('-') {
+                // Mixed terminal transcripts include labels from the output
+                // of ee init. Keep checking every explicit shell invocation.
+                let output_label =
+                    line != trimmed && !trimmed.starts_with('$') && first.ends_with(':');
+                if !output_label
+                    && !first.is_empty()
+                    && !first.starts_with('<')
+                    && !first.starts_with('-')
+                {
                     commands.insert(first.to_owned());
                 }
             }
@@ -384,6 +392,16 @@ fn extract_readme_commands(readme: &str) -> BTreeSet<String> {
         }
     }
     commands
+}
+
+#[test]
+fn transcript_output_labels_do_not_hide_real_commands() {
+    let transcript = "```bash\n$ ee init\n  ee directory: /project/.ee\nee typo\n$ ee wrong:\n```";
+    let commands = extract_readme_commands(transcript);
+    assert_eq!(
+        commands,
+        BTreeSet::from(["init".to_owned(), "typo".to_owned(), "wrong:".to_owned()])
+    );
 }
 
 #[test]

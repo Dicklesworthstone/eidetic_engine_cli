@@ -15,9 +15,9 @@
 //!   space, backtick, the literal `ee`, then space) and contains one or
 //!   more backticked code groups, the first of which is the canonical
 //!   full command (e.g. `ee curate apply <id>`).
-//! - Subsequent backticked groups on the same row joined by `/` (the
-//!   alternation separator used in README) are leaf alternates that share
-//!   the parent path of the first group (e.g. `accept <id>`, `reject <id>`).
+//! - In the command cell, `/` separates alternatives. A full command
+//!   starts with `ee`. Short forms such as `accept <id>` and `reject <id>`
+//!   share the parent path of the first group.
 //! - Within each backticked group, the command path is the leading
 //!   whitespace-separated tokens up to (but not including) the first
 //!   token that starts with `<`, `[`, `"`, `'`, or `-`.
@@ -135,7 +135,13 @@ fn parse_readme_commands(readme: &str) -> Vec<Vec<String>> {
             Vec::new()
         };
         for (delimiter, body) in groups.iter().skip(1) {
-            if !delimiter.contains('/') {
+            // The purpose column can contain paths, URLs and prose like
+            // `ready` / `truncated`. Only consume the command cell.
+            if delimiter.trim() != "/" {
+                break;
+            }
+            if let Some(path) = parse_full_command_group(body) {
+                commands.insert(path);
                 continue;
             }
             let leaf_path = parse_alternate_group(body);
@@ -298,6 +304,26 @@ mod parsing_unit_tests {
             "{as_strings:?}"
         );
         assert!(!as_strings.iter().any(|entry| entry.is_empty()));
+    }
+
+    #[test]
+    fn alternatives_stop_at_the_description_and_preserve_explicit_paths() {
+        let readme = "| `ee verify ingest` / `ee verify rch runs` / `proofs` | read/write `schema` / `status` |
+| `ee curate doctor` / `ee learn gaps` | [guide](docs/guide) `field` |";
+        let paths: Vec<_> = parse_readme_commands(readme)
+            .iter()
+            .map(|path| path.join(" "))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "curate doctor",
+                "learn gaps",
+                "verify ingest",
+                "verify proofs",
+                "verify rch runs"
+            ]
+        );
     }
 
     #[test]
