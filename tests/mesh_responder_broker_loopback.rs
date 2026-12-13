@@ -3111,7 +3111,7 @@ fn seed_inviter_team_and_invite(database_path: &Path, endpoint: &str) -> TestRes
         Some(workspace_path),
     )
     .map_err(|error| format!("create inviter team: {error}"))?;
-    let minted = ee::mesh::team::mint_team_invite_with_store(
+    let mut minted = ee::mesh::team::mint_team_invite_with_store(
         &connection,
         endpoint,
         CREATED_AT,
@@ -3119,7 +3119,7 @@ fn seed_inviter_team_and_invite(database_path: &Path, endpoint: &str) -> TestRes
         Some(workspace_path),
     )
     .map_err(|error| format!("mint inviter invite: {error}"))?;
-    Ok(minted.invite_code)
+    Ok(std::mem::take(&mut minted.invite_code))
 }
 
 #[test]
@@ -3313,8 +3313,8 @@ fn production_broker_declines_bootstrap_join_with_wrong_secret() -> TestResult {
             .map_err(|error| format!("parse join challenge: {error}"))?;
     let prove = ee::mesh::team::TeamJoinProveV1 {
         schema: ee::mesh::team::TEAM_JOIN_PROVE_SCHEMA_V1.to_owned(),
-        invite_id: parsed.invite_id,
-        secret: "ffffffffffffffffffffffffffffffff".to_owned(),
+        invite_id: parsed.invite_id.clone(),
+        secret: "f".repeat(64),
         joiner_node_id: hello.joiner_node_id,
         joiner_display_name: hello.joiner_display_name,
         joiner_nonce: hello.joiner_nonce,

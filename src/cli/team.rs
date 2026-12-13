@@ -880,13 +880,15 @@ where
 const DEFAULT_INVITE_TTL_SECS: u32 = 72 * 60 * 60;
 
 fn parse_invite_ttl(raw: &str) -> Result<u32, &'static str> {
-    let (digits, scale) = match raw.as_bytes().last() {
-        Some(b's') => (&raw[..raw.len() - 1], 1),
-        Some(b'm') => (&raw[..raw.len() - 1], 60),
-        Some(b'h') => (&raw[..raw.len() - 1], 3600),
-        Some(b'd') => (&raw[..raw.len() - 1], 86400),
+    let mut chars = raw.chars();
+    let scale = match chars.next_back() {
+        Some('s') => 1,
+        Some('m') => 60,
+        Some('h') => 3600,
+        Some('d') => 86400,
         _ => return Err("expected a lifetime such as 30m or 72h"),
     };
+    let digits = chars.as_str();
     digits
         .parse::<u32>()
         .ok()
@@ -1114,18 +1116,36 @@ where
     if args.resume.is_none() {
         // A fresh invite has exactly one secret-bearing output. Flush it
         // before accepting the join. A resumed waiter emits only its result.
-        let mut ready = json!(&report);
-        ready["route"] = json!(if foreground { "foreground" } else { "broker" });
-        ready["waiting"] = json!(wait);
-        ready["resumeCommand"] = json!(resume);
-        let label = report.display_label.as_deref().unwrap_or("unbound");
-        let message = format!(
-            "Invite for {} ({label})\n{}\nExpires {}\nCode  {}\nJoin with ee team join --invite-stdin --workspace .\nResume with {resume}\n",
-            report.team_id, report.unbound_warning, report.expires_at, report.invite_code,
-        );
-        let exit = write_team_report(cli, &ready, &message, stdout);
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ReadyInvite<'a> {
+            #[serde(flatten)]
+            report: &'a TeamInviteReport,
+            route: &'static str,
+            waiting: bool,
+            resume_command: &'a str,
+        }
+        let exit = if human {
+            let label = report.display_label.as_deref().unwrap_or("unbound");
+            let message = zeroize::Zeroizing::new(format!(
+                "Invite for {} ({label})\n{}\nExpires {}\nCode  {}\nJoin with ee team join --invite-stdin --workspace .\nResume with {resume}\n",
+                report.team_id, report.unbound_warning, report.expires_at, report.invite_code,
+            ));
+            write_stdout(stdout, &message)
+        } else {
+            let ready = ReadyInvite {
+                report: &report,
+                route: if foreground { "foreground" } else { "broker" },
+                waiting: wait,
+                resume_command: &resume,
+            };
+            write_team_report(cli, &ready, "", stdout)
+        };
         zeroize::Zeroize::zeroize(&mut report.invite_code);
-        if exit != ProcessExitCode::Success || stdout.flush().is_err() {
+        if exit != ProcessExitCode::Success {
+            return exit;
+        }
+        if stdout.flush().is_err() {
             return ProcessExitCode::Usage;
         }
         if !wait {

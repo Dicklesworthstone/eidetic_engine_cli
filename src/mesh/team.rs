@@ -1321,7 +1321,7 @@ fn team_record_from_origin(
     }))
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TeamInviteCodeV1 {
     pub schema: String,
@@ -1338,7 +1338,21 @@ pub struct TeamInviteCodeV1 {
     pub origin_workspace_id: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+impl std::fmt::Debug for TeamInviteCodeV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamInviteCodeV1")
+            .field("invite_id", &self.invite_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TeamInviteCodeV1 {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamInviteReport {
     pub schema: &'static str,
@@ -1356,6 +1370,20 @@ pub struct TeamInviteReport {
     pub granted: Option<TeamJoinGrantedV1>,
     pub first_sync_served: bool,
     pub mesh_primitives: Vec<&'static str>,
+}
+
+impl std::fmt::Debug for TeamInviteReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamInviteReport")
+            .field("invite_id", &self.invite_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TeamInviteReport {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.invite_code);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1390,7 +1418,7 @@ pub struct TeamJoinChallengeV1 {
     pub signature: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TeamJoinProveV1 {
     pub schema: String,
@@ -1400,6 +1428,20 @@ pub struct TeamJoinProveV1 {
     pub joiner_display_name: String,
     pub joiner_nonce: String,
     pub inviter_nonce: String,
+}
+
+impl std::fmt::Debug for TeamJoinProveV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamJoinProveV1")
+            .field("invite_id", &self.invite_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TeamJoinProveV1 {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -2016,8 +2058,9 @@ fn load_invite_first_sync_events(
 fn read_join_payload(
     stream: &mut std::net::TcpStream,
 ) -> Result<serde_json::Value, OriginStreamError> {
-    let bytes =
-        read_std_framed(stream).map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+    let bytes = zeroize::Zeroizing::new(
+        read_std_framed(stream).map_err(|error| OriginStreamError::Encode(error.to_string()))?,
+    );
     if let Ok(decline) = serde_json::from_slice::<BootstrapDeclineV1>(&bytes)
         && decline.schema == BOOTSTRAP_DECLINE_SCHEMA_V1
     {
@@ -2040,8 +2083,10 @@ fn write_join_payload(
     stream: &mut std::net::TcpStream,
     payload: serde_json::Value,
 ) -> Result<(), OriginStreamError> {
-    let reply = encode_envelope(BootstrapCapability::Join, payload)
-        .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+    let reply = zeroize::Zeroizing::new(
+        encode_envelope(BootstrapCapability::Join, payload)
+            .map_err(|error| OriginStreamError::Encode(error.to_string()))?,
+    );
     write_std_framed(stream, &reply).map_err(|error| OriginStreamError::Encode(error.to_string()))
 }
 
@@ -2083,23 +2128,27 @@ pub fn derive_team_pair_key(
         transcript.extend_from_slice(&length_prefixed(part.as_bytes()));
     }
     let transcript_hash = blake3::derive_key(TEAM_PAIR_TRANSCRIPT_DOMAIN, &transcript);
-    let mut material = length_prefixed(secret.as_bytes());
+    let mut material = zeroize::Zeroizing::new(Vec::with_capacity(secret.len() + 40));
+    material.extend_from_slice(&(secret.len() as u32).to_le_bytes());
+    material.extend_from_slice(secret.as_bytes());
     material.extend_from_slice(&length_prefixed(&transcript_hash));
     blake3::derive_key(TEAM_PAIR_KDF_DOMAIN, &material)
 }
 
+fn pair_confirmation_hash(pair_key: &[u8; 32]) -> blake3::Hash {
+    blake3::Hash::from_bytes(blake3::derive_key("ee.team.pair.confirm.v1", pair_key))
+}
+
 pub fn pair_confirmation(pair_key: &[u8; 32]) -> String {
-    format!(
-        "blake3:{}",
-        blake3::derive_key("ee.team.pair.confirm.v1", pair_key)
-            .iter()
-            .fold(String::new(), |mut out, byte| {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0f) as usize] as char);
-                out
-            })
-    )
+    format!("blake3:{}", pair_confirmation_hash(pair_key))
+}
+
+fn matches_team_hash(encoded: &str, expected: blake3::Hash) -> bool {
+    // Compare the fixed-width values using BLAKE3's constant-time equality.
+    encoded
+        .strip_prefix("blake3:")
+        .and_then(|hex| blake3::Hash::from_hex(hex).ok())
+        .is_some_and(|actual| actual == expected)
 }
 
 pub(crate) fn persist_pair_key(
@@ -2334,8 +2383,7 @@ fn redeem_in_transaction(
     secret: &str,
     redeemed_at: &str,
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
-    let expected = format!("blake3:{}", blake3::hash(secret.as_bytes()).to_hex());
-    if expected != invite.secret_hash {
+    if !matches_team_hash(&invite.secret_hash, blake3::hash(secret.as_bytes())) {
         return Err(OriginStreamError::PayloadInvalid(
             "invite secret mismatch".to_owned(),
         ));
@@ -7199,7 +7247,7 @@ pub fn join_team_with_code_on_store(
         &hello.joiner_nonce,
         &challenge.inviter_nonce,
     );
-    if granted.pair_confirmation != pair_confirmation(&pair) {
+    if !matches_team_hash(&granted.pair_confirmation, pair_confirmation_hash(&pair)) {
         return Err(OriginStreamError::Encode(
             "pair key confirmation mismatch".to_owned(),
         ));
@@ -8175,6 +8223,8 @@ mod tests {
         assert_eq!(parsed.invite_id, minted.invite_id);
         assert_eq!(parsed.invite_id.len(), 32);
         assert_eq!(parsed.secret.len(), 64);
+        assert!(!format!("{parsed:?}").contains(&parsed.secret));
+        assert!(!format!("{minted:?}").contains(&minted.invite_code));
         assert_eq!(parsed.expires_at, minted.expires_at);
         let (body, checksum) = minted.invite_code.split_once('.').unwrap();
         assert!(parse_team_invite_code(body).is_err());
@@ -8272,7 +8322,7 @@ mod tests {
         let mut proof = TeamJoinProveV1 {
             schema: TEAM_JOIN_PROVE_SCHEMA_V1.to_owned(),
             invite_id: hello.invite_id.clone(),
-            secret: parsed.secret,
+            secret: parsed.secret.clone(),
             joiner_node_id: hello.joiner_node_id.clone(),
             joiner_display_name: "Wrong".to_owned(),
             joiner_nonce: hello.joiner_nonce.clone(),
@@ -12480,7 +12530,7 @@ mod tests {
         let joiner = open_db();
         joiner
             .upsert_team_join_attempt(&crate::db::UpsertTeamJoinAttemptInput {
-                invite_id: minted.invite_id,
+                invite_id: minted.invite_id.clone(),
                 team_id: created.team.team_id.clone(),
                 joiner_node_id: "node_joinresume000000000000000001".to_owned(),
                 joiner_nonce: "aa".repeat(16),
