@@ -719,7 +719,7 @@ Current top-level groups:
 | `ee outcome trace <memory-id> --json` | Read the feedback events, posterior updates, and trust transitions that affected a memory |
 | `ee audit timeline --target <id> --json` | Inspect the audit rows for a memory, pack, candidate, or other target id in one bounded call |
 | `ee why <memory-id\|rule-id> [--json]` | Explain a memory or native rule using its own identity, scores, lifecycle, provenance, and recorded selection |
-| `ee why-not <memory-id> --task "<task>" [--json]` | Counterfactual reverse of `ee why`: explain why a memory was not selected for a task's context pack, with the minimal change that would include it (read-only) |
+| `ee why-not <entity-id> --task "<task>" [--as-of <RFC3339>] [--relevance-floor <N>] [--json]` | [Explain a pack decision](docs/agent-ux/dueling-wizards/why-not.md) for a memory, rule or evidence span. Match the pack's time, budget and cutoff to replay the selection. |
 | `ee pack build --query-file task.eeq.json --max-tokens N --format toon` | Build a pack from an explicit EQL query document |
 | `ee pack replay <pack-id> --json` | Inspect the persisted, redaction-safe selection ledger for a historical pack |
 | `ee pack diff <old-pack-id> <new-pack-id> --json` | Compare two persisted pack ledgers and explain selection, freshness, redaction, or derived-asset changes |

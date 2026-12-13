@@ -1450,7 +1450,7 @@ mod clap_derived_command {
         Workflow(WorkflowCommand),
         /// Explain why a memory was stored, retrieved, or selected.
         Why(WhyArgs),
-        /// Explain why a memory was NOT selected for a task's context pack.
+        /// Explain why a task's context pack included or omitted a memory, rule, or evidence span.
         WhyNot(WhyNotArgs),
     }
 }
@@ -11885,7 +11885,7 @@ pub struct WhyNotArgs {
     #[arg(long = "bead-id", value_name = "ID")]
     pub bead_id: Option<String>,
 
-    /// Report task-specific capture-demand gaps instead of a single memory exclusion.
+    /// Report task-specific capture-demand gaps instead of explaining a single item.
     #[arg(long = "gaps", action = ArgAction::SetTrue)]
     pub gaps: bool,
 
