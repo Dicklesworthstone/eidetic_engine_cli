@@ -90,6 +90,13 @@ ee team activity --limit 100 --cursor "$NEXT" --as-of "$(date -u +%Y-%m-%dT%H:%M
 # search/pack/ask/why carry teamProvenance; activity lists member + project + origin time + bodyAvailable
 ```
 
+To stop serving bodies from this workspace, run
+`ee team unshare bodies --confirm --workspace . --json`. The original
+memories stay local. A cache entry marked `invalidated_pending_purge`
+cannot be fetched. Its file may still exist. Steward can record `evicted`
+once it verifies the file is absent and flushes the cache directory.
+Unsharing does not erase copies already held by teammates.
+
 Pause fences network exchange without deleting membership. Resume
 reopens it. Leave is a self-removal, not a tombstone of origin history.
 

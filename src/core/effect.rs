@@ -3516,7 +3516,7 @@ impl EffectManifest {
             CommandEffect::durable_write(
                 "team unshare bodies",
                 vec!["mesh_body_cache_metadata"],
-                "Withdraw represented memory bodies by clearing their body-cache metadata",
+                "Stop serving locally shared bodies and retain their pending purge state",
             ),
             CommandEffect::durable_write(
                 "verification provenance",

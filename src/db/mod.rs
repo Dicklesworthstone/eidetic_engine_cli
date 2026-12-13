@@ -21261,6 +21261,26 @@ pub struct StoredMeshBodyCacheMetadata {
     pub expires_at: Option<String>,
 }
 
+impl From<&StoredMeshBodyCacheMetadata> for UpsertMeshBodyCacheMetadataInput {
+    fn from(row: &StoredMeshBodyCacheMetadata) -> Self {
+        Self {
+            workspace_id: row.workspace_id.clone(),
+            body_cache_key: row.body_cache_key.clone(),
+            origin_node_id: row.origin_node_id.clone(),
+            origin_workspace_id: row.origin_workspace_id.clone(),
+            logical_memory_id: row.logical_memory_id.clone(),
+            content_hash: row.content_hash.clone(),
+            body_ref_json: row.body_ref_json.clone(),
+            preview_hash: row.preview_hash.clone(),
+            size_bytes: row.size_bytes,
+            cache_status: row.cache_status.clone(),
+            local_body_hash: row.local_body_hash.clone(),
+            cached_at: Some(row.cached_at.clone()),
+            expires_at: row.expires_at.clone(),
+        }
+    }
+}
+
 /// Redaction-safe mesh storage posture for status/doctor surfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshStorageStatus {

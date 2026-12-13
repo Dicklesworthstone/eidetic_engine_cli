@@ -2643,14 +2643,23 @@ pub fn fetch_local_team_body(
             if !hash_ok || !size_ok {
                 return Ok(empty("metadata_only", row.size_bytes.unwrap_or(0)));
             }
-            Ok(BodyFetchResponse {
+            let response = BodyFetchResponse {
                 schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
                 body_cache_key: body_cache_key.to_owned(),
                 cache_status: "available".to_owned(),
                 size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
                 body_hex: Some(hex_encode(&bytes)),
                 nonce_hex: nonce_hex_for_body_row(connection, &row),
-            })
+            };
+            // File reads and nonce lookup may span an invalidation.
+            if connection
+                .get_mesh_body_cache_metadata(workspace_id, body_cache_key)?
+                .as_ref()
+                != Some(&row)
+            {
+                return Ok(empty("metadata_only", 0));
+            }
+            Ok(response)
         }
         Ok(None) | Err(_) => Ok(empty("metadata_only", row.size_bytes.unwrap_or(0))),
     }
@@ -2843,6 +2852,14 @@ fn hydrate_inbound_team_memory_body(
         return Ok(());
     };
     connection.with_transaction_error(|| {
+        if row.cache_status != "available"
+            || connection
+                .get_mesh_body_cache_metadata(workspace_id, &row.body_cache_key)?
+                .as_ref()
+                != Some(row)
+        {
+            return Ok(());
+        }
         hydrate_inbound_team_memory_body_in_current_transaction(
             connection,
             workspace_id,
@@ -2920,6 +2937,27 @@ fn drain_team_inbound_search_index(
     .map_err(|error| OriginStreamError::Encode(error.to_string()))
 }
 
+/// The verifier may spend time outside the writer reading or publishing a
+/// file. Only transition the exact metadata revision it inspected.
+fn update_body_if_current(
+    connection: &DbConnection,
+    row: &crate::db::StoredMeshBodyCacheMetadata,
+    next: &UpsertMeshBodyCacheMetadataInput,
+) -> Result<Option<crate::db::StoredMeshBodyCacheMetadata>, OriginStreamError> {
+    connection.with_transaction_error(|| {
+        if next.workspace_id != row.workspace_id
+            || next.body_cache_key != row.body_cache_key
+            || connection
+                .get_mesh_body_cache_metadata(&row.workspace_id, &row.body_cache_key)?
+                .as_ref()
+                != Some(row)
+        {
+            return Ok(None);
+        }
+        Ok(Some(connection.upsert_mesh_body_cache_metadata(next)?))
+    })
+}
+
 /// Verify an authorized BodyFetch against the inbound placeholder commitment
 /// and publish bytes through staging → available. Wrong nonce or body stays
 /// metadata-only or quarantined; the nonce is not persisted.
@@ -2930,28 +2968,37 @@ pub fn apply_fetched_team_body(
     fetched: &crate::mesh::bootstrap_envelope::BodyFetchResponse,
 ) -> Result<crate::mesh::bootstrap_envelope::BodyFetchResponse, OriginStreamError> {
     use crate::mesh::bootstrap_envelope::{BODY_FETCH_RESPONSE_SCHEMA_V1, BodyFetchResponse};
-    let unchanged = fetched.clone();
-    if fetched.cache_status != "available" {
-        return Ok(unchanged);
+    // Untrusted or late responses must never be reflected to callers with
+    // their original bytes, nonce or a claim of availability.
+    let withheld = |status: &str| BodyFetchResponse {
+        schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
+        body_cache_key: fetched.body_cache_key.clone(),
+        cache_status: status.to_owned(),
+        size_bytes: 0,
+        body_hex: None,
+        nonce_hex: None,
+    };
+    if fetched.schema != BODY_FETCH_RESPONSE_SCHEMA_V1 || fetched.cache_status != "available" {
+        return Ok(withheld("metadata_only"));
     }
     let Some(body_hex) = fetched.body_hex.as_deref() else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     let Some(nonce_hex) = fetched.nonce_hex.as_deref() else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     let Some(bytes) = hex_decode(body_hex) else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     let Some(nonce) = hex_decode(nonce_hex).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
     else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     let Some(row) = connection
         .get_mesh_body_cache_metadata(workspace_id, &fetched.body_cache_key)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
     else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     if row.cache_status == "available" {
         // Retry/upgrade: the cache may already be published while the
@@ -2966,33 +3013,19 @@ pub fn apply_fetched_team_body(
             &fetched.body_cache_key,
         );
     }
+    if row.cache_status != "metadata_only" {
+        return Ok(withheld(&row.cache_status));
+    }
     let expected = body_commitment(&nonce, &bytes);
     if expected != row.content_hash {
-        connection
-            .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput {
-                workspace_id: row.workspace_id,
-                body_cache_key: row.body_cache_key,
-                origin_node_id: row.origin_node_id,
-                origin_workspace_id: row.origin_workspace_id,
-                logical_memory_id: row.logical_memory_id,
-                content_hash: row.content_hash,
-                body_ref_json: row.body_ref_json,
-                preview_hash: row.preview_hash,
-                size_bytes: row.size_bytes,
-                cache_status: "quarantined".to_owned(),
-                local_body_hash: None,
-                cached_at: Some(chrono::Utc::now().to_rfc3339()),
-                expires_at: row.expires_at,
-            })
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        return Ok(BodyFetchResponse {
-            schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
-            body_cache_key: fetched.body_cache_key.clone(),
-            cache_status: "quarantined".to_owned(),
-            size_bytes: row.size_bytes.unwrap_or(0),
-            body_hex: None,
-            nonce_hex: None,
-        });
+        let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
+        meta.cache_status = "quarantined".to_owned();
+        meta.local_body_hash = None;
+        meta.cached_at = Some(chrono::Utc::now().to_rfc3339());
+        if update_body_if_current(connection, &row, &meta)?.is_none() {
+            return Ok(withheld("metadata_only"));
+        }
+        return Ok(withheld("quarantined"));
     }
     crate::mesh::key_store::require_mesh_credential_store_platform("publish fetched team body")
         .map_err(|error| {
@@ -3005,32 +3038,22 @@ pub fn apply_fetched_team_body(
     let cache = crate::mesh::key_store::SecureLocalDir::open_or_create(workspace_path, &cache_dir)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
     let local_body_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
-    let mut meta = UpsertMeshBodyCacheMetadataInput {
-        workspace_id: row.workspace_id.clone(),
-        body_cache_key: row.body_cache_key.clone(),
-        origin_node_id: row.origin_node_id.clone(),
-        origin_workspace_id: row.origin_workspace_id.clone(),
-        logical_memory_id: row.logical_memory_id.clone(),
-        content_hash: row.content_hash.clone(),
-        body_ref_json: row.body_ref_json.clone(),
-        preview_hash: row.preview_hash.clone(),
-        size_bytes: Some(u64::try_from(bytes.len()).unwrap_or(0)),
-        cache_status: "staging".to_owned(),
-        local_body_hash: Some(local_body_hash),
-        cached_at: Some(chrono::Utc::now().to_rfc3339()),
-        expires_at: row.expires_at.clone(),
+    let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
+    meta.size_bytes = Some(u64::try_from(bytes.len()).unwrap_or(0));
+    meta.cache_status = "staging".to_owned();
+    meta.local_body_hash = Some(local_body_hash);
+    meta.cached_at = Some(chrono::Utc::now().to_rfc3339());
+    let Some(staged) = update_body_if_current(connection, &row, &meta)? else {
+        return Ok(withheld("metadata_only"));
     };
-    connection
-        .upsert_mesh_body_cache_metadata(&meta)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     cache
         .write_replace(&row.body_cache_key, &bytes)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
     meta.cache_status = "available".to_owned();
-    connection
-        .upsert_mesh_body_cache_metadata(&meta)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    hydrate_inbound_team_memory_body(connection, workspace_id, &row, &bytes)?;
+    let Some(available) = update_body_if_current(connection, &staged, &meta)? else {
+        return Ok(withheld("metadata_only"));
+    };
+    hydrate_inbound_team_memory_body(connection, workspace_id, &available, &bytes)?;
     let _ = drain_team_inbound_search_index(connection, workspace_id, workspace_path);
     fetch_local_team_body(
         connection,
@@ -3619,50 +3642,65 @@ pub fn share_team_bodies_represented(
                 .then(|| "origin_already_redacted".to_owned()),
             body_commitment: commitment.clone(),
         });
-        let appended = append_origin_event(
-            connection,
-            &signer_store,
-            &OriginAppendRequest {
-                team_id: &team.team_id,
-                origin_node_id: &team.origin_node_id,
-                payload,
-                required_features: Vec::new(),
-                produced_at,
-                body_nonce: Some(nonce),
-            },
-        )?;
         let key = body_cache_key(&memory.id);
-        let local_body_hash = format!(
-            "blake3:{}",
-            blake3::hash(memory.content.as_bytes()).to_hex()
-        );
-        let mut meta = UpsertMeshBodyCacheMetadataInput {
-            workspace_id: workspace_id.to_owned(),
-            body_cache_key: key.clone(),
-            origin_node_id: team.origin_node_id.clone(),
-            origin_workspace_id: workspace_id.to_owned(),
-            logical_memory_id: memory.id.clone(),
-            content_hash: commitment,
-            body_ref_json: Some(
-                serde_json::json!({ "originEventId": appended.event_id }).to_string(),
-            ),
-            preview_hash: None,
-            size_bytes: Some(u64::try_from(memory.content.len()).unwrap_or(0)),
-            cache_status: "staging".to_owned(),
-            local_body_hash: Some(local_body_hash),
-            cached_at: Some(produced_at.to_owned()),
-            expires_at: None,
+        let stale = || {
+            OriginStreamError::Encode(
+                "Body share changed during publication. Preview it again.".to_owned(),
+            )
         };
-        connection
-            .upsert_mesh_body_cache_metadata(&meta)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+        let staged = connection.with_transaction_error(|| {
+            let current = connection.get_mesh_body_cache_metadata(workspace_id, &key)?;
+            if current
+                .as_ref()
+                .map_or("metadata_only", |row| row.cache_status.as_str())
+                != item.cache_status
+                || current.is_some_and(|row| row.origin_node_id != team.origin_node_id)
+                || connection.get_memory(&memory.id)?.as_ref() != Some(&memory)
+                || team_is_paused(connection, &team.team_id)?
+            {
+                return Err(stale());
+            }
+            let appended = append_origin_event_in_current_transaction(
+                connection,
+                &signer_store,
+                &OriginAppendRequest {
+                    team_id: &team.team_id,
+                    origin_node_id: &team.origin_node_id,
+                    payload,
+                    required_features: Vec::new(),
+                    produced_at,
+                    body_nonce: Some(nonce),
+                },
+            )?;
+            let metadata = UpsertMeshBodyCacheMetadataInput {
+                workspace_id: workspace_id.to_owned(),
+                body_cache_key: key.clone(),
+                origin_node_id: team.origin_node_id.clone(),
+                origin_workspace_id: workspace_id.to_owned(),
+                logical_memory_id: memory.id.clone(),
+                content_hash: commitment,
+                body_ref_json: Some(
+                    serde_json::json!({
+                        "originEventId": appended.event_id,
+                        "revisionId": item.revision_id,
+                    })
+                    .to_string(),
+                ),
+                preview_hash: None,
+                size_bytes: Some(item.size_bytes),
+                cache_status: "staging".to_owned(),
+                local_body_hash: item.approval_content_hash.clone(),
+                cached_at: Some(produced_at.to_owned()),
+                expires_at: None,
+            };
+            Ok(connection.upsert_mesh_body_cache_metadata(&metadata)?)
+        })?;
         cache
             .write_replace(&key, memory.content.as_bytes())
             .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+        let mut meta = UpsertMeshBodyCacheMetadataInput::from(&staged);
         meta.cache_status = "available".to_owned();
-        connection
-            .upsert_mesh_body_cache_metadata(&meta)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+        update_body_if_current(connection, &staged, &meta)?.ok_or_else(stale)?;
         published = published.saturating_add(1);
         out.push(TeamBodyShareItem {
             cache_status: "available".to_owned(),
@@ -3756,6 +3794,16 @@ pub fn unshare_team_bodies(
     workspace_id: &str,
     produced_at: &str,
 ) -> Result<TeamBodyShareReport, OriginStreamError> {
+    connection.with_transaction_error(|| {
+        invalidate_team_body_shares(connection, workspace_id, produced_at)
+    })
+}
+
+fn invalidate_team_body_shares(
+    connection: &DbConnection,
+    workspace_id: &str,
+    produced_at: &str,
+) -> Result<TeamBodyShareReport, OriginStreamError> {
     let team = load_local_teams(connection)?
         .into_iter()
         .next()
@@ -3765,63 +3813,42 @@ pub fn unshare_team_bodies(
             "team is paused; resume before unsharing bodies".to_owned(),
         ));
     }
-    let memories = connection
-        .list_memories(workspace_id, None, false)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut items = Vec::new();
     let mut published = 0_usize;
-    for memory in memories {
-        let key = body_cache_key(&memory.id);
-        let Some(existing) = connection
-            .get_mesh_body_cache_metadata(workspace_id, &key)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        else {
-            continue;
-        };
-        let revision_id = history_revision_id(&memory.id, &memory.updated_at);
-        if existing.cache_status != "available"
-            && existing.cache_status != "staging"
-            && existing.cache_status != "invalidated_pending_purge"
+    // A local source may have been edited, superseded or tombstoned since
+    // publication. Withdraw its cache entry even when the live list omits it.
+    for existing in connection.list_mesh_body_cache_metadata(workspace_id)? {
+        if existing.origin_node_id != team.origin_node_id
+            || existing.origin_workspace_id != workspace_id
         {
-            items.push(TeamBodyShareItem {
-                memory_id: memory.id,
-                revision_id,
-                size_bytes: existing.size_bytes.unwrap_or(0),
-                cache_status: existing.cache_status,
-                approval_content_hash: existing.local_body_hash,
-            });
             continue;
         }
-        let approval_content_hash = existing.local_body_hash.clone();
-        let mut meta = UpsertMeshBodyCacheMetadataInput {
-            workspace_id: workspace_id.to_owned(),
-            body_cache_key: key,
-            origin_node_id: existing.origin_node_id,
-            origin_workspace_id: existing.origin_workspace_id,
-            logical_memory_id: existing.logical_memory_id,
-            content_hash: existing.content_hash,
-            body_ref_json: existing.body_ref_json,
-            preview_hash: existing.preview_hash,
-            size_bytes: existing.size_bytes,
-            cache_status: "invalidated_pending_purge".to_owned(),
-            local_body_hash: existing.local_body_hash,
-            cached_at: Some(produced_at.to_owned()),
-            expires_at: existing.expires_at,
+        let revision_id = body_ref_field(&existing, "revisionId").unwrap_or_else(|| {
+            history_revision_id(&existing.logical_memory_id, &existing.cached_at)
+        });
+        let status = if matches!(existing.cache_status.as_str(), "available" | "staging") {
+            let mut meta = UpsertMeshBodyCacheMetadataInput::from(&existing);
+            meta.cache_status = "invalidated_pending_purge".to_owned();
+            if let Some(raw) = &existing.body_ref_json
+                && let Ok(mut reference) = serde_json::from_str::<serde_json::Value>(raw)
+                && reference.is_object()
+            {
+                reference["revisionId"] = serde_json::json!(revision_id);
+                meta.body_ref_json = Some(reference.to_string());
+            }
+            meta.cached_at = Some(produced_at.to_owned());
+            connection.upsert_mesh_body_cache_metadata(&meta)?;
+            published = published.saturating_add(1);
+            meta.cache_status
+        } else {
+            existing.cache_status
         };
-        connection
-            .upsert_mesh_body_cache_metadata(&meta)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        meta.cache_status = "evicted".to_owned();
-        connection
-            .upsert_mesh_body_cache_metadata(&meta)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        published = published.saturating_add(1);
         items.push(TeamBodyShareItem {
-            memory_id: memory.id,
+            memory_id: existing.logical_memory_id,
             revision_id,
             size_bytes: existing.size_bytes.unwrap_or(0),
-            cache_status: "evicted".to_owned(),
-            approval_content_hash,
+            cache_status: status,
+            approval_content_hash: existing.local_body_hash,
         });
     }
     Ok(TeamBodyShareReport {
@@ -3832,10 +3859,7 @@ pub fn unshare_team_bodies(
         consent_hash: bodies_consent_hash(&team.team_id, "withdrawn", &items),
         candidate_count: items.len(),
         published_count: published,
-        skipped_count: items
-            .iter()
-            .filter(|item| item.cache_status != "evicted")
-            .count(),
+        skipped_count: items.len().saturating_sub(published),
         items,
         representation: "withdrawn".to_owned(),
         approval_token: None,
@@ -3862,7 +3886,21 @@ pub fn reconcile_team_body_cache(
     let mut changed = 0_usize;
     for row in rows {
         let next = match row.cache_status.as_str() {
-            "invalidated_pending_purge" => Some("evicted"),
+            "invalidated_pending_purge" => {
+                // A missing root, an unreadable path or an unsupported flush
+                // is not evidence that the object was durably removed.
+                #[cfg(unix)]
+                if cache.as_ref().is_some_and(|dir| {
+                    dir.confirm_record_absent(&row.body_cache_key)
+                        .unwrap_or(false)
+                }) {
+                    Some("evicted")
+                } else {
+                    None
+                }
+                #[cfg(not(unix))]
+                None
+            }
             "staging" => {
                 let bytes = cache
                     .as_ref()
@@ -3915,24 +3953,12 @@ pub fn reconcile_team_body_cache(
         if next == row.cache_status {
             continue;
         }
-        connection
-            .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput {
-                workspace_id: row.workspace_id,
-                body_cache_key: row.body_cache_key,
-                origin_node_id: row.origin_node_id,
-                origin_workspace_id: row.origin_workspace_id,
-                logical_memory_id: row.logical_memory_id,
-                content_hash: row.content_hash,
-                body_ref_json: row.body_ref_json,
-                preview_hash: row.preview_hash,
-                size_bytes: row.size_bytes,
-                cache_status: next.to_owned(),
-                local_body_hash: row.local_body_hash,
-                cached_at: Some(produced_at.to_owned()),
-                expires_at: row.expires_at,
-            })
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        changed = changed.saturating_add(1);
+        let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
+        meta.cache_status = next.to_owned();
+        meta.cached_at = Some(produced_at.to_owned());
+        if update_body_if_current(connection, &row, &meta)?.is_some() {
+            changed = changed.saturating_add(1);
+        }
     }
     Ok(changed)
 }
@@ -11602,6 +11628,43 @@ mod tests {
     }
 
     #[test]
+    fn inbound_hydration_refuses_a_retired_cache_generation() {
+        let (db, id, available) = inbound_hydration_atomic_fixture();
+        let workspace = &available.workspace_id;
+        let original = db.get_memory(&id).unwrap().unwrap();
+        let stale = UpsertMeshBodyCacheMetadataInput::from(&available);
+        for status in [
+            "invalidated_pending_purge",
+            "evicted",
+            "purged",
+            "quarantined",
+            "expired",
+        ] {
+            let mut retired = stale.clone();
+            retired.cache_status = status.to_owned();
+            let current = db.upsert_mesh_body_cache_metadata(&retired).unwrap();
+            assert!(
+                update_body_if_current(&db, &available, &stale)
+                    .unwrap()
+                    .is_none()
+            );
+            hydrate_inbound_team_memory_body(&db, workspace, &available, b"hydrated team evidence")
+                .unwrap();
+            assert_eq!(db.get_memory(&id).unwrap().as_ref(), Some(&original));
+            assert_eq!(
+                db.get_mesh_body_cache_metadata(workspace, &available.body_cache_key)
+                    .unwrap(),
+                Some(current)
+            );
+            assert!(
+                db.list_pending_search_index_jobs(workspace, None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn inbound_hydration_rolls_back_and_retries_publication_enqueue_failure() {
         let (connection, memory_id, row) = inbound_hydration_atomic_fixture();
         let workspace_id = row.workspace_id.as_str();
@@ -11913,6 +11976,9 @@ mod tests {
             cached_at: "2026-08-15T00:00:00Z".to_owned(),
             expires_at: None,
         };
+        connection
+            .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput::from(&row))
+            .expect("persist available cache entry");
         hydrate_inbound_team_memory_body(
             &connection,
             "wsp_persistfixture000000000001",
@@ -12291,6 +12357,9 @@ mod tests {
             cached_at: "2026-08-15T00:00:00Z".to_owned(),
             expires_at: None,
         };
+        connection
+            .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput::from(&row))
+            .expect("persist available cache entry");
         hydrate_inbound_team_memory_body(
             &connection,
             "wsp_persistfixture000000000001",
@@ -12839,6 +12908,26 @@ mod tests {
         assert_eq!(fetched.cache_status, "available");
         assert!(fetched.nonce_hex.is_some());
 
+        let deliver = |response: &BodyFetchResponse| {
+            apply_fetched_team_body(
+                &receiver,
+                "wsp_persistfixture000000000001",
+                receiver_dir.path(),
+                response,
+            )
+            .unwrap()
+        };
+        let mut invalid = fetched.clone();
+        invalid.nonce_hex = None;
+        let refused = deliver(&invalid);
+        assert_eq!(refused.cache_status, "metadata_only");
+        assert!(refused.body_hex.is_none() && refused.nonce_hex.is_none());
+        invalid = fetched.clone();
+        invalid.body_cache_key = "body_unknown00000000000000001".to_owned();
+        let refused = deliver(&invalid);
+        assert_eq!(refused.cache_status, "metadata_only");
+        assert!(refused.body_hex.is_none() && refused.nonce_hex.is_none());
+
         let wrong = apply_fetched_team_body(
             &receiver,
             "wsp_persistfixture000000000001",
@@ -12856,6 +12945,37 @@ mod tests {
         assert_eq!(wrong.cache_status, "quarantined");
         assert!(wrong.body_hex.is_none());
         assert!(wrong.nonce_hex.is_none());
+        let row = receiver
+            .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
+            .unwrap()
+            .unwrap();
+        let mut retired = UpsertMeshBodyCacheMetadataInput::from(&row);
+        for status in [
+            "quarantined",
+            "invalidated_pending_purge",
+            "evicted",
+            "purged",
+            "expired",
+        ] {
+            retired.cache_status = status.to_owned();
+            let observed = receiver.upsert_mesh_body_cache_metadata(&retired).unwrap();
+            let refused = deliver(&fetched);
+            assert_eq!(refused.cache_status, status);
+            assert!(refused.body_hex.is_none() && refused.nonce_hex.is_none());
+            assert_eq!(
+                receiver
+                    .get_mesh_body_cache_metadata(&row.workspace_id, &key)
+                    .unwrap(),
+                Some(observed)
+            );
+        }
+        assert!(
+            !receiver_dir
+                .path()
+                .join(".ee/mesh-body-cache")
+                .join(&key)
+                .exists()
+        );
 
         receiver
             .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput {
@@ -14243,7 +14363,12 @@ mod tests {
         )
         .expect("unshare");
         assert_eq!(unshared.published_count, 1);
-        assert_eq!(unshared.items[0].cache_status, "evicted");
+        assert_eq!(unshared.items[0].cache_status, "invalidated_pending_purge");
+        assert_eq!(
+            unshared.items[0].revision_id,
+            published.items[0].revision_id
+        );
+        assert_eq!(unshared.skipped_count, 0);
         let cache_json = serde_json::to_string(&unshared).expect("json");
         assert!(!cache_json.contains("body bytes stay"));
         let denied = fetch_local_team_body(
@@ -14253,8 +14378,9 @@ mod tests {
             &team_body_cache_key("mem_teambodies0000000000000001"),
         )
         .expect("denied");
-        assert_eq!(denied.cache_status, "evicted");
+        assert_eq!(denied.cache_status, "invalidated_pending_purge");
         assert!(denied.body_hex.is_none());
+        assert!(denied.nonce_hex.is_none());
         let key = team_body_cache_key("mem_teambodies0000000000000001");
         let existing = connection
             .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
@@ -14543,16 +14669,21 @@ mod tests {
             "2026-08-13T18:03:00Z",
         )
         .expect("reconcile-invalidate");
-        assert_eq!(folded, 1);
-        let after_purge = fetch_local_team_body(
+        assert_eq!(folded, 0, "the cache file is still present");
+        let denied = fetch_local_team_body(
             &connection,
             "wsp_persistfixture000000000001",
             workspace.path(),
             &key,
         )
-        .expect("post-purge");
-        assert_eq!(after_purge.cache_status, "evicted");
-        assert!(after_purge.body_hex.is_none());
+        .expect("pending");
+        assert_eq!(denied.cache_status, "invalidated_pending_purge");
+        assert!(denied.body_hex.is_none() && denied.nonce_hex.is_none());
+        let repeat =
+            unshare_team_bodies(&connection, &existing.workspace_id, "2026-08-13T18:03:01Z")
+                .expect("idempotent invalidation");
+        assert_eq!(repeat.published_count, 0);
+        assert_eq!(repeat.skipped_count, 1);
 
         let leftover = reconcile_team_body_cache(
             &connection,
@@ -14562,11 +14693,48 @@ mod tests {
         )
         .expect("reconcile-leftover-file");
         assert_eq!(leftover, 0);
-        let still_evicted = connection
+        let pending = connection
             .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
             .expect("reload")
             .expect("present");
-        assert_eq!(still_evicted.cache_status, "evicted");
+        assert_eq!(pending.cache_status, "invalidated_pending_purge");
+        assert_eq!(pending.cached_at, "2026-08-13T18:02:00Z");
+        assert!(
+            workspace
+                .path()
+                .join(".ee/mesh-body-cache")
+                .join(&key)
+                .is_file()
+        );
+
+        // Simulate a crash after a separate object's removal but before
+        // completion was recorded. No directory handle means no proof.
+        let mut absent = UpsertMeshBodyCacheMetadataInput::from(&pending);
+        absent.body_cache_key = "body_missing00000000000000001".to_owned();
+        connection.upsert_mesh_body_cache_metadata(&absent).unwrap();
+        let retry = |path| {
+            reconcile_team_body_cache(
+                &connection,
+                &pending.workspace_id,
+                path,
+                "2026-08-13T18:04:05Z",
+            )
+            .unwrap()
+        };
+        assert_eq!(retry(None), 0);
+        #[cfg(unix)]
+        {
+            assert_eq!(retry(Some(workspace.path())), 1);
+            assert_eq!(retry(Some(workspace.path())), 0);
+            assert_eq!(
+                connection
+                    .get_mesh_body_cache_metadata(&pending.workspace_id, &absent.body_cache_key)
+                    .unwrap()
+                    .unwrap()
+                    .cache_status,
+                "evicted"
+            );
+        }
 
         connection
             .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput {
