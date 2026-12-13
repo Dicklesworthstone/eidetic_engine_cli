@@ -4926,16 +4926,20 @@ pub fn inspect_team_health(
             .then(|| "ee team projects reconcile --workspace .".to_owned()),
     });
     let mut missing_inbound_memories = 0;
-    for row in connection.list_mesh_import_ledger_events_for_workspace(workspace_id)? {
-        if let Some((inbound, payload)) = admitted_memory_event(&row)
-            && inbound.team_id == team.team_id
-            && payload.operation == MemoryEventOperation::Create
-            && let Some(memory_id) = inbound_team_memory_id(&row.event_hash)
-            && connection.get_memory(&memory_id)?.is_none()
-        {
-            missing_inbound_memories += 1;
-        }
-    }
+    visit_admitted_memories(
+        connection,
+        workspace_id,
+        &team.team_id,
+        MemoryEventOperation::Create,
+        |row, _, _| {
+            if let Some(memory_id) = inbound_team_memory_id(&row.event_hash)
+                && connection.get_memory(&memory_id)?.is_none()
+            {
+                missing_inbound_memories += 1;
+            }
+            Ok(())
+        },
+    )?;
     checks.push(TeamDoctorCheck {
         name: "inbound_memories".to_owned(),
         status: if missing_inbound_memories == 0 {
@@ -7084,6 +7088,40 @@ fn inbound_team_memory_id(event_hash: &str) -> Option<String> {
     Some(crate::models::MemoryId::from_uuid(uuid::Uuid::from_bytes(bytes)).to_string())
 }
 
+/// Pages are ordered by stream and sequence. Visit controls separately so a
+/// withdrawal on a later page still precedes the first fetchable projection.
+fn visit_admitted_memories(
+    connection: &DbConnection,
+    workspace_id: &str,
+    team_id: &str,
+    operation: MemoryEventOperation,
+    mut visit: impl FnMut(
+        &StoredMeshImportLedgerEvent,
+        &InboundOriginEvent,
+        &MemoryEventPayload,
+    ) -> Result<(), OriginStreamError>,
+) -> Result<usize, OriginStreamError> {
+    const PAGE: u32 = 128;
+    let mut cursor = None;
+    let mut inspected = 0_usize;
+    loop {
+        let mut rows = connection.admitted_mesh_import_page(workspace_id, cursor.as_ref(), PAGE)?;
+        for row in &rows {
+            if let Some((event, payload)) = admitted_memory_event(row)
+                && event.team_id == team_id
+                && payload.operation == operation
+            {
+                inspected = inspected.saturating_add(1);
+                visit(row, &event, &payload)?;
+            }
+        }
+        if rows.len() < PAGE as usize {
+            return Ok(inspected);
+        }
+        cursor = rows.pop();
+    }
+}
+
 /// Apply outstanding withdrawals before rebuilding any fetchable stubs.
 /// Each invalidation commits separately from fallible index work.
 pub fn reconcile_inbound_team_memories(
@@ -7094,60 +7132,69 @@ pub fn reconcile_inbound_team_memories(
         .into_iter()
         .next()
         .ok_or_else(|| OriginStreamError::Encode("no local team genesis".to_owned()))?;
-    let rows = connection
-        .list_mesh_import_ledger_events_for_workspace(workspace_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    let mut applied_additions = 0_usize;
     let mut applied_removals = 0_usize;
-    let mut creates = Vec::new();
-    let mut inspected = 0_usize;
-    for row in rows {
-        let Some((inbound, payload)) = admitted_memory_event(&row) else {
-            continue;
-        };
-        if inbound.team_id != team.team_id {
-            continue;
-        }
-        inspected = inspected.saturating_add(1);
-        match payload.operation {
-            MemoryEventOperation::ShareWithdraw => {
-                if connection.with_transaction_error(|| {
-                    apply_peer_withdrawal(connection, &row, &inbound, &payload.logical_memory_id)
-                })? {
-                    applied_removals = applied_removals.saturating_add(1);
-                }
+    let withdrawals = visit_admitted_memories(
+        connection,
+        workspace_id,
+        &team.team_id,
+        MemoryEventOperation::ShareWithdraw,
+        |row, inbound, payload| {
+            if connection.with_transaction_error(|| {
+                apply_peer_withdrawal(connection, row, inbound, &payload.logical_memory_id)
+            })? {
+                applied_removals = applied_removals.saturating_add(1);
             }
-            MemoryEventOperation::Create => creates.push((inbound, payload)),
-            MemoryEventOperation::Revise | MemoryEventOperation::Tombstone => {}
-        }
-    }
-    for (inbound, payload) in creates {
-        let Some(memory_id) = inbound_team_memory_id(&inbound.event_hash) else {
-            continue;
-        };
-        let exists = connection.get_memory(&memory_id)?.is_some();
-        if inbound_body_is_fetchable(payload.body_representation.as_deref())
-            && !verified_peer_event(connection, &inbound)?
-        {
-            continue;
-        }
-        if connection
-            .with_transaction_error(|| {
-                project_inbound_team_memory(connection, workspace_id, &inbound)
-            })?
-            .is_some()
-            && !exists
-        {
-            applied_additions = applied_additions.saturating_add(1);
-        }
-    }
+            Ok(())
+        },
+    )?;
+    let mut applied_additions = 0_usize;
+    let creates = visit_admitted_memories(
+        connection,
+        workspace_id,
+        &team.team_id,
+        MemoryEventOperation::Create,
+        |_, inbound, payload| {
+            let Some(memory_id) = inbound_team_memory_id(&inbound.event_hash) else {
+                return Ok(());
+            };
+            let fetchable = inbound_body_is_fetchable(payload.body_representation.as_deref());
+            if connection.get_memory(&memory_id)?.is_some()
+                && (!fetchable
+                    || connection
+                        .get_mesh_body_cache_metadata(
+                            workspace_id,
+                            &team_body_cache_key(&payload.logical_memory_id),
+                        )?
+                        .is_some())
+            {
+                // The existing projection may only need a failed index enqueue.
+                return enqueue_inbound_memory_index_job(
+                    connection,
+                    workspace_id,
+                    &memory_id,
+                    "team-inbound",
+                );
+            }
+            if connection.with_transaction_error(|| -> Result<bool, OriginStreamError> {
+                if fetchable && !verified_peer_event(connection, inbound)? {
+                    return Ok(false);
+                }
+                let missing = connection.get_memory(&memory_id)?.is_none();
+                project_inbound_team_memory(connection, workspace_id, inbound)?;
+                Ok(missing)
+            })? {
+                applied_additions = applied_additions.saturating_add(1);
+            }
+            Ok(())
+        },
+    )?;
     Ok(TeamReconcileReport {
         schema: TEAM_RECONCILE_SCHEMA_V1,
         command: "team memories reconcile",
         team_id: team.team_id,
         applied_additions,
         applied_removals,
-        inspected_events: inspected,
+        inspected_events: withdrawals.saturating_add(creates),
         mesh_primitives: vec!["mesh_import_ledger", "mesh_body_cache_metadata", "memories"],
     })
 }

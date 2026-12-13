@@ -6647,6 +6647,32 @@ max_bytes = 1048576
         );
         assert_eq!(cache(), snapshot, "doctor must be read-only");
         let reconcile = || team::reconcile_inbound_team_memories(&receiver, ws).unwrap();
+        let set_receipt = |decision: &str, json: &str| {
+            use sqlmodel_core::Value;
+            assert_eq!(
+                receiver
+                    .execute(
+                        "UPDATE mesh_import_ledger SET import_decision = ?1, event_json = ?2
+                         WHERE event_hash = ?3",
+                        &[
+                            Value::Text(decision.to_owned()),
+                            Value::Text(json.to_owned()),
+                            Value::Text(withdraw.event_hash.clone()),
+                        ],
+                    )
+                    .unwrap(),
+                1
+            );
+        };
+        set_receipt("deny", &withdraw.payload_json);
+        assert_eq!(reconcile().applied_removals, 0);
+        assert_eq!(cache(), snapshot);
+        let mut broken: serde_json::Value = serde_json::from_str(&withdraw.payload_json).unwrap();
+        broken["signature"] = serde_json::json!("invalid");
+        set_receipt("allow", &broken.to_string());
+        assert!(team::reconcile_inbound_team_memories(&receiver, ws).is_err());
+        assert_eq!(cache(), snapshot);
+        set_receipt("allow", &withdraw.payload_json);
         let report = reconcile();
         assert_eq!((report.applied_additions, report.applied_removals), (0, 1));
         let repaired = cache();
@@ -6666,6 +6692,35 @@ max_bytes = 1048576
         let remaining = team::fetch_local_team_body(&receiver, ws, root, &key).unwrap();
         assert_eq!(remaining.cache_status, "invalidated_pending_purge");
         assert!(remaining.body_hex.is_none() && remaining.nonce_hex.is_none());
+
+        // Model a missing cache row without removing the retained object.
+        // A concurrent fetch must never see a fresh metadata_only placeholder.
+        assert_eq!(
+            receiver
+                .execute(
+                    "UPDATE mesh_body_cache_metadata SET body_cache_key = 'body_held',
+                     body_ref_json = NULL WHERE body_cache_key = ?1",
+                    &[sqlmodel_core::Value::Text(key.clone())],
+                )
+                .unwrap(),
+            1
+        );
+        assert!(
+            receiver
+                .get_mesh_body_cache_metadata(ws, &key)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reconcile().applied_removals, 1);
+        assert_eq!(cache().cache_status, "invalidated_pending_purge");
+        assert!(
+            team::pending_team_body_fetch_keys(&receiver, ws)
+                .unwrap()
+                .is_empty()
+        );
+        let late = team::apply_fetched_team_body(&receiver, ws, root, &bytes).unwrap();
+        assert!(late.body_hex.is_none() && late.nonce_hex.is_none());
+        assert_eq!(reconcile().applied_removals, 0);
     }
 
     #[test]

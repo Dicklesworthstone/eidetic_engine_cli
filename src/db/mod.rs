@@ -24080,6 +24080,51 @@ impl DbConnection {
             .collect()
     }
 
+    /// Continue an admitted-receipt scan in primary key order. Do not use an
+    /// offset here. An intervening import before the cursor must not shift it.
+    pub(crate) fn admitted_mesh_import_page(
+        &self,
+        workspace_id: &str,
+        after: Option<&StoredMeshImportLedgerEvent>,
+        limit: u32,
+    ) -> Result<Vec<StoredMeshImportLedgerEvent>> {
+        let (node, workspace, seq) = after.map_or(("", "", 0), |row| {
+            (
+                row.origin_node_id.as_str(),
+                row.origin_workspace_id.as_str(),
+                row.seq,
+            )
+        });
+        let seq = i64::try_from(seq).map_err(|_| DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "mesh replay cursor must fit i64".to_owned(),
+        })?;
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT workspace_id, event_id, origin_node_id, origin_workspace_id,
+                    producer_peer_id, seq, prev_event_hash, event_hash, event_kind,
+                    logical_memory_id, content_hash, material_lane, redaction_class,
+                    trust_lane, import_decision, local_memory_id, body_cache_key,
+                    policy_failure_surface_json, policy_decision_json, event_json, imported_at
+             FROM mesh_import_ledger
+             WHERE workspace_id = ?1 AND import_decision = 'allow'
+               AND (origin_node_id > ?2
+                    OR (origin_node_id = ?2 AND origin_workspace_id > ?3)
+                    OR (origin_node_id = ?2 AND origin_workspace_id = ?3 AND seq > ?4))
+             ORDER BY origin_node_id ASC, origin_workspace_id ASC, seq ASC LIMIT ?5",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(node.to_owned()),
+                Value::Text(workspace.to_owned()),
+                Value::BigInt(seq),
+                Value::BigInt(i64::from(limit)),
+            ],
+        )?;
+        rows.iter()
+            .map(stored_mesh_import_ledger_event_from_row)
+            .collect()
+    }
+
     /// List imported mesh events for one workspace in deterministic replay order.
     pub fn list_mesh_import_ledger_events_for_workspace(
         &self,
@@ -65420,6 +65465,42 @@ UPDATE memories
             &vec!["create", "shareWithdraw"],
             "workspace replay order includes share withdrawal",
         )?;
+
+        let workspace = create.workspace_id.as_str();
+        for (n, node, origin, decision) in [
+            (3, "node_alpha_000001", "wsp_remote_000002", "allow"),
+            (4, "node_beta_000002", "wsp_remote_000001", "deny"),
+            (5, "node_beta_000002", "wsp_remote_000002", "allow"),
+        ] {
+            connection.insert_mesh_import_ledger_event(
+                &super::InsertMeshImportLedgerEventInput {
+                    event_id: format!("mesh_evt_replay_{n}"),
+                    origin_node_id: node.to_owned(),
+                    origin_workspace_id: origin.to_owned(),
+                    event_hash: format!("blake3:{n:064x}"),
+                    import_decision: decision.to_owned(),
+                    ..create.clone()
+                },
+            )?;
+        }
+        let expected: Vec<_> = connection
+            .list_mesh_import_ledger_events_for_workspace(workspace)?
+            .into_iter()
+            .filter(|row| row.import_decision == "allow")
+            .collect();
+        ensure_equal(&expected.len(), &4, "two receipts and two new streams")?;
+        for size in [1, 2, 3, 8] {
+            let mut seen = Vec::new();
+            for _ in 0..=expected.len() {
+                let page = connection.admitted_mesh_import_page(workspace, seen.last(), size)?;
+                ensure(page.len() <= size as usize, "bounded replay page")?;
+                if page.is_empty() {
+                    break;
+                }
+                seen.extend(page);
+            }
+            ensure_equal(&seen, &expected, "every allowed receipt, exactly once")?;
+        }
 
         connection.close()?;
         Ok(())
