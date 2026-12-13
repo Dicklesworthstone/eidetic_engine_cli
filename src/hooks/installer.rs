@@ -7208,6 +7208,13 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
                     serde_json::json!([{"hooks": null}]),
                     serde_json::json!([{"eeManaged": HARNESS_HOOK_MARKER,
                         "hooks": [{"type": "command", "command": 42}]}]),
+                    serde_json::json!([
+                        {"hooks": [{"type": "command", "command": "echo user"}]},
+                        {"eeManaged": HARNESS_HOOK_MARKER, "hooks": [
+                            {"type": "command", "command": "echo valid"},
+                            {"type": "command"}
+                        ]}
+                    ]),
                 ] {
                     let original = serde_json::json!({"hooks": {(event): bad}});
                     let mut attempted = original.clone();
