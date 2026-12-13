@@ -14,7 +14,7 @@ use std::future::{Future, poll_fn};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::num::NonZeroU64;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -555,7 +555,9 @@ fn real_tailscale_localapi_binds_status_and_whois_to_kernel_source() -> TestResu
             .canonicalize()
             .map_err(|error| format!("canonicalize real responder workspace: {error}"))?;
         let ee_dir = workspace_path.join(".ee");
-        std::fs::create_dir(&ee_dir)
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&ee_dir)
             .map_err(|error| format!("create real responder state dir: {error}"))?;
         let database_path = ee_dir.join("ee.db");
         let connection = DbConnection::open_file(&database_path)
@@ -776,20 +778,12 @@ fn durable_registration_rejects_cross_workspace_database_and_key_store_mixtures(
         .path()
         .canonicalize()
         .map_err(|error| format!("canonicalize workspace b: {error}"))?;
-    std::fs::create_dir(workspace_a.join(".ee"))
-        .map_err(|error| format!("create workspace a state dir: {error}"))?;
-    std::fs::create_dir(workspace_b.join(".ee"))
-        .map_err(|error| format!("create workspace b state dir: {error}"))?;
-    std::fs::set_permissions(
-        workspace_a.join(".ee"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .map_err(|error| format!("secure workspace a state dir: {error}"))?;
-    std::fs::set_permissions(
-        workspace_b.join(".ee"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .map_err(|error| format!("secure workspace b state dir: {error}"))?;
+    for workspace in [&workspace_a, &workspace_b] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(workspace.join(".ee"))
+            .map_err(|error| format!("create private responder state dir: {error}"))?;
+    }
     let database_a = workspace_a.join(".ee/ee.db");
     let database_b = workspace_b.join(".ee/ee.db");
     let connection_a = DbConnection::open_file(&database_a)
@@ -2263,7 +2257,11 @@ impl ControlRouteFixture {
     fn seed(path: &Path, label: &str) -> TestResult<Self> {
         let workspace_path = path.canonicalize().map_err(|error| error.to_string())?;
         let state_path = workspace_path.join(".ee");
-        std::fs::create_dir_all(&state_path).map_err(|error| error.to_string())?;
+        // Match ee init even when the builder's umask permits group writes.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state_path)
+            .map_err(|error| error.to_string())?;
         let database_path = state_path.join("ee.db");
         let connection =
             DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;

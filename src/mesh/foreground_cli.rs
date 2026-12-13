@@ -6038,7 +6038,16 @@ max_bytes = 1048576
             .expect("clock")
             .as_nanos();
         let workspace = std::env::temp_dir().join(format!("ee-mesh-persist-{label}-{stamp}"));
-        std::fs::create_dir_all(workspace.join(".ee")).expect("workspace");
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .recursive(true)
+            .create(workspace.join(".ee"))
+            .expect("private workspace");
         let database_path = workspace.join("ee.db");
         let connection = DbConnection::open_file(&database_path).expect("open persist db");
         connection.migrate().expect("migrate persist db");
