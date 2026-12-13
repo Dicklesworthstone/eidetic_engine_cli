@@ -57,9 +57,11 @@ import bisect
 import collections
 import concurrent.futures
 import datetime
+import functools
 import glob
 import hashlib
 import hmac
+import importlib
 import json
 import math
 import os
@@ -998,6 +1000,15 @@ def recovery_diff(before, after):
             "unexplained_transitions": unexplained}
 
 
+@functools.lru_cache(maxsize=4096)
+def evidence_revision(key, content_hash, provenance, epoch):
+    """Mirror StoredEvidenceSpan::pack_entity_revision using the repo's BLAKE3 reference."""
+    blake3_hex = importlib.import_module("check-readme-invariants").blake3_hex
+    data = (b"evidence_span" + key.encode() + content_hash.encode()
+            + provenance.to_bytes(4, "little") + epoch.to_bytes(4, "little"))
+    return "blake3:" + blake3_hex(data)
+
+
 def check_recovered_evidence(inventory, surface, items):
     """Bind public evidence to this store's inventory, including revoked rows."""
     count = 0
@@ -1006,9 +1017,7 @@ def check_recovered_evidence(inventory, surface, items):
             key = item.get("evidenceId")
             if key is None and item.get("entityKind") != "evidence_span":
                 continue
-            if (item.get("entityKind") != "evidence_span" or item.get("entityId") != key
-                    or not isinstance(item.get("entityRevision"), str)
-                    or not re.fullmatch(r"blake3:[0-9a-f]{64}", item["entityRevision"])):
+            if item.get("entityId") != key:
                 raise Harness("inconsistent cited evidence identity")
             binding = {}
         elif surface == "pack":
@@ -1035,10 +1044,20 @@ def check_recovered_evidence(inventory, surface, items):
         stage = "pack" if surface == "citation" else surface
         if not span or span[stage + "Eligibility"] != "admitted":
             raise Harness(f"{surface} returned unknown or ineligible evidence")
-        if (span["securityPolicyEpoch"] <= 0 or span["canonicalProvenanceRevision"] <= 0
-                or span["canonicalExcerptHash"] != span["contentHash"]
+        provenance, epoch = span.get("canonicalProvenanceRevision"), span.get("securityPolicyEpoch")
+        digest = span.get("contentHash")
+        if (any(type(v) is not int or not 0 < v < 2**32 for v in (provenance, epoch))
+                or not isinstance(digest, str) or not re.fullmatch(r"blake3:[0-9a-f]{64}", digest)
+                or span.get("canonicalExcerptHash") != digest
                 or any(str(span[k]) != str(v) for k, v in binding.items())):
             raise Harness(f"{surface} evidence binding changed")
+        if surface in ("pack", "citation"):
+            if (item.get("entityKind") != "evidence_span"
+                    or item.get("entityRevision") != evidence_revision(key, digest, provenance, epoch)):
+                raise Harness(f"{surface} evidence revision changed")
+        elif ("entity_revision" in metadata
+              and metadata["entity_revision"] != evidence_revision(key, digest, provenance, epoch)):
+            raise Harness("search evidence revision changed")
         if surface in ("pack", "citation") and span["producerKind"] == "cass_import":
             locator = f"L{span['startLine']}-{span['endLine']}"
             uri = f"cass-session://{span['sessionId']}#{locator}"
@@ -2058,8 +2077,8 @@ def main():
                               "relevant_label_count": len(relevant),
                               "retrieved_relevant_label_count": len(top5 & relevant),
                               "pack_relevant_labels": sorted(q_relevant),
-                              "search_top_original_labels": [sorted(l) for l in original_hit_labels[:5]],
-                              "search_top_labels": [sorted(l) for l in hit_labels[:5]],
+                              "search_top_original_labels": [sorted(labels) for labels in original_hit_labels[:5]],
+                              "search_top_labels": [sorted(labels) for labels in hit_labels[:5]],
                               "search_top_locators": hit_locs[:5],
                               "pack_items": q_items, "pack_degraded": sorted(degraded_codes(pk.get("degraded", [])))})
             if inventory is not None:
@@ -2651,9 +2670,12 @@ def self_test(ee=None, keep=False):
     scratch = allocate_physical_root(prefix="ee-probe-selftest-")
     try:
         print("RECOVERY arms:")
-        original = dict(producerKind="cass_import", contentHash="h1",
-                        canonicalExcerptHash="h1", canonicalProvenanceRevision=1,
-                        securityPolicyEpoch=1, sessionId="test", startLine=1, endLine=1,
+        digest = "blake3:" + "1" * 64
+        # Independent b3sum vector for ev_a with distinct little-endian u32 values.
+        revision = "blake3:ff3a8f87a049b19c088dbf3630fc0b2f4780761e2357303a1a432e16efa70e24"
+        original = dict(producerKind="cass_import", contentHash=digest,
+                        canonicalExcerptHash=digest, canonicalProvenanceRevision=3,
+                        securityPolicyEpoch=7, sessionId="test", startLine=1, endLine=1,
                         workspaceId="test", secretRedactionStatus="clean", redactionClassesJson="[]",
                         excerpt="use version 1", searchEligibility="admitted", packEligibility="admitted")
         quarantined = dict(original, searchEligibility="quarantined", packEligibility="quarantined")
@@ -2702,24 +2724,41 @@ def self_test(ee=None, keep=False):
                 "unexpected_revisions"] == 1)
         citation = dict(scheme="cass-session", uri="cass-session://test#L1-1", locator="L1-1")
         packed = dict(evidenceSpanId="ev_a", sessionId="test", startLine=1, endLine=1,
-                      provenance=[citation])
+                      entityKind="evidence_span", entityRevision=revision, provenance=[citation])
+        cited = dict(entityKind="evidence_span", entityId="ev_a", evidenceId="ev_a",
+                     entityRevision=revision, provenanceUri=citation["uri"])
+        searched = dict(docId="ev_a", metadata=dict(
+            session_id="test", start_line="1", end_line="1", content_hash=digest,
+            security_policy_epoch="7", canonical_provenance_revision="3"))
         for surface, hit in [
             ("pack", packed),
-            ("search", dict(docId="ev_a", metadata=dict(
-                session_id="test", start_line="1", end_line="1", content_hash="h1",
-                security_policy_epoch="1", canonical_provenance_revision="1"))),
+            ("citation", cited),
+            ("search", searched),
         ]:
             arm(f"{surface} checks admitted source", check_recovered_evidence(
                 {"ev_a": original}, surface, [hit]) == 1)
             for label, bad in [("revoked", denied), ("quarantined", quarantined),
                                ("other subject", dict(original, sessionId="other")),
-                               ("stale epoch", dict(original, securityPolicyEpoch=0))]:
+                               ("stale epoch", dict(original, securityPolicyEpoch=0)),
+                               ("other epoch", dict(original, securityPolicyEpoch=8)),
+                               ("other revision", dict(original, canonicalProvenanceRevision=4)),
+                               ("boolean epoch", dict(original, securityPolicyEpoch=True)),
+                               ("overflow", dict(original, canonicalProvenanceRevision=2**32))]:
                 try:
                     check_recovered_evidence({"ev_a": bad}, surface, [hit])
                 except Harness:
                     arm(f"{surface} rejects {label} evidence", True)
                 else:
                     arm(f"{surface} rejects {label} evidence", False)
+            wrong = "blake3:" + "a" * 64
+            altered = (dict(hit, metadata=dict(hit["metadata"], entity_revision=wrong))
+                       if surface == "search" else dict(hit, entityRevision=wrong))
+            try:
+                check_recovered_evidence({"ev_a": original}, surface, [altered])
+            except Harness:
+                arm(f"{surface} rejects a well-formed foreign revision", True)
+            else:
+                arm(f"{surface} rejects a well-formed foreign revision", False)
         for label, citations in [("empty", []), ("malformed", ["citation"]),
                                  ("wrong lines", [dict(citation, locator="L2-3")]),
                                  ("wrong session", [dict(citation, uri="cass-session://other#L1-1")])]:
@@ -2735,8 +2774,7 @@ def self_test(ee=None, keep=False):
                     "skippedTotal": 0}
 
         fields = dict(section="evidence", why="query match", scores={"relevance": 1, "utility": 1})
-        item = dict(packed, **fields, content="use version 1", entityKind="evidence_span",
-                    entityRevision="blake3:" + "a" * 64, rank=1)
+        item = dict(packed, **fields, content="use version 1", rank=1)
         pack = selection([item])
         selected = recovery_selection(pack)
         arm("additional unversioned evidence never counts as a version change",
