@@ -201,6 +201,11 @@ if peer_case:
         out.update(imported=int(peer_id != source_id), placeholder=state == "metadata_only" and bound == commitment)
 
     with step("recover_staging", exit=0, hydrated=True) as out:
+        # Keep the receiver nonempty even when its only peer is withheld.
+        # An empty corpus can take a different path from live lexical recall.
+        control = receive("remember", "Heliotrope calibration is local to this workspace.",
+                          "--level", "semantic", "--kind", "note")["memoryId"]
+        require(control != peer_id, "local control aliases the peer")
         cache = peer / ".ee" / "mesh-body-cache"
         cache.mkdir(mode=0o700, exist_ok=True)
         require(cache.resolve().is_relative_to(peer) and re.fullmatch(r"body_[a-zA-Z0-9_]+", original),
@@ -220,8 +225,14 @@ if peer_case:
             args = ("mesh cache integrity", "--no-global", "--relevance-floor", "0", *index)
             if index == missing:
                 require(not Path(index[1]).exists(), "fallback index already exists")
-            hits = receive("search", *args, result=out)["results"]
-            items = receive("pack", *args, "--max-tokens", "4000")["pack"]["items"]
+            search = invoke("search", *args, home=peer, environment=peer_env, result=out)
+            pack = invoke("pack", *args, "--read-only", "--max-tokens", "4000", home=peer, environment=peer_env)
+            for name, doc in (("search", search), ("pack", pack)):
+                codes = {item["code"] for item in doc.get("degraded", [])}
+                fallback = bool({"search_live_snapshot_lexical", "context_lexical_fallback"} & codes)
+                require(fallback == (index == missing), "unexpected retrieval path for " + name)
+            hits = search["data"]["results"]
+            items = pack["data"]["pack"]["items"]
             if index == missing:
                 require(not Path(index[1]).exists(), "unexpected fallback publication")
             out.update(search=any(r["docId"] == peer_id for r in hits),
@@ -254,8 +265,6 @@ if peer_case:
                        stable=observed == repaired and (cache / original).read_bytes() == body)
     rebuilt = ("--index-dir", str(peer / "rebuilt"))
     with step("rebuild", exit=0, published=True, controlSearch=True, controlPack=True) as out:
-        control = receive("remember", "Heliotrope calibration is local to this workspace.",
-                          "--level", "semantic", "--kind", "note")["memoryId"]
         receive("index", "rebuild", *rebuilt, result=out)
         hits = receive("search", "heliotrope calibration", *rebuilt)["results"]
         items = receive("pack", "heliotrope calibration", *rebuilt)["pack"]["items"]
