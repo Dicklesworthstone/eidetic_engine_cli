@@ -40,7 +40,6 @@
 # ---------------------------------------------------------------------------
 e2e_mesh_admission.sh | cargo test --workspace --lib --jobs 1 mesh:: | none
 e2e_mesh_anti_entropy_protocol.sh | cargo test --workspace --bins --tests --examples | none
-e2e_mesh_peer_enrollment.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_privacy_redaction_authorization.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_replay_convergence.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_selective_sync.sh | cargo test --workspace --bins --tests --examples | none

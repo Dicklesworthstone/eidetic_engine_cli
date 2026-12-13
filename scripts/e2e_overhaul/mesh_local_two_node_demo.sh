@@ -8,14 +8,14 @@ set -euo pipefail
 # stream goes to stdout or a fresh EE_TEST_LOG_PATH. Require exit zero and
 # the complete seven records ending in "complete". No arguments runs the
 # offline golden fixture.
-if [[ "${1:-}" == --live-join && $# == 1 ]]; then
-    : "${EE_BINARY:?--live-join needs an explicit ee executable}"
+if [[ ( "${1:-}" == --live-join || "${1:-}" == --live-invites ) && $# == 1 ]]; then
+    : "${EE_BINARY:?live runs need an explicit ee executable}"
     if [[ -n "${EE_TEST_LOG_PATH:-}" ]]; then
         # Never combine an interrupted proof with a later successful run.
         set -C
         exec > "$EE_TEST_LOG_PATH"
     fi
-    exec python3 -BI - "$EE_BINARY" <<'LIVE_JOIN'
+    exec python3 -BI - "$EE_BINARY" "$1" <<'LIVE_JOIN'
 import contextlib
 import datetime
 import hashlib
@@ -34,14 +34,19 @@ import threading
 import time
 
 binary = Path(sys.argv[1]).resolve()
-deadline = time.monotonic() + 360
+extended = sys.argv[2] == "--live-invites"
+deadline = time.monotonic() + (840 if extended else 360)
 root = Path(tempfile.mkdtemp(prefix="ee-live-join-", dir=os.getenv("EE_E2E_TMPDIR"))).resolve()
 owner, member = root / "owner", root / "member"
 owner.mkdir()
 member.mkdir()
 private = []
+persisted_nonces = set()
 info = {}
 steps = []
+runtime = root / "run"
+runtime.mkdir(mode=0o700)
+hello_port = None
 
 
 def require(ok, reason):
@@ -56,7 +61,9 @@ def step(label, expected):
     reason = None
     try:
         yield actual
-        require(actual == expected, "unexpected result")
+        # Python equates False and 0. Require the wire types as well.
+        require(json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                "unexpected result")
     except Exception as error:
         # Never print exception text, arguments, untrusted output or SQL rows.
         reason = str(error) if isinstance(error, AssertionError) else type(error).__name__
@@ -64,7 +71,8 @@ def step(label, expected):
     finally:
         fields = dict(info, label=label, expected=expected, actual=actual,
                       ok=reason is None, failureReason=reason, step=len(steps) + 1)
-        print(json.dumps(dict(schema="ee.test_event.v1", test_id="mesh.join.resume",
+        print(json.dumps(dict(schema="ee.test_event.v1",
+                              test_id="mesh.invite.live" if extended else "mesh.join.resume",
                               ts=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds"),
                               kind="assert_fail" if reason else "assert_ok", fields=fields,
                               elapsed_ms=round((time.monotonic() - started) * 1000, 3))), flush=True)
@@ -80,7 +88,10 @@ def timeout(limit):
 def command(home, *args, human=False):
     # Do not inherit a configured store, daemon, agent identity or workspace.
     env = dict(PATH=os.environ["PATH"], HOME=str(home), EE_EMBED_DOWNLOAD="off",
-               EE_WORKSPACE_REGISTRY=str(home / "registry.json"), EE_NO_COLOR="1")
+               EE_WORKSPACE_REGISTRY=str(home / "registry.json"), EE_NO_COLOR="1",
+               XDG_RUNTIME_DIR=str(runtime))
+    if hello_port is not None:
+        env["EE_MESH_HELLO_PORT"] = str(hello_port)
     for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
         env[f"XDG_{kind}_HOME"] = str(home / kind.lower())
     return dict(args=[str(binary), "--workspace", str(home), *args, *([] if human else ["--json"])],
@@ -88,7 +99,8 @@ def command(home, *args, human=False):
 
 
 def scrub(out, err):
-    require(all(value not in out and value not in err for value in private), "sensitive output")
+    require(all(value not in out and value not in err for value in (*private, *persisted_nonces)),
+            "sensitive output")
 
 
 def invoke(home, *args, human=False, stdin=b"", result=None):
@@ -117,16 +129,160 @@ def rows(home, sql):
 
 
 def preview_state():
-    return [rows(home, "SELECT * FROM " + table + " ORDER BY 1")
-            for home in (owner, member)
-            for table in ("team_pending_invites", "team_invite_auth_floor", "team_join_attempts",
-                          "team_members", "mesh_origin_events", "mesh_peers")]
+    # Compare the actual rows, including audit, grants and leases if present.
+    # These snapshots never leave this process.
+    state = []
+    for home in (owner, member):
+        db, = home.rglob("ee.db")
+        with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
+            conn.execute("BEGIN")
+            tables = {t for t, in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            require({"team_pending_invites", "team_invite_auth_floor", "team_join_attempts",
+                     "team_members", "mesh_origin_events", "mesh_peers", "audit_log"} <= tables,
+                    "missing preview evidence")
+            for name in sorted(tables):
+                if name.startswith(("mesh_", "team_")) or re.search("audit|lease|grant", name):
+                    require(re.fullmatch(r"[a-zA-Z0-9_]+", name), "unknown table")
+                    state.append((name, conn.execute(f'SELECT * FROM "{name}" ORDER BY 1').fetchall()))
+    return state
 
 
 def stop_process(proc):
     if proc.poll() is None:
         proc.kill()
         proc.wait(timeout=5)
+
+
+def read_line(stream, limit=16384):
+    end = time.monotonic() + timeout(60)
+    line = bytearray()
+    while len(line) < limit:
+        left = end - time.monotonic()
+        require(left > 0 and select.select([stream], [], [], left)[0], "missing flushed line")
+        chunk = os.read(stream.fileno(), 1)
+        require(chunk, "incomplete line")
+        line.extend(chunk)
+        if chunk == b"\n":
+            return bytes(line)
+    raise AssertionError("oversized output")
+
+
+def check_preview(data):
+    require(set(data) <= {"schema", "command", "dryRun", "checksumValid", "localChecksPassed",
+                          "expiresAt", "route", "serverContacted", "redeemed", "warning"}
+            and data["schema"] == "ee.team.join.v1" and data["command"] == "team join"
+            and data["dryRun"] is True and data["checksumValid"] is True
+            and data["localChecksPassed"] is True and data["route"] == "loopback"
+            and data["serverContacted"] is False and data["redeemed"] is False
+            and data["expiresAt"] == expires and "unverified" in data["warning"],
+            "incorrect preview or protected fields")
+
+
+def terminal_case(mode, result):
+    import pty
+    import termios
+    with contextlib.ExitStack() as cleanup:
+        controller, terminal = pty.openpty()
+        cleanup.callback(os.close, controller)
+        cleanup.callback(os.close, terminal)
+        if mode == "prior_noecho":
+            original = termios.tcgetattr(terminal)
+            original[3] &= ~termios.ECHO
+            termios.tcsetattr(terminal, termios.TCSANOW, original)
+        before = termios.tcgetattr(terminal)
+        proc = subprocess.Popen(**command(member, "team", "join", "--dry-run"), stdin=terminal)
+        cleanup.callback(stop_process, proc)
+        prompt = read_line(proc.stderr)
+        require(b"hidden" in prompt and not termios.tcgetattr(terminal)[3] & termios.ECHO,
+                "prompt did not disable echo")
+        if mode == "interrupt":
+            os.write(controller, sentinel)
+            proc.send_signal(signal.SIGINT)
+        else:
+            line = (sentinel if mode == "malformed" else token) + b"\n"
+            require(os.write(controller, line) == len(line), "short terminal write")
+        out, err = proc.communicate(timeout=timeout(45))
+        scrub(out, prompt + err)
+        if select.select([controller], [], [], 0)[0]:
+            scrub(os.read(controller, 8192), b"")
+            raise AssertionError("unexpected terminal echo")
+        if proc.returncode == 0:
+            check_preview(json.loads(out)["data"])
+        else:
+            require(json.loads(out)["schema"] == "ee.error.v2", "missing terminal refusal")
+        result.update(exit=proc.returncode, restored=termios.tcgetattr(terminal) == before)
+
+
+def refused(home, *args, stdin=b"", environment=None):
+    params = command(home, *args)
+    if environment:
+        params["env"].update(environment)
+    proc = subprocess.run(**params, input=stdin, timeout=timeout(45))
+    scrub(proc.stdout, proc.stderr)
+    doc = json.loads(proc.stdout)
+    require(doc["schema"] == "ee.error.v2" and proc.returncode != 0, "expected a refusal")
+    return proc.returncode
+
+
+def verify_files():
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            with path.open("rb") as stream:
+                tail = b""
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    # Join attempts persist both nonces so that an interrupted
+                    # exchange can resume. Codes and secrets must never persist.
+                    content = tail + block
+                    require(all(value not in content for value in private), "stored invite material")
+                    tail = block[-4096:]
+
+
+def start_owner(*args):
+    proc = subprocess.Popen(**command(owner, *args), stdin=subprocess.DEVNULL)
+    stack.callback(stop_process, proc)
+    return proc
+
+
+def finish(proc):
+    out, err = proc.communicate(timeout=timeout(30))
+    scrub(out, err)
+    require(proc.returncode == 0 and not out, "unexpected issuer output or exit")
+
+
+def issue(route, waiting, *options):
+    proc = start_owner("team", "invite", "--endpoint", address, *options)
+    line = read_line(proc.stdout)
+    doc = json.loads(line)
+    data = doc["data"]
+    code = data["inviteCode"].encode()
+    payload, checksum = code.removeprefix(b"eeteam1-").rsplit(b".", 1)
+    raw = bytes.fromhex(payload.decode())
+    require(hashlib.sha256(raw).hexdigest().encode() == checksum, "bad code checksum")
+    parsed = json.loads(raw)
+    private.extend([code, parsed["secret"].encode()])
+    info["inputSha256"] = hashlib.sha256(code + b"\n").hexdigest()
+    scrub(line.replace(code, b"", 1), b"")
+    require(doc["success"] is True and data["route"] == route and data["waiting"] is waiting
+            and line.count(code) == 1 and parsed["inviteId"] == data["inviteId"]
+            and "holder" in data["unboundWarning"], "incorrect route or disclosure")
+    if waiting:
+        require(proc.poll() is None, "issuer returned without waiting")
+    else:
+        finish(proc)
+    return proc, code, data["inviteId"]
+
+
+def status(invite_id):
+    return dict(rows(owner, "SELECT invite_id, status FROM team_pending_invites"))[invite_id]
+
+
+def redeem(home, code):
+    home.mkdir()
+    invoke(home, "init")
+    data = invoke(home, "team", "join", "--invite-stdin", stdin=code + b"\n")
+    require(data["joined"] is True and data["firstSync"]["complete"] is True,
+            "broker did not serve first sync")
+    return len(rows(home, "SELECT invite_id FROM team_join_attempts WHERE phase='first_sync_complete'"))
 
 
 def connect_responder(address):
@@ -161,7 +317,7 @@ def snapshot(result, phase):
         require(not remote and not attempts[0][3], "early redemption")
     else:
         require(members == remote == [(attempts[0][1],)] and attempts[0][3], "member mismatch")
-        private.extend(value.encode() for value in attempts[0][2:] if value)
+        persisted_nonces.update(value.encode() for value in attempts[0][2:] if value)
     if phase == "first_sync_complete":
         genesis = invite["genesisEventHash"]
         require(ledger == [(1, genesis)] and cursors == [(0, genesis, "current")]
@@ -212,12 +368,20 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
         info["executableSha256"] = digest.hexdigest()
+        if extended:
+            require(os.getenv("EE_EXPECTED_SHA256") == digest.hexdigest(), "missing or wrong digest")
+            with socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                hello_port = listener.getsockname()[1]
+            address = f"127.0.0.1:{hello_port}"
         require(os.getenv("EE_EXPECTED_SHA256", digest.hexdigest()) == digest.hexdigest(), "wrong binary")
         version = invoke(owner, "version")
         commit = version["source"]["gitCommit"]
         require(re.fullmatch(r"[0-9a-f]{40}", commit) and version["source"]["gitDirty"] is False,
                 "unverified build")
         info["commit"] = commit
+        if extended:
+            require(os.getenv("EE_EXPECTED_COMMIT") == commit, "wrong candidate revision")
         info["features"] = sorted(f["name"] for f in version["features"] if f["enabled"])
         for home in (owner, member):
             invoke(home, "init")
@@ -232,8 +396,7 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
                                             f"127.0.0.1:{endpoint[1]}", "--for", "Verifier"),
                                   stdin=subprocess.DEVNULL)
         stack.callback(stop_process, issuer)
-        require(select.select([issuer.stdout], [], [], timeout(60))[0], "invite not flushed")
-        line = issuer.stdout.readline(16384)
+        line = read_line(issuer.stdout)
         ready = json.loads(line)
         require(ready["schema"] == "ee.response.v2" and ready["success"] is True, "no ready response")
         minted = ready["data"]
@@ -247,12 +410,14 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
         require(hashlib.sha256(raw).hexdigest() == checksum, "invalid invite checksum")
         invite = json.loads(raw)
         private.extend([original.encode(), invite["secret"].encode()])
+        scrub(line.replace(original.encode(), b"", 1), b"")
         issuer.send_signal(signal.SIGINT)
         tail, err = issuer.communicate(timeout=timeout(10))
         scrub(tail, err)
         require(issuer.returncode == -signal.SIGINT and not tail, "waiter not interrupted")
-        created, expires, status = rows(owner, "SELECT created_at, expires_at, status FROM team_pending_invites")[0]
-        require(status == "pending" and expires == invite["expiresAt"] and
+        created, expires, initial_status = rows(
+            owner, "SELECT created_at, expires_at, status FROM team_pending_invites")[0]
+        require(initial_status == "pending" and expires == invite["expiresAt"] and
                 datetime.datetime.fromisoformat(expires) - datetime.datetime.fromisoformat(created)
                 == datetime.timedelta(hours=72), "incorrect default lifetime")
         invite["endpoint"] = f"127.0.0.1:{gate.getsockname()[1]}"
@@ -262,15 +427,41 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
         info["inputSha256"] = hashlib.sha256(token + b"\n").hexdigest()
         untouched = preview_state()
         preview = invoke(member, "team", "join", "--dry-run", "--invite-stdin", stdin=token + b"\n", result=result)
-        require(preview["dryRun"] and preview["checksumValid"] and preview["localChecksPassed"]
-                and preview["serverContacted"] is False and preview["redeemed"] is False
-                and "unverified" in preview["warning"], "preview overclaimed")
+        check_preview(preview)
         require(not select.select([gate], [], [], 0)[0] and preview_state() == untouched,
                 "preview contacted the server or changed team state")
         result["stores"] = 2
-        faults = []
-        worker = threading.Thread(target=relay, args=(gate, endpoint, faults), daemon=True)
-        worker.start()
+
+    if extended:
+        sentinel = b"eeteam1-opaque-test-input"
+        private.append(sentinel)
+        for mode in ("normal", "prior_noecho", "malformed", "interrupt"):
+            with step("pty_" + mode, dict(exit=int(mode in ("interrupt", "malformed")),
+                                          restored=True)) as result:
+                terminal_case(mode, result)
+        with step("private_input", dict(exit=1, refusals=11, unchanged=True, contacted=False)) as result:
+            pipe = ("team", "join", "--dry-run", "--invite-stdin")
+            exits = [refused(member, *pipe, stdin=bad) for bad in
+                     (b"\n", b"\xff\n", token + b"0\n", b"x" * 4097)]
+            exits.append(refused(member, "team", "join", "--dry-run", stdin=token + b"\n"))
+            for flag in (("--invite", sentinel.decode()), ("--invite=" + sentinel.decode(),)):
+                exits.append(refused(member, "team", "join", *flag, environment={"EE_LOG_JSON": "1"}))
+            for key in ("EE_TEAM_INVITE", "EE_TEAM_INVITE_CODE", "EE_INVITE_CODE"):
+                exits.append(refused(member, *pipe, stdin=token + b"\n", environment={key: sentinel.decode()}))
+            blocked = subprocess.Popen(**command(member, *pipe), stdin=subprocess.PIPE)
+            stack.callback(stop_process, blocked)
+            blocked.stdin.write(b"x" * 4097)
+            blocked.stdin.flush()
+            exits.append(blocked.wait(timeout=timeout(25)))
+            scrub(*blocked.communicate(timeout=timeout(5)))
+            require(set(exits) == {1}, "incorrect refusal exit")
+            result.update(exit=exits[-1], refusals=len(exits), unchanged=preview_state() == untouched,
+                          contacted=bool(select.select([gate], [], [], 0)[0]))
+            verify_files()
+
+    faults = []
+    worker = threading.Thread(target=relay, args=(gate, endpoint, faults), daemon=True)
+    worker.start()
 
     with step("before_grant", expected("hello", 3, error="storage")) as result:
         error = join(result)
@@ -328,13 +519,81 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
         result["importedEvents"] = data["firstSync"]["importedEvents"]
         require(snapshot(result, "first_sync_complete") == completed, "mutated completed join")
 
-with step("complete", dict(arms=5, exit=0)) as result:
-    require(steps == ["prepare", "before_grant", "granted_json", "granted_human", "resume", "offline_replay"],
-            "missing step")
+    if extended:
+        with step("route_denied", dict(exit=3, busy=3, unchanged=True)) as result:
+            before = preview_state()
+            result["exit"] = refused(owner, "team", "invite", "--no-wait", "--endpoint", address)
+            with socket.socket() as busy:
+                busy.bind(("127.0.0.1", 0))
+                busy.listen()
+                result["busy"] = refused(owner, "team", "invite", "--endpoint",
+                                         "127.0.0.1:" + str(busy.getsockname()[1]))
+                require(not select.select([busy], [], [], 0)[0], "contacted another listener")
+            result["unchanged"] = preview_state() == before
+
+        with step("expiry", dict(exit=3, seconds=2.0, resumeExit=3, recorded=True)) as result:
+            short, _, short_id = issue("foreground", True, "--ttl", "2s")
+            out, err = short.communicate(timeout=timeout(20))
+            scrub(out, err)
+            require(not out and json.loads(err)["schema"] == "ee.error.v2", "incorrect timeout response")
+            times = {row[0]: row[1:] for row in rows(owner,
+                     "SELECT invite_id, created_at, expires_at FROM team_pending_invites")}
+            start, end = map(datetime.datetime.fromisoformat, times[short_id])
+            floor, = rows(owner, "SELECT floor_at FROM team_invite_auth_floor")
+            result.update(exit=short.returncode, seconds=(end - start).total_seconds(),
+                          recorded=datetime.datetime.fromisoformat(floor[0]) == end,
+                          resumeExit=refused(owner, "team", "invite", "--resume", short_id))
+
+        with step("broker_ready", dict(exit=0, pending=True, routes=1)) as result:
+            broker = start_owner("mesh", "hello-responder", "run")
+            ready_line = read_line(broker.stdout)
+            scrub(ready_line, b"")
+            ready = json.loads(ready_line)["data"]
+            require(address in ready["boundAddresses"] and ready["running"] is True
+                    and (runtime / "ee/mesh-responder.sock").is_socket(), "broker did not bind")
+            first, first_code, first_id = issue("broker", False, "--no-wait", "--ttl", "30m")
+            times = {row[0]: row[1:] for row in rows(owner,
+                     "SELECT invite_id, created_at, expires_at FROM team_pending_invites")}
+            start, end = map(datetime.datetime.fromisoformat, times[first_id])
+            require(end - start == datetime.timedelta(minutes=30), "explicit TTL not honored")
+            result.update(exit=first.returncode, pending=status(first_id) == "pending",
+                          routes=ready["registeredRoutes"])
+
+        with step("broker_correlation", dict(exit=0, joins=2, redeemed=2, stillWaiting=True)) as result:
+            second, second_code, second_id = issue("broker", True, "--wait")
+            require(first_id != second_id, "duplicate invitation")
+            info["inputSha256"] = hashlib.sha256(first_code + b"\n" + second_code + b"\n").hexdigest()
+            joins = redeem(root / "first", first_code)
+            result["stillWaiting"] = (second.poll() is None and status(second_id) == "pending"
+                                      and status(first_id) == "redeemed")
+            joins += redeem(root / "second", second_code)
+            finish(second)
+            result.update(exit=second.returncode, joins=joins,
+                          redeemed=sum(status(i) == "redeemed" for i in (first_id, second_id)))
+
+        with step("broker_lost", dict(exit=3, pending=True, denied=3)) as result:
+            waiter, _, pending_id = issue("broker", True, "--wait")
+            broker.terminate()
+            scrub(*broker.communicate(timeout=timeout(15)))
+            out, err = waiter.communicate(timeout=timeout(15))
+            scrub(out, err)
+            require(not out and json.loads(err)["schema"] == "ee.error.v2", "no route-loss error")
+            result.update(exit=waiter.returncode, pending=status(pending_id) == "pending",
+                          denied=refused(owner, "team", "invite", "--no-wait", "--endpoint", address))
+            verify_files()
+
+order = ["prepare"]
+if extended:
+    order.extend(["pty_normal", "pty_prior_noecho", "pty_malformed", "pty_interrupt", "private_input"])
+order.extend(["before_grant", "granted_json", "granted_human", "resume", "offline_replay"])
+if extended:
+    order.extend(["route_denied", "expiry", "broker_ready", "broker_correlation", "broker_lost"])
+with step("complete", dict(arms=15 if extended else 5, exit=0)) as result:
+    require(steps == order, "missing or repeated step")
     result.update(arms=len(steps) - 1, exit=0)
 LIVE_JOIN
 elif (( $# != 0 )); then
-    echo 'usage: mesh_local_two_node_demo.sh [--live-join]' >&2
+    echo 'usage: mesh_local_two_node_demo.sh [--live-join|--live-invites]' >&2
     exit 2
 fi
 
