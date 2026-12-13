@@ -6109,6 +6109,8 @@ max_bytes = 1048576
     #[cfg(unix)]
     #[test]
     fn persist_sync_round_events_accepts_signed_inbound_from_a_bound_member() {
+        use super::{SyncRoundResponse, persist_sync_round};
+
         let producer_dir = tempfile::tempdir().expect("producer workspace");
         let producer_db = producer_dir.path().join("ee.db");
         let producer = DbConnection::open_file(&producer_db).expect("open producer");
