@@ -10387,9 +10387,8 @@ pub(crate) async fn run_context_search_with_prepared_generation(
         Some(&mut preloaded_memories),
         fast_embedder_override,
         prepared_generation,
-        // Recording the audit must not switch a saved pack to interactive
-        // search pagination. Read-only, deferred and saved packs all consume
-        // the ranked prefix and apply their own selection policy.
+        // Read-only, deferred and saved packs must consume the same ranked
+        // candidates. Opening the audit writer only controls recording.
         SearchSelection::Candidates(pool_probe),
     )
     .await?;
@@ -11556,8 +11555,8 @@ fn ensure_rerank_model_dir_ready(model_dir: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// One-based position after visibility and quality scoring, before the
-/// pack's candidate limit. This says nothing about final pack admission.
+/// One-based position after visibility, scoring and corroboration, before
+/// the pack's candidate limit. This says nothing about final pack admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub struct CandidatePoolCutoff {
     pub rank: usize,
@@ -11584,22 +11583,18 @@ impl SearchSelection<'_> {
     }
 
     fn select(self, hits: &mut Vec<SearchHit>, limit: u32, query: &str) {
-        match self {
-            Self::Page => select_search_page(hits, limit, query),
-            Self::Candidates(probe) => {
-                if let Some(probe) = probe {
-                    probe.cutoff = hits
-                        .iter()
-                        .position(|hit| hit.doc_id == probe.target)
-                        .filter(|&index| index >= limit as usize)
-                        .map(|index| CandidatePoolCutoff {
-                            rank: index + 1,
-                            limit,
-                        });
-                }
-                truncate_hits_to_limit(hits, limit);
-            }
+        prioritize_corroborated_evidence(hits, limit as usize, query);
+        if let Self::Candidates(Some(probe)) = self {
+            probe.cutoff = hits
+                .iter()
+                .position(|hit| hit.doc_id == probe.target)
+                .filter(|&index| index >= limit as usize)
+                .map(|index| CandidatePoolCutoff {
+                    rank: index + 1,
+                    limit,
+                });
         }
+        truncate_hits_to_limit(hits, limit);
     }
 }
 
@@ -11613,23 +11608,26 @@ fn truncate_hits_to_limit(hits: &mut Vec<SearchHit>, limit: u32) {
 const REPEATED_PROMPT_REPLY: &str = "repeated_prompt_reply";
 const EARLIER_SESSION_EVIDENCE: &str = "earlier_session_evidence";
 
-/// A page full of copies of the same question can hide the answer even
-/// when the engine retrieved it. Only use the already admitted, quality-
-/// ordered pool. The packer has its own selection policy and needs its
-/// whole candidate prefix.
 fn select_search_page(hits: &mut Vec<SearchHit>, limit: u32, query: &str) {
-    let size = limit as usize;
+    SearchSelection::Page.select(hits, limit, query);
+}
+
+/// A result limit filled by copies can hide an answer or its diagnosis
+/// from both search and pack. Only use the already admitted, scored pool.
+fn prioritize_corroborated_evidence(hits: &mut [SearchHit], size: usize, query: &str) {
     if size >= 2
         && hits.len() > size
         && let Some((slot, index, reason)) = corroborated_evidence(hits, size, query)
     {
-        hits.swap(slot, index);
+        // Move only the duplicate out of the prefix. Keep it first in the
+        // tail, preserving the relative order of every other unselected hit
+        // so why-not can report its actual position before truncation.
         hits[slot..size].rotate_left(1);
+        hits[size - 1..=index].rotate_right(1);
         if let Some(metadata) = hits[size - 1].metadata.as_mut() {
             metadata["selectionReason"] = serde_json::Value::from(reason);
         }
     }
-    truncate_hits_to_limit(hits, limit);
 }
 
 fn corroborated_evidence(
@@ -32635,15 +32633,17 @@ mod tests {
     }
 
     #[test]
-    fn pack_candidate_cutoff_observes_the_prefix_before_interactive_replacement() {
+    fn pack_candidate_cutoff_preserves_corroborated_answers_and_tail_order() {
         let mut page = repeated_question_candidates();
         SearchSelection::Page.select(&mut page, 3, "settings loader");
         assert_eq!(page.last().map(|hit| hit.doc_id.as_str()), Some("ev_6"));
 
         for (target, rank) in [
-            ("ev_3", None),
-            ("ev_4", Some(4)),
-            ("ev_6", Some(6)),
+            ("ev_2", None),
+            ("ev_3", Some(4)),
+            ("ev_4", Some(5)),
+            ("ev_5", Some(6)),
+            ("ev_6", None),
             ("ev_missing", None),
         ] {
             let mut probe = CandidatePoolProbe {
@@ -32651,21 +32651,33 @@ mod tests {
                 cutoff: None,
             };
             let mut pool = repeated_question_candidates();
-            let mut baseline = pool.clone();
+            let mut baseline = repeated_question_candidates();
             SearchSelection::Candidates(None).select(&mut baseline, 3, "settings loader");
             SearchSelection::Candidates(Some(&mut probe)).select(&mut pool, 3, "settings loader");
-            let ids = |hits: &[SearchHit]| {
-                hits.iter()
-                    .map(|hit| hit.doc_id.clone())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(ids(&pool), ["ev_1", "ev_2", "ev_3"]);
-            assert_eq!(ids(&baseline), ids(&pool));
+            for results in [&page, &baseline, &pool] {
+                let ids: Vec<_> = results.iter().map(|hit| hit.doc_id.as_str()).collect();
+                assert_eq!(ids, ["ev_1", "ev_2", "ev_6"]);
+            }
             assert_eq!(
                 probe.cutoff,
                 rank.map(|rank| CandidatePoolCutoff { rank, limit: 3 })
             );
         }
+
+        // Only one matching session remains. The last duplicate stays
+        // inside the limit and the lone reply keeps its original rank.
+        let mut pool = repeated_question_candidates();
+        pool.truncate(5);
+        let mut probe = CandidatePoolProbe {
+            target: "ev_5".to_owned(),
+            cutoff: None,
+        };
+        SearchSelection::Candidates(Some(&mut probe)).select(&mut pool, 3, "settings loader");
+        assert_eq!(pool.last().map(|hit| hit.doc_id.as_str()), Some("ev_3"));
+        assert_eq!(
+            probe.cutoff,
+            Some(CandidatePoolCutoff { rank: 5, limit: 3 })
+        );
     }
 
     #[test]

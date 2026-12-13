@@ -19,7 +19,7 @@
     "representedBy": { "$ref": "#/$defs/entity" },
     "representativeSelected": { "type": "boolean" },
     "candidatePoolCutoff": {
-      "description": "One-based rank after visibility and scoring, greater than the effective retrieval limit.",
+      "description": "One-based rank after visibility, scoring and corroboration, greater than the effective retrieval limit.",
       "type": "object", "additionalProperties": false,
       "required": ["rank", "limit"],
       "properties": {

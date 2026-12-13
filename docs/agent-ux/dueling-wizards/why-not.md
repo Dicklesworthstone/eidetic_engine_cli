@@ -60,6 +60,12 @@ inference. Inspect `degraded` for index problems before changing the task.
 
 ## Worked example
 
+The cutoff uses the pack's own ordering after visibility checks, scoring
+and corroboration across sessions. A repeated question can give up its slot
+to a corroborated reply. The decision is the same whether you save the pack
+or pass `--read-only`. A separate search with a different limit can return
+a different order.
+
 ```bash
 TASK="prepare release"
 instant=$(date -u +%Y-%m-%dT%H:%M:%SZ)

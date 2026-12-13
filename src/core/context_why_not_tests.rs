@@ -630,6 +630,8 @@ fn why_not_observes_rank_outside_pool_without_changing_the_pack() -> TestResult 
     let report = explain_why_not_entity_default(&options, target)?;
     assert!(!report.selected);
     assert_eq!(report.primary_reason, "omitted_by_candidate_pool");
+    assert!(report.message.contains("ranked 2"));
+    assert!(report.message.contains("limit was 1."));
     assert_eq!(report.retrieval_stage_reached, "retrieval");
     assert_eq!(report.reason_source, "authoritative");
     assert_eq!(

@@ -1065,6 +1065,9 @@ fn entity_report(
                     .any(|item| item.evidence_id == entity.id),
                 _ => false,
             });
+    let candidate_pool_cutoff = observation
+        .pool_cutoff
+        .filter(|_| !selected && matches!(observation.cause, Some(OmissionCause::CandidatePool)));
     TypedWhyNotSelectedReport {
         schema: WHY_NOT_SELECTED_SCHEMA_V2,
         entity: target.into(),
@@ -1083,7 +1086,13 @@ fn entity_report(
                 .map(|cause| vec![cause.code().to_owned()])
                 .unwrap_or_default()
         },
-        message: message.to_owned(),
+        message: match candidate_pool_cutoff {
+            Some(cutoff) => format!(
+                "The target ranked {} in retrieval. The candidate pool limit was {}.",
+                cutoff.rank, cutoff.limit
+            ),
+            None => message.to_owned(),
+        },
         represented_by: if selected {
             None
         } else {
@@ -1094,13 +1103,7 @@ fn entity_report(
         } else {
             representative_selected
         },
-        candidate_pool_cutoff: if !selected
-            && matches!(observation.cause, Some(OmissionCause::CandidatePool))
-        {
-            observation.pool_cutoff
-        } else {
-            None
-        },
+        candidate_pool_cutoff,
         token_budget_frontier: WhyNotEntityTokenFrontier {
             max_tokens: pack.budget.max_tokens(),
             used_tokens: pack.used_tokens,
