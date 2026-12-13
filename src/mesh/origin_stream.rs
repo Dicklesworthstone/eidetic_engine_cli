@@ -637,7 +637,8 @@ pub fn ingest_origin_event(
     Ok(disposition)
 }
 
-fn classify_inbound(
+/// Recheck a stored receipt without writing a new delivery disposition.
+pub(super) fn classify_inbound(
     connection: &DbConnection,
     verifier: &dyn OriginSignatureVerifier,
     own_origin_node_id: &str,

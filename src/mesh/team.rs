@@ -18,9 +18,9 @@ use crate::db::{
     CreateMemoryInput, CreateSearchIndexJobInput, DbConnection, InsertMeshImportLedgerEventInput,
     InsertTeamHistoryProjectionInput, InsertTeamMemberInput, InsertTeamMemberNodeInput,
     InsertTeamPendingInviteInput, InsertTeamProjectInput, InsertTeamRemovalAckInput,
-    SearchIndexJobType, StoredMeshOriginEvent, StoredTeamMember, StoredTeamMemberIdentity,
-    StoredTeamProject, UpsertMeshBodyCacheMetadataInput, UpsertMeshPeerInput,
-    UpsertTeamAdmissionPeerInput, UpsertTeamJoinAttemptInput,
+    SearchIndexJobType, StoredMeshImportLedgerEvent, StoredMeshOriginEvent, StoredTeamMember,
+    StoredTeamMemberIdentity, StoredTeamProject, UpsertMeshBodyCacheMetadataInput,
+    UpsertMeshPeerInput, UpsertTeamAdmissionPeerInput, UpsertTeamJoinAttemptInput,
 };
 use crate::mesh::bootstrap_envelope::{
     BOOTSTRAP_DECLINE_SCHEMA_V1, BootstrapCapability, BootstrapDeclineV1, SYNC_ROUND_SCHEMA_V1,
@@ -2960,6 +2960,7 @@ fn record_inbound_body_placeholder(
             body_ref_json: Some(
                 serde_json::json!({
                     "originEventId": inbound.event_id,
+                    "originSeq": inbound.seq,
                     "localMemoryId": local_memory_id,
                 })
                 .to_string(),
@@ -4358,7 +4359,9 @@ pub fn execute_team_steward_once(
         .applied_additions
         .saturating_add(projects.applied_additions)
         .saturating_add(memories.applied_additions);
-    report.applied_removals = reconciled.applied_removals;
+    report.applied_removals = reconciled
+        .applied_removals
+        .saturating_add(memories.applied_removals);
     reconcile_team_body_cache(
         connection,
         &workspace_id,
@@ -4924,7 +4927,9 @@ pub fn inspect_team_health(
     });
     let mut missing_inbound_memories = 0;
     for row in connection.list_mesh_import_ledger_events_for_workspace(workspace_id)? {
-        if row.import_decision == "allow"
+        if let Some((inbound, payload)) = admitted_memory_event(&row)
+            && inbound.team_id == team.team_id
+            && payload.operation == MemoryEventOperation::Create
             && let Some(memory_id) = inbound_team_memory_id(&row.event_hash)
             && connection.get_memory(&memory_id)?.is_none()
         {
@@ -4939,7 +4944,7 @@ pub fn inspect_team_health(
             "warning".to_owned()
         },
         message: format!(
-            "{missing_inbound_memories} allowed import-ledger event(s) missing a local memory stub"
+            "{missing_inbound_memories} admitted memory creation(s) missing a local memory stub"
         ),
         repair: (missing_inbound_memories > 0)
             .then(|| "ee team steward once --workspace .".to_owned()),
@@ -6724,27 +6729,99 @@ pub(super) fn persist_admitted_memory(
     connection.with_transaction_error(|| {
         receipt.local_memory_id =
             project_inbound_team_memory(connection, &row.workspace_id, event)?;
-        if payload.operation == MemoryEventOperation::ShareWithdraw {
-            apply_peer_withdrawal(connection, row, event, &payload.logical_memory_id)?;
-        }
         let stored = connection.insert_mesh_import_ledger_event(&receipt)?;
-        if stored.import_decision != "allow" {
+        if !memory_receipt_matches(&stored, event)
+            || serde_json::from_str::<InboundOriginEvent>(&stored.event_json)
+                .ok()
+                .as_ref()
+                != Some(event)
+        {
             return Err(OriginStreamError::PayloadInvalid(
                 "memory import refused".to_owned(),
             ));
+        }
+        if payload.operation == MemoryEventOperation::ShareWithdraw {
+            apply_peer_withdrawal(connection, &stored, event, &payload.logical_memory_id)?;
         }
         Ok(())
     })
 }
 
+fn memory_receipt_matches(row: &StoredMeshImportLedgerEvent, event: &InboundOriginEvent) -> bool {
+    row.import_decision == "allow"
+        && event.payload_schema == crate::mesh::origin_stream::MEMORY_EVENT_PAYLOAD_SCHEMA_V1
+        && event.origin_node_id == row.origin_node_id
+        && event.seq.checked_add(1) == Some(row.seq)
+        && event.prev_event_hash == row.prev_event_hash
+        && event.event_hash == row.event_hash
+        && row.content_hash == row.event_hash
+}
+
+fn admitted_memory_event(
+    row: &StoredMeshImportLedgerEvent,
+) -> Option<(InboundOriginEvent, MemoryEventPayload)> {
+    let event = serde_json::from_str::<InboundOriginEvent>(&row.event_json).ok()?;
+    if !memory_receipt_matches(row, &event) {
+        return None;
+    }
+    let payload = serde_json::from_value::<MemoryEventPayload>(event.payload.clone()).ok()?;
+    Some((event, payload))
+}
+
+fn verified_peer_event(
+    connection: &DbConnection,
+    event: &InboundOriginEvent,
+) -> Result<bool, OriginStreamError> {
+    let own_origin = resolve_own_origin_node_id(connection)?.unwrap_or_default();
+    if !connection
+        .get_team_member_node(&event.origin_node_id, event.signing_key_generation)?
+        .is_some_and(|node| node.team_id == event.team_id)
+    {
+        return Ok(false);
+    }
+    Ok(crate::mesh::origin_stream::classify_inbound(
+        connection,
+        &TeamMemberKeyVerifier { connection },
+        &own_origin,
+        &BTreeSet::new(),
+        event,
+    )? == IngestDisposition::Applied)
+}
+
+/// Duplicate sync already checked the wire signature. A positive duplicate
+/// count must also mean that this receiver has applied the withdrawal.
+pub(super) fn repair_duplicate_withdrawal(
+    connection: &DbConnection,
+    row: &StoredMeshImportLedgerEvent,
+    event: &InboundOriginEvent,
+) -> Result<(), OriginStreamError> {
+    if event.payload_schema != crate::mesh::origin_stream::MEMORY_EVENT_PAYLOAD_SCHEMA_V1
+        || event
+            .payload
+            .get("operation")
+            .and_then(serde_json::Value::as_str)
+            != Some("shareWithdraw")
+    {
+        return Ok(());
+    }
+    let (stored, payload) = admitted_memory_event(row)
+        .filter(|(stored, _)| stored == event)
+        .ok_or_else(|| OriginStreamError::PayloadInvalid("unbound replay".to_owned()))?;
+    connection.with_transaction_error(|| {
+        apply_peer_withdrawal(connection, row, &stored, &payload.logical_memory_id)?;
+        Ok(())
+    })
+}
+
 /// A signed withdrawal requests cooperative invalidation on a receiving
-/// node. It is distinct from the local publisher's unshare command.
+/// node. Its scope is the origin's logical memory, even if the publisher
+/// has advanced to another revision. Always called inside a transaction.
 fn apply_peer_withdrawal(
     connection: &DbConnection,
-    row: &InsertMeshImportLedgerEventInput,
+    row: &StoredMeshImportLedgerEvent,
     event: &InboundOriginEvent,
     logical_id: &str,
-) -> Result<(), OriginStreamError> {
+) -> Result<bool, OriginStreamError> {
     let invalid = || OriginStreamError::PayloadInvalid("unbound body withdrawal".to_owned());
     let previous = connection
         .get_mesh_import_ledger_event(
@@ -6760,51 +6837,87 @@ fn apply_peer_withdrawal(
         return Err(invalid());
     }
     let key = team_body_cache_key(logical_id);
-    let Some(body) = connection.get_mesh_body_cache_metadata(&row.workspace_id, &key)? else {
-        return Ok(());
-    };
-    if body.origin_node_id != event.origin_node_id
-        || body.logical_memory_id != logical_id
-        || body_ref_field(&body, "revisionId").is_some()
-        || matches!(
-            body.cache_status.as_str(),
-            "invalidated_pending_purge" | "evicted" | "purged"
-        )
-    {
-        return Ok(());
+    let body = connection.get_mesh_body_cache_metadata(&row.workspace_id, &key)?;
+    if body.as_ref().is_some_and(|body| {
+        body.origin_node_id != event.origin_node_id
+            || body.logical_memory_id != logical_id
+            || body_ref_field(body, "revisionId").is_some()
+            || matches!(
+                body.cache_status.as_str(),
+                "invalidated_pending_purge" | "evicted" | "purged"
+            )
+    }) {
+        return Ok(false);
     }
-    // The key alone is only a logical ID. Check the admitted create event
-    // in this origin stream, including older receipts with no local ID.
-    let create_id = body_ref_field(&body, "originEventId").ok_or_else(invalid)?;
-    let stream = connection.list_mesh_import_ledger_events(
-        &row.workspace_id,
-        &row.origin_node_id,
-        &row.origin_workspace_id,
-    )?;
-    let bound = stream.iter().any(|entry| {
-        let Ok(create) = serde_json::from_str::<InboundOriginEvent>(&entry.event_json) else {
-            return false;
-        };
-        entry.import_decision == "allow"
-            && entry.seq < row.seq
-            && create.event_id == create_id
-            && create.team_id == event.team_id
-            && create.origin_node_id == event.origin_node_id
-            && create.event_hash == entry.event_hash
-            && serde_json::from_value::<MemoryEventPayload>(create.payload).is_ok_and(|source| {
-                source.operation == MemoryEventOperation::Create
-                    && source.logical_memory_id == logical_id
-                    && source.body_commitment == body.content_hash
-            })
+    if !verified_peer_event(connection, event)? {
+        return Err(invalid());
+    }
+    // New references give the exact primary key. A legacy row may only
+    // carry the original signed ID, which differs from the ledger ID.
+    let position = body.as_ref().and_then(|body| {
+        let raw = body.body_ref_json.as_deref()?;
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()?
+            .get("originSeq")?
+            .as_u64()?
+            .checked_add(1)
     });
-    if !bound {
+    let seq = if let Some(seq) = position {
+        seq
+    } else {
+        let id = body
+            .as_ref()
+            .and_then(|body| body_ref_field(body, "originEventId"));
+        let Some(seq) = connection.prior_mesh_body_create_seq(row, logical_id, id.as_deref())?
+        else {
+            return if body.is_some() {
+                Err(invalid())
+            } else {
+                Ok(false)
+            };
+        };
+        seq
+    };
+    let receipt = connection
+        .get_mesh_import_ledger_event(
+            &row.workspace_id,
+            &row.origin_node_id,
+            &row.origin_workspace_id,
+            seq,
+        )?
+        .ok_or_else(invalid)?;
+    let (create, source) = admitted_memory_event(&receipt).ok_or_else(invalid)?;
+    if seq >= row.seq
+        || create.team_id != event.team_id
+        || source.operation != MemoryEventOperation::Create
+        || source.logical_memory_id != logical_id
+        || !inbound_body_is_fetchable(source.body_representation.as_deref())
+        || !verified_peer_event(connection, &create)?
+    {
+        return Err(invalid());
+    }
+    let id = inbound_team_memory_id(&create.event_hash).ok_or_else(invalid)?;
+    let body = match body {
+        Some(body) => body,
+        None => {
+            // A replayed create must never open a window for a late fetch.
+            record_inbound_body_placeholder(connection, &row.workspace_id, &create, &source, &id)?;
+            connection
+                .get_mesh_body_cache_metadata(&row.workspace_id, &key)?
+                .ok_or_else(invalid)?
+        }
+    };
+    if body_ref_field(&body, "originEventId").as_ref() != Some(&create.event_id)
+        || body_ref_field(&body, "localMemoryId").is_some_and(|local| local != id)
+        || source.body_commitment != body.content_hash
+    {
         return Err(invalid());
     }
     let mut unavailable = UpsertMeshBodyCacheMetadataInput::from(&body);
     unavailable.cache_status = "invalidated_pending_purge".to_owned();
     unavailable.cached_at = Some(chrono::Utc::now().to_rfc3339());
     connection.upsert_mesh_body_cache_metadata(&unavailable)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Project an applied inbound memory event into the local memory table.
@@ -6971,10 +7084,8 @@ fn inbound_team_memory_id(event_hash: &str) -> Option<String> {
     Some(crate::models::MemoryId::from_uuid(uuid::Uuid::from_bytes(bytes)).to_string())
 }
 
-/// Replay allowed import-ledger memory events onto local stub rows.
-///
-/// Sync may persist the ledger and crash before `project_inbound_team_memory`.
-/// Steward rematerializes those stubs; body bytes stay off the wire.
+/// Apply outstanding withdrawals before rebuilding any fetchable stubs.
+/// Each invalidation commits separately from fallible index work.
 pub fn reconcile_inbound_team_memories(
     connection: &DbConnection,
     workspace_id: &str,
@@ -6987,29 +7098,46 @@ pub fn reconcile_inbound_team_memories(
         .list_mesh_import_ledger_events_for_workspace(workspace_id)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut applied_additions = 0_usize;
+    let mut applied_removals = 0_usize;
+    let mut creates = Vec::new();
     let mut inspected = 0_usize;
     for row in rows {
-        if row.import_decision != "allow" {
+        let Some((inbound, payload)) = admitted_memory_event(&row) else {
+            continue;
+        };
+        if inbound.team_id != team.team_id {
             continue;
         }
         inspected = inspected.saturating_add(1);
-        let Some(memory_id) = inbound_team_memory_id(&row.event_hash) else {
+        match payload.operation {
+            MemoryEventOperation::ShareWithdraw => {
+                if connection.with_transaction_error(|| {
+                    apply_peer_withdrawal(connection, &row, &inbound, &payload.logical_memory_id)
+                })? {
+                    applied_removals = applied_removals.saturating_add(1);
+                }
+            }
+            MemoryEventOperation::Create => creates.push((inbound, payload)),
+            MemoryEventOperation::Revise | MemoryEventOperation::Tombstone => {}
+        }
+    }
+    for (inbound, payload) in creates {
+        let Some(memory_id) = inbound_team_memory_id(&inbound.event_hash) else {
             continue;
         };
-        if connection
-            .get_memory(&memory_id)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?
-            .is_some()
+        let exists = connection.get_memory(&memory_id)?.is_some();
+        if inbound_body_is_fetchable(payload.body_representation.as_deref())
+            && !verified_peer_event(connection, &inbound)?
         {
-            enqueue_inbound_memory_index_job(connection, workspace_id, &memory_id, "team-inbound")?;
             continue;
         }
-        let inbound = serde_json::from_str::<InboundOriginEvent>(&row.event_json)
-            .map_err(|error| OriginStreamError::PayloadInvalid(error.to_string()));
-        let Ok(inbound) = inbound else {
-            continue;
-        };
-        if project_inbound_team_memory(connection, workspace_id, &inbound)?.is_some() {
+        if connection
+            .with_transaction_error(|| {
+                project_inbound_team_memory(connection, workspace_id, &inbound)
+            })?
+            .is_some()
+            && !exists
+        {
             applied_additions = applied_additions.saturating_add(1);
         }
     }
@@ -7018,9 +7146,9 @@ pub fn reconcile_inbound_team_memories(
         command: "team memories reconcile",
         team_id: team.team_id,
         applied_additions,
-        applied_removals: 0,
+        applied_removals,
         inspected_events: inspected,
-        mesh_primitives: vec!["mesh_import_ledger", "memories"],
+        mesh_primitives: vec!["mesh_import_ledger", "mesh_body_cache_metadata", "memories"],
     })
 }
 
@@ -13137,7 +13265,7 @@ mod tests {
                 origin_node_id: inbound.origin_node_id.clone(),
                 origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
                 producer_peer_id: None,
-                seq: inbound.seq.max(1),
+                seq: inbound.seq + 1,
                 prev_event_hash: inbound.prev_event_hash.clone(),
                 event_hash: inbound.event_hash.clone(),
                 event_kind: "create".to_owned(),
@@ -13295,7 +13423,7 @@ mod tests {
                 origin_node_id: inbound.origin_node_id.clone(),
                 origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
                 producer_peer_id: None,
-                seq: inbound.seq.max(1),
+                seq: inbound.seq + 1,
                 prev_event_hash: inbound.prev_event_hash.clone(),
                 event_hash: inbound.event_hash.clone(),
                 event_kind: "create".to_owned(),

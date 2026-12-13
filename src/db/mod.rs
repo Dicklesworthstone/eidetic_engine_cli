@@ -24013,6 +24013,43 @@ impl DbConnection {
             .transpose()
     }
 
+    /// Recover the receipt position for an older or missing cache reference.
+    /// The signed JSON carries the actual operation and logical ID even when
+    /// an earlier importer filled the indexed columns with synthetic values.
+    pub(crate) fn prior_mesh_body_create_seq(
+        &self,
+        withdrawal: &StoredMeshImportLedgerEvent,
+        logical_id: &str,
+        event_id: Option<&str>,
+    ) -> Result<Option<u64>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT seq FROM mesh_import_ledger
+             WHERE workspace_id = ?1 AND origin_node_id = ?2 AND origin_workspace_id = ?3
+               AND seq < ?4 AND import_decision = 'allow'
+               AND json_extract(event_json, '$.payloadSchema') = 'ee.mesh.memory_event.v1'
+               AND json_extract(event_json, '$.payload.operation') = 'create'
+               AND json_extract(event_json, '$.payload.logicalMemoryId') = ?5
+               AND json_extract(event_json, '$.payload.bodyRepresentation') IN ('exact', 'already_redacted')
+               AND (?6 IS NULL OR json_extract(event_json, '$.eventId') = ?6)
+             ORDER BY seq DESC LIMIT 1",
+            &[
+                Value::Text(withdrawal.workspace_id.clone()),
+                Value::Text(withdrawal.origin_node_id.clone()),
+                Value::Text(withdrawal.origin_workspace_id.clone()),
+                Value::BigInt(i64::try_from(withdrawal.seq).map_err(|_| DbError::MalformedRow {
+                    operation: DbOperation::Query,
+                    message: "mesh withdrawal seq must fit i64".to_owned(),
+                })?),
+                Value::Text(logical_id.to_owned()),
+                event_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),
+            ],
+        )?;
+        rows.first()
+            .map(|row| required_u64(row, 0, DbOperation::Query, "seq"))
+            .transpose()
+    }
+
     /// List imported mesh events for one origin stream in deterministic order.
     pub fn list_mesh_import_ledger_events(
         &self,

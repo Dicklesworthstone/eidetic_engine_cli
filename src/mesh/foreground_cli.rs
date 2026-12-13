@@ -1909,6 +1909,12 @@ fn persist_sync_round_events(
                 if row.event_hash != event.event_hash || row.content_hash != event.event_hash {
                     outcome.events_forked += 1;
                 } else if may_append && row.import_decision == "allow" {
+                    if let Some(signed) = inbound.as_ref()
+                        && crate::mesh::team::repair_duplicate_withdrawal(&connection, &row, signed)
+                            .is_err()
+                    {
+                        continue;
+                    }
                     outcome.events_duplicate += 1;
                 }
                 continue;
