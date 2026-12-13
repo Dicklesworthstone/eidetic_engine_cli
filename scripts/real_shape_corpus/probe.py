@@ -758,7 +758,7 @@ def inspect_supply(payload, workspace_id, path_by_session, record_counts, equiva
                 or binding["producerKind"] != "cass_import"
                 or any(type(v) is not type(policy.get(k)) or v != policy.get(k)
                        for k, v in binding.items())
-                or any(type(binding[k]) is not int or binding[k] < 1
+                or any(type(binding[k]) is not int or not 0 < binding[k] < 2**32
                        for k in ("securityPolicyEpoch", "canonicalProvenanceRevision"))
                 or not isinstance(row.get("content_hash"), str)
                 or not re.fullmatch(r"blake3:[a-f0-9]{64}", row["content_hash"])
@@ -927,6 +927,28 @@ def recovery_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def recovery_source_digest(payload, count):
+    """Bind the private export to every inspected span, including withheld ones."""
+    rows = {}
+    for row in inspection_rows(payload, "evidence_spans", count):
+        # The public inspector masks this column by name. Use the decision
+        # from the same security metadata already checked by inspect_supply.
+        policy = json.loads(row["metadata_json"])
+        status = policy.get("secretRedactionStatus")
+        if (not isinstance(status, str) or not status
+                or row.get("secret_redaction_status") not in ("<redacted>", status)):
+            raise Harness("unverified source redaction decision", SUPPLY_UNKNOWN)
+        record = {re.sub(r"_([a-z])", lambda match: match[1].upper(), k): v for k, v in row.items()}
+        record["secretRedactionStatus"] = status
+        rows[row["id"]] = record
+    return recovery_digest(rows)
+
+
+def check_private_export(rows, source_digest):
+    if not rows or recovery_digest(rows) != source_digest:
+        raise Harness("private export disagrees with inspected evidence", "recovery_source_mismatch")
+
+
 def recovery_spans(backup):
     """Read only evidence chunks under the synthetic corpus backup."""
     rows = {}
@@ -944,13 +966,16 @@ def recovery_spans(backup):
             key = row.get("id") if isinstance(row, dict) else None
             if not isinstance(key, str) or not key or key in rows:
                 raise Harness("missing or duplicate evidence identity")
+            if (not isinstance(row.get("excerpt"), str)
+                    or row.get("contentHash") != excerpt_hash(row["excerpt"])):
+                raise Harness("recovery excerpt disagrees with its content hash")
             rows[key] = row
     inventory = backup["recoveryInventory"]
     if (not rows or inventory.get("snapshotCoverageComplete") is not True
             or inventory.get("schemaCoverageComplete") is not True):
         raise Harness("missing or incomplete recovery inventory")
     for surface in ("search", "pack"):
-        actual = collections.Counter(r[surface + "Eligibility"] for r in rows.values())
+        actual = collections.Counter(r.get(surface + "Eligibility") for r in rows.values())
         expected = inventory["evidenceAdmission"]["exported" + surface.title()]
         if (set(expected) != {"admitted", "quarantined", "denied"}
                 or any(type(n) is not int or n < 0 for n in expected.values())
@@ -963,28 +988,30 @@ def recovery_diff(before, after):
     """Count transitions by stable ID. Equal counts do not establish equal policy."""
     transitions = collections.Counter()
     changed = unexplained = unexpected = 0
-    # Only these fields can change in backup_evidence_export::redact_evidence.
-    # A redaction label cannot explain a changed subject, source or line range.
+    # This CASS fixture uses structural roles and already opaque references.
+    # redact_evidence preserves both, including on newly denied spans.
     redacted_fields = {
-        "cassSpanId", "upstreamRefHash", "role", "metadataJson", "excerpt", "contentHash",
+        "metadataJson", "excerpt", "contentHash",
         "canonicalExcerptHash", "canonicalProvenanceRevision", "securityPolicyEpoch",
         "secretRedactionStatus", "redactionClassesJson", "searchEligibility", "packEligibility",
     }
     for key in before.keys() & after.keys():
         old, new = before[key], after[key]
-        if old == new:
+        differences = {k for k, v in old.items() if k not in new
+                       or type(v) is not type(new[k]) or v != new[k]}
+        if not differences and old.keys() == new.keys():
             continue
         changed += 1
         redacted = (
             old.keys() == new.keys()
-            and all(old[k] == new[k] for k in old.keys() - redacted_fields)
-            and old["canonicalProvenanceRevision"] > 0 and old["securityPolicyEpoch"] > 0
+            and differences <= redacted_fields
+            and all(type(old[k]) is type(new[k]) is int and 0 < old[k] < 2**32 and new[k] == 0
+                    for k in ("canonicalProvenanceRevision", "securityPolicyEpoch"))
             and old["canonicalExcerptHash"] == old["contentHash"]
-            and old["excerpt"] != new["excerpt"] and old["contentHash"] != new["contentHash"]
+            and new["excerpt"] == "[REDACTED]" and new["contentHash"] == excerpt_hash(new["excerpt"])
             and new["searchEligibility"] == new["packEligibility"] == "denied"
             and new.get("secretRedactionStatus") == "redacted"
             and new.get("redactionClassesJson") == '["backup_redaction"]'
-            and new["canonicalProvenanceRevision"] == 0 and new["securityPolicyEpoch"] == 0
             and new["canonicalExcerptHash"] is None and new.get("metadataJson") is None
         )
         unexpected += not redacted
@@ -998,6 +1025,11 @@ def recovery_diff(before, after):
             "changed_revisions": changed, "transitions": dict(sorted(transitions.items())),
             "unexpected_revisions": unexpected,
             "unexplained_transitions": unexplained}
+
+
+@functools.lru_cache(maxsize=4096)
+def excerpt_hash(text):
+    return "blake3:" + importlib.import_module("check-readme-invariants").blake3_hex(text.encode())
 
 
 @functools.lru_cache(maxsize=4096)
@@ -1049,7 +1081,9 @@ def check_recovered_evidence(inventory, surface, items):
         if (any(type(v) is not int or not 0 < v < 2**32 for v in (provenance, epoch))
                 or not isinstance(digest, str) or not re.fullmatch(r"blake3:[0-9a-f]{64}", digest)
                 or span.get("canonicalExcerptHash") != digest
-                or any(str(span[k]) != str(v) for k, v in binding.items())):
+                or any((str(span[k]) if surface == "search" else span[k]) != v
+                       or (surface == "pack" and type(span[k]) is not type(v))
+                       for k, v in binding.items())):
             raise Harness(f"{surface} evidence binding changed")
         if surface in ("pack", "citation"):
             if (item.get("entityKind") != "evidence_span"
@@ -1402,7 +1436,7 @@ def recovery_observation(phase, rc, body, seconds):
     return receipt, None
 
 
-def compare_recovery(ee, workspace, env, queries, report, *, path_by_session, record_counts,
+def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path_by_session, record_counts,
                      equivalents, workers=1):
     """Exercise both backup modes on generated data. Never change the source policy."""
     if workers not in (1, 2, 3):
@@ -1459,6 +1493,8 @@ def compare_recovery(ee, workspace, env, queries, report, *, path_by_session, re
             raise Harness("backup did not honor requested redaction")
         rows = recovery_spans(backup)
         if original is None:
+            check_private_export(rows, source_digest)
+            report["source_spans_checked"] = len(rows)
             original = rows
             inventories["source"] = rows
         inventories[mode] = rows
@@ -1912,7 +1948,7 @@ def main():
         if code != 0 or not isinstance(payload, dict) or payload.get("success") is not True:
             raise Harness(f"ee init failed ({code}): {describe_envelope(payload, err)}")
 
-        inventory = None
+        inventory = source_digest = None
         if args.negative_control:
             # Deliberately leave the store empty while the corpus on disk stays
             # non-empty. Every downstream metric is then a legitimate zero, which
@@ -1953,7 +1989,7 @@ def main():
                                  "admission": surface_or_unavailable(
                                      payload, "evidence_admission", "evidenceAdmission",
                                      surface="evidence admission")}
-            if args.real_cass:
+            if args.real_cass or args.compare_recovery:
                 code, evidence, seconds, _ = run_ee(
                     ee, ["db", "inspect", "evidence_spans", "--workspace", workspace,
                          "--limit", str(manifest["total_records"] + 1), "--json"], env, workspace)
@@ -1962,6 +1998,8 @@ def main():
                     raise Harness("evidence inspection failed", SUPPLY_UNKNOWN)
                 inventory, supply = inspect_supply(evidence, stored_workspace["id"], path_by_session,
                                                    record_counts, equivalents, spans)
+                if args.compare_recovery:
+                    source_digest = recovery_source_digest(evidence, spans)
                 summary["grading"]["supply"] = {
                     "spans": len(inventory), "inventory_sha256": recovery_digest(inventory),
                     "judgments_sha256": RETRIEVAL_DIGEST, "exit": code, "seconds": seconds,
@@ -2227,6 +2265,7 @@ def main():
         if args.compare_recovery:
             summary["recovery"] = {}
             compare_recovery(ee, workspace, env, queries, summary["recovery"],
+                             source_digest=source_digest,
                              path_by_session=path_by_session, record_counts=record_counts,
                              equivalents=equivalents, workers=args.recovery_workers)
             if mode == "enforce" and summary["recovery"]["divergent"]:
@@ -2406,6 +2445,23 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
         return inspect_supply(payload, workspace_id, {sid: "a"}, {"a": 4}, indexed, 4)
 
     inventory, supply = inspect(spans)
+    status = json.dumps({"secretRedactionStatus": "clean"})
+    sample = inspection([dict(id="ev_a", start_line=1, metadata_json=status,
+                              secret_redaction_status="<redacted>")])
+    sample["data"]["report"]["table"] = "evidence_spans"
+    inspected = recovery_source_digest(sample, 1)
+    exported = dict(id="ev_a", startLine=1, metadataJson=status, secretRedactionStatus="clean")
+    check_private_export({"ev_a": exported}, inspected)
+    arm("private recovery matches masked source inspection", True)
+    for field, value in (("id", "ev_b"), ("startLine", True), ("secretRedactionStatus", "redacted"),
+                         ("metadataJson", None)):
+        altered = dict(exported, **{field: value})
+        try:
+            check_private_export({altered["id"]: altered}, inspected)
+        except Harness as error:
+            arm(f"same-count private substitution rejected for {field}", error.code == "recovery_source_mismatch")
+        else:
+            arm(f"same-count private substitution rejected for {field}", False)
     admitted = {"lesson", "diagnosis"}
     arm("equivalent copies count once and withheld-only concepts stay excluded",
         len(inventory) == 4 and supply == {"search": admitted, "pack": admitted})
@@ -2674,6 +2730,7 @@ def self_test(ee=None, keep=False):
         # Independent b3sum vector for ev_a with distinct little-endian u32 values.
         revision = "blake3:ff3a8f87a049b19c088dbf3630fc0b2f4780761e2357303a1a432e16efa70e24"
         original = dict(producerKind="cass_import", contentHash=digest,
+                        role="user", cassSpanId=digest, upstreamRefHash=digest,
                         canonicalExcerptHash=digest, canonicalProvenanceRevision=3,
                         securityPolicyEpoch=7, sessionId="test", startLine=1, endLine=1,
                         workspaceId="test", secretRedactionStatus="clean", redactionClassesJson="[]",
@@ -2682,7 +2739,8 @@ def self_test(ee=None, keep=False):
         denied = {
             **original, "searchEligibility": "denied", "packEligibility": "denied",
             "canonicalProvenanceRevision": 0, "securityPolicyEpoch": 0, "canonicalExcerptHash": None,
-            "contentHash": "h2", "excerpt": "[redacted]", "secretRedactionStatus": "redacted",
+            "contentHash": "blake3:db61c706cc500ef2926e216c35f4eaa1bf03b4421260ddb20d7bc07958b052dc",
+            "excerpt": "[REDACTED]", "secretRedactionStatus": "redacted",
             "redactionClassesJson": '["backup_redaction"]',
         }
         failure = {"error": {"code": "storage", "message":
@@ -2715,10 +2773,19 @@ def self_test(ee=None, keep=False):
             recovery_diff({"a": original}, {"a": dict(denied, redactionClassesJson="[]")})[
                 "unexplained_transitions"] == 2)
         for field, value in (("workspaceId", "other"), ("sessionId", "other"),
-                             ("startLine", 7), ("securityPolicyEpoch", 2)):
+                             ("startLine", 7), ("startLine", True), ("role", "assistant"),
+                             ("cassSpanId", "other"), ("upstreamRefHash", None),
+                             ("contentHash", "blake3:" + "a" * 64),
+                             ("canonicalProvenanceRevision", False),
+                             ("securityPolicyEpoch", False), ("securityPolicyEpoch", 2)):
             tampered = recovery_diff({"a": original}, {"a": dict(denied, **{field: value})})
             arm(f"redaction does not explain a changed {field}",
                 tampered["unexpected_revisions"] == 1 and tampered["unexplained_transitions"] == 2)
+        other = dict(denied, excerpt="different", contentHash=excerpt_hash("different"))
+        arm("matching digest cannot justify substituted text",
+            recovery_diff({"a": original}, {"a": other})["unexpected_revisions"] == 1)
+        arm("boolean and numeric values cannot describe the same restored span",
+            recovery_diff({"a": original}, {"a": dict(original, startLine=True)})["unexpected_revisions"] == 1)
         arm("unrelated revision with stable admission refused",
             recovery_diff(before, dict(before, a=dict(original, securityPolicyEpoch=2)))[
                 "unexpected_revisions"] == 1)
@@ -2730,6 +2797,15 @@ def self_test(ee=None, keep=False):
         searched = dict(docId="ev_a", metadata=dict(
             session_id="test", start_line="1", end_line="1", content_hash=digest,
             security_policy_epoch="7", canonical_provenance_revision="3"))
+        for surface, malformed in (("pack", dict(packed, startLine="1")),
+                                   ("pack", dict(packed, endLine=True)),
+                                   ("search", dict(searched, metadata=dict(searched["metadata"], start_line=1)))):
+            try:
+                check_recovered_evidence({"ev_a": original}, surface, [malformed])
+            except Harness:
+                arm(f"{surface} rejects wrong coordinate type", True)
+            else:
+                arm(f"{surface} rejects wrong coordinate type", False)
         for surface, hit in [
             ("pack", packed),
             ("citation", cited),
