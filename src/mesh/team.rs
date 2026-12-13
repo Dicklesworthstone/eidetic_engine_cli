@@ -2433,6 +2433,56 @@ fn history_consent_hash(team_id: &str, items: &[TeamHistoryShareItem]) -> String
     format!("blake3:{}", blake3::hash(&material).to_hex())
 }
 
+// Team sync projects stubs before it writes the import ledger. The receiver
+// trust class covers that interval and remains on the hydrated row. Other
+// mesh importers can bind a local ID without using the team trust class.
+fn is_local_share_source(
+    connection: &DbConnection,
+    memory: &crate::db::StoredMemory,
+) -> Result<bool, OriginStreamError> {
+    Ok(memory.trust_class != "peer_human_attested"
+        && !connection.has_mesh_import_binding(&memory.workspace_id, &memory.id)?)
+}
+
+fn local_share_sources(
+    connection: &DbConnection,
+    workspace_id: &str,
+    limit: usize,
+) -> Result<Vec<crate::db::StoredMemory>, OriginStreamError> {
+    let cap = limit.clamp(1, 256);
+    let mut sources = Vec::new();
+    for memory in connection.list_memories(workspace_id, None, false)? {
+        if is_local_share_source(connection, &memory)? {
+            sources.push(memory);
+            if sources.len() == cap {
+                break;
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn share_source_is_current(
+    connection: &DbConnection,
+    team: &TeamRecord,
+    memory: &crate::db::StoredMemory,
+) -> Result<bool, OriginStreamError> {
+    Ok(memory.tombstoned_at.is_none()
+        && connection.get_memory(&memory.id)?.as_ref() == Some(memory)
+        && connection.get_memory_superseded_at(&memory.id)?.is_none()
+        && is_local_share_source(connection, memory)?
+        && !team_is_paused(connection, &team.team_id)?
+        && connection
+            .list_team_members(&team.team_id)?
+            .iter()
+            .any(|member| {
+                member.is_self
+                    && member.workspace_id == memory.workspace_id
+                    && member.origin_node_id == team.origin_node_id
+                    && member.state == "active"
+            }))
+}
+
 /// Preview or project origin-owned local memories as metadata-only history.
 pub fn share_team_history(
     connection: &DbConnection,
@@ -2446,22 +2496,19 @@ pub fn share_team_history(
         .into_iter()
         .next()
         .ok_or_else(|| OriginStreamError::Encode("no local team genesis".to_owned()))?;
-    let cap = limit.clamp(1, 256);
-    let memories = connection
-        .list_memories(workspace_id, None, false)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let memories = local_share_sources(connection, workspace_id, limit)?;
     let mut items = Vec::new();
-    for memory in memories.into_iter().take(cap) {
+    for memory in &memories {
         let revision_id = history_revision_id(&memory.id, &memory.updated_at);
         let already = connection
             .team_history_projection_exists(&team.team_id, &memory.id, &revision_id)
             .map_err(|error| OriginStreamError::Db(error.to_string()))?;
         items.push(TeamHistoryShareItem {
-            memory_id: memory.id,
+            memory_id: memory.id.clone(),
             revision_id,
-            level: memory.level,
-            kind: memory.kind,
-            created_at: memory.created_at,
+            level: memory.level.clone(),
+            kind: memory.kind.clone(),
+            created_at: memory.created_at.clone(),
             already_projected: already,
         });
     }
@@ -2499,26 +2546,11 @@ pub fn share_team_history(
     let mut projected = 0_usize;
     let mut skipped = 0_usize;
     let mut projected_items = Vec::new();
-    for item in items {
+    for (memory, item) in memories.into_iter().zip(items) {
         if item.already_projected {
             skipped = skipped.saturating_add(1);
             projected_items.push(item);
             continue;
-        }
-        let Some(memory) = connection
-            .list_memories(workspace_id, None, false)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?
-            .into_iter()
-            .find(|row| row.id == item.memory_id)
-        else {
-            skipped = skipped.saturating_add(1);
-            projected_items.push(item);
-            continue;
-        };
-        if history_revision_id(&memory.id, &memory.updated_at) != item.revision_id {
-            return Err(OriginStreamError::Encode(
-                "history preview is stale; rerun without --confirm".to_owned(),
-            ));
         }
         let mut nonce = [0_u8; 32];
         getrandom::fill(&mut nonce)
@@ -2539,27 +2571,44 @@ pub fn share_team_history(
             redaction_provenance: None,
             body_commitment: body_commitment(&nonce, memory.content.as_bytes()),
         });
-        let appended = append_origin_event(
-            connection,
-            signer,
-            &OriginAppendRequest {
-                team_id: &team.team_id,
-                origin_node_id: &team.origin_node_id,
-                payload,
-                required_features: Vec::new(),
-                produced_at,
-                body_nonce: Some(nonce),
-            },
-        )?;
-        let wrote = connection
-            .insert_team_history_projection(&InsertTeamHistoryProjectionInput {
+        let wrote = connection.with_transaction_error(|| {
+            if !share_source_is_current(connection, &team, &memory)? {
+                return Err(OriginStreamError::Encode(
+                    "history preview is stale; rerun without --confirm".to_owned(),
+                ));
+            }
+            if connection.team_history_projection_exists(
+                &team.team_id,
+                &item.memory_id,
+                &item.revision_id,
+            )? {
+                return Ok(false);
+            }
+            let appended = append_origin_event_in_current_transaction(
+                connection,
+                signer,
+                &OriginAppendRequest {
+                    team_id: &team.team_id,
+                    origin_node_id: &team.origin_node_id,
+                    payload,
+                    required_features: Vec::new(),
+                    produced_at,
+                    body_nonce: Some(nonce),
+                },
+            )?;
+            if !connection.insert_team_history_projection(&InsertTeamHistoryProjectionInput {
                 team_id: team.team_id.clone(),
                 memory_id: item.memory_id.clone(),
                 revision_id: item.revision_id.clone(),
                 origin_event_id: appended.event_id,
                 projected_at: produced_at.to_owned(),
-            })
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+            })? {
+                return Err(OriginStreamError::Encode(
+                    "history projection changed during publication".to_owned(),
+                ));
+            }
+            Ok(true)
+        })?;
         if wrote {
             projected = projected.saturating_add(1);
         } else {
@@ -2621,6 +2670,24 @@ pub fn fetch_local_team_body(
     workspace_path: &std::path::Path,
     body_cache_key: &str,
 ) -> Result<crate::mesh::bootstrap_envelope::BodyFetchResponse, OriginStreamError> {
+    read_team_body(
+        connection,
+        workspace_id,
+        workspace_path,
+        body_cache_key,
+        None,
+    )
+}
+
+/// A receiver can read its hydrated copy locally. Only the publishing
+/// origin has authority to release bytes to another peer.
+pub(super) fn read_team_body(
+    connection: &DbConnection,
+    workspace_id: &str,
+    workspace_path: &std::path::Path,
+    body_cache_key: &str,
+    recipient: Option<&str>,
+) -> Result<crate::mesh::bootstrap_envelope::BodyFetchResponse, OriginStreamError> {
     use crate::mesh::bootstrap_envelope::{BODY_FETCH_RESPONSE_SCHEMA_V1, BodyFetchResponse};
     let empty = |status: &str, size: u64| BodyFetchResponse {
         schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
@@ -2630,7 +2697,11 @@ pub fn fetch_local_team_body(
         body_hex: None,
         nonce_hex: None,
     };
-    if body_cache_key.is_empty() {
+    if body_cache_key.is_empty()
+        || recipient.is_some_and(|peer| {
+            !body_lane_allows_fetch(connection, workspace_id, peer, workspace_path)
+        })
+    {
         return Ok(empty("metadata_only", 0));
     }
     let Some(row) = connection
@@ -2656,13 +2727,42 @@ pub fn fetch_local_team_body(
             if !body_matches_cache_record(&row, &bytes) {
                 return Ok(empty("metadata_only", row.size_bytes.unwrap_or(0)));
             }
+            let nonce_hex = nonce_hex_for_body_row(connection, &row);
+            if let Some(peer) = recipient {
+                let Some(nonce) = nonce_hex
+                    .as_deref()
+                    .and_then(hex_decode)
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                else {
+                    return Ok(empty("metadata_only", 0));
+                };
+                let Some(source) = connection.get_memory(&row.logical_memory_id)? else {
+                    return Ok(empty("metadata_only", 0));
+                };
+                let Some(team) = load_local_teams(connection)?.into_iter().next() else {
+                    return Ok(empty("metadata_only", 0));
+                };
+                if row.origin_node_id != team.origin_node_id
+                    || row.origin_workspace_id != workspace_id
+                    || source.workspace_id != workspace_id
+                    || source.content.as_bytes() != bytes.as_slice()
+                    || body_ref_field(&row, "revisionId").is_some_and(|revision| {
+                        revision != history_revision_id(&source.id, &source.updated_at)
+                    })
+                    || body_commitment(&nonce, &bytes) != row.content_hash
+                    || !share_source_is_current(connection, &team, &source)?
+                    || !body_lane_allows_fetch(connection, workspace_id, peer, workspace_path)
+                {
+                    return Ok(empty("metadata_only", 0));
+                }
+            }
             let response = BodyFetchResponse {
                 schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
                 body_cache_key: body_cache_key.to_owned(),
                 cache_status: "available".to_owned(),
                 size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
                 body_hex: Some(hex_encode(&bytes)),
-                nonce_hex: nonce_hex_for_body_row(connection, &row),
+                nonce_hex,
             };
             // File reads and nonce lookup may span an invalidation.
             if cache_record_expired(&row)
@@ -3499,12 +3599,8 @@ pub fn share_team_bodies_represented(
         .into_iter()
         .next()
         .ok_or_else(|| OriginStreamError::Encode("no local team genesis".to_owned()))?;
-    let cap = limit.clamp(1, 256);
-    let memories = connection
-        .list_memories(workspace_id, None, false)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut candidates = Vec::new();
-    for memory in memories.into_iter().take(cap) {
+    for memory in local_share_sources(connection, workspace_id, limit)? {
         let revision_id = history_revision_id(&memory.id, &memory.updated_at);
         let key = body_cache_key(&memory.id);
         let cache_status = connection
@@ -3672,9 +3768,12 @@ pub fn share_team_bodies_represented(
                 .as_ref()
                 .map_or("metadata_only", |row| row.cache_status.as_str())
                 != item.cache_status
-                || current.is_some_and(|row| row.origin_node_id != team.origin_node_id)
-                || connection.get_memory(&memory.id)?.as_ref() != Some(&memory)
-                || team_is_paused(connection, &team.team_id)?
+                || current.is_some_and(|row| {
+                    row.origin_node_id != team.origin_node_id
+                        || row.origin_workspace_id != workspace_id
+                        || row.logical_memory_id != memory.id
+                })
+                || !share_source_is_current(connection, &team, &memory)?
             {
                 return Err(stale());
             }
@@ -12876,6 +12975,28 @@ mod tests {
                 .expect("project")
                 .expect("id");
         assert_ne!(projected, "mem_teambodies0000000000000001");
+        let assert_no_echo = || {
+            let workspace = "wsp_persistfixture000000000001";
+            let now = "2026-08-13T15:03:00Z";
+            for confirm in [false, true] {
+                let history = share_team_history(&receiver, workspace, now, confirm, 1, None)
+                    .expect("history excludes received memories");
+                assert!(history.items.is_empty());
+                assert_eq!(history.projected_count, 0);
+            }
+            let bodies = issue_approval_and_share_team_bodies_for_test(
+                &receiver,
+                workspace,
+                now,
+                1,
+                receiver_dir.path(),
+                "exact",
+            )
+            .expect("body publication excludes received memories");
+            assert!(bodies.items.is_empty());
+            assert_eq!(bodies.published_count, 0);
+        };
+        assert_no_echo();
         let key = team_body_cache_key("mem_teambodies0000000000000001");
         assert_eq!(
             pending_team_body_fetch_keys(&receiver, "wsp_persistfixture000000000001")
@@ -13026,6 +13147,7 @@ mod tests {
             "authorized BodyFetch must hydrate the team stub so search/pack can recall it"
         );
         assert_eq!(hydrated.trust_class, "peer_human_attested");
+        assert_no_echo();
     }
 
     #[cfg(unix)]
@@ -13132,6 +13254,26 @@ mod tests {
         .expect("retry");
         assert_eq!(applied, 1);
         assert_eq!(fetch_calls, 1);
+        let read = |recipient| {
+            read_team_body(
+                &receiver,
+                "wsp_persistfixture000000000001",
+                receiver_dir.path(),
+                &fetched.body_cache_key,
+                recipient,
+            )
+            .expect("read received body")
+        };
+        assert_eq!(read(None).body_hex, fetched.body_hex);
+        assert!(body_lane_allows_fetch(
+            &receiver,
+            "wsp_persistfixture000000000001",
+            &peer_id,
+            receiver_dir.path(),
+        ));
+        let onward = read(Some(&peer_id));
+        assert_eq!(onward.cache_status, "metadata_only");
+        assert!(onward.body_hex.is_none() && onward.nonce_hex.is_none());
         assert!(
             pending_team_body_fetch_keys(&receiver, "wsp_persistfixture000000000001")
                 .expect("drained")

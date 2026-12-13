@@ -24065,6 +24065,28 @@ impl DbConnection {
             .collect()
     }
 
+    /// Explicit receiver bindings survive changes to a memory's trust class.
+    /// Both tables have a partial index on the local memory ID.
+    pub(crate) fn has_mesh_import_binding(
+        &self,
+        workspace_id: &str,
+        memory_id: &str,
+    ) -> Result<bool> {
+        let params = [
+            Value::Text(workspace_id.to_owned()),
+            Value::Text(memory_id.to_owned()),
+        ];
+        for sql in [
+            "SELECT 1 FROM mesh_memory_mappings WHERE workspace_id = ?1 AND local_memory_id = ?2 LIMIT 1",
+            "SELECT 1 FROM mesh_import_ledger WHERE workspace_id = ?1 AND local_memory_id = ?2 AND import_decision = 'allow' LIMIT 1",
+        ] {
+            if !self.query_for(DbOperation::Query, sql, &params)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Insert or update an origin-to-local mesh memory mapping.
     pub fn upsert_mesh_memory_mapping(
         &self,
@@ -65708,6 +65730,13 @@ UPDATE memories
         setup_workspace(&connection)?;
         seed_memory(&connection, "mem_local_mesh_cache_000000001")?;
 
+        let imported = || {
+            connection.has_mesh_import_binding(
+                "wsp_01234567890123456789012345",
+                "mem_local_mesh_cache_000000001",
+            )
+        };
+        ensure(!imported()?, "unbound memory must remain local")?;
         let mapping =
             connection.upsert_mesh_memory_mapping(&super::UpsertMeshMemoryMappingInput {
                 workspace_id: "wsp_01234567890123456789012345".to_string(),
@@ -65721,6 +65750,7 @@ UPDATE memories
                 redaction_class: "preview".to_string(),
                 updated_at: Some("2026-05-16T15:23:00Z".to_string()),
             })?;
+        ensure(imported()?, "mesh mapping must prevent republication")?;
         ensure_equal(
             &mapping.trust_lane.as_str(),
             &"peerAgent",

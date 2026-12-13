@@ -4196,30 +4196,21 @@ fn load_body_fetch_response(
         &[workspace_path.as_path()],
     )
     .unwrap_or(requested_workspace_id);
-    if !crate::mesh::team::body_lane_allows_fetch(
+    crate::mesh::team::read_team_body(
         &connection,
         &workspace_id,
-        &peer_id,
         &workspace_path,
-    ) {
-        return BodyFetchResponse {
-            schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
-            body_cache_key: key.to_owned(),
-            cache_status: "metadata_only".to_owned(),
-            size_bytes: 0,
-            body_hex: None,
-            nonce_hex: None,
-        };
-    }
-    crate::mesh::team::fetch_local_team_body(&connection, &workspace_id, &workspace_path, key)
-        .unwrap_or_else(|_| BodyFetchResponse {
-            schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
-            body_cache_key: key.to_owned(),
-            cache_status: "metadata_only".to_owned(),
-            size_bytes: 0,
-            body_hex: None,
-            nonce_hex: None,
-        })
+        key,
+        Some(&peer_id),
+    )
+    .unwrap_or_else(|_| BodyFetchResponse {
+        schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
+        body_cache_key: key.to_owned(),
+        cache_status: "metadata_only".to_owned(),
+        size_bytes: 0,
+        body_hex: None,
+        nonce_hex: None,
+    })
 }
 
 fn checkpoint(cx: &Cx, _phase: &'static str) -> Result<(), ResponderBrokerError> {
