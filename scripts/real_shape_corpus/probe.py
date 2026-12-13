@@ -974,14 +974,18 @@ def recovery_spans(backup):
     if (not rows or inventory.get("snapshotCoverageComplete") is not True
             or inventory.get("schemaCoverageComplete") is not True):
         raise Harness("missing or incomplete recovery inventory")
+    check_recovery_admission(rows, inventory["evidenceAdmission"], "exported")
+    return rows
+
+
+def check_recovery_admission(rows, inventory, prefix):
     for surface in ("search", "pack"):
         actual = collections.Counter(r.get(surface + "Eligibility") for r in rows.values())
-        expected = inventory["evidenceAdmission"]["exported" + surface.title()]
-        if (set(expected) != {"admitted", "quarantined", "denied"}
+        expected = inventory.get(prefix + surface.title())
+        if (not isinstance(expected, dict) or set(expected) != {"admitted", "quarantined", "denied"}
                 or any(type(n) is not int or n < 0 for n in expected.values())
                 or actual != collections.Counter(expected)):
-            raise Harness("recovery spans disagree with exported admission counts")
-    return rows
+            raise Harness(f"recovery spans disagree with {prefix} admission counts")
 
 
 def recovery_diff(before, after):
@@ -1326,11 +1330,12 @@ def recovery_omissions(items, source, restored, inventory):
     describe the missing source rows, without inferring why they lost rank.
     """
     remaining = collections.Counter(restored["ranked"])
+    admitted = []
     missing = {group: {"items": 0, "versioned": 0}
                for group in ("withheld", "still_admitted", "non_evidence")}
     if len(items) != len(source["ranked"]):
         raise Harness("source recovery selection is incomplete")
-    for item, digest in zip(items, source["ranked"]):
+    for rank, (item, digest) in enumerate(zip(items, source["ranked"]), 1):
         if remaining[digest]:
             remaining[digest] -= 1
             continue
@@ -1340,11 +1345,24 @@ def recovery_omissions(items, source, restored, inventory):
             if key not in inventory:
                 raise Harness("missing source evidence in recovered inventory")
             group = "still_admitted" if inventory[key]["packEligibility"] == "admitted" else "withheld"
+            if group == "still_admitted":
+                admitted.append((rank, key, item["scores"]["relevance"] > 0))
         missing[group]["items"] += 1
         missing[group]["versioned"] += bool(recovery_versions(item["content"]))
     before, after = set(source["versions"]), set(restored["versions"])
-    return {"missing_by_eligibility": missing, "distinct_versions_lost": len(before - after),
-            "distinct_versions_gained": len(after - before)}
+    summary = {"missing_by_eligibility": missing, "distinct_versions_lost": len(before - after),
+               "distinct_versions_gained": len(after - before)}
+    # Keep identities in memory only until the separate search observation.
+    return summary, admitted
+
+
+def recovery_omission_ranks(admitted, before, after):
+    """Join lost selections to public search without inferring internal admission."""
+    left = {key: i for i, key in enumerate(before[0], 1)}
+    right = {key: i for i, key in enumerate(after[0], 1)}
+    return [dict(pack_rank=rank, positive_relevance=scored,
+                 source_search_rank=left.get(key), restored_search_rank=right.get(key))
+            for rank, key, scored in admitted]
 
 
 def recovery_support(items, required, path_by_session, record_counts, equivalents):
@@ -1512,10 +1530,7 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
         inventories[mode] = rows
         delta = recovery_diff(original, rows)
         report[mode] = {"export": delta, "inventory": backup["recoveryInventory"]["evidenceAdmission"]}
-        for surface in ("search", "pack"):
-            source_counts = collections.Counter(r[surface + "Eligibility"] for r in original.values())
-            if source_counts != collections.Counter(report[mode]["inventory"]["source" + surface.title()]):
-                raise Harness("source admission counts disagree with the private evidence inventory")
+        check_recovery_admission(original, report[mode]["inventory"], "source")
         if (delta["missing"] or delta["added"] or delta["unexpected_revisions"]
                 or delta["unexplained_transitions"]):
             raise Harness("export lost evidence or changed eligibility without a redaction revision")
@@ -1535,7 +1550,8 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
                 or restored.get("status") != ("degraded" if reduced else "completed")
                 or restored.get("importStatus") != "completed"
                 or sorted(degraded_codes(restored.get("degraded"))) != issues
-                or restored["counts"].get("evidenceSpansRestored") != len(rows)):
+                or type(restored["counts"].get("evidenceSpansRestored")) is not int
+                or restored["counts"]["evidenceSpansRestored"] != len(rows)):
             raise Harness("restore status, source manifest or evidence count mismatch")
         reread = call(mode + ".inventory", side, "backup", "create", "--redaction", "none")
         if reread.get("redactionLevel") != "none" or reread.get("status") != "completed":
@@ -1550,8 +1566,10 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
             raise Harness("recovered index rebuild did not succeed")
     instant = report["as_of"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
     comparisons = report["comparisons"] = []
+    admitted = {}
     for q in queries:
         selections = {}
+        evidence = {}
         for attempt in (1, 2):
             responses = query_stores(f"pack.{q['id']}.{attempt}", "pack", q["query"], "--read-only",
                                      "--as-of", instant, "--max-tokens", str(report["pack_tokens"]))
@@ -1559,8 +1577,9 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
                 if "ledgerPackId" in data:
                     raise Harness("read-only recovery pack returned a persisted receipt")
                 selection = recovery_selection(data.get("pack"))
-                checked[name]["pack"] += check_recovered_evidence(inventories[name], "pack", data["pack"]["items"])
-                if attempt == 2 and selections[name] != selection:
+                count = check_recovered_evidence(inventories[name], "pack", data["pack"]["items"])
+                checked[name]["pack"] += count
+                if attempt == 2 and (selections[name] != selection or evidence[name] != count):
                     # A later replay may be stable. Keep the original difference
                     # without storing query text, excerpts or citations.
                     previous = selections[name]
@@ -1571,7 +1590,7 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
                     }
                     raise Harness(f"non-repeatable recovery pack for {name} on {q['id']}",
                                   "recovery_pack_not_repeatable")
-                selections[name] = selection
+                selections[name], evidence[name] = selection, count
         source = selections["source"]
         required = set(q["relevant"])
         support = {name: recovery_support(data["pack"]["items"], required, path_by_session,
@@ -1580,10 +1599,12 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
         for mode in ("none", "minimal"):
             other = selections[mode]
             concepts = recovery_support_diff(support["source"], support[mode], inventories[mode])
+            omissions, admitted[q["id"], mode] = recovery_omissions(
+                responses["source"]["pack"]["items"], source, other, inventories[mode])
             comparisons.append({"query_id": q["id"], "mode": mode, **recovery_pack_delta(source, other),
                                 "source_count": len(source["ranked"]), "restored_count": len(other["ranked"]),
-                                **recovery_omissions(responses["source"]["pack"]["items"], source,
-                                                     other, inventories[mode]),
+                                "source_evidence": evidence["source"], "restored_evidence": evidence[mode],
+                                **omissions,
                                 "required_concepts": {"required": len(required), **concepts},
                                 "source_digests": {k: recovery_digest(v) for k, v in source.items()},
                                 "restored_digests": {k: recovery_digest(v) for k, v in other.items()}})
@@ -1598,15 +1619,20 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
     rows = {(row["query_id"], row["mode"]): row for row in comparisons}
     for q in queries:
         observed = {}
+        evidence = {}
         responses = query_stores(f"search.{q['id']}", "search", q["query"],
                                  "--as-of", instant, "--limit", "60")
         for name, data in responses.items():
             observed[name] = checked_search(data)
-            checked[name]["search"] += check_recovered_evidence(inventories[name], "search", data["results"])
+            evidence[name] = check_recovered_evidence(inventories[name], "search", data["results"])
+            checked[name]["search"] += evidence[name]
         for mode in ("none", "minimal"):
             row = rows[q["id"], mode]
             delta = recovery_search_diff(observed["source"], observed[mode])
+            delta.update(source_evidence=evidence["source"], restored_evidence=evidence[mode])
             row["search"] = delta
+            row["admitted_omission_ranks"] = recovery_omission_ranks(
+                admitted[q["id"], mode], observed["source"], observed[mode])
             row["first_observed_difference"] = (
                 "search" if delta["source_digest"] != delta["restored_digest"]
                 else "pack" if row["different"] else None)
@@ -2884,9 +2910,25 @@ def self_test(ee=None, keep=False):
         else:
             arm("duplicate identity cannot inflate pack precision", False)
         inventory = {"ev_a": denied, "ev_b": original}
+        counts = dict(admitted=1, denied=1, quarantined=0)
+        reported = dict(sourceSearch=counts, sourcePack=counts)
+        check_recovery_admission(inventory, reported, "source")
+        for name, value in (("boolean", True), ("float", 1.0), ("negative", -1)):
+            try:
+                check_recovery_admission(inventory, dict(reported, sourcePack=dict(counts, denied=value)), "source")
+            except Harness:
+                arm(f"reject {name} source admission count", True)
+            else:
+                arm(f"reject {name} source admission count", False)
         source = recovery_selection(selection(items))
         other = recovery_selection(selection([retained, dict(memory, content="use 0.9.1")]))
-        omissions = recovery_omissions(items, source, other, inventory)
+        omissions, admitted = recovery_omissions(items, source, other, inventory)
+        ranks = recovery_omission_ranks(admitted, (["ev_a", "ev_b"], {}), (["ev_b"], {}))
+        arm("lost duplicates join search by identity without retaining evidence",
+            ranks == [dict(pack_rank=4, positive_relevance=True, source_search_rank=2, restored_search_rank=1)])
+        ranks = recovery_omission_ranks([(1, "ev_c", False)], ([], {}), ([], {}))
+        arm("zero relevance and absence from both searches stay distinct",
+            ranks == [dict(pack_rank=1, positive_relevance=False, source_search_rank=None, restored_search_rank=None)])
         arm("withheld and still eligible versions stay distinct, including duplicate selections",
             omissions == {"missing_by_eligibility": {
                 "withheld": {"items": 1, "versioned": 1},
@@ -2905,9 +2947,9 @@ def self_test(ee=None, keep=False):
         arm("repeat report isolates score changes without exposing evidence",
             score_only["different"] == ["scores"] and score_only["first_rank_delta"] is None
             and item["content"] not in json.dumps(score_only))
-        same = recovery_omissions(items, source, moved, {"ev_a": original, "ev_b": original})
+        same, admitted = recovery_omissions(items, source, moved, {"ev_a": original, "ev_b": original})
         arm("rank-only differences lose no evidence or versions",
-            not any(row["items"] for row in same["missing_by_eligibility"].values())
+            not admitted and not any(row["items"] for row in same["missing_by_eligibility"].values())
             and not (same["distinct_versions_lost"] or same["distinct_versions_gained"]))
         try:
             recovery_omissions(items, source, other, {"ev_b": original})
