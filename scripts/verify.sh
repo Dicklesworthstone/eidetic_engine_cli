@@ -2605,6 +2605,7 @@ run_stage "Basic E2E Scripts" "./scripts/e2e_test.sh"
 # recovery after a grant. Reuse the candidate pinned at startup.
 # shellcheck disable=SC2016
 run_stage "Team Invite and Broker E2E" 'EE_TEST_LOG_PATH= EE_BINARY="$EE_BINARY" EE_EXPECTED_SHA256="$EE_BINARY_SHA256" EE_EXPECTED_COMMIT="${EE_VERIFICATION_SOURCE_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --verify HEAD)}" EE_E2E_TMPDIR="$E2E_TMPDIR_BASE" ./scripts/e2e_mesh_peer_enrollment.sh --live-invites'
+run_stage "Team Removal and Replay E2E" 'EE_TEST_LOG_PATH= EE_BINARY="$EE_BINARY" EE_EXPECTED_SHA256="$EE_BINARY_SHA256" EE_EXPECTED_COMMIT="${EE_VERIFICATION_SOURCE_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --verify HEAD)}" EE_E2E_TMPDIR="$E2E_TMPDIR_BASE" ./scripts/e2e_mesh_replay_convergence.sh --live-removals'
 
 # Gate 6.05: Agent-facing output budget guard for status and swarm brief.
 run_stage "Output Budget E2E (bd-kua65)" "./scripts/e2e_output_budget.sh"

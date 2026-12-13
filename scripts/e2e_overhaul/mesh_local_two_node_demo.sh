@@ -8,7 +8,7 @@ set -euo pipefail
 # stream goes to stdout or a fresh EE_TEST_LOG_PATH. Require exit zero and
 # the complete seven records ending in "complete". No arguments runs the
 # offline golden fixture.
-if [[ ( "${1:-}" == --live-join || "${1:-}" == --live-invites ) && $# == 1 ]]; then
+if [[ ( "${1:-}" == --live-join || "${1:-}" == --live-invites || "${1:-}" == --live-removals ) && $# == 1 ]]; then
     : "${EE_BINARY:?live runs need an explicit ee executable}"
     if [[ -n "${EE_TEST_LOG_PATH:-}" ]]; then
         # Never combine an interrupted proof with a later successful run.
@@ -35,7 +35,8 @@ import time
 
 binary = Path(sys.argv[1]).resolve()
 extended = sys.argv[2] == "--live-invites"
-deadline = time.monotonic() + (840 if extended else 360)
+removals = sys.argv[2] == "--live-removals"
+deadline = time.monotonic() + (840 if extended or removals else 360)
 root = Path(tempfile.mkdtemp(prefix="ee-live-join-", dir=os.getenv("EE_E2E_TMPDIR"))).resolve()
 owner, member = root / "owner", root / "member"
 owner.mkdir()
@@ -47,6 +48,8 @@ steps = []
 runtime = root / "run"
 runtime.mkdir(mode=0o700)
 hello_port = None
+observer = root / "observer"
+observer_port = None
 
 
 def require(ok, reason):
@@ -72,7 +75,8 @@ def step(label, expected):
         fields = dict(info, label=label, expected=expected, actual=actual,
                       ok=reason is None, failureReason=reason, step=len(steps) + 1)
         print(json.dumps(dict(schema="ee.test_event.v1",
-                              test_id="mesh.invite.live" if extended else "mesh.join.resume",
+                              test_id=("mesh.removal.live" if removals else
+                                       "mesh.invite.live" if extended else "mesh.join.resume"),
                               ts=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="microseconds"),
                               kind="assert_fail" if reason else "assert_ok", fields=fields,
                               elapsed_ms=round((time.monotonic() - started) * 1000, 3))), flush=True)
@@ -92,6 +96,9 @@ def command(home, *args, human=False):
                XDG_RUNTIME_DIR=str(runtime))
     if hello_port is not None:
         env["EE_MESH_HELLO_PORT"] = str(hello_port)
+    if home == observer:
+        env["EE_MESH_HELLO_PORT"] = str(observer_port)
+        env["XDG_RUNTIME_DIR"] = str(root / "observer-run")
     for kind in ("CONFIG", "DATA", "STATE", "CACHE"):
         env[f"XDG_{kind}_HOME"] = str(home / kind.lower())
     return dict(args=[str(binary), "--workspace", str(home), *args, *([] if human else ["--json"])],
@@ -128,11 +135,11 @@ def rows(home, sql):
         return conn.execute(sql).fetchall()
 
 
-def preview_state():
+def preview_state(*homes):
     # Compare the actual rows, including audit, grants and leases if present.
     # These snapshots never leave this process.
     state = []
-    for home in (owner, member):
+    for home in homes or (owner, member):
         db, = home.rglob("ee.db")
         with contextlib.closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=3)) as conn:
             conn.execute("BEGIN")
@@ -141,7 +148,7 @@ def preview_state():
                      "team_members", "mesh_origin_events", "mesh_peers", "audit_log"} <= tables,
                     "missing preview evidence")
             for name in sorted(tables):
-                if name.startswith(("mesh_", "team_")) or re.search("audit|lease|grant", name):
+                if name.startswith(("mesh_", "team_")) or re.search("audit|lease|grant|outbox|fanout|connection", name):
                     require(re.fullmatch(r"[a-zA-Z0-9_]+", name), "unknown table")
                     state.append((name, conn.execute(f'SELECT * FROM "{name}" ORDER BY 1').fetchall()))
     return state
@@ -285,6 +292,163 @@ def redeem(home, code):
     return len(rows(home, "SELECT invite_id FROM team_join_attempts WHERE phase='first_sync_complete'"))
 
 
+def confirm_removal(args, response, during=None):
+    import pty
+    with contextlib.ExitStack() as cleanup:
+        controller, terminal = pty.openpty()
+        cleanup.callback(os.close, controller)
+        cleanup.callback(os.close, terminal)
+        params = command(owner, *args, human=True)
+        params.update(stdin=terminal, stdout=terminal, stderr=terminal)
+        proc = subprocess.Popen(**params)
+        cleanup.callback(stop_process, proc)
+        output = bytearray()
+        while b"Type yes" not in output:
+            require(len(output) < 65536 and select.select([controller], [], [], timeout(45))[0],
+                    "missing removal prompt")
+            chunk = os.read(controller, 8192)
+            require(chunk and proc.poll() is None, "premature terminal exit")
+            output.extend(chunk)
+        require(all(word in output for word in (b"previewHash", b"originCutoffs", b"Already-synced",
+                b"remainingMembers", b"acknowledgementAudience", b"activeSigningKeys")),
+                "incomplete terminal review")
+        if during:
+            during()
+        require(os.write(controller, response) == len(response), "short terminal input")
+        code = proc.wait(timeout=timeout(45))
+        while select.select([controller], [], [], 0)[0]:
+            output.extend(os.read(controller, 8192))
+        scrub(output, b"")
+        require((b"team_member_removal_preview_stale" if during else b"cancelled") in output,
+                "wrong terminal refusal")
+        return code
+
+
+def pull_from(server, client):
+    # Register the single reviewed route. Both test machines use loopback.
+    node, = rows(client, "SELECT origin_node_id FROM team_members WHERE is_self=1")
+    handle = dict(rows(server, "SELECT origin_node_id, peer_id FROM mesh_peers WHERE enabled=1"))[node[0]]
+    proc = subprocess.Popen(**command(server, "mesh", "hello-responder", "run", "--peer", handle),
+                            stdin=subprocess.DEVNULL)
+    try:
+        line = read_line(proc.stdout)
+        scrub(line, b"")
+        ready = json.loads(line)["data"]
+        require(ready["running"] is True and ready["registeredRoutes"] == 1, "missing route")
+        invoke(client, "team", "sync")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        scrub(*proc.communicate(timeout=timeout(20)))
+
+
+def removal_scenarios():
+    actor, = rows(owner, "SELECT member_id FROM team_members WHERE is_self=1")
+    target, = rows(owner, "SELECT member_id FROM team_members WHERE is_self=0")
+    args = ("team", "members", "remove", "--member-id", target[0])
+
+    def review():
+        data = invoke(owner, *args, "--preview")
+        require(data["schema"] == "ee.team.members.remove.v1" and data["state"] == "preview"
+                and data["removalEventHash"] is None and data["memberId"] == target[0]
+                and re.fullmatch("[0-9a-f]{64}", data["previewHash"])
+                and data["targetNodeIds"] == [data["originNodeId"]]
+                and data["activeSigningKeys"][0]["nodeId"] == data["originNodeId"]
+                and data["manifestGeneration"] and data["materializerGeneration"]
+                and data["genesisEventHash"] and data["originCutoffs"]
+                and "Already-synced" in data["warning"], "incomplete removal preview")
+        return data
+
+    def stale(preview):
+        result = {}
+        error = invoke(owner, *args, "--preview-hash", preview["previewHash"], result=result)
+        require(error["code"] == "team_member_removal_preview_stale"
+                and "--preview" in error["details"]["previewCommand"], "wrong stale refusal")
+        return result["exit"]
+
+    with step("review", dict(exit=0, nodes=1, audience=1, unchanged=True)) as result:
+        before = preview_state()
+        old = review()
+        require(review() == old and old["acknowledgementAudience"] == [actor[0]], "unstable review")
+        info["inputSha256"] = hashlib.sha256(json.dumps(old, sort_keys=True).encode()).hexdigest()
+        result.update(exit=0, nodes=len(old["targetNodeIds"]), audience=len(old["remainingMembers"]),
+                      unchanged=before == preview_state())
+
+    with step("refusals", dict(exit=1, decline=1, eof=1, badArgs=1, selfTarget=1, unchanged=True)) as result:
+        error = invoke(owner, *args, result=result)
+        require(error["code"] == "team_member_removal_confirmation_required", "missing confirmation")
+        result.update(decline=confirm_removal(args, b"no\n"), eof=confirm_removal(args, b"\x04"),
+                      badArgs=refused(owner, *args, "--preview", "--preview-hash", old["previewHash"]),
+                      selfTarget=refused(owner, *args[:-1], actor[0], "--preview"))
+        result["unchanged"] = before == preview_state()
+
+    with step("stale", dict(exit=1, terminal=1, audience=2, unchanged=True)) as result:
+        def add_observer():
+            nonlocal before
+            issuer, code, invite_id = issue("foreground", True)
+            require(redeem(observer, code) == 1, "third member did not join")
+            finish(issuer)
+            require(status(invite_id) == "redeemed", "unredeemed invite")
+            before = preview_state(owner, member, observer)
+
+        result["terminal"] = confirm_removal(args, b"yes\n", add_observer)
+        result["exit"] = stale(old)
+        fresh = review()
+        require(fresh["previewHash"] != old["previewHash"], "audience change omitted")
+        result.update(audience=len(fresh["remainingMembers"]),
+                      unchanged=before == preview_state(owner, member, observer))
+
+    with step("pending_invite", dict(exit=1, pending=1, unchanged=True)) as result:
+        issuer, _, pending = issue("foreground", True)
+        issuer.send_signal(signal.SIGINT)
+        scrub(*issuer.communicate(timeout=timeout(20)))
+        require(status(pending) == "pending", "missing pending invite")
+        before = preview_state(owner, member, observer)
+        result["exit"] = stale(fresh)
+        current = review()
+        require(current["invalidatedInviteIds"] == [pending], "wrong pending invite")
+        result.update(pending=len(current["invalidatedInviteIds"]),
+                      unchanged=before == preview_state(owner, member, observer))
+
+    with step("commit_removal", dict(exit=0, events=1, active=2, pending=1, acknowledged=1,
+                                     generation=1, revoked=1, withdrawn=0, retry=1, unchanged=True)) as result:
+        prior = rows(owner, "SELECT event_hash FROM mesh_origin_events")
+        info["inputSha256"] = hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest()
+        receipt = invoke(owner, *args, "--preview-hash", current["previewHash"], result=result)
+        require(receipt["previewHash"] == current["previewHash"] and receipt["state"] == "removed"
+                and receipt["acknowledgedMemberIds"] == [actor[0]] and status(pending) == "revoked"
+                and "Already-synced" in receipt["warning"], "incorrect removal receipt")
+        after = preview_state(owner, member, observer)
+        result["retry"] = stale(current)
+        grants = dict(rows(owner, "SELECT peer_id, grant_generation FROM mesh_lane_grant_states"))
+        events = dict(rows(owner, "SELECT event_hash, payload_json FROM mesh_origin_events"))
+        require(json.loads(events[receipt["removalEventHash"]])["operation"] == "teamMemberRemoved",
+                "missing signed removal")
+        result.update(events=len(events) - len(prior), pending=len(receipt["pendingMemberIds"]),
+                      acknowledged=len(receipt["acknowledgedMemberIds"]),
+                      active=len(rows(owner, "SELECT member_id FROM team_members WHERE state='active'")),
+                      generation=grants[current["affectedPeerIds"][0]],
+                      revoked=len(rows(owner, "SELECT node_id FROM team_member_signing_keys WHERE state='revoked'")),
+                      withdrawn=sum("shareWithdraw" in event for event in events.values()),
+                      unchanged=after == preview_state(owner, member, observer))
+
+    with step("offline_catchup", dict(exit=0, pendingBefore=1, applied=1, pendingAfter=0,
+                                       activeRoutes=1, cachedCopy=True)) as result:
+        pending_sql = "SELECT removal_event_hash FROM team_removal_acknowledgements WHERE acknowledged_at IS NULL"
+        received = "SELECT payload_json FROM mesh_origin_events WHERE payload_json LIKE '%teamRemovalApplied%'"
+        require(not rows(observer, received), "offline observer already applied removal")
+        result["pendingBefore"] = len(rows(owner, pending_sql))
+        pull_from(owner, observer)
+        proofs = rows(observer, received)
+        require(len(proofs) == 1 and json.loads(proofs[0][0])["documentPayload"]["removalEventHash"]
+                == receipt["removalEventHash"], "no matching signed receipt")
+        pull_from(observer, owner)
+        result.update(exit=0, applied=len(proofs), pendingAfter=len(rows(owner, pending_sql)),
+                      activeRoutes=len(rows(owner, "SELECT peer_id FROM mesh_peers WHERE enabled=1")),
+                      cachedCopy=bool(rows(member, "SELECT event_hash FROM mesh_import_ledger")))
+        verify_files()
+
+
 def connect_responder(address):
     until = time.monotonic() + timeout(10)
     while True:
@@ -368,11 +532,16 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
             for block in iter(lambda: stream.read(1024 * 1024), b""):
                 digest.update(block)
         info["executableSha256"] = digest.hexdigest()
-        if extended:
+        if extended or removals:
             require(os.getenv("EE_EXPECTED_SHA256") == digest.hexdigest(), "missing or wrong digest")
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 hello_port = listener.getsockname()[1]
+                if removals:
+                    with socket.socket() as peer:
+                        peer.bind(("127.0.0.1", 0))
+                        observer_port = peer.getsockname()[1]
+                    (root / "observer-run").mkdir(mode=0o700)
             address = f"127.0.0.1:{hello_port}"
         require(os.getenv("EE_EXPECTED_SHA256", digest.hexdigest()) == digest.hexdigest(), "wrong binary")
         version = invoke(owner, "version")
@@ -380,7 +549,7 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
         require(re.fullmatch(r"[0-9a-f]{40}", commit) and version["source"]["gitDirty"] is False,
                 "unverified build")
         info["commit"] = commit
-        if extended:
+        if extended or removals:
             require(os.getenv("EE_EXPECTED_COMMIT") == commit, "wrong candidate revision")
         info["features"] = sorted(f["name"] for f in version["features"] if f["enabled"])
         for home in (owner, member):
@@ -519,6 +688,9 @@ with socket.socket() as gate, contextlib.ExitStack() as stack:
         result["importedEvents"] = data["firstSync"]["importedEvents"]
         require(snapshot(result, "first_sync_complete") == completed, "mutated completed join")
 
+    if removals:
+        removal_scenarios()
+
     if extended:
         with step("route_denied", dict(exit=3, busy=3, unchanged=True)) as result:
             before = preview_state()
@@ -588,12 +760,14 @@ if extended:
 order.extend(["before_grant", "granted_json", "granted_human", "resume", "offline_replay"])
 if extended:
     order.extend(["route_denied", "expiry", "broker_ready", "broker_correlation", "broker_lost"])
-with step("complete", dict(arms=15 if extended else 5, exit=0)) as result:
+if removals:
+    order.extend(["review", "refusals", "stale", "pending_invite", "commit_removal", "offline_catchup"])
+with step("complete", dict(arms=15 if extended else 11 if removals else 5, exit=0)) as result:
     require(steps == order, "missing or repeated step")
     result.update(arms=len(steps) - 1, exit=0)
 LIVE_JOIN
 elif (( $# != 0 )); then
-    echo 'usage: mesh_local_two_node_demo.sh [--live-join|--live-invites]' >&2
+    echo 'usage: mesh_local_two_node_demo.sh [--live-join|--live-invites|--live-removals]' >&2
     exit 2
 fi
 
