@@ -2033,7 +2033,7 @@ fn audit_harness_hook_install(
         duplicate_hook_count: counts_available.then_some(duplicate_hook_count),
         findings,
         repair_plan: harness_install_audit_repair_plan(target, settings_path, status),
-        docs: harness_install_audit_docs(),
+        docs: harness_install_audit_docs(snippets),
     }
 }
 
@@ -2552,7 +2552,13 @@ fn harness_install_audit_repair_plan(
     }
 }
 
-fn harness_install_audit_docs() -> Vec<HarnessHookInstallAuditDocLink> {
+fn harness_install_audit_docs(
+    snippets: &[HarnessHookSnippet],
+) -> Vec<HarnessHookInstallAuditDocLink> {
+    let journal_event = snippets
+        .iter()
+        .find(|snippet| snippet.id == "ee-journal-bash-failure")
+        .map_or("Bash failure", |snippet| snippet.event.as_str());
     vec![
         HarnessHookInstallAuditDocLink {
             id: "recall_hooks".to_owned(),
@@ -2569,8 +2575,8 @@ fn harness_install_audit_docs() -> Vec<HarnessHookInstallAuditDocLink> {
         HarnessHookInstallAuditDocLink {
             id: "journal_hooks".to_owned(),
             title: "Agent journal command-failure capture".to_owned(),
-            path: "README.md#agent-operating-loop".to_owned(),
-            hook_surface: "PostToolUseFailure journal".to_owned(),
+            path: "docs/agent-ux/journal-capture.md#hook-fed-capture".to_owned(),
+            hook_surface: format!("{journal_event} journal"),
         },
     ]
 }
@@ -3211,16 +3217,18 @@ if not isinstance(tool_input, dict):
 response = data.get("tool_response") or {}
 if not isinstance(response, dict):
     sys.exit(0)
-# Claude Code emits failures on PostToolUseFailure, with "Exit code N"
-# in the top-level error string and no tool_response object.
-error = data.get("error")
-if isinstance(error, str) and error.startswith("Exit code "):
-    first_line, separator, remainder = error.partition("\n")
-    try:
-        exit_code = int(first_line[len("Exit code "):])
-    except ValueError:
+# Claude sends a diagnostic instead of a tool_response. Never let its
+# text format override a structured PostToolUse result from Codex.
+event = data.get("hook_event_name") or data.get("hookEventName")
+if event == "PostToolUseFailure" or (event is None and not response):
+    error = data.get("error")
+    if not isinstance(error, str) or not error.startswith("Exit code "):
         sys.exit(0)
-    stderr_tail = remainder if separator else ""
+    first_line, _, stderr_tail = error.partition("\n")
+    code = first_line[len("Exit code "):].rstrip("\r")
+    if len(code) > 19 or not code.isascii() or not code.isdecimal():
+        sys.exit(0)
+    exit_code = int(code)
 else:
     exit_code = response.get("exit_code", response.get("exitCode", response.get("status")))
     if isinstance(exit_code, bool) or not isinstance(exit_code, (int, str)):
@@ -4046,6 +4054,9 @@ fn is_legacy_unmanaged_ee_hook_command(command: &str, snippet: &HarnessHookSnipp
             "4219e17718541be71bec15cb0c4cb74c0216661853e7d1e507b8075fea3f0014",
         ],
         "ee-journal-bash-failure" => &[
+            // v0.20.0 on PostToolUse, then the first failure-event wrapper.
+            "da06ee2e086dc8a8e8acd3d531eb2bff0ae5c419fa2028261205f74d27d33dde",
+            "563ab24983fbe13bf0d64bd0f6b399212b7eb91505dc4afd612838c2ca95649b",
             // Complete wrapper from main before context-window refresh.
             "01485b17ef1bbcefa428bc048dcd3713e05423ff4b03e3b78c1cda1239187790",
             "7c0e4b9c603619c8e92bf113db805b914ce0b16d15458db822443ec2acab3fd1",
@@ -6952,8 +6963,10 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
         ] {
             let mut event = serde_json::json!({
                 "cwd": workspace,
+                "hook_event_name": "PostToolUse",
                 "tool_name": "Bash",
                 "tool_input": {"command": command},
+                "error": "Exit code 2\nnot the structured result",
                 "tool_response": {"exitCode": "-9", "stderr": stderr},
             });
             event[field] = serde_json::json!(session);
@@ -7015,6 +7028,27 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
                 "tool_response": {"exit_code": code},
             }));
         }
+        for error in [
+            "Exit code 0",
+            "Exit code 1_2",
+            "Exit code 2 failed",
+            "Exit code 9223372036854775808",
+            "interrupted\nExit code 2",
+        ] {
+            events.push(serde_json::json!({
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls missing"},
+                "error": error,
+            }));
+        }
+        events.push(serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo fine"},
+            "tool_response": {"stdout": "fine", "stderr": "", "interrupted": false},
+            "error": "Exit code 2",
+        }));
         events.push(serde_json::json!({
             "tool_name": "Read",
             "tool_input": {"command": "cargo test"},
