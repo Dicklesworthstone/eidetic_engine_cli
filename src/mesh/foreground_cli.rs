@@ -6715,6 +6715,28 @@ max_bytes = 1048576
         let recovered = cache();
         assert!(recovered.local_body_hash.is_none());
         assert_eq!(receiver.get_memory(&id).unwrap().unwrap().content, "peer");
+        // Absence alone cannot settle the obligation while hydrated text
+        // survives. Another object's bytes cannot authorize replacement.
+        let alternate = tempfile::tempdir().unwrap();
+        let alternate_dir = crate::mesh::key_store::SecureLocalDir::open_or_create(
+            alternate.path(),
+            alternate.path().join(".ee/mesh-body-cache"),
+        )
+        .unwrap();
+        for object in [None, Some(b"else")] {
+            if let Some(content) = object {
+                alternate_dir.write_replace(&key, content).unwrap();
+            }
+            team::reconcile_team_body_cache(
+                &receiver,
+                ws,
+                Some(alternate.path()),
+                "2026-08-14T00:00:00Z",
+            )
+            .unwrap();
+            assert_eq!(cache(), recovered);
+            assert_eq!(receiver.get_memory(&id).unwrap().unwrap().content, "peer");
+        }
         let repair = || {
             team::reconcile_team_body_cache(&receiver, ws, Some(root), "2026-08-14T00:00:00Z")
                 .unwrap()

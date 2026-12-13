@@ -2995,25 +2995,26 @@ fn local_inbound_memory_id_for_body_row(
     connection: &DbConnection,
     workspace_id: &str,
     row: &crate::db::StoredMeshBodyCacheMetadata,
-) -> Option<String> {
+) -> Result<Option<String>, OriginStreamError> {
     if body_ref_field(row, "revisionId").is_some() {
-        return None;
+        return Ok(None);
     }
     if let Some(local_id) =
         body_ref_field(row, "localMemoryId").filter(|id| id.starts_with("mem_") && id.len() == 30)
     {
-        return Some(local_id);
+        return Ok(Some(local_id));
     }
-    let event_id = body_ref_field(row, "originEventId")?;
-    connection
-        .list_memories(workspace_id, None, false)
-        .ok()?
+    let Some(event_id) = body_ref_field(row, "originEventId") else {
+        return Ok(None);
+    };
+    Ok(connection
+        .list_memories(workspace_id, None, false)?
         .into_iter()
         .find(|memory| {
             memory.trust_class == "peer_human_attested"
                 && memory.provenance_uri.as_deref() == Some(event_id.as_str())
         })
-        .map(|memory| memory.id)
+        .map(|memory| memory.id))
 }
 
 /// After an authorized body lands in cache, replace the metadata stub so
@@ -3034,7 +3035,8 @@ fn hydrate_inbound_team_memory_body(
     let Some(origin_event_id) = body_ref_field(row, "originEventId") else {
         return Ok(());
     };
-    let Some(local_id) = local_inbound_memory_id_for_body_row(connection, workspace_id, row) else {
+    let Some(local_id) = local_inbound_memory_id_for_body_row(connection, workspace_id, row)?
+    else {
         return Ok(());
     };
     let Some(observed) = connection
@@ -3120,32 +3122,63 @@ fn replace_team_projection_in_current_transaction(
 
 /// Cache invalidation commits before this repair. A failed index enqueue
 /// must never roll an unavailable cache record back to "available".
+/// False means that eviction must wait for a later repair.
 fn retire_inbound_team_body(
     connection: &DbConnection,
     row: &crate::db::StoredMeshBodyCacheMetadata,
-) -> Result<(), OriginStreamError> {
-    if row.local_body_hash.is_none() || matches!(row.cache_status.as_str(), "available" | "staging")
+    cache: Option<&crate::mesh::key_store::SecureLocalDir>,
+) -> Result<bool, OriginStreamError> {
+    let pending = row.cache_status == "invalidated_pending_purge";
+    if !pending
+        && (row.local_body_hash.is_none()
+            || matches!(row.cache_status.as_str(), "available" | "staging"))
     {
-        return Ok(());
+        return Ok(false);
+    }
+    if body_ref_field(row, "revisionId").is_some() {
+        // The publisher keeps its own source memory.
+        return Ok(true);
     }
     let Some(event) = body_ref_field(row, "originEventId") else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some(id) = local_inbound_memory_id_for_body_row(connection, &row.workspace_id, row) else {
-        return Ok(());
+    let Some(id) = local_inbound_memory_id_for_body_row(connection, &row.workspace_id, row)? else {
+        return Ok(true);
     };
     let Some(memory) = connection.get_memory(&id)? else {
-        return Ok(());
+        return Ok(true);
     };
     let stub = team_history_stub(&memory.kind, &row.content_hash);
     if memory.workspace_id != row.workspace_id
         || memory.trust_class != "peer_human_attested"
         || memory.provenance_uri.as_deref() != Some(&event)
-        || memory.tombstoned_at.is_some()
-        || memory.content == stub
-        || !body_matches_cache_record(row, memory.content.as_bytes())
     {
-        return Ok(());
+        return Ok(false);
+    }
+    if memory.content == stub {
+        return Ok(true);
+    }
+    if memory.tombstoned_at.is_some() {
+        return Ok(false);
+    }
+    // Replaying a withdrawal can reconstruct the signed event reference but
+    // not the local digest. Only retire text identical to the retained copy.
+    // This comparison can never make a cache entry readable or replace a
+    // conflicting digest. Without either witness, leave the repair pending.
+    let bytes = memory.content.as_bytes();
+    let matches = if row.local_body_hash.is_some() {
+        body_matches_cache_record(row, bytes)
+    } else {
+        pending
+            && row.body_cache_key == team_body_cache_key(&row.logical_memory_id)
+            && body_ref_field(row, "localMemoryId").as_ref() == Some(&id)
+            && row.size_bytes.is_none()
+            && cache
+                .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten())
+                .is_some_and(|retained| retained == bytes)
+    };
+    if !matches {
+        return Ok(false);
     }
     connection.with_transaction_error(|| {
         if connection
@@ -3156,8 +3189,9 @@ fn retire_inbound_team_body(
             && connection.get_memory_superseded_at(&id)?.is_none()
         {
             replace_team_projection_in_current_transaction(connection, &memory, &stub)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     })
 }
 
@@ -4137,6 +4171,16 @@ pub fn reconcile_team_body_cache(
     workspace_path: Option<&std::path::Path>,
     produced_at: &str,
 ) -> Result<usize, OriginStreamError> {
+    reconcile_body_cache_rows(connection, workspace_id, workspace_path, produced_at, false)
+}
+
+fn reconcile_body_cache_rows(
+    connection: &DbConnection,
+    workspace_id: &str,
+    workspace_path: Option<&std::path::Path>,
+    produced_at: &str,
+    pending_only: bool,
+) -> Result<usize, OriginStreamError> {
     let rows = connection
         .list_mesh_body_cache_metadata(workspace_id)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
@@ -4148,6 +4192,9 @@ pub fn reconcile_team_body_cache(
     });
     let mut changed = 0_usize;
     for row in rows {
+        if pending_only && row.cache_status != "invalidated_pending_purge" {
+            continue;
+        }
         let next = match row.cache_status.as_str() {
             "invalidated_pending_purge" => {
                 // A missing root, an unreadable path or an unsupported flush
@@ -4185,19 +4232,19 @@ pub fn reconcile_team_body_cache(
             _ => None,
         };
         let Some(next) = next.filter(|next| *next != row.cache_status) else {
-            retire_inbound_team_body(connection, &row)?;
+            retire_inbound_team_body(connection, &row, cache.as_ref())?;
             continue;
         };
-        if next == "evicted" {
+        if next == "evicted" && !retire_inbound_team_body(connection, &row, cache.as_ref())? {
             // Keep the pending obligation if its source repair cannot commit.
-            retire_inbound_team_body(connection, &row)?;
+            continue;
         }
         let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
         meta.cache_status = next.to_owned();
         meta.cached_at = Some(produced_at.to_owned());
         if let Some(updated) = update_body_if_current(connection, &row, &meta)? {
             if next != "evicted" {
-                retire_inbound_team_body(connection, &updated)?;
+                retire_inbound_team_body(connection, &updated, cache.as_ref())?;
             }
             changed = changed.saturating_add(1);
         }
@@ -4354,7 +4401,25 @@ pub fn execute_team_steward_once(
     };
     let reconciled = reconcile_local_team_membership(connection, &workspace_id)?;
     let projects = reconcile_local_team_projects(connection)?;
-    let memories = reconcile_inbound_team_memories(connection, &workspace_id)?;
+    let reconcile_cache = |pending_only| {
+        reconcile_body_cache_rows(
+            connection,
+            &workspace_id,
+            workspace_path,
+            &chrono::Utc::now().to_rfc3339(),
+            pending_only,
+        )
+    };
+    let memories = match reconcile_inbound_team_memories(connection, &workspace_id) {
+        Err(error @ OriginStreamError::PayloadInvalid(_)) => {
+            // Independent withdrawals committed before the control scan failed.
+            // Never promote or hydrate another body on this path.
+            reconcile_cache(true)?;
+            return Err(error);
+        }
+        result => result?,
+    };
+    reconcile_cache(false)?;
     report.applied_additions = reconciled
         .applied_additions
         .saturating_add(projects.applied_additions)
@@ -4362,12 +4427,6 @@ pub fn execute_team_steward_once(
     report.applied_removals = reconciled
         .applied_removals
         .saturating_add(memories.applied_removals);
-    reconcile_team_body_cache(
-        connection,
-        &workspace_id,
-        workspace_path,
-        &chrono::Utc::now().to_rfc3339(),
-    )?;
     if let Some(path) = workspace_path {
         let (deferred, promoted) = retry_deferred_pairings(connection, &workspace_id, path)?;
         report.deferred_pairings = deferred;
