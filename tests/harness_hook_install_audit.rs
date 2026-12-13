@@ -19,6 +19,42 @@ use tempfile::TempDir;
 type TestResult = Result<(), String>;
 
 #[cfg(unix)]
+#[test]
+fn workspace_authority_is_rechecked_on_first_use_and_after_revocation() -> TestResult {
+    let root = TempDir::new().map_err(|error| error.to_string())?;
+    let output = Command::new("bash")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").ok_or("missing PATH")?)
+        .env("EE_BIN", env!("CARGO_BIN_EXE_ee"))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/e2e_recall_hooks.sh"))
+        .arg("--workspace-authority")
+        .arg(root.path())
+        .output()
+        .map_err(|error| error.to_string())?;
+    let report = successful(output)?;
+    assert_eq!(report["suite"], "workspace_authority");
+    let events = report["events"].as_array().ok_or("missing CLI events")?;
+    for turn in ["first", "grant", "revoked"] {
+        for surface in [
+            "source",
+            "search",
+            "pack",
+            "resume",
+            "preflight",
+            "SessionStart",
+            "PreToolUse",
+        ] {
+            let step = format!("{turn}.{surface}");
+            let count = events.iter().filter(|row| row["step"] == step).count();
+            assert_eq!(count, 1, "missing or repeated workspace check {step}");
+        }
+    }
+    assert_eq!(events.len(), 29);
+    println!("{report}");
+    Ok(())
+}
+
+#[cfg(unix)]
 fn isolated_command(program: &str, root: &Path) -> Command {
     let mut command = Command::new(program);
     command
@@ -1414,6 +1450,7 @@ fn install_audit_distinguishes_empty_counts_from_unavailable_settings() -> TestR
             br#"{"hooks":{"PreToolUse":[{"hooks":[42]}]}}"#.as_slice(),
             br#"{"hooks":{"PreToolUse":[{"hooks":[{}]}]}}"#.as_slice(),
             br#"{"hooks":{"PreToolUse":[{"hooks":[{"type":"command"}]}]}}"#.as_slice(),
+            br#"{"hooks":{"PostToolUse":[{"hooks":null}]}}"#.as_slice(),
             b"\xff".as_slice(),
         ] {
             fs::write(&settings_path, contents).map_err(|error| error.to_string())?;
@@ -1494,6 +1531,10 @@ fn install_audit_rejects_malformed_settings_without_rewriting_them() -> TestResu
             r#"{"hooks":{"PostToolUse":{}}}"#,
             "`PostToolUse` must be an array",
         ),
+        (
+            r#"{"hooks":{"PostToolUse":[{"hooks":null}]}}"#,
+            "`PostToolUse` must be an array",
+        ),
     ] {
         let temp = TempDir::new().map_err(|error| error.to_string())?;
         let settings_path = temp.path().join("settings.json");
@@ -1508,6 +1549,98 @@ fn install_audit_rejects_malformed_settings_without_rewriting_them() -> TestResu
         assert_eq!(error.code(), "configuration");
         assert!(error.message().contains(message), "{}", error.message());
         assert_eq!(fs::read_to_string(&settings_path).unwrap(), contents);
+    }
+    Ok(())
+}
+
+#[test]
+fn journal_event_matches_the_harness_audit_and_install_schema() -> TestResult {
+    let contract = include_str!("../docs/schemas/ee.hook.harness_install.v2.json");
+    let schema: Value = serde_json::from_str(contract).map_err(|error| error.to_string())?;
+    let events = schema
+        .pointer("/properties/snippets/items/properties/event/enum")
+        .and_then(Value::as_array)
+        .ok_or("missing snippet event enum")?;
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let path = temp.path().join("settings.json");
+    for (target, event) in [
+        (HarnessHookTarget::ClaudeCode, "PostToolUseFailure"),
+        (HarnessHookTarget::Codex, "PostToolUse"),
+    ] {
+        let report = generate_harness_hook_install(&options(target, &path, false, false))
+            .map_err(|error| error.message())?;
+        let journal = report
+            .snippets
+            .iter()
+            .find(|snippet| snippet.id == "ee-journal-bash-failure")
+            .ok_or("missing Bash journal snippet")?;
+        assert_eq!(journal.event, event);
+        assert_eq!(journal.matcher.as_deref(), Some("Bash"));
+        assert!(events.contains(&json!(event)), "schema rejects {event}");
+        let doc = report
+            .install_audit
+            .docs
+            .iter()
+            .find(|doc| doc.id == "journal_hooks")
+            .ok_or("missing journal audit help")?;
+        assert_eq!(doc.hook_surface, format!("{event} journal"));
+    }
+    Ok(())
+}
+
+#[test]
+fn install_audit_counts_both_claude_journal_events_and_repairs_only_owned_hooks() -> TestResult {
+    let target = HarnessHookTarget::ClaudeCode;
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let baseline = temp.path().join("baseline.json");
+    generate_harness_hook_install(&options(target, &baseline, true, false))
+        .map_err(|error| error.message())?;
+    let read = |path: &Path| fs::read(path).map_err(|error| error.to_string());
+    let fresh: Value = serde_json::from_slice(&read(&baseline)?).map_err(|e| e.to_string())?;
+    let current = "PostToolUseFailure";
+    let legacy = "PostToolUse";
+    let owned = &fresh["hooks"][current][0];
+    assert!(owned["hooks"][0]["command"].is_string());
+    let user = serde_json::json!({
+        "matcher": "Bash", "hooks": [{"type": "command", "command": "echo keep-me"}]
+    });
+    for (name, current_groups, duplicates) in [
+        ("absent", None, 0),
+        ("empty", Some(serde_json::json!([])), 0),
+        ("custom", Some(serde_json::json!([user])), 0),
+        ("both", Some(serde_json::json!([owned])), 1),
+    ] {
+        let settings = temp.path().join(format!("{name}.json"));
+        let mut document = fresh.clone();
+        let hooks = document["hooks"].as_object_mut().ok_or("missing hooks")?;
+        hooks.insert(legacy.to_owned(), serde_json::json!([owned, user]));
+        if let Some(groups) = current_groups {
+            hooks.insert(current.to_owned(), groups);
+        } else {
+            hooks.remove(current);
+        }
+        let original = serde_json::to_vec(&document).map_err(|e| e.to_string())?;
+        fs::write(&settings, &original).map_err(|e| e.to_string())?;
+        let report = generate_harness_hook_install(&options(target, &settings, false, false))
+            .map_err(|error| error.message())?;
+        assert_eq!(read(&settings)?, original, "{name}");
+        assert_eq!(report.install_audit.status, "stale_hook", "{name}");
+        assert_eq!(report.install_audit.duplicate_hook_count, Some(duplicates));
+        assert!(report.install_audit.findings.iter().any(|finding| {
+            finding.event.as_deref() == Some(current) && finding.message.contains("on PostToolUse.")
+        }));
+        let installed = generate_harness_hook_install(&options(target, &settings, true, false))
+            .map_err(|error| error.message())?;
+        assert_eq!(installed.install_audit.status, "fresh", "{name}");
+        let repaired: Value =
+            serde_json::from_slice(&read(&settings)?).map_err(|e| e.to_string())?;
+        assert_eq!(repaired["hooks"][legacy], serde_json::json!([user]));
+        let expected = if name == "custom" {
+            serde_json::json!([user, owned])
+        } else {
+            serde_json::json!([owned])
+        };
+        assert_eq!(repaired["hooks"][current], expected, "{name}");
     }
     Ok(())
 }
@@ -1651,7 +1784,7 @@ fn install_reclaims_released_wrappers_without_claiming_user_python() -> TestResu
     let wrappers = fixture["wrappers"].as_array().unwrap();
     assert_eq!(
         wrappers.len(),
-        18,
+        20,
         "exercise every published or prior-main body"
     );
     for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
@@ -1716,7 +1849,12 @@ fn install_reclaims_released_wrappers_without_claiming_user_python() -> TestResu
                         "type": "command", "command": legacy, "timeout": 10
                     }));
             }
-            let event = snippet.event.as_str();
+            // Reproduce mixed, unmarked Bash groups on the event where
+            // v0.20.0 and older releases installed them.
+            let event = match snippet.event.as_str() {
+                "PostToolUseFailure" => "PostToolUse",
+                event => event,
+            };
             let original = serde_json::to_vec_pretty(&serde_json::json!({
                 "hooks": {event: [mixed_group]}
             }))
@@ -1743,9 +1881,17 @@ fn install_reclaims_released_wrappers_without_claiming_user_python() -> TestResu
             let installed_doc: Value =
                 serde_json::from_slice(&installed_bytes).map_err(|error| error.to_string())?;
             let groups = installed_doc["hooks"][&snippet.event].as_array().unwrap();
-            assert_eq!(groups.len(), 2, "{target:?} {}", wrapper["sourceRefs"]);
-            assert_eq!(groups[0], expected_user_group, "custom Python must survive");
-            assert_eq!(groups[1]["hooks"][0]["command"], snippet.command);
+            if event == snippet.event.as_str() {
+                assert_eq!(groups.len(), 2, "{target:?} {}", wrapper["sourceRefs"]);
+                assert_eq!(groups[0], expected_user_group, "custom Python must survive");
+            } else {
+                assert_eq!(installed_doc["hooks"][event], json!([expected_user_group]));
+                assert_eq!(groups.len(), 1, "only the EE hook should move");
+            }
+            assert_eq!(
+                groups.last().unwrap()["hooks"][0]["command"],
+                snippet.command
+            );
             let repeated = generate_harness_hook_install(&opts).map_err(|error| error.message())?;
             assert!(repeated.written_paths.is_empty());
             assert_eq!(fs::read(&settings_path).unwrap(), installed_bytes);
@@ -1812,6 +1958,11 @@ fn install_recognizes_current_bodies_at_old_paths_but_preserves_edits() -> TestR
 #[test]
 fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets() -> TestResult {
     for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
+        let journal_event = if target == HarnessHookTarget::ClaudeCode {
+            "PostToolUseFailure"
+        } else {
+            "PostToolUse"
+        };
         let capture_event = match target {
             HarnessHookTarget::ClaudeCode => "Stop",
             HarnessHookTarget::Codex => "SessionEnd",
@@ -1916,7 +2067,7 @@ fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets()
         assert_eq!(audit.install_audit.duplicate_hook_count, Some(3));
         for (event, ee_hook_count) in [
             ("PreToolUse", 2),
-            ("PostToolUse", 1),
+            (journal_event, 1),
             ("SessionStart", 1),
             (capture_event, 3),
         ] {
@@ -1943,7 +2094,7 @@ fn install_audit_deduplicates_pre_015_legacy_unmanaged_ee_hooks_across_targets()
             .filter(|finding| finding.code == "stale_hook")
             .filter_map(|finding| finding.event.as_deref())
             .collect();
-        assert_eq!(stale_events, vec!["PostToolUse", "SessionStart"]);
+        assert_eq!(stale_events, vec![journal_event, "SessionStart"]);
         assert_eq!(
             sha256_hex(&fs::read(&settings_path).map_err(|e| e.to_string())?),
             pre_install_sha256,

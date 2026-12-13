@@ -4973,6 +4973,7 @@ impl ContextResponse {
             serving: None,
             data: ContextResponseData {
                 command: PACK_COMMAND,
+                ledger_pack_id: None,
                 embed_backend: EmbedBackend::HashFallback,
                 request,
                 recency_reference_unix_minute: None,
@@ -5039,6 +5040,7 @@ impl ContextResponse {
             serving: None,
             data: ContextResponseData {
                 command,
+                ledger_pack_id: None,
                 embed_backend,
                 request: request.clone(),
                 recency_reference_unix_minute: cached
@@ -5093,6 +5095,8 @@ impl ContextResponse {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ContextResponseData {
     pub command: &'static str,
+    /// Selection committed by this invocation. Never part of pack identity or L2.
+    pub ledger_pack_id: Option<String>,
     pub embed_backend: EmbedBackend,
     pub request: ContextRequest,
     /// UTC epoch minute used for recency. Live pack identity binds the
@@ -5516,7 +5520,7 @@ pub fn render_context_markdown_with_analysis(
             output.push_str(&format!(
                 "- **[{}]** {}\n",
                 d.severity.as_str(),
-                escape_markdown_text(&d.message)
+                escape_markdown_text(d.pack_message())
             ));
             if let Some(repair) = &d.repair {
                 output.push_str(&format!("  - *Repair:* {}\n", markdown_inline_code(repair)));
@@ -5949,6 +5953,43 @@ pub struct ContextResponseDegradation {
 }
 
 impl ContextResponseDegradation {
+    const HEURISTIC_NOTICE: &str = " are ranking heuristics, not calibrated confidence.";
+    const LIVE_CUTOFFS: &str = " This request used per-source cutoffs of ";
+
+    /// Preserve the decision and the affected sources in the prompt. The
+    /// fitted scores in the envelope can move with recency even when the
+    /// selected items and omissions are identical.
+    pub(crate) fn adaptive_filter_message<'a>(
+        decision: &str,
+        cutoffs: impl Iterator<Item = (&'a str, f64)>,
+    ) -> String {
+        let (sources, scores): (Vec<_>, Vec<_>) = cutoffs
+            .map(|(source, value)| (source, format!("{source}={value:.4}")))
+            .unzip();
+        format!(
+            "{decision} The cutoffs for {}{}{}{}.",
+            sources.join(", "),
+            Self::HEURISTIC_NOTICE,
+            Self::LIVE_CUTOFFS,
+            scores.join(", ")
+        )
+    }
+
+    /// Shared by the Markdown renderer and the degraded hash component.
+    /// A caller-specified threshold is a decision input and remains intact.
+    pub(crate) fn pack_message(&self) -> &str {
+        if matches!(
+            self.code.as_str(),
+            "context_filtered_results" | "context_evidence_below_relative_floor"
+        ) && let Some((decision, values)) = self.message.rsplit_once(Self::LIVE_CUTOFFS)
+            && decision.ends_with(Self::HEURISTIC_NOTICE)
+            && values.ends_with('.')
+        {
+            return decision;
+        }
+        &self.message
+    }
+
     /// Build a validated degradation entry for a context response.
     ///
     /// # Errors
@@ -6895,6 +6936,9 @@ pub fn assemble_draft_with_profile_and_options(
     )
 }
 
+// The attribute inspects the annotated function body. Guard the shared
+// selector and both MMR implementations as well as the entry points.
+#[determinism::required]
 pub fn assemble_draft_with_profile_and_options_seeded(
     profile: ContextPackProfile,
     query: impl Into<String>,
@@ -6914,6 +6958,7 @@ pub fn assemble_draft_with_profile_and_options_seeded(
     )
 }
 
+#[determinism::required]
 pub fn assemble_draft_with_profile_and_options_seeded_in_workspace(
     profile: ContextPackProfile,
     query: impl Into<String>,
@@ -6945,6 +6990,7 @@ pub fn assemble_draft_with_profile_and_options_seeded_in_workspace(
     }
 }
 
+#[determinism::required]
 fn assemble_draft_with_profile_and_options_seeded_inner(
     profile: ContextPackProfile,
     query: impl Into<String>,
@@ -7113,6 +7159,7 @@ fn ensure_vec_capacity<T>(values: &mut Vec<T>, candidate_count: usize) {
     }
 }
 
+#[determinism::required]
 fn assemble_mmr_draft(
     profile: ContextPackProfile,
     query: impl Into<String>,
@@ -7537,6 +7584,7 @@ fn assemble_mmr_draft(
     })
 }
 
+#[determinism::required]
 fn assemble_mmr_draft_reusing_workspace(
     profile: ContextPackProfile,
     query: impl Into<String>,

@@ -16,6 +16,11 @@
       "additionalProperties": false,
       "properties": {
         "command": { "type": "string", "const": "pack" },
+        "ledgerPackId": {
+          "type": "string",
+          "pattern": "^pack_[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+          "description": "Workspace selection record committed by this call. Use for pack replay or diff. Absent when no record was committed."
+        },
         "cards": {
           "type": "array",
           "description": "Presentation of measurements from the delivered pack. Card detail does not affect pack identity.",
@@ -164,7 +169,21 @@
                   "trust"
                 ],
                 "oneOf": [
-                  { "required": ["memoryId"] },
+                  {
+                    "required": ["memoryId"],
+                    "properties": {
+                      "entityKind": false, "ruleId": false, "evidenceSpanId": false,
+                      "entityRevision": false, "sessionId": false, "startLine": false, "endLine": false
+                    }
+                  },
+                  {
+                    "required": ["entityKind", "ruleId", "entityRevision"],
+                    "properties": {
+                      "entityKind": { "const": "rule" },
+                      "memoryId": false, "evidenceSpanId": false,
+                      "sessionId": false, "startLine": false, "endLine": false
+                    }
+                  },
                   {
                     "required": [
                       "entityKind",
@@ -175,20 +194,22 @@
                       "endLine"
                     ],
                     "properties": {
-                      "entityKind": { "const": "evidence_span" }
+                      "entityKind": { "const": "evidence_span" },
+                      "memoryId": false, "ruleId": false
                     }
                   }
                 ],
                 "additionalProperties": false,
                 "properties": {
                   "rank": { "type": "integer" },
-                  "memoryId": { "type": "string" },
-                  "entityKind": { "type": "string", "const": "evidence_span" },
-                  "evidenceSpanId": { "type": "string", "pattern": "^ev_" },
+                  "memoryId": { "type": "string", "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$" },
+                  "entityKind": { "type": "string", "enum": ["rule", "evidence_span"] },
+                  "ruleId": { "type": "string", "pattern": "^rule_[^\\s\\x00-\\x1f\\x7f-\\x9f]+$" },
+                  "evidenceSpanId": { "type": "string", "pattern": "^ev_[^\\s\\x00-\\x1f\\x7f-\\x9f]+$" },
                   "entityRevision": { "type": "string", "pattern": "^blake3:[0-9a-f]{64}$" },
-                  "sessionId": { "type": "string" },
-                  "startLine": { "type": "integer", "minimum": 1 },
-                  "endLine": { "type": "integer", "minimum": 1 },
+                  "sessionId": { "type": "string", "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$" },
+                  "startLine": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+                  "endLine": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
                   "section": { "type": "string" },
                   "content": { "type": "string" },
                   "contentRedacted": { "type": "boolean" },
@@ -327,6 +348,7 @@
     "summary": [
       "command",
       "embed_backend",
+      "ledgerPackId",
       "request",
       "pack",
       "budget",
@@ -334,7 +356,7 @@
       "pagination",
       "degraded"
     ],
-    "standard": ["command", "embed_backend", "request", "pack", "items", "pagination", "degraded"],
+    "standard": ["command", "embed_backend", "ledgerPackId", "request", "pack", "items", "pagination", "degraded"],
     "full": ["*"]
   },
   "$defs": {

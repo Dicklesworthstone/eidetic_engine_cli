@@ -91,6 +91,7 @@ expression: canonical_json_text(value)
     ],
     "embed_backend": "hash_fallback",
     "fallbackReason": null,
+    "ledgerPackId": "[PACK_ID]",
     "pack": {
       "advisoryBanner": {
         "advisoryCount": 0,

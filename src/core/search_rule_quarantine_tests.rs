@@ -1,6 +1,6 @@
 //! Real-store native-rule review-hold regressions. No indexed metadata is authority.
 
-use super::super::{ScoreSource, SearchDedupMode, SearchSourceMode, SpeedMode};
+use super::super::{ScoreSource, SearchDedupMode, SearchSourceMode, SpeedMode, simulate_ddl};
 use super::*;
 use crate::db::{CreateProceduralRuleInput, CreateWorkspaceInput, StoredFeedbackQuarantine};
 use crate::models::MemoryScope;
@@ -358,8 +358,11 @@ fn native_rule_hold_does_not_replace_or_release_a_callers_snapshot() -> TestResu
 fn unavailable_native_rule_quarantine_fails_closed_without_discarding_evidence() -> TestResult {
     let (_temp, options, db) = fixture()?;
     insert_rule(&db, RULE, Vec::new())?;
-    db.execute_raw("ALTER TABLE feedback_quarantine RENAME TO unavailable_feedback_quarantine")
-        .map_err(|error| error.to_string())?;
+    simulate_ddl(
+        &db,
+        "ALTER TABLE feedback_quarantine RENAME TO unavailable_feedback_quarantine",
+        "hide native rule quarantine before admission",
+    )?;
     let mut degraded = Vec::new();
     let admitted = admit_hits(
         &options,
@@ -376,8 +379,11 @@ fn unavailable_native_rule_quarantine_fails_closed_without_discarding_evidence()
             .message
             .contains("unavailable_feedback_quarantine")
     );
-    db.execute_raw("ALTER TABLE unavailable_feedback_quarantine RENAME TO feedback_quarantine")
-        .map_err(|error| error.to_string())?;
+    simulate_ddl(
+        &db,
+        "ALTER TABLE unavailable_feedback_quarantine RENAME TO feedback_quarantine",
+        "restore native rule quarantine after admission",
+    )?;
     assert_eq!(
         admit_hits(&options, vec![hit(RULE)], &mut Vec::new(), None).len(),
         1

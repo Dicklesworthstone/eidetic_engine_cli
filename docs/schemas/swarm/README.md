@@ -116,6 +116,47 @@ read-only `ee swarm work-packet --claim-gate --json` projection for answering
 whether a selected candidate may be claimed. `bd-1tlcd.1` closed with the CLI
 surface emitted by current builds, so the schema is marked shipped.
 
+### Reviewing an unknown edit scope
+
+When `unsafeReasons` includes `candidate_edit_scope_unknown`, inspect the
+exact Bead, its dependencies and the files it would touch. The candidate
+gate accepts `--reviewed-edit-scope` with `--candidate`. The review adds
+paths to any inferred scope. It cannot narrow the conflict check.
+
+For example, from the canonical repository root, inspect the mesh repair
+and record the SHA-256 of the tracker export at the time of review.
+
+```bash
+id=bd-reality-core-convergence-1azkt.123
+digest=$(shasum -a 256 .beads/issues.jsonl | awk '{print $1}')
+br show "$id" --json
+git status --short -- src/mesh/cache.rs src/mesh/team.rs
+```
+
+After reviewing both files, supply the original digest and a fresh
+Agent Mail snapshot for this workspace.
+
+```bash
+review=$(jq -cn --arg id "$id" --arg root "$(pwd -P)" --arg sha "$digest" \
+  '{candidateId:$id, workspace:$root, trackerSha256:$sha,
+    paths:["src/mesh/cache.rs","src/mesh/team.rs"]}')
+ee swarm work-packet --workspace . --claim-gate --include-rch \
+  --agent-mail-snapshot "$snapshot" --candidate "$id" \
+  --reviewed-edit-scope "$review" --json
+```
+
+The JSON input has a 16 KiB limit and accepts 1–32 distinct, existing
+files. Each path is relative to the repository root and at most 512 bytes.
+Use ASCII letters, digits, dots, underscores, hyphens and single forward
+slashes between components. Symlinks, traversal, hidden tracker data, Git
+metadata, glob patterns and trailing dots are rejected. Reinspect the
+candidate after any tracker change. Never automatically refresh the digest.
+
+Check `data.selectedCandidate.editScope.paths` and its `sourceRefs` for the
+reviewed digest. A conflict or unavailable authority still withholds the
+claim action. Use `--unsafe-plan` on the same request to inspect blockers.
+This command leaves Beads and reservations unchanged.
+
 The planned unsafe-claim plan contract is
 `ee.swarm.unsafe_claim_plan.v1`. It is the companion projection for an unsafe
 `ee.swarm.work_packet.claim_gate.v1` result: it preserves the original gate

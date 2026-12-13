@@ -1260,6 +1260,17 @@ fn two_index_builds_of_one_store_score_identically() -> TestResult {
         "--as-of",
         "2030-01-01T00:00:00Z",
     ])?;
+    let ids = std::collections::BTreeSet::from([
+        saved_pack_id(&packs[0])?,
+        saved_pack_id(&packs[1])?,
+        saved_pack_id(&repack)?,
+    ]);
+    ensure(ids.len() == 3, "independent writes reused a receipt")?;
+    ensure_equal(
+        &json_str(&packs[0], "/data/pack/hash", "original")?,
+        &json_str(&repack, "/data/pack/hash", "repeat")?,
+        "receipt allocation must not change a repeated pack hash",
+    )?;
     let first = canonical_context_stdout(packs[0].clone())?;
     let repacked = canonical_context_stdout(repack.clone())?;
     let scoring_is_deterministic = first == repacked;
@@ -1303,10 +1314,22 @@ fn two_index_builds_of_one_store_score_identically() -> TestResult {
     )
 }
 
+fn saved_pack_id(value: &JsonValue) -> Result<&str, String> {
+    let id = json_str(value, "/data/ledgerPackId", "committed pack")?;
+    ensure(
+        id.parse::<ee::models::PackId>().is_ok(),
+        "invalid ledger receipt",
+    )?;
+    Ok(id)
+}
+
 fn canonical_context_stdout(mut value: JsonValue) -> Result<Vec<u8>, String> {
     if !ee::obs::normalize_pack_slo_measurements(&mut value)? {
         return Err("backup context output missing producer SLO measurements".to_owned());
     }
+    // Each successful write has its own receipt. Check it at the call site
+    // before comparing the actual selection across independent invocations.
+    remove_json_pointer(&mut value, "/data/ledgerPackId");
     // A side-path restore is a new store. Trust is deliberately capped at the
     // transport boundary, index publication may select a different available
     // embedding backend, and graph source generations are store-local. Those
@@ -2488,6 +2511,10 @@ fn backup_restore_roundtrips_pack_history_and_query_surfaces() -> TestResult {
         &Some(true),
         "source pack succeeded",
     )?;
+    let original_id = saved_pack_id(&packed)?;
+    let later = run_ee(&["pack", "FrankenSQLite", "--workspace", &ws, "--json"])?;
+    let later_id = saved_pack_id(&later)?;
+    ensure(original_id != later_id, "distinct backup receipts")?;
     let created = run_ee(&[
         "backup",
         "create",
@@ -2525,8 +2552,59 @@ fn backup_restore_roundtrips_pack_history_and_query_surfaces() -> TestResult {
         .and_then(JsonValue::as_u64)
         .unwrap_or(0);
     ensure(
-        pack_records >= 1,
+        pack_records >= 2,
         format!("expected restored pack history, got {pack_records} records"),
+    )?;
+    for (id, original) in [(original_id, &packed), (later_id, &later)] {
+        let replay = run_ee(&[
+            "pack",
+            "replay",
+            id,
+            "--workspace",
+            &side_path_arg,
+            "--json",
+        ])?;
+        ensure(
+            replay["data"]["pack"]["id"] == id
+                && replay["data"]["pack"]["recordMetadataVerified"] == true
+                && replay["data"]["pack"]["packHash"]
+                    == json_str(original, "/data/pack/hash", "pack")?
+                && replay["data"]["replay"]["status"] == "available",
+            "private restore changed the original pack identity",
+        )?;
+        let expected = original["data"]["pack"]["items"]
+            .as_array()
+            .ok_or("pack items")?;
+        let actual = replay["data"]["replay"]["selectedItems"]
+            .as_array()
+            .ok_or("replay items")?;
+        ensure(
+            !expected.is_empty() && actual.len() == expected.len(),
+            "restored selection size",
+        )?;
+        for (item, saved) in expected.iter().zip(actual) {
+            ensure(
+                saved["memoryId"] == json_str(item, "/memoryId", "pack item")?
+                    && saved["rank"] == json_u64(item, "/rank", "pack item")?
+                    && saved["section"] == json_str(item, "/section", "pack item")?,
+                "private restore changed an ordered selection",
+            )?;
+        }
+    }
+    let diff = run_ee(&[
+        "pack",
+        "diff",
+        original_id,
+        later_id,
+        "--workspace",
+        &side_path_arg,
+        "--json",
+    ])?;
+    ensure(
+        diff["data"]["packA"]["id"] == original_id
+            && diff["data"]["packB"]["id"] == later_id
+            && diff["data"]["diff"]["summary"]["replayable"] == true,
+        "restored diff must compare both original receipts in order",
     )?;
     let searched = run_ee(&[
         "search",
@@ -3431,6 +3509,10 @@ fn backup_then_restore_preserves_every_memory_and_tag() -> TestResult {
         source_pack_elapsed.as_secs_f64(),
         restored_pack_elapsed.as_secs_f64() / source_pack_elapsed.as_secs_f64().max(0.001),
     );
+    ensure(
+        saved_pack_id(&source_context)? != saved_pack_id(&restored_context)?,
+        "new write in the restored store reused the source receipt",
+    )?;
     let restored_context_stdout = canonical_context_stdout(restored_context.clone())?;
     ensure_context_json_bytes_equal(
         &restored_context,

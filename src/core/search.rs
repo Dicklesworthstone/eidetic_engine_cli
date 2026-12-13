@@ -675,6 +675,8 @@ impl SimilarReport {
 pub struct SearchWorkspaceProbeState {
     pub runtime_profile: RuntimeProfileReport,
     pub output_redaction_enabled: bool,
+    /// An evaluation workspace has no ambient user store, even for diagnostics.
+    pub isolated_workspace: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -5057,7 +5059,8 @@ impl SearchHit {
 
     #[must_use]
     fn why(&self) -> String {
-        self.explanation
+        let mut reason = self
+            .explanation
             .as_ref()
             .map(|explanation| explanation.summary.clone())
             .unwrap_or_else(|| {
@@ -5068,7 +5071,21 @@ impl SearchHit {
                     self.score,
                     self.score_kind(),
                 )
-            })
+            });
+        if self.doc_id.starts_with("ev_")
+            && let Some(md) = &self.metadata
+        {
+            match md["selectionReason"].as_str() {
+                Some(REPEATED_PROMPT_REPLY) => reason.push_str(
+                    " Multiple sessions contain this response after the repeated prompt. It fills the last slot in place of another copy of the prompt.",
+                ),
+                Some(EARLIER_SESSION_EVIDENCE) => reason.push_str(
+                    " Two sessions contain this earlier message before identical replies. It replaces one duplicate and covers an additional query term.",
+                ),
+                _ => {}
+            }
+        }
+        reason
     }
 
     #[must_use]
@@ -11541,6 +11558,255 @@ fn truncate_hits_to_limit(hits: &mut Vec<SearchHit>, limit: u32) {
     }
 }
 
+const REPEATED_PROMPT_REPLY: &str = "repeated_prompt_reply";
+const EARLIER_SESSION_EVIDENCE: &str = "earlier_session_evidence";
+
+/// A page full of copies of the same question can hide the answer even
+/// when the engine retrieved it. Only use the already admitted, quality-
+/// ordered pool. The packer has its own selection policy and needs its
+/// whole candidate prefix.
+fn select_search_page(hits: &mut Vec<SearchHit>, limit: u32, query: &str) {
+    let size = limit as usize;
+    if size >= 2
+        && hits.len() > size
+        && let Some((slot, index, reason)) = corroborated_evidence(hits, size, query)
+    {
+        hits.swap(slot, index);
+        hits[slot..size].rotate_left(1);
+        if let Some(metadata) = hits[size - 1].metadata.as_mut() {
+            metadata["selectionReason"] = serde_json::Value::from(reason);
+        }
+    }
+    truncate_hits_to_limit(hits, limit);
+}
+
+fn corroborated_evidence(
+    hits: &[SearchHit],
+    size: usize,
+    query: &str,
+) -> Option<(usize, usize, &'static str)> {
+    // Live evidence hydration owns these fields. A hash or a truncated
+    // preview cannot establish that different sessions say the same thing.
+    fn turn<'a>(hit: &'a SearchHit, role: &str) -> Option<&'a serde_json::Value> {
+        let md = hit.metadata.as_ref()?;
+        (hit.doc_id.starts_with("ev_")
+            && md["producer_kind"] == "cass_import"
+            && md["span_kind"] == "message"
+            && md["role"] == role
+            && md["search_eligibility"] == "admitted"
+            && md["pack_eligibility"] == "admitted"
+            && md["secret_redaction_status"] == "clean"
+            && md["instruction_risk"] == "none"
+            && md["content_hash"]
+                .as_str()
+                .is_some_and(|hash| !hash.is_empty())
+            && (md["content_truncated"] == "false"
+                || md["content_truncated"].as_bool() == Some(false)))
+        .then_some(md)
+    }
+
+    fn span(md: &serde_json::Value) -> Option<(u64, u64)> {
+        let start = md["start_line"].as_str()?.parse::<u64>().ok()?;
+        let end = md["end_line"].as_str()?.parse::<u64>().ok()?;
+        (start > 0 && end >= start).then_some((start, end))
+    }
+
+    let (page, tail) = hits.split_at(size);
+    let first = page.first()?.metadata.as_ref()?;
+    let same_scope = |md: &serde_json::Value| {
+        [
+            "workspace_id",
+            "security_policy_epoch",
+            "screening_version",
+            "canonical_provenance_revision",
+        ]
+        .iter()
+        .all(|key| first[*key].as_str().is_some_and(|s| !s.is_empty()) && md[*key] == first[*key])
+    };
+    if first["role"] == "assistant" {
+        // Preserve different versions verbatim. Only an exact repeat can
+        // give up its slot, and both sessions must agree on the earlier
+        // evidence too. Never replace a correction with an older version.
+        let mut seen = BTreeMap::new();
+        let mut sessions = BTreeSet::new();
+        let mut pair = None;
+        for (position, hit) in page.iter().enumerate() {
+            let md = turn(hit, "assistant")?;
+            let session = md["session_id"].as_str()?;
+            let body = md["content"].as_str()?.strip_prefix("assistant: ")?;
+            let (start, _) = span(md)?;
+            if !same_scope(md) || session.is_empty() || !sessions.insert(session) {
+                return None;
+            }
+            if let Some(previous) = seen.insert(body, (session, start))
+                && pair.is_none()
+            {
+                pair = Some((position, body, [previous, (session, start)]));
+            }
+        }
+        let (slot, repeated, pair) = pair?;
+        let mut witnesses = [None, None];
+        let mut openings = [None, None];
+        for (offset, hit) in tail.iter().enumerate() {
+            let Some(md) = hit.metadata.as_ref() else {
+                continue;
+            };
+            if !hit.doc_id.starts_with("ev_") || md["role"] == "tool" {
+                continue;
+            }
+            let Some(i) = pair.iter().position(|(id, _)| md["session_id"] == *id) else {
+                continue;
+            };
+            // CASS can append a session summary after the last reply. It
+            // is neither a turn boundary nor a witness for either answer.
+            if md["producer_kind"] == "cass_import"
+                && md["span_kind"] == "summary"
+                && md.get("role").is_none()
+                && same_scope(md)
+            {
+                continue;
+            }
+            // A deeper search can also return the opening request. Check
+            // its position against the witness after scanning both sessions,
+            // since ranking need not follow transcript order.
+            if md["role"] == "user" {
+                let md = turn(hit, "user")?;
+                let (start, end) = span(md)?;
+                let prompt = md["content"].as_str()?.strip_prefix("user: ")?;
+                if !same_scope(md)
+                    || start != 1
+                    || prompt.trim().is_empty()
+                    || openings[i].is_some()
+                {
+                    return None;
+                }
+                openings[i] = Some((prompt, end));
+                continue;
+            }
+            // A second possible explanation makes attribution ambiguous.
+            let md = turn(hit, "assistant")?;
+            let (start, end) = span(md)?;
+            if !same_scope(md) || end >= pair[i].1 || witnesses[i].is_some() {
+                return None;
+            }
+            let body = md["content"].as_str()?.strip_prefix("assistant: ")?;
+            witnesses[i] = Some((body, size + offset, start));
+        }
+        let [Some((left, a, start_a)), Some((right, b, start_b))] = witnesses else {
+            return None;
+        };
+        match openings {
+            [None, None] => {}
+            [Some((p, end_a)), Some((q, end_b))]
+                if p == q && end_a < start_a && end_b < start_b => {}
+            _ => return None,
+        }
+        if left != right {
+            return None;
+        }
+        let mut terms = normalized_lexical_terms(query);
+        let words = normalized_lexical_terms(left);
+        terms.retain(|term| words.contains(term));
+        if terms.is_disjoint(&normalized_lexical_terms(repeated)) {
+            return None;
+        }
+        for body in seen.keys() {
+            let covered = normalized_lexical_terms(body);
+            terms.retain(|term| !covered.contains(term));
+            if terms.is_empty() {
+                return None;
+            }
+        }
+        return Some((slot, a.min(b), EARLIER_SESSION_EVIDENCE));
+    }
+    let prompt = turn(page.first()?, "user")?["content"].as_str()?;
+    let mut sessions = BTreeMap::new();
+    for (position, hit) in page.iter().enumerate() {
+        let md = turn(hit, "user")?;
+        let session = md["session_id"].as_str()?;
+        let (_, end) = span(md)?;
+        if session.is_empty()
+            || md["content"] != prompt
+            || !same_scope(md)
+            || sessions
+                .insert(session, (position, end, u64::MAX))
+                .is_some()
+        {
+            return None;
+        }
+    }
+    let terms = normalized_lexical_terms(query);
+    let mut subject = normalized_lexical_terms(prompt.strip_prefix("user: ").unwrap_or(prompt));
+    subject.retain(|term| terms.contains(term));
+    if subject.is_empty() {
+        return None;
+    }
+    // Rank order is not transcript order. An intervening user message
+    // can rank below its answer. Bound each witness by the next user
+    // turn visible in this admitted pool, allowing intervening tools.
+    for hit in tail {
+        if let Some(md) = hit.metadata.as_ref()
+            && hit.doc_id.starts_with("ev_")
+            && md["role"] == "user"
+            && let Some((_, end, boundary)) = sessions.get_mut(md["session_id"].as_str()?)
+        {
+            let (start, last) = span(md)?;
+            if last > *end {
+                *boundary = (*boundary).min(start);
+            }
+        }
+    }
+    let mut reply = None;
+    let mut supporters = BTreeSet::new();
+    let mut best = None;
+    for (offset, hit) in tail.iter().enumerate() {
+        let Some(md) = hit.metadata.as_ref() else {
+            continue;
+        };
+        if !hit.doc_id.starts_with("ev_") || md["role"] != "assistant" {
+            continue;
+        }
+        let session = md["session_id"].as_str()?;
+        let Some(&(position, end, boundary)) = sessions.get(session) else {
+            continue;
+        };
+        let (start, last) = span(md)?;
+        if start <= end || last >= boundary {
+            continue;
+        }
+        // An incomplete later reply in a represented session could be
+        // a correction. Don't infer agreement from the remaining subset.
+        let md = turn(hit, "assistant")?;
+        if !same_scope(md) {
+            return None;
+        }
+        let content = md["content"].as_str()?;
+        let words =
+            normalized_lexical_terms(content.strip_prefix("assistant: ").unwrap_or(content));
+        if terms.is_disjoint(&words) {
+            continue;
+        }
+        // Matching two unrelated halves of a query is not corroboration.
+        if subject.is_disjoint(&words) {
+            return None;
+        }
+        // Don't pick a side between different answers or versions. Choose
+        // the highest-ranked witness whose prompt remains on the page.
+        if reply.is_some_and(|previous| previous != content) {
+            return None;
+        }
+        reply = Some(content);
+        supporters.insert(session);
+        if position + 1 < size && best.is_none() {
+            best = Some(size + offset);
+        }
+    }
+    if supporters.len() < 2 {
+        return None;
+    }
+    Some((size - 1, best?, REPEATED_PROMPT_REPLY))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct RelevanceFloorCounts {
     considered: usize,
@@ -12253,29 +12519,33 @@ async fn run_search_inner_with_performance(
             let mut global_source_memories = BTreeMap::new();
             let mut global_feedback_snapshot = None;
             let mut pack_global_snapshot = None;
-            let global_run = global_store_frankensearch_hits(
-                cx,
-                options,
-                memory_filters,
-                read_connection,
-                &global_memory_policy,
-                options.as_of.is_none()
-                    && stale_anchor_floor(scoring_config.stale_anchor_penalty) < 1.0,
-                scoring_candidate_limit,
-                &mut degraded,
-                Some(&mut global_source_memories),
-                &mut global_feedback_snapshot,
-                scoring_reference_time,
-                &mut trace,
-                GlobalSearchExecution {
-                    mode: source_mode.applied,
-                    producer: fast_embedder_override.as_ref(),
-                    fusion_weights,
-                },
-                unpublished_source,
-                retrieval_only.then_some(&mut pack_global_snapshot),
-            )
-            .await;
+            let global_run = if workspace_state.is_some_and(|state| state.isolated_workspace) {
+                GlobalSearchResult::default()
+            } else {
+                global_store_frankensearch_hits(
+                    cx,
+                    options,
+                    memory_filters,
+                    read_connection,
+                    &global_memory_policy,
+                    options.as_of.is_none()
+                        && stale_anchor_floor(scoring_config.stale_anchor_penalty) < 1.0,
+                    scoring_candidate_limit,
+                    &mut degraded,
+                    Some(&mut global_source_memories),
+                    &mut global_feedback_snapshot,
+                    scoring_reference_time,
+                    &mut trace,
+                    GlobalSearchExecution {
+                        mode: source_mode.applied,
+                        producer: fast_embedder_override.as_ref(),
+                        fusion_weights,
+                    },
+                    unpublished_source,
+                    retrieval_only.then_some(&mut pack_global_snapshot),
+                )
+                .await
+            };
             search_checkpoint(cx)?;
             // The empty workspace executed no engine. In that case the
             // global lane owns the actual response mode, including on a miss.
@@ -12454,7 +12724,11 @@ async fn run_search_inner_with_performance(
             drop(global_feedback_snapshot);
             trace.record_elapsed("search::qualityScoring", quality_start);
             let truncate_start = Instant::now();
-            truncate_hits_to_limit(&mut above_floor, effective_limit);
+            if retrieval_only {
+                truncate_hits_to_limit(&mut above_floor, effective_limit);
+            } else {
+                select_search_page(&mut above_floor, effective_limit, &options.query);
+            }
             trace.record_elapsed("search::truncate", truncate_start);
             let preload_start = Instant::now();
             preload_returned_search_memories(
@@ -13255,7 +13529,7 @@ async fn run_diag_search_in_snapshot(
         None,
         &mut degraded,
     );
-    truncate_hits_to_limit(&mut above_floor, effective_limit);
+    select_search_page(&mut above_floor, effective_limit, &options.query);
     let kept = above_floor.len();
     let dropped = below_floor.len();
     let query_assist_candidates =
@@ -18500,6 +18774,7 @@ fn apply_tombstone_visibility_with_connection(
     let mut seal_lookup_failed = 0usize;
     let mut memory_lookup_failed = 0usize;
     let reference_time = options.as_of.unwrap_or_else(Utc::now);
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
 
     {
         let mut handle_loaded_memory =
@@ -18522,6 +18797,11 @@ fn apply_tombstone_visibility_with_connection(
                         seal_lookup_failed = seal_lookup_failed.saturating_add(1);
                         return None;
                     }
+                }
+                // Query suggestions and exclusion probes can arrive here
+                // independently of pre-ranking revision admission.
+                if !bodies.allows(connection, memory) {
+                    return None;
                 }
                 if memory.tombstoned_at.is_some() {
                     if options.include_tombstoned {
@@ -29233,6 +29513,7 @@ mod tests {
             let probe = SearchWorkspaceProbeState {
                 runtime_profile: test_runtime_profile(),
                 output_redaction_enabled: true,
+                isolated_workspace: false,
             };
             for (path, producer) in [
                 (&index_dir, Arc::clone(&old)),
@@ -32151,6 +32432,262 @@ mod tests {
             rerank_score: None,
             metadata: None,
             explanation: None,
+        }
+    }
+
+    fn repeated_question_candidates() -> Vec<SearchHit> {
+        let turn = |id: &str, session: &str, role: &str, line: &str, text: &str, score| {
+            let mut hit = synthetic_hit(id, score);
+            hit.metadata = Some(serde_json::json!({
+                "workspace_id": "workspace-a", "session_id": session, "role": role,
+                "start_line": line, "end_line": line, "content_hash": format!("hash-of-{id}"),
+                "producer_kind": "cass_import", "span_kind": "message",
+                "screening_version": "1", "security_policy_epoch": "2",
+                "canonical_provenance_revision": "1", "content_truncated": "false",
+                "search_eligibility": "admitted", "pack_eligibility": "admitted",
+                "secret_redaction_status": "clean", "instruction_risk": "none",
+                "content": format!("{role}: {text}")
+            }));
+            hit
+        };
+        let prompt = "Where are settings loaded?";
+        let answer = "The settings loader reads config.toml.";
+        vec![
+            turn("ev_1", "a", "user", "1", prompt, 0.9),
+            turn("ev_2", "b", "user", "1", prompt, 0.9),
+            turn("ev_3", "c", "user", "1", prompt, 0.9),
+            turn("ev_4", "other", "assistant", "2", answer, 0.8),
+            turn("ev_5", "c", "assistant", "2", answer, 0.7),
+            turn("ev_6", "a", "assistant", "3", answer, 0.6),
+        ]
+    }
+
+    fn repeated_reply_candidates() -> Result<Vec<SearchHit>, String> {
+        let mut hits = repeated_question_candidates();
+        hits.swap(1, 2);
+        for hit in &mut hits[..3] {
+            let md = hit.metadata.as_mut().ok_or("missing reply")?;
+            md["role"] = "assistant".into();
+            md["content"] = "assistant: Updated settings in 1.2.".into();
+            md["start_line"] = "7".into();
+            md["end_line"] = "7".into();
+        }
+        hits[2].metadata.as_mut().ok_or("missing version")?["content"] =
+            "assistant: Updated settings in 1.3.".into();
+        Ok(hits)
+    }
+
+    #[test]
+    fn repeated_reply_keeps_versions_and_requires_two_earlier_accounts() -> TestResult {
+        let hits = repeated_reply_candidates()?;
+        let query = "settings loader";
+        let mut result = hits.clone();
+        select_search_page(&mut result, 3, query);
+        assert_eq!(result[0].doc_id, "ev_1");
+        assert_eq!(result[1].doc_id, "ev_2");
+        assert_eq!(result[2].doc_id, "ev_5");
+        assert_eq!(result[2].score, hits[4].score);
+        assert!(result[2].why().contains("additional query term"));
+        let md = result[2].metadata.as_ref().ok_or("missing selection")?;
+        assert_eq!(md["selectionReason"], EARLIER_SESSION_EVIDENCE);
+        for rank in [3, 6] {
+            let mut summary = hits[5].clone();
+            summary.doc_id = "ev_7".into();
+            let md = summary.metadata.as_mut().ok_or("missing summary")?;
+            md.as_object_mut().ok_or("summary object")?.remove("role");
+            md["span_kind"] = "summary".into();
+            md["content"] = "summary: Updated settings".into();
+            md["start_line"] = "8".into();
+            md["end_line"] = "8".into();
+            let mut summarized = hits.clone();
+            summarized.insert(rank, summary.clone());
+            select_search_page(&mut summarized, 3, query);
+            assert_eq!(summarized[1].doc_id, "ev_2");
+            assert_eq!(summarized[2].doc_id, "ev_5");
+            for (key, value) in [
+                ("role", "user"),
+                ("role", "assistant"),
+                ("workspace_id", "other"),
+                ("span_kind", "message"),
+                ("producer_kind", "unknown"),
+            ] {
+                let mut ambiguous = hits.clone();
+                ambiguous.insert(rank, summary.clone());
+                ambiguous[rank].metadata.as_mut().ok_or("summary")?[key] = value.into();
+                select_search_page(&mut ambiguous, 3, query);
+                assert_eq!(ambiguous[1].doc_id, "ev_3");
+            }
+        }
+        for (index, key, value) in [
+            (0, "content", "assistant: Updated settings in 1.1."),
+            (1, "session_id", "a"),
+            (2, "content", "assistant: The settings loader changed."),
+            (3, "session_id", "a"),
+            (4, "content", "assistant: The loader reads new.toml."),
+            (4, "end_line", "7"),
+            (5, "workspace_id", "other"),
+            (5, "search_eligibility", "denied"),
+            (5, "secret_redaction_status", "redacted"),
+            (5, "content_truncated", "true"),
+        ] {
+            let mut uncertain = hits.clone();
+            uncertain[index].metadata.as_mut().ok_or("missing turn")?[key] = value.into();
+            select_search_page(&mut uncertain, 3, query);
+            assert_eq!(uncertain[1].doc_id, "ev_3", "{index} {key}");
+            assert_eq!(uncertain[2].doc_id, "ev_2");
+        }
+        for query in ["settings", "loader", "unrelated citrus"] {
+            let mut unchanged = hits.clone();
+            select_search_page(&mut unchanged, 3, query);
+            assert_eq!(unchanged[1].doc_id, "ev_3");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_reply_allows_only_matching_openings_before_both_witnesses() -> TestResult {
+        let hits = repeated_reply_candidates()?;
+        let query = "settings loader";
+        let mut prompts = repeated_question_candidates();
+        prompts[0].doc_id = "ev_7".to_owned();
+        prompts[2].doc_id = "ev_8".to_owned();
+        for rank in [3, 6] {
+            let mut paired = hits.clone();
+            paired.insert(rank, prompts[0].clone());
+            paired.insert(rank + 1, prompts[2].clone());
+            let mut result = paired.clone();
+            select_search_page(&mut result, 3, query);
+            assert_eq!(result[2].doc_id, "ev_5");
+            for (key, value) in [
+                ("session_id", "other"),
+                ("content", "user: Which settings should I change?"),
+                ("content", "user: "),
+                ("start_line", "unknown"),
+                ("end_line", "2"),
+                ("workspace_id", "other"),
+                ("pack_eligibility", "denied"),
+                ("content_truncated", "true"),
+            ] {
+                let mut ambiguous = paired.clone();
+                ambiguous[rank + 1].metadata.as_mut().ok_or("opening")?[key] = value.into();
+                select_search_page(&mut ambiguous, 3, query);
+                assert_eq!(ambiguous[1].doc_id, "ev_3", "{rank} {key}");
+            }
+            let mut intervening = prompts[0].clone();
+            intervening.doc_id = "ev_9".to_owned();
+            let md = intervening.metadata.as_mut().ok_or("next turn")?;
+            md["start_line"] = "5".into();
+            md["end_line"] = "5".into();
+            paired.insert(rank, intervening);
+            select_search_page(&mut paired, 3, query);
+            assert_eq!(paired[1].doc_id, "ev_3");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_prompt_reply_keeps_ranked_witness_and_its_question() -> TestResult {
+        let mut hits = repeated_question_candidates();
+        let expected = hits[5].clone();
+        select_search_page(&mut hits, 3, "settings loader");
+        let ids = hits.iter().map(|h| h.doc_id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, ["ev_1", "ev_2", "ev_6"]);
+        assert_eq!(hits[2].score, expected.score);
+        let md = hits[2].metadata.as_ref().ok_or("missing reply")?;
+        assert_eq!(md["session_id"], "a");
+        assert_eq!(md["content_hash"], "hash-of-ev_6");
+        assert_eq!(md["selectionReason"], REPEATED_PROMPT_REPLY);
+        assert!(hits[2].why().contains("repeated prompt"));
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_prompt_reply_respects_transcript_order_even_when_ranks_differ() -> TestResult {
+        for (session, role, line, expected) in [
+            ("a", "user", "2", "ev_3"),
+            ("a", "user", "3", "ev_3"),
+            ("a", "user", "4", "ev_6"),
+            ("a", "user", "unknown", "ev_3"),
+            ("a", "tool", "2", "ev_6"),
+            ("other", "user", "2", "ev_6"),
+        ] {
+            for rank in [3, 6] {
+                let mut hits = repeated_question_candidates();
+                let mut next = hits[0].clone();
+                next.doc_id = "ev_7".to_owned();
+                let md = next.metadata.as_mut().ok_or("missing prompt")?;
+                md["session_id"] = session.into();
+                md["role"] = role.into();
+                md["content"] = "What about the network timeout?".into();
+                md["start_line"] = line.into();
+                md["end_line"] = line.into();
+                hits.insert(rank, next);
+                select_search_page(&mut hits, 3, "settings loader");
+                assert_eq!(hits[2].doc_id, expected, "{session} {role} {line} {rank}");
+            }
+        }
+        let mut hits = repeated_question_candidates();
+        for hit in &mut hits[4..] {
+            hit.metadata.as_mut().ok_or("missing answer")?["content"] =
+                "assistant: The image loader failed.".into();
+        }
+        select_search_page(&mut hits, 3, "settings loader");
+        assert_eq!(hits[2].doc_id, "ev_3");
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_prompt_reply_preserves_distinct_or_uncertain_results() -> TestResult {
+        let baseline = repeated_question_candidates();
+        for (index, key, value) in [
+            (1, "workspace_id", "another"),
+            (1, "session_id", "a"),
+            (1, "start_line", "0"),
+            (1, "start_line", "2"),
+            (1, "content", "user: Where are settings loaded in 1.2.0?"),
+            (1, "content_truncated", "true"),
+            (1, "instruction_risk", "high"),
+            (4, "session_id", "a"),
+            (4, "start_line", "1"),
+            (4, "end_line", "1"),
+            (5, "end_line", "unknown"),
+            (4, "canonical_provenance_revision", "2"),
+            (4, "security_policy_epoch", "3"),
+            (4, "secret_redaction_status", "redacted"),
+            (4, "content_truncated", "true"),
+            (4, "content", "assistant: Settings moved to prefs.toml."),
+            (5, "producer_kind", "derived"),
+            (5, "content_hash", ""),
+            (5, "search_eligibility", "denied"),
+            (5, "pack_eligibility", "denied"),
+            (5, "role", "tool"),
+        ] {
+            let mut hits = baseline.clone();
+            hits[index].metadata.as_mut().ok_or("missing turn")?[key] = value.into();
+            select_search_page(&mut hits, 3, "settings loader");
+            assert_eq!(hits[2].doc_id, "ev_3", "{index} {key}");
+        }
+        for id in ["mem_2", "rule_2", "sess_2"] {
+            let mut hits = baseline.clone();
+            hits[1].doc_id = id.to_owned();
+            select_search_page(&mut hits, 3, "settings loader");
+            assert_eq!(hits[2].doc_id, "ev_3");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_prompt_reply_requires_supply_and_query_support() {
+        for query in ["", "user assistant", "unrelated citrus", "loader"] {
+            let mut hits = repeated_question_candidates();
+            select_search_page(&mut hits, 3, query);
+            assert_eq!(hits[2].doc_id, "ev_3");
+        }
+        for limit in [0, 1, 3, 100] {
+            let mut hits = repeated_question_candidates();
+            hits.truncate(3);
+            select_search_page(&mut hits, limit, "settings loader");
+            assert_eq!(hits.len(), limit.min(3) as usize);
         }
     }
 

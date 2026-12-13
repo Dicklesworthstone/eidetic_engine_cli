@@ -26,7 +26,7 @@ is what measurements run against.
 
 Measure an `ee` binary against it (report mode, see `probe.py --help`):
 
-    python3 scripts/real_shape_corpus/probe.py --ee target/debug/ee [--target-records 5000]
+    python3 scripts/real_shape_corpus/probe.py --ee /path/to/ee --target-records 5000
 
 By default the probe serves the corpus through `scripts/real_shape_corpus/cass_fixture.py`,
 a `cass` emulator for the `sessions`/`view`/`index`/`health` robot commands. Its
@@ -40,7 +40,7 @@ executable extracted from the published `cass-linux-amd64.tar.gz`:
     python3 scripts/real_shape_corpus/probe.py --ee /path/to/ee \
         --real-cass /path/to/cass \
         --cass-sha256 97ad59c2abb5442a0bccf883d43695c1424f455c5c882b7b72bb3231cc3c2e98 \
-        --target-records 4000 --enforce --out /tmp/ee-corpus-report
+        --target-records 4000 --enforce --keep
 
 The probe indexes a copy of the generated Claude and Codex transcripts in
 a private home and checks that CASS discovers each expected source. EE
@@ -109,6 +109,73 @@ invalid or missing locators, missing variant concepts, and inconsistent
 labeled/unlabeled counts. It also checks query references and rejects concepts
 listed as both relevant and distractors. Session and instance ordering do not
 change identity.
+
+## Which concepts could the agent have retrieved?
+
+On real CASS runs the probe reads every `evidence_spans` row with `ee db inspect`
+before querying. Each authored record must map to one stored span in the
+expected workspace and session. The probe checks the inclusive line, stored
+hash, provenance revision and policy epoch against the span's security
+metadata. Incomplete supply raises `real_corpus_insufficient_evidence` and exits 2.
+`--keep` retains the private inspection in `evidence.json` under the reported run
+root. Keep that file and the original synthetic transcripts out of public logs.
+
+For each task, `per_query[].concepts` lists the eligible, excluded, covered
+and missing concepts for the first five search hits, the selected pack and
+the answer citations. Search uses search admission. Packs and citations use
+pack admission. An abstention earns no citation credit. A repeated hit
+consumes a slot without covering another concept. Tasks without eligible
+evidence have a null completeness verdict and their own count.
+
+`metrics.eligible_concepts` separates tasks with zero, one and multiple
+eligible concepts. Real connector enforcement requires complete answers for
+at least half the single-concept tasks and at least one multi-concept task
+in each of search and pack. Missing either control group prevents a verdict.
+Citation counts remain diagnostic. Use report mode to inspect a failing
+measurement or `--enforce` to exit 1 on a missed threshold.
+
+The reviewed roster has 40 questions and 70 required query–concept pairs.
+The probe pins the digest of the original grades, distractors and query splits.
+The additional `incident_split` groups the timeout, storage, migration, Python
+fixture and borrow-error incidents with all their copies and corrections for
+replication. These incidents have prior measurements. A claim of improved
+ranking needs a separate, unseen sample.
+
+## Five-slot search experiment
+
+Run the real connector command above with `--selection-replay` in place of
+`--enforce`. This diagnostic leaves CLI ranking and pack selection unchanged.
+It measures separate requests for 5, 40 and 50 results. Within each query,
+all choices use the same 50-result response at depths 5, 20, 25, 40 and 50.
+Compare `prefix_equal` before assuming that changing the limit returns the
+same leading hits. The `--keep` option preserves the actual responses privately.
+
+The four choices use the original order, stored hash, session or full
+returned content. The last three take the first member of each group in
+rank order, then refill open slots in the original order. Truncated, protected
+and unclassified records stay separate. Session diversity alone says nothing
+about two records being interchangeable. Each group lists one-based positions
+in `ranked_ids` and `locators` so every item can be traced to its own source.
+An imported session summary keeps its original slot and receives no line-level
+credit. Unknown session identities stop the measurement.
+
+For each depth, `available` counts required concepts present in that prefix.
+`displaced` counts those that did not reach the five selected slots. Compare
+`gained` and `lost` against the raw first five for the same request. A change
+in version mentions needs review before inferring that advice changed.
+`useful_lexical_tokens` counts words and punctuation on the first hit that
+adds a required concept. `useful_pack_tokens` sums the CLI token estimates
+for those hits only when all were also selected by the pack. Missing estimates
+stay null. Response byte counts and p95 elapsed seconds come from the actual
+CLI requests, including process startup.
+
+`selection_replay.content_at_40` reports paired changes for the preselected
+depth. Each incident contributes its mean change in distinct required concepts.
+The 95% interval resamples whole incidents 10,000 times with seed 43. Clippy
+and rustfmt share one block because a question spans both. The interval stays
+null with fewer than two independent blocks. Review `new_off_incident` and
+`changed_version_mentions` alongside `lost_required`. A larger count can
+coexist with unrelated advice entering the five slots.
 
 ## Record shapes (mirrors Claude Code 2.0.x, Codex CLI 0.46)
 

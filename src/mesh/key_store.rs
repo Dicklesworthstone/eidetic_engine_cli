@@ -1043,6 +1043,16 @@ impl SecureLocalDir {
         }
     }
 
+    /// Only a verified absence on both sides of the directory flush can
+    /// complete a pending cache invalidation. Never follow a replaced path.
+    pub(crate) fn confirm_record_absent(&self, name: &str) -> Result<bool, KeyStoreError> {
+        if self.exists(name)? {
+            return Ok(false);
+        }
+        self.sync_dir()?;
+        Ok(!self.exists(name)?)
+    }
+
     fn sync_dir(&self) -> Result<(), KeyStoreError> {
         self.dir_handle
             .sync_all()

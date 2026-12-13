@@ -236,6 +236,186 @@ fn schema_doc(schema_id: &str) -> Result<Value, String> {
 }
 
 #[test]
+fn local_team_results_match_their_public_schema_exports() -> TestResult {
+    let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).map_err(|error| error.to_string())?;
+    let run = |args: &[&str], success: bool| -> Result<Value, String> {
+        let output = crate::isolated_ee::isolated_ee_command(root.path())?
+            .current_dir(&workspace)
+            .env_remove("EE_DATABASE_PATH")
+            .env_remove("EE_INDEX_DIR")
+            .args(["--json", "--workspace"])
+            .arg(&workspace)
+            .args(args)
+            .output()
+            .map_err(|error| error.to_string())?;
+        let value: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("{args:?} returned invalid JSON: {error}"))?;
+        if output.status.success() != success {
+            return Err(format!(
+                "{args:?} exited {:?}, code {}",
+                output.status.code(),
+                value["error"]["code"]
+            ));
+        }
+        Ok(value)
+    };
+    run(&["init"], true)?;
+    let registry = run(&["schema", "list"], true)?;
+    let entries = registry["data"]["schemas"].as_array().ok_or("no schemas")?;
+    let refused = run(&["team", "activity"], false)?;
+    assert_eq!(refused["schema"], "ee.error.v2");
+    assert_eq!(refused["error"]["code"], "usage");
+    assert!(refused.get("data").is_none());
+
+    // One local origin with no remote peers. Exercise the inactive view,
+    // a real membership, previews, and the skipped steward variant.
+    for (command, options) in [
+        ("team status", &[][..]),
+        ("team create", &["--name", "Example"]),
+        ("team members list", &[]),
+        ("team members reconcile", &[]),
+        ("team members revalidate", &[]),
+        ("team projects share", &["--name", "Example", "--path", "."]),
+        ("team projects list", &[]),
+        ("team projects reconcile", &[]),
+        ("team share history", &[]),
+        ("team share bodies", &[]),
+        ("team unshare bodies", &["--confirm"]),
+        ("team doctor", &[]),
+        ("team port show", &[]),
+        ("team idp status", &[]),
+        ("team activity", &["--as-of", "2026-01-01T00:00:00Z"]),
+        ("team steward once", &[]),
+        ("team fetch body", &["--key", "missing"]),
+        ("team pause", &[]),
+        ("team resume", &["--confirm"]),
+        ("team leave", &["--confirm"]),
+    ] {
+        let mut args: Vec<_> = command.split_whitespace().collect();
+        args.extend_from_slice(options);
+        let response = run(&args, true)?;
+        assert_eq!(response["schema"], "ee.response.v2", "{command}");
+        assert_eq!(response["success"], true, "{command}");
+        let data = &response["data"];
+        assert_eq!(data["command"], command);
+        let id = format!("ee.{}.v1", command.replace(' ', "."));
+        assert_eq!(data["schema"], id);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry["id"] == id && entry["category"] == "team")
+                .count(),
+            1,
+            "{command}"
+        );
+        let schema = run(&["schema", "export", &id], true)?;
+        assert_eq!(schema["title"], id);
+        let validate = |v: &Value| {
+            ee::testing::validate_json_schema_instance(v, &schema)
+                .map_err(|error| format!("{command} {error}"))
+        };
+        validate(data)?;
+        match command {
+            "team status" => assert_eq!(data["teamCount"], 0),
+            "team create" => {
+                assert_eq!(data["created"], true);
+                run(
+                    &[
+                        "remember",
+                        "Remember the apricot ledger.",
+                        "--level",
+                        "semantic",
+                        "--kind",
+                        "fact",
+                        "--no-propose-candidates",
+                    ],
+                    true,
+                )?;
+            }
+            "team members list" => {
+                assert_eq!(data["members"][0]["isSelf"], true);
+                assert_eq!(data["members"][0]["state"], "active");
+                for (pointer, invalid) in [
+                    ("/command", json!("team status")),
+                    ("/schema", json!("ee.team.status.v1")),
+                    ("/members/0/state", json!("unknown")),
+                    ("/admission/peerSnapshotCount", json!("many")),
+                    ("/budgets/schema", json!("ee.team.status.v1")),
+                ] {
+                    let mut changed = data.clone();
+                    *changed.pointer_mut(pointer).ok_or(pointer)? = invalid;
+                    assert!(validate(&changed).is_err(), "accepted {pointer}");
+                }
+            }
+            "team projects share" => assert_eq!(data["minted"], true),
+            "team projects list" => assert_eq!(data["projectCount"], 1),
+            "team share history" => assert_eq!(data["confirmed"], false),
+            "team share bodies" => {
+                assert_eq!(data["confirmed"], false);
+                assert_eq!(data["items"][0]["cacheStatus"], "metadata_only");
+                let mut invalid = data.clone();
+                invalid["items"][0]["cacheStatus"] = json!("invented");
+                assert!(validate(&invalid).is_err());
+                let mut invalid = data.clone();
+                invalid["representation"] = json!("withdrawn");
+                assert!(validate(&invalid).is_err());
+            }
+            "team unshare bodies" => {
+                assert_eq!(data["representation"], "withdrawn");
+                let mut invalid = data.clone();
+                invalid["confirmed"] = json!(false);
+                assert!(validate(&invalid).is_err());
+            }
+            "team steward once" => assert_eq!(data["variant"], "skipped"),
+            "team fetch body" => {
+                assert_eq!(data["cacheStatus"], "metadata_only");
+                assert!(data.get("bodyHex").is_none());
+                for (field, value) in [
+                    ("cacheStatus", json!("available")),
+                    ("cacheStatus", json!("invented")),
+                    ("bodyHex", json!("aa")),
+                    ("nonceHex", json!("ab")),
+                ] {
+                    let mut changed = data.clone();
+                    changed[field] = value;
+                    assert!(validate(&changed).is_err(), "accepted {field}");
+                }
+                let mut available = data.clone();
+                available["cacheStatus"] = json!("available");
+                available["sizeBytes"] = json!(1);
+                available["bodyHex"] = json!("aa");
+                validate(&available)?;
+                available["bodyHex"] = json!("a");
+                assert!(validate(&available).is_err());
+            }
+            "team pause" => {
+                assert_eq!(data["paused"], true);
+                let refused = run(&["team", "resume"], false)?;
+                assert_eq!(refused["schema"], "ee.error.v2");
+                assert!(refused.get("data").is_none());
+            }
+            "team resume" => {
+                assert_eq!(data["paused"], false);
+                assert_eq!(data["pauseGeneration"], 2);
+            }
+            "team leave" => {
+                let mut invalid = data.clone();
+                invalid["state"] = json!("active");
+                assert!(validate(&invalid).is_err());
+                let members = run(&["team", "members", "list"], true)?;
+                let exported = run(&["schema", "export", "ee.team.members.list.v1"], true)?;
+                ee::testing::validate_json_schema_instance(&members["data"], &exported)?;
+                assert_eq!(members["data"]["members"][0]["state"], "removed");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn docs_schema_files_are_strict_draft_2020_12_documents() -> TestResult {
     for (schema_id, file_name) in SCHEMA_DOCS {
         let schema = read_json(&schema_path(file_name))?;
@@ -3824,6 +4004,9 @@ fn validate_json_schema(
     root_schema: &Value,
     path: &str,
 ) -> TestResult {
+    if matches!(schema, Value::Bool(false)) {
+        return Err(format!("{path} is forbidden by the schema"));
+    }
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         let target = resolve_local_ref(root_schema, reference)?;
         return validate_json_schema(value, target, root_schema, path);
@@ -4041,6 +4224,86 @@ fn pack_schema_checks_item_properties_beside_the_identity_one_of() -> TestResult
     *rank = json!("first");
     if validate_json_schema(&response, &schema, &schema, "$").is_ok() {
         return Err("ee.pack.v2 accepted a string item rank".to_owned());
+    }
+    Ok(())
+}
+
+#[test]
+fn pack_schema_preserves_distinct_batch_and_stream_identities() -> TestResult {
+    for (id, path) in [
+        (
+            "ee.pack.v2",
+            "/properties/data/properties/pack/properties/items/items",
+        ),
+        ("ee.pack.stream.v1", "/$defs/itemFrame"),
+    ] {
+        let schema = read_json(&schema_path(&format!("{id}.json")))?;
+        let definition = schema.pointer(path).ok_or("missing pack item schema")?;
+        let mut item = json!({
+            "rank": 1, "section": "procedural_rules", "content": "verify",
+            "estimatedTokens": 3, "scores": {}, "why": "selected", "provenance": [], "trust": {}
+        });
+        if id == "ee.pack.stream.v1" {
+            item["schema"] = json!(id);
+            item["kind"] = json!("item");
+            item["seq"] = json!(0);
+            item["packId"] = json!("pack_stream_1");
+        }
+        let mut standalone = definition.clone();
+        standalone["$defs"] = schema["$defs"].clone();
+        let check = |value: &Value| ee::testing::validate_json_schema_instance(value, &standalone);
+        let reject = |value: &Value| {
+            if check(value).is_ok() {
+                return Err(format!("{id} accepted invalid pack item {value}"));
+            }
+            Ok(())
+        };
+        reject(&item)?;
+        item["memoryId"] = json!("");
+        reject(&item)?;
+        item["memoryId"] = json!("mem_1");
+        check(&item)?;
+        item["sessionId"] = Value::Null;
+        reject(&item)?;
+        item.as_object_mut()
+            .ok_or("missing item")?
+            .remove("sessionId");
+        item["entityKind"] = json!("rule");
+        item["ruleId"] = json!("rule_1");
+        item["entityRevision"] = json!(format!("blake3:{}", "a".repeat(64)));
+        reject(&item)?;
+        item.as_object_mut()
+            .ok_or("missing item")?
+            .remove("memoryId");
+        check(&item)?;
+        item["ruleId"] = json!("rule_");
+        reject(&item)?;
+        item["ruleId"] = json!("rule_1");
+        item["entityKind"] = json!("evidence_span");
+        reject(&item)?;
+        item["evidenceSpanId"] = json!("ev_1");
+        item["sessionId"] = json!("sess_1");
+        item["startLine"] = json!(1);
+        item["endLine"] = json!(3);
+        reject(&item)?;
+        item.as_object_mut().ok_or("missing item")?.remove("ruleId");
+        check(&item)?;
+        for (field, invalid) in [
+            ("evidenceSpanId", json!("ev_")),
+            ("sessionId", json!("sess_1\n")),
+            ("sessionId", json!("invalid id")),
+            ("endLine", json!(u64::from(u32::MAX) + 1)),
+            ("startLine", json!(0)),
+            ("entityRevision", json!("blake3:invalid")),
+        ] {
+            let mut altered = item.clone();
+            altered[field] = invalid;
+            reject(&altered)?;
+        }
+        item.as_object_mut()
+            .ok_or("missing item")?
+            .remove("entityRevision");
+        reject(&item)?;
     }
     Ok(())
 }

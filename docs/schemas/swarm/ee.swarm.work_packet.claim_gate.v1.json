@@ -153,6 +153,7 @@
     },
     "candidateEditScope": {
       "type": "object",
+      "description": "Union of inferred paths and files explicitly reviewed for this requested candidate. A reviewed_scope.tracker_sha256= source reference binds that review to the workspace tracker. Missing or stale authority prevents a claim even for known paths.",
       "required": ["state", "paths", "sourceRefs"],
       "additionalProperties": false,
       "properties": {

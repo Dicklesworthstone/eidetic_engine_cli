@@ -140,6 +140,13 @@ fn validate_json_schema_value(
     root_schema: &Value,
     path: &str,
 ) -> TestResult {
+    if let Value::Bool(accepts) = schema {
+        return if *accepts {
+            Ok(())
+        } else {
+            Err(format!("{path} is forbidden by the schema"))
+        };
+    }
     if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
         let pointer = reference
             .strip_prefix('#')
@@ -1429,6 +1436,21 @@ mod tests {
             || validate_json_schema_instance(&serde_json::json!(2), &enum_schema).is_ok()
         {
             return Err("numeric const/enum accepted a mathematically distinct value".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn json_schema_boolean_properties_reject_even_explicit_null() -> TestResult {
+        let schema = serde_json::json!({"properties": {"allowed": true, "forbidden": false}});
+        validate_json_schema_instance(&serde_json::json!({"allowed": null}), &schema)?;
+        for value in [
+            Value::Null,
+            Value::Bool(false),
+            serde_json::json!({"nested": 1}),
+        ] {
+            let invalid = serde_json::json!({"forbidden": value});
+            assert!(validate_json_schema_instance(&invalid, &schema).is_err());
         }
         Ok(())
     }

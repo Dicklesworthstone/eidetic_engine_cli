@@ -47,6 +47,10 @@ USAGE
     scripts/check-production-reachability.py
     scripts/check-production-reachability.py --json
     scripts/check-production-reachability.py --self-test
+
+Exit 0 means the complete scan matched the baseline, 1 means it differed,
+and 3 means the scan could not establish reachability. JSON mode emits one
+object on stdout and sends diagnostics to stderr.
 """
 
 from __future__ import annotations
@@ -60,6 +64,7 @@ import tempfile
 from pathlib import Path
 
 BASELINE = "scripts/production-reachability-baseline.txt"
+SCHEMA = "ee.production_reachability.v1"
 
 # Surfaces to audit: (file, regex matching the function names that are surface).
 # Deliberately explicit. A gate that guesses which functions matter produces
@@ -202,12 +207,15 @@ def in_ranges(line_no: int, ranges: list[tuple[int, int]]) -> bool:
 
 
 def rust_files(root: Path) -> list[Path]:
+    def fail_walk(error: OSError) -> None:
+        raise error
+
     out = []
     for base in ("src", "tests", "benches"):
         start = root / base
-        if not start.is_dir():
+        if base != "src" and not start.exists():
             continue
-        for dirpath, dirnames, filenames in os.walk(start):
+        for dirpath, dirnames, filenames in os.walk(start, onerror=fail_walk):
             dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != "target"]
             for name in filenames:
                 if name.endswith(".rs"):
@@ -216,10 +224,9 @@ def rust_files(root: Path) -> list[Path]:
 
 
 def read(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+    if not path.is_file():
+        raise OSError(f"Expected a readable file at {path}")
+    return path.read_text(encoding="utf-8")
 
 
 def audit(root: Path, surfaces: list[tuple[str, str]]) -> dict:
@@ -265,6 +272,7 @@ def audit(root: Path, surfaces: list[tuple[str, str]]) -> dict:
             continue
         resolved += 1
         text = text_cache[path]
+        before = examined
         def_re = re.compile(DEF_RE_TEMPLATE.format(name=name_pat), re.M)
         for m in def_re.finditer(text):
             fname = m.group(1)
@@ -321,6 +329,8 @@ def audit(root: Path, surfaces: list[tuple[str, str]]) -> dict:
                         "test_references": test_refs,
                     }
                 )
+        if examined == before:
+            findings.append({"surface": rel, "name": None, "issue": "no production definition matched"})
     # Tree-wide module reachability across src/**.rs (bd-6czxg Clause 2).
     src_files = [f for f in files if f.is_relative_to(root / "src")]
     mod_decls: list[tuple[Path, int, str, Path, bool]] = []
@@ -498,7 +508,7 @@ def audit(root: Path, surfaces: list[tuple[str, str]]) -> dict:
             )
 
     return {
-        "schema": "ee.production_reachability.v1",
+        "schema": SCHEMA,
         "surfacesExamined": examined,
         "modulesExamined": modules_examined,
         # SCOPE, reported because this gate's function pass is scoped to SURFACES
@@ -512,8 +522,6 @@ def audit(root: Path, surfaces: list[tuple[str, str]]) -> dict:
 
 def load_baseline(root: Path) -> set[str]:
     path = root / BASELINE
-    if not path.is_file():
-        return set()
     out = set()
     for line in read(path).splitlines():
         line = line.strip()
@@ -522,19 +530,35 @@ def load_baseline(root: Path) -> set[str]:
     return out
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=".")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--self-test", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.self_test:
         return self_test()
 
-    root = Path(args.root).resolve()
-    report = audit(root, SURFACES)
-    baseline = load_baseline(root)
+    report = {"schema": SCHEMA}
+    errors = []
+    try:
+        root = Path(args.root).resolve()
+        report = audit(root, SURFACES)
+        errors.extend(f"{f['surface']} ({f['issue']})" for f in report["testOnly"] if not f["name"])
+        if not report["surfacesExamined"] and not errors:
+            errors.append("No production functions examined")
+        baseline = load_baseline(root)
+    except (OSError, UnicodeError) as exc:
+        errors.append(str(exc))
+    # Comparing a partial population with the baseline would report missing
+    # definitions as newly wired and could even certify an empty checkout.
+    if errors:
+        if args.json:
+            print(json.dumps(dict(report, status="incomplete", errors=errors), sort_keys=True))
+        for error in errors:
+            print(f"[reachability] INCOMPLETE: {error}", file=sys.stderr)
+        return 3
     found = {f["name"] for f in report["testOnly"] if f.get("name")}
 
     new = sorted(found - baseline)
@@ -542,6 +566,7 @@ def main() -> int:
     report["baselineSize"] = len(baseline)
     report["newViolations"] = new
     report["baselinedButNowReachable"] = fixed
+    report["status"] = "fail" if new or fixed else "pass"
 
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -583,7 +608,7 @@ def main() -> int:
             print(f"    {n}", file=sys.stderr)
         print("  A baseline that keeps wired entries is an ignore-list.", file=sys.stderr)
         status = 1
-    if status == 0:
+    if status == 0 and not args.json:
         print(
             "[reachability] OK -- no test-only surface beyond the accepted baseline, "
             f"WITHIN the {report['surfaceFilesResolved']} declared surface file(s). "
@@ -601,6 +626,9 @@ def main() -> int:
 
 
 def self_test() -> int:
+    from contextlib import redirect_stderr, redirect_stdout
+    from io import StringIO
+
     arms: list[tuple[str, bool]] = []
 
     def arm(label: str, ok: bool) -> None:
@@ -743,6 +771,52 @@ def self_test() -> int:
             "a missing surface file is reported, not silently passed",
             any(f.get("issue") == "surface file not found" for f in rep2["testOnly"]),
         )
+
+        # Exercise the command's final decision. The old CLI discarded the
+        # nameless finding above before comparing names with the baseline.
+        for case, code, verdict in [
+            ("empty", 3, "incomplete"),
+            ("partial", 3, "incomplete"),
+            ("no-definitions", 3, "incomplete"),
+            ("unreadable", 3, "incomplete"),
+            ("no-baseline", 3, "incomplete"),
+            ("new", 1, "fail"),
+            ("fixed", 1, "fail"),
+            ("clean", 0, "pass"),
+        ]:
+            checkout = root / case
+            checkout.mkdir()
+            if case != "empty":
+                (checkout / "src/core").mkdir(parents=True)
+                (checkout / "src/core/doctor_fixers.rs").write_text(
+                    "fn fix_example() {}\n", encoding="utf-8")
+                if case != "partial":
+                    (checkout / "src/search").mkdir()
+                    (checkout / "src/search/scoring.rs").write_bytes({
+                        "no-definitions": b"// no production code\n",
+                        "unreadable": b"\xff",
+                    }.get(case, b"fn final_score() {}\nfn rank() { final_score(); }\n"))
+                if case != "no-baseline":
+                    (checkout / "scripts").mkdir()
+                    (checkout / BASELINE).write_text({
+                        "new": "",
+                        "fixed": "fix_example\nfinal_score\n",
+                    }.get(case, "fix_example\n"), encoding="utf-8")
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                actual = main(["--root", str(checkout), "--json"])
+            label = f"CLI {case} emits one JSON verdict and exits {code}"
+            try:
+                payload = json.loads(stdout.getvalue())
+            except json.JSONDecodeError:
+                arm(label, False)
+                continue
+            arm(label,
+                actual == code and isinstance(payload, dict) and payload.get("status") == verdict
+                and bool(payload.get("errors")) == (code == 3)
+                and payload.get("newViolations", []) == (["fix_example"] if case == "new" else [])
+                and payload.get("baselinedButNowReachable", []) == (["final_score"] if case == "fixed" else [])
+                and bool(stderr.getvalue()) == (code != 0))
 
         # MODULE REACHABILITY ARMS (bd-6czxg Clause 2):
         # 1. A `'{'` char literal inside a #[cfg(test)] mod must not unbalance

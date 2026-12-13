@@ -280,6 +280,24 @@ use `reranked`. Relevance floors, score summaries, calibration intervals, and
 context packing all consume the normalized relevance projection rather than
 comparing those native scales.
 
+If every slot in an `ee search` page repeats the same user prompt from
+different CASS sessions, the last slot can show a reply instead. At least two
+of those sessions must contain the same complete reply sharing a query term
+with the prompt. A later user turn in the retrieved pool ends the window
+for that session, even if the user turn ranks below the reply. The search
+can only check the turns it retrieved. Conflicting matches leave the page
+unchanged. The reply keeps its score and provenance. Its `metadata.selectionReason` is
+`repeated_prompt_reply`, and `why` explains the choice.
+
+On a page of assistant replies, two exact copies from different sessions
+can also hide an explanation. If both sessions contain the same earlier
+message and it covers an additional query term, search can show it in
+the last slot. It marks the message `earlier_session_evidence`. Distinct
+versions keep their order.
+
+Request the limit you intend to display. The first five hits of a
+longer page can differ from `--limit 5`. A one-hit request keeps the top hit.
+
 Optional reranking has a 20-second inference budget. If it cannot complete,
 search preserves the fusion results and reports `rerank_model_unavailable`
 with the runtime reason. Reduce `search.rerank_top_k` for expensive documents,
@@ -833,6 +851,13 @@ and extra EE command counts in `data.installAudit.findings[].hookCounts`.
 `duplicateEventCount` counts affected events; `duplicateHookCount` counts
 extra commands. Counts are `null` when settings cannot be inspected.
 
+If `--install` reports a malformed event, check every group under that
+event, including older managed entries. Each group needs a `hooks` array
+and each command hook needs a string `command`. Claude Code upgrades also
+check the old `PostToolUse` event before moving failure logging to
+`PostToolUseFailure`. A shape error leaves settings, backup and undo receipt
+unchanged. Use `--print --json` to inspect the plan before retrying.
+
 ### JSON output and exit codes
 
 Machine readers should inspect the JSON contract before trusting a result:
@@ -1081,15 +1106,15 @@ for snapshot lifecycle rules.
 
 ### Pack replay evidence
 
-Use `ee pack replay <pack-id> --json` when you need to explain what a historical
-pack actually selected from its persisted ledger. Replay is forensic: it reads
-the stored ledger only after its hash, shape, invariants, and containing-record
-bindings pass, then emits a current-policy-redacted public projection. Missing
-or untrusted ledgers produce empty replay selections rather than falling back
-to denormalized item rows. Replay does not claim that a fresh search would make
-the same choices today. Use a new `ee pack` run when you want
-live re-retrieval against current memories, indexes, graph snapshots, and trust
-state.
+Save `data.ledgerPackId` from `ee pack --json` or its context alias. Calls with
+the same `data.pack.hash` can commit different records. JSONL includes the ID
+in its header and streams in the successful trailer (`packId` identifies the
+stream). Read-only calls, cache-only hits, failed writes and minimal output omit it.
+
+Run `ee pack replay <pack-id> --json` in the same workspace. Replay checks ledger
+hash, shape, invariants and record bindings, then applies current redaction policy.
+Missing or untrusted ledgers yield empty selections without a fallback to item rows.
+Run `ee pack` again for live retrieval against current data, indexes, graphs and trust.
 
 Use `ee pack diff <old-pack-id> <new-pack-id> --json` when a later pack changed
 and you need to separate selection, freshness, redaction, trust, or derived-asset
@@ -1537,10 +1562,12 @@ and [`docs/agent-ux/team.md`](docs/agent-ux/team.md).
 | Command | Purpose |
 |---|---|
 | `ee team create --name <name> --json` | Create the origin team and turn mesh on unless explicitly disabled |
-| `ee team invite [--wait] --json` | Mint a one-use invite; `--wait` stays until the joiner's first sync |
-| `ee team join --invite <code> --json` | Redeem the invite over live TCP and import origin genesis |
+| `ee team invite --json` | Print a private one-use code and serve it until redemption or expiry unless a broker confirms the route |
+| `ee team join --dry-run --invite-stdin --json` | Check the checksum, embedded expiry and local prerequisites without contacting the inviter or consuming the code |
+| `ee team join --invite-stdin --json` | Read the invite from stdin, redeem it over TCP and verify the first metadata sync |
 | `ee team status --json` | Members, pending invites, budgets, last-sync, and reachability |
 | `ee team members list --json` | Receiver-derived membership; not a config nickname list |
+| `ee team members remove --member-id <id> --preview --json` | Review a peer removal, then pass the returned `data.previewHash` as `--preview-hash`. Already-synced copies remain on the peer. |
 | `ee team doctor --json` | Team health: broker port, admission, invites, projects, rematerialize |
 | `ee team steward once --json` | Apply pending EventFetch/BodyFetch, hydrate stubs, enqueue index jobs |
 | `ee team share history --json` | Preview or share signed origin history (metadata) |
@@ -1550,6 +1577,23 @@ and [`docs/agent-ux/team.md`](docs/agent-ux/team.md).
 | `ee team projects reconcile --json` | Rematerialize origin `teamProjectShared` rows |
 | `ee search "<q>" --memory-scope team --json` | Recall hydrated teammate text with `teamProvenance` |
 | `ee pack "<task>" --memory-scope team --json` | Pack the same teammate memories with provenance |
+
+Keep the invite output private. The default lifetime is 72 hours.
+Use `--ttl 30m` to shorten it. Any admitted holder can redeem it, even
+when you give it a display label with `--for`. After an interruption use
+`ee team invite --wait --resume <invite-id>` to serve the same pending
+invite without printing the code again. On a Unix terminal, run
+`ee team join` and paste at the hidden prompt. For automation, pipe a
+single line to `--invite-stdin`. Keep codes out of arguments and environment
+variables. Older codes without checksums need to be reissued.
+
+Exit zero from a live `ee team join` means membership and the first metadata sync
+are saved. If the grant is saved but sync is incomplete, the CLI exits 6
+with `team_join_incomplete` and `error.details.phase` set to `granted`.
+Make sure the inviter's responder is running, then repeat
+`ee team join --invite-stdin --json` in the same workspace with the same
+options and the original invite on stdin. It resumes the saved grant.
+After completion, a retry can report zero new events without contacting the inviter.
 
 ### Import & ingestion
 
@@ -2057,8 +2101,8 @@ Full annotated example:
 # ~/.config/ee/config.toml
 
 [storage]
-# Active overrides: --database/--index-dir > EE_DATABASE_PATH/EE_INDEX_DIR >
-# .ee/config.toml > user config > <workspace>/.ee/{ee.db,index} (EE_FS_BOUNDARY enforced).
+# --database/--index-dir > EE_DATABASE_PATH/EE_INDEX_DIR > .ee/config.toml > user config > <workspace>/.ee/{ee.db,index}
+# Project paths must stay below the workspace without symlinks or '..'. Use flags, environment or user config for external storage within EE_FS_BOUNDARY.
 database_path = "~/.local/share/ee/ee.db"
 index_dir     = "~/.local/share/ee/indexes"
 

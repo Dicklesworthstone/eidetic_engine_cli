@@ -24,12 +24,13 @@
 # shrinks, and moving a line here costs you a named, verified covering command.
 #
 # ---------------------------------------------------------------------------
-# The mesh campaign wrappers (7).
+# Remaining mesh campaign wrappers. Live replay and cache checks now run in
+# scripts/verify.sh and have their own assertions.
 #
 # These contain NO assertions. Each is a 29-63 line RCH dispatch wrapper that
 # emits scenario events and then shells out to a cargo test target, refusing to
 # run at all when `rch` is absent (exit 2). The assertions live in src/mesh
-# unit tests and in tests/integration_g_m.rs, both of which CI already runs.
+# unit tests and in tests/suites/integration_g_m.rs, both run by verification.
 #
 # Retiring them loses zero assertion coverage. What it does lose is the
 # RCH-remote execution posture and the per-scenario outcome events — real, but
@@ -40,16 +41,13 @@
 # ---------------------------------------------------------------------------
 e2e_mesh_admission.sh | cargo test --workspace --lib --jobs 1 mesh:: | none
 e2e_mesh_anti_entropy_protocol.sh | cargo test --workspace --bins --tests --examples | none
-e2e_mesh_peer_enrollment.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_privacy_redaction_authorization.sh | cargo test --workspace --bins --tests --examples | none
-e2e_mesh_replay_convergence.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_selective_sync.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_share_preview.sh | cargo test --workspace --bins --tests --examples | none
 e2e_backup_roundtrip.sh | cargo test --workspace --bins --tests --examples | none
 e2e_br_concurrent_race.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_anti_entropy_model.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_audit_forensics.sh | cargo test --workspace --bins --tests --examples | none
-e2e_mesh_cache_retention.sh | cargo test --workspace --bins --tests --examples | none
 e2e_mesh_surrogate_audit.sh | cargo test --workspace --bins --tests --examples | none
 # Pure RCH/Cargo test wrappers retired 2026-12-10 (bd-reality-core-convergence-1azkt.83):
 # determinism_proptest.sh wraps integration_n_r property_query_and_pack::*,

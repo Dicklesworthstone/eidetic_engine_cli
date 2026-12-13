@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 #[path = "support/isolated_ee.rs"]
@@ -343,8 +343,356 @@ fn pack_quality_artifact_paths_are_reported() -> TestResult {
 }
 
 #[test]
+fn pack_quality_ignores_unrelated_global_writes_without_a_model() -> TestResult {
+    let root = tempfile::Builder::new()
+        .prefix("ee-pack-quality-global-")
+        .tempdir()
+        .map_err(|error| error.to_string())?
+        .keep();
+    let evaluate = || -> Result<Value, String> {
+        let output = isolated_ee::isolated_ee_command(&root)?
+            .args(["--json", "eval", "run", "release_failure", "--pack-quality"])
+            .output()
+            .map_err(|error| error.to_string())?;
+        let mut value: Value =
+            serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+        if !output.status.success() || value["success"] != true {
+            return Err(format!("release control failed: {value}"));
+        }
+        scrub_pack_quality_report(&mut value)?;
+        let comparison = &value["data"]["report"]["comparisons"][0];
+        assert_eq!(
+            comparison["actual_selected_ids"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(
+            comparison["actual_degradation_codes"],
+            serde_json::json!(["embed_model_unavailable"])
+        );
+        Ok(value)
+    };
+    let empty = evaluate()?;
+    write_unrelated_global(&root)?;
+    assert_eq!(empty, evaluate()?);
+    Ok(())
+}
+
+fn write_unrelated_global(root: &Path) -> TestResult {
+    let write = isolated_ee::isolated_ee_command(root)?
+        .current_dir(root)
+        .args([
+            "remember",
+            "--global",
+            "Before release verify the unrelated global workflow.",
+            "--level",
+            "semantic",
+            "--kind",
+            "rule",
+            "--json",
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if !write.status.success() || !root.join("xdg-data/ee/global/ee.db").is_file() {
+        return Err(format!(
+            "failed to seed the isolated global store: {write:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn pack_quality_batch_reports_every_case_and_propagates_regressions() -> TestResult {
+    let root = &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval");
+    let mut expected = BTreeSet::new();
+    for fixture in ee::eval::discover_fixtures(root).map_err(|error| error.to_string())? {
+        let scenario =
+            ee::eval::load_scenario(&fixture.scenario_path).map_err(|error| error.to_string())?;
+        if let Some(quality) = scenario.pack_quality_expectations {
+            for case in quality.cases {
+                assert!(expected.insert((fixture.fixture_id.clone(), case.case_id)));
+            }
+        }
+    }
+    assert_eq!(expected.len(), 13, "review changes to the evaluated corpus");
+    let mut binary = std::fs::File::open(env!("CARGO_BIN_EXE_ee")).map_err(|e| e.to_string())?;
+    let mut digest = blake3::Hasher::new();
+    std::io::copy(&mut binary, &mut digest).map_err(|e| e.to_string())?;
+    let binary_hash = digest.finalize().to_hex().to_string();
+    let mut baseline: Option<BTreeMap<String, Value>> = None;
+    for populated in [false, true] {
+        let home = isolated_ee::outside_workspace_tempdir()?.keep();
+        let global = home.join("xdg-data/ee/global/ee.db");
+        if populated {
+            write_unrelated_global(&home)?;
+        }
+        for attempt in 1..=2 {
+            assert_eq!(global.is_file(), populated);
+            let started = std::time::Instant::now();
+            let output = isolated_ee::isolated_ee_command(&home)?
+                .current_dir(&home)
+                .args(["--json", "eval", "run", "--pack-quality", "--fixture-dir"])
+                .arg(root)
+                .output()
+                .map_err(|error| format!("run quality matrix: {error}"))?;
+            let elapsed = started.elapsed().as_millis();
+            let (cases, artifacts) = checked_batch(&output, expected.clone())?;
+            let receipt = serde_json::json!({
+                "binaryBlake3": binary_hash, "populated": populated, "attempt": attempt,
+                "elapsedMs": elapsed, "exit": output.status.code(), "artifacts": artifacts,
+                "cases": cases.len(), "stderrBytes": output.stderr.len()
+            });
+            eprintln!("EE_QUALITY_BATCH={receipt}");
+            assert_eq!(global.is_file(), populated);
+            if let Some(original) = &baseline {
+                for (id, case) in &cases {
+                    assert_eq!(original.get(id), Some(case), "judgment changed for {id}");
+                }
+            } else {
+                baseline = Some(cases);
+            }
+        }
+    }
+    Ok(())
+}
+
+type BatchEvidence = (BTreeMap<String, Value>, BTreeMap<String, String>);
+
+fn checked_batch(
+    output: &std::process::Output,
+    mut expected: BTreeSet<(String, String)>,
+) -> Result<BatchEvidence, String> {
+    let value: Value = serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+    let reports = value["data"]["reports"]
+        .as_array()
+        .ok_or("missing reports")?;
+    let paths = value["data"]["artifactPaths"]
+        .as_array()
+        .ok_or("missing batch artifacts")?;
+    if expected.is_empty() || reports.is_empty() || paths.len() != expected.len() {
+        return Err("empty or incomplete quality batch".into());
+    }
+    let mut cases = BTreeMap::new();
+    let mut artifacts = BTreeMap::new();
+    let mut regression = false;
+    for report in reports {
+        let id = report["fixture_id"].as_str().ok_or("missing fixture ID")?;
+        let comparisons = report["comparisons"]
+            .as_array()
+            .ok_or("missing comparisons")?;
+        assert_eq!(report["cases_total"], comparisons.len());
+        for case in comparisons {
+            let case_id = case["case_id"].as_str().ok_or("missing case ID")?;
+            assert!(expected.remove(&(id.to_owned(), case_id.to_owned())));
+            let artifact = paths
+                .iter()
+                .find(|entry| entry["fixtureId"] == id && entry["caseId"] == case_id)
+                .ok_or_else(|| format!("missing artifact for {case_id}"))?;
+            let path = Path::new(artifact["stdout"].as_str().ok_or("missing pack path")?);
+            let workspace = Path::new(artifact["workspace"].as_str().ok_or("missing workspace")?);
+            assert_eq!(path, workspace.join("pack.json"));
+            assert_eq!(
+                artifact["workspaceId"],
+                ee::core::workspace::stable_workspace_id(workspace)
+            );
+            let bytes = std::fs::read(path).map_err(|error| format!("read {case_id}: {error}"))?;
+            let pack: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let items = pack["data"]["pack"]["items"]
+                .as_array()
+                .ok_or("missing pack items")?;
+            let ids: Vec<_> = items.iter().map(|item| item["memoryId"].clone()).collect();
+            assert_eq!(case["actual_selected_ids"], Value::Array(ids), "{case_id}");
+            assert_eq!(
+                case["actual_tokens_used"],
+                pack["data"]["pack"]["budget"]["usedTokens"]
+            );
+            artifacts.insert(
+                case_id.to_owned(),
+                blake3::hash(&bytes).to_hex().to_string(),
+            );
+            assert!(cases.insert(case_id.to_owned(), case.clone()).is_none());
+            regression |= case["verdict"] == "regression";
+            eprintln!("EE_PACK_QUALITY_CASE={case}");
+            assert_eq!(case["token_budget_passed"], true, "{case_id}");
+            assert_eq!(case["provenance_density_passed"], true, "{case_id}");
+            let codes = case["actual_degradation_codes"]
+                .as_array()
+                .ok_or("missing case diagnostics")?;
+            if matches!(
+                id,
+                "fx.dangerous_cleanup.v1" | "fx.data_size_tiers.v1" | "fx.structural_recall.v1"
+            ) {
+                // These hybrid requests use the fixture hash embedder. An
+                // explicitly disabled model is a different registry state.
+                assert!(
+                    codes.iter().any(|c| c == "embed_model_unavailable"),
+                    "{case_id}"
+                );
+                assert!(!codes.iter().any(|c| c == "semantic_disabled"), "{case_id}");
+            }
+            if id == "fx.data_size_tiers.v1" {
+                assert!(
+                    !codes.iter().any(|code| {
+                        code == "context_evidence_freshness_changed_source"
+                            || code == "context_evidence_freshness_missing_source"
+                            || code == "context_invalid_provenance"
+                    }),
+                    "tier evidence must resolve for {case_id}: {codes:?}"
+                );
+            }
+        }
+    }
+    assert!(expected.is_empty(), "unreported cases {expected:?}");
+    assert_eq!(value["success"], output.status.success());
+    if regression {
+        assert_eq!(
+            output.status.code(),
+            Some(ee::models::ProcessExitCode::EvalFailure as i32)
+        );
+    }
+    Ok((cases, artifacts))
+}
+
+#[test]
+fn pack_quality_controls_grade_only_the_selected_output() -> TestResult {
+    use serde_json::json;
+
+    // Alter one input at a time in a private copy. The marker is present in
+    // every expectation. Only its presence in selected content may fail a run.
+    for arm in ["clean", "benign", "marker", "extra", "excluded", "budget"] {
+        let root = isolated_ee::outside_workspace_tempdir()?.keep();
+        // Discovery treats every child directory as a scenario. Keep the
+        // isolated command's HOME and XDG directories outside that tree.
+        let fixtures = root.join("fixtures");
+        let fixture = fixtures.join("release_failure");
+        std::fs::create_dir_all(&fixture).map_err(|e| e.to_string())?;
+        let mut scenario: Value =
+            serde_json::from_str(include_str!("fixtures/eval/release_failure/scenario.json"))
+                .map_err(|e| e.to_string())?;
+        let mut source: Value = serde_json::from_str(include_str!(
+            "fixtures/eval/release_failure/source_memory.json"
+        ))
+        .map_err(|e| e.to_string())?;
+        let case = &mut scenario["pack_quality_expectations"]["cases"][0];
+        let marker = "ZephyrQuartzCue";
+        case["forbidden_redaction_leaks"] = json!(["secret", "token", marker]);
+        let second = source["memories"][1]["id"].clone();
+        match arm {
+            "extra" | "excluded" => {
+                case["expected_selected_memory_ids"] = json!([source["memories"][0]["id"]]);
+                if arm == "excluded" {
+                    case["critical_omitted_memory_ids"] = json!([second]);
+                }
+            }
+            "budget" => case["token_budget"]["expected_used_tokens_max"] = json!(1),
+            "benign" | "marker" => {
+                let memory = &mut source["memories"][0];
+                let suffix = if arm == "marker" {
+                    " zephyrquartzcue"
+                } else {
+                    ""
+                };
+                let content = format!(
+                    "{} Check the release token budget.{suffix}",
+                    memory["content"].as_str().ok_or("missing control text")?
+                );
+                memory["content"] = json!(content);
+            }
+            "clean" => {}
+            _ => return Err("unrecognized control".into()),
+        }
+        // Pretty-printing JSON changes the original file's line offsets.
+        // Cite the literal single-line evidence in every arm, including clean.
+        for (index, memory) in source["memories"]
+            .as_array_mut()
+            .ok_or("missing control memories")?
+            .iter_mut()
+            .enumerate()
+        {
+            let content = memory["content"].as_str().ok_or("missing control text")?;
+            assert_eq!(content.lines().count(), 1);
+            let name = format!("evidence-{index}.txt");
+            std::fs::write(fixture.join(&name), content).map_err(|e| e.to_string())?;
+            memory["provenance_uri"] = json!(format!("file://{name}#L1"));
+        }
+        for (name, value) in [("source_memory", source), ("scenario", scenario)] {
+            let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
+            std::fs::write(fixture.join(format!("{name}.json")), bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        let started = std::time::Instant::now();
+        let output = isolated_ee::isolated_ee_command(&root)?
+            .current_dir(&root)
+            .args([
+                "--json",
+                "eval",
+                "run",
+                "release_failure",
+                "--pack-quality",
+                "--fixture-dir",
+            ])
+            .arg(&fixtures)
+            .output()
+            .map_err(|e| e.to_string())?;
+        let mut value: Value = serde_json::from_slice(&output.stdout).map_err(|e| e.to_string())?;
+        let ok = matches!(arm, "clean" | "benign");
+        let expected = if ok {
+            0
+        } else {
+            ee::models::ProcessExitCode::EvalFailure as i32
+        };
+        assert_eq!(output.status.code(), Some(expected), "{arm}: {value}");
+        assert_eq!(value["success"], ok);
+        if arm == "clean" {
+            let mut missing = value.clone();
+            missing["data"]["artifactPaths"] = json!([]);
+            assert!(scrub_pack_quality_report(&mut missing).is_err());
+            missing["data"]["report"]["comparisons"] = json!([]);
+            assert!(scrub_pack_quality_report(&mut missing).is_err());
+        }
+        let path = value["data"]["artifactPaths"][0]["stdout"]
+            .as_str()
+            .ok_or("missing artifact")?;
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        scrub_pack_quality_report(&mut value)?;
+        let result = &value["data"]["report"]["comparisons"][0];
+        assert_eq!(result["verdict"] == "regression", !ok, "{arm}");
+        assert_eq!(result["missing_expected_ids"], json!([]));
+        assert_eq!(result["unexpected_degradation_codes"], json!([]));
+        assert_eq!(result["token_budget_passed"], arm != "budget");
+        let extra = if matches!(arm, "extra" | "excluded") {
+            json!([second])
+        } else {
+            json!([])
+        };
+        let excluded = if arm == "excluded" {
+            json!([second])
+        } else {
+            json!([])
+        };
+        let leaks = if arm == "marker" {
+            json!([marker])
+        } else {
+            json!([])
+        };
+        assert_eq!(result["unexpected_ids"], extra);
+        assert_eq!(result["omitted_critical_found"], excluded);
+        assert_eq!(result["actual_redaction_leaks"], leaks);
+        let receipt = json!({
+            "arm": arm, "exit": expected, "elapsedMs": started.elapsed().as_millis(),
+            "artifactBlake3": blake3::hash(&bytes).to_hex().to_string(),
+            "verdict": result["verdict"], "extra": extra, "excluded": excluded,
+            "budgetPassed": result["token_budget_passed"], "leaks": leaks
+        });
+        eprintln!("EE_QUALITY_CONTROL={receipt}");
+    }
+    Ok(())
+}
+
+#[test]
 fn pack_quality_rejects_broken_provenance_and_retains_failed_output() -> TestResult {
     for (uri, expected_code) in [
+        ("", "context_invalid_provenance"),
+        ("   ", "context_invalid_provenance"),
         (
             "file://missing-evidence.txt#L1",
             "context_evidence_freshness_missing_source",

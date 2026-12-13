@@ -17,6 +17,26 @@ a reviewed distillation or remember command promotes the evidence.
 
 ## Hook-Fed Capture
 
+After upgrading from v0.20.0, refresh the managed Claude Code hooks once.
+The settings file contains a copy of the old command, so replacing the
+binary alone leaves it on the success event. If you installed with
+`--settings-path`, use the same path for both commands.
+
+```bash
+ee hook claude-code --print --workspace . --json
+ee hook claude-code --install --workspace . --json
+```
+
+Claude Code runs the Bash journal hook on `PostToolUseFailure`. The hook
+reads `tool_input.command`, takes the exit code from the first line of
+`error` (for example, `Exit code 2`), and sends the remaining lines as
+`stderrTail`. Successful Claude Bash calls skip the journal hook. Codex
+continues to use `PostToolUse` and the structured `tool_response` status.
+
+After a failed Bash command, check `ee journal list --workspace . --json`
+for a `command_failure` entry with source `hook` and the expected
+`structured.exitCode`.
+
 Harness hooks should use the journal for ephemeral observations:
 
 ```bash

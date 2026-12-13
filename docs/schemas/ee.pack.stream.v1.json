@@ -54,7 +54,6 @@
         "packId",
         "seq",
         "rank",
-        "memoryId",
         "section",
         "content",
         "estimatedTokens",
@@ -63,6 +62,30 @@
         "provenance",
         "trust"
       ],
+      "oneOf": [
+        {
+          "required": ["memoryId"],
+          "properties": {
+            "entityKind": false, "ruleId": false, "evidenceSpanId": false,
+            "entityRevision": false, "sessionId": false, "startLine": false, "endLine": false
+          }
+        },
+        {
+          "required": ["entityKind", "ruleId", "entityRevision"],
+          "properties": {
+            "entityKind": { "const": "rule" },
+            "memoryId": false, "evidenceSpanId": false,
+            "sessionId": false, "startLine": false, "endLine": false
+          }
+        },
+        {
+          "required": ["entityKind", "evidenceSpanId", "entityRevision", "sessionId", "startLine", "endLine"],
+          "properties": {
+            "entityKind": { "const": "evidence_span" },
+            "memoryId": false, "ruleId": false
+          }
+        }
+      ],
       "additionalProperties": false,
       "properties": {
         "schema": { "type": "string", "const": "ee.pack.stream.v1" },
@@ -70,7 +93,14 @@
         "packId": { "type": "string" },
         "seq": { "type": "integer", "minimum": 0 },
         "rank": { "type": "integer", "minimum": 1 },
-        "memoryId": { "type": "string" },
+        "memoryId": { "type": "string", "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$" },
+        "entityKind": { "type": "string", "enum": ["rule", "evidence_span"] },
+        "ruleId": { "type": "string", "pattern": "^rule_[^\\s\\x00-\\x1f\\x7f-\\x9f]+$" },
+        "evidenceSpanId": { "type": "string", "pattern": "^ev_[^\\s\\x00-\\x1f\\x7f-\\x9f]+$" },
+        "entityRevision": { "type": "string", "pattern": "^blake3:[0-9a-f]{64}$" },
+        "sessionId": { "type": "string", "pattern": "^[^\\s\\x00-\\x1f\\x7f-\\x9f]+$" },
+        "startLine": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
+        "endLine": { "type": "integer", "minimum": 1, "maximum": 4294967295 },
         "section": { "type": "string" },
         "content": { "type": "string" },
         "estimatedTokens": { "type": "integer", "minimum": 0 },
@@ -110,6 +140,11 @@
         "kind": { "type": "string", "const": "trailer" },
         "packId": { "type": "string" },
         "packHash": { "type": "string" },
+        "ledgerPackId": {
+          "type": "string",
+          "pattern": "^pack_[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+          "description": "Durable selection record from this invocation. The separate packId correlates stream frames."
+        },
         "totalItems": { "type": "integer", "minimum": 0 },
         "usedTokens": { "type": "integer", "minimum": 0 },
         "selectionAudit": {

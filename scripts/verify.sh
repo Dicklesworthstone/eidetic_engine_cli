@@ -22,10 +22,11 @@ set -euo pipefail
 #                                       # readiness without paying the full
 #                                       # mesh/RCH cost. Documented in
 #                                       # docs/operator-swarm-slo.md (bd-2dgn0.5).
+#   ./scripts/verify.sh --include-e2e-orphans # Extended CLI, agent consumer and adaptive budget suites
 #   ./scripts/verify.sh --swarm-heavy   # 64-agent / Swarm-X full verification:
 #                                       # default profile PLUS plan-doc-smoke,
 #                                       # fuzz-smoke, eval regression, and
-#                                       # benches. Intended for large-host
+#                                       # benches plus extended E2E. Intended for large-host
 #                                       # opt-in scorecard runs that feed the
 #                                       # bd-2dgn0 swarm SLO evidence trail.
 #                                       # Documented in docs/operator-swarm-slo.md.
@@ -2319,6 +2320,7 @@ run_stage "RCH Remediation Guidance Contract" "python3 scripts/check-rch-remedia
 # Until this stage existed nothing ran them, so the instrument that grades every
 # outcome metric was itself ungraded.
 run_stage "Real-Shape Probe Fail-Closed Contract (1azkt.67)" "python3 scripts/real_shape_corpus/probe.py --self-test && python3 scripts/check-tri-state-verdict-contract.py --self-test && python3 scripts/check-tri-state-verdict-contract.py"
+run_stage "Agent Pack Consumer Contract" "python3 -B scripts/agent_consume_pack_test.py"
 run_stage "Shard Coverage Contract" "python3 scripts/check-shard-coverage.py --self-test && python3 scripts/check-shard-coverage.py && ./scripts/check-migration-registry.sh && ./scripts/check-pinned-definitions.sh --self-test && ./scripts/check-pinned-definitions.sh && ./scripts/check-toolchain-pins.sh --self-test && ./scripts/check-toolchain-pins.sh && ./scripts/release_binary_probe.sh --self-test"
 run_stage "Step Assertion Isolation Contract" "python3 scripts/check-step-assertion-isolation.py"
 
@@ -2598,6 +2600,16 @@ run_stage "Lexical Relevance Contract" "./scripts/lexical_relevance_pins.sh"
 
 # Gate 6: Basic End-to-End
 run_stage "Basic E2E Scripts" "./scripts/e2e_test.sh"
+
+# Only the live CLI exercises terminal restoration, route ownership and
+# recovery after a grant. Reuse the candidate pinned at startup.
+# shellcheck disable=SC2016
+run_stage "Team Invite and Broker E2E" 'EE_TEST_LOG_PATH= EE_BINARY="$EE_BINARY" EE_EXPECTED_SHA256="$EE_BINARY_SHA256" EE_EXPECTED_COMMIT="${EE_VERIFICATION_SOURCE_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --verify HEAD)}" EE_E2E_TMPDIR="$E2E_TMPDIR_BASE" ./scripts/e2e_mesh_peer_enrollment.sh --live-invites'
+run_stage "Team Removal and Replay E2E" 'EE_TEST_LOG_PATH= EE_BINARY="$EE_BINARY" EE_EXPECTED_SHA256="$EE_BINARY_SHA256" EE_EXPECTED_COMMIT="${EE_VERIFICATION_SOURCE_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --verify HEAD)}" EE_E2E_TMPDIR="$E2E_TMPDIR_BASE" ./scripts/e2e_mesh_replay_convergence.sh --live-removals'
+# shellcheck disable=SC2016
+run_stage "Mesh Cache Integrity E2E" 'EE_TEST_LOG_PATH= EE_BINARY="$EE_BINARY" EE_EXPECTED_SHA256="$EE_BINARY_SHA256" EE_EXPECTED_COMMIT="${EE_VERIFICATION_SOURCE_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --verify HEAD)}" EE_E2E_TMPDIR="$E2E_TMPDIR_BASE" ./scripts/e2e_mesh_cache_retention.sh --live-cache'
+# shellcheck disable=SC2016
+run_stage "Peer Cache Expiry E2E" 'EE_TEST_LOG_PATH= EE_BINARY="$EE_BINARY" EE_EXPECTED_SHA256="$EE_BINARY_SHA256" EE_EXPECTED_COMMIT="${EE_VERIFICATION_SOURCE_COMMIT:-$(git -C "$REPO_ROOT" rev-parse --verify HEAD)}" EE_E2E_TMPDIR="$E2E_TMPDIR_BASE" ./scripts/e2e_mesh_cache_retention.sh --live-peer-cache'
 
 # Gate 6.05: Agent-facing output budget guard for status and swarm brief.
 run_stage "Output Budget E2E (bd-kua65)" "./scripts/e2e_output_budget.sh"
@@ -2964,6 +2976,11 @@ if [ "$CI_SMOKE" != "true" ]; then
     # audit fails on a stale baseline entry as well as on a new orphan.
     run_stage "Swarm Fixture Suite E2E (bd-udjrq)" "./scripts/e2e_swarm_fixture_suite.sh"
 
+    # Exercise the public mmap reader on standard and compact packs. Compact
+    # frames must also be byte-identical on repeated reads at one instant.
+    run_stage "Binary Pack Roundtrip E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/pack_binary.sh"
+    run_stage "Context Stream Parity E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/sx1_stream.sh"
+
     # Gate 6.6: Graph determinism harness (F4.a). This is separate from the J4
     # epic registry because it tracks the GraphAccretion surfaces while they are
     # landing incrementally.
@@ -3019,6 +3036,8 @@ else
     record_gated_off "Overhaul Integration E2E (J4)" "ci-smoke"
     record_gated_off "Swarm Next-Action Recommendation Cards E2E (bd-3vwx0.6)" "ci-smoke"
     record_gated_off "Swarm Fixture Suite E2E (bd-udjrq)" "ci-smoke"
+    record_gated_off "Binary Pack Roundtrip E2E" "ci-smoke"
+    record_gated_off "Context Stream Parity E2E" "ci-smoke"
     record_gated_off "Graph Determinism E2E (F4.a)" "ci-smoke"
     record_gated_off "Fake Tailscale Harness E2E (SRR6.46.10)" "ci-smoke"
     record_gated_off "Fake OIDC IdP Harness E2E (T7.7)" "ci-smoke"
@@ -3114,8 +3133,12 @@ run_extended_e2e_orphan_suite() {
 }
 
 if [ "$INCLUDE_E2E_ORPHANS" = "true" ]; then
+    run_stage "Agent Pack Consumer E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/agent_consumer.sh"
+    run_stage "Adaptive Pack Budget E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/sx7_adaptive_budget.sh"
     run_stage "Extended Non-Mesh E2E Suite (bd-udjrq)" "run_extended_e2e_orphan_suite"
 else
+    record_gated_off "Agent Pack Consumer E2E" "--include-e2e-orphans not set"
+    record_gated_off "Adaptive Pack Budget E2E" "--include-e2e-orphans not set"
     record_gated_off "Extended Non-Mesh E2E Suite (bd-udjrq)" "--include-e2e-orphans not set"
 fi
 

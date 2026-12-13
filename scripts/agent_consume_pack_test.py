@@ -12,6 +12,8 @@ or via the standard unittest runner:
     python3 -m unittest scripts/agent_consume_pack_test.py
 """
 import importlib.util
+import io
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -139,8 +141,53 @@ class ConsumeItemsFallback(unittest.TestCase):
         self.assertNotIn("**Why:**", out)
 
 
+class ConsumeNativeItems(unittest.TestCase):
+    revision = "blake3:" + "a" * 64
+    rule = dict(entityKind="rule", ruleId="rule_a", entityRevision=revision)
+    span = dict(entityKind="evidence_span", evidenceSpanId="ev_b", entityRevision=revision,
+                sessionId="ses_c", startLine=2, endLine=8)
+
+    def render(self, *items):
+        return consume({"success": True, "data": {"pack": {"items": list(items)}}})
+
+    def test_native_items_keep_selection_identity_citations_and_fences(self):
+        out = self.render(
+            dict(self.rule, content="one\n```\ntwo", why="matched a rule"),
+            dict(self.span, provenance=[{"uri": "cass://ses_c#L2-L8"}]),
+        )
+        self.assertLess(out.index("rule_a"), out.index("ev_b"))
+        self.assertEqual(out.count(self.revision), 2)
+        self.assertIn("ses_c L2-L8", out)
+        self.assertIn("**Why:** matched a rule", out)
+        self.assertIn("**Source:** cass://ses_c#L2-L8", out)
+        self.assertIn("````\none\n```\ntwo\n````", out)
+
+    def test_malformed_items_never_yield_partial_fragments(self):
+        for item in (
+            dict(self.rule, memoryId="mem_wrong"), dict(self.span, ruleId="rule_a"),
+            dict(self.rule, ruleId="ev_a"), dict(self.rule, startLine=2),
+            dict(self.rule, ruleId="rule_"), dict(self.rule, ruleId="rule_a\n## Next"),
+            dict(self.span, evidenceSpanId="ev_"), dict(self.span, sessionId="sess_1\n"),
+            {"memoryId": ""}, {"memoryId": "mem_1\nmore"},
+            dict(self.span, entityRevision=""), dict(self.span, startLine=True),
+            dict(self.span, endLine=1), dict(self.span, sessionId=""),
+            dict(self.span, endLine=2**32), dict(self.rule, rank=True),
+            dict(self.rule, section={"unexpected": "object"}),
+            {"evidenceSpanId": "ev_b"}, {"entityKind": "unknown"},
+            {"content": []}, {"provenance": [None]}, {"provenance": [{"uri": []}]},
+        ):
+            with self.subTest(item=item):
+                self.assertEqual(self.render(self.rule, item), "<!-- ee error: malformed_pack_response -->")
+
+
 class ConsumeErrorEnvelope(unittest.TestCase):
     """`success: false` responses produce an HTML comment, not silent empty."""
+
+    def test_error_codes_cannot_end_the_comment_or_expose_arbitrary_fields(self):
+        for code in ("bad -->\nextra content", "bad\ncode", ["private"], {"message": "private"}):
+            with self.subTest(code=code):
+                self.assertEqual(consume({"success": False, "error": {"code": code}}),
+                                 "<!-- ee error: unknown -->")
 
     def test_error_envelope_renders_html_comment_with_code(self) -> None:
         resp = {
@@ -193,15 +240,19 @@ class ConsumeErrorEnvelope(unittest.TestCase):
                 self.assertEqual(out, "<!-- ee error: malformed_pack_response -->")
 
     def test_malformed_pack_text_fails_closed(self) -> None:
-        resp = {"success": True, "data": {"pack": {"text": {"not": "markdown"}}}}
-        out = consume(resp)
-        self.assertEqual(out, "<!-- ee error: malformed_pack_response -->")
+        for value in ({"not": "markdown"}, {}, [], False, 0):
+            with self.subTest(text=value):
+                resp = {"success": True, "data": {"pack": {"text": value}}}
+                self.assertEqual(consume(resp), "<!-- ee error: malformed_pack_response -->")
 
     def test_malformed_items_fails_closed(self) -> None:
         for pack in [
             {"items": {"not": "a list"}},
             {"items": ["not an item object"]},
             {"budget": ["not", "an", "object"], "items": []},
+            {"budget": {"usedTokens": True}},
+            {"budget": {"maxTokens": -1}},
+            {"query": ["not text"]},
         ]:
             with self.subTest(pack=pack):
                 resp = {"success": True, "data": {"pack": pack}}
@@ -234,6 +285,33 @@ class LoadResponseCommand(unittest.TestCase):
         command = check_output.call_args.args[0]
         self.assertEqual(command[:2], ["ee", "pack"])
         self.assertNotIn("context", command[:2])
+        self.assertGreater(check_output.call_args.kwargs["timeout"], 0)
+        self.assertIs(check_output.call_args.kwargs.get("stderr"), subprocess.DEVNULL)
+
+    def test_option_and_subcommand_names_are_literal_queries(self):
+        for query in ("replay", "--help", "-q", "two words"):
+            args = SimpleNamespace(from_stdin=False, query=query, workspace=".",
+                                   max_tokens=1000, ee="ee")
+            with self.subTest(query=query), mock.patch.object(
+                subprocess, "check_output", return_value="{}"
+            ) as call:
+                agent_consume_pack.load_response(args)
+                self.assertEqual(call.call_args.args[0][-2:], ["--", query])
+
+    def test_command_failures_never_echo_the_query(self) -> None:
+        args = SimpleNamespace(from_stdin=False, query="private-task", workspace=".",
+                               max_tokens=1000, ee="ee")
+        argv = ["ee", "pack", args.query]
+        for error in (subprocess.CalledProcessError(3, argv),
+                      subprocess.TimeoutExpired(argv, 900), FileNotFoundError()):
+            with self.subTest(error=type(error).__name__), mock.patch.object(
+                subprocess, "check_output", side_effect=error
+            ), mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr:
+                with self.assertRaises(SystemExit) as exit_status:
+                    agent_consume_pack.load_response(args)
+                self.assertEqual(exit_status.exception.code, 1)
+                self.assertIn("ee pack", stderr.getvalue())
+                self.assertNotIn(args.query, stderr.getvalue())
 
 
 class ConsumePromptFragmentDiscipline(unittest.TestCase):

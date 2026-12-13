@@ -15549,28 +15549,30 @@ impl DbConnection {
     }
 
     /// Visit session metadata in bounded keyset pages while the caller holds
-    /// the corpus source transaction.
+    /// the corpus source transaction. Use the durable document ID for both
+    /// ordering and pagination. Restore replaces private CASS locators with
+    /// portable ones, so ordering by locator changes lexical insertion order
+    /// even when every indexed document is identical.
     pub(crate) fn visit_sessions_for_workspace_in_current_snapshot(
         &self,
         workspace_id: &str,
         mut visitor: impl FnMut(StoredSession) -> Result<()>,
     ) -> Result<SessionReadScan> {
-        let mut cursor: Option<(String, String)> = None;
+        let mut cursor: Option<String> = None;
         let mut scan = SessionReadScan::default();
         loop {
             let (sql, params) = match cursor.as_ref() {
                 None => (
-                    "SELECT id, workspace_id, cass_session_id, source_path, agent_name, model, started_at, ended_at, message_count, token_count, content_hash, metadata_json, imported_at, updated_at FROM sessions WHERE workspace_id = ?1 ORDER BY cass_session_id ASC, id ASC LIMIT ?2",
+                    "SELECT id, workspace_id, cass_session_id, source_path, agent_name, model, started_at, ended_at, message_count, token_count, content_hash, metadata_json, imported_at, updated_at FROM sessions WHERE workspace_id = ?1 ORDER BY id ASC LIMIT ?2",
                     vec![
                         Value::Text(workspace_id.to_owned()),
                         Value::BigInt(i64::from(INDEX_SOURCE_READ_PAGE_SIZE)),
                     ],
                 ),
-                Some((cass_session_id, id)) => (
-                    "SELECT id, workspace_id, cass_session_id, source_path, agent_name, model, started_at, ended_at, message_count, token_count, content_hash, metadata_json, imported_at, updated_at FROM sessions WHERE workspace_id = ?1 AND (cass_session_id > ?2 OR (cass_session_id = ?2 AND id > ?3)) ORDER BY cass_session_id ASC, id ASC LIMIT ?4",
+                Some(id) => (
+                    "SELECT id, workspace_id, cass_session_id, source_path, agent_name, model, started_at, ended_at, message_count, token_count, content_hash, metadata_json, imported_at, updated_at FROM sessions WHERE workspace_id = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
                     vec![
                         Value::Text(workspace_id.to_owned()),
-                        Value::Text(cass_session_id.clone()),
                         Value::Text(id.clone()),
                         Value::BigInt(i64::from(INDEX_SOURCE_READ_PAGE_SIZE)),
                     ],
@@ -15590,7 +15592,7 @@ impl DbConnection {
                 .max(u32::try_from(page_len).unwrap_or(u32::MAX));
             for row in &rows {
                 let session = stored_session_from_row(row)?;
-                cursor = Some((session.cass_session_id.clone(), session.id.clone()));
+                cursor = Some(session.id.clone());
                 visitor(session)?;
             }
             if page_len < usize::try_from(INDEX_SOURCE_READ_PAGE_SIZE).unwrap_or(usize::MAX) {
@@ -21259,6 +21261,26 @@ pub struct StoredMeshBodyCacheMetadata {
     pub expires_at: Option<String>,
 }
 
+impl From<&StoredMeshBodyCacheMetadata> for UpsertMeshBodyCacheMetadataInput {
+    fn from(row: &StoredMeshBodyCacheMetadata) -> Self {
+        Self {
+            workspace_id: row.workspace_id.clone(),
+            body_cache_key: row.body_cache_key.clone(),
+            origin_node_id: row.origin_node_id.clone(),
+            origin_workspace_id: row.origin_workspace_id.clone(),
+            logical_memory_id: row.logical_memory_id.clone(),
+            content_hash: row.content_hash.clone(),
+            body_ref_json: row.body_ref_json.clone(),
+            preview_hash: row.preview_hash.clone(),
+            size_bytes: row.size_bytes,
+            cache_status: row.cache_status.clone(),
+            local_body_hash: row.local_body_hash.clone(),
+            cached_at: Some(row.cached_at.clone()),
+            expires_at: row.expires_at.clone(),
+        }
+    }
+}
+
 /// Redaction-safe mesh storage posture for status/doctor surfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshStorageStatus {
@@ -22280,7 +22302,7 @@ impl DbConnection {
         &self,
         input: &CreateMeshOriginEventInput,
     ) -> std::result::Result<(), MeshOriginAppendError> {
-        let tip = self.mesh_origin_tip_row(&input.team_id, &input.origin_node_id)?;
+        let tip = self.mesh_origin_tip(&input.team_id, &input.origin_node_id)?;
         let chain_ok = match &tip {
             None => input.seq == 0 && input.prev_event_hash.is_none(),
             Some((tip_seq, tip_hash)) => {
@@ -22333,14 +22355,16 @@ impl DbConnection {
         Ok(())
     }
 
-    fn mesh_origin_tip_row(
+    /// Read the generation from the tip itself. The current signer may
+    /// already have rotated since the last event.
+    pub(crate) fn mesh_origin_signing_tip(
         &self,
         team_id: &str,
         origin_node_id: &str,
-    ) -> Result<Option<(u64, String)>> {
+    ) -> Result<Option<(u64, String, u64)>> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT seq, event_hash FROM mesh_origin_events WHERE team_id = ?1 AND origin_node_id = ?2 ORDER BY seq DESC LIMIT 1",
+            "SELECT seq, event_hash, signing_key_generation FROM mesh_origin_events WHERE team_id = ?1 AND origin_node_id = ?2 ORDER BY seq DESC LIMIT 1",
             &[
                 Value::Text(team_id.to_string()),
                 Value::Text(origin_node_id.to_string()),
@@ -22351,6 +22375,7 @@ impl DbConnection {
                 Ok((
                     required_u64(row, 0, DbOperation::Query, "seq")?,
                     required_text(row, 1, DbOperation::Query, "event_hash")?.to_string(),
+                    required_u64(row, 2, DbOperation::Query, "signing_key_generation")?,
                 ))
             })
             .transpose()
@@ -22362,7 +22387,9 @@ impl DbConnection {
         team_id: &str,
         origin_node_id: &str,
     ) -> Result<Option<(u64, String)>> {
-        self.mesh_origin_tip_row(team_id, origin_node_id)
+        Ok(self
+            .mesh_origin_signing_tip(team_id, origin_node_id)?
+            .map(|(seq, hash, _)| (seq, hash)))
     }
 
     /// List origin events for one origin from `from_seq` (inclusive), ascending.
@@ -22386,7 +22413,23 @@ impl DbConnection {
         rows.iter().map(stored_mesh_origin_event_from_row).collect()
     }
 
-    /// List locally originated manifest events, newest first.
+    /// All local manifest events for a single team in stable stream order.
+    /// Membership decisions must never use a truncated global history.
+    pub(crate) fn team_manifest_events(&self, team_id: &str) -> Result<Vec<StoredMeshOriginEvent>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT event_id, team_id, origin_node_id, signing_key_generation, seq,
+                    prev_event_hash, event_hash, signature, payload_schema, payload_json,
+                    required_features_json, produced_at
+               FROM mesh_origin_events
+              WHERE team_id = ?1 AND payload_schema = 'ee.team.manifest_event.v1'
+              ORDER BY origin_node_id, seq",
+            &[Value::Text(team_id.to_owned())],
+        )?;
+        rows.iter().map(stored_mesh_origin_event_from_row).collect()
+    }
+
+    /// List locally originated manifest events, oldest sequence first.
     pub fn list_mesh_manifest_origin_events(
         &self,
         limit: u32,
@@ -22545,6 +22588,22 @@ impl DbConnection {
 
     /// Revoke every signing binding for one member.
     pub fn revoke_team_member_nodes(&self, member_id: &str) -> Result<u64> {
+        // get_team_member_node consults the generation history first. Revoking
+        // only the primary binding leaves every rotated key usable.
+        let nodes = self.query_for(
+            DbOperation::Query,
+            "SELECT node_id FROM team_member_nodes WHERE member_id = ?1",
+            &[Value::Text(member_id.to_owned())],
+        )?;
+        for node in nodes {
+            let id = required_text(&node, 0, DbOperation::Query, "node_id")?;
+            self.execute_for(
+                DbOperation::Execute,
+                "UPDATE team_member_signing_keys SET state = 'revoked'
+                   WHERE node_id = ?1 AND state = 'active'",
+                &[Value::Text(id.to_owned())],
+            )?;
+        }
         let changed = self.execute_for(
             DbOperation::Execute,
             "UPDATE team_member_nodes SET state = 'revoked' WHERE member_id = ?1 AND state = 'active'",
@@ -22719,31 +22778,29 @@ impl DbConnection {
         rows.iter().map(stored_team_removal_ack_from_row).collect()
     }
 
-    /// Mark pending audience rows applied once `applied_seq` covers the removal.
-    pub fn acknowledge_team_removal_acks_for_origin(
+    /// A receipt identifies one signed removal and its audience signer.
+    /// Incoming cursor positions are unrelated to the local removal stream.
+    pub(crate) fn acknowledge_team_removal(
         &self,
+        team_id: &str,
+        removal_event_hash: &str,
         audience_origin_node_id: &str,
-        applied_seq: u64,
         acknowledged_at: &str,
-    ) -> Result<usize> {
-        let applied_seq = i64::try_from(applied_seq).map_err(|_| DbError::MalformedRow {
-            operation: DbOperation::Execute,
-            message: "applied_seq must fit i64".to_owned(),
-        })?;
+    ) -> Result<bool> {
         let changed = self.execute_for(
             DbOperation::Execute,
             "UPDATE team_removal_acknowledgements
-             SET acknowledged_at = ?3
-             WHERE audience_origin_node_id = ?1
-               AND acknowledged_at IS NULL
-               AND removal_seq <= ?2",
+             SET acknowledged_at = ?4
+             WHERE team_id = ?1 AND removal_event_hash = ?2
+               AND audience_origin_node_id = ?3 AND acknowledged_at IS NULL",
             &[
+                Value::Text(team_id.to_owned()),
+                Value::Text(removal_event_hash.to_owned()),
                 Value::Text(audience_origin_node_id.to_owned()),
-                Value::BigInt(applied_seq),
                 Value::Text(acknowledged_at.to_owned()),
             ],
         )?;
-        Ok(usize::try_from(changed).unwrap_or(0))
+        Ok(changed == 1)
     }
 
     /// Persist one authenticated admission peer snapshot.
@@ -23083,6 +23140,24 @@ impl DbConnection {
             .transpose()
     }
 
+    /// Find the confirmed grant that binds a local join to its team root.
+    pub(crate) fn confirmed_team_grant(
+        &self,
+        team_id: &str,
+        node_id: &str,
+    ) -> Result<Option<String>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT granted_json FROM team_join_attempts
+              WHERE team_id = ?1 AND joiner_node_id = ?2 AND phase IN ('granted', 'first_sync_complete')
+              ORDER BY updated_at DESC, invite_id LIMIT 1",
+            &[Value::Text(team_id.to_owned()), Value::Text(node_id.to_owned())],
+        )?;
+        rows.first()
+            .map(|row| required_text(row, 0, DbOperation::Query, "granted_json").map(str::to_owned))
+            .transpose()
+    }
+
     /// Record one history projection. Duplicate revision is a no-op.
     pub fn insert_team_history_projection(
         &self,
@@ -23121,6 +23196,21 @@ impl DbConnection {
         Ok(!rows.is_empty())
     }
 
+    /// Historical generations owned by the team's member nodes, including
+    /// generations that aren't reflected in the primary binding.
+    pub(crate) fn team_signing_keys(&self, team_id: &str) -> Result<Vec<StoredTeamMemberNode>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT n.node_id, n.member_id, n.team_id, k.verifying_key_hex,
+                    k.signing_key_generation, k.state, k.bound_at
+               FROM team_member_nodes AS n
+               JOIN team_member_signing_keys AS k ON k.node_id = n.node_id
+              WHERE n.team_id = ?1 ORDER BY n.node_id, k.signing_key_generation",
+            &[Value::Text(team_id.to_owned())],
+        )?;
+        rows.iter().map(stored_team_member_node_from_row).collect()
+    }
+
     /// Load every local member-node signing binding.
     pub fn list_all_team_member_nodes(&self) -> Result<Vec<StoredTeamMemberNode>> {
         let rows = self.query_for(
@@ -23138,15 +23228,37 @@ impl DbConnection {
         floor_at: &str,
         updated_at: &str,
     ) -> Result<()> {
-        self.execute_for(
+        // RFC3339 offsets and optional fractions do not sort as instants.
+        // Compare parsed times, then replace only the value we observed.
+        let parse = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s).map_err(|_| DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "invalid invite authorization clock floor".to_owned(),
+            })
+        };
+        let next = parse(floor_at)?;
+        let current = self.team_invite_auth_floor(team_id)?;
+        if let Some(old) = current.as_deref()
+            && next <= parse(old)?
+        {
+            return Ok(());
+        }
+        let changed = self.execute_for(
             DbOperation::Execute,
-            "INSERT INTO team_invite_auth_floor (team_id, floor_at, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(team_id) DO UPDATE SET floor_at = excluded.floor_at, updated_at = excluded.updated_at WHERE excluded.floor_at > team_invite_auth_floor.floor_at",
+            "INSERT INTO team_invite_auth_floor (team_id, floor_at, updated_at) VALUES (?1, ?2, ?3) ON CONFLICT(team_id) DO UPDATE SET floor_at = excluded.floor_at, updated_at = excluded.updated_at WHERE team_invite_auth_floor.floor_at = ?4",
             &[
                 Value::Text(team_id.to_owned()),
                 Value::Text(floor_at.to_owned()),
                 Value::Text(updated_at.to_owned()),
+                current.map_or(Value::Null, Value::Text),
             ],
         )?;
+        if changed != 1 {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message: "invite authorization clock changed during update".to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -23901,6 +24013,43 @@ impl DbConnection {
             .transpose()
     }
 
+    /// Recover the receipt position for an older or missing cache reference.
+    /// The signed JSON carries the actual operation and logical ID even when
+    /// an earlier importer filled the indexed columns with synthetic values.
+    pub(crate) fn prior_mesh_body_create_seq(
+        &self,
+        withdrawal: &StoredMeshImportLedgerEvent,
+        logical_id: &str,
+        event_id: Option<&str>,
+    ) -> Result<Option<u64>> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT seq FROM mesh_import_ledger
+             WHERE workspace_id = ?1 AND origin_node_id = ?2 AND origin_workspace_id = ?3
+               AND seq < ?4 AND import_decision = 'allow'
+               AND json_extract(event_json, '$.payloadSchema') = 'ee.mesh.memory_event.v1'
+               AND json_extract(event_json, '$.payload.operation') = 'create'
+               AND json_extract(event_json, '$.payload.logicalMemoryId') = ?5
+               AND json_extract(event_json, '$.payload.bodyRepresentation') IN ('exact', 'already_redacted')
+               AND (?6 IS NULL OR json_extract(event_json, '$.eventId') = ?6)
+             ORDER BY seq DESC LIMIT 1",
+            &[
+                Value::Text(withdrawal.workspace_id.clone()),
+                Value::Text(withdrawal.origin_node_id.clone()),
+                Value::Text(withdrawal.origin_workspace_id.clone()),
+                Value::BigInt(i64::try_from(withdrawal.seq).map_err(|_| DbError::MalformedRow {
+                    operation: DbOperation::Query,
+                    message: "mesh withdrawal seq must fit i64".to_owned(),
+                })?),
+                Value::Text(logical_id.to_owned()),
+                event_id.map_or(Value::Null, |id| Value::Text(id.to_owned())),
+            ],
+        )?;
+        rows.first()
+            .map(|row| required_u64(row, 0, DbOperation::Query, "seq"))
+            .transpose()
+    }
+
     /// List imported mesh events for one origin stream in deterministic order.
     pub fn list_mesh_import_ledger_events(
         &self,
@@ -23931,6 +24080,51 @@ impl DbConnection {
             .collect()
     }
 
+    /// Continue an admitted-receipt scan in primary key order. Do not use an
+    /// offset here. An intervening import before the cursor must not shift it.
+    pub(crate) fn admitted_mesh_import_page(
+        &self,
+        workspace_id: &str,
+        after: Option<&StoredMeshImportLedgerEvent>,
+        limit: u32,
+    ) -> Result<Vec<StoredMeshImportLedgerEvent>> {
+        let (node, workspace, seq) = after.map_or(("", "", 0), |row| {
+            (
+                row.origin_node_id.as_str(),
+                row.origin_workspace_id.as_str(),
+                row.seq,
+            )
+        });
+        let seq = i64::try_from(seq).map_err(|_| DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "mesh replay cursor must fit i64".to_owned(),
+        })?;
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT workspace_id, event_id, origin_node_id, origin_workspace_id,
+                    producer_peer_id, seq, prev_event_hash, event_hash, event_kind,
+                    logical_memory_id, content_hash, material_lane, redaction_class,
+                    trust_lane, import_decision, local_memory_id, body_cache_key,
+                    policy_failure_surface_json, policy_decision_json, event_json, imported_at
+             FROM mesh_import_ledger
+             WHERE workspace_id = ?1 AND import_decision = 'allow'
+               AND (origin_node_id > ?2
+                    OR (origin_node_id = ?2 AND origin_workspace_id > ?3)
+                    OR (origin_node_id = ?2 AND origin_workspace_id = ?3 AND seq > ?4))
+             ORDER BY origin_node_id ASC, origin_workspace_id ASC, seq ASC LIMIT ?5",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(node.to_owned()),
+                Value::Text(workspace.to_owned()),
+                Value::BigInt(seq),
+                Value::BigInt(i64::from(limit)),
+            ],
+        )?;
+        rows.iter()
+            .map(stored_mesh_import_ledger_event_from_row)
+            .collect()
+    }
+
     /// List imported mesh events for one workspace in deterministic replay order.
     pub fn list_mesh_import_ledger_events_for_workspace(
         &self,
@@ -23951,6 +24145,28 @@ impl DbConnection {
         rows.iter()
             .map(stored_mesh_import_ledger_event_from_row)
             .collect()
+    }
+
+    /// Explicit receiver bindings survive changes to a memory's trust class.
+    /// Both tables have a partial index on the local memory ID.
+    pub(crate) fn has_mesh_import_binding(
+        &self,
+        workspace_id: &str,
+        memory_id: &str,
+    ) -> Result<bool> {
+        let params = [
+            Value::Text(workspace_id.to_owned()),
+            Value::Text(memory_id.to_owned()),
+        ];
+        for sql in [
+            "SELECT 1 FROM mesh_memory_mappings WHERE workspace_id = ?1 AND local_memory_id = ?2 LIMIT 1",
+            "SELECT 1 FROM mesh_import_ledger WHERE workspace_id = ?1 AND local_memory_id = ?2 AND import_decision = 'allow' LIMIT 1",
+        ] {
+            if !self.query_for(DbOperation::Query, sql, &params)?.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Insert or update an origin-to-local mesh memory mapping.
@@ -62916,20 +63132,25 @@ UPDATE memories
         connection.insert_session(&session_id, &session_input("paged-evidence-session"))?;
 
         let session_total = super::INDEX_SOURCE_READ_PAGE_SIZE.saturating_add(3);
-        for index in 1..session_total {
+        // Make physical order and locator order disagree with the durable
+        // IDs across the page boundary, as they can after a private restore.
+        let mut expected_ids = vec![session_id.clone()];
+        for index in (1..session_total).rev() {
             let paged_session_id = crate::models::SessionId::from_uuid(uuid::Uuid::from_u128(
                 0x850_b00 + u128::from(index),
             ))
             .to_string();
             connection.insert_session(
                 &paged_session_id,
-                &session_input(&format!("paged-session-{index:03}")),
+                &session_input(&format!("paged-session-{:03}", session_total - index)),
             )?;
+            expected_ids.push(paged_session_id);
         }
-        let mut sessions_visited = 0_u32;
+        expected_ids.sort();
+        let mut sessions_visited = Vec::new();
         let session_scan = connection.with_transaction_error(|| {
-            connection.visit_sessions_for_workspace_in_current_snapshot(workspace_id, |_| {
-                sessions_visited = sessions_visited.saturating_add(1);
+            connection.visit_sessions_for_workspace_in_current_snapshot(workspace_id, |session| {
+                sessions_visited.push(session.id);
                 Ok(())
             })
         })?;
@@ -62950,8 +63171,8 @@ UPDATE memories
         )?;
         ensure_equal(
             &sessions_visited,
-            &session_total,
-            "session visitor streams every row without a workspace snapshot vector",
+            &expected_ids,
+            "session visitor streams every durable ID once in canonical order",
         )?;
 
         let total = super::EVIDENCE_SOURCE_READ_PAGE_SIZE.saturating_add(3);
@@ -65245,6 +65466,42 @@ UPDATE memories
             "workspace replay order includes share withdrawal",
         )?;
 
+        let workspace = create.workspace_id.as_str();
+        for (n, node, origin, decision) in [
+            (3, "node_alpha_000001", "wsp_remote_000002", "allow"),
+            (4, "node_beta_000002", "wsp_remote_000001", "deny"),
+            (5, "node_beta_000002", "wsp_remote_000002", "allow"),
+        ] {
+            connection.insert_mesh_import_ledger_event(
+                &super::InsertMeshImportLedgerEventInput {
+                    event_id: format!("mesh_evt_replay_{n}"),
+                    origin_node_id: node.to_owned(),
+                    origin_workspace_id: origin.to_owned(),
+                    event_hash: format!("blake3:{n:064x}"),
+                    import_decision: decision.to_owned(),
+                    ..create.clone()
+                },
+            )?;
+        }
+        let expected: Vec<_> = connection
+            .list_mesh_import_ledger_events_for_workspace(workspace)?
+            .into_iter()
+            .filter(|row| row.import_decision == "allow")
+            .collect();
+        ensure_equal(&expected.len(), &4, "two receipts and two new streams")?;
+        for size in [1, 2, 3, 8] {
+            let mut seen = Vec::new();
+            for _ in 0..=expected.len() {
+                let page = connection.admitted_mesh_import_page(workspace, seen.last(), size)?;
+                ensure(page.len() <= size as usize, "bounded replay page")?;
+                if page.is_empty() {
+                    break;
+                }
+                seen.extend(page);
+            }
+            ensure_equal(&seen, &expected, "every allowed receipt, exactly once")?;
+        }
+
         connection.close()?;
         Ok(())
     }
@@ -65591,6 +65848,13 @@ UPDATE memories
         setup_workspace(&connection)?;
         seed_memory(&connection, "mem_local_mesh_cache_000000001")?;
 
+        let imported = || {
+            connection.has_mesh_import_binding(
+                "wsp_01234567890123456789012345",
+                "mem_local_mesh_cache_000000001",
+            )
+        };
+        ensure(!imported()?, "unbound memory must remain local")?;
         let mapping =
             connection.upsert_mesh_memory_mapping(&super::UpsertMeshMemoryMappingInput {
                 workspace_id: "wsp_01234567890123456789012345".to_string(),
@@ -65604,6 +65868,7 @@ UPDATE memories
                 redaction_class: "preview".to_string(),
                 updated_at: Some("2026-05-16T15:23:00Z".to_string()),
             })?;
+        ensure(imported()?, "mesh mapping must prevent republication")?;
         ensure_equal(
             &mapping.trust_lane.as_str(),
             &"peerAgent",

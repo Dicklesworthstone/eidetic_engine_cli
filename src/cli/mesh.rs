@@ -3966,7 +3966,7 @@ where
         return write_domain_error(
             &DomainError::Usage {
                 message: "hello-responder run needs an enrolled team peer".to_owned(),
-                repair: Some("ee team join --invite <code> --workspace . --json".to_owned()),
+                repair: Some("ee team join --invite-stdin --workspace . --json".to_owned()),
             },
             cli.renderer(),
             stdout,
@@ -4192,6 +4192,7 @@ where
         let request = ResponderControlRequest {
             schema: RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
             op,
+            invite_id: None,
             nonce: uuid::Uuid::now_v7().as_simple().to_string(),
             workspace_id: snapshot.workspace_id.clone(),
             team_id: args.team_id.clone(),
@@ -4232,6 +4233,7 @@ where
                         ResponderControlOp::Register => "register",
                         ResponderControlOp::Unregister => "unregister",
                         ResponderControlOp::Status => "status",
+                        ResponderControlOp::InviteRoute => "invite_route",
                     },
                     response.registered_routes
                 );
@@ -5259,6 +5261,15 @@ where
         .iter()
         .map(|item| json!(item))
         .collect::<Vec<_>>();
+    if matches!(cli.command.as_ref(), Some(super::Command::Team(_))) {
+        return super::team::write_team_report_with_degraded(
+            cli,
+            &report,
+            &render_mesh_sync_human(&report),
+            &envelope_degraded,
+            stdout,
+        );
+    }
     write_mesh_report_with_degraded(
         cli,
         &report,
@@ -11474,7 +11485,7 @@ max_bytes = 1048576
         fs::write(ee_dir.join("config.toml"), "[mesh]\nenabled = true\n").expect("write config");
         let db_path = ee_dir.join("ee.db");
         let db = DbConnection::open_file(&db_path).expect("open db");
-        crate::db::migrations::run_migrations(&db).expect("migrations");
+        db.migrate().expect("migrations");
         let workspace_id = crate::core::workspace::stable_workspace_id(&workspace);
         db.insert_workspace(
             &workspace_id,

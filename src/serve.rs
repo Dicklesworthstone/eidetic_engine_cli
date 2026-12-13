@@ -19,7 +19,7 @@ use crate::core::doctor::DoctorReport;
 use crate::core::memory::{RememberMemoryOptions, RememberMemoryReport, remember_memory};
 use crate::core::search::{
     SearchAdvisorySession, SearchAdvisorySettlement, SearchDedupMode, SearchOptions, SearchReport,
-    SearchSourceMode, run_search,
+    SearchSourceMode, run_inspection_search_with_filters,
 };
 use crate::core::subscribe::{SubscribePollOptions, parse_subscribe_filter, poll_memory_deltas};
 use crate::core::swarm_brief::{
@@ -1810,9 +1810,13 @@ fn serve_search_payload_json(
     let advisory_workspace_key =
         crate::core::workspace::bound_workspace_id_from_path(&workspace_path);
     let options = serve_search_options(request, workspace_path)?;
-    let report = run_search(&options).map_err(|error| DomainError::SearchIndex {
-        message: error.to_string(),
-        repair: error.repair_hint().map(str::to_owned),
+    // GET is an inspection. Ordinary CLI search may repair an index and write
+    // retrieval audits even when every requested result is already available.
+    let report = run_inspection_search_with_filters(&options, None, &[]).map_err(|error| {
+        DomainError::SearchIndex {
+            message: error.to_string(),
+            repair: error.repair_hint().map(str::to_owned),
+        }
     })?;
     let (data, advisory_delivery) =
         advisory_state.render_for_delivery(&report, &advisory_workspace_key)?;
@@ -5127,6 +5131,16 @@ mod tests {
             "HTTP fixture index",
         )?;
         let before = fs::read(&database).map_err(|error| error.to_string())?;
+        let check_unchanged = |endpoint: &str| -> TestResult {
+            let after = fs::read(&database).map_err(|error| error.to_string())?;
+            if before != after {
+                // Do not expand an entire database into the test failure log.
+                return Err(format!(
+                    "read-only HTTP {endpoint} changed the source database"
+                ));
+            }
+            Ok(())
+        };
         let _current_dir = enter_current_dir(&root)?;
         let token = "01234567890123456789012345678901";
         let fetch = |target: &str| -> Result<JsonValue, String> {
@@ -5161,6 +5175,7 @@ mod tests {
             ),
         ] {
             let payload = fetch(&format!("{search}{controls}"))?;
+            check_unchanged("search")?;
             let actual: BTreeSet<_> = payload["data"]["results"]
                 .as_array()
                 .ok_or_else(|| format!("missing search results: {payload}"))?
@@ -5190,6 +5205,7 @@ mod tests {
             ("", Vec::new()),
         ] {
             let payload = fetch(&format!("{context}{targets}"))?;
+            check_unchanged("context")?;
             let actual: BTreeSet<_> = payload["data"]["pack"]["items"]
                 .as_array()
                 .ok_or_else(|| format!("missing pack items: {payload}"))?
@@ -5203,11 +5219,7 @@ mod tests {
                 "{targets}: {payload}"
             );
         }
-        ensure(
-            fs::read(database).map_err(|error| error.to_string())?,
-            before,
-            "read-only HTTP source",
-        )
+        Ok(())
     }
 
     #[test]

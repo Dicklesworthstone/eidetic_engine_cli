@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -51,6 +52,18 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def evidence_json(raw):
+    def unique(fields):
+        value = dict(fields)
+        require(len(value) == len(fields), "duplicate near-tie JSON field")
+        return value
+
+    def reject_number(_):
+        raise ValueError("invalid near-tie number")
+
+    return json.loads(raw, object_pairs_hook=unique, parse_constant=reject_number)
+
+
 def write_json(path, value):
     with path.open("x", encoding="utf-8") as out:
         json.dump(value, out, sort_keys=True)
@@ -85,14 +98,20 @@ class Capture:
         out = self.captures / f"{label}.json"
         err = self.captures / f"{label}.stderr"
         start = time.monotonic()
-        self.event("command_start", {"label": label}, command="ee", args=args)
         with out.open("xb") as stdout, err.open("xb") as stderr:
-            result = subprocess.run(command, stdout=stdout, stderr=stderr, timeout=timeout)
-        self.event("command_end", {"label": label}, exit_code=result.returncode,
+            with subprocess.Popen(command, stdout=stdout, stderr=stderr) as child:
+                fields = {"label": label, "pid": child.pid}
+                try:
+                    self.event("command_start", fields, command="ee", args=args)
+                    code = child.wait(timeout=timeout)
+                except BaseException:
+                    child.kill()
+                    raise
+        self.event("command_end", fields, exit_code=code,
                    elapsed_ms=round((time.monotonic() - start) * 1000),
                    stdout_hash="sha256:" + file_hash(out),
                    stderr_hash="sha256:" + file_hash(err))
-        return response(out, result.returncode)
+        return response(out, code)
 
     def pack(self, label, mode, query=QUERY, as_of=None, performance=False):
         args = ["pack", query, "--index-dir", str(self.index), "--read-only",
@@ -169,8 +188,8 @@ class Capture:
         self.state("after")
 
 
-def response(path, code):
-    envelope = json.loads(path.read_bytes())
+def response(path, code, raw=None):
+    envelope = evidence_json(path.read_bytes() if raw is None else raw)
     schema = "ee.explain.performance.v1" if path.stem.endswith("-route") else "ee.response.v2"
     require(code == 0 and envelope.get("schema") == schema
             and envelope.get("success") is True, f"{path.stem} failed (exit {code})")
@@ -191,36 +210,72 @@ def distinct(values):
     return len({json.dumps(value, sort_keys=True) for value in values})
 
 
-def grade(captures):
+def grade(captures, *, require_complete=True):
+    require(not captures.is_symlink() and captures.is_dir(), "invalid near-tie directory")
+    files = set()
+    for path in captures.iterdir():
+        require(not path.is_symlink() and path.is_file(), "unexpected near-tie file type")
+        files.add(path.name)
     events = {}
     activity = []
     snapshots = {}
+    started = {}
+    processes = {}
+    terminal = None
     for encoded in (captures / "events.jsonl").read_text().splitlines():
-        event = json.loads(encoded)
-        if event["schema"] == "ee.test_event.v1" and event["test_id"] == STAGE:
-            row = event["fields"]
-            if event["kind"] in ("command_start", "command_end"):
-                activity.append((row["label"], event["kind"]))
-            if event["kind"] == "command_end":
-                require(row["label"] not in events, f"duplicate capture {row['label']}")
-                events[row["label"]] = event
-            if event["kind"] == "note":
-                require(row["label"] not in snapshots, f"duplicate snapshot {row['label']}")
-                snapshots[row["label"]] = row["sha256"]
+        event = evidence_json(encoded)
+        require(terminal is None, "events after terminal near-tie assertion")
+        require(event["schema"] == "ee.test_event.v1" and event["test_id"] == STAGE,
+                "unexpected near-tie event")
+        row, kind = event["fields"], event["kind"]
+        label = row["label"]
+        if kind == "command_start":
+            require(label not in started, f"duplicate start for {label}")
+            # Deterministic stdout can legitimately repeat byte for byte.
+            # It is the process observation that must be independent.
+            pid = row.get("pid")
+            require(type(pid) is int and pid > 0 and pid not in processes,
+                    f"missing or repeated process for {label}")
+            processes[pid] = label
+            require(event["command"] == "ee" and isinstance(event["args"], list)
+                    and event["args"], f"invalid command for {label}")
+            started[label] = event["args"]
+            activity.append((label, kind))
+        elif kind == "command_end":
+            require(label in started, f"missing start for {label}")
+            require(type(row.get("pid")) is int and processes.get(row["pid"]) == label,
+                    f"process mismatch for {label}")
+            require(type(event["exit_code"]) is int, "invalid command exit")
+            require(label not in events, f"duplicate capture {label}")
+            events[label] = event
+            activity.append((label, kind))
+        elif kind == "note":
+            require(label not in snapshots, f"duplicate snapshot {label}")
+            snapshots[label] = row["sha256"]
+        elif kind in ("assert_ok", "assert_fail"):
+            terminal = (kind, row)
+        else:
+            raise ValueError("failed or unknown near-tie event")
 
-    def read(label):
+    consumed = set()
+
+    def read(label, args):
+        require(started[label] == args, f"unexpected command for {label}")
+        consumed.add(label)
         event = events[label]
         path = captures / f"{label}.json"
-        require("sha256:" + file_hash(path) == event["stdout_hash"],
+        raw = path.read_bytes()
+        require("sha256:" + sha256(raw).hexdigest() == event["stdout_hash"],
                 f"stdout digest mismatch for {label}")
         require("sha256:" + file_hash(captures / f"{label}.stderr") == event["stderr_hash"],
                 f"stderr digest mismatch for {label}")
-        return response(path, event["exit_code"])
+        return response(path, event["exit_code"], raw)
 
     def snapshot(label):
         path = captures / f"{label}.json"
-        require(file_hash(path) == snapshots[label], f"snapshot digest mismatch for {label}")
-        return json.loads(path.read_bytes())
+        raw = path.read_bytes()
+        require(sha256(raw).hexdigest() == snapshots[label], f"snapshot digest mismatch for {label}")
+        return evidence_json(raw)
 
     def concurrent_reads(mode, form):
         parallel = {f"{mode}-{form}-{n}" for n in range(SERIAL, RUNS)}
@@ -241,14 +296,31 @@ def grade(captures):
     inputs = snapshot("input")
     require((inputs["query"], inputs["maxTokens"], inputs["candidatePool"]) == (QUERY, 420, 40),
             "pack query or budget changed")
-    source_commit = read("version")["source"]["gitCommit"]
-    for label in ("init", "model", "rebuild"):
-        read(label)
-    corpus = {read(f"seed-{n}")["memoryId"] for n in range(len(PHRASES))}
+    version = read("version", ["version"])
+    read("init", ["init"])
+    read("model", ["model", "fetch", "embedding-default"])
+    rebuild = started["rebuild"]
+    require(len(rebuild) == 4 and rebuild[:3] == ["index", "rebuild", "--index-dir"]
+            and isinstance(rebuild[3], str) and rebuild[3], "missing near-tie index identity")
+    read("rebuild", rebuild)
+    index = ["--index-dir", rebuild[3]]
+    remember = ["--level", "procedural", "--kind", "rule", "--defer-index", "--no-auto-link"]
+    corpus = {
+        read(f"seed-{n}", ["remember",
+                           f"Verify the release artifact checksum, then {phrase} before handoff.",
+                           *remember])["memoryId"]
+        for n, phrase in enumerate(PHRASES)
+    }
     require(len(corpus) == len(PHRASES), "near-tie corpus did not persist distinct IDs")
-    expiry = read("seed-expiry")["memoryId"]
-    before = read("before")
-    after = read("after")
+    expires = datetime.fromisoformat(inputs["expiry"])
+    reference = datetime.fromisoformat(inputs["reference"])
+    require(expires.tzinfo and reference.tzinfo and expires > reference,
+            "invalid near-tie expiry clock")
+    expiry = read("seed-expiry", ["remember", EXPIRY_QUERY, "--valid-to",
+                                  inputs["expiry"], *remember])["memoryId"]
+    require(expiry not in corpus, "expiry control reused a near-tie memory")
+    before = read("before", ["index", "status", *index])
+    after = read("after", ["index", "status", *index])
     files_before = snapshot("before-files")
     files_after = snapshot("after-files")
     durable_source = (before["health"] == after["health"] == "ready"
@@ -257,19 +329,36 @@ def grade(captures):
                       and bool(files_before) and files_before == files_after)
     results = {}
     for mode in MODES:
-        search = read(f"{mode}-search")
-        route = read(f"{mode}-route")["search"]
-        lexical = Counter(item["lexicalScore"] for item in search["results"]
-                          if item["docId"] in corpus and item.get("lexicalScore") is not None)
+        search = read(f"{mode}-search", ["search", QUERY, *index, "--limit", "40", *MODES[mode]])
+        pack_args = [*index, "--read-only", "--no-lens", "--max-tokens", "420",
+                     "--candidate-pool", "40", *MODES[mode]]
+        route = read(f"{mode}-route", ["pack", QUERY, *pack_args, "--explain-performance"])["search"]
+        require(len({item["docId"] for item in search["results"]}) == len(search["results"]),
+                "duplicate result cannot supply a lexical tie")
+        lexical = Counter([item["lexicalScore"] for item in search["results"]
+                           if item["docId"] in corpus and item.get("lexicalScore") is not None])
+        require(all(type(score) in (int, float) and math.isfinite(score) for score in lexical),
+                "invalid lexical score")
         source_counts = route["metrics"]["sourceCounts"]
         if mode == "instant":
-            route_valid = not route["usesEmbeddings"] and source_counts.get("lexical", 0) >= 10
+            route_valid = route["usesEmbeddings"] is False and source_counts.get("lexical", 0) >= 10
         else:
-            route_valid = (route["usesEmbeddings"] and route["embedBackend"] == "neural_local"
+            route_valid = (route["usesEmbeddings"] is True and route["embedBackend"] == "neural_local"
                            and source_counts.get("hybrid", 0) >= 10
                            and search["metrics"]["sourceModeApplied"] == "hybrid")
-        live = [read(f"{mode}-live-{n}") for n in range(RUNS)]
-        historical = [read(f"{mode}-historical-{n}") for n in range(RUNS)]
+
+        def packs(form):
+            rows = []
+            for n in range(RUNS):
+                label = f"{mode}-{form}-{n}"
+                expected = ["pack", QUERY, *pack_args]
+                if form == "historical":
+                    expected.extend(["--as-of", inputs["reference"]])
+                rows.append(read(label, expected))
+            return rows
+
+        live = packs("live")
+        historical = packs("historical")
         require(all((row["request"]["query"], row["request"]["maxTokens"],
                      row["request"]["candidatePool"]) == (QUERY, 420, 40)
                     for row in live + historical), f"{mode} pack request changed")
@@ -277,18 +366,24 @@ def grade(captures):
         for result in live:
             cohorts[result["request"].get("recencyReferenceUnixMinute")].append(result["pack"])
         fixed_minutes = {result["request"].get("recencyReferenceUnixMinute") for result in historical}
-        fixed_vectors = distinct(selection(result["pack"]) for result in historical)
-        same_minute_vectors = max(distinct(selection(pack) for pack in cohort)
+        fixed_vectors = distinct([selection(result["pack"]) for result in historical])
+        same_minute_vectors = max(distinct([selection(pack) for pack in cohort])
                                   for cohort in cohorts.values())
-        live_vectors = distinct(selection(result["pack"], scores=False) for result in live)
-        solid_fixture = all(
-            len(pack["items"]) > 1 and bool(pack["skipped"]) and bool(pack["text"])
-            and all(item["memoryId"] in corpus and item["section"] == "procedural_rules"
-                    for item in pack["items"])
-            for pack in (row["pack"] for row in live + historical)
-        )
-        unexpired = read(f"{mode}-before-expiry")["pack"]
-        expired = read(f"{mode}-after-expiry")["pack"]
+        live_vectors = distinct([selection(result["pack"], scores=False) for result in live])
+        solid_fixture = True
+        for row in live + historical:
+            pack = row["pack"]
+            items = pack["items"]
+            selected = {item["memoryId"] for item in items}
+            if (not pack["skipped"] or not pack["text"] or len(items) < 2
+                    or len(selected) != len(items) or not selected <= corpus
+                    or any(item["section"] != "procedural_rules" for item in items)):
+                solid_fixture = False
+        expiry_args = ["pack", EXPIRY_QUERY, *pack_args, "--as-of"]
+        unexpired = read(f"{mode}-before-expiry",
+                         [*expiry_args, (expires - timedelta(seconds=1)).isoformat()])["pack"]
+        expired = read(f"{mode}-after-expiry",
+                       [*expiry_args, (expires + timedelta(seconds=1)).isoformat()])["pack"]
         expiry_changed = (expiry in {item["memoryId"] for item in unexpired["items"]}
                           and expiry not in {item["memoryId"] for item in expired["items"]}
                           and unexpired["hash"] != expired["hash"])
@@ -297,9 +392,7 @@ def grade(captures):
         parallel_historical = concurrent_reads(mode, "historical")
         valid_clocks = (None not in cohorts and len(cohorts) >= 2
                         and max(map(len, cohorts.values())) >= 2
-                        and fixed_minutes == {
-                            int(datetime.fromisoformat(inputs["reference"]).timestamp()) // 60
-                        })
+                        and fixed_minutes == {int(reference.timestamp()) // 60})
         results[mode] = {
             "pass": bool(route_valid and solid_fixture and max_tie >= 10 and valid_clocks
                          and 2 <= parallel_live <= PARALLEL and 2 <= parallel_historical <= PARALLEL
@@ -312,12 +405,29 @@ def grade(captures):
             "durableLiveVectors": live_vectors, "maxVectorsWithinLiveCohort": same_minute_vectors,
             "historicalVectors": fixed_vectors,
         }
-    return {
+    require(started.keys() == events.keys() == consumed, "incomplete or extra near-tie command")
+    require(snapshots.keys() == {"before-files", "after-files", "input"},
+            "incomplete or extra near-tie snapshot")
+    if require_complete:
+        expected_files = {"events.jsonl"}
+        expected_files.update({f"{label}.json" for label in snapshots})
+        for label in consumed:
+            expected_files.update((f"{label}.json", f"{label}.stderr"))
+        require(files == expected_files, "incomplete or extra near-tie files")
+    result = {
         "schema": "ee.release_pack_determinism.v1", "stage": STAGE,
         "pass": durable_source and all(mode["pass"] for mode in results.values()),
-        "sourceCommit": source_commit, "binarySha256": inputs["binarySha256"],
+        "sourceCommit": version["source"]["gitCommit"], "binarySha256": inputs["binarySha256"],
+        "targetTriple": version["build"]["targetTriple"], "version": version["version"],
+        "gitDirty": version["source"]["gitDirty"],
         "durableSourceUnchanged": durable_source, "corpusCount": len(corpus), "modes": results,
     }
+    if require_complete or terminal is not None:
+        expected = ("assert_ok" if result["pass"] else "assert_fail",
+                    {"label": STAGE, "expected": "pass", "actual": result})
+        require(json.dumps(terminal, sort_keys=True) == json.dumps(expected, sort_keys=True),
+                "missing or inconsistent terminal near-tie assertion")
+    return result
 
 
 def main():
@@ -335,8 +445,10 @@ def main():
         if args.action == "capture":
             capture = Capture(args.binary, args.work, args.captures)
             capture.execute()
-        result = grade(args.captures)
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        # Only the writer lacks its own terminal assertion at this point.
+        result = grade(args.captures, require_complete=capture is None)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, OverflowError,
+            subprocess.SubprocessError) as error:
         result = {"schema": "ee.release_pack_determinism.v1", "stage": STAGE,
                   "pass": False, "error": str(error)}
     if capture is not None:

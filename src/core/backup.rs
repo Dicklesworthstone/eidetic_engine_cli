@@ -29004,24 +29004,34 @@ mod tests {
     fn default_backup_restores_agent_profiles_and_live_pack() -> TestResult {
         const AGENT: &str = "RecoveryAgent";
         const CONTENT: &str = "Before the tangerine compass release, inspect the build report.";
-        // A child gets the real process environment without mutating the
-        // environment of concurrently running Rust tests.
+        // Isolate the agent environment and the child's libtest transcript.
+        // An inherited second summary makes the parent receipt ambiguous.
         if crate::core::memory_scope::current_agent_name().as_deref() != Some(AGENT) {
-            let status =
+            const CASE: &str =
+                "core::backup::tests::default_backup_restores_agent_profiles_and_live_pack";
+            let child =
                 std::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-                    .args([
-                        "core::backup::tests::default_backup_restores_agent_profiles_and_live_pack",
-                        "--exact",
-                        "--test-threads=1",
-                        "--nocapture",
-                    ])
+                    .args([CASE, "--exact", "--test-threads=1", "--color=never"])
                     .env("EE_AGENT_NAME", AGENT)
-                    .status()
+                    .output()
                     .map_err(|e| e.to_string())?;
-            return ensure(
-                status.success(),
-                "isolated live profile recovery test passed",
-            );
+            // A stale --exact selector exits successfully after zero tests.
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let passed = format!("test {CASE} ... ok");
+            if !child.status.success() || !stdout.lines().any(|line| line == passed) {
+                let stderr = String::from_utf8_lossy(&child.stderr);
+                return Err(format!(
+                    "isolated profile recovery did not pass ({})\n{}",
+                    child.status,
+                    stdout
+                        .lines()
+                        .chain(stderr.lines())
+                        .map(|line| format!("child: {line}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ));
+            }
+            return Ok(());
         }
         for redaction in [
             RedactionLevel::None,

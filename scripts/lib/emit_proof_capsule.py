@@ -36,6 +36,7 @@ Supports three modes:
 from __future__ import annotations
 
 import argparse
+import collections
 import datetime
 import hashlib
 import hmac
@@ -60,6 +61,7 @@ RFC3339_RE = re.compile(
 )
 ZERO_SHA40 = "0" * 40
 RELEASE_PROBE_SCHEMA = "ee.release_probe.v1"
+NATIVE_INVENTORY = "ee.native_release_checks.v1"
 CORPUS_PROBE_SCHEMA = "ee.real_corpus_probe.v2"
 CORPUS_GRADING_SCHEMA = "ee.real_shape_cass.grading.v2"
 CORPUS_MANIFEST_SCHEMA = "ee.real_shape_cass.manifest.v2"
@@ -79,6 +81,7 @@ RELEASE_PROBE_CHECKS = {
     "learn_loop_applies": "check",
     "concurrent_writes_intact": "check",
     "target_triple_matches": "check",
+    "pack_near_tie_determinism": "check",
 }
 
 
@@ -214,6 +217,69 @@ def _archive_executable_sha256(archive: pathlib.Path, executable_name: str) -> s
     return executable_sha
 
 
+def validate_native_probe(probe_bytes: bytes, captures: pathlib.Path) -> tuple[dict, str]:
+    """Used by both the native producer and the independent staging pass."""
+    from release_pack_determinism import STAGE, grade
+
+    probe = json.loads(
+        probe_bytes, parse_constant=_reject_json_constant, object_pairs_hook=_unique_json_object,
+    )
+    if not isinstance(probe, dict) or probe.get("schema") != RELEASE_PROBE_SCHEMA:
+        raise ValueError("invalid release probe schema")
+    if probe.get("inventory") != NATIVE_INVENTORY:
+        raise ValueError("release probe lacks the required native inventory version")
+    checks = probe.get("checks")
+    if not isinstance(checks, list):
+        raise ValueError("release probe lacks its check inventory")
+    observations = {}
+    for row in checks:
+        if not isinstance(row, dict):
+            raise ValueError("invalid release probe check")
+        check_id = row.get("id")
+        if not isinstance(check_id, str) or check_id not in RELEASE_PROBE_CHECKS or check_id in observations:
+            raise ValueError("release probe contains an unknown or duplicate check")
+        if row.get("kind") != RELEASE_PROBE_CHECKS[check_id] or row.get("pass") is not True:
+            raise ValueError(f"release probe check {check_id} did not pass")
+        observed = row.get("observed")
+        if not isinstance(observed, str) or not observed.strip():
+            raise ValueError(f"release probe check {check_id} did not retain an observation")
+        if check_id == "neural_backend_active" and observed != "embed_backend=neural_local":
+            raise ValueError("release probe did not observe the neural backend")
+        observations[check_id] = observed
+    missing = RELEASE_PROBE_CHECKS.keys() - observations.keys()
+    if missing:
+        raise ValueError(f"release probe omitted mandatory checks: {sorted(missing)}")
+    if probe.get("verdict") != "pass" or probe.get("failed") != []:
+        raise ValueError("release probe did not report a complete pass")
+
+    identity = probe.get("binary")
+    if not isinstance(identity, dict) or identity.get("gitDirty") is not False:
+        raise ValueError("release probe must report a clean executable")
+    # The observation is a summary, never a substitute for the per-command
+    # captures. Grade those again before trusting any reported outcome.
+    try:
+        observed = json.loads(observations[STAGE], parse_constant=_reject_json_constant,
+                              object_pairs_hook=_unique_json_object)
+        events = captures / "events.jsonl"
+        if events.is_symlink() or not events.is_file():
+            raise ValueError("expected a regular near-tie event log")
+        digest = _sha256_file(events)
+        actual = grade(captures, require_complete=True)
+        if _sha256_file(events) != digest:
+            raise ValueError("near-tie event log changed while grading")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        raise ValueError(f"invalid near-tie captures: {exc}") from exc
+    if (actual["pass"] is not True
+            or json.dumps(actual, sort_keys=True) != json.dumps(observed, sort_keys=True)
+            or actual["sourceCommit"] != identity.get("gitCommit")
+            or actual["binarySha256"] != identity.get("sha256")
+            or actual["targetTriple"] != identity.get("targetTriple")
+            or actual["version"] != identity.get("version")
+            or actual["gitDirty"] is not False):
+        raise ValueError("near-tie evidence does not match the native probe")
+    return probe, digest
+
+
 def native_release_artifact_bindings(
     binary: dict[str, Any], archive: pathlib.Path, probe_path: pathlib.Path, commit: str
 ) -> dict[str, str]:
@@ -222,37 +288,8 @@ def native_release_artifact_bindings(
     if archive.name != f"ee-{target}.tar.xz":
         raise ValueError(f"archive filename does not match target {target}")
     probe_bytes = probe_path.read_bytes()
-    probe = json.loads(
-        probe_bytes, parse_constant=_reject_json_constant, object_pairs_hook=_unique_json_object,
-    )
-    if not isinstance(probe, dict) or probe.get("schema") != RELEASE_PROBE_SCHEMA:
-        raise ValueError("invalid release probe schema")
-    if probe.get("verdict") != "pass" or probe.get("failed") != []:
-        raise ValueError("release probe did not report a complete pass")
-    checks = probe.get("checks")
-    if not isinstance(checks, list):
-        raise ValueError("release probe lacks its check inventory")
-    seen = set()
-    for row in checks:
-        if not isinstance(row, dict):
-            raise ValueError("invalid release probe check")
-        check_id = row.get("id")
-        if not isinstance(check_id, str) or check_id not in RELEASE_PROBE_CHECKS or check_id in seen:
-            raise ValueError("release probe contains an unknown or duplicate check")
-        seen.add(check_id)
-        if row.get("kind") != RELEASE_PROBE_CHECKS[check_id] or row.get("pass") is not True:
-            raise ValueError(f"release probe check {check_id} did not pass")
-        observed = row.get("observed")
-        if not isinstance(observed, str) or not observed.strip():
-            raise ValueError(f"release probe check {check_id} did not retain an observation")
-        if check_id == "neural_backend_active" and observed != "embed_backend=neural_local":
-            raise ValueError("release probe did not observe the neural backend")
-    if seen != RELEASE_PROBE_CHECKS.keys():
-        raise ValueError("release probe omitted mandatory checks")
-
-    identity = probe.get("binary")
-    if not isinstance(identity, dict) or identity.get("gitDirty") is not False:
-        raise ValueError("release probe must report a clean executable")
+    probe, digest = validate_native_probe(probe_bytes, probe_path.with_suffix(".near-tie"))
+    identity = probe["binary"]
     expected = {"gitCommit": commit, "version": binary["version"], "targetTriple": target}
     if any(identity.get(field) != value for field, value in expected.items()):
         raise ValueError("release probe executable source, version or target differs from candidate")
@@ -264,7 +301,8 @@ def native_release_artifact_bindings(
     executable_sha = _archive_executable_sha256(archive, "ee")
     if executable_sha != identity.get("sha256") or executable_sha != binary["sha256"]:
         raise ValueError("archived executable SHA-256 differs from probe or candidate binary")
-    return {"archiveSha256": archive_sha, "probeSha256": _sha256_bytes(probe_bytes)}
+    return {"archiveSha256": archive_sha, "probeSha256": _sha256_bytes(probe_bytes),
+            "nearTieEventsSha256": digest}
 
 
 def compute_capsule_hash(capsule: dict[str, Any]) -> str:
@@ -1315,6 +1353,11 @@ def verify_capsule(
     binaries = capsule["binaries"]
     if not binaries:
         problems.append("binaries[] must be non-empty")
+    for binary in binaries:
+        if "probeSha256" in binary or "nearTieEventsSha256" in binary:
+            for field in ("archiveSha256", "probeSha256", "nearTieEventsSha256"):
+                if field not in binary:
+                    problems.append(f"native probe binding missing {field}")
     if expected_binary is not None:
         if not expected_binary.is_file():
             problems.append(f"expected binary does not exist: {expected_binary}")
@@ -1354,6 +1397,31 @@ def verify_release_artifact(
     ]
 
 
+def passed_libtest_cases(lines: list[str], result: dict[str, Any]) -> set[str]:
+    """Reconcile one libtest run without crediting echoed or adjacent output."""
+    from grade_test_log import SUMMARY, strip_ansi
+
+    # parse() uses one-based line numbers and tolerates old summaries without
+    # selection counts. Release evidence must establish that nothing vanished.
+    end = result["line"] - 1
+    line = strip_ansi(lines[end]).strip()
+    summary = SUMMARY.match(line)
+    if (not summary or summary["filtered"] is None or summary["measured"] != "0"
+            or not re.fullmatch(r"(?:; finished in [0-9]+(?:\.[0-9]+)?s)?", line[summary.end():])):
+        raise ValueError("libtest summary lacks explicit selection counts or includes benchmarks")
+    names = []
+    for raw in lines[result["announce_line"]:end]:
+        case = re.fullmatch(r"test (\S+)(?: - should panic)? \.\.\. (.*)", strip_ansi(raw).strip())
+        if case:
+            if case[2] != "ok":
+                raise ValueError("libtest contains a non-passing case despite the success summary")
+            names.append(case[1])
+    passed = set(names)
+    if not passed or len(passed) != len(names) or len(passed) != result["passed"]:
+        raise ValueError("distinct named executions do not match the libtest pass count")
+    return passed
+
+
 def verify_retained_test_counts(
     capsule: dict[str, Any], repo_root: pathlib.Path,
 ) -> list[str]:
@@ -1365,7 +1433,7 @@ def verify_retained_test_counts(
         stage = row["stage"]
         if row.get("commit") != commit:
             problems.append(f"stage {stage} did not name the full candidate commit")
-        if row.get("announced") is None:
+        if row.get("announced") is None and row.get("executed") is None:
             continue
         log_path = repo_root / row["logPath"]
         try:
@@ -1382,41 +1450,134 @@ def verify_retained_test_counts(
         if len(running) != 1 or target not in (running[0]["what"], running[0]["bin"]):
             problems.append(f"stage {stage} did not execute its declared test target")
         actual = pairs[0]
+        try:
+            passed_libtest_cases(lines, actual)
+        except ValueError as exc:
+            problems.append(f"stage {stage}: {exc}")
         if (
             actual["verdict"] != "ok"
+            or not all(_is_strict_int(row.get(key)) for key in ("announced", "executed"))
             or actual["passed"] != row.get("announced")
             or actual["passed"] != row.get("executed")
             or actual["announced"] != actual["passed"]
             or actual["failed"] != 0
             or actual["ignored"] != 0
-            or row.get("filteredOut") not in (None, actual["filtered"])
+            or (row.get("filteredOut") is not None and (
+                not _is_strict_int(row["filteredOut"]) or row["filteredOut"] != actual["filtered"]
+            ))
         ):
             problems.append(f"stage {stage} reported counts differ from its retained libtest result")
     return problems
 
 
+# GH #94 / bd-pinned-bundle-drops-beads-9wg57. A worker that cannot see
+# the candidate tracker cannot establish these results. Keep the upstream
+# transfer policy intact. Local mirrors cannot provide these Rust verdicts.
+TRACKER_CASES = {
+    "integration_a_d": "bridge_staleness_gate::bridge_completion_validator_inspects_live_repository_read_only",
+    "integration_e_f": "fleet_identifier_guard::no_private_fleet_identifiers_are_published",
+    "integration_n_r": "readme_invariant_manifest_schema::readme_invariant_manifest_schema_is_pinned",
+    "integration_s_z": "swarm_schema_lifecycle::swarm_schema_availability_matches_bead_state",
+}
+# Plan §4. The promoted-rule loop spans two targets and the eighth
+# scenario requires real processes. A nonempty shard alone cannot prove it.
+REQUIRED_RUST_CASES = {
+    "integration_north_star": (
+        "north_star_context_e2e::north_star_1_release_context_includes_verification_rules",
+        "north_star_context_e2e::north_star_2_async_migration_context_is_json_and_mentions_cx",
+        "north_star_context_e2e::north_star_3_promoted_ci_rule_is_retrievable",
+        "north_star_context_e2e::north_star_3b_pack_surfaces_promoted_rule",
+        "north_star_context_e2e::north_star_4_onboarding_context_includes_conventions",
+        "north_star_context_e2e::north_star_5_cleanup_context_warns_about_dangers",
+        "north_star_context_e2e::north_star_6_degraded_mode_uses_lexical_fallback",
+    ),
+    "integration_e_f": ("e2e_north_star_distillation::north_star_procedural_distillation_full_chain_review_curate_apply",),
+    "e2e_multi_agent_writers": ("eight_agents_persist_all_remember_writes_without_leaking_locks",),
+    "e2e_graceful_degradation": ("multiprocess_write_after_source_snapshot_is_present_or_explicitly_stale",),
+}
+
+
 def required_rch_commands(
     policy: dict[str, Any], cargo_manifest: dict[str, Any],
 ) -> dict[str, tuple[list[str], str | None, bool]]:
-    if policy.get("schema") != "ee.release_rch_policy.v1":
-        raise ValueError("candidate is missing its supported RCH qualification policy")
+    if (
+        policy.get("schema") != "ee.release_rch_policy.v1"
+        or policy.get("inventory") != "cargo_manifest"
+        or set(policy) != {"schema", "inventory", "target_features"}
+        or cargo_manifest.get("package", {}).get("autotests") is not False
+    ):
+        raise ValueError("RCH qualification requires a complete explicit Cargo test inventory")
+    features = policy["target_features"]
+    if (
+        not isinstance(features, dict)
+        or features.get("mcp_parity") != "mcp"
+        or features.get("networkx_differential") != "differential-networkx"
+    ):
+        raise ValueError("RCH policy must enable MCP parity and differential graph execution")
+    available = cargo_manifest.get("features", {})
+    defaults = available.get("default", [])
+    if not isinstance(defaults, list) or "graph" not in defaults:
+        raise ValueError("differential graph execution requires the graph feature")
+    test_cmd = ["cargo", "test", "--locked"]
     commands = {
         "all-targets-check": (["cargo", "check", "--locked", "--all-targets"], None, False),
         "clippy": (["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"], None, False),
-        "lib": (["cargo", "test", "--locked", "--lib"], "src/lib.rs", False),
-        "mcp-lib": (["cargo", "test", "--locked", "--features", "mcp", "--lib", "mcp::"], "src/lib.rs", True),
+        "lib": ([*test_cmd, "--lib", "--", "--include-ignored"], "src/lib.rs", False),
+        "mcp-lib": ([*test_cmd, "--features", "mcp", "--lib", "mcp::", "--", "--include-ignored"], "src/lib.rs", True),
     }
-    target_paths = {test["name"]: test.get("path") for test in cargo_manifest.get("test", [])}
-    for profile, flags in (("targets", []), ("mcp_targets", ["--features", "mcp"])):
-        targets = policy.get(profile)
-        if not isinstance(targets, list) or not targets:
-            raise ValueError(f"candidate RCH policy has no {profile}")
-        for target in targets:
-            if not isinstance(target, str) or target in commands or not target_paths.get(target):
-                raise ValueError(f"candidate RCH policy contains an unknown or duplicate test target: {target!r}")
-            command = ["cargo", "test", "--locked", *flags, "--test", target]
-            commands[target] = (command, target_paths[target], False)
+    paths = set()
+    tests = cargo_manifest.get("test")
+    if not isinstance(tests, list) or not tests:
+        raise ValueError("candidate manifest has no test targets")
+    for test in tests:
+        target, path = test.get("name"), test.get("path")
+        if (
+            not isinstance(target, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", target)
+            or target in commands or not isinstance(path, str) or path in paths
+            or not re.fullmatch(r"tests/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.rs", path)
+            or test.get("harness", True) is not True
+        ):
+            raise ValueError(f"invalid or duplicate Cargo test target {target!r} at {path!r}")
+        paths.add(path)
+        flags = []
+        enabled = set(defaults)
+        if target in features:
+            feature = features[target]
+            if not isinstance(feature, str) or feature not in available:
+                raise ValueError(f"unknown feature for {target}")
+            flags = ["--features", feature]
+            enabled.add(feature)
+        if not set(test.get("required-features", [])).issubset(enabled):
+            raise ValueError(f"RCH policy cannot execute all required features for {target}")
+        command = [*test_cmd, *flags, "--test", target, "--", "--include-ignored"]
+        # The parent launches this helper with a private workspace and
+        # --ignored --exact. Running the helper on its own has no valid input.
+        if target == "e2e_graceful_degradation":
+            command += ["--skip", "multiprocess_snapshot_writer_helper"]
+        commands[target] = (command, path, False)
+    names = {test["name"] for test in tests}
+    missing = (set(features) | set(TRACKER_CASES) | set(REQUIRED_RUST_CASES)) - names
+    if missing:
+        raise ValueError(f"required RCH targets absent from Cargo manifest: {sorted(missing)}")
     return commands
+
+
+def verify_pinned_command(receipt: dict[str, Any], command: list[str], commit: str) -> None:
+    """Match rch_verify.sh's command_string and committed-tree build stamps."""
+    env = receipt.get("remote_env")
+    if (receipt.get("command") != command or receipt.get("command_kind") != f"cargo_{command[1]}"
+            or not isinstance(env, list)
+            or any(not isinstance(item, str) or "=" not in item for item in env)):
+        raise ValueError("RCH command differs from committed qualification policy")
+    # A negative provenance control can deliberately override these stamps.
+    # Neither a duplicate override nor a build for another tree qualifies.
+    for name, expected in (("EE_VERIFICATION_SOURCE_COMMIT", commit), ("VERGEN_GIT_SHA", commit),
+                           ("VERGEN_GIT_DIRTY", "false")):
+        if [v for v in env if v.startswith(name + "=")] != [f"{name}={expected}"]:
+            raise ValueError(f"RCH build stamp differs from candidate: {name}")
+    text = " ".join([*env, *command])
+    if receipt.get("command_text") != text or receipt.get("command_hash") != _sha256_bytes(text.encode()):
+        raise ValueError("RCH command text or digest differs from recorded invocation")
 
 
 def verify_rch_stage(
@@ -1439,10 +1600,13 @@ def verify_rch_stage(
         raise ValueError("RCH receipt was not bound to the candidate commit")
     if receipt.get("git_tree") != source["tree"] or receipt.get("verification_attribution") != "pinned_franken_stack":
         raise ValueError("RCH receipt did not use the candidate's pinned source tree")
-    if receipt.get("command") != command:
-        raise ValueError("RCH command differs from committed qualification policy")
+    verify_pinned_command(receipt, command, source["commit"])
+    # error_codes is a regex scan of the output tail, including printed
+    # examples and earlier attempts. The terminal wrapper status is decisive.
     if (
         receipt.get("schema") != "ee.rch.verify.v1"
+        or receipt.get("status") != "remote_pass"
+        or receipt.get("source_materialization") != "git_archive_with_pinned_franken_stack"
         or receipt.get("success") is not True
         or not _is_strict_int(receipt.get("exit_code"))
         or receipt["exit_code"] != 0
@@ -1451,7 +1615,7 @@ def verify_rch_stage(
         or receipt.get("remote_required") is not True
         or receipt.get("remote_source_materialized") is not True
         or receipt.get("would_offload") is not True
-        or not receipt.get("worker_id")
+        or not isinstance(receipt.get("worker_id"), str) or not receipt["worker_id"].strip()
     ):
         raise ValueError("RCH receipt lacks a completed remote pass")
     stack = receipt["franken_stack"]
@@ -1463,21 +1627,28 @@ def verify_rch_stage(
         or stack.get("lock_hash") != f"sha256:{source['franken_lock']}"
     ):
         raise ValueError("RCH receipt did not verify the candidate lockfiles")
-    artifacts = receipt["artifacts"]
-    attempt = "retry" if any(artifact["attempt"] == "retry" for artifact in artifacts) else "primary"
-    outputs = {}
-    for artifact in artifacts:
-        if artifact["attempt"] != attempt:
-            continue
+    # The wrapper totals both attempts. Verify both pairs, but credit only
+    # the final one so a prior pass cannot supply a missing retry result.
+    attempts: dict[str, dict[str, bytes]] = {"primary": {}}
+    for artifact in receipt["artifacts"]:
+        attempt = artifact["attempt"]
         kind = artifact["kind"]
-        if kind not in ("stdout", "stderr") or kind in outputs:
+        if attempt not in ("primary", "retry") or kind not in ("stdout", "stderr"):
+            raise ValueError("RCH receipt contains ambiguous terminal output")
+        pair = attempts.setdefault(attempt, {})
+        if kind in pair:
             raise ValueError("RCH receipt contains ambiguous terminal output")
         output = checked_bytes(artifact["path"], artifact["sha256"])
         if not _is_strict_int(artifact["bytes"]) or len(output) != artifact["bytes"]:
             raise ValueError("RCH terminal output size differs from its receipt")
-        outputs[kind] = output
-    if outputs.keys() != {"stdout", "stderr"} or not any(outputs.values()):
+        pair[kind] = output
+    outputs = attempts.get("retry", attempts["primary"])
+    if any(pair.keys() != {"stdout", "stderr"} for pair in attempts.values()) or not any(outputs.values()):
         raise ValueError("RCH receipt did not retain both terminal streams")
+    for kind in ("stdout", "stderr"):
+        total = receipt.get(f"{kind}_bytes")
+        if not _is_strict_int(total) or total != sum(len(pair[kind]) for pair in attempts.values()):
+            raise ValueError("RCH stream total differs from retained attempts")
 
     if test_target is None:
         if row.get("announced") is not None or row.get("executed") is not None:
@@ -1487,19 +1658,37 @@ def verify_rch_stage(
     lines = b"\n".join((outputs["stderr"], outputs["stdout"])).decode("utf-8", "replace").splitlines()
     pairs, problems, targets = parse(lines)
     running = [match["what"] for line in lines if (match := RUNNING_TARGET.match(strip_ansi(line)))]
-    if problems or len(pairs) != 1 or len(targets) != 1 or running != [test_target]:
+    if (problems or len(pairs) != 1 or len(targets) != 1 or running != [test_target]
+            or row.get("target") != test_target):
         raise ValueError("RCH receipt lacks one complete result for the required libtest target")
+    stage = row["stage"]
     actual = pairs[0]
+    passed = passed_libtest_cases(lines, actual)
+    if selective and not all(case.startswith("mcp::") for case in passed):
+        raise ValueError("MCP receipt includes cases outside the declared module filter")
+    required_cases = set(REQUIRED_RUST_CASES.get(stage, ()))
+    if stage in TRACKER_CASES:
+        required_cases.add(TRACKER_CASES[stage])
+    if required_cases:
+        missing = required_cases - passed
+        if missing:
+            reason = " (check tracker access under GH #94)" if TRACKER_CASES.get(stage) in missing else ""
+            raise ValueError(f"missing executed Rust cases {sorted(missing)}{reason}")
+    # Only the MCP module filter and the single child-process helper may
+    # reduce a test population. Do not let other ignored tests disappear.
+    filtered = actual["filtered"]
+    selection_ok = filtered > 0 if selective else filtered == int(stage == "e2e_graceful_degradation")
     if (
         actual["announced"] <= 0
         or actual["verdict"] != "ok"
         or actual["failed"] != 0
         or actual["ignored"] != 0
+        or not all(_is_strict_int(row.get(field)) for field in ("announced", "executed", "filteredOut"))
         or actual["passed"] != actual["announced"]
         or actual["passed"] != row.get("executed")
         or actual["announced"] != row.get("announced")
         or actual["filtered"] != row.get("filteredOut")
-        or (actual["filtered"] > 0) != selective
+        or not selection_ok
     ):
         raise ValueError("RCH test coverage differs from the declared counts or selection policy")
 
@@ -1528,10 +1717,17 @@ def verify_release_rch_policy(capsule: dict[str, Any], repo_root: pathlib.Path) 
         return [f"could not load release RCH policy: {exc}"]
 
     results = {row["stage"]: row for row in capsule["results"]}
-    problems = []
+    if len(results) != len(capsule["results"]):
+        return ["duplicate candidate stage in RCH evidence"]
+    problems = [
+        f"undeclared RCH test stage {name}"
+        for name, row in results.items()
+        if name not in required and row.get("announced") is not None
+    ]
     for stage, (command, target, selective) in required.items():
         if stage not in results:
-            problems.append(f"RCH qualification requires missing stage {stage}")
+            reason = f" including {TRACKER_CASES[stage]} (GH #94)" if stage in TRACKER_CASES else ""
+            problems.append(f"RCH qualification requires missing stage {stage}{reason}")
             continue
         try:
             verify_rch_stage(results[stage], command, target, selective, source, repo_root)
@@ -1683,6 +1879,411 @@ def verify_static_receipt(log: str, commit: str, required: list[str]) -> None:
             raise ValueError(f"static receipt lacks one completed pass for {stage}")
 
 
+def verify_real_cass_import(
+    report: dict[str, Any], policy: dict[str, Any], repo_root: pathlib.Path,
+) -> None:
+    """Bind the measured indexer, its private corpus and the import populations."""
+    if report.get("cass_mode") != "real" or not isinstance(report.get("real_index"), dict):
+        raise ValueError("release qualification requires real CASS indexing")
+    index = report["real_index"]
+    root = report.get("root")
+    version = policy.get("corpus_cass_version")
+    binary = repo_root / report["cass"]
+    if (
+        index.get("schema") != "ee.real_shape_cass.real_index.v1"
+        or index.get("indexer") != "real"
+        or not isinstance(version, str) or not version
+        or index.get("pinned_cass_version") != version or index.get("cass_version") != version
+        or index.get("version_drift") is not False
+        or index.get("path_policy") != "basename_cass_no_symlink"
+        or not isinstance(root, str) or not root or index.get("data_dir") != root
+        or index.get("corpus") != str(pathlib.Path(root) / "corpus")
+        or binary.name != "cass" or binary.is_symlink() or not binary.is_file()
+        or index.get("binary_sha256") != _sha256_file(binary)
+    ):
+        raise ValueError("real CASS executable, version or index identity differs from the probe")
+    imported = report["import"]
+    admission = imported["admission"]
+    if (
+        not all(_is_strict_int(n) and n > 0 for n in (
+            index.get("sessions"), index.get("conversations"), index.get("messages"),
+            index.get("hits"), imported.get("sessions"), imported.get("spans"),
+            admission.get("admitted"), admission.get("quarantined"),
+        ))
+        or not (index["sessions"] == index["conversations"] == imported["sessions"])
+        or imported["sessions"] > imported["spans"]
+        or imported["spans"] != report["corpus"]["total_records"]
+        or admission["admitted"] + admission["quarantined"] != imported["spans"]
+    ):
+        raise ValueError("real CASS index, imported sessions, spans and admission totals disagree")
+
+
+def verify_retention_samples(samples: list[dict[str, Any]], observed: dict[str, Any]) -> None:
+    """A small retained set is meaningless if publishing stopped."""
+    if not isinstance(samples, list) or len(samples) != 200:
+        raise ValueError("retention requires 200 consecutive writes")
+    previous = -1
+    peak = 0
+    for number, item in enumerate(samples, 1):
+        generation, retained, elapsed = item.get("generation"), item.get("retained"), item.get("seconds")
+        if (
+            not _is_strict_int(item.get("write")) or item["write"] != number
+            or not _is_strict_int(generation) or generation <= previous
+            or not _is_strict_int(retained) or not 0 <= retained <= 2
+            or type(elapsed) not in (float, int) or not 0 < elapsed < math.inf
+        ):
+            raise ValueError(f"invalid publication or retention at write {number}")
+        previous = generation
+        peak = max(peak, retained)
+    if (not isinstance(observed, dict) or not all(_is_strict_int(v) for v in observed.values())
+            or observed != {"writes": len(samples), "peak": peak}):
+        raise ValueError("retention summary differs from published generations")
+
+
+def verify_hook_and_recovery(observations: dict[str, Any], imported: dict[str, Any]) -> None:
+    """Check the additional release observations independently of pass flags."""
+    hooks = observations.get("real_corpus_hook_budget")
+    if hooks is not None:
+        if not isinstance(hooks, dict) or not _is_strict_int(hooks.get("spans")) or hooks["spans"] < 5000:
+            raise ValueError("hook timings require the 5k-span workload")
+        for surface in ("session_start_orient", "pre_edit_recall"):
+            for state, limit in (("cold_seconds", 1), ("warm_seconds", 0.3)):
+                elapsed = hooks[surface][state]
+                if type(elapsed) not in (int, float) or not 0 < elapsed <= limit:
+                    raise ValueError(f"missing or over-budget hook timing for {surface} {state}")
+    recovery = observations.get("real_corpus_recovered_state")
+    if recovery is not None:
+        if not isinstance(recovery, dict) or recovery.get("authenticated") is not True:
+            raise ValueError("recovery lacks authenticated restore evidence")
+        before, restored = recovery["before"], recovery["restored"]
+        for field in ("admitted", "quarantined"):
+            if any(not _is_strict_int(phase.get(field)) or phase[field] != imported["admission"][field]
+                   for phase in (before, restored)):
+                raise ValueError(f"recovery changed the {field} population")
+        for job in ("ingest", "retrieve", "pack", "learn", "maintain"):
+            digest = before[job]
+            if (not isinstance(digest, str) or not HEX64_RE.fullmatch(digest)
+                    or digest == "0" * 64 or restored[job] != digest):
+                raise ValueError(f"missing or different recovered evidence for {job}")
+
+
+def _recovery_reductions(recovery: dict[str, Any], mode: str) -> dict[str, int]:
+    """Recompute transitions from both inventories. Redaction can only move spans to denied."""
+    inventory = recovery[mode]["inventory"]
+    revisions = recovery[mode]["export"]["changed_revisions"]
+    if not _is_strict_int(revisions):
+        raise ValueError("invalid recovery revision count")
+    changes = {}
+    for surface in ("Search", "Pack"):
+        before, after = inventory["source" + surface], inventory["exported" + surface]
+        for counts in (before, after):
+            if (set(counts) != {"admitted", "quarantined", "denied"}
+                    or any(not _is_strict_int(n) or n < 0 for n in counts.values())
+                    or sum(counts.values()) != recovery["source_spans_checked"]):
+                raise ValueError("inconsistent recovery admission population")
+        if before != recovery["none"]["inventory"]["source" + surface]:
+            raise ValueError("recovery modes disagree about source admission")
+        for decision in ("admitted", "quarantined"):
+            delta = before[decision] - after[decision]
+            if delta < 0:
+                raise ValueError("backup promoted evidence")
+            if delta:
+                changes[f"{surface.lower()}.{decision}.denied"] = delta
+        if not after["denied"] - before["denied"] <= revisions <= after["denied"]:
+            raise ValueError("recovery revisions disagree with denied evidence")
+    return changes
+
+
+def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> None:
+    """Require one successful observation per store and operation, including both pack attempts."""
+    expected = {}
+    for mode in ("none", "minimal"):
+        arm = recovery[mode]
+        export = arm["export"]
+        reductions = _recovery_reductions(recovery, mode)
+        reduced = bool(reductions)
+        if (any(not _is_strict_int(export.get(k)) or export[k] != 0
+                for k in ("added", "missing", "unexpected_revisions", "unexplained_transitions"))
+                or _judgment_digest(export["transitions"]) != _judgment_digest(reductions)
+                or (mode == "none" and (reduced or export["changed_revisions"]))
+                or arm["verify_issues"] != (["backup_evidence_admission_reduced"] if reduced else [])):
+            raise ValueError("inconsistent recovery export or admission reduction")
+        restored = arm["restore"]
+        if (_judgment_digest(restored) != _judgment_digest(dict(
+                missing=0, added=0, changed_revisions=0, transitions={},
+                unexpected_revisions=0, unexplained_transitions=0))):
+            raise ValueError("restored inventory differs from its export")
+        expected[f"{mode}.create"] = expected[f"{mode}.inventory"] = "completed"
+        expected[f"{mode}.verify"] = "degraded" if reduced else "verified"
+        expected[f"{mode}.restore"] = "degraded" if reduced else "completed"
+    for store in ("source", "none", "minimal"):
+        for surface in ("pack", "search"):
+            count = recovery["checked_evidence"][store][surface]
+            if not _is_strict_int(count) or count <= 0:
+                raise ValueError("missing positive recovery evidence control")
+        expected[f"{store}.rebuild"] = "success"
+        for query in query_ids:
+            expected[f"{store}.search.{query}"] = "success"
+            for attempt in (1, 2):
+                # Successful pack responses have no data.status.
+                expected[f"{store}.pack.{query}.{attempt}"] = None
+    commands = recovery.get("commands")
+    if not isinstance(commands, list) or len(commands) != len(expected):
+        raise ValueError("incomplete recovery command coverage")
+    for command in commands:
+        phase, seconds = command["phase"], command["seconds"]
+        if (phase not in expected or command["status"] != expected.pop(phase)
+                or not _is_strict_int(command["exit"]) or command["exit"] != 0 or "error_code" in command
+                or type(seconds) not in (float, int) or not 0 <= seconds < math.inf):
+            raise ValueError("inconsistent recovery command outcome")
+
+
+def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], spans: int) -> None:
+    """A diagnostic comparison can contradict, but never replace, authenticated recovery."""
+    if not isinstance(recovery, dict) or "repeat_mismatch" in recovery or any(
+        not _is_strict_int(recovery.get(key)) or recovery[key] != 0
+        for key in ("divergent", "search_divergent")
+    ):
+        raise ValueError("recovery comparison is incomplete or diverged")
+    if not _is_strict_int(recovery.get("source_spans_checked")) or recovery["source_spans_checked"] != spans:
+        raise ValueError("recovery did not check the complete inspected source")
+    verify_recovery_commands(recovery, query_ids)
+    required = {(query, mode) for query in query_ids for mode in ("none", "minimal")}
+    rows = recovery.get("comparisons")
+    if not isinstance(rows, list) or len(rows) != len(required):
+        raise ValueError("recovery lacks both comparisons for every query")
+    components = {"ranked", "citations", "versions", "scores", "omissions", "candidates"}
+    sources = {}
+    for row in rows:
+        key = row.get("query_id"), row.get("mode")
+        if key not in required:
+            raise ValueError("unexpected or duplicate recovery query and mode")
+        required.remove(key)
+        source = row["source_digests"]
+        search = row["search"]
+        # Both restores use the same source query. Matching each restore to
+        # a different baseline cannot establish repeatability.
+        baseline = (source, row["source_count"], search["source_digest"], search["source_count"])
+        if sources.setdefault(key[0], baseline) != baseline:
+            raise ValueError("recovery modes disagree about the source query")
+        if (row.get("different") != [] or row.get("first_observed_difference") is not None
+                or row.get("version_multiset_changed") is not False
+                or _judgment_digest(search.get("changed_scores")) != _judgment_digest(
+                    dict(lexicalScore=0, fastScore=0, relevanceScore=0, score=0))
+                or not _is_strict_int(search.get("shared")) or search["shared"] != search["source_count"]
+                or not isinstance(source, dict) or set(source) != components
+                or row["restored_digests"] != source
+                or search["source_digest"] != search["restored_digest"]
+                or any(not isinstance(d, str) or not HEX64_RE.fullmatch(d) or d == "0" * 64
+                       for d in (*source.values(), search["source_digest"]))):
+            raise ValueError("recovery summary disagrees with retained pack or search digests")
+        for comparison in (row, search):
+            if (any(not _is_strict_int(comparison.get(k)) or comparison[k] < 0
+                    for k in ("source_count", "restored_count", "missing", "added"))
+                    or comparison["source_count"] != comparison["restored_count"]
+                    or comparison["missing"] or comparison["added"]
+                    or comparison.get("first_rank_delta") is not None):
+                raise ValueError("recovery summary disagrees with result counts or order")
+
+
+def _judgment_digest(value: Any) -> str:
+    # Compare canonical JSON, including the distinction between true and 1.
+    return _sha256_bytes(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                    allow_nan=False).encode())
+
+
+def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
+    """Rejoin the private snapshots without trusting the probe's label sets."""
+    root = pathlib.Path(report["root"])
+    supply = report["grading"]["supply"]
+
+    def read(path: pathlib.Path) -> dict:
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+            raise ValueError("missing or indirect corpus witness")
+        return json.loads(path.read_bytes(), object_pairs_hook=_unique_json_object,
+                          parse_constant=_reject_json_constant)
+
+    def rows(name: str, table: str, count: int) -> list:
+        path = root / (name + ".json")
+        envelope = read(path)
+        snapshot = envelope["data"]["report"]
+        if (not _is_strict_int(count) or count <= 0 or envelope.get("success") is not True
+                or snapshot.get("table") != table or snapshot.get("exists") is not True
+                or snapshot.get("error") is not None or len(snapshot["rows"]) != count
+                or any(not _is_strict_int(snapshot[k]) or snapshot[k] != count
+                       for k in ("tableRowCount", "returnedRowCount"))
+                or _sha256_file(path) != supply[name + "_sha256"]):
+            raise ValueError(f"incomplete or changed {table} witness")
+        return [row["values"] for row in snapshot["rows"]]
+
+    corpus = root / "corpus"
+    manifest = read(corpus / "manifest.json")
+    judgments = read(corpus / "judgments.json")["retrieval"]
+    roster = _judgment_digest(judgments)
+    if (roster != "6f36e084194a54bab0c980f4ea67871b0c736adddf16d16c33f71efa6aade190"
+            or roster != supply["judgments_sha256"] or manifest["schema"] != CORPUS_MANIFEST_SCHEMA
+            or manifest["seed"] != report["corpus"]["seed"]
+            or manifest["workspace"] != str(root / "ws")):
+        raise ValueError("corpus roster, seed or workspace changed")
+    files = [p for p in corpus.rglob("*") if p.is_file()]
+    digest = hashlib.blake2b(digest_size=32)
+    for path in sorted(files, key=lambda p: (str(p.parent), p.name)):
+        if path.is_symlink() or not path.resolve().is_relative_to(corpus.resolve()):
+            raise ValueError("indirect fixture source")
+        digest.update(str(path.relative_to(corpus)).encode())
+        digest.update(path.read_bytes())
+    if digest.hexdigest() != report["corpus"]["digest"]:
+        raise ValueError("changed corpus or authored labels")
+
+    expected = {entry["path"]: entry["message_count"] for entry in manifest["sessions"]}
+    sessions = rows("sessions", "sessions", report["import"]["sessions"])
+    sources = {s["id"]: str(pathlib.Path(s["source_path"]).relative_to(root)) for s in sessions}
+    if (len(sources) != len(sessions) or len(set(sources.values())) != len(sessions)
+            or len(expected) != len(manifest["sessions"]) or set(sources.values()) != expected.keys()
+            or sources != report["grading"]["session_sources"]
+            or len({s["workspace_id"] for s in sessions}) != 1
+            or any(s["source_path"] != s["cass_session_id"] for s in sessions)):
+        raise ValueError("session sources do not match the authored fixture")
+    # CASS may project several transcript records into a single message.
+    # Source line bounds come from the authored records, never message counts
+    # reported by the connector.
+    spans = report["import"]["spans"]
+    if (spans != sum(expected.values()) or spans != supply["spans"]
+            or supply["exit"] != 0 or not _is_strict_int(supply["exit"])):
+        raise ValueError("evidence inventory does not cover the corpus")
+    by_id, bindings, locations = {}, {}, set()
+    for row in rows("evidence", "evidence_spans", spans):
+        sid, eid = row["session_id"], row["id"]
+        path, start, end = sources[sid], row["start_line"], row["end_line"]
+        policy = json.loads(row["metadata_json"], object_pairs_hook=_unique_json_object,
+                            parse_constant=_reject_json_constant)
+        if (row["workspace_id"] != sessions[0]["workspace_id"] or eid in by_id
+                or not re.fullmatch(r"ev_[0-7][0-9A-HJKMNP-TV-Z]{25}", eid)
+                or not _is_strict_int(start) or not _is_strict_int(end)
+                or not 1 <= start == end <= expected[path] or (path, start) in locations
+                or row["producer_kind"] != "cass_import"
+                or not re.fullmatch(r"blake3:[0-9a-f]{64}", row["content_hash"])
+                or row["canonical_excerpt_hash"] != row["content_hash"]
+                or any(not _is_strict_int(row[k]) or row[k] <= 0
+                       for k in ("canonical_provenance_revision", "security_policy_epoch"))
+                or any(row[k] not in ("admitted", "quarantined", "denied")
+                       for k in ("search_eligibility", "pack_eligibility"))):
+            raise ValueError("unverified source, coordinate or evidence binding")
+        binding = dict(producerKind=row["producer_kind"], canonicalExcerptHash=row["content_hash"],
+                       canonicalProvenanceRevision=row["canonical_provenance_revision"],
+                       securityPolicyEpoch=row["security_policy_epoch"],
+                       searchEligibility=row["search_eligibility"], packEligibility=row["pack_eligibility"])
+        if (policy["schema"] != "ee.evidence.security_metadata.v1"
+                or _judgment_digest(binding) != _judgment_digest({k: policy[k] for k in binding})):
+            raise ValueError("evidence policy disagrees with stored decision")
+        bindings[eid] = dict(binding, sessionId=sid, startLine=start, endLine=end, contentHash=row["content_hash"])
+        locations.add((path, start))
+        by_id[eid] = [path, start, end]
+    if _judgment_digest(bindings) != supply["inventory_sha256"]:
+        raise ValueError("evidence inventory digest mismatch")
+    for stage in ("search", "pack"):
+        population = collections.Counter(row[stage + "Eligibility"] for row in bindings.values())
+        if _judgment_digest(population) != _judgment_digest(supply["admission"][stage]):
+            raise ValueError("incorrect eligibility totals")
+    return manifest, judgments, by_id, bindings
+
+
+def verify_concept_coverage(report: dict[str, Any]) -> dict:
+    """Derive admission and observed coverage independently of the probe."""
+    manifest, judgments, by_id, bindings = _corpus_witnesses(report)
+    totals = _grade_evidence(report["per_query"], manifest["label_instances"], judgments, by_id, bindings)
+    if _judgment_digest(totals) != _judgment_digest(report["metrics"]["eligible_concepts"]):
+        raise ValueError("aggregate concept counts disagree with retained evidence")
+    return totals
+
+
+def _grade_evidence(queries: list, instances: dict, judgments: list, by_id: dict, bindings: dict) -> dict:
+    by_line = collections.defaultdict(set)
+    for label, occurrences in instances.items():
+        for instance in occurrences:
+            by_line[(instance["path"], instance["line"])].add(label)
+    allowed = {"search": {}, "pack": {}}
+    sessions = {b.get("sessionId") for b in bindings.values() if b.get("sessionId")}
+    for eid, (path, start, end) in by_id.items():
+        for stage in allowed:
+            if bindings[eid][stage + "Eligibility"] == "admitted":
+                allowed[stage][eid] = set().union(*(by_line[path, line] for line in range(start, end + 1)))
+    actual = {q["id"]: q for q in queries}
+    if len(actual) != len(queries) or set(actual) != {q["id"] for q in judgments}:
+        raise ValueError("incorrect concept query roster")
+    totals = {}
+    for stage in ("search", "pack", "citation"):
+        admitted = allowed["search" if stage == "search" else "pack"]
+        available = set().union(*admitted.values())
+        counts = dict(eligible=0, excluded=0, missing=0, covered=0, repeat_slots=0, no_supply=0,
+                      single=dict(tasks=0, complete=0), multi=dict(tasks=0, complete=0))
+        for query in judgments:
+            q = actual[query["id"]]
+            required = set(query["relevant"])
+            if (q["query"] != query["query"] or q["split"] != query["split"]
+                    or q["relevant_labels"] != sorted(required)
+                    or q["distractor_labels"] != sorted(set(query["distractors"]) | {
+                        "distract_lunch", "distract_espresso"})):
+                raise ValueError("query or judgments changed")
+            if stage == "search":
+                ids, locs, labels = q["search_top_ids"], q["search_top_locators"], q["search_top_labels"]
+                if len(ids) > 5:
+                    raise ValueError("search coverage exceeds five ranks")
+            elif stage == "pack":
+                ids = q["pack_evidence_ids"]
+                locs = [i["locator"] for i in q["pack_items"]]
+                labels = [i["labels"] for i in q["pack_items"]]
+            else:
+                ids, locs, labels = q["citation_ids"], q["citation_locators"], None
+                if type(q["concepts"]["abstained"]) is not bool:
+                    raise ValueError("missing abstention decision")
+            if (not isinstance(ids, list) or len(ids) != len(locs)
+                    or (labels is not None and (len(ids) != len(labels) or len(set(ids)) != len(ids)))):
+                raise ValueError("duplicate or incomplete concept evidence")
+            reached, repeats = set(), 0
+            for rank, eid in enumerate(ids):
+                if stage == "search" and eid in sessions:
+                    if locs[rank] is not None or labels[rank] != []:
+                        raise ValueError("session summary claimed evidence")
+                    continue
+                if (eid not in admitted or _judgment_digest(locs[rank]) != _judgment_digest(by_id[eid])
+                        or (labels is not None and labels[rank] != sorted(admitted[eid]))):
+                    raise ValueError("unsupported label, evidence locator or admission")
+                if stage == "citation" and q["concepts"]["abstained"]:
+                    continue
+                hits = required.intersection(admitted[eid])
+                repeats += int(bool(hits) and not hits.difference(reached))
+                reached |= hits
+            eligible = required & available
+            observed = dict(covered=sorted(reached), missing=sorted(eligible - reached),
+                            excluded=sorted(required - available), eligible=sorted(eligible),
+                            complete=not (eligible - reached) if eligible else None, repeat_slots=repeats)
+            if _judgment_digest(observed) != _judgment_digest(q["concepts"][stage]):
+                raise ValueError("per-task concept judgment disagrees with evidence")
+            for key in ("covered", "missing", "eligible", "excluded"):
+                counts[key] += len(observed[key])
+            counts["repeat_slots"] += repeats
+            if eligible:
+                group = counts["single" if len(eligible) == 1 else "multi"]
+                group["tasks"] += 1
+                group["complete"] += int(not (eligible - reached))
+            else:
+                counts["no_supply"] += 1
+        totals[stage] = counts
+    return totals
+
+
+def _verify_concept_floors(totals: dict, checks: list) -> None:
+    for stage in ("search", "pack"):
+        name = f"real_corpus_{stage}_concept_completeness"
+        counts = totals[stage]
+        single, multi = counts["single"], counts["multi"]
+        observed = [row["observed"] for row in checks if row["check"] == name]
+        if (not single["tasks"] or 2 * single["complete"] < single["tasks"]
+                or not multi["complete"] or _judgment_digest(observed) != _judgment_digest([counts])):
+            raise ValueError(f"insufficient or inconsistent {stage} concept coverage")
+
+
 def verify_corpus_receipt(
     report: dict[str, Any], capsule: dict[str, Any], policy: dict[str, Any], repo_root: pathlib.Path,
 ) -> None:
@@ -1690,7 +2291,7 @@ def verify_corpus_receipt(
     if (
         report.get("schema") != CORPUS_PROBE_SCHEMA
         or report.get("mode") != "enforce"
-        or report.get("harness_error")
+        or report.get("harness_error") or report.get("harness_error_code")
         or report.get("plausible_irrelevant_control")
         or source.get("gitCommit") != capsule["source"]["commit"]
         or source.get("gitDirty") is not False
@@ -1699,11 +2300,13 @@ def verify_corpus_receipt(
     binary_sha = _sha256_file(repo_root / report["ee"])
     if not any(binary["sha256"] == binary_sha for binary in capsule["binaries"]):
         raise ValueError("corpus executable digest differs from the candidate binaries")
+    verify_real_cass_import(report, policy, repo_root)
     import_summary = report["import"]
     spans = import_summary["spans"]
     query_ids = [row["id"] for row in report["per_query"]]
     if (
         not _is_strict_int(spans) or spans < policy["corpus_min_spans"]
+        or not all(isinstance(item, str) and item.strip() for item in query_ids)
         or len(set(query_ids)) != len(query_ids) or len(query_ids) < policy["corpus_min_queries"]
     ):
         raise ValueError("corpus receipt has incomplete span or query coverage")
@@ -1711,14 +2314,94 @@ def verify_corpus_receipt(
     enforced = report["enforced_checks"]
     checks = [row for row in enforced["checks"] if row.get("state") == "enforce"]
     ids = {row["check"] for row in checks}
+    required = policy["corpus_checks"]
+    if not isinstance(required, list) or not required or len(required) != len(set(required)):
+        raise ValueError("missing or duplicate candidate corpus requirements")
+    missing = set(required) - ids
+    if missing:
+        raise ValueError(f"missing enforced corpus outcomes: {sorted(missing)}")
+    if "eligible_concepts" in report["metrics"] or any(
+            name.endswith("_concept_completeness") for name in ids):
+        if (report["candidate_identity"].get("binary_sha256") != binary_sha
+                or report["grading"].get("probe_sha256") != _sha256_bytes(_committed_blob(
+                    repo_root, source["gitCommit"], "scripts/real_shape_corpus/probe.py"))):
+            raise ValueError("candidate executable or probe differs from the measured run")
+        _verify_concept_floors(verify_concept_coverage(report), checks)
     if (
         not _is_strict_int(enforced.get("failed_count")) or enforced["failed_count"] != 0
         or enforced.get("failures") != []
+        or not _is_strict_int(enforced.get("enforced_count"))
         or len(ids) != len(checks) or len(checks) != enforced.get("enforced_count")
-        or not set(policy["corpus_checks"]).issubset(ids)
-        or any(row.get("passed") is not True for row in checks)
+        or len({row["check"] for row in enforced["checks"]}) != len(enforced["checks"])
+        or any(row.get("passed") is not True or row.get("observed") is None for row in checks)
     ):
         raise ValueError("corpus receipt did not pass every required enforce check")
+    observations = {row["check"]: row["observed"] for row in checks}
+    verify_hook_and_recovery(observations, import_summary)
+    if "recovery" in report:
+        verify_recovery_comparisons(report["recovery"], query_ids, spans)
+    if "real_corpus_retention" in observations:
+        verify_retention_samples(report["metrics"].get("retention"), observations["real_corpus_retention"])
+    # Check the numeric observation as well as the producer's decision.
+    metrics = report["metrics"]
+    far = metrics["FAR"]
+    if "real_corpus_admission_far" in observations and 20 * far["distractor_items"] > far["packed_items"]:
+        raise ValueError("unrounded distractor fraction exceeds the admission limit")
+    if "real_corpus_pack_relevance_survival" in observations:
+        precision = metrics["pack_exact_precision"]["value"]
+        coverage = metrics["pack_query_coverage"]
+        observed = observations["real_corpus_pack_relevance_survival"]
+        if (precision < 0.05 or 20 * far["relevant_items"] < far["packed_items"]
+                or not isinstance(observed, dict)
+                or type(observed.get("pack_exact_precision")) not in (int, float)
+                or not all(_is_strict_int(observed.get(k)) for k in ("queries", "relevant_queries"))
+                or observed != {"pack_exact_precision": precision, "queries": coverage["queries"],
+                                "relevant_queries": coverage["relevant_queries"]}):
+            raise ValueError("pack relevance differs from its item counts or misses the precision floor")
+    if "real_corpus_latency" in observations:
+        times = [row.get("pack_seconds") for row in report["per_query"]]
+        if any(type(t) not in (int, float) or not 0 < t < math.inf for t in times):
+            raise ValueError("missing or invalid per-query pack latency")
+        times.sort()
+        median = times[len(times) // 2]
+        latency = metrics["TTFUC"]
+        if (median > 2 or latency["pack_p50_seconds"] not in (median, round(median, 3))
+                or type(latency.get("pack_max_seconds")) not in (int, float)
+                or latency["pack_max_seconds"] != round(times[-1], 3)):
+            raise ValueError("pack latency differs from query timings or exceeds the median budget")
+    for name, metric, field, lower, upper in (
+        ("real_corpus_pack_usefulness_utr", "UTR", "value", 0.95, 1),
+        ("real_corpus_admission_far", "FAR", "value", 0, 0.05),
+        ("real_corpus_scenario_hit_at_5", "scenario_hit_at_5", "value", 0.85, 1),
+        ("real_corpus_latency", "TTFUC", "pack_p50_seconds", 0, 2),
+        ("real_corpus_wcs_slope", "WCS", "slope", -math.inf, 0.15),
+    ):
+        if name in observations:
+            value = metrics[metric][field]
+            if (type(value) not in (float, int) or not math.isfinite(value)
+                    or not lower <= value <= upper or type(observations[name]) not in (int, float)
+                    or observations[name] != value or (metric == "TTFUC" and value == 0)):
+                raise ValueError(f"invalid or inconsistent corpus observation {name}")
+    if "real_corpus_learn_quality" in observations:
+        pap = metrics["PAP"]
+        observed = observations["real_corpus_learn_quality"]
+        if (not all(type(pap[key]) in (float, int) and 0.7 <= pap[key] <= 1 for key in ("precision", "recall"))
+                or not _is_strict_int(pap["polluted"]) or pap["polluted"] != 0
+                or not isinstance(observed, dict) or not _is_strict_int(observed.get("polluted"))
+                or not all(type(observed.get(k)) in (int, float) for k in ("precision", "recall"))
+                or observed != {
+                    key: pap[key] for key in ("precision", "recall", "polluted")
+                }):
+            raise ValueError("invalid or inconsistent proposal quality")
+    if "real_corpus_top5_no_distractors" in observations and (
+        any(not _is_strict_int(n) or n != 0 for n in (
+            observations["real_corpus_top5_no_distractors"],
+            metrics["equivalent_recall_at_5"]["distractors_in_top5"],
+        ))
+        or any(set(labels) & set(row["distractor_labels"])
+               for row in report["per_query"] for labels in row["search_top_labels"])
+    ):
+        raise ValueError("top-five distractor evidence is inconsistent")
 
 
 def verify_corpus_grading(report: dict[str, Any], policy: dict[str, Any]) -> None:
@@ -1750,9 +2433,8 @@ def verify_corpus_grading(report: dict[str, Any], policy: dict[str, Any]) -> Non
         or not isinstance(corpus.get("digest"), str)
         or not HEX64_RE.fullmatch(corpus["digest"])
         or corpus["digest"] == "0" * 64
-        or report.get("cass_mode") not in ("emulator", "real")
     ):
-        raise ValueError("corpus receipt lacks its fixture, judgments, or CASS identity")
+        raise ValueError("corpus receipt lacks its fixture or judgments")
 
     def labels(value: Any, field: str) -> set[str]:
         if (
@@ -1792,6 +2474,10 @@ def verify_corpus_grading(report: dict[str, Any], policy: dict[str, Any]) -> Non
         top_labels = row.get("search_top_labels")
         if not isinstance(top_labels, list) or len(top_labels) > 5:
             raise ValueError("corpus receipt lacks bounded top-five label judgments")
+        if "search_top_10_labels" in row:
+            rankings = row["search_top_10_labels"]
+            if not isinstance(rankings, list) or len(rankings) > 10 or rankings[:5] != top_labels:
+                raise ValueError("top-five judgments differ from the retained search ranking")
         retrieved = set()
         for hit_labels in top_labels:
             retrieved.update(labels(hit_labels, "search_top_labels") & relevant)
@@ -1860,6 +2546,10 @@ def verify_corpus_grading(report: dict[str, Any], policy: dict[str, Any]) -> Non
 
 GREEN_LOG = """     Running unittests src/lib.rs (target/debug/deps/ee-aaa)
 running 4 tests
+test sample::first ... ok
+test sample::second ... ok
+test sample::third ... ok
+test sample::fourth - should panic ... ok
 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out
 """
 ZERO_LOG = """     Running unittests src/lib.rs (target/debug/deps/ee-aaa)
@@ -1875,8 +2565,91 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 """
 
 
+def _near_tie_test_captures(root: pathlib.Path, identity: dict) -> str:
+    """Small, fully replayable input for the offline receipt mutation tests."""
+    from release_pack_determinism import (
+        Capture, EXPIRY_QUERY, MODES, PHRASES, RUNS, SERIAL, STAGE, grade,
+    )
+
+    writer = Capture(pathlib.Path(__file__), root.parent / "fixture-index", root)
+    reference = "2026-01-01T00:00:00+00:00"
+    minute = int(datetime.datetime.fromisoformat(reference).timestamp()) // 60
+    expiry = "2026-01-01T00:20:00+00:00"
+    writer.record("input", dict(binarySha256=identity["sha256"], reference=reference, expiry=expiry,
+                                 query="release artifact checksum", maxTokens=420, candidatePool=40))
+    for state in ("before", "after"):
+        writer.record(state + "-files", {"ee.db": "a" * 64})
+
+    pids = {}
+
+    def start(label, args):
+        pids[label] = len(pids) + 1
+        writer.event("command_start", {"label": label, "pid": pids[label]},
+                     command="ee", args=args)
+
+    def record(label, data, args=None, parallel=False):
+        if not parallel:
+            start(label, args or [label])
+        out, err = root / f"{label}.json", root / f"{label}.stderr"
+        schema = "ee.explain.performance.v1" if label.endswith("-route") else "ee.response.v2"
+        out.write_text(json.dumps(dict(schema=schema, success=True, data=data)), encoding="utf-8")
+        err.touch()
+        writer.event("command_end", {"label": label, "pid": pids[label]}, exit_code=0, elapsed_ms=1,
+                     stdout_hash="sha256:" + _sha256_file(out), stderr_hash="sha256:" + _sha256_file(err))
+
+    record("version", dict(version=identity["version"], build=dict(targetTriple=identity["targetTriple"]),
+                           source=dict(gitCommit=identity["gitCommit"], gitDirty=False)))
+    record("init", {})
+    record("model", {}, ["model", "fetch", "embedding-default"])
+    ids = [f"mem_{n:026d}" for n in range(len(PHRASES))]
+    remember = ["--level", "procedural", "--kind", "rule", "--defer-index", "--no-auto-link"]
+    for n, mid in enumerate(ids):
+        text = f"Verify the release artifact checksum, then {PHRASES[n]} before handoff."
+        record(f"seed-{n}", dict(memoryId=mid), ["remember", text, *remember])
+    record("seed-expiry", dict(memoryId="expiry"),
+           ["remember", EXPIRY_QUERY, "--valid-to", expiry, *remember])
+    record("rebuild", {}, ["index", "rebuild", "--index-dir", "index"])
+    status_args = ["index", "status", "--index-dir", "index"]
+    record("before", dict(health="ready", dbGeneration=1, indexGeneration=1), status_args)
+    pack = dict(items=[dict(memoryId=mid, section="procedural_rules", why="test",
+                            provenance=["fixture"], scores={}) for mid in ids[:2]],
+                skipped=[ids[2]], hash="fixed", text="fixture")
+    for mode, options in MODES.items():
+        source = "lexical" if mode == "instant" else "hybrid"
+        record(mode + "-search", dict(results=[dict(docId=mid, lexicalScore=1) for mid in ids],
+                                      metrics=dict(sourceModeApplied=source)),
+               ["search", "release artifact checksum", "--index-dir", "index", "--limit", "40", *options])
+        pack_args = ["--index-dir", "index", "--read-only", "--no-lens",
+                     "--max-tokens", "420", "--candidate-pool", "40", *options]
+        record(mode + "-route", dict(search=dict(usesEmbeddings=mode == "hybrid",
+                                                 embedBackend="neural_local",
+                                                 metrics=dict(sourceCounts={source: len(ids)}))),
+               ["pack", "release artifact checksum", *pack_args, "--explain-performance"])
+        for form in ("live", "historical"):
+            args = ["pack", "release artifact checksum", *pack_args]
+            if form == "historical":
+                args.extend(["--as-of", reference])
+            for n in range(RUNS):
+                if n == SERIAL:
+                    for r in range(SERIAL, RUNS):
+                        start(f"{mode}-{form}-{r}", args)
+                request = dict(query="release artifact checksum", maxTokens=420, candidatePool=40,
+                               recencyReferenceUnixMinute=minute + int(form == "live" and n >= SERIAL))
+                record(f"{mode}-{form}-{n}", dict(request=request, pack=pack), args, n >= SERIAL)
+        expiry_args = ["pack", EXPIRY_QUERY, *pack_args, "--as-of"]
+        record(mode + "-before-expiry", dict(pack=dict(items=[dict(memoryId="expiry")], hash="a")),
+               [*expiry_args, "2026-01-01T00:19:59+00:00"])
+        record(mode + "-after-expiry", dict(pack=dict(items=[], hash="b")),
+               [*expiry_args, "2026-01-01T00:20:01+00:00"])
+    record("after", dict(health="ready", dbGeneration=1, indexGeneration=1), status_args)
+    result = grade(root, require_complete=False)
+    writer.event("assert_ok", dict(label=STAGE, expected="pass", actual=result))
+    return json.dumps(result, sort_keys=True)
+
+
 def self_test() -> int:
     import copy
+    import shutil
     import tempfile
 
     failures = 0
@@ -2041,7 +2814,8 @@ def self_test() -> int:
             not verify_capsule(populated, sha_a, expected_binary=bin_path, verify_logs=True, repo_root=cand_repo),
         )
         check("native verification parses retained libtest", not verify_retained_test_counts(populated, cand_repo))
-        for field, value in (("commit", sha_b), ("announced", 12), ("target", "tests/contracts.rs")):
+        for field, value in (("commit", sha_b), ("announced", 12), ("announced", None),
+                             ("filteredOut", 10.0), ("target", "tests/contracts.rs")):
             forged = copy.deepcopy(populated)
             forged["results"][0][field] = value
             check(f"native verification rejects stage {field} mismatch",
@@ -2050,14 +2824,98 @@ def self_test() -> int:
         check("native verification rejects zero-result log", bool(verify_retained_test_counts(populated, cand_repo)))
         log_path.write_text(GREEN_LOG, encoding="utf-8")
 
+        # Explicit answers for three questions, independent of the probe and
+        # its generated label sets. The adjacent third line is withheld.
+        coordinates = {"both": ["a", 1, 2], "denied": ["a", 3, 3],
+                       **{str(n): ["b", n, n] for n in range(1, 6)}}
+        instances = {"diagnosis": [dict(path="a", line=1)], "withheld": [dict(path="a", line=3)],
+                     "lesson": [dict(path="a", line=2)] + [dict(path="b", line=n) for n in range(1, 6)]}
+        bindings = {k: dict(searchEligibility="admitted", packEligibility="admitted", sessionId="sess_test")
+                    for k in coordinates}
+        bindings["denied"] = dict(searchEligibility="denied", packEligibility="denied")
+        questions, answers = [], []
+        for qid, required, found, excluded in (
+            ("a", ["diagnosis", "lesson"], ["diagnosis", "lesson"], []),
+            ("b", ["lesson"], ["lesson"], []),
+            ("c", ["withheld"], [], ["withheld"]),
+        ):
+            identity = dict(query=qid, id=qid, split="evaluation")
+            questions.append(dict(identity, relevant=required, distractors=[]))
+            verdict = dict(eligible=found, covered=found, missing=[], excluded=excluded,
+                           repeat_slots=0, complete=True if found else None)
+            labels = ["diagnosis", "lesson"]
+            answers.append(dict(identity, relevant_labels=required,
+                                distractor_labels=["distract_espresso", "distract_lunch"],
+                                search_top_ids=["both"], search_top_labels=[labels],
+                                search_top_locators=[coordinates["both"]], pack_evidence_ids=["both"],
+                                pack_items=[dict(locator=coordinates["both"], labels=labels)],
+                                citation_ids=["both"], citation_locators=[coordinates["both"]],
+                                concepts=dict(search=verdict, pack=verdict, citation=verdict, abstained=False)))
+        totals = _grade_evidence(answers, instances, questions, coordinates, bindings)
+        expected = dict(eligible=3, covered=3, missing=0, excluded=1, repeat_slots=0, no_supply=1,
+                        multi=dict(tasks=1, complete=1), single=dict(tasks=1, complete=1))
+        check("independent zero, one and two-concept controls", totals == dict(
+            search=expected, pack=expected, citation=expected))
+        checks = [dict(check=f"real_corpus_{stage}_concept_completeness", observed=expected)
+                  for stage in ("search", "pack")]
+        _verify_concept_floors(totals, checks)
+        mixed = copy.deepcopy(answers)
+        mixed[0]["search_top_ids"].append("sess_test")
+        mixed[0]["search_top_labels"].append([])
+        mixed[0]["search_top_locators"].append(None)
+        check("session summary has no concept credit",
+              _grade_evidence(mixed, instances, questions, coordinates, bindings) == totals)
+        mixed[0]["search_top_labels"][-1] = ["diagnosis"]
+        try:
+            _grade_evidence(mixed, instances, questions, coordinates, bindings)
+        except ValueError as exc:
+            check("session summary cannot claim a concept", "session summary" in str(exc))
+        else:
+            check("session summary cannot claim a concept", False)
+        crowded = copy.deepcopy(answers)
+        ids = [str(n) for n in range(1, 6)]
+        crowded[0].update(search_top_ids=ids, search_top_labels=[["lesson"]] * 5,
+                          search_top_locators=[coordinates[k] for k in ids])
+        crowded[0]["concepts"]["search"] = dict(eligible=["diagnosis", "lesson"], excluded=[],
+                                                missing=["diagnosis"], covered=["lesson"],
+                                                complete=False, repeat_slots=4)
+        totals = _grade_evidence(crowded, instances, questions, coordinates, bindings)
+        try:
+            _verify_concept_floors(totals, [dict(row, observed=totals[stage])
+                                           for stage, row in zip(("search", "pack"), checks)])
+        except ValueError as exc:
+            check("independent duplicate-only control fails", "search concept coverage" in str(exc))
+        else:
+            check("independent duplicate-only control fails", False)
+        for label, ids, locs in (("shifted", ["both"], [["a", 2, 3]]),
+                                 ("denied", ["denied"], [["a", 3, 3]]),
+                                 ("absent", ["other"], [["a", 1, 2]])):
+            changed = copy.deepcopy(answers)
+            changed[0].update(search_top_ids=ids, search_top_locators=locs)
+            try:
+                _grade_evidence(changed, instances, questions, coordinates, bindings)
+            except ValueError as exc:
+                check(f"independent {label} evidence rejected", "unsupported label" in str(exc))
+            else:
+                check(f"independent {label} evidence rejected", False)
+
         static = {
             "schema": "ee.static_qualification.v1", "commit": sha_a, "passed": 2,
             "stages": ["PASS Formatting (1s; budget OK)", "PASS Vision (1s; budget OK)"],
         }
+        cass = root / "cass"
+        cass.write_bytes(b"fixture CASS executable")
         corpus = {
             "schema": CORPUS_PROBE_SCHEMA, "mode": "enforce", "ee": str(bin_path),
             "candidate_identity": {"source": {"gitCommit": sha_a, "gitDirty": False}},
-            "cass_mode": "emulator",
+            "cass_mode": "real", "cass": str(cass), "root": str(root),
+            "real_index": {
+                "schema": "ee.real_shape_cass.real_index.v1", "indexer": "real",
+                "pinned_cass_version": "0.8.0", "cass_version": "0.8.0", "version_drift": False,
+                "path_policy": "basename_cass_no_symlink", "data_dir": str(root),
+                "corpus": str(root / "corpus"), "binary_sha256": _sha256_file(cass),
+                "sessions": 2, "conversations": 2, "messages": 4, "hits": 1,
+            },
             "corpus": {
                 "manifest_schema": CORPUS_MANIFEST_SCHEMA,
                 "judgments_schema": CORPUS_JUDGMENTS_SCHEMA,
@@ -2069,7 +2927,7 @@ def self_test() -> int:
                 "label_scope": "exact_equivalent_records",
                 "identity_join": "stored_session_source_path",
             },
-            "import": {"spans": 4},
+            "import": {"sessions": 2, "spans": 4, "admission": {"admitted": 3, "quarantined": 1}},
             "per_query": [{
                 "id": name, "relevant_labels": [name], "relevant_label_count": 1,
                 "distractor_labels": ["distractor"],
@@ -2088,10 +2946,11 @@ def self_test() -> int:
             },
             "enforced_checks": {
                 "enforced_count": 1, "failed_count": 0, "failures": [],
-                "checks": [{"check": "test-corpus", "state": "enforce", "passed": True}],
+                "checks": [{"check": "test-corpus", "state": "enforce", "observed": 1, "passed": True}],
             },
         }
-        auxiliary = {"corpus_min_spans": 4, "corpus_min_queries": 2, "corpus_checks": ["test-corpus"]}
+        auxiliary = {"corpus_min_spans": 4, "corpus_min_queries": 2, "corpus_checks": ["test-corpus"],
+                     "corpus_cass_version": "0.8.0"}
         verify_static_receipt("EE_STATIC_QUALIFICATION=" + json.dumps(static), sha_a, ["Formatting", "Vision"])
         verify_corpus_receipt(corpus, populated, auxiliary, cand_repo)
         check("static and enforce-mode corpus receipts bind the candidate", True)
@@ -2123,6 +2982,183 @@ def self_test() -> int:
                        {key: value for key, value in corpus.items() if key != "grading"})
         corpus_refused("corpus qualification rejects missing CASS mode",
                        {key: value for key, value in corpus.items() if key != "cass_mode"})
+        corpus_refused("emulator cannot establish release qualification", dict(corpus, cass_mode="emulator"))
+        for field, value in (
+            ("indexer", "emulator"), ("version_drift", True), ("cass_version", "9.0.0"),
+            ("binary_sha256", "0" * 64), ("sessions", True), ("conversations", 1),
+            ("messages", 0), ("hits", 0), ("data_dir", "other"), ("path_policy", None),
+        ):
+            forged = copy.deepcopy(corpus)
+            forged["real_index"][field] = value
+            corpus_refused(f"release rejects wrong real index {field}", forged)
+        for field, value in (("sessions", 1), ("spans", 5), ("admission", {"admitted": 2, "quarantined": 1})):
+            forged = copy.deepcopy(corpus)
+            forged["import"][field] = value
+            corpus_refused(f"release reconciles import {field}", forged)
+        forged = copy.deepcopy(corpus)
+        forged["enforced_checks"]["checks"].append({"check": "test-corpus", "state": "report"})
+        corpus_refused("report-only duplicate cannot shadow a required check", forged)
+        qualified = copy.deepcopy(corpus)
+        qualified["metrics"]["retention"] = [
+            {"write": i, "retained": min(i, 2), "seconds": 0.1, "generation": i + 1}
+            for i in range(1, 201)
+        ]
+        qualified["enforced_checks"]["checks"].append({
+            "check": "real_corpus_retention", "state": "enforce", "passed": True,
+            "observed": {"writes": 200, "peak": 2},
+        })
+        qualified["enforced_checks"]["enforced_count"] += 1
+        verify_corpus_receipt(qualified, populated, auxiliary, cand_repo)
+        check("200 advancing publications within the retained limit pass", True)
+        forged = copy.deepcopy(qualified)
+        forged["enforced_checks"]["checks"][-1]["observed"]["writes"] = 200.0
+        corpus_refused("retention rejects a non-integer observation", forged)
+        for key, value in (("write", 1), ("generation", 3), ("retained", 3), ("seconds", False)):
+            forged = copy.deepcopy(qualified)
+            forged["metrics"]["retention"][-1][key] = value
+            corpus_refused(f"retention rejects bad {key} despite a pass flag", forged)
+        qualified["metrics"]["retention"].pop()
+        corpus_refused("retention refuses a truncated progression", qualified)
+        measured = copy.deepcopy(corpus)
+        for row, elapsed in zip(measured["per_query"], (0.1, 2.0)):
+            row.update(pack_seconds=elapsed, search_top_10_labels=copy.deepcopy(row["search_top_labels"]))
+        pap = {"precision": 1.0, "recall": 0.75, "polluted": 0}
+        measured["metrics"]["PAP"] = pap
+        measured["metrics"]["TTFUC"] = {"pack_p50_seconds": 2.0, "pack_max_seconds": 2.0}
+        measured["metrics"]["equivalent_recall_at_5"]["distractors_in_top5"] = 0
+        digests = {name: _sha256_bytes(name.encode()) for name in (
+            "ranked", "citations", "versions", "scores", "omissions", "candidates"
+        )}
+        counts = dict(source_count=1, restored_count=1, missing=0, added=0, first_rank_delta=None)
+        search_digest = _sha256_bytes(b"search")
+        unchanged = dict(missing=0, added=0, changed_revisions=0, transitions={},
+                         unexpected_revisions=0, unexplained_transitions=0)
+        phases = {
+            "none.create": "completed", "none.verify": "verified", "none.restore": "completed",
+            "none.inventory": "completed", "minimal.create": "completed", "minimal.verify": "degraded",
+            "minimal.restore": "degraded", "minimal.inventory": "completed",
+        }
+        stores = ("source", "none", "minimal")
+        original_counts = dict(admitted=3, quarantined=1, denied=0)
+        reduced_counts = dict(admitted=3, quarantined=0, denied=1)
+        inventory = dict(sourceSearch=original_counts, sourcePack=original_counts,
+                         exportedSearch=original_counts, exportedPack=original_counts)
+        for store in stores:
+            phases[f"{store}.rebuild"] = "success"
+            for query in ("one", "two"):
+                phases[f"{store}.pack.{query}.1"] = phases[f"{store}.pack.{query}.2"] = None
+                phases[f"{store}.search.{query}"] = "success"
+        measured["recovery"] = {
+            "divergent": 0, "search_divergent": 0, "source_spans_checked": 4,
+            "checked_evidence": {store: dict(pack=2, search=2) for store in stores},
+            "commands": [dict(phase=phase, status=status, exit=0, seconds=0.1)
+                         for phase, status in phases.items()],
+            "none": dict(export=unchanged, restore=unchanged, verify_issues=[], inventory=inventory),
+            "minimal": dict(
+                inventory=dict(inventory, exportedSearch=reduced_counts, exportedPack=reduced_counts),
+                export=dict(unchanged, changed_revisions=1, transitions={
+                    "pack.quarantined.denied": 1, "search.quarantined.denied": 1,
+                }), restore=unchanged, verify_issues=["backup_evidence_admission_reduced"],
+            ),
+            "comparisons": [
+                dict(counts, query_id=q, mode=mode, different=[], source_digests=digests,
+                     restored_digests=dict(digests), version_multiset_changed=False,
+                     search=dict(counts, source_digest=search_digest, restored_digest=search_digest, shared=1,
+                                 changed_scores=dict(lexicalScore=0, fastScore=0, relevanceScore=0, score=0)))
+                for q in ("one", "two") for mode in ("none", "minimal")
+            ],
+        }
+        for name, value in (
+            ("pack_relevance_survival", {"pack_exact_precision": 1.0, "queries": 2, "relevant_queries": 2}),
+            ("learn_quality", dict(pap)), ("top5_no_distractors", 0), ("latency", 2.0),
+        ):
+            measured["enforced_checks"]["checks"].append({
+                "check": "real_corpus_" + name, "state": "enforce", "passed": True, "observed": value,
+            })
+            measured["enforced_checks"]["enforced_count"] += 1
+        verify_corpus_receipt(measured, populated, auxiliary, cand_repo)
+        check("reconciled per-query timing at the exact budget passes", True)
+        split = copy.deepcopy(measured)
+        other = split["recovery"]["comparisons"][1]
+        other["source_digests"] = other["restored_digests"] = dict(digests, ranked="e" * 64)
+        corpus_refused("both recovery modes must use one source ranking", split)
+        for label, path, value in (
+            ("recovery drift", ("recovery", "divergent"), 1),
+            ("unstable pack", ("recovery", "repeat_mismatch"), {"store": "source"}),
+            ("search drift", ("recovery", "search_divergent"), 1),
+            ("empty recovery", ("recovery", "comparisons"), []),
+            ("duplicate mode", ("recovery", "comparisons", 1, "mode"), "none"),
+            ("hidden pack drift", ("recovery", "comparisons", 0, "restored_digests", "ranked"), "f" * 64),
+            ("hidden search drift", ("recovery", "comparisons", 1, "search", "restored_digest"), "e" * 64),
+            ("hidden missing row", ("recovery", "comparisons", 0, "missing"), 1),
+            ("unchecked source span", ("recovery", "source_spans_checked"), 3),
+            ("missing positive control", ("recovery", "checked_evidence", "none", "pack"), 0),
+            ("changed restore", ("recovery", "minimal", "restore", "changed_revisions"), 1),
+            ("unexplained denial", ("recovery", "minimal", "export", "unexplained_transitions"), 1),
+            ("wrong denial counts", ("recovery", "minimal", "export", "transitions"), {}),
+            ("fabricated revision count", ("recovery", "minimal", "export", "changed_revisions"), 0),
+            ("extra revisions", ("recovery", "minimal", "export", "changed_revisions"), 2),
+            ("boolean revisions", ("recovery", "minimal", "export", "changed_revisions"), True),
+            ("swapped source population", ("recovery", "minimal", "inventory", "sourceSearch"), reduced_counts),
+            ("promoted evidence", ("recovery", "minimal", "inventory", "exportedPack"),
+             dict(admitted=4, quarantined=0, denied=0)),
+            ("unreported reduction", ("recovery", "minimal", "verify_issues"), []),
+            ("hidden degraded verify", ("recovery", "commands", 5, "status"), "verified"),
+            ("missing repeat", ("recovery", "commands"), measured["recovery"]["commands"][:-1]),
+            ("duplicate command", ("recovery", "commands", 2, "phase"), "none.create"),
+            ("failed command", ("recovery", "commands", 1, "exit"), 3),
+            ("boolean exit", ("recovery", "commands", 1, "exit"), False),
+            ("invalid duration", ("recovery", "commands", 0, "seconds"), float("nan")),
+            ("inconsistent versions", ("recovery", "comparisons", 0, "version_multiset_changed"), True),
+            ("hidden score delta", ("recovery", "comparisons", 0, "search", "changed_scores", "score"), 1),
+            ("error code without prose", ("harness_error_code",), "recovery_selection_drift"),
+            ("missing timing", ("per_query", 0, "pack_seconds"), None),
+            ("rounded latency just over budget", ("per_query", 1, "pack_seconds"), 2.00001),
+            ("wrong median", ("per_query", 1, "pack_seconds"), 1.8),
+            ("wrong maximum", ("metrics", "TTFUC", "pack_max_seconds"), 3),
+            ("contradictory search ranks", ("per_query", 1, "search_top_10_labels"), [["distractor"]]),
+            ("boolean pollution", ("enforced_checks", "checks", 2, "observed", "polluted"), False),
+            ("boolean distractors", ("enforced_checks", "checks", 3, "observed"), False),
+            ("wrong precision", ("enforced_checks", "checks", 1, "observed", "pack_exact_precision"), 0),
+            ("wrong coverage", ("enforced_checks", "checks", 1, "observed", "relevant_queries"), 1),
+        ):
+            forged = copy.deepcopy(measured)
+            parent = forged
+            for key in path[:-1]:
+                parent = parent[key]
+            parent[path[-1]] = value
+            corpus_refused("release refuses " + label, forged)
+        diluted = copy.deepcopy(measured)
+        diluted["per_query"][0]["pack_items"].extend(
+            {"labels": [], "relevant_labels": [], "classification": "unlabeled"} for _ in range(39)
+        )
+        diluted["metrics"]["FAR"]["packed_items"] = 41
+        diluted["metrics"]["pack_exact_precision"]["value"] = round(2 / 41, 4)
+        diluted["enforced_checks"]["checks"][1]["observed"]["pack_exact_precision"] = round(2 / 41, 4)
+        verify_corpus_grading(diluted, auxiliary)
+        corpus_refused("correctly reported precision below the release floor", diluted)
+        hooks = {"spans": 5000, "session_start_orient": {"cold_seconds": 1, "warm_seconds": 0.3},
+                 "pre_edit_recall": {"cold_seconds": 0.8, "warm_seconds": 0.2}}
+        state = {job: _sha256_bytes(job.encode()) for job in ("ingest", "retrieve", "pack", "learn", "maintain")}
+        state.update(corpus["import"]["admission"])
+        extra = {"real_corpus_hook_budget": hooks,
+                 "real_corpus_recovered_state": {"authenticated": True, "before": state, "restored": dict(state)}}
+        verify_hook_and_recovery(extra, corpus["import"])
+        check("both hook budgets and all five restored job digests agree", True)
+        for label, path, value in (
+            ("slow cold orient", ("real_corpus_hook_budget", "session_start_orient", "cold_seconds"), 1.01),
+            ("slow warm recall", ("real_corpus_hook_budget", "pre_edit_recall", "warm_seconds"), 0.31),
+            ("restore admission drift", ("real_corpus_recovered_state", "restored", "admitted"), 0),
+            ("different pack", ("real_corpus_recovered_state", "restored", "pack"), "f" * 64),
+        ):
+            altered = copy.deepcopy(extra)
+            altered[path[0]][path[1]][path[2]] = value
+            try:
+                verify_hook_and_recovery(altered, corpus["import"])
+            except ValueError:
+                check(f"release refuses {label}", True)
+            else:
+                check(f"release refuses {label}", False)
         for field, value in (
             ("manifest_schema", "ee.real_shape_cass.manifest.v1"),
             ("judgments_schema", "ee.real_shape_cass.judgments.v1"),
@@ -2191,13 +3227,42 @@ def self_test() -> int:
         odd["metrics"]["FAR"].update({"packed_items": 1, "relevant_items": 1})
         corpus_refused("corpus qualification rejects rounded-down odd query coverage", odd)
 
-        policy = {"schema": "ee.release_rch_policy.v1", "targets": ["contracts"], "mcp_targets": ["mcp_parity"]}
-        config = {"test": [{"name": target, "path": f"tests/{target}.rs"}
-                           for target in ("contracts", "mcp_parity")]}
+        policy = {
+            "schema": "ee.release_rch_policy.v1", "inventory": "cargo_manifest",
+            "target_features": {"mcp_parity": "mcp", "networkx_differential": "differential-networkx"},
+        }
+        names = ["contracts", "mcp_parity", "networkx_differential", "newly_declared_test",
+                 *sorted(TRACKER_CASES.keys() | REQUIRED_RUST_CASES.keys())]
+        config = {
+            "package": {"autotests": False},
+            "features": {"default": ["graph"], "graph": [], "mcp": [], "differential-networkx": []},
+            "test": [{"name": target, "path": f"tests/{target}.rs"} for target in names],
+        }
         commands = required_rch_commands(policy, config)
-        check("RCH inventory requires policy integration and feature stages", set(commands) == {
-            "all-targets-check", "clippy", "lib", "mcp-lib", "contracts", "mcp_parity",
-        })
+        check("RCH inventory automatically requires every new test target",
+              set(commands) == {"all-targets-check", "clippy", "lib", "mcp-lib", *names})
+        check("RCH runs the ignored cases and the required feature profiles",
+              all("--include-ignored" in argv for argv, target, _ in commands.values() if target)
+              and commands["networkx_differential"][0][3:5] == ["--features", "differential-networkx"]
+              and commands["mcp_parity"][0][3:5] == ["--features", "mcp"]
+              and commands["e2e_graceful_degradation"][0][-2:] == ["--skip", "multiprocess_snapshot_writer_helper"])
+        for label, altered_policy, altered_config in (
+            ("auto-discovered targets", policy, dict(config, package={"autotests": True})),
+            ("duplicate name", policy, dict(config, test=config["test"] + [config["test"][0]])),
+            ("orphan feature mapping", policy, dict(config, test=config["test"][2:])),
+            ("disabled graph feature", policy, dict(config, features={"default": []})),
+            ("obsolete subset policy", dict(policy, targets=["contracts"]), config),
+            ("missing feature requirement", dict(policy, target_features={}), config),
+            ("unknown test feature", policy, dict(config, test=[
+                dict(config["test"][0], **{"required-features": ["missing"]}), *config["test"][1:],
+            ])),
+        ):
+            try:
+                required_rch_commands(altered_policy, altered_config)
+            except ValueError:
+                check("RCH refuses " + label, True)
+            else:
+                check("RCH refuses " + label, False)
         command, test_target, selective = commands["lib"]
         split_log = GREEN_LOG.replace("10 filtered out", "0 filtered out").splitlines(keepends=True)
         streams = []
@@ -2208,8 +3273,20 @@ def self_test() -> int:
             streams.append({"kind": kind, "path": str(path), "attempt": "primary",
                             "sha256": _sha256_bytes(data), "bytes": len(data)})
         source = {"commit": sha_a, "tree": sha_b, "cargo_lock": "c" * 64, "franken_lock": "d" * 64}
+        env = [f"EE_VERIFICATION_SOURCE_COMMIT={sha_a}", f"VERGEN_GIT_SHA={sha_a}",
+               f"VERGEN_GIT_DESCRIBE=rch-verify-{sha_a}", "VERGEN_GIT_DIRTY=false"]
+
+        def invocation(args, overrides=None):
+            if overrides is None:
+                overrides = env
+            text = " ".join([*overrides, *args])
+            return dict(command=args, command_text=text, command_hash=_sha256_bytes(text.encode()),
+                        command_kind="cargo_test", remote_env=overrides)
+
         receipt = {
-            "schema": "ee.rch.verify.v1", "command": command, "resolved_commit": sha_a,
+            "schema": "ee.rch.verify.v1", **invocation(command), "resolved_commit": sha_a,
+            "status": "remote_pass", "source_materialization": "git_archive_with_pinned_franken_stack",
+            "stderr_bytes": streams[0]["bytes"], "stdout_bytes": streams[1]["bytes"],
             "git_tree": sha_b, "verification_attribution": "pinned_franken_stack", "success": True,
             "exit_code": 0, "verdict": "passed", "timed_out": False, "remote_required": True,
             "would_offload": True, "remote_source_materialized": True, "worker_id": "worker-01",
@@ -2233,6 +3310,87 @@ def self_test() -> int:
             return None
 
         check("retained RCH receipt reconciles source and test output", rch_problem(receipt) is None)
+        for label, changed, expected in (
+            ("negative status despite pass fields", {"status": "remote_failure"}, "remote pass"),
+            ("blank worker", {"worker_id": " "}, "remote pass"),
+            ("unverified source", {"source_materialization": "none"}, "remote pass"),
+            ("different command kind", {"command_kind": "cargo_check"}, "command differs"),
+            ("different recorded command", {"command_text": receipt["command_text"] + " --no-run"}, "command text"),
+            ("stale command hash", {"command_hash": "0" * 64}, "command text"),
+            ("missing source stamp", invocation(command, env[1:]), "build stamp"),
+            ("duplicate build stamp", invocation(command, [*env, "VERGEN_GIT_DIRTY=true"]), "build stamp"),
+            ("stale build SHA", invocation(command, [item.replace(sha_a, sha_b) for item in env]), "build stamp"),
+            ("different stream total", {"stderr_bytes": 0}, "stream total"),
+            ("unknown attempt", {"artifacts": [*streams, dict(streams[0], attempt="other")]}, "ambiguous"),
+        ):
+            check("RCH refuses " + label, expected in (rch_problem(dict(receipt, **changed)) or ""))
+        # Only the retry actually ran tests. Reversing the two attempts
+        # preserves every byte and digest but leaves no qualifying final run.
+        primary = []
+        for kind, content in (("stderr", b"transport unavailable\n"), ("stdout", b"")):
+            path = root / f"primary-{kind}.log"
+            path.write_bytes(content)
+            primary.append(dict(kind=kind, attempt="primary", path=str(path),
+                                sha256=_sha256_bytes(content), bytes=len(content)))
+        retry = [dict(item, attempt="retry") for item in streams]
+        both = dict(receipt, artifacts=[*primary, *retry],
+                    stderr_bytes=primary[0]["bytes"] + receipt["stderr_bytes"])
+        check("RCH reconciles both attempts", rch_problem(both) is None)
+        swapped = [*streams, *(dict(item, attempt="retry") for item in primary)]
+        check("RCH refuses earlier success with empty retry", "complete result" in (
+            rch_problem(dict(both, artifacts=swapped)) or ""))
+        for label, partial in (("primary", primary[1:] + retry), ("retry", primary + retry[:1])):
+            check(f"RCH refuses incomplete {label}", "both terminal streams" in (
+                rch_problem(dict(both, artifacts=partial)) or ""))
+        # Keep lengths and digests valid so each refusal tests the transcript,
+        # rather than a stale checksum on the synthetic fixture.
+        def replace_stdout(text):
+            data = text.encode()
+            pathlib.Path(streams[1]["path"]).write_bytes(data)
+            streams[1].update(sha256=_sha256_bytes(data), bytes=len(data))
+            receipt["stdout_bytes"] = len(data)
+
+        transcript = "".join(split_log[1:])
+        first = "test sample::first ... ok\n"
+        for label, changed, expected in (
+            ("summary only", split_log[1] + split_log[-1], "named executions"),
+            ("duplicate success", transcript.replace("sample::first", "sample::second"), "named executions"),
+            ("echoed success", transcript.replace(first, "echo " + first), "named executions"),
+            ("success before announcement", first + transcript.replace(first, ""), "named executions"),
+            ("success after summary", transcript.replace(first, "") + first, "named executions"),
+            ("contradictory failure", transcript.replace(first, first + "test sample::extra ... FAILED\n"),
+             "non-passing case"),
+            ("contradictory ignore", transcript.replace(first, first + "test sample::extra ... ignored\n"),
+             "non-passing case"),
+            ("extra summary fields", transcript.replace("filtered out", "filtered out; 1 failed"),
+             "selection counts"),
+            ("missing filter count", transcript.replace("; 0 filtered out", ""), "selection counts"),
+            ("nonzero measured", transcript.replace("0 measured", "1 measured"), "selection counts"),
+        ):
+            replace_stdout(changed)
+            check(f"RCH refuses {label}", expected in (rch_problem(receipt) or ""))
+            log_path.write_text(split_log[0] + changed, encoding="utf-8")
+            check(f"native log refuses {label}", bool(verify_retained_test_counts(populated, cand_repo)))
+        log_path.write_text(GREEN_LOG, encoding="utf-8")
+        command, test_target, selective = commands["mcp-lib"]
+        receipt.update(invocation(command))
+        row.update(stage="mcp-lib", filteredOut=10)
+        mcp_log = transcript.replace("0 filtered out", "10 filtered out").replace("sample::", "mcp::")
+        replace_stdout(mcp_log)
+        check("RCH accepts named MCP executions", rch_problem(receipt) is None)
+        replace_stdout(mcp_log.replace("mcp::first", "other_mcp::first"))
+        check("RCH refuses unrelated MCP names", "module filter" in (rch_problem(receipt) or ""))
+        command, test_target, selective = commands["lib"]
+        receipt.update(invocation(command))
+        replace_stdout(transcript)
+        row.update(stage="lib", filteredOut=False)
+        check("RCH refuses boolean filtered count", "selection policy" in (rch_problem(receipt) or ""))
+        row["filteredOut"] = 0
+        for stage in sorted(TRACKER_CASES.keys() | REQUIRED_RUST_CASES.keys()):
+            row["stage"] = stage
+            check(f"RCH requires a named execution for {stage}",
+                  "missing executed Rust case" in (rch_problem(receipt) or ""))
+        row["stage"] = "lib"
         bad_command = dict(receipt, command=[*command, "--no-run"])
         check("RCH policy rejects a compile-only test invocation", "command differs" in (rch_problem(bad_command) or ""))
         timed_out = dict(receipt, timed_out=True)
@@ -2248,6 +3406,7 @@ def self_test() -> int:
             output.add(bin_path, arcname="ee")
         probe = {
             "schema": RELEASE_PROBE_SCHEMA,
+            "inventory": "ee.native_release_checks.v1",
             "verdict": "pass",
             "failed": [],
             "archive": {"sha256": _sha256_file(archive)},
@@ -2266,11 +3425,77 @@ def self_test() -> int:
                 for check_id, kind in RELEASE_PROBE_CHECKS.items()
             ],
         }
+        reviewed = dict.fromkeys((
+            "walking_skeleton", "search_deterministic_parallel", "pack_deterministic_parallel",
+            "ask_direct_hit", "rule_searchable", "rule_packs_beside_source",
+            "unrelated_query_abstains", "status_doctor_agree", "model_missing_fallback",
+            "model_receipt_fresh", "learn_loop_applies", "concurrent_writes_intact",
+            "target_triple_matches", "pack_near_tie_determinism",
+        ), "check")
+        reviewed["neural_backend_active"] = "precondition"
+        check("reviewed 15 native checks and kinds", reviewed == RELEASE_PROBE_CHECKS)
+        evidence = probe_path.with_suffix(".near-tie")
+        near = next(row for row in probe["checks"] if row["id"] == "pack_near_tie_determinism")
+        near["observed"] = _near_tie_test_captures(evidence, probe["binary"])
+        events = [json.loads(line) for line in (evidence / "events.jsonl").read_text().splitlines()]
+        # The positive fixture deliberately repeats identical response bytes.
+        # Vary only the process or command evidence, leaving all judgments intact.
+        for label, expected in (
+            ("missing-terminal", "terminal near-tie assertion"),
+            ("reused-process", "repeated process"),
+            ("wrong-end", "process mismatch"),
+            ("wrong-search", "unexpected command for hybrid-search"),
+            ("wrong-expiry", "unexpected command for instant-before-expiry"),
+        ):
+            changed_events = copy.deepcopy(events)
+            if label == "missing-terminal":
+                changed_events.pop()
+            first = next(row["fields"]["pid"] for row in changed_events
+                         if row["fields"]["label"] == "instant-live-0")
+            for row in changed_events:
+                name = row["fields"]["label"]
+                if name == "instant-live-1" and (label == "reused-process"
+                        or (label == "wrong-end" and row["kind"] == "command_end")):
+                    row["fields"]["pid"] = first
+                if row["kind"] == "command_start" and (
+                        (label == "wrong-search" and name == "hybrid-search")
+                        or (label == "wrong-expiry" and name == "instant-before-expiry")):
+                    row["args"][-1] = "changed"
+            variant = shutil.copytree(evidence, root / label, ignore=shutil.ignore_patterns("events.jsonl"))
+            (variant / "events.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in changed_events), encoding="utf-8")
+            try:
+                validate_native_probe(json.dumps(probe).encode(), variant)
+            except ValueError as exc:
+                check(f"near-tie refuses {label}", expected in str(exc))
+            else:
+                check(f"near-tie refuses {label}", False)
+        for label, replacement, expected in (
+            ("omitted", [], "omitted mandatory checks"),
+            ("duplicate", [near, near], "unknown or duplicate"),
+            ("unknown", [dict(near, id="unreviewed")], "unknown or duplicate"),
+            ("wrong kind", [dict(near, kind="precondition")], "did not pass"),
+            ("failed", [dict(near, **{"pass": False})], "did not pass"),
+            ("empty observation", [dict(near, observed=" ")], "did not retain"),
+            ("invented result", [dict(near, observed='{"pass":true}')], "does not match"),
+        ):
+            changed = dict(probe, checks=[row for row in probe["checks"] if row is not near] + replacement)
+            try:
+                validate_native_probe(json.dumps(changed).encode(), evidence)
+            except ValueError as exc:
+                check(f"near-tie refuses {label}", expected in str(exc))
+            else:
+                check(f"near-tie refuses {label}", False)
         probe_path.write_text(json.dumps(probe), encoding="utf-8")
         bound_manifest = copy.deepcopy(manifest)
         bound_manifest["binaries"][0].update(archivePath=str(archive), probePath=str(probe_path))
         bound = populate_candidate_capsule(bound_manifest, repo_root=cand_repo)
         check("native archive and receipt bind during population", not verify_capsule(bound, sha_a))
+        lost_digest = copy.deepcopy(bound)
+        lost_digest["binaries"][0].pop("nearTieEventsSha256")
+        lost_digest["capsuleHash"] = compute_capsule_hash(lost_digest)
+        check("native probe cannot lose the repeated capture binding",
+              "native probe binding missing nearTieEventsSha256" in verify_capsule(lost_digest, sha_a))
         check("native staging validates exact bytes", not verify_release_artifact(bound, archive, probe_path, "0.19.0"))
         check("staging refuses an unbound capsule", bool(verify_release_artifact(populated, archive, probe_path, "0.19.0")))
         check("staging refuses wrong operator version", bool(verify_release_artifact(bound, archive, probe_path, "0.19.1")))

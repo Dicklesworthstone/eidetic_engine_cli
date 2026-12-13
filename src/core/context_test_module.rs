@@ -1289,8 +1289,53 @@ mod tests {
                     .list_recent_pack_record_ids_for_workspace(&workspace_id, 2)
                     .map_err(|error| error.to_string())?;
                 assert_eq!(records.len(), usize::from(persist_pack));
+                assert_eq!(run.response.data.ledger_pack_id.as_ref(), records.first());
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn pack_id_collision_never_returns_another_calls_replay_handle() -> TestResult {
+        let (mut options, workspace_id, _, _guard) = daemon_pack_retrieval_fixture()?;
+        options.memory_scope = MemoryScope::Workspace;
+        options.persist_pack = true;
+        options.as_of = Some(Utc::now() + chrono::Duration::minutes(1));
+        let database = options.database_path.clone().ok_or("fixture database")?;
+        // Reuse the same ID stream for a different query in this database.
+        // The second insert must collide with the first record's primary key.
+        let run = |options: &super::ContextPackOptions| {
+            super::run_context_pack_seeded(
+                options,
+                crate::runtime::determinism::Deterministic::from_seed(77),
+            )
+            .map_err(|error| error.to_string())
+        };
+        let first = run(&options)?;
+        let id = first.data.ledger_pack_id.ok_or("missing committed ID")?;
+        let original_query = options.query.clone();
+        options.query.push_str(" another task");
+        let second = run(&options)?;
+        assert!(second.data.ledger_pack_id.is_none());
+        assert!(
+            second
+                .data
+                .degraded
+                .iter()
+                .any(|entry| entry.code == "context_pack_persist_failed")
+        );
+        let db = DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
+        let records = db
+            .list_recent_pack_record_ids_for_workspace(&workspace_id, 2)
+            .map_err(|error| error.to_string())?;
+        assert_eq!(records.as_slice(), std::slice::from_ref(&id));
+        let stored = db
+            .get_pack_record(&id)
+            .map_err(|error| error.to_string())?
+            .ok_or("original pack lost after rollback")?;
+        assert_eq!(stored.query, original_query);
+        assert_eq!(Some(stored.pack_hash), first.data.pack.hash);
         Ok(())
     }
 
@@ -10976,6 +11021,10 @@ pub fn unrelated_context() -> u64 {{
                 .map_err(|error| error.to_string())?;
             assert_eq!(history.len(), 1);
             assert_eq!(
+                response.data.ledger_pack_id.as_ref(),
+                Some(&history[0].0.id)
+            );
+            assert_eq!(
                 response.data.pack.hash.as_deref(),
                 Some(history[0].0.pack_hash.as_str())
             );
@@ -17448,6 +17497,65 @@ pub fn unrelated_context() -> u64 {{
             hash(&[stale]).1,
             "dropping a canonical degraded entry must still fork the composite"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pack_hash_preserves_admission_decisions_across_live_cutoff_drift() -> Result<(), String> {
+        use super::{
+            ContextPackOutputOptions, ContextResponseDegradation, ContextResponseSeverity,
+            compute_pack_hash_components,
+        };
+
+        let (request, draft) = pack_hash_v2_fixture(Vec::new())?;
+        let compute = |entry: &ContextResponseDegradation| {
+            compute_pack_hash_components(
+                &request,
+                &draft,
+                std::slice::from_ref(entry),
+                ContextPackOutputOptions::default(),
+                None,
+                None,
+                None,
+            )
+        };
+        for code in [
+            "context_filtered_results",
+            "context_evidence_below_relative_floor",
+        ] {
+            let entry = |count, source, score| ContextResponseDegradation {
+                code: code.to_owned(),
+                severity: ContextResponseSeverity::Low,
+                message: ContextResponseDegradation::adaptive_filter_message(
+                    &format!("{count} exclusions (below_relevance_floor)."),
+                    std::iter::once((source, score)),
+                ),
+                repair: Some("Pass --relevance-floor 0 to disable default admission.".to_owned()),
+            };
+            let first = entry(1, "hybrid", 0.3130);
+            let later = entry(1, "hybrid", 0.3127);
+            assert!(first.message.contains("hybrid=0.3130"));
+            assert!(later.message.contains("hybrid=0.3127"));
+            let a = compute(&first);
+            let b = compute(&later);
+            assert_eq!(a.digests, b.digests);
+            assert_eq!(a.composite_hash, b.composite_hash);
+            assert_eq!(a.rendered_text, b.rendered_text);
+            assert!(a.rendered_text.contains("hybrid"));
+            assert!(a.rendered_text.contains("--relevance-floor 0"));
+            assert!(!a.rendered_text.contains("0.3130"));
+            for changed in [entry(2, "hybrid", 0.3130), entry(1, "lexical", 0.3130)] {
+                assert_ne!(a.composite_hash, compute(&changed).composite_hash);
+            }
+            let explicit = |floor| ContextResponseDegradation {
+                message: format!("Excluded by caller relevance floor {floor}."),
+                ..first.clone()
+            };
+            assert_ne!(
+                compute(&explicit(0.3130)).composite_hash,
+                compute(&explicit(0.3127)).composite_hash,
+            );
+        }
         Ok(())
     }
 

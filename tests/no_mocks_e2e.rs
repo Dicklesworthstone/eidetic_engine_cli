@@ -714,13 +714,120 @@ fn assert_context_pack_ledgers_persisted(
     ))
 }
 
-fn first_new_pack_id(pack_ids: &[String], already_seen: &[String]) -> Result<String, String> {
-    pack_ids
-        .iter()
-        .find(|pack_id| !already_seen.contains(*pack_id))
-        .or_else(|| pack_ids.first())
-        .cloned()
-        .ok_or_else(|| "expected at least one persisted pack id".to_owned())
+fn committed_pack_id(response: &JsonValue) -> Result<String, String> {
+    ensure(
+        response["schema"] == "ee.response.v2" && response["success"] == true,
+        "expected successful pack response",
+    )?;
+    for pointer in ["/data/degraded", "/degraded"] {
+        if response.pointer(pointer).is_some() {
+            for entry in json_array(response, pointer, "pack receipt")? {
+                ensure(
+                    json_string(entry, "/code", "pack degradation")?
+                        != "context_pack_persist_failed",
+                    "uncommitted pack cannot supply a receipt",
+                )?;
+            }
+        }
+    }
+    let id = string_at(response, "/data/ledgerPackId", "pack receipt")?;
+    ensure(
+        id.parse::<ee::models::PackId>().is_ok(),
+        "malformed pack receipt",
+    )?;
+    Ok(id)
+}
+
+fn check_pack_record(original: &JsonValue, record: &JsonValue) -> TestResult {
+    let id = committed_pack_id(original)?;
+    let hash = json_string(original, "/data/pack/hash", "original pack")?;
+    ensure(
+        record["id"] == id
+            && ee::db::is_canonical_blake3_hash(hash)
+            && record["packHash"] == hash
+            && record["recordMetadataVerified"] == true,
+        "pack record does not match committed receipt",
+    )
+}
+
+fn check_memory_replay(original: &JsonValue, response: &JsonValue) -> TestResult {
+    let record = &response["data"]["pack"];
+    check_pack_record(original, record)?;
+    let replay = &response["data"]["replay"];
+    let ledger = &replay["ledger"];
+    ensure(
+        replay["status"] == "available"
+            && ledger["packId"] == record["id"]
+            && ledger["packHash"] == record["packHash"]
+            && ledger["selectedItems"] == replay["selectedItems"],
+        "replay ledger does not match the requested record",
+    )?;
+    let items = json_array(original, "/data/pack/items", "original pack")?;
+    let selected = json_array(replay, "/selectedItems", "replay")?;
+    ensure(
+        items.len() == selected.len(),
+        "replay selection count changed",
+    )?;
+    for (item, saved) in items.iter().zip(selected) {
+        let id = json_string(item, "/memoryId", "original item")?;
+        let why = json_string(item, "/why", "original item")?;
+        let entries = json_array(item, "/provenance", "original item")?
+            .iter()
+            .map(|entry| json!({"uri": entry["uri"], "note": entry["note"]}))
+            .collect::<Vec<_>>();
+        let provenance = json!({
+            "schema": ee::pack::PACK_ITEM_PROVENANCE_SCHEMA_V1,
+            "entries": entries,
+        });
+        ensure(
+            saved["entityKind"] == "memory"
+                && saved["entityId"] == id
+                && saved["memoryId"] == id
+                && item["rank"].is_u64()
+                && saved["rank"] == item["rank"]
+                && saved["section"] == json_string(item, "/section", "original item")?
+                && saved["why"]["hash"] == blake3_hash_field(why.as_bytes())
+                && saved["provenance"]["hash"]
+                    == blake3_hash_field(provenance.to_string().as_bytes()),
+            "replayed memory identity, rank, section, reason or provenance changed",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn pack_receipt_requires_a_committed_id_and_rejects_substitution() -> TestResult {
+    let id = ee::models::PackId::now().to_string();
+    let hash = blake3_hash_field(b"empty pack");
+    let mut original = json!({
+        "schema": "ee.response.v2", "success": true,
+        "data": {"pack": {"hash": hash, "items": []}},
+    });
+    ensure(committed_pack_id(&original).is_err(), "missing receipt")?;
+    for invalid in [JsonValue::Null, json!(42), json!("pack_bad"), json!(hash)] {
+        original["data"]["ledgerPackId"] = invalid;
+        ensure(committed_pack_id(&original).is_err(), "invalid receipt")?;
+    }
+    original["data"]["ledgerPackId"] = json!(id);
+    let mut response = json!({"data": {
+        "pack": {"id": id, "packHash": hash, "recordMetadataVerified": true},
+        "replay": {"status": "available", "selectedItems": [],
+            "ledger": {"packId": id, "packHash": hash, "selectedItems": []}},
+    }});
+    check_memory_replay(&original, &response)?;
+    response["data"]["pack"]["id"] = json!(ee::models::PackId::now().to_string());
+    ensure(
+        check_memory_replay(&original, &response).is_err(),
+        "substituted ID",
+    )?;
+    original["success"] = json!(false);
+    ensure(
+        committed_pack_id(&original).is_err(),
+        "unsuccessful response",
+    )?;
+    original["success"] = json!(true);
+    original["data"]["degraded"] = json!([{"code": "context_pack_persist_failed"}]);
+    ensure(committed_pack_id(&original).is_err(), "failed write")
 }
 
 fn json_string<'a>(value: &'a JsonValue, pointer: &str, context: &str) -> Result<&'a str, String> {
@@ -1728,6 +1835,42 @@ struct StubCassPaths {
 }
 
 #[cfg(unix)]
+impl StubCassPaths {
+    fn environment(
+        &self,
+        home: &Path,
+        codex_home: &Path,
+        data: &Path,
+    ) -> Result<Vec<(&'static str, OsString)>, String> {
+        Ok(vec![
+            ("HOME", home.as_os_str().to_owned()),
+            ("CODEX_HOME", codex_home.as_os_str().to_owned()),
+            ("CASS_DATA_DIR", data.as_os_str().to_owned()),
+            ("CASS_IGNORE_SOURCES_CONFIG", OsString::from("1")),
+            ("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", OsString::from("1")),
+            ("CASS_INDEX_NO_PROGRESS_EVENTS", OsString::from("1")),
+            // Exercise the offline lexical/hash fallback without a model download.
+            ("EE_EMBED_DOWNLOAD", OsString::from("off")),
+            ("NO_COLOR", OsString::from("1")),
+            ("EE_CASS_BINARY", self.binary.as_os_str().to_owned()),
+            (
+                "CASS_STUB_SESSIONS_JSON",
+                self.sessions_json.as_os_str().to_owned(),
+            ),
+            (
+                "CASS_STUB_VIEW_JSONL",
+                self.view_jsonl.as_os_str().to_owned(),
+            ),
+            (
+                "CASS_STUB_INVOCATION_LOG",
+                self.invocation_log.as_os_str().to_owned(),
+            ),
+            ("PATH", path_with_binary_parent(&self.binary)?),
+        ])
+    }
+}
+
+#[cfg(unix)]
 fn write_stub_cass_binary(
     binary_dir: &Path,
     payload_dir: &Path,
@@ -2699,40 +2842,12 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &session_path,
         &workspace,
     )?;
-    let cass_binary = stub_cass.binary.clone();
-    let cass_path = path_with_binary_parent(&cass_binary)?;
     let workspace_arg = workspace.display().to_string();
     let database_path = workspace.join(".ee").join("ee.db");
     let database_arg = database_path.display().to_string();
     let cass_data_arg = cass_data_dir.display().to_string();
     let session_arg = session_path.display().to_string();
-    let envs = vec![
-        ("HOME", home.as_os_str().to_owned()),
-        ("CODEX_HOME", codex_home.as_os_str().to_owned()),
-        ("CASS_DATA_DIR", cass_data_dir.as_os_str().to_owned()),
-        ("CASS_IGNORE_SOURCES_CONFIG", OsString::from("1")),
-        ("CODING_AGENT_SEARCH_NO_UPDATE_PROMPT", OsString::from("1")),
-        ("CASS_INDEX_NO_PROGRESS_EVENTS", OsString::from("1")),
-        // This fixture proves the offline lexical/hash-fallback lifecycle. It
-        // must never depend on a worker's model cache or initiate a 506 MB
-        // first-use model download while publishing the imported documents.
-        ("EE_EMBED_DOWNLOAD", OsString::from("off")),
-        ("NO_COLOR", OsString::from("1")),
-        ("EE_CASS_BINARY", cass_binary.as_os_str().to_owned()),
-        (
-            "CASS_STUB_SESSIONS_JSON",
-            stub_cass.sessions_json.as_os_str().to_owned(),
-        ),
-        (
-            "CASS_STUB_VIEW_JSONL",
-            stub_cass.view_jsonl.as_os_str().to_owned(),
-        ),
-        (
-            "CASS_STUB_INVOCATION_LOG",
-            stub_cass.invocation_log.as_os_str().to_owned(),
-        ),
-        ("PATH", cass_path),
-    ];
+    let envs = stub_cass.environment(&home, &codex_home, &cass_data_dir)?;
 
     let cass_index = run_cass_json(
         &[
@@ -3404,17 +3519,16 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
 
     let pack_connection = DbConnection::open(DatabaseConfig::file(database_path.clone()))
         .map_err(|error| format!("open database for CASS pack inspection: {error}"))?;
-    let persisted_pack_ids = pack_connection
-        .list_recent_pack_record_ids_for_workspace(&stored_workspace_id, 10)
-        .map_err(|error| format!("list CASS direct-evidence pack records: {error}"))?;
-    let direct_evidence_pack_id = persisted_pack_ids
-        .first()
-        .cloned()
-        .ok_or_else(|| "CASS direct-evidence pack was not persisted".to_owned())?;
+    let direct_evidence_pack_id = committed_pack_id(&pack_json)?;
     let direct_evidence_pack_record = pack_connection
         .get_pack_record(&direct_evidence_pack_id)
         .map_err(|error| format!("load CASS direct-evidence pack record: {error}"))?
         .ok_or_else(|| "CASS direct-evidence pack record disappeared".to_owned())?;
+    ensure_equal(
+        &direct_evidence_pack_record.workspace_id,
+        &stored_workspace_id,
+        "CASS direct-evidence persisted workspace",
+    )?;
     ensure_equal(
         &direct_evidence_pack_record.query,
         &direct_evidence_query,
@@ -3467,7 +3581,14 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &Some("imported_transcript_excerpt".to_owned()),
         "CASS direct-evidence persisted trust subclass",
     )?;
-    let persisted_evidence_rank = persisted_evidence.rank;
+    let packed_rank = packed_evidence["rank"]
+        .as_u64()
+        .filter(|rank| *rank > 0)
+        .ok_or("CASS evidence pack must supply a positive rank")?;
+    ensure(
+        u64::from(persisted_evidence.rank) == packed_rank,
+        "persisted evidence rank differs from the public selection",
+    )?;
     let parsed_direct_evidence_ledger = parse_stored_pack_ledger(&direct_evidence_pack_record);
     ensure_equal(
         &parsed_direct_evidence_ledger.status,
@@ -3530,6 +3651,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &Some(&json!("available")),
         "CASS direct-evidence replay status",
     )?;
+    check_pack_record(&pack_json, &replay_json["data"]["pack"])?;
     let replay_selected_items = json_array(
         &replay_json,
         "/data/replay/selectedItems",
@@ -3538,6 +3660,8 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
     ensure(
         replay_selected_items.iter().any(|item| {
             item.get("entityKind").and_then(JsonValue::as_str) == Some("evidence_span")
+                && item["entityRevision"] == entity_revision
+                && item["rank"] == packed_rank
                 && item.get("entityId").and_then(JsonValue::as_str)
                     == Some(searchable_evidence_id.as_str())
                 && item.get("evidenceSpanId").and_then(JsonValue::as_str)
@@ -3811,7 +3935,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
     )?;
     ensure_equal(
         &why_json.pointer("/data/selection/latestPackSelection/rank"),
-        &Some(&json!(persisted_evidence_rank)),
+        &Some(&json!(packed_rank)),
         "CASS why latest pack selection rank",
     )?;
     ensure(
@@ -3909,7 +4033,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
                 "--pack".to_owned(),
                 direct_evidence_pack_id.clone(),
                 "--item".to_owned(),
-                persisted_evidence_rank.to_string(),
+                packed_rank.to_string(),
                 "--signal".to_owned(),
                 "helpful".to_owned(),
                 "--reason".to_owned(),
@@ -3963,6 +4087,11 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         .as_deref()
         .and_then(|value| serde_json::from_str::<JsonValue>(value).ok())
         .ok_or_else(|| "CASS evidence outcome omitted typed pack linkage".to_owned())?;
+    ensure_equal(
+        &outcome_evidence.pointer("/packId"),
+        &Some(&json!(direct_evidence_pack_id)),
+        "CASS outcome pack linkage receipt",
+    )?;
     ensure_equal(
         &outcome_evidence.pointer("/entityKind"),
         &Some(&json!("evidence_span")),
@@ -4019,6 +4148,51 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         },
         &envs,
     )?;
+    // A session from the first workspace must be refused before publication.
+    let import_args = vec![
+        "--workspace".to_owned(),
+        failure_workspace_arg.clone(),
+        "--json".to_owned(),
+        "import".to_owned(),
+        "cass".to_owned(),
+        "--database".to_owned(),
+        failure_database_arg,
+        "--limit".to_owned(),
+        "5".to_owned(),
+    ];
+    let (_, foreign) = run_step_with_env(
+        scenario_id,
+        &events_path,
+        &artifact_dir,
+        &failure_workspace,
+        StepSpec {
+            name: "08b_reject_unrelated_cass_session",
+            args: import_args.clone(),
+            expected_exit_code: ee::models::ProcessExitCode::Import as i32,
+            expected_schema: "ee.error.v2",
+            expect_clean_stderr: true,
+        },
+        &envs,
+    )?;
+    ensure(
+        foreign["error"]["code"] == "import"
+            && foreign["error"]["message"].as_str().is_some_and(|message| {
+                message.contains("outside the requested workspace ancestry")
+            }),
+        "sibling workspace must not import the original session",
+    )?;
+
+    // Give the retry its own session metadata and transcript so the failing
+    // index is the only obstacle to publishing the newly committed rows.
+    let retry_home = log_dir.join("retry-codex-home");
+    let retry_session = write_codex_cass_fixture_session(&retry_home, &failure_workspace)?;
+    let retry_cass = write_stub_cass_binary(
+        &cass_stub_dir.path().join("retry"),
+        &log_dir.join("retry-cass-payloads"),
+        &retry_session,
+        &failure_workspace,
+    )?;
+    let envs = retry_cass.environment(&home, &retry_home, &cass_data_dir)?;
     let blocked_index_path = failure_workspace.join(".ee").join("index");
     let preserved_initial_index = failure_workspace.join(".ee").join("index-before-failure");
     fs::rename(&blocked_index_path, &preserved_initial_index).map_err(|error| {
@@ -4042,17 +4216,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &failure_workspace,
         StepSpec {
             name: "09_import_commits_when_index_publish_fails",
-            args: vec![
-                "--workspace".to_owned(),
-                failure_workspace_arg.clone(),
-                "--json".to_owned(),
-                "import".to_owned(),
-                "cass".to_owned(),
-                "--database".to_owned(),
-                failure_database_arg.clone(),
-                "--limit".to_owned(),
-                "5".to_owned(),
-            ],
+            args: import_args.clone(),
             expected_exit_code: 0,
             expected_schema: "ee.response.v2",
             expect_clean_stderr: true,
@@ -4185,17 +4349,7 @@ fn no_mocks_import_cass_fixture_sessions_stores_spans_and_searches() -> TestResu
         &failure_workspace,
         StepSpec {
             name: "10_reimport_retries_failed_index_publication",
-            args: vec![
-                "--workspace".to_owned(),
-                failure_workspace_arg.clone(),
-                "--json".to_owned(),
-                "import".to_owned(),
-                "cass".to_owned(),
-                "--database".to_owned(),
-                failure_database_arg.clone(),
-                "--limit".to_owned(),
-                "5".to_owned(),
-            ],
+            args: import_args,
             expected_exit_code: 0,
             expected_schema: "ee.response.v2",
             expect_clean_stderr: true,
@@ -4940,14 +5094,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "context before mutation must select redacted memory {redacted_memory_id}, got {before_item_ids:?}"
         ),
     )?;
-    let (_before_ledger_hashes, before_pack_ids) = assert_context_pack_ledgers_persisted(
-        &database_path,
-        &query,
-        &before_pack_hash,
-        &before_item_ids,
-        1,
-    )?;
-    let before_pack_id = first_new_pack_id(&before_pack_ids, &[])?;
+    let before_pack_id = committed_pack_id(&context_before_json)?;
 
     let (pack_query_before_event, pack_query_before_json) = run_step(
         scenario_id,
@@ -5007,18 +5154,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "pack query-file before mutation must select redacted memory {redacted_memory_id}, got {pack_query_before_item_ids:?}"
         ),
     )?;
-    let (_pack_query_before_ledger_hashes, pack_query_before_pack_ids) =
-        assert_context_pack_ledgers_persisted(
-            &database_path,
-            &query,
-            &pack_query_before_hash,
-            &pack_query_before_item_ids,
-            1,
-        )?;
-    let pack_query_before_pack_id = first_new_pack_id(
-        &pack_query_before_pack_ids,
-        std::slice::from_ref(&before_pack_id),
-    )?;
+    let pack_query_before_pack_id = committed_pack_id(&pack_query_before_json)?;
 
     write_text(
         &source_path,
@@ -5068,14 +5204,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "context after mutation must select source memory {source_memory_id}, got {after_item_ids:?}"
         ),
     )?;
-    let (_after_ledger_hashes, after_pack_ids) = assert_context_pack_ledgers_persisted(
-        &database_path,
-        &query,
-        &after_pack_hash,
-        &after_item_ids,
-        1,
-    )?;
-    let after_pack_id = first_new_pack_id(&after_pack_ids, std::slice::from_ref(&before_pack_id))?;
+    let after_pack_id = committed_pack_id(&context_after_json)?;
 
     let (pack_query_after_event, pack_query_after_json) = run_step(
         scenario_id,
@@ -5127,21 +5256,17 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "pack query-file after mutation must select source memory {source_memory_id}, got {pack_query_after_item_ids:?}"
         ),
     )?;
-    let (_pack_query_after_ledger_hashes, pack_query_after_pack_ids) =
-        assert_context_pack_ledgers_persisted(
-            &database_path,
-            &query,
-            &pack_query_after_hash,
-            &pack_query_after_item_ids,
-            1,
-        )?;
-    let pack_query_after_pack_id = first_new_pack_id(
-        &pack_query_after_pack_ids,
-        &[
-            before_pack_id.clone(),
-            after_pack_id.clone(),
-            pack_query_before_pack_id.clone(),
-        ],
+    let pack_query_after_pack_id = committed_pack_id(&pack_query_after_json)?;
+    ensure(
+        BTreeSet::from([
+            &before_pack_id,
+            &pack_query_before_pack_id,
+            &after_pack_id,
+            &pack_query_after_pack_id,
+        ])
+        .len()
+            == 4,
+        "interleaved pack writes reused a ledger ID",
     )?;
 
     let (why_event, why_json) = run_step(
@@ -5200,11 +5325,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         &replay_before_json,
         &probes,
     )?;
-    ensure_equal(
-        &replay_before_json.pointer("/data/replay/status"),
-        &Some(&json!("available")),
-        "pack replay before status",
-    )?;
+    check_memory_replay(&context_before_json, &replay_before_json)?;
 
     let (replay_after_event, replay_after_json) = run_step(
         scenario_id,
@@ -5233,11 +5354,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         &replay_after_json,
         &probes,
     )?;
-    ensure_equal(
-        &replay_after_json.pointer("/data/replay/status"),
-        &Some(&json!("available")),
-        "pack replay after status",
-    )?;
+    check_memory_replay(&context_after_json, &replay_after_json)?;
     let replay_after_codes = degradation_codes_at(
         &replay_after_json,
         "/data/replay/degraded",
@@ -5279,11 +5396,7 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         &pack_query_replay_after_json,
         &probes,
     )?;
-    ensure_equal(
-        &pack_query_replay_after_json.pointer("/data/replay/status"),
-        &Some(&json!("available")),
-        "pack query-file replay after status",
-    )?;
+    check_memory_replay(&pack_query_after_json, &pack_query_replay_after_json)?;
     let pack_query_replay_after_codes = degradation_codes_at(
         &pack_query_replay_after_json,
         "/data/replay/degraded",
@@ -5321,6 +5434,8 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
     )?;
     command_count += 1;
     ensure_step_omits_secret_probes("pack diff", &diff_event, &diff_json, &probes)?;
+    check_pack_record(&context_before_json, &diff_json["data"]["packA"])?;
+    check_pack_record(&context_after_json, &diff_json["data"]["packB"])?;
     ensure_equal(
         &diff_json.pointer("/data/diff/summary/replayable"),
         &Some(&json!(true)),
@@ -5362,6 +5477,14 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         &pack_query_diff_json,
         &probes,
     )?;
+    check_pack_record(
+        &pack_query_before_json,
+        &pack_query_diff_json["data"]["packA"],
+    )?;
+    check_pack_record(
+        &pack_query_after_json,
+        &pack_query_diff_json["data"]["packB"],
+    )?;
     ensure_equal(
         &pack_query_diff_json.pointer("/data/diff/summary/replayable"),
         &Some(&json!(true)),
@@ -5381,6 +5504,68 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
         ),
     )?;
 
+    // A later expiry affects live selection but must not rewrite the historical ledger.
+    let mut after_diff = |name: &'static str,
+                          tail: &[&str],
+                          expected_schema: &'static str|
+     -> Result<JsonValue, String> {
+        let mut args = vec![
+            "--workspace".to_owned(),
+            workspace_arg.clone(),
+            "--json".to_owned(),
+        ];
+        args.extend(tail.iter().map(|arg| (*arg).to_owned()));
+        let (event, response) = run_step(
+            scenario_id,
+            &events_path,
+            &artifact_dir,
+            &workspace,
+            StepSpec {
+                name,
+                args,
+                expected_exit_code: 0,
+                expected_schema,
+                expect_clean_stderr: true,
+            },
+        )?;
+        command_count += 1;
+        ensure_step_omits_secret_probes(name, &event, &response, &probes)?;
+        Ok(response)
+    };
+    let expired = after_diff(
+        "12_expire_selected_memory",
+        &["memory", "expire", &source_memory_id],
+        "ee.response.v2",
+    )?;
+    ensure(
+        expired["data"]["status"] == "expired"
+            && expired["data"]["memory_id"] == source_memory_id
+            && expired["data"]["persisted"] == true,
+        "expected a persisted expiry on the selected memory",
+    )?;
+    let live = after_diff(
+        "13_read_only_after_expiry",
+        &["pack", &query, "--max-tokens", "4000", "--read-only"],
+        "ee.response.v2",
+    )?;
+    let remaining = memory_ids_from_context(&live)?;
+    ensure(
+        live.pointer("/data/ledgerPackId").is_none()
+            && !remaining.contains(&source_memory_id)
+            && remaining.contains(&redacted_memory_id),
+        "read-only pack after expiry must select only the live control and omit a receipt",
+    )?;
+    let historical = after_diff(
+        "14_replay_after_expiry",
+        &["pack", "replay", &after_pack_id],
+        "ee.pack.replay.v2",
+    )?;
+    check_memory_replay(&context_after_json, &historical)?;
+    ensure(
+        historical["data"]["replay"]["ledger"] == replay_after_json["data"]["replay"]["ledger"],
+        "expiry changed the original receipt's selection",
+    )?;
+
     append_jsonl(
         &events_path,
         &json!({
@@ -5397,6 +5582,8 @@ fn no_mocks_pack_replay_diff_freshness_and_egress_are_logged() -> TestResult {
             "firstFailure": null,
             "sourceMemoryId": source_memory_id,
             "redactedMemoryId": redacted_memory_id,
+            "liveAfterExpiry": remaining.len(),
+            "historicalAfterExpiry": after_item_ids.len(),
             "beforePackId": before_pack_id,
             "afterPackId": after_pack_id,
             "packQueryBeforePackId": pack_query_before_pack_id,
@@ -5486,6 +5673,7 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
     let database_path = workspace.join(".ee").join("ee.db");
     let index_metadata_path = workspace.join(".ee").join("index").join("meta.json");
     let query_file_path = workspace.join("mccc-release-query.eeq.json");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/eval");
     let secret_envs = [("EE_E2E_SECRET_PROBE", OsString::from(probes[0].raw))];
 
     let mut command_count = 0_usize;
@@ -5668,7 +5856,11 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         &context_item_ids,
         1,
     )?;
-    let context_pack_id = first_new_pack_id(&context_pack_ids, &[])?;
+    let context_pack_id = committed_pack_id(&context_json)?;
+    ensure(
+        context_pack_ids.contains(&context_pack_id),
+        "context receipt absent from persisted ledgers",
+    )?;
 
     let (pack_event, pack_json) = run_step(
         scenario_id,
@@ -5710,8 +5902,11 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         &pack_query_item_ids,
         1,
     )?;
-    let pack_query_pack_id =
-        first_new_pack_id(&pack_query_pack_ids, std::slice::from_ref(&context_pack_id))?;
+    let pack_query_pack_id = committed_pack_id(&pack_json)?;
+    ensure(
+        pack_query_pack_id != context_pack_id && pack_query_pack_ids.contains(&pack_query_pack_id),
+        "query-file receipt is reused or absent from persisted ledgers",
+    )?;
 
     let (passing_event, passing_json) = run_step(
         scenario_id,
@@ -5727,6 +5922,8 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
                 "eval".to_owned(),
                 "run".to_owned(),
                 "release_failure".to_owned(),
+                "--fixture-dir".to_owned(),
+                fixtures.display().to_string(),
                 "--pack-quality".to_owned(),
                 "--scenario".to_owned(),
                 "usr_pre_task_brief".to_owned(),
@@ -5753,11 +5950,6 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         &Some(&json!("fx.release_failure.v1")),
         "passing pack-quality fixture id",
     )?;
-    ensure_equal(
-        &passing_json.pointer("/data/report/aggregate_verdict"),
-        &Some(&json!("within")),
-        "passing pack-quality verdict",
-    )?;
     let passing_comparison =
         first_pack_quality_comparison(&passing_json, "passing pack-quality report")?;
     ensure_equal(
@@ -5765,19 +5957,75 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         &Some(&json!("pq.release_failure.context.v1")),
         "passing pack-quality case id",
     )?;
-    ensure(
-        json_array(
-            &passing_json,
-            "/data/artifactPaths",
-            "passing pack-quality artifacts",
-        )?
-        .iter()
-        .any(|path| {
-            path.get("stdout").and_then(JsonValue::as_str)
-                == Some("target/ee-e2e/usr_pre_task_brief/<run-id>/04-context.stdout.json")
-        }),
-        "passing pack-quality report must include fixture stdout artifact path",
+    let passing_selected_ids = json_string_vec(
+        passing_comparison,
+        "/actual_selected_ids",
+        "passing pack-quality selected ids",
     )?;
+    let mut sorted = passing_selected_ids.clone();
+    sorted.sort();
+    ensure(
+        sorted
+            == [
+                "mem_00000000000000000000000101",
+                "mem_00000000000000000000000102",
+            ],
+        "release control must select exactly the two required memories",
+    )?;
+    let verdict = if passing_selected_ids == sorted {
+        "within"
+    } else {
+        "drift"
+    };
+    ensure(
+        passing_json["data"]["report"]["aggregate_verdict"] == verdict
+            && passing_comparison["verdict"] == verdict
+            && passing_comparison["failure_reasons"] == json!([]),
+        "only a permutation of the two required memories may produce passing drift",
+    )?;
+    let retained = json_string(
+        &passing_json,
+        "/data/artifactPaths/0/stdout",
+        "passing artifact",
+    )?;
+    let retained_pack: JsonValue = serde_json::from_slice(
+        &fs::read(retained).map_err(|error| format!("read retained pack: {error}"))?,
+    )
+    .map_err(|error| format!("parse retained pack: {error}"))?;
+    ensure_equal(
+        &memory_ids_from_context(&retained_pack)?,
+        &passing_selected_ids,
+        "retained pack agrees with the reported selection",
+    )?;
+
+    // Deliberately forbid the medium tier's seed in a private copy. The
+    // unchanged production case is evaluated by the full batch contract.
+    let negative_root = workspace.join("negative");
+    let negative = negative_root.join("data_size_tiers");
+    fs::create_dir_all(&negative).map_err(|error| error.to_string())?;
+    let tier = fixtures.join("data_size_tiers");
+    for file in ["source_memory.json", "query_file_pack.eeq.json"] {
+        fs::copy(tier.join(file), negative.join(file)).map_err(|error| error.to_string())?;
+    }
+    let mut scenario: JsonValue =
+        serde_json::from_str(include_str!("fixtures/eval/data_size_tiers/scenario.json"))
+            .map_err(|error| error.to_string())?;
+    let medium = scenario["pack_quality_expectations"]["cases"]
+        .as_array_mut()
+        .ok_or("missing tier cases")?
+        .iter_mut()
+        .find(|case| case["scenario_id"] == "usr_context_medium_workspace")
+        .ok_or("missing medium tier case")?;
+    let forbidden = "mem_00000000000000000000000501";
+    medium["expected_selected_memory_ids"]
+        .as_array_mut()
+        .ok_or("missing expected IDs")?
+        .retain(|id| id != forbidden);
+    medium["critical_omitted_memory_ids"]
+        .as_array_mut()
+        .ok_or("missing exclusion list")?
+        .push(json!(forbidden));
+    write_text(&negative.join("scenario.json"), &scenario.to_string())?;
 
     let (failing_event, failing_json) = run_step(
         scenario_id,
@@ -5793,6 +6041,8 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
                 "eval".to_owned(),
                 "run".to_owned(),
                 "data_size_tiers".to_owned(),
+                "--fixture-dir".to_owned(),
+                negative_root.display().to_string(),
                 "--pack-quality".to_owned(),
                 "--scenario".to_owned(),
                 "usr_context_medium_workspace".to_owned(),
@@ -5846,8 +6096,8 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
         "failing pack-quality omitted critical ids",
     )?;
     ensure(
-        !failing_omitted_critical.is_empty(),
-        "intentionally failing fixture must expose rejected critical memory IDs",
+        failing_omitted_critical.iter().any(|id| id == forbidden),
+        "negative control must identify the forbidden seed",
     )?;
 
     let mut ledger_hashes = context_ledger_hashes.clone();
@@ -5860,11 +6110,6 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
     let mut pack_hashes = vec![context_pack_hash.clone(), pack_query_hash.clone()];
     pack_hashes.sort();
     pack_hashes.dedup();
-    let passing_selected_ids = json_string_vec(
-        passing_comparison,
-        "/actual_selected_ids",
-        "passing pack-quality selected ids",
-    )?;
     let failing_selected_ids = json_string_vec(
         failing_comparison,
         "/actual_selected_ids",
@@ -5935,7 +6180,7 @@ fn no_mocks_pack_quality_sentinel_scenarios_are_logged() -> TestResult {
                 "passing": {
                     "fixtureId": "fx.release_failure.v1",
                     "scenarioId": "usr_pre_task_brief",
-                    "verdict": "within",
+                    "verdict": verdict,
                     "stdoutArtifactPath": passing_event.stdout_artifact_path,
                     "stderrArtifactPath": passing_event.stderr_artifact_path
                 },

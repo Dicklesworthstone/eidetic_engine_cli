@@ -5,7 +5,7 @@
 //! live transcript, and inbound origin events verify against `team_member_nodes`.
 //! This module still does not advertise `mesh.team.memory.v1`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -18,9 +18,9 @@ use crate::db::{
     CreateMemoryInput, CreateSearchIndexJobInput, DbConnection, InsertMeshImportLedgerEventInput,
     InsertTeamHistoryProjectionInput, InsertTeamMemberInput, InsertTeamMemberNodeInput,
     InsertTeamPendingInviteInput, InsertTeamProjectInput, InsertTeamRemovalAckInput,
-    SearchIndexJobType, StoredMeshOriginEvent, StoredTeamMember, StoredTeamMemberIdentity,
-    StoredTeamProject, UpsertMeshBodyCacheMetadataInput, UpsertMeshPeerInput,
-    UpsertTeamAdmissionPeerInput, UpsertTeamJoinAttemptInput,
+    SearchIndexJobType, StoredMeshImportLedgerEvent, StoredMeshOriginEvent, StoredTeamMember,
+    StoredTeamMemberIdentity, StoredTeamProject, UpsertMeshBodyCacheMetadataInput,
+    UpsertMeshPeerInput, UpsertTeamAdmissionPeerInput, UpsertTeamJoinAttemptInput,
 };
 use crate::mesh::bootstrap_envelope::{
     BOOTSTRAP_DECLINE_SCHEMA_V1, BootstrapCapability, BootstrapDeclineV1, SYNC_ROUND_SCHEMA_V1,
@@ -67,8 +67,9 @@ pub const TEAM_BODIES_CONSENT_DOMAIN: &str = "ee.team.share_bodies.consent.v1";
 pub const TEAM_CREATED_OPERATION: &str = "teamCreated";
 pub const TEAM_JOINED_OPERATION: &str = "teamJoined";
 pub const TEAM_MEMBER_REMOVED_OPERATION: &str = "teamMemberRemoved";
+const TEAM_REMOVAL_APPLIED_OPERATION: &str = "teamRemovalApplied";
 pub const TEAM_LEFT_OPERATION: &str = "teamLeft";
-pub const TEAM_MEMBER_REMOVE_SCHEMA_V1: &str = "ee.team.member_remove.v1";
+pub const TEAM_MEMBER_REMOVE_SCHEMA_V1: &str = "ee.team.members.remove.v1";
 pub const TEAM_LEAVE_SCHEMA_V1: &str = "ee.team.leave.v1";
 pub const TEAM_POSTURE_SCHEMA_V1: &str = "ee.team.posture.v1";
 pub const TEAM_ADD_NODE_SCHEMA_V1: &str = "ee.team.add_node.v1";
@@ -99,6 +100,9 @@ pub const TEAM_IDP_ATTEST_SCHEMA_V1: &str = "ee.team.idp.attest.v1";
 pub const TEAM_IDP_POLICY_SET_OPERATION: &str = "teamIdpPolicySet";
 pub const TEAM_IDP_ATTESTED_OPERATION: &str = "identityAttested";
 pub const TEAM_INVITE_CODE_PREFIX: &str = "eeteam1-";
+/// The text form, including its checksum, must fit one bootstrap-sized line.
+pub const MAX_INVITE_CODE_BYTES: usize =
+    crate::mesh::bootstrap_envelope::BOOTSTRAP_MAX_ENVELOPE_BYTES;
 pub const TEAM_ACTIVITY_CLOCK_SKEW_SECS: i64 = 600;
 
 /// Workspace-local origin MAC used only when no hardened key store is present.
@@ -366,6 +370,20 @@ pub struct TeamMemberNodeRecord {
     pub signing_key_generation: u64,
     pub state: String,
     pub bound_at: String,
+}
+
+impl From<crate::db::StoredTeamMemberNode> for TeamMemberNodeRecord {
+    fn from(row: crate::db::StoredTeamMemberNode) -> Self {
+        Self {
+            node_id: row.node_id,
+            member_id: row.member_id,
+            team_id: row.team_id,
+            verifying_key_hex: row.verifying_key_hex,
+            signing_key_generation: row.signing_key_generation,
+            state: row.state,
+            bound_at: row.bound_at,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -1184,15 +1202,7 @@ pub fn local_team_status(connection: &DbConnection) -> Result<TeamStatusReport, 
         .list_all_team_member_nodes()
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
         .into_iter()
-        .map(|row| TeamMemberNodeRecord {
-            node_id: row.node_id,
-            member_id: row.member_id,
-            team_id: row.team_id,
-            verifying_key_hex: row.verifying_key_hex,
-            signing_key_generation: row.signing_key_generation,
-            state: row.state,
-            bound_at: row.bound_at,
-        })
+        .map(TeamMemberNodeRecord::from)
         .collect();
     let paused = any_local_team_paused(connection)?;
     let steward_would_sync = if teams.is_empty() {
@@ -1318,7 +1328,7 @@ fn team_record_from_origin(
     }))
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TeamInviteCodeV1 {
     pub schema: String,
@@ -1327,15 +1337,29 @@ pub struct TeamInviteCodeV1 {
     pub origin_node_id: String,
     pub hello_port: u16,
     pub endpoint: String,
+    pub expires_at: String,
     pub genesis_event_hash: String,
     pub secret: String,
     pub inviter_verifying_key: String,
-    /// Inviter workspace. Empty on pre-campaign invites.
-    #[serde(default)]
+    /// Workspace of the active local member issuing this invite.
     pub origin_workspace_id: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+impl std::fmt::Debug for TeamInviteCodeV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamInviteCodeV1")
+            .field("invite_id", &self.invite_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TeamInviteCodeV1 {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamInviteReport {
     pub schema: &'static str,
@@ -1346,10 +1370,27 @@ pub struct TeamInviteReport {
     pub endpoint: String,
     pub expires_at: String,
     pub invite_code: String,
+    pub unbound_warning: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_label: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub granted: Option<TeamJoinGrantedV1>,
     pub first_sync_served: bool,
     pub mesh_primitives: Vec<&'static str>,
+}
+
+impl std::fmt::Debug for TeamInviteReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamInviteReport")
+            .field("invite_id", &self.invite_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TeamInviteReport {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.invite_code);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1384,7 +1425,7 @@ pub struct TeamJoinChallengeV1 {
     pub signature: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TeamJoinProveV1 {
     pub schema: String,
@@ -1394,6 +1435,20 @@ pub struct TeamJoinProveV1 {
     pub joiner_display_name: String,
     pub joiner_nonce: String,
     pub inviter_nonce: String,
+}
+
+impl std::fmt::Debug for TeamJoinProveV1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TeamJoinProveV1")
+            .field("invite_id", &self.invite_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for TeamJoinProveV1 {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.secret);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1411,19 +1466,50 @@ pub struct TeamJoinGrantedV1 {
     pub origin_workspace_id: String,
 }
 
+/// Only these categories may cross the join CLI boundary. Transport and
+/// storage diagnostics can contain locators, invite material or payloads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamJoinSyncFailure {
+    Exchange,
+    Metadata,
+    Storage,
+    MoreEvents,
+}
+
+impl From<OriginStreamError> for TeamJoinSyncFailure {
+    fn from(error: OriginStreamError) -> Self {
+        match error {
+            OriginStreamError::Db(_) => Self::Storage,
+            _ => Self::Metadata,
+        }
+    }
+}
+
+impl From<crate::db::DbError> for TeamJoinSyncFailure {
+    fn from(_: crate::db::DbError) -> Self {
+        Self::Storage
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamJoinFirstSync {
+    pub phase: &'static str,
     pub complete: bool,
     pub imported_events: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<TeamJoinSyncFailure>,
 }
 
 impl TeamJoinFirstSync {
     #[must_use]
     pub const fn incomplete() -> Self {
         Self {
+            phase: "granted",
             complete: false,
             imported_events: 0,
+            failure: None,
         }
     }
 }
@@ -1469,31 +1555,30 @@ pub fn mint_team_invite_with_store(
         .ok_or_else(|| {
             OriginStreamError::Encode("no local team genesis to invite into".to_owned())
         })?;
-    if produced_at < invite_auth_floor(connection, &team.team_id)?.as_str() {
+    if invite_time(expires_at)? <= invite_time(produced_at)? {
         return Err(OriginStreamError::Encode(
-            "invite mint is below the authorization clock floor".to_owned(),
+            "invite expiry must follow its creation".to_owned(),
         ));
     }
+    check_invite_floor(connection, &team.team_id, produced_at)?;
     let invite_id = random_hex_32()?;
-    let secret = random_hex_32()?;
+    let mut secret_bytes = zeroize::Zeroizing::new([0_u8; 32]);
+    getrandom::fill(&mut *secret_bytes)
+        .map_err(|error| OriginStreamError::Encode(format!("csprng unavailable: {error}")))?;
+    let secret = hex_encode(&*secret_bytes);
     let secret_hash = format!("blake3:{}", blake3::hash(secret.as_bytes()).to_hex());
-    connection
-        .insert_team_pending_invite(&InsertTeamPendingInviteInput {
-            invite_id: invite_id.clone(),
-            team_id: team.team_id.clone(),
-            origin_node_id: team.origin_node_id.clone(),
-            hello_port: team.hello_port,
-            endpoint: endpoint.to_owned(),
-            genesis_event_hash: team.genesis_event_hash.clone(),
-            secret_hash,
-            status: "pending".to_owned(),
-            created_at: produced_at.to_owned(),
-            expires_at: expires_at.to_owned(),
-        })
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    connection
-        .raise_team_invite_auth_floor(&team.team_id, produced_at, produced_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let pending = InsertTeamPendingInviteInput {
+        invite_id: invite_id.clone(),
+        team_id: team.team_id.clone(),
+        origin_node_id: team.origin_node_id.clone(),
+        hello_port: team.hello_port,
+        endpoint: endpoint.to_owned(),
+        genesis_event_hash: team.genesis_event_hash.clone(),
+        secret_hash,
+        status: "pending".to_owned(),
+        created_at: produced_at.to_owned(),
+        expires_at: expires_at.to_owned(),
+    };
     let inviter_verifying_key = match workspace_path {
         Some(path) => {
             let signer =
@@ -1502,7 +1587,7 @@ pub fn mint_team_invite_with_store(
         }
         None => String::new(),
     };
-    let origin_workspace_id = self_workspace_id(connection)?.unwrap_or_default();
+    let origin_workspace_id = invite_workspace_id(connection, &team.team_id)?;
     let code = encode_invite_code(&TeamInviteCodeV1 {
         schema: TEAM_INVITE_SCHEMA_V1.to_owned(),
         invite_id: invite_id.clone(),
@@ -1510,10 +1595,19 @@ pub fn mint_team_invite_with_store(
         origin_node_id: team.origin_node_id,
         hello_port: team.hello_port,
         endpoint: endpoint.to_owned(),
+        expires_at: expires_at.to_owned(),
         genesis_event_hash: team.genesis_event_hash,
         secret,
         inviter_verifying_key,
         origin_workspace_id,
+    })?;
+    // Build the key and bounded code first. A failed mint must not leave
+    // either a pending row without a usable code or a stale clock floor.
+    connection.with_transaction_error(|| {
+        check_invite_floor(connection, &team.team_id, produced_at)?;
+        connection.insert_team_pending_invite(&pending)?;
+        connection.raise_team_invite_auth_floor(&team.team_id, produced_at, produced_at)?;
+        Ok::<_, OriginStreamError>(())
     })?;
     Ok(TeamInviteReport {
         schema: TEAM_INVITE_SCHEMA_V1,
@@ -1524,26 +1618,72 @@ pub fn mint_team_invite_with_store(
         endpoint: endpoint.to_owned(),
         expires_at: expires_at.to_owned(),
         invite_code: code,
+        unbound_warning: UNBOUND_INVITE_WARNING,
+        display_label: None,
         granted: None,
         first_sync_served: false,
         mesh_primitives: vec!["team_pending_invites.insert", "eeteam1"],
     })
 }
 
+const UNBOUND_INVITE_WARNING: &str = "Any admitted holder can redeem this invite once. A display label does not restrict access. Share privately, use a short TTL and revoke unused invites.";
+
+pub(crate) fn valid_invite_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn invite_workspace_id(
+    connection: &DbConnection,
+    team_id: &str,
+) -> Result<String, OriginStreamError> {
+    connection
+        .list_team_members(team_id)?
+        .into_iter()
+        .find(|member| member.is_self && member.state == "active")
+        .map(|member| member.workspace_id)
+        .ok_or_else(|| OriginStreamError::Encode("no active inviter workspace".to_owned()))
+}
+
+fn with_pending_invite<T>(
+    connection: &DbConnection,
+    invite_id: &str,
+    now: &str,
+    apply: impl FnOnce(crate::db::StoredTeamPendingInvite) -> Result<T, OriginStreamError>,
+) -> Result<T, OriginStreamError> {
+    if !valid_invite_id(invite_id) {
+        return Err(OriginStreamError::Encode("invalid invite ID".to_owned()));
+    }
+    let result = connection.with_transaction_error(|| {
+        let invite = connection
+            .get_team_pending_invite(invite_id)?
+            .ok_or_else(|| OriginStreamError::Encode("unknown invite".to_owned()))?;
+        check_invite_floor(connection, &invite.team_id, now)?;
+        if invite.status != "pending" {
+            return Err(OriginStreamError::Encode(
+                "invite is not pending".to_owned(),
+            ));
+        }
+        connection.raise_team_invite_auth_floor(&invite.team_id, now, now)?;
+        // Commit the observation even on expiry. Rolling the clock back
+        // after a restart must never make the same code usable again.
+        if invite_time(now)? >= invite_time(&invite.expires_at)? {
+            return Ok(None);
+        }
+        apply(invite).map(Some)
+    })?;
+    result.ok_or_else(|| OriginStreamError::Encode("invite expired".to_owned()))
+}
+
 /// Reload a pending invite locator without re-emitting the secret.
 pub fn resume_pending_invite(
     connection: &DbConnection,
     invite_id: &str,
+    now: &str,
 ) -> Result<TeamInviteReport, OriginStreamError> {
-    let invite = connection
-        .get_team_pending_invite(invite_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .ok_or_else(|| OriginStreamError::Encode("unknown invite".to_owned()))?;
-    if invite.status != "pending" {
-        return Err(OriginStreamError::Encode(
-            "invite is not pending".to_owned(),
-        ));
-    }
+    let invite = with_pending_invite(connection, invite_id, now, Ok)?;
     Ok(TeamInviteReport {
         schema: TEAM_INVITE_SCHEMA_V1,
         command: "team invite",
@@ -1553,6 +1693,8 @@ pub fn resume_pending_invite(
         endpoint: invite.endpoint,
         expires_at: invite.expires_at,
         invite_code: String::new(),
+        unbound_warning: UNBOUND_INVITE_WARNING,
+        display_label: None,
         granted: None,
         first_sync_served: false,
         mesh_primitives: vec!["team_pending_invites", "team_join_attempts"],
@@ -1566,7 +1708,7 @@ pub fn serve_one_bootstrap_join(
     listener: &std::net::TcpListener,
     timeout: std::time::Duration,
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
-    serve_one_bootstrap_join_with_store(connection, workspace_id, listener, timeout, None)
+    serve_one_bootstrap_join_with_store(connection, workspace_id, listener, timeout, None, None)
 }
 
 /// Accept one join, signing the challenge from the workspace key store.
@@ -1576,26 +1718,66 @@ pub fn serve_one_bootstrap_join_with_store(
     listener: &std::net::TcpListener,
     timeout: std::time::Duration,
     workspace_path: Option<&std::path::Path>,
+    expected_invite_id: Option<&str>,
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
-    listener
-        .set_nonblocking(false)
-        .map_err(|error| OriginStreamError::Encode(format!("join listen: {error}")))?;
-    let (mut stream, joiner_addr) = listener
-        .accept()
-        .map_err(|error| OriginStreamError::Encode(format!("join accept: {error}")))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .and_then(|()| stream.set_write_timeout(Some(timeout)))
-        .map_err(|error| OriginStreamError::Encode(format!("join timeout: {error}")))?;
-    let hello = match serde_json::from_value::<TeamJoinHelloV1>(read_join_payload(&mut stream)?) {
-        Ok(hello) if hello.schema == TEAM_JOIN_HELLO_SCHEMA_V1 => hello,
-        _ => {
-            write_join_decline(&mut stream, "bootstrap_malformed")?;
+    let started = std::time::Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
             return Err(OriginStreamError::Encode(
-                "bootstrap join hello is malformed".to_owned(),
+                "invite deadline elapsed".to_owned(),
             ));
         }
+        let (stream, addr) = accept_one_with_timeout(listener, remaining)?;
+        let result = answer_invite_join(
+            connection,
+            workspace_id,
+            stream,
+            addr,
+            timeout.saturating_sub(started.elapsed()),
+            workspace_path,
+            expected_invite_id,
+        );
+        // A health probe, disconnect or unrelated join must not consume
+        // the listener. Never retry a storage or post-grant error.
+        if expected_invite_id.is_none()
+            || !matches!(result, Err(OriginStreamError::PayloadInvalid(_)))
+        {
+            return result;
+        }
+    }
+}
+
+fn answer_invite_join(
+    connection: &DbConnection,
+    workspace_id: &str,
+    mut stream: std::net::TcpStream,
+    joiner_addr: std::net::SocketAddr,
+    timeout: std::time::Duration,
+    workspace_path: Option<&std::path::Path>,
+    expected_invite_id: Option<&str>,
+) -> Result<TeamJoinGrantedV1, OriginStreamError> {
+    let started = std::time::Instant::now();
+    let rejected = || OriginStreamError::PayloadInvalid("invalid bootstrap join".to_owned());
+    let io_timeout = timeout
+        .saturating_sub(started.elapsed())
+        .min(std::time::Duration::from_secs(10));
+    stream
+        .set_read_timeout(Some(io_timeout))
+        .and_then(|()| stream.set_write_timeout(Some(io_timeout)))
+        .map_err(|error| OriginStreamError::Encode(format!("join timeout: {error}")))?;
+    let payload = read_join_payload(&mut stream).map_err(|_| rejected())?;
+    let hello = match serde_json::from_value::<TeamJoinHelloV1>(payload) {
+        Ok(hello) if hello.schema == TEAM_JOIN_HELLO_SCHEMA_V1 => hello,
+        _ => {
+            let _ = write_join_decline(&mut stream, "bootstrap_malformed");
+            return Err(rejected());
+        }
     };
+    if expected_invite_id.is_some_and(|id| id != hello.invite_id) {
+        let _ = write_join_decline(&mut stream, "bootstrap_malformed");
+        return Err(rejected());
+    }
     let Some(path) = workspace_path else {
         write_join_decline(&mut stream, "bootstrap_malformed")?;
         return Err(OriginStreamError::Encode(
@@ -1619,80 +1801,113 @@ pub fn serve_one_bootstrap_join_with_store(
         &mut stream,
         serde_json::to_value(&challenge)
             .map_err(|error| OriginStreamError::Encode(error.to_string()))?,
-    )?;
-    let prove = match serde_json::from_value::<TeamJoinProveV1>(read_join_payload(&mut stream)?) {
+    )
+    .map_err(|_| rejected())?;
+    let remaining = timeout.saturating_sub(started.elapsed()).min(io_timeout);
+    stream
+        .set_read_timeout(Some(remaining))
+        .map_err(|error| OriginStreamError::Encode(format!("join timeout: {error}")))?;
+    let payload = read_join_payload(&mut stream).map_err(|_| rejected())?;
+    let prove = match serde_json::from_value::<TeamJoinProveV1>(payload) {
         Ok(prove) if prove.schema == TEAM_JOIN_PROVE_SCHEMA_V1 => prove,
         _ => {
-            write_join_decline(&mut stream, "bootstrap_malformed")?;
-            return Err(OriginStreamError::Encode(
-                "bootstrap join prove is malformed".to_owned(),
-            ));
+            let _ = write_join_decline(&mut stream, "bootstrap_malformed");
+            return Err(rejected());
         }
     };
-    if prove.invite_id != hello.invite_id
-        || prove.joiner_nonce != hello.joiner_nonce
-        || prove.inviter_nonce != challenge.inviter_nonce
-    {
-        write_join_decline(&mut stream, "bootstrap_malformed")?;
+    if started.elapsed() >= timeout {
         return Err(OriginStreamError::Encode(
-            "join prove does not match the signed challenge".to_owned(),
+            "invite deadline elapsed".to_owned(),
         ));
     }
-    let redeemed_at = chrono::Utc::now().to_rfc3339();
-    let mut granted =
-        match redeem_team_invite(connection, &prove.invite_id, &prove.secret, &redeemed_at) {
-            Ok(granted) => granted,
-            Err(error) => {
-                write_join_decline(&mut stream, "bootstrap_malformed")?;
-                return Err(error);
-            }
-        };
-    let pair = derive_team_pair_key(
-        &prove.secret,
-        &granted.team_id,
-        &prove.invite_id,
-        &prove.joiner_node_id,
-        &granted.origin_node_id,
-        &prove.joiner_nonce,
-        &prove.inviter_nonce,
-    );
-    granted.pair_confirmation = pair_confirmation(&pair);
-    record_inviter_side_join_member(
+    let granted = match accept_team_join(
         connection,
         workspace_id,
-        &granted,
-        &prove.joiner_node_id,
-        &prove.joiner_display_name,
-        &redeemed_at,
-        Some(hello.joiner_verifying_key.as_str()).filter(|key| key.len() == 64),
-    )?;
-    persist_pair_key(
         path,
-        &granted.team_id,
-        &prove.joiner_node_id,
-        &pair,
-        &redeemed_at,
-    )?;
+        joiner_addr,
+        &hello,
+        &challenge,
+        &prove,
+    ) {
+        Ok(granted) => granted,
+        Err(error) => {
+            let _ = write_join_decline(&mut stream, "bootstrap_malformed");
+            return Err(error);
+        }
+    };
     write_join_payload(
         &mut stream,
         serde_json::to_value(&granted)
             .map_err(|error| OriginStreamError::Encode(error.to_string()))?,
     )?;
-    // Grant is already on the wire. Enroll must still succeed so the
-    // inviter can hello-responder / EventFetch back; do not swallow FK
-    // or path-id failures.
-    enroll_joiner_from_accept(
-        connection,
-        workspace_id,
-        &granted.team_id,
-        &prove.joiner_node_id,
-        &prove.joiner_display_name,
-        joiner_addr,
-        &hello.joiner_workspace_id,
-        hello.joiner_hello_port,
-        &redeemed_at,
-    )?;
     Ok(granted)
+}
+
+/// The broker and foreground listener must commit the same enrollment
+/// before acknowledging redemption. A failed key write rolls back the DB.
+pub(crate) fn accept_team_join(
+    connection: &DbConnection,
+    workspace_id: &str,
+    workspace: &std::path::Path,
+    joiner_addr: std::net::SocketAddr,
+    hello: &TeamJoinHelloV1,
+    challenge: &TeamJoinChallengeV1,
+    prove: &TeamJoinProveV1,
+) -> Result<TeamJoinGrantedV1, OriginStreamError> {
+    if prove.invite_id != hello.invite_id
+        || prove.joiner_node_id != hello.joiner_node_id
+        || prove.joiner_display_name != hello.joiner_display_name
+        || prove.joiner_nonce != hello.joiner_nonce
+        || prove.inviter_nonce != challenge.inviter_nonce
+    {
+        return Err(OriginStreamError::PayloadInvalid(
+            "join proof does not match the signed challenge".to_owned(),
+        ));
+    }
+    let now = chrono::Utc::now().to_rfc3339();
+    with_pending_invite(connection, &prove.invite_id, &now, |invite| {
+        let mut grant = redeem_in_transaction(connection, invite, &prove.secret, &now)?;
+        let pair = derive_team_pair_key(
+            &prove.secret,
+            &grant.team_id,
+            &prove.invite_id,
+            &prove.joiner_node_id,
+            &grant.origin_node_id,
+            &prove.joiner_nonce,
+            &prove.inviter_nonce,
+        );
+        grant.pair_confirmation = pair_confirmation(&pair);
+        persist_team_member(
+            connection,
+            workspace_id,
+            &grant.team_id,
+            &hello.joiner_node_id,
+            &hello.joiner_display_name,
+            false,
+            "invite_ceremony",
+            &now,
+            Some(&hello.joiner_verifying_key),
+        )?;
+        enroll_pair_in_transaction(
+            connection,
+            workspace_id,
+            &grant.team_id,
+            &hello.joiner_node_id,
+            &hello.joiner_display_name,
+            &joiner_addr.ip().to_string(),
+            advertised_join_port(hello.joiner_hello_port),
+            &now,
+            &hello.joiner_workspace_id,
+        )?;
+        persist_pair_key(
+            workspace,
+            &grant.team_id,
+            &hello.joiner_node_id,
+            &pair,
+            &now,
+        )?;
+        Ok(grant)
+    })
 }
 
 /// Accept one unsigned hello+sync so the joiner's first metadata round
@@ -1759,15 +1974,17 @@ pub fn serve_one_invite_first_sync(
         request.max_events,
     )?;
     let served = u32::try_from(events.len()).unwrap_or(u32::MAX);
-    let last_seq = events.last().map_or(0, |event| event.seq);
-    let tip_hash = events.last().map(|event| event.event_hash.clone());
+    // A bounded page can be empty or stop short of the actual stream tip.
+    let (last_seq, tip_hash) = connection
+        .mesh_origin_tip(&team.team_id, &team.origin_node_id)?
+        .ok_or_else(|| OriginStreamError::ChainMismatch("missing team genesis".to_owned()))?;
     let response = SyncRoundResponse {
         schema: SYNC_ROUND_SCHEMA_V1.to_owned(),
         tips: vec![SyncRoundTip {
             origin_node_id: team.origin_node_id,
             origin_workspace_id: workspace_id.to_owned(),
             last_seq,
-            tip_event_hash: tip_hash,
+            tip_event_hash: Some(tip_hash),
         }],
         events,
     };
@@ -1785,7 +2002,7 @@ fn accept_one_with_timeout(
     let started = std::time::Instant::now();
     listener
         .set_nonblocking(true)
-        .map_err(|error| OriginStreamError::Encode(format!("first-sync listen: {error}")))?;
+        .map_err(|error| OriginStreamError::Encode(format!("listener setup: {error}")))?;
     loop {
         match listener.accept() {
             Ok((stream, addr)) => {
@@ -1800,7 +2017,7 @@ fn accept_one_with_timeout(
                 if started.elapsed() >= timeout {
                     let _ = listener.set_nonblocking(false);
                     return Err(OriginStreamError::Encode(
-                        "first-sync accept timeout".to_owned(),
+                        "listener accept timeout".to_owned(),
                     ));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1808,7 +2025,7 @@ fn accept_one_with_timeout(
             Err(error) => {
                 let _ = listener.set_nonblocking(false);
                 return Err(OriginStreamError::Encode(format!(
-                    "first-sync accept: {error}"
+                    "listener accept: {error}"
                 )));
             }
         }
@@ -1848,8 +2065,9 @@ fn load_invite_first_sync_events(
 fn read_join_payload(
     stream: &mut std::net::TcpStream,
 ) -> Result<serde_json::Value, OriginStreamError> {
-    let bytes =
-        read_std_framed(stream).map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+    let bytes = zeroize::Zeroizing::new(
+        read_std_framed(stream).map_err(|error| OriginStreamError::Encode(error.to_string()))?,
+    );
     if let Ok(decline) = serde_json::from_slice::<BootstrapDeclineV1>(&bytes)
         && decline.schema == BOOTSTRAP_DECLINE_SCHEMA_V1
     {
@@ -1872,8 +2090,10 @@ fn write_join_payload(
     stream: &mut std::net::TcpStream,
     payload: serde_json::Value,
 ) -> Result<(), OriginStreamError> {
-    let reply = encode_envelope(BootstrapCapability::Join, payload)
-        .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+    let reply = zeroize::Zeroizing::new(
+        encode_envelope(BootstrapCapability::Join, payload)
+            .map_err(|error| OriginStreamError::Encode(error.to_string()))?,
+    );
     write_std_framed(stream, &reply).map_err(|error| OriginStreamError::Encode(error.to_string()))
 }
 
@@ -1915,23 +2135,27 @@ pub fn derive_team_pair_key(
         transcript.extend_from_slice(&length_prefixed(part.as_bytes()));
     }
     let transcript_hash = blake3::derive_key(TEAM_PAIR_TRANSCRIPT_DOMAIN, &transcript);
-    let mut material = length_prefixed(secret.as_bytes());
+    let mut material = zeroize::Zeroizing::new(Vec::with_capacity(secret.len() + 40));
+    material.extend_from_slice(&(secret.len() as u32).to_le_bytes());
+    material.extend_from_slice(secret.as_bytes());
     material.extend_from_slice(&length_prefixed(&transcript_hash));
     blake3::derive_key(TEAM_PAIR_KDF_DOMAIN, &material)
 }
 
+fn pair_confirmation_hash(pair_key: &[u8; 32]) -> blake3::Hash {
+    blake3::Hash::from_bytes(blake3::derive_key("ee.team.pair.confirm.v1", pair_key))
+}
+
 pub fn pair_confirmation(pair_key: &[u8; 32]) -> String {
-    format!(
-        "blake3:{}",
-        blake3::derive_key("ee.team.pair.confirm.v1", pair_key)
-            .iter()
-            .fold(String::new(), |mut out, byte| {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0f) as usize] as char);
-                out
-            })
-    )
+    format!("blake3:{}", pair_confirmation_hash(pair_key))
+}
+
+fn matches_team_hash(encoded: &str, expected: blake3::Hash) -> bool {
+    // Compare the fixed-width values using BLAKE3's constant-time equality.
+    encoded
+        .strip_prefix("blake3:")
+        .and_then(|hex| blake3::Hash::from_hex(hex).ok())
+        .is_some_and(|actual| actual == expected)
 }
 
 pub(crate) fn persist_pair_key(
@@ -2013,13 +2237,7 @@ pub fn verify_join_challenge(
             "join challenge does not bind the invite".to_owned(),
         ));
     }
-    let key_bytes = hex_decode(expected_verifying_key)
-        .ok_or_else(|| OriginStreamError::Encode("invite verifying key is not hex".to_owned()))?;
-    let key_array: [u8; 32] = key_bytes.as_slice().try_into().map_err(|_| {
-        OriginStreamError::Encode("invite verifying key must be 32 bytes".to_owned())
-    })?;
-    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(&key_array)
-        .map_err(|error| OriginStreamError::Encode(format!("verifying key: {error}")))?;
+    let verifying_key = invite_verifying_key(expected_verifying_key)?;
     if !crate::mesh::origin_stream::verify_ed25519_origin_signature(
         &verifying_key,
         TEAM_JOIN_CHALLENGE_DOMAIN,
@@ -2046,19 +2264,59 @@ fn write_join_decline(
     write_std_framed(stream, &bytes).map_err(|error| OriginStreamError::Encode(error.to_string()))
 }
 
+fn invite_verifying_key(key: &str) -> Result<ed25519_dalek::VerifyingKey, OriginStreamError> {
+    hex_decode(key)
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+        .and_then(|bytes| ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok())
+        .filter(|key| !key.is_weak())
+        .ok_or_else(|| OriginStreamError::Encode("invalid invite verifying key".to_owned()))
+}
+
 /// Parse an `eeteam1-` invite code.
 pub fn parse_team_invite_code(code: &str) -> Result<TeamInviteCodeV1, OriginStreamError> {
+    use sha2::Digest;
+    if code.len() > MAX_INVITE_CODE_BYTES {
+        return Err(OriginStreamError::Encode(
+            "invite exceeds input limit".to_owned(),
+        ));
+    }
     let rest = code
         .strip_prefix(TEAM_INVITE_CODE_PREFIX)
         .ok_or_else(|| OriginStreamError::Encode("invite must start with eeteam1-".to_owned()))?;
-    let bytes = hex_decode(rest)
-        .ok_or_else(|| OriginStreamError::Encode("invite payload is not hex".to_owned()))?;
-    let parsed = serde_json::from_slice::<TeamInviteCodeV1>(&bytes)
-        .map_err(|error| OriginStreamError::Encode(format!("invite decode: {error}")))?;
-    if parsed.schema != TEAM_INVITE_SCHEMA_V1 {
+    let (payload, checksum) = rest
+        .rsplit_once('.')
+        .ok_or_else(|| OriginStreamError::Encode("invite lacks checksum".to_owned()))?;
+    let bytes = zeroize::Zeroizing::new(
+        hex_decode(payload)
+            .ok_or_else(|| OriginStreamError::Encode("invite payload is not hex".to_owned()))?,
+    );
+    if checksum != hex_encode(&sha2::Sha256::digest(&*bytes)) {
         return Err(OriginStreamError::Encode(
-            "invite schema is not ee.team.invite.v1".to_owned(),
+            "invite checksum mismatch".to_owned(),
         ));
+    }
+    let parsed = serde_json::from_slice::<TeamInviteCodeV1>(&bytes)
+        .map_err(|_| OriginStreamError::Encode("malformed invite".to_owned()))?;
+    let hex32 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if parsed.schema != TEAM_INVITE_SCHEMA_V1
+        || !valid_invite_id(&parsed.invite_id)
+        || !hex32(&parsed.secret)
+        || !parsed.team_id.starts_with("team_")
+        || !parsed.origin_node_id.starts_with("node_")
+        || !parsed.origin_workspace_id.starts_with("wsp_")
+        || parsed.origin_workspace_id.len() != 30
+        || !parsed
+            .genesis_event_hash
+            .strip_prefix("blake3:")
+            .is_some_and(hex32)
+    {
+        return Err(OriginStreamError::Encode(
+            "invalid invite fields".to_owned(),
+        ));
+    }
+    invite_time(&parsed.expires_at)?;
+    if !parsed.inviter_verifying_key.is_empty() {
+        invite_verifying_key(&parsed.inviter_verifying_key)?;
     }
     Ok(parsed)
 }
@@ -2073,20 +2331,14 @@ pub fn revoke_team_invite(
         .get_team_pending_invite(invite_id)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
         .ok_or_else(|| OriginStreamError::Encode("unknown invite".to_owned()))?;
-    if revoked_at < invite_auth_floor(connection, &invite.team_id)?.as_str() {
-        return Err(OriginStreamError::Encode(
-            "invite revoke is below the authorization clock floor".to_owned(),
-        ));
-    }
-    let changed = connection
-        .revoke_team_pending_invite(invite_id, revoked_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    if changed {
-        connection
-            .raise_team_invite_auth_floor(&invite.team_id, revoked_at, revoked_at)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    }
-    Ok(changed)
+    connection.with_transaction_error(|| {
+        check_invite_floor(connection, &invite.team_id, revoked_at)?;
+        let changed = connection.revoke_team_pending_invite(invite_id, revoked_at)?;
+        if changed {
+            connection.raise_team_invite_auth_floor(&invite.team_id, revoked_at, revoked_at)?;
+        }
+        Ok::<_, OriginStreamError>(changed)
+    })
 }
 
 /// Revoke every pending invite created before the authorization floor.
@@ -2109,7 +2361,8 @@ pub fn revoke_team_invites_before_floor(
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut revoked = 0_usize;
     for invite in invites {
-        if invite.status != "pending" || invite.created_at.as_str() >= floor_at.as_str() {
+        if invite.status != "pending" || invite_time(&invite.created_at)? >= invite_time(&floor_at)?
+        {
             continue;
         }
         if revoke_team_invite(connection, &invite.invite_id, produced_at)? {
@@ -2126,40 +2379,28 @@ pub fn redeem_team_invite(
     secret: &str,
     redeemed_at: &str,
 ) -> Result<TeamJoinGrantedV1, OriginStreamError> {
-    let invite = connection
-        .get_team_pending_invite(invite_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .ok_or_else(|| OriginStreamError::Encode("unknown invite".to_owned()))?;
-    if invite.status != "pending" {
-        return Err(OriginStreamError::Encode(
-            "invite is not pending".to_owned(),
-        ));
-    }
-    if redeemed_at >= invite.expires_at.as_str() {
-        return Err(OriginStreamError::Encode("invite expired".to_owned()));
-    }
-    let expected = format!("blake3:{}", blake3::hash(secret.as_bytes()).to_hex());
-    if expected != invite.secret_hash {
-        return Err(OriginStreamError::Encode(
+    with_pending_invite(connection, invite_id, redeemed_at, |invite| {
+        redeem_in_transaction(connection, invite, secret, redeemed_at)
+    })
+}
+
+fn redeem_in_transaction(
+    connection: &DbConnection,
+    invite: crate::db::StoredTeamPendingInvite,
+    secret: &str,
+    redeemed_at: &str,
+) -> Result<TeamJoinGrantedV1, OriginStreamError> {
+    if !matches_team_hash(&invite.secret_hash, blake3::hash(secret.as_bytes())) {
+        return Err(OriginStreamError::PayloadInvalid(
             "invite secret mismatch".to_owned(),
         ));
     }
-    if redeemed_at < invite_auth_floor(connection, &invite.team_id)?.as_str() {
-        return Err(OriginStreamError::Encode(
-            "invite redeem is below the authorization clock floor".to_owned(),
-        ));
-    }
-    let changed = connection
-        .redeem_team_pending_invite(invite_id, redeemed_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    if !changed {
+    if !connection.redeem_team_pending_invite(&invite.invite_id, redeemed_at)? {
         return Err(OriginStreamError::Encode(
             "invite already redeemed".to_owned(),
         ));
     }
-    connection
-        .raise_team_invite_auth_floor(&invite.team_id, redeemed_at, redeemed_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let origin_workspace_id = invite_workspace_id(connection, &invite.team_id)?;
     let display_name = load_local_teams(connection)?
         .into_iter()
         .find(|team| team.team_id == invite.team_id)
@@ -2173,7 +2414,7 @@ pub fn redeem_team_invite(
         hello_port: invite.hello_port,
         genesis_event_hash: invite.genesis_event_hash,
         pair_confirmation: String::new(),
-        origin_workspace_id: self_workspace_id(connection)?.unwrap_or_default(),
+        origin_workspace_id,
     })
 }
 
@@ -2192,6 +2433,56 @@ fn history_consent_hash(team_id: &str, items: &[TeamHistoryShareItem]) -> String
     format!("blake3:{}", blake3::hash(&material).to_hex())
 }
 
+// Team sync projects stubs before it writes the import ledger. The receiver
+// trust class covers that interval and remains on the hydrated row. Other
+// mesh importers can bind a local ID without using the team trust class.
+fn is_local_share_source(
+    connection: &DbConnection,
+    memory: &crate::db::StoredMemory,
+) -> Result<bool, OriginStreamError> {
+    Ok(memory.trust_class != "peer_human_attested"
+        && !connection.has_mesh_import_binding(&memory.workspace_id, &memory.id)?)
+}
+
+fn local_share_sources(
+    connection: &DbConnection,
+    workspace_id: &str,
+    limit: usize,
+) -> Result<Vec<crate::db::StoredMemory>, OriginStreamError> {
+    let cap = limit.clamp(1, 256);
+    let mut sources = Vec::new();
+    for memory in connection.list_memories(workspace_id, None, false)? {
+        if is_local_share_source(connection, &memory)? {
+            sources.push(memory);
+            if sources.len() == cap {
+                break;
+            }
+        }
+    }
+    Ok(sources)
+}
+
+fn share_source_is_current(
+    connection: &DbConnection,
+    team: &TeamRecord,
+    memory: &crate::db::StoredMemory,
+) -> Result<bool, OriginStreamError> {
+    Ok(memory.tombstoned_at.is_none()
+        && connection.get_memory(&memory.id)?.as_ref() == Some(memory)
+        && connection.get_memory_superseded_at(&memory.id)?.is_none()
+        && is_local_share_source(connection, memory)?
+        && !team_is_paused(connection, &team.team_id)?
+        && connection
+            .list_team_members(&team.team_id)?
+            .iter()
+            .any(|member| {
+                member.is_self
+                    && member.workspace_id == memory.workspace_id
+                    && member.origin_node_id == team.origin_node_id
+                    && member.state == "active"
+            }))
+}
+
 /// Preview or project origin-owned local memories as metadata-only history.
 pub fn share_team_history(
     connection: &DbConnection,
@@ -2205,22 +2496,19 @@ pub fn share_team_history(
         .into_iter()
         .next()
         .ok_or_else(|| OriginStreamError::Encode("no local team genesis".to_owned()))?;
-    let cap = limit.clamp(1, 256);
-    let memories = connection
-        .list_memories(workspace_id, None, false)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let memories = local_share_sources(connection, workspace_id, limit)?;
     let mut items = Vec::new();
-    for memory in memories.into_iter().take(cap) {
+    for memory in &memories {
         let revision_id = history_revision_id(&memory.id, &memory.updated_at);
         let already = connection
             .team_history_projection_exists(&team.team_id, &memory.id, &revision_id)
             .map_err(|error| OriginStreamError::Db(error.to_string()))?;
         items.push(TeamHistoryShareItem {
-            memory_id: memory.id,
+            memory_id: memory.id.clone(),
             revision_id,
-            level: memory.level,
-            kind: memory.kind,
-            created_at: memory.created_at,
+            level: memory.level.clone(),
+            kind: memory.kind.clone(),
+            created_at: memory.created_at.clone(),
             already_projected: already,
         });
     }
@@ -2258,26 +2546,11 @@ pub fn share_team_history(
     let mut projected = 0_usize;
     let mut skipped = 0_usize;
     let mut projected_items = Vec::new();
-    for item in items {
+    for (memory, item) in memories.into_iter().zip(items) {
         if item.already_projected {
             skipped = skipped.saturating_add(1);
             projected_items.push(item);
             continue;
-        }
-        let Some(memory) = connection
-            .list_memories(workspace_id, None, false)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?
-            .into_iter()
-            .find(|row| row.id == item.memory_id)
-        else {
-            skipped = skipped.saturating_add(1);
-            projected_items.push(item);
-            continue;
-        };
-        if history_revision_id(&memory.id, &memory.updated_at) != item.revision_id {
-            return Err(OriginStreamError::Encode(
-                "history preview is stale; rerun without --confirm".to_owned(),
-            ));
         }
         let mut nonce = [0_u8; 32];
         getrandom::fill(&mut nonce)
@@ -2298,27 +2571,44 @@ pub fn share_team_history(
             redaction_provenance: None,
             body_commitment: body_commitment(&nonce, memory.content.as_bytes()),
         });
-        let appended = append_origin_event(
-            connection,
-            signer,
-            &OriginAppendRequest {
-                team_id: &team.team_id,
-                origin_node_id: &team.origin_node_id,
-                payload,
-                required_features: Vec::new(),
-                produced_at,
-                body_nonce: Some(nonce),
-            },
-        )?;
-        let wrote = connection
-            .insert_team_history_projection(&InsertTeamHistoryProjectionInput {
+        let wrote = connection.with_transaction_error(|| {
+            if !share_source_is_current(connection, &team, &memory)? {
+                return Err(OriginStreamError::Encode(
+                    "history preview is stale; rerun without --confirm".to_owned(),
+                ));
+            }
+            if connection.team_history_projection_exists(
+                &team.team_id,
+                &item.memory_id,
+                &item.revision_id,
+            )? {
+                return Ok(false);
+            }
+            let appended = append_origin_event_in_current_transaction(
+                connection,
+                signer,
+                &OriginAppendRequest {
+                    team_id: &team.team_id,
+                    origin_node_id: &team.origin_node_id,
+                    payload,
+                    required_features: Vec::new(),
+                    produced_at,
+                    body_nonce: Some(nonce),
+                },
+            )?;
+            if !connection.insert_team_history_projection(&InsertTeamHistoryProjectionInput {
                 team_id: team.team_id.clone(),
                 memory_id: item.memory_id.clone(),
                 revision_id: item.revision_id.clone(),
                 origin_event_id: appended.event_id,
                 projected_at: produced_at.to_owned(),
-            })
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+            })? {
+                return Err(OriginStreamError::Encode(
+                    "history projection changed during publication".to_owned(),
+                ));
+            }
+            Ok(true)
+        })?;
         if wrote {
             projected = projected.saturating_add(1);
         } else {
@@ -2357,6 +2647,101 @@ fn body_cache_key(memory_id: &str) -> String {
     team_body_cache_key(memory_id)
 }
 
+fn body_matches_cache_record(row: &crate::db::StoredMeshBodyCacheMetadata, bytes: &[u8]) -> bool {
+    row.size_bytes
+        .is_none_or(|expected| u64::try_from(bytes.len()).ok() == Some(expected))
+        && row
+            .local_body_hash
+            .as_ref()
+            .is_some_and(|expected| expected == &crate::mesh::cache::blake3_content_hash(bytes))
+}
+
+fn cache_record_expired(row: &crate::db::StoredMeshBodyCacheMetadata) -> bool {
+    row.expires_at.as_deref().is_some_and(|raw| {
+        !chrono::DateTime::parse_from_rfc3339(raw).is_ok_and(|expiry| expiry > chrono::Utc::now())
+    })
+}
+
+type TeamBodyRecords = BTreeMap<String, Option<crate::db::StoredMeshBodyCacheMetadata>>;
+
+/// One source snapshot, shared by all pages of a read. Local-only requests
+/// never open the mesh tables. A peer body is a revocable copy even after
+/// hydration has made it a normal memory document in an older index.
+#[derive(Default)]
+pub(crate) struct TeamBodyVisibility {
+    by_workspace: BTreeMap<String, Option<TeamBodyRecords>>,
+}
+
+impl TeamBodyVisibility {
+    pub(crate) fn needs_check(trust: &str, event: &str) -> bool {
+        trust == "peer_human_attested"
+            || event.starts_with(crate::mesh::origin_stream::ORIGIN_EVENT_ID_PREFIX)
+    }
+
+    pub(crate) fn allows(&mut self, db: &DbConnection, memory: &crate::db::StoredMemory) -> bool {
+        let Some(event) = memory.provenance_uri.as_deref() else {
+            return true;
+        };
+        if !Self::needs_check(&memory.trust_class, event) {
+            return true;
+        }
+        let rows = self
+            .by_workspace
+            .entry(memory.workspace_id.clone())
+            .or_insert_with(|| {
+                let mut by_event = BTreeMap::new();
+                for row in db
+                    .list_mesh_body_cache_metadata(&memory.workspace_id)
+                    .ok()?
+                {
+                    let Some(id) = body_ref_field(&row, "originEventId") else {
+                        continue;
+                    };
+                    if body_ref_field(&row, "revisionId").is_none() {
+                        // An ambiguous event cannot authorize either copy.
+                        by_event
+                            .entry(id)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(row));
+                    }
+                }
+                Some(by_event)
+            });
+        let Some(rows) = rows else {
+            return false;
+        };
+        let Some(row) = rows.get(event) else {
+            // History-only shares have no fetchable cache record. Never
+            // interpret a lost cache reference as permission to serve text.
+            return !event.starts_with(crate::mesh::origin_stream::ORIGIN_EVENT_ID_PREFIX)
+                || is_team_history_metadata(memory);
+        };
+        let Some(row) = row else {
+            return false;
+        };
+        if body_ref_field(row, "localMemoryId").is_some_and(|id| id != memory.id) {
+            return false;
+        }
+        if row.cache_status == "metadata_only" && row.local_body_hash.is_none() {
+            return memory.content == team_history_stub(&memory.kind, &row.content_hash);
+        }
+        row.cache_status == "available"
+            && !cache_record_expired(row)
+            && body_matches_cache_record(row, memory.content.as_bytes())
+    }
+}
+
+fn is_team_history_metadata(memory: &crate::db::StoredMemory) -> bool {
+    memory
+        .content
+        .strip_prefix(&team_history_stub(&memory.kind, "blake3:"))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn team_history_stub(kind: &str, commitment: &str) -> String {
+    format!("[ee.team.history] {kind} {commitment}")
+}
+
 /// Read one published body from the hardened local cache. Unshared or
 /// missing rows stay metadata-only and never return bytes.
 pub fn fetch_local_team_body(
@@ -2364,6 +2749,24 @@ pub fn fetch_local_team_body(
     workspace_id: &str,
     workspace_path: &std::path::Path,
     body_cache_key: &str,
+) -> Result<crate::mesh::bootstrap_envelope::BodyFetchResponse, OriginStreamError> {
+    read_team_body(
+        connection,
+        workspace_id,
+        workspace_path,
+        body_cache_key,
+        None,
+    )
+}
+
+/// A receiver can read its hydrated copy locally. Only the publishing
+/// origin has authority to release bytes to another peer.
+pub(super) fn read_team_body(
+    connection: &DbConnection,
+    workspace_id: &str,
+    workspace_path: &std::path::Path,
+    body_cache_key: &str,
+    recipient: Option<&str>,
 ) -> Result<crate::mesh::bootstrap_envelope::BodyFetchResponse, OriginStreamError> {
     use crate::mesh::bootstrap_envelope::{BODY_FETCH_RESPONSE_SCHEMA_V1, BodyFetchResponse};
     let empty = |status: &str, size: u64| BodyFetchResponse {
@@ -2374,7 +2777,11 @@ pub fn fetch_local_team_body(
         body_hex: None,
         nonce_hex: None,
     };
-    if body_cache_key.is_empty() {
+    if body_cache_key.is_empty()
+        || recipient.is_some_and(|peer| {
+            !body_lane_allows_fetch(connection, workspace_id, peer, workspace_path)
+        })
+    {
         return Ok(empty("metadata_only", 0));
     }
     let Some(row) = connection
@@ -2386,6 +2793,9 @@ pub fn fetch_local_team_body(
     if row.cache_status != "available" {
         return Ok(empty(&row.cache_status, row.size_bytes.unwrap_or(0)));
     }
+    if cache_record_expired(&row) {
+        return Ok(empty("expired", 0));
+    }
     let cache_dir = workspace_path.join(".ee").join("mesh-body-cache");
     let cache = crate::mesh::key_store::SecureLocalDir::open_existing(workspace_path, &cache_dir)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
@@ -2394,22 +2804,56 @@ pub fn fetch_local_team_body(
     };
     match cache.read(body_cache_key) {
         Ok(Some(bytes)) => {
-            let actual_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
-            let hash_ok = row.local_body_hash.as_deref() == Some(actual_hash.as_str());
-            let size_ok = row
-                .size_bytes
-                .is_none_or(|expected| u64::try_from(bytes.len()).ok() == Some(expected));
-            if !hash_ok || !size_ok {
+            if !body_matches_cache_record(&row, &bytes) {
                 return Ok(empty("metadata_only", row.size_bytes.unwrap_or(0)));
             }
-            Ok(BodyFetchResponse {
+            let nonce_hex = nonce_hex_for_body_row(connection, &row);
+            if let Some(peer) = recipient {
+                let Some(nonce) = nonce_hex
+                    .as_deref()
+                    .and_then(hex_decode)
+                    .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                else {
+                    return Ok(empty("metadata_only", 0));
+                };
+                let Some(source) = connection.get_memory(&row.logical_memory_id)? else {
+                    return Ok(empty("metadata_only", 0));
+                };
+                let Some(team) = load_local_teams(connection)?.into_iter().next() else {
+                    return Ok(empty("metadata_only", 0));
+                };
+                if row.origin_node_id != team.origin_node_id
+                    || row.origin_workspace_id != workspace_id
+                    || source.workspace_id != workspace_id
+                    || source.content.as_bytes() != bytes.as_slice()
+                    || body_ref_field(&row, "revisionId").is_some_and(|revision| {
+                        revision != history_revision_id(&source.id, &source.updated_at)
+                    })
+                    || body_commitment(&nonce, &bytes) != row.content_hash
+                    || !share_source_is_current(connection, &team, &source)?
+                    || !body_lane_allows_fetch(connection, workspace_id, peer, workspace_path)
+                {
+                    return Ok(empty("metadata_only", 0));
+                }
+            }
+            let response = BodyFetchResponse {
                 schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
                 body_cache_key: body_cache_key.to_owned(),
                 cache_status: "available".to_owned(),
                 size_bytes: u64::try_from(bytes.len()).unwrap_or(0),
                 body_hex: Some(hex_encode(&bytes)),
-                nonce_hex: nonce_hex_for_body_row(connection, &row),
-            })
+                nonce_hex,
+            };
+            // File reads and nonce lookup may span an invalidation.
+            if cache_record_expired(&row)
+                || connection
+                    .get_mesh_body_cache_metadata(workspace_id, body_cache_key)?
+                    .as_ref()
+                    != Some(&row)
+            {
+                return Ok(empty("metadata_only", 0));
+            }
+            Ok(response)
         }
         Ok(None) | Err(_) => Ok(empty("metadata_only", row.size_bytes.unwrap_or(0))),
     }
@@ -2473,16 +2917,7 @@ fn nonce_hex_for_body_row(
     connection: &DbConnection,
     row: &crate::db::StoredMeshBodyCacheMetadata,
 ) -> Option<String> {
-    let event_id = row
-        .body_ref_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|value| {
-            value
-                .get("originEventId")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-        })?;
+    let event_id = body_ref_field(row, "originEventId")?;
     connection.mesh_origin_event_nonce(&event_id).ok().flatten()
 }
 
@@ -2525,6 +2960,7 @@ fn record_inbound_body_placeholder(
             body_ref_json: Some(
                 serde_json::json!({
                     "originEventId": inbound.event_id,
+                    "originSeq": inbound.seq,
                     "localMemoryId": local_memory_id,
                 })
                 .to_string(),
@@ -2540,7 +2976,10 @@ fn record_inbound_body_placeholder(
     Ok(())
 }
 
-fn body_ref_field(row: &crate::db::StoredMeshBodyCacheMetadata, field: &str) -> Option<String> {
+pub(super) fn body_ref_field(
+    row: &crate::db::StoredMeshBodyCacheMetadata,
+    field: &str,
+) -> Option<String> {
     row.body_ref_json
         .as_deref()
         .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
@@ -2557,6 +2996,9 @@ fn local_inbound_memory_id_for_body_row(
     workspace_id: &str,
     row: &crate::db::StoredMeshBodyCacheMetadata,
 ) -> Option<String> {
+    if body_ref_field(row, "revisionId").is_some() {
+        return None;
+    }
     if let Some(local_id) =
         body_ref_field(row, "localMemoryId").filter(|id| id.starts_with("mem_") && id.len() == 30)
     {
@@ -2586,7 +3028,7 @@ fn hydrate_inbound_team_memory_body(
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Ok(());
     };
-    if row.workspace_id != workspace_id {
+    if row.workspace_id != workspace_id || !body_matches_cache_record(row, bytes) {
         return Ok(());
     }
     let Some(origin_event_id) = body_ref_field(row, "originEventId") else {
@@ -2602,6 +3044,15 @@ fn hydrate_inbound_team_memory_body(
         return Ok(());
     };
     connection.with_transaction_error(|| {
+        if row.cache_status != "available"
+            || cache_record_expired(row)
+            || connection
+                .get_mesh_body_cache_metadata(workspace_id, &row.body_cache_key)?
+                .as_ref()
+                != Some(row)
+        {
+            return Ok(());
+        }
         hydrate_inbound_team_memory_body_in_current_transaction(
             connection,
             workspace_id,
@@ -2631,10 +3082,20 @@ fn hydrate_inbound_team_memory_body_in_current_transaction(
         || existing.trust_class != "peer_human_attested"
         || existing.provenance_uri.as_deref() != Some(origin_event_id)
         || !existing.content.starts_with("[ee.team.history]")
+        || existing.content == text
         || connection.get_memory_superseded_at(&existing.id)?.is_some()
     {
         return Ok(());
     }
+    replace_team_projection_in_current_transaction(connection, &existing, text)
+}
+
+fn replace_team_projection_in_current_transaction(
+    connection: &DbConnection,
+    existing: &crate::db::StoredMemory,
+    text: &str,
+) -> Result<(), OriginStreamError> {
+    let workspace_id = existing.workspace_id.as_str();
     let changed = connection.apply_memory_curation_update(
         &existing.id,
         &crate::db::ApplyMemoryCurationInput {
@@ -2646,7 +3107,7 @@ fn hydrate_inbound_team_memory_body_in_current_transaction(
     )?;
     if changed {
         // The source generation and its publication obligation must commit
-        // together. Failed enqueue leaves the stub available for cache retry.
+        // together. Failed enqueue leaves the old projection for retry.
         enqueue_inbound_memory_index_job(
             connection,
             workspace_id,
@@ -2655,6 +3116,49 @@ fn hydrate_inbound_team_memory_body_in_current_transaction(
         )?;
     }
     Ok(())
+}
+
+/// Cache invalidation commits before this repair. A failed index enqueue
+/// must never roll an unavailable cache record back to "available".
+fn retire_inbound_team_body(
+    connection: &DbConnection,
+    row: &crate::db::StoredMeshBodyCacheMetadata,
+) -> Result<(), OriginStreamError> {
+    if row.local_body_hash.is_none() || matches!(row.cache_status.as_str(), "available" | "staging")
+    {
+        return Ok(());
+    }
+    let Some(event) = body_ref_field(row, "originEventId") else {
+        return Ok(());
+    };
+    let Some(id) = local_inbound_memory_id_for_body_row(connection, &row.workspace_id, row) else {
+        return Ok(());
+    };
+    let Some(memory) = connection.get_memory(&id)? else {
+        return Ok(());
+    };
+    let stub = team_history_stub(&memory.kind, &row.content_hash);
+    if memory.workspace_id != row.workspace_id
+        || memory.trust_class != "peer_human_attested"
+        || memory.provenance_uri.as_deref() != Some(&event)
+        || memory.tombstoned_at.is_some()
+        || memory.content == stub
+        || !body_matches_cache_record(row, memory.content.as_bytes())
+    {
+        return Ok(());
+    }
+    connection.with_transaction_error(|| {
+        if connection
+            .get_mesh_body_cache_metadata(&row.workspace_id, &row.body_cache_key)?
+            .as_ref()
+            == Some(row)
+            && connection.get_memory(&id)?.as_ref() == Some(&memory)
+            && connection.get_memory_superseded_at(&id)?.is_none()
+        {
+            replace_team_projection_in_current_transaction(connection, &memory, &stub)?;
+        }
+        Ok(())
+    })
 }
 
 /// Drain coalesced inbound Incremental jobs so `--memory-scope team`
@@ -2679,6 +3183,27 @@ fn drain_team_inbound_search_index(
     .map_err(|error| OriginStreamError::Encode(error.to_string()))
 }
 
+/// The verifier may spend time outside the writer reading or publishing a
+/// file. Only transition the exact metadata revision it inspected.
+fn update_body_if_current(
+    connection: &DbConnection,
+    row: &crate::db::StoredMeshBodyCacheMetadata,
+    next: &UpsertMeshBodyCacheMetadataInput,
+) -> Result<Option<crate::db::StoredMeshBodyCacheMetadata>, OriginStreamError> {
+    connection.with_transaction_error(|| {
+        if next.workspace_id != row.workspace_id
+            || next.body_cache_key != row.body_cache_key
+            || connection
+                .get_mesh_body_cache_metadata(&row.workspace_id, &row.body_cache_key)?
+                .as_ref()
+                != Some(row)
+        {
+            return Ok(None);
+        }
+        Ok(Some(connection.upsert_mesh_body_cache_metadata(next)?))
+    })
+}
+
 /// Verify an authorized BodyFetch against the inbound placeholder commitment
 /// and publish bytes through staging → available. Wrong nonce or body stays
 /// metadata-only or quarantined; the nonce is not persisted.
@@ -2689,35 +3214,50 @@ pub fn apply_fetched_team_body(
     fetched: &crate::mesh::bootstrap_envelope::BodyFetchResponse,
 ) -> Result<crate::mesh::bootstrap_envelope::BodyFetchResponse, OriginStreamError> {
     use crate::mesh::bootstrap_envelope::{BODY_FETCH_RESPONSE_SCHEMA_V1, BodyFetchResponse};
-    let unchanged = fetched.clone();
-    if fetched.cache_status != "available" {
-        return Ok(unchanged);
+    // Untrusted or late responses must never be reflected to callers with
+    // their original bytes, nonce or a claim of availability.
+    let withheld = |status: &str| BodyFetchResponse {
+        schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
+        body_cache_key: fetched.body_cache_key.clone(),
+        cache_status: status.to_owned(),
+        size_bytes: 0,
+        body_hex: None,
+        nonce_hex: None,
+    };
+    if fetched.schema != BODY_FETCH_RESPONSE_SCHEMA_V1 || fetched.cache_status != "available" {
+        return Ok(withheld("metadata_only"));
     }
     let Some(body_hex) = fetched.body_hex.as_deref() else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     let Some(nonce_hex) = fetched.nonce_hex.as_deref() else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     let Some(bytes) = hex_decode(body_hex) else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     let Some(nonce) = hex_decode(nonce_hex).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
     else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
     let Some(row) = connection
         .get_mesh_body_cache_metadata(workspace_id, &fetched.body_cache_key)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
     else {
-        return Ok(unchanged);
+        return Ok(withheld("metadata_only"));
     };
+    // Owner publications carry a source revision. A missing local object
+    // must not become an inbound fetch or a way to re-publish that revision.
+    if body_ref_field(&row, "revisionId").is_some() {
+        return Ok(withheld("metadata_only"));
+    }
     if row.cache_status == "available" {
         // Retry/upgrade: the cache may already be published while the
         // inbound stub is still "[ee.team.history] …". Hydrate from the
         // local bytes so search/pack can recall teammate text without a
         // second BodyFetch.
         hydrate_available_inbound_team_body(connection, workspace_id, workspace_path, &row)?;
+        drain_team_inbound_search_index(connection, workspace_id, workspace_path)?;
         return fetch_local_team_body(
             connection,
             workspace_id,
@@ -2725,33 +3265,22 @@ pub fn apply_fetched_team_body(
             &fetched.body_cache_key,
         );
     }
+    if row.cache_status != "metadata_only" {
+        return Ok(withheld(&row.cache_status));
+    }
+    if cache_record_expired(&row) {
+        return Ok(withheld("expired"));
+    }
     let expected = body_commitment(&nonce, &bytes);
     if expected != row.content_hash {
-        connection
-            .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput {
-                workspace_id: row.workspace_id,
-                body_cache_key: row.body_cache_key,
-                origin_node_id: row.origin_node_id,
-                origin_workspace_id: row.origin_workspace_id,
-                logical_memory_id: row.logical_memory_id,
-                content_hash: row.content_hash,
-                body_ref_json: row.body_ref_json,
-                preview_hash: row.preview_hash,
-                size_bytes: row.size_bytes,
-                cache_status: "quarantined".to_owned(),
-                local_body_hash: None,
-                cached_at: Some(chrono::Utc::now().to_rfc3339()),
-                expires_at: row.expires_at,
-            })
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        return Ok(BodyFetchResponse {
-            schema: BODY_FETCH_RESPONSE_SCHEMA_V1.to_owned(),
-            body_cache_key: fetched.body_cache_key.clone(),
-            cache_status: "quarantined".to_owned(),
-            size_bytes: row.size_bytes.unwrap_or(0),
-            body_hex: None,
-            nonce_hex: None,
-        });
+        let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
+        meta.cache_status = "quarantined".to_owned();
+        meta.local_body_hash = None;
+        meta.cached_at = Some(chrono::Utc::now().to_rfc3339());
+        if update_body_if_current(connection, &row, &meta)?.is_none() {
+            return Ok(withheld("metadata_only"));
+        }
+        return Ok(withheld("quarantined"));
     }
     crate::mesh::key_store::require_mesh_credential_store_platform("publish fetched team body")
         .map_err(|error| {
@@ -2764,33 +3293,23 @@ pub fn apply_fetched_team_body(
     let cache = crate::mesh::key_store::SecureLocalDir::open_or_create(workspace_path, &cache_dir)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
     let local_body_hash = format!("blake3:{}", blake3::hash(&bytes).to_hex());
-    let mut meta = UpsertMeshBodyCacheMetadataInput {
-        workspace_id: row.workspace_id.clone(),
-        body_cache_key: row.body_cache_key.clone(),
-        origin_node_id: row.origin_node_id.clone(),
-        origin_workspace_id: row.origin_workspace_id.clone(),
-        logical_memory_id: row.logical_memory_id.clone(),
-        content_hash: row.content_hash.clone(),
-        body_ref_json: row.body_ref_json.clone(),
-        preview_hash: row.preview_hash.clone(),
-        size_bytes: Some(u64::try_from(bytes.len()).unwrap_or(0)),
-        cache_status: "staging".to_owned(),
-        local_body_hash: Some(local_body_hash),
-        cached_at: Some(chrono::Utc::now().to_rfc3339()),
-        expires_at: row.expires_at.clone(),
+    let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
+    meta.size_bytes = Some(u64::try_from(bytes.len()).unwrap_or(0));
+    meta.cache_status = "staging".to_owned();
+    meta.local_body_hash = Some(local_body_hash);
+    meta.cached_at = Some(chrono::Utc::now().to_rfc3339());
+    let Some(staged) = update_body_if_current(connection, &row, &meta)? else {
+        return Ok(withheld("metadata_only"));
     };
-    connection
-        .upsert_mesh_body_cache_metadata(&meta)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     cache
         .write_replace(&row.body_cache_key, &bytes)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
     meta.cache_status = "available".to_owned();
-    connection
-        .upsert_mesh_body_cache_metadata(&meta)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    hydrate_inbound_team_memory_body(connection, workspace_id, &row, &bytes)?;
-    let _ = drain_team_inbound_search_index(connection, workspace_id, workspace_path);
+    let Some(available) = update_body_if_current(connection, &staged, &meta)? else {
+        return Ok(withheld("metadata_only"));
+    };
+    hydrate_inbound_team_memory_body(connection, workspace_id, &available, &bytes)?;
+    drain_team_inbound_search_index(connection, workspace_id, workspace_path)?;
     fetch_local_team_body(
         connection,
         workspace_id,
@@ -2815,9 +3334,7 @@ fn hydrate_available_inbound_team_body(
     let Some(bytes) = local.body_hex.as_deref().and_then(hex_decode) else {
         return Ok(());
     };
-    hydrate_inbound_team_memory_body(connection, workspace_id, row, &bytes)?;
-    let _ = drain_team_inbound_search_index(connection, workspace_id, workspace_path);
-    Ok(())
+    hydrate_inbound_team_memory_body(connection, workspace_id, row, &bytes)
 }
 
 /// Walk available inbound cache rows and hydrate leftover history stubs.
@@ -2833,7 +3350,7 @@ fn rematerialize_available_inbound_team_bodies(
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut attempted = 0_usize;
     for row in rows {
-        if row.cache_status != "available" {
+        if row.cache_status != "available" || body_ref_field(&row, "revisionId").is_some() {
             continue;
         }
         hydrate_available_inbound_team_body(connection, workspace_id, workspace_path, &row)?;
@@ -2842,8 +3359,13 @@ fn rematerialize_available_inbound_team_bodies(
     Ok(attempted)
 }
 
-/// Body-cache keys waiting on an authorized fetch. Filesystem presence is
-/// not authority; only `metadata_only` rows are returned.
+fn pending_inbound_body(row: &crate::db::StoredMeshBodyCacheMetadata) -> bool {
+    row.cache_status == "metadata_only"
+        && !cache_record_expired(row)
+        && body_ref_field(row, "revisionId").is_none()
+}
+
+/// Body-cache keys still eligible for an inbound fetch.
 pub fn pending_team_body_fetch_keys(
     connection: &DbConnection,
     workspace_id: &str,
@@ -2852,7 +3374,7 @@ pub fn pending_team_body_fetch_keys(
         .list_mesh_body_cache_metadata(workspace_id)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
         .into_iter()
-        .filter(|row| row.cache_status == "metadata_only")
+        .filter(pending_inbound_body)
         .map(|row| row.body_cache_key)
         .collect())
 }
@@ -2873,7 +3395,9 @@ pub fn enroll_team_pair_peer(
     produced_at: &str,
     origin_workspace_id: &str,
 ) -> Result<String, OriginStreamError> {
-    let peer_id = team_pair_peer_handle(team_id, remote_node_id);
+    // A joiner already holds a grant. Preserve its membership even if
+    // the follow-up enrollment needs repair. An inviter instead commits
+    // both together in accept_team_join before sending the grant.
     persist_team_member(
         connection,
         workspace_id,
@@ -2885,6 +3409,33 @@ pub fn enroll_team_pair_peer(
         produced_at,
         None,
     )?;
+    connection.with_transaction_error(|| {
+        enroll_pair_in_transaction(
+            connection,
+            workspace_id,
+            team_id,
+            remote_node_id,
+            display_name,
+            endpoint,
+            hello_port,
+            produced_at,
+            origin_workspace_id,
+        )
+    })
+}
+
+fn enroll_pair_in_transaction(
+    connection: &DbConnection,
+    workspace_id: &str,
+    team_id: &str,
+    remote_node_id: &str,
+    display_name: &str,
+    endpoint: &str,
+    hello_port: u16,
+    produced_at: &str,
+    origin_workspace_id: &str,
+) -> Result<String, OriginStreamError> {
+    let peer_id = team_pair_peer_handle(team_id, remote_node_id);
     if connection
         .get_mesh_peer(workspace_id, &peer_id)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
@@ -2903,18 +3454,14 @@ pub fn enroll_team_pair_peer(
     // `responder_workspace_id must contain 1..=N bytes` on every session with
     // this peer, forever, while the cause is this enrollment -- written in
     // another module, possibly days earlier, from an invite minted or redeemed
-    // before this node had a self team-member row (mint_team_invite_with_store
-    // and redeem_team_invite both default that id to "").
+    // before this node had a self team-member row.
     //
     // A peer stored with an empty origin workspace id can never hold a session,
     // so declining to store it loses no working capability; it moves the
     // failure to the point where the cause can be named.
     //
-    // Deliberately placed AFTER persist_team_member above. That call's caller
-    // comments that "a missing workspace row must not drop the membership
-    // persist", and that still holds: membership is already written, and the
-    // sole join-path caller takes this result as `let _ =`, so refusing here
-    // cannot abort a join that is already on the wire.
+    // The join path records the grant and membership before enrollment.
+    // A failed enrollment can therefore resume without redeeming again.
     if origin_workspace_id.is_empty() {
         return Err(OriginStreamError::Db(format!(
             "refusing to enroll mesh peer {peer_id} with an empty origin_workspace_id: the \
@@ -2923,10 +3470,10 @@ pub fn enroll_team_pair_peer(
              validation). Re-enroll this peer once local team membership exists."
         )));
     }
-    let locator = if endpoint.contains(':') {
-        endpoint.to_owned()
-    } else {
-        format!("{endpoint}:{hello_port}")
+    let locator = match endpoint.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, hello_port).to_string(),
+        Err(_) if endpoint.contains(':') => endpoint.to_owned(),
+        Err(_) => format!("{endpoint}:{hello_port}"),
     };
     let record = crate::mesh::peer::MeshPeerRecord {
         schema: crate::mesh::peer::MESH_PEER_RECORD_SCHEMA_V1.to_owned(),
@@ -2967,7 +3514,7 @@ pub fn enroll_team_pair_peer(
     let policy_summary_json = serde_json::to_string(&record)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
     connection
-        .upsert_mesh_peer(&UpsertMeshPeerInput {
+        .upsert_mesh_peer_with_grant_invalidation_in_current_transaction(&UpsertMeshPeerInput {
             workspace_id: workspace_id.to_owned(),
             peer_id: peer_id.clone(),
             origin_node_id: remote_node_id.to_owned(),
@@ -2978,6 +3525,14 @@ pub fn enroll_team_pair_peer(
         })
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     Ok(peer_id)
+}
+
+fn advertised_join_port(port: u16) -> u16 {
+    if port >= 1024 {
+        port
+    } else {
+        configured_hello_port()
+    }
 }
 
 /// Enroll the accepted joiner using the join TCP source IP and the joiner's
@@ -2993,11 +3548,6 @@ pub fn enroll_joiner_from_accept(
     joiner_hello_port: u16,
     produced_at: &str,
 ) -> Result<String, OriginStreamError> {
-    let hello_port = if joiner_hello_port >= 1024 {
-        joiner_hello_port
-    } else {
-        configured_hello_port()
-    };
     enroll_team_pair_peer(
         connection,
         workspace_id,
@@ -3005,7 +3555,7 @@ pub fn enroll_joiner_from_accept(
         joiner_node_id,
         joiner_display_name,
         &joiner_addr.ip().to_string(),
-        hello_port,
+        advertised_join_port(joiner_hello_port),
         produced_at,
         joiner_workspace_id,
     )
@@ -3070,6 +3620,9 @@ pub fn retry_pending_team_body_fetches(
             let Some(fetched) = fetch(peer_id, &key) else {
                 continue;
             };
+            if fetched.body_cache_key != key {
+                continue;
+            }
             let published =
                 apply_fetched_team_body(connection, workspace_id, workspace_path, &fetched)?;
             if published.cache_status == "available" {
@@ -3189,12 +3742,8 @@ pub fn share_team_bodies_represented(
         .into_iter()
         .next()
         .ok_or_else(|| OriginStreamError::Encode("no local team genesis".to_owned()))?;
-    let cap = limit.clamp(1, 256);
-    let memories = connection
-        .list_memories(workspace_id, None, false)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut candidates = Vec::new();
-    for memory in memories.into_iter().take(cap) {
+    for memory in local_share_sources(connection, workspace_id, limit)? {
         let revision_id = history_revision_id(&memory.id, &memory.updated_at);
         let key = body_cache_key(&memory.id);
         let cache_status = connection
@@ -3350,50 +3899,68 @@ pub fn share_team_bodies_represented(
                 .then(|| "origin_already_redacted".to_owned()),
             body_commitment: commitment.clone(),
         });
-        let appended = append_origin_event(
-            connection,
-            &signer_store,
-            &OriginAppendRequest {
-                team_id: &team.team_id,
-                origin_node_id: &team.origin_node_id,
-                payload,
-                required_features: Vec::new(),
-                produced_at,
-                body_nonce: Some(nonce),
-            },
-        )?;
         let key = body_cache_key(&memory.id);
-        let local_body_hash = format!(
-            "blake3:{}",
-            blake3::hash(memory.content.as_bytes()).to_hex()
-        );
-        let mut meta = UpsertMeshBodyCacheMetadataInput {
-            workspace_id: workspace_id.to_owned(),
-            body_cache_key: key.clone(),
-            origin_node_id: team.origin_node_id.clone(),
-            origin_workspace_id: workspace_id.to_owned(),
-            logical_memory_id: memory.id.clone(),
-            content_hash: commitment,
-            body_ref_json: Some(
-                serde_json::json!({ "originEventId": appended.event_id }).to_string(),
-            ),
-            preview_hash: None,
-            size_bytes: Some(u64::try_from(memory.content.len()).unwrap_or(0)),
-            cache_status: "staging".to_owned(),
-            local_body_hash: Some(local_body_hash),
-            cached_at: Some(produced_at.to_owned()),
-            expires_at: None,
+        let stale = || {
+            OriginStreamError::Encode(
+                "Body share changed during publication. Preview it again.".to_owned(),
+            )
         };
-        connection
-            .upsert_mesh_body_cache_metadata(&meta)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+        let staged = connection.with_transaction_error(|| {
+            let current = connection.get_mesh_body_cache_metadata(workspace_id, &key)?;
+            if current
+                .as_ref()
+                .map_or("metadata_only", |row| row.cache_status.as_str())
+                != item.cache_status
+                || current.is_some_and(|row| {
+                    row.origin_node_id != team.origin_node_id
+                        || row.origin_workspace_id != workspace_id
+                        || row.logical_memory_id != memory.id
+                })
+                || !share_source_is_current(connection, &team, &memory)?
+            {
+                return Err(stale());
+            }
+            let appended = append_origin_event_in_current_transaction(
+                connection,
+                &signer_store,
+                &OriginAppendRequest {
+                    team_id: &team.team_id,
+                    origin_node_id: &team.origin_node_id,
+                    payload,
+                    required_features: Vec::new(),
+                    produced_at,
+                    body_nonce: Some(nonce),
+                },
+            )?;
+            let metadata = UpsertMeshBodyCacheMetadataInput {
+                workspace_id: workspace_id.to_owned(),
+                body_cache_key: key.clone(),
+                origin_node_id: team.origin_node_id.clone(),
+                origin_workspace_id: workspace_id.to_owned(),
+                logical_memory_id: memory.id.clone(),
+                content_hash: commitment,
+                body_ref_json: Some(
+                    serde_json::json!({
+                        "originEventId": appended.event_id,
+                        "revisionId": item.revision_id,
+                    })
+                    .to_string(),
+                ),
+                preview_hash: None,
+                size_bytes: Some(item.size_bytes),
+                cache_status: "staging".to_owned(),
+                local_body_hash: item.approval_content_hash.clone(),
+                cached_at: Some(produced_at.to_owned()),
+                expires_at: None,
+            };
+            Ok(connection.upsert_mesh_body_cache_metadata(&metadata)?)
+        })?;
         cache
             .write_replace(&key, memory.content.as_bytes())
             .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+        let mut meta = UpsertMeshBodyCacheMetadataInput::from(&staged);
         meta.cache_status = "available".to_owned();
-        connection
-            .upsert_mesh_body_cache_metadata(&meta)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+        update_body_if_current(connection, &staged, &meta)?.ok_or_else(stale)?;
         published = published.saturating_add(1);
         out.push(TeamBodyShareItem {
             cache_status: "available".to_owned(),
@@ -3487,6 +4054,16 @@ pub fn unshare_team_bodies(
     workspace_id: &str,
     produced_at: &str,
 ) -> Result<TeamBodyShareReport, OriginStreamError> {
+    connection.with_transaction_error(|| {
+        invalidate_team_body_shares(connection, workspace_id, produced_at)
+    })
+}
+
+fn invalidate_team_body_shares(
+    connection: &DbConnection,
+    workspace_id: &str,
+    produced_at: &str,
+) -> Result<TeamBodyShareReport, OriginStreamError> {
     let team = load_local_teams(connection)?
         .into_iter()
         .next()
@@ -3496,63 +4073,45 @@ pub fn unshare_team_bodies(
             "team is paused; resume before unsharing bodies".to_owned(),
         ));
     }
-    let memories = connection
-        .list_memories(workspace_id, None, false)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut items = Vec::new();
     let mut published = 0_usize;
-    for memory in memories {
-        let key = body_cache_key(&memory.id);
-        let Some(existing) = connection
-            .get_mesh_body_cache_metadata(workspace_id, &key)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        else {
-            continue;
-        };
-        let revision_id = history_revision_id(&memory.id, &memory.updated_at);
-        if existing.cache_status != "available"
-            && existing.cache_status != "staging"
-            && existing.cache_status != "invalidated_pending_purge"
+    // A local source may have been edited, superseded or tombstoned since
+    // publication. Withdraw its cache entry even when the live list omits it.
+    for existing in connection.list_mesh_body_cache_metadata(workspace_id)? {
+        if existing.origin_node_id != team.origin_node_id
+            || existing.origin_workspace_id != workspace_id
         {
-            items.push(TeamBodyShareItem {
-                memory_id: memory.id,
-                revision_id,
-                size_bytes: existing.size_bytes.unwrap_or(0),
-                cache_status: existing.cache_status,
-                approval_content_hash: existing.local_body_hash,
-            });
             continue;
         }
-        let approval_content_hash = existing.local_body_hash.clone();
-        let mut meta = UpsertMeshBodyCacheMetadataInput {
-            workspace_id: workspace_id.to_owned(),
-            body_cache_key: key,
-            origin_node_id: existing.origin_node_id,
-            origin_workspace_id: existing.origin_workspace_id,
-            logical_memory_id: existing.logical_memory_id,
-            content_hash: existing.content_hash,
-            body_ref_json: existing.body_ref_json,
-            preview_hash: existing.preview_hash,
-            size_bytes: existing.size_bytes,
-            cache_status: "invalidated_pending_purge".to_owned(),
-            local_body_hash: existing.local_body_hash,
-            cached_at: Some(produced_at.to_owned()),
-            expires_at: existing.expires_at,
+        let revision_id = body_ref_field(&existing, "revisionId").unwrap_or_else(|| {
+            history_revision_id(&existing.logical_memory_id, &existing.cached_at)
+        });
+        let status = if matches!(
+            existing.cache_status.as_str(),
+            "available" | "staging" | "metadata_only"
+        ) {
+            let mut meta = UpsertMeshBodyCacheMetadataInput::from(&existing);
+            meta.cache_status = "invalidated_pending_purge".to_owned();
+            if let Some(raw) = &existing.body_ref_json
+                && let Ok(mut reference) = serde_json::from_str::<serde_json::Value>(raw)
+                && reference.is_object()
+            {
+                reference["revisionId"] = serde_json::json!(revision_id);
+                meta.body_ref_json = Some(reference.to_string());
+            }
+            meta.cached_at = Some(produced_at.to_owned());
+            connection.upsert_mesh_body_cache_metadata(&meta)?;
+            published = published.saturating_add(1);
+            meta.cache_status
+        } else {
+            existing.cache_status
         };
-        connection
-            .upsert_mesh_body_cache_metadata(&meta)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        meta.cache_status = "evicted".to_owned();
-        connection
-            .upsert_mesh_body_cache_metadata(&meta)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        published = published.saturating_add(1);
         items.push(TeamBodyShareItem {
-            memory_id: memory.id,
+            memory_id: existing.logical_memory_id,
             revision_id,
             size_bytes: existing.size_bytes.unwrap_or(0),
-            cache_status: "evicted".to_owned(),
-            approval_content_hash,
+            cache_status: status,
+            approval_content_hash: existing.local_body_hash,
         });
     }
     Ok(TeamBodyShareReport {
@@ -3563,10 +4122,7 @@ pub fn unshare_team_bodies(
         consent_hash: bodies_consent_hash(&team.team_id, "withdrawn", &items),
         candidate_count: items.len(),
         published_count: published,
-        skipped_count: items
-            .iter()
-            .filter(|item| item.cache_status != "evicted")
-            .count(),
+        skipped_count: items.len().saturating_sub(published),
         items,
         representation: "withdrawn".to_owned(),
         approval_token: None,
@@ -3593,77 +4149,58 @@ pub fn reconcile_team_body_cache(
     let mut changed = 0_usize;
     for row in rows {
         let next = match row.cache_status.as_str() {
-            "invalidated_pending_purge" => Some("evicted"),
-            "staging" => {
-                let bytes = cache
-                    .as_ref()
-                    .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten());
-                match bytes {
-                    Some(bytes) => {
-                        let mismatched = row.local_body_hash.as_deref().is_some_and(|expected| {
-                            crate::mesh::cache::cached_body_bytes_hash_mismatch(
-                                &row.body_cache_key,
-                                expected,
-                                &bytes,
-                                row.cached_at.as_deref(),
-                            )
-                        });
-                        Some(if mismatched {
-                            "quarantined"
-                        } else {
-                            "available"
-                        })
-                    }
-                    None => Some("metadata_only"),
+            "invalidated_pending_purge" => {
+                // A missing root, an unreadable path or an unsupported flush
+                // is not evidence that the object was durably removed.
+                #[cfg(unix)]
+                if cache.as_ref().is_some_and(|dir| {
+                    dir.confirm_record_absent(&row.body_cache_key)
+                        .unwrap_or(false)
+                }) {
+                    Some("evicted")
+                } else {
+                    None
                 }
+                #[cfg(not(unix))]
+                None
             }
-            "available" => {
+            // Earlier versions recorded eviction before the object was
+            // removed. Restore the outstanding obligation without serving it.
+            "evicted" => cache
+                .as_ref()
+                .is_some_and(|dir| dir.exists(&row.body_cache_key).unwrap_or(false))
+                .then_some("invalidated_pending_purge"),
+            "staging" | "available" if cache_record_expired(&row) => Some("expired"),
+            "staging" | "available" => {
                 let bytes = cache
                     .as_ref()
                     .and_then(|dir| dir.read(&row.body_cache_key).ok().flatten());
                 match bytes {
-                    Some(bytes) => row
-                        .local_body_hash
-                        .as_deref()
-                        .is_some_and(|expected| {
-                            crate::mesh::cache::cached_body_bytes_hash_mismatch(
-                                &row.body_cache_key,
-                                expected,
-                                &bytes,
-                                row.cached_at.as_deref(),
-                            )
-                        })
-                        .then_some("quarantined"),
+                    Some(bytes) if body_matches_cache_record(&row, &bytes) => Some("available"),
+                    Some(_) => Some("quarantined"),
                     None if workspace_path.is_some() => Some("metadata_only"),
                     None => None,
                 }
             }
             _ => None,
         };
-        let Some(next) = next else {
+        let Some(next) = next.filter(|next| *next != row.cache_status) else {
+            retire_inbound_team_body(connection, &row)?;
             continue;
         };
-        if next == row.cache_status {
-            continue;
+        if next == "evicted" {
+            // Keep the pending obligation if its source repair cannot commit.
+            retire_inbound_team_body(connection, &row)?;
         }
-        connection
-            .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput {
-                workspace_id: row.workspace_id,
-                body_cache_key: row.body_cache_key,
-                origin_node_id: row.origin_node_id,
-                origin_workspace_id: row.origin_workspace_id,
-                logical_memory_id: row.logical_memory_id,
-                content_hash: row.content_hash,
-                body_ref_json: row.body_ref_json,
-                preview_hash: row.preview_hash,
-                size_bytes: row.size_bytes,
-                cache_status: next.to_owned(),
-                local_body_hash: row.local_body_hash,
-                cached_at: Some(produced_at.to_owned()),
-                expires_at: row.expires_at,
-            })
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        changed = changed.saturating_add(1);
+        let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
+        meta.cache_status = next.to_owned();
+        meta.cached_at = Some(produced_at.to_owned());
+        if let Some(updated) = update_body_if_current(connection, &row, &meta)? {
+            if next != "evicted" {
+                retire_inbound_team_body(connection, &updated)?;
+            }
+            changed = changed.saturating_add(1);
+        }
     }
     Ok(changed)
 }
@@ -3822,24 +4359,21 @@ pub fn execute_team_steward_once(
         .applied_additions
         .saturating_add(projects.applied_additions)
         .saturating_add(memories.applied_additions);
-    report.applied_removals = reconciled.applied_removals;
+    report.applied_removals = reconciled
+        .applied_removals
+        .saturating_add(memories.applied_removals);
     reconcile_team_body_cache(
         connection,
         &workspace_id,
-        None,
-        &chrono::Utc::now().to_rfc3339(),
-    )?;
-    advance_team_removal_acknowledgements(
-        connection,
-        &workspace_id,
+        workspace_path,
         &chrono::Utc::now().to_rfc3339(),
     )?;
     if let Some(path) = workspace_path {
         let (deferred, promoted) = retry_deferred_pairings(connection, &workspace_id, path)?;
         report.deferred_pairings = deferred;
         report.applied_pair_promotions = promoted;
-        let _ = rematerialize_available_inbound_team_bodies(connection, &workspace_id, path);
-        let _ = drain_team_inbound_search_index(connection, &workspace_id, path);
+        rematerialize_available_inbound_team_bodies(connection, &workspace_id, path)?;
+        drain_team_inbound_search_index(connection, &workspace_id, path)?;
     }
     report.stalled_cursors = stalled_peer_cursor_count(connection, &workspace_id)?;
     report.mesh_primitives = vec![
@@ -4284,22 +4818,20 @@ pub fn inspect_team_health(
         .iter()
         .filter(|invite| invite.status == "pending")
         .count();
-    let now = chrono::Utc::now().to_rfc3339();
-    let expired_pending = invites
-        .iter()
-        .filter(|invite| invite.status == "pending" && invite.expires_at.as_str() < now.as_str())
-        .count();
-    let below_floor = floor
-        .as_ref()
-        .map(|floor_at| {
-            invites
-                .iter()
-                .filter(|invite| {
-                    invite.status == "pending" && invite.created_at.as_str() < floor_at.as_str()
-                })
-                .count()
-        })
-        .unwrap_or(0);
+    let now = chrono::Utc::now();
+    let floor_time = floor.as_deref().map(invite_time).transpose()?;
+    let mut expired_pending = 0_usize;
+    let mut below_floor = 0_usize;
+    for invite in invites.iter().filter(|row| row.status == "pending") {
+        if invite_time(&invite.expires_at)? <= now {
+            expired_pending += 1;
+        }
+        if let Some(floor_at) = floor_time
+            && invite_time(&invite.created_at)? < floor_at
+        {
+            below_floor += 1;
+        }
+    }
     checks.push(TeamDoctorCheck {
         name: "invite_auth_floor".to_owned(),
         status: if below_floor == 0 {
@@ -4394,14 +4926,20 @@ pub fn inspect_team_health(
             .then(|| "ee team projects reconcile --workspace .".to_owned()),
     });
     let mut missing_inbound_memories = 0;
-    for row in connection.list_mesh_import_ledger_events_for_workspace(workspace_id)? {
-        if row.import_decision == "allow"
-            && let Some(memory_id) = inbound_team_memory_id(&row.event_hash)
-            && connection.get_memory(&memory_id)?.is_none()
-        {
-            missing_inbound_memories += 1;
-        }
-    }
+    visit_admitted_memories(
+        connection,
+        workspace_id,
+        &team.team_id,
+        MemoryEventOperation::Create,
+        |row, _, _| {
+            if let Some(memory_id) = inbound_team_memory_id(&row.event_hash)
+                && connection.get_memory(&memory_id)?.is_none()
+            {
+                missing_inbound_memories += 1;
+            }
+            Ok(())
+        },
+    )?;
     checks.push(TeamDoctorCheck {
         name: "inbound_memories".to_owned(),
         status: if missing_inbound_memories == 0 {
@@ -4410,7 +4948,7 @@ pub fn inspect_team_health(
             "warning".to_owned()
         },
         message: format!(
-            "{missing_inbound_memories} allowed import-ledger event(s) missing a local memory stub"
+            "{missing_inbound_memories} admitted memory creation(s) missing a local memory stub"
         ),
         repair: (missing_inbound_memories > 0)
             .then(|| "ee team steward once --workspace .".to_owned()),
@@ -4528,10 +5066,7 @@ pub fn inspect_team_health(
             repair: (staging > 0 || pending_purge > 0)
                 .then(|| "ee team steward once --workspace .".to_owned()),
         });
-        let pending_fetches = rows
-            .iter()
-            .filter(|row| row.cache_status == "metadata_only")
-            .count();
+        let pending_fetches = rows.iter().filter(|row| pending_inbound_body(row)).count();
         checks.push(TeamDoctorCheck {
             name: "inbound_body_fetches".to_owned(),
             status: if pending_fetches == 0 {
@@ -5469,32 +6004,367 @@ pub fn set_local_team_paused(
     })
 }
 
-/// Remove a non-self member and revoke their signing bindings.
+/// Keep independent receipt streams distinct when they relay the same origin.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalCutoff {
+    origin_node_id: String,
+    origin_workspace_id: Option<String>,
+    peer_id: Option<String>,
+    signing_key_generation: Option<u64>,
+    seq: u64,
+    event_hash: Option<String>,
+    audit_hash: Option<String>,
+    status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamRemovalReport {
+    pub schema: &'static str,
+    pub command: &'static str,
+    pub state: &'static str,
+    pub team_id: String,
+    pub member_id: String,
+    pub origin_node_id: String,
+    pub display_name: String,
+    pub genesis_event_hash: String,
+    pub manifest_generation: String,
+    pub materializer_generation: String,
+    pub target_node_ids: BTreeSet<String>,
+    pub active_signing_keys: Vec<TeamMemberNodeRecord>,
+    pub origin_cutoffs: Vec<RemovalCutoff>,
+    pub remaining_members: Vec<TeamMemberRecord>,
+    pub acknowledgement_audience: Vec<String>,
+    pub affected_peer_ids: Vec<String>,
+    pub invalidated_invite_ids: Vec<String>,
+    pub warning: &'static str,
+    pub preview_hash: String,
+    pub removal_event_hash: Option<String>,
+    pub acknowledged_member_ids: Vec<String>,
+    pub pending_member_ids: Vec<String>,
+}
+
+struct RemovalPlan {
+    report: TeamRemovalReport,
+    member: StoredTeamMember,
+    author: String,
+    audience: Vec<StoredTeamMember>,
+    peers: Vec<crate::db::StoredMeshPeer>,
+}
+
+fn removal_digest(value: &impl Serialize) -> Result<String, OriginStreamError> {
+    let bytes =
+        serde_json::to_vec(value).map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+    Ok(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn removal_cutoffs(
+    connection: &DbConnection,
+    team_id: &str,
+    workspace_id: &str,
+    origins: &BTreeSet<String>,
+) -> Result<Vec<RemovalCutoff>, OriginStreamError> {
+    let mut cutoffs = Vec::new();
+    for id in origins {
+        let tip = connection.mesh_origin_signing_tip(team_id, id)?;
+        cutoffs.push(RemovalCutoff {
+            origin_node_id: id.clone(),
+            origin_workspace_id: None,
+            peer_id: None,
+            signing_key_generation: tip.as_ref().map(|(_, _, generation)| *generation),
+            seq: tip.as_ref().map_or(0, |(seq, _, _)| *seq),
+            event_hash: tip.map(|(_, hash, _)| hash),
+            audit_hash: None,
+            status: "local".to_owned(),
+        });
+    }
+    for cursor in connection.list_mesh_peer_cursors(workspace_id)? {
+        if origins.contains(&cursor.origin_node_id) {
+            // A peer cursor may be empty or refer to unsigned metadata. Only
+            // attribute a key to the exact admitted event at this frontier.
+            let mut signing_key_generation = None;
+            if let Some(hash) = &cursor.tip_event_hash
+                && let Some(position) = cursor.last_seq.checked_add(1)
+                && let Some(row) = connection.get_mesh_import_ledger_event(
+                    workspace_id,
+                    &cursor.origin_node_id,
+                    &cursor.origin_workspace_id,
+                    position,
+                )?
+                && row.import_decision == "allow"
+                && row.event_hash == *hash
+                && let Ok(event) = serde_json::from_str::<InboundOriginEvent>(&row.event_json)
+                && event.team_id == team_id
+                && event.origin_node_id == cursor.origin_node_id
+                && event.seq == cursor.last_seq
+                && event.event_hash == *hash
+            {
+                signing_key_generation = Some(event.signing_key_generation);
+            }
+            cutoffs.push(RemovalCutoff {
+                origin_node_id: cursor.origin_node_id,
+                origin_workspace_id: Some(cursor.origin_workspace_id),
+                peer_id: Some(cursor.peer_id),
+                signing_key_generation,
+                seq: cursor.last_seq,
+                event_hash: cursor.tip_event_hash,
+                audit_hash: cursor.tip_audit_hash,
+                status: cursor.status,
+            });
+        }
+    }
+    Ok(cutoffs)
+}
+
+fn removal_plan(
+    connection: &DbConnection,
+    workspace_id: &str,
+    member_id: &str,
+) -> Result<Option<RemovalPlan>, OriginStreamError> {
+    let Some(member) = connection.get_team_member(member_id)? else {
+        return Ok(None);
+    };
+    let team_id = &member.team_id;
+    if member.is_self || member.state != "active" || team_is_paused(connection, team_id)? {
+        return Ok(None);
+    }
+    let members = connection.list_team_members(team_id)?;
+    let manifest = connection.team_manifest_events(team_id)?;
+    let mut roots = manifest.iter().filter(|event| {
+        event.seq == 0
+            && members.iter().any(|m| {
+                m.is_self
+                    && m.workspace_id == workspace_id
+                    && m.state == "active"
+                    && m.origin_node_id == event.origin_node_id
+            })
+    });
+    let Some(root) = roots.next() else {
+        return Ok(None);
+    };
+    if roots.next().is_some() {
+        return Ok(None);
+    }
+    let OriginEventPayload::Manifest(payload) = parse_stored_payload(root)? else {
+        return Ok(None);
+    };
+    let genesis_event_hash = match payload.operation.as_str() {
+        TEAM_CREATED_OPERATION => root.event_hash.clone(),
+        TEAM_JOINED_OPERATION => {
+            // A join event has its own hash. The confirmed grant carries
+            // the original team's genesis across the workspace boundary.
+            let Some(grant) = connection.confirmed_team_grant(team_id, &root.origin_node_id)?
+            else {
+                return Ok(None);
+            };
+            let grant = serde_json::from_str::<TeamJoinGrantedV1>(&grant)
+                .map_err(|error| OriginStreamError::PayloadInvalid(error.to_string()))?;
+            if grant.team_id != *team_id || grant.genesis_event_hash.is_empty() {
+                return Ok(None);
+            }
+            grant.genesis_event_hash
+        }
+        _ => return Ok(None),
+    };
+    let nodes = connection
+        .list_all_team_member_nodes()?
+        .into_iter()
+        .filter(|node| node.team_id == *team_id)
+        .map(TeamMemberNodeRecord::from)
+        .collect::<Vec<_>>();
+    let keys = connection
+        .team_signing_keys(team_id)?
+        .into_iter()
+        .map(TeamMemberNodeRecord::from)
+        .collect::<Vec<_>>();
+    let mut target_node_ids = BTreeSet::from([member.origin_node_id.clone()]);
+    target_node_ids.extend(
+        nodes
+            .iter()
+            .filter(|n| n.member_id == member_id)
+            .map(|n| n.node_id.clone()),
+    );
+    // Match get_team_member_node's precedence for a rotated or revoked key.
+    let mut bindings = std::collections::BTreeMap::new();
+    for node in nodes
+        .iter()
+        .chain(&keys)
+        .filter(|n| n.member_id == member_id)
+    {
+        bindings.insert((&node.node_id, node.signing_key_generation), node);
+    }
+    let active_signing_keys = bindings
+        .into_values()
+        .filter(|n| n.state == "active")
+        .cloned()
+        .collect();
+    let mut origins = members
+        .iter()
+        .filter(|m| m.state == "active")
+        .map(|m| m.origin_node_id.clone())
+        .collect::<BTreeSet<_>>();
+    origins.extend(
+        nodes
+            .iter()
+            .filter(|n| n.state == "active")
+            .map(|n| n.node_id.clone()),
+    );
+    origins.extend(target_node_ids.iter().cloned());
+    let mut peers = Vec::new();
+    let mut routes = Vec::new();
+    for peer in connection.list_mesh_peers(workspace_id)? {
+        if !origins.contains(&peer.origin_node_id) {
+            continue;
+        }
+        let transport = peer.transport_identity.as_ref().map(|t| {
+            (
+                &t.tailnet_id,
+                &t.stable_node_id,
+                &t.current_node_pubkey,
+                t.key_generation,
+            )
+        });
+        routes.push(removal_digest(&(
+            &peer.peer_id,
+            &peer.origin_node_id,
+            peer.enabled,
+            &peer.policy_summary_json,
+            transport,
+            connection.mesh_lane_grant_generation(workspace_id, &peer.peer_id)?,
+        ))?);
+        if peer.enabled && target_node_ids.contains(&peer.origin_node_id) {
+            peers.push(peer);
+        }
+    }
+    let invalidated_invite_ids = connection
+        .list_team_pending_invites(team_id)?
+        .into_iter()
+        .filter(|i| i.status == "pending")
+        .map(|i| i.invite_id)
+        .collect();
+    // No global revision counter exists. Hash the complete ordered revisions
+    // and exclude volatile observation times that have no authority effect.
+    let manifest_generation = removal_digest(
+        &manifest
+            .iter()
+            .map(|row| (&row.origin_node_id, row.seq, &row.event_hash))
+            .collect::<Vec<_>>(),
+    )?;
+    let materializer_generation = removal_digest(&(
+        workspace_id,
+        &root.origin_node_id,
+        members
+            .iter()
+            .cloned()
+            .map(team_member_record)
+            .collect::<Vec<_>>(),
+        nodes,
+        keys,
+        routes,
+        connection.team_pause_generation(team_id)?,
+        connection
+            .get_team_idp_policy(team_id)?
+            .map(|policy| policy.policy_generation),
+        connection.team_invite_auth_floor(team_id)?,
+    ))?;
+    let audience = members
+        .into_iter()
+        .filter(|m| m.state == "active" && m.member_id != member_id)
+        .collect::<Vec<_>>();
+    let mut report = TeamRemovalReport {
+        schema: TEAM_MEMBER_REMOVE_SCHEMA_V1,
+        command: "team members remove",
+        state: "preview",
+        member_id: member_id.to_owned(),
+        team_id: team_id.clone(),
+        origin_node_id: member.origin_node_id.clone(),
+        display_name: member.display_name.clone(),
+        genesis_event_hash,
+        manifest_generation,
+        materializer_generation,
+        target_node_ids,
+        active_signing_keys,
+        origin_cutoffs: removal_cutoffs(connection, team_id, workspace_id, &origins)?,
+        remaining_members: audience.iter().cloned().map(team_member_record).collect(),
+        acknowledgement_audience: audience.iter().map(|m| m.member_id.clone()).collect(),
+        affected_peer_ids: peers.iter().map(|p| p.peer_id.clone()).collect(),
+        invalidated_invite_ids,
+        warning: "Removal disables the listed routes and revokes pending invites. Already-synced copies cannot be erased. No shareWithdraw is sent. Other members remain exposed until they apply the removal.",
+        preview_hash: String::new(),
+        removal_event_hash: None,
+        acknowledged_member_ids: Vec::new(),
+        pending_member_ids: Vec::new(),
+    };
+    report.preview_hash = removal_digest(&report)?;
+    Ok(Some(RemovalPlan {
+        report,
+        member,
+        author: root.origin_node_id.clone(),
+        audience,
+        peers,
+    }))
+}
+
+/// Return one coherent review without opening a writer or loading private keys.
+pub fn preview_team_member_removal(
+    connection: &DbConnection,
+    workspace_id: &str,
+    member_id: &str,
+) -> Result<Option<TeamRemovalReport>, OriginStreamError> {
+    connection.begin_read_snapshot()?;
+    let plan = removal_plan(connection, workspace_id, member_id);
+    connection.rollback_read_snapshot()?;
+    Ok(plan?.map(|plan| plan.report))
+}
+
+/// A missing result means the review is stale, including a repeated apply.
 pub fn remove_team_member(
     connection: &DbConnection,
     workspace_id: &str,
     member_id: &str,
+    preview_hash: &str,
     produced_at: &str,
     workspace_path: Option<&std::path::Path>,
-) -> Result<TeamMemberMutationReport, OriginStreamError> {
-    let member = connection
-        .get_team_member(member_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .ok_or_else(|| OriginStreamError::Encode("unknown member".to_owned()))?;
-    if member.is_self {
-        return leave_local_team(connection, workspace_id, produced_at, workspace_path);
-    }
-    mutate_member_state(
-        connection,
-        workspace_id,
-        &member,
-        "removed",
-        TEAM_MEMBER_REMOVED_OPERATION,
-        TEAM_MEMBER_REMOVE_SCHEMA_V1,
-        "team members remove",
-        produced_at,
-        workspace_path,
-    )
+) -> Result<Option<TeamRemovalReport>, OriginStreamError> {
+    connection.with_transaction_error(|| {
+        let Some(plan) = removal_plan(connection, workspace_id, member_id)? else {
+            return Ok(None);
+        };
+        let mut report = plan.report;
+        if report.preview_hash != preview_hash {
+            return Ok(None);
+        }
+        check_invite_floor(connection, &report.team_id, produced_at)?;
+        let hash = append_member_removal(
+            connection,
+            workspace_id,
+            &plan.member,
+            &plan.author,
+            &plan.audience,
+            Some(&report),
+            produced_at,
+            workspace_path,
+        )?;
+        disable_removed_peers(connection, plan.peers)?;
+        for id in &report.invalidated_invite_ids {
+            if !connection.revoke_team_pending_invite(id, produced_at)? {
+                return Err(OriginStreamError::Db(
+                    "pending invitation changed during removal".to_owned(),
+                ));
+            }
+        }
+        report.state = "removed";
+        report.removal_event_hash = Some(hash);
+        for m in plan.audience {
+            if m.is_self {
+                report.acknowledged_member_ids.push(m.member_id);
+            } else {
+                report.pending_member_ids.push(m.member_id);
+            }
+        }
+        Ok(Some(report))
+    })
 }
 
 /// Mark the local self member removed.
@@ -5504,131 +6374,174 @@ pub fn leave_local_team(
     produced_at: &str,
     workspace_path: Option<&std::path::Path>,
 ) -> Result<TeamMemberMutationReport, OriginStreamError> {
-    let member = connection
-        .list_all_team_members()
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .into_iter()
-        .find(|row| row.is_self)
-        .ok_or_else(|| OriginStreamError::Encode("no local self member".to_owned()))?;
-    mutate_member_state(
-        connection,
-        workspace_id,
-        &member,
-        "removed",
-        TEAM_LEFT_OPERATION,
-        TEAM_LEAVE_SCHEMA_V1,
-        "team leave",
-        produced_at,
-        workspace_path,
-    )
+    connection.with_transaction_error(|| {
+        let member = connection
+            .list_all_team_members()?
+            .into_iter()
+            .find(|row| {
+                row.is_self
+                    && row.workspace_id == workspace_id
+                    && row.bound_via != "member_added_node"
+            })
+            .ok_or_else(|| OriginStreamError::Encode("no local self member".to_owned()))?;
+        let mut mesh_primitives = vec!["team_members"];
+        if member.state != "removed" {
+            if team_is_paused(connection, &member.team_id)? {
+                return Err(OriginStreamError::Encode(
+                    "team is paused; resume before changing membership".to_owned(),
+                ));
+            }
+            let audience = connection
+                .list_team_members(&member.team_id)?
+                .into_iter()
+                .filter(|row| row.state == "active" && row.member_id != member.member_id)
+                .collect::<Vec<_>>();
+            append_member_removal(
+                connection,
+                workspace_id,
+                &member,
+                &member.origin_node_id,
+                &audience,
+                None,
+                produced_at,
+                workspace_path,
+            )?;
+            mesh_primitives.extend([
+                "mesh_origin_events.append",
+                "team_member_nodes",
+                "team_member_signing_keys",
+                "team_invite_auth_floor",
+                "team_removal_acknowledgements",
+            ]);
+        }
+        Ok(TeamMemberMutationReport {
+            schema: TEAM_LEAVE_SCHEMA_V1,
+            command: "team leave",
+            team_id: member.team_id,
+            member_id: member.member_id,
+            origin_node_id: member.origin_node_id,
+            state: "removed".to_owned(),
+            mesh_primitives,
+        })
+    })
 }
 
-fn mutate_member_state(
+fn disable_removed_peers(
+    connection: &DbConnection,
+    peers: Vec<crate::db::StoredMeshPeer>,
+) -> Result<(), OriginStreamError> {
+    for peer in peers {
+        connection.upsert_mesh_peer_with_grant_invalidation_in_current_transaction(
+            &UpsertMeshPeerInput {
+                workspace_id: peer.workspace_id,
+                peer_id: peer.peer_id,
+                origin_node_id: peer.origin_node_id,
+                display_name: peer.display_name,
+                policy_summary_json: peer.policy_summary_json,
+                enabled: false,
+                last_seen_at: Some(peer.last_seen_at),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn existing_member_signer(
+    connection: &DbConnection,
+    path: &std::path::Path,
+    local_origin: &str,
+) -> Result<Ed25519OriginSigner, OriginStreamError> {
+    use crate::mesh::key_store::{MeshKeyStore, SigningKeyClass};
+
+    let unavailable =
+        || OriginStreamError::Encode("active team signing key unavailable".to_owned());
+    let store = MeshKeyStore::open_existing(path)
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    let key = store
+        .load_signing_key(local_origin, SigningKeyClass::Current)
+        .map_err(|_| unavailable())?
+        .ok_or_else(unavailable)?;
+    let signer = Ed25519OriginSigner::from_seed(key.generation.get(), key.seed.as_bytes());
+    let binding = connection
+        .get_team_member_node(local_origin, key.generation.get())?
+        .ok_or_else(unavailable)?;
+    if binding.state != "active"
+        || binding.verifying_key_hex != hex_encode(&signer.verifying_key_bytes())
+    {
+        return Err(unavailable());
+    }
+    Ok(signer)
+}
+
+fn append_member_removal(
     connection: &DbConnection,
     workspace_id: &str,
-    member: &crate::db::StoredTeamMember,
-    state: &str,
-    operation: &str,
-    schema: &'static str,
-    command: &'static str,
+    member: &StoredTeamMember,
+    local_origin: &str,
+    audience: &[StoredTeamMember],
+    review: Option<&TeamRemovalReport>,
     produced_at: &str,
     workspace_path: Option<&std::path::Path>,
-) -> Result<TeamMemberMutationReport, OriginStreamError> {
-    if member.state == state {
-        return Ok(TeamMemberMutationReport {
-            schema,
-            command,
-            team_id: member.team_id.clone(),
-            member_id: member.member_id.clone(),
-            origin_node_id: member.origin_node_id.clone(),
-            state: member.state.clone(),
-            mesh_primitives: vec!["team_members"],
-        });
-    }
-    if team_is_paused(connection, &member.team_id)? {
-        return Err(OriginStreamError::Encode(
-            "team is paused; resume before changing membership".to_owned(),
-        ));
-    }
-    let members = connection
-        .list_all_team_members()
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    let local_origin = members
-        .iter()
-        .find(|row| row.is_self)
-        .map(|row| row.origin_node_id.clone())
-        .unwrap_or_else(|| member.origin_node_id.clone());
-    let audience = members
-        .into_iter()
-        .filter(|row| row.state == "active" && row.member_id != member.member_id)
-        .collect::<Vec<_>>();
+) -> Result<String, OriginStreamError> {
+    let mut document_payload = serde_json::json!({
+        "memberId": member.member_id,
+        "originNodeId": member.origin_node_id,
+        "displayName": member.display_name,
+    });
+    let operation = if let Some(review) = review {
+        document_payload["previewHash"] = serde_json::json!(review.preview_hash);
+        document_payload["targetNodeIds"] = serde_json::json!(review.target_node_ids);
+        document_payload["originCutoffs"] = serde_json::json!(review.origin_cutoffs);
+        TEAM_MEMBER_REMOVED_OPERATION
+    } else {
+        TEAM_LEFT_OPERATION
+    };
     let hex = blake3::hash(format!("{}:{operation}:{}", member.member_id, produced_at).as_bytes())
         .to_hex();
     let payload = OriginEventPayload::Manifest(ManifestEventPayload {
         operation: operation.to_owned(),
         document_id: format!("tdoc_{}", &hex.as_str()[..24]),
         predecessor_revision_id: None,
-        document_payload: serde_json::json!({
-            "memberId": member.member_id,
-            "originNodeId": member.origin_node_id,
-            "displayName": member.display_name,
-        }),
+        document_payload,
     });
     let ed25519 = workspace_path
-        .map(|path| Ed25519OriginSigner::load_or_create(path, &local_origin, produced_at))
+        .map(|path| existing_member_signer(connection, path, local_origin))
         .transpose()?;
     let mac = LocalOriginSigner::for_workspace(workspace_id);
     let signer: &dyn OriginSigner = ed25519
         .as_ref()
         .map(|signer| signer as &dyn OriginSigner)
         .unwrap_or(&mac);
-    let appended = append_origin_event(
+    let appended = append_origin_event_in_current_transaction(
         connection,
         signer,
         &OriginAppendRequest {
             team_id: &member.team_id,
-            origin_node_id: &local_origin,
+            origin_node_id: local_origin,
             payload,
             required_features: Vec::new(),
             produced_at,
             body_nonce: None,
         },
     )?;
-    connection
-        .set_team_member_state(&member.member_id, state)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    connection
-        .revoke_team_member_nodes(&member.member_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    connection
-        .raise_team_invite_auth_floor(&member.team_id, produced_at, produced_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    if state == "removed" {
-        seed_team_removal_acknowledgements(
-            connection,
-            &member.team_id,
-            &local_origin,
-            &appended.event_hash,
-            appended.seq,
-            &audience,
-            produced_at,
-        )?;
+    if !connection.set_team_member_state(&member.member_id, "removed")? {
+        return Err(OriginStreamError::Db(
+            "member disappeared during removal".to_owned(),
+        ));
     }
-    Ok(TeamMemberMutationReport {
-        schema,
-        command,
-        team_id: member.team_id.clone(),
-        member_id: member.member_id.clone(),
-        origin_node_id: member.origin_node_id.clone(),
-        state: state.to_owned(),
-        mesh_primitives: vec![
-            "mesh_origin_events.append",
-            "team_members",
-            "team_member_nodes",
-            "team_invite_auth_floor",
-            "team_removal_acknowledgements",
-        ],
-    })
+    connection.revoke_team_member_nodes(&member.member_id)?;
+    connection.raise_team_invite_auth_floor(&member.team_id, produced_at, produced_at)?;
+    seed_team_removal_acknowledgements(
+        connection,
+        &member.team_id,
+        local_origin,
+        &appended.event_hash,
+        appended.seq,
+        audience,
+        produced_at,
+    )?;
+    Ok(appended.event_hash)
 }
 
 fn seed_team_removal_acknowledgements(
@@ -5657,47 +6570,371 @@ fn seed_team_removal_acknowledgements(
     Ok(())
 }
 
-/// Mark audience rows applied once a peer cursor covers the removal seq.
-pub fn advance_team_removal_acknowledgements(
+/// Called only after admission and signature verification. A peer cursor
+/// measures what *we* read from that peer. Only its signed application
+/// receipt can acknowledge what it applied from our stream.
+pub(super) fn persist_admitted_manifest(
     connection: &DbConnection,
-    workspace_id: &str,
-    acknowledged_at: &str,
-) -> Result<usize, OriginStreamError> {
-    let cursors = connection
-        .list_mesh_peer_cursors(workspace_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-    let mut marked = 0_usize;
-    for cursor in cursors {
-        if matches!(cursor.status.as_str(), "blocked" | "quarantined") {
-            continue;
-        }
-        marked = marked.saturating_add(
-            connection
-                .acknowledge_team_removal_acks_for_origin(
-                    &cursor.origin_node_id,
-                    cursor.last_seq,
-                    acknowledged_at,
-                )
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?,
-        );
+    workspace_path: &std::path::Path,
+    row: &InsertMeshImportLedgerEventInput,
+    event: &InboundOriginEvent,
+) -> Result<(), OriginStreamError> {
+    let manifest = serde_json::from_value::<ManifestEventPayload>(event.payload.clone())
+        .map_err(|error| OriginStreamError::PayloadInvalid(error.to_string()))?;
+    if !matches!(
+        manifest.operation.as_str(),
+        TEAM_MEMBER_REMOVED_OPERATION | TEAM_REMOVAL_APPLIED_OPERATION
+    ) {
+        connection.insert_mesh_import_ledger_event(row)?;
+        return Ok(());
     }
-    Ok(marked)
+    let invalid = || OriginStreamError::PayloadInvalid("unbound team removal".to_owned());
+    let team_id = &event.team_id;
+    let workspace_id = &row.workspace_id;
+    let document = &manifest.document_payload;
+    connection.with_transaction_error(|| {
+        let members = connection.list_team_members(team_id)?;
+        let active = |m: &StoredTeamMember| m.workspace_id == *workspace_id && m.state == "active";
+        let author = members
+            .iter()
+            .find(|m| active(m) && !m.is_self && m.origin_node_id == event.origin_node_id)
+            .ok_or_else(invalid)?;
+        let local = members
+            .iter()
+            .find(|m| active(m) && m.is_self && m.bound_via != "member_added_node")
+            .ok_or_else(invalid)?;
+        if team_is_paused(connection, team_id)?
+            || row.import_decision != "allow"
+            || row.origin_node_id != author.origin_node_id
+            || row.event_hash != event.event_hash
+            || event.seq == 0
+        {
+            return Err(invalid());
+        }
+        // Signed streams start at zero. The prior event occupies ledger
+        // position event.seq. Never materialize a detached suffix.
+        let previous = connection
+            .get_mesh_import_ledger_event(
+                workspace_id,
+                &event.origin_node_id,
+                &row.origin_workspace_id,
+                event.seq,
+            )?
+            .ok_or_else(invalid)?;
+        if event.prev_event_hash.as_ref() != Some(&previous.event_hash) {
+            return Err(invalid());
+        }
+        let stored = connection.insert_mesh_import_ledger_event(row)?;
+        if stored.import_decision != "allow" {
+            return Err(invalid());
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        if manifest.operation == TEAM_REMOVAL_APPLIED_OPERATION {
+            let hash = document["removalEventHash"].as_str().ok_or_else(invalid)?;
+            connection.acknowledge_team_removal(team_id, hash, &author.origin_node_id, &now)?;
+            return Ok(());
+        }
+
+        // Member IDs are local surrogates. Match the signed origin and
+        // derive any additional keys and route effects from local bindings.
+        let target = document["originNodeId"].as_str().ok_or_else(invalid)?;
+        if !target.starts_with("node_")
+            || target == author.origin_node_id
+            || document["previewHash"].as_str().is_none()
+            || members
+                .iter()
+                .any(|m| m.is_self && m.origin_node_id == target)
+        {
+            return Err(invalid());
+        }
+        for existing in connection.team_manifest_events(team_id)? {
+            if let OriginEventPayload::Manifest(payload) = parse_stored_payload(&existing)?
+                && payload.operation == TEAM_REMOVAL_APPLIED_OPERATION
+                && payload.document_payload["removalEventHash"] == event.event_hash
+            {
+                return Ok(());
+            }
+        }
+        let signer = existing_member_signer(connection, workspace_path, &local.origin_node_id)?;
+        let mut targets = BTreeSet::from([target.to_owned()]);
+        if let Some(member) = members.iter().find(|m| m.origin_node_id == target) {
+            for node in connection.list_all_team_member_nodes()? {
+                if node.team_id == *team_id && node.member_id == member.member_id {
+                    targets.insert(node.node_id);
+                }
+            }
+            connection.set_team_member_state(&member.member_id, "removed")?;
+            connection.revoke_team_member_nodes(&member.member_id)?;
+        }
+        let peers = connection
+            .list_mesh_peers(workspace_id)?
+            .into_iter()
+            .filter(|peer| peer.enabled && targets.contains(&peer.origin_node_id))
+            .collect();
+        disable_removed_peers(connection, peers)?;
+        let payload = OriginEventPayload::Manifest(ManifestEventPayload {
+            operation: TEAM_REMOVAL_APPLIED_OPERATION.to_owned(),
+            document_id: manifest.document_id.clone(),
+            predecessor_revision_id: None,
+            document_payload: serde_json::json!({
+                "originNodeId": target,
+                "removalEventHash": event.event_hash,
+            }),
+        });
+        append_origin_event_in_current_transaction(
+            connection,
+            &signer,
+            &OriginAppendRequest {
+                team_id,
+                origin_node_id: &local.origin_node_id,
+                payload,
+                required_features: Vec::new(),
+                produced_at: &now,
+                body_nonce: None,
+            },
+        )?;
+        Ok(())
+    })
 }
 
-/// Mark audience rows applied for one origin without a peer-cursor row.
-pub fn acknowledge_team_removal_audience(
+/// Both initial sync and later rounds call this after signature and import
+/// admission. Keep the projection, its receiver identity and receipt atomic.
+pub(super) fn persist_admitted_memory(
     connection: &DbConnection,
-    audience_origin_node_id: &str,
-    applied_seq: u64,
-    acknowledged_at: &str,
-) -> Result<usize, OriginStreamError> {
-    connection
-        .acknowledge_team_removal_acks_for_origin(
-            audience_origin_node_id,
-            applied_seq,
-            acknowledged_at,
-        )
-        .map_err(|error| OriginStreamError::Db(error.to_string()))
+    row: &InsertMeshImportLedgerEventInput,
+    event: &InboundOriginEvent,
+) -> Result<(), OriginStreamError> {
+    let payload = serde_json::from_value::<MemoryEventPayload>(event.payload.clone())
+        .map_err(|error| OriginStreamError::PayloadInvalid(error.to_string()))?;
+    if row.import_decision != "allow"
+        || row.origin_node_id != event.origin_node_id
+        || row.event_hash != event.event_hash
+        || event.seq.checked_add(1) != Some(row.seq)
+        || !payload.logical_memory_id.starts_with("mem_")
+        || payload.logical_memory_id.len() <= 6
+    {
+        return Err(OriginStreamError::PayloadInvalid(
+            "unbound memory event".to_owned(),
+        ));
+    }
+    let mut receipt = row.clone();
+    receipt
+        .logical_memory_id
+        .clone_from(&payload.logical_memory_id);
+    receipt.event_kind = match payload.operation {
+        MemoryEventOperation::Create => "create",
+        MemoryEventOperation::Revise => "revise",
+        MemoryEventOperation::Tombstone => "tombstone",
+        MemoryEventOperation::ShareWithdraw => "shareWithdraw",
+    }
+    .to_owned();
+    receipt.body_cache_key = inbound_body_is_fetchable(payload.body_representation.as_deref())
+        .then(|| team_body_cache_key(&payload.logical_memory_id));
+    connection.with_transaction_error(|| {
+        receipt.local_memory_id =
+            project_inbound_team_memory(connection, &row.workspace_id, event)?;
+        let stored = connection.insert_mesh_import_ledger_event(&receipt)?;
+        if !memory_receipt_matches(&stored, event)
+            || serde_json::from_str::<InboundOriginEvent>(&stored.event_json)
+                .ok()
+                .as_ref()
+                != Some(event)
+        {
+            return Err(OriginStreamError::PayloadInvalid(
+                "memory import refused".to_owned(),
+            ));
+        }
+        if payload.operation == MemoryEventOperation::ShareWithdraw {
+            apply_peer_withdrawal(connection, &stored, event, &payload.logical_memory_id)?;
+        }
+        Ok(())
+    })
+}
+
+fn memory_receipt_matches(row: &StoredMeshImportLedgerEvent, event: &InboundOriginEvent) -> bool {
+    row.import_decision == "allow"
+        && event.payload_schema == crate::mesh::origin_stream::MEMORY_EVENT_PAYLOAD_SCHEMA_V1
+        && event.origin_node_id == row.origin_node_id
+        && event.seq.checked_add(1) == Some(row.seq)
+        && event.prev_event_hash == row.prev_event_hash
+        && event.event_hash == row.event_hash
+        && row.content_hash == row.event_hash
+}
+
+fn admitted_memory_event(
+    row: &StoredMeshImportLedgerEvent,
+) -> Option<(InboundOriginEvent, MemoryEventPayload)> {
+    let event = serde_json::from_str::<InboundOriginEvent>(&row.event_json).ok()?;
+    if !memory_receipt_matches(row, &event) {
+        return None;
+    }
+    let payload = serde_json::from_value::<MemoryEventPayload>(event.payload.clone()).ok()?;
+    Some((event, payload))
+}
+
+fn verified_peer_event(
+    connection: &DbConnection,
+    workspace_id: &str,
+    event: &InboundOriginEvent,
+) -> Result<bool, OriginStreamError> {
+    // Key lineage rows describe a generation and may carry no team ID.
+    // Membership binds both endpoints to this workspace. The verifier
+    // independently checks the exact active signing generation below.
+    let members = connection.list_team_members(&event.team_id)?;
+    let active =
+        |member: &StoredTeamMember| member.workspace_id == workspace_id && member.state == "active";
+    let local = members
+        .iter()
+        .find(|member| active(member) && member.is_self && !member.origin_node_id.is_empty())
+        .ok_or_else(|| {
+            OriginStreamError::PayloadInvalid(
+                "cannot verify a peer memory without an active local team identity".to_owned(),
+            )
+        })?;
+    if !members.iter().any(|member| {
+        active(member) && !member.is_self && member.origin_node_id == event.origin_node_id
+    }) {
+        return Ok(false);
+    }
+    Ok(crate::mesh::origin_stream::classify_inbound(
+        connection,
+        &TeamMemberKeyVerifier { connection },
+        &local.origin_node_id,
+        &BTreeSet::new(),
+        event,
+    )? == IngestDisposition::Applied)
+}
+
+/// Duplicate sync already checked the wire signature. A positive duplicate
+/// count must also mean that this receiver has applied the withdrawal.
+pub(super) fn repair_duplicate_withdrawal(
+    connection: &DbConnection,
+    row: &StoredMeshImportLedgerEvent,
+    event: &InboundOriginEvent,
+) -> Result<(), OriginStreamError> {
+    if event.payload_schema != crate::mesh::origin_stream::MEMORY_EVENT_PAYLOAD_SCHEMA_V1
+        || event
+            .payload
+            .get("operation")
+            .and_then(serde_json::Value::as_str)
+            != Some("shareWithdraw")
+    {
+        return Ok(());
+    }
+    let (stored, payload) = admitted_memory_event(row)
+        .filter(|(stored, _)| stored == event)
+        .ok_or_else(|| OriginStreamError::PayloadInvalid("unbound replay".to_owned()))?;
+    connection.with_transaction_error(|| {
+        apply_peer_withdrawal(connection, row, &stored, &payload.logical_memory_id)?;
+        Ok(())
+    })
+}
+
+/// A signed withdrawal requests cooperative invalidation on a receiving
+/// node. Its scope is the origin's logical memory, even if the publisher
+/// has advanced to another revision. Always called inside a transaction.
+fn apply_peer_withdrawal(
+    connection: &DbConnection,
+    row: &StoredMeshImportLedgerEvent,
+    event: &InboundOriginEvent,
+    logical_id: &str,
+) -> Result<bool, OriginStreamError> {
+    let invalid = || OriginStreamError::PayloadInvalid("unbound body withdrawal".to_owned());
+    let previous = connection
+        .get_mesh_import_ledger_event(
+            &row.workspace_id,
+            &row.origin_node_id,
+            &row.origin_workspace_id,
+            event.seq,
+        )?
+        .ok_or_else(invalid)?;
+    if previous.import_decision != "allow"
+        || event.prev_event_hash.as_ref() != Some(&previous.event_hash)
+    {
+        return Err(invalid());
+    }
+    let key = team_body_cache_key(logical_id);
+    let body = connection.get_mesh_body_cache_metadata(&row.workspace_id, &key)?;
+    if body.as_ref().is_some_and(|body| {
+        body.origin_node_id != event.origin_node_id
+            || body.logical_memory_id != logical_id
+            || body_ref_field(body, "revisionId").is_some()
+            || matches!(
+                body.cache_status.as_str(),
+                "invalidated_pending_purge" | "evicted" | "purged"
+            )
+    }) {
+        return Ok(false);
+    }
+    if !verified_peer_event(connection, &row.workspace_id, event)? {
+        return Err(invalid());
+    }
+    // New references give the exact primary key. A legacy row may only
+    // carry the original signed ID, which differs from the ledger ID.
+    let position = body.as_ref().and_then(|body| {
+        let raw = body.body_ref_json.as_deref()?;
+        serde_json::from_str::<serde_json::Value>(raw)
+            .ok()?
+            .get("originSeq")?
+            .as_u64()?
+            .checked_add(1)
+    });
+    let seq = if let Some(seq) = position {
+        seq
+    } else {
+        let id = body
+            .as_ref()
+            .and_then(|body| body_ref_field(body, "originEventId"));
+        let Some(seq) = connection.prior_mesh_body_create_seq(row, logical_id, id.as_deref())?
+        else {
+            return if body.is_some() {
+                Err(invalid())
+            } else {
+                Ok(false)
+            };
+        };
+        seq
+    };
+    let receipt = connection
+        .get_mesh_import_ledger_event(
+            &row.workspace_id,
+            &row.origin_node_id,
+            &row.origin_workspace_id,
+            seq,
+        )?
+        .ok_or_else(invalid)?;
+    let (create, source) = admitted_memory_event(&receipt).ok_or_else(invalid)?;
+    if seq >= row.seq
+        || create.team_id != event.team_id
+        || source.operation != MemoryEventOperation::Create
+        || source.logical_memory_id != logical_id
+        || !inbound_body_is_fetchable(source.body_representation.as_deref())
+        || !verified_peer_event(connection, &row.workspace_id, &create)?
+    {
+        return Err(invalid());
+    }
+    let id = inbound_team_memory_id(&create.event_hash).ok_or_else(invalid)?;
+    let body = match body {
+        Some(body) => body,
+        None => {
+            // A replayed create must never open a window for a late fetch.
+            record_inbound_body_placeholder(connection, &row.workspace_id, &create, &source, &id)?;
+            connection
+                .get_mesh_body_cache_metadata(&row.workspace_id, &key)?
+                .ok_or_else(invalid)?
+        }
+    };
+    if body_ref_field(&body, "originEventId").as_ref() != Some(&create.event_id)
+        || body_ref_field(&body, "localMemoryId").is_some_and(|local| local != id)
+        || source.body_commitment != body.content_hash
+    {
+        return Err(invalid());
+    }
+    let mut unavailable = UpsertMeshBodyCacheMetadataInput::from(&body);
+    unavailable.cache_status = "invalidated_pending_purge".to_owned();
+    unavailable.cached_at = Some(chrono::Utc::now().to_rfc3339());
+    connection.upsert_mesh_body_cache_metadata(&unavailable)?;
+    Ok(true)
 }
 
 /// Project an applied inbound memory event into the local memory table.
@@ -5753,7 +6990,7 @@ pub fn project_inbound_team_memory(
                 workspace_id: workspace_id.to_owned(),
                 level: level.to_owned(),
                 kind: kind.to_owned(),
-                content: format!("[ee.team.history] {} {}", kind, payload.body_commitment),
+                content: team_history_stub(kind, &payload.body_commitment),
                 workflow_id: None,
                 confidence: 0.5,
                 utility: 0.5,
@@ -5864,10 +7101,84 @@ fn inbound_team_memory_id(event_hash: &str) -> Option<String> {
     Some(crate::models::MemoryId::from_uuid(uuid::Uuid::from_bytes(bytes)).to_string())
 }
 
-/// Replay allowed import-ledger memory events onto local stub rows.
-///
-/// Sync may persist the ledger and crash before `project_inbound_team_memory`.
-/// Steward rematerializes those stubs; body bytes stay off the wire.
+/// A damaged control is not evidence of a withdrawal, but neither is it
+/// permission to recreate a fetchable body. Legacy receipts used "create"
+/// for every operation, so check the JSON even if the typed decode failed.
+fn identifies_withdrawal(row: &StoredMeshImportLedgerEvent) -> bool {
+    row.event_kind == "shareWithdraw"
+        || serde_json::from_str::<serde_json::Value>(&row.event_json).is_ok_and(|value| {
+            value
+                .get("payloadSchema")
+                .and_then(serde_json::Value::as_str)
+                == Some(crate::mesh::origin_stream::MEMORY_EVENT_PAYLOAD_SCHEMA_V1)
+                && value
+                    .pointer("/payload/operation")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("shareWithdraw")
+        })
+}
+
+/// Pages are ordered by stream and sequence. Visit controls separately so a
+/// withdrawal on a later page still precedes the first fetchable projection.
+fn visit_admitted_memories(
+    connection: &DbConnection,
+    workspace_id: &str,
+    team_id: &str,
+    operation: MemoryEventOperation,
+    mut visit: impl FnMut(
+        &StoredMeshImportLedgerEvent,
+        &InboundOriginEvent,
+        &MemoryEventPayload,
+    ) -> Result<(), OriginStreamError>,
+) -> Result<usize, OriginStreamError> {
+    const PAGE: u32 = 128;
+    let mut cursor = None;
+    let mut inspected = 0_usize;
+    let controls = operation == MemoryEventOperation::ShareWithdraw;
+    let mut first_invalid = None;
+    loop {
+        let mut rows = connection.admitted_mesh_import_page(workspace_id, cursor.as_ref(), PAGE)?;
+        for row in &rows {
+            let result = match admitted_memory_event(row) {
+                Some((event, payload))
+                    if event.team_id == team_id && payload.operation == operation =>
+                {
+                    inspected = inspected.saturating_add(1);
+                    visit(row, &event, &payload)
+                }
+                Some((event, _))
+                    if controls
+                        && event.team_id == team_id
+                        && row.event_kind == "shareWithdraw" =>
+                {
+                    Err(OriginStreamError::PayloadInvalid(
+                        "withdrawal receipt has conflicting operations".to_owned(),
+                    ))
+                }
+                None if controls && identifies_withdrawal(row) => Err(
+                    OriginStreamError::PayloadInvalid("unbound withdrawal receipt".to_owned()),
+                ),
+                _ => continue,
+            };
+            // Each control has its own transaction. Finish independent
+            // invalidations, then fail before the create pass. Storage errors
+            // still stop the scan immediately.
+            if let Err(error) = result {
+                if !controls || !matches!(error, OriginStreamError::PayloadInvalid(_)) {
+                    return Err(error);
+                }
+                first_invalid.get_or_insert(error);
+            }
+        }
+        if rows.len() < PAGE as usize {
+            return first_invalid.map_or(Ok(inspected), Err);
+        }
+        cursor = rows.pop();
+    }
+}
+
+/// Apply outstanding withdrawals before rebuilding any fetchable stubs.
+/// Each invalidation commits separately from fallible index work.
 pub fn reconcile_inbound_team_memories(
     connection: &DbConnection,
     workspace_id: &str,
@@ -5876,44 +7187,70 @@ pub fn reconcile_inbound_team_memories(
         .into_iter()
         .next()
         .ok_or_else(|| OriginStreamError::Encode("no local team genesis".to_owned()))?;
-    let rows = connection
-        .list_mesh_import_ledger_events_for_workspace(workspace_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let mut applied_removals = 0_usize;
+    let withdrawals = visit_admitted_memories(
+        connection,
+        workspace_id,
+        &team.team_id,
+        MemoryEventOperation::ShareWithdraw,
+        |row, inbound, payload| {
+            if connection.with_transaction_error(|| {
+                apply_peer_withdrawal(connection, row, inbound, &payload.logical_memory_id)
+            })? {
+                applied_removals = applied_removals.saturating_add(1);
+            }
+            Ok(())
+        },
+    )?;
     let mut applied_additions = 0_usize;
-    let mut inspected = 0_usize;
-    for row in rows {
-        if row.import_decision != "allow" {
-            continue;
-        }
-        inspected = inspected.saturating_add(1);
-        let Some(memory_id) = inbound_team_memory_id(&row.event_hash) else {
-            continue;
-        };
-        if connection
-            .get_memory(&memory_id)
-            .map_err(|error| OriginStreamError::Db(error.to_string()))?
-            .is_some()
-        {
-            enqueue_inbound_memory_index_job(connection, workspace_id, &memory_id, "team-inbound")?;
-            continue;
-        }
-        let inbound = serde_json::from_str::<InboundOriginEvent>(&row.event_json)
-            .map_err(|error| OriginStreamError::PayloadInvalid(error.to_string()));
-        let Ok(inbound) = inbound else {
-            continue;
-        };
-        if project_inbound_team_memory(connection, workspace_id, &inbound)?.is_some() {
-            applied_additions = applied_additions.saturating_add(1);
-        }
-    }
+    let creates = visit_admitted_memories(
+        connection,
+        workspace_id,
+        &team.team_id,
+        MemoryEventOperation::Create,
+        |_, inbound, payload| {
+            let Some(memory_id) = inbound_team_memory_id(&inbound.event_hash) else {
+                return Ok(());
+            };
+            let fetchable = inbound_body_is_fetchable(payload.body_representation.as_deref());
+            if connection.get_memory(&memory_id)?.is_some()
+                && (!fetchable
+                    || connection
+                        .get_mesh_body_cache_metadata(
+                            workspace_id,
+                            &team_body_cache_key(&payload.logical_memory_id),
+                        )?
+                        .is_some())
+            {
+                // The existing projection may only need a failed index enqueue.
+                return enqueue_inbound_memory_index_job(
+                    connection,
+                    workspace_id,
+                    &memory_id,
+                    "team-inbound",
+                );
+            }
+            if connection.with_transaction_error(|| -> Result<bool, OriginStreamError> {
+                if fetchable && !verified_peer_event(connection, workspace_id, inbound)? {
+                    return Ok(false);
+                }
+                let missing = connection.get_memory(&memory_id)?.is_none();
+                project_inbound_team_memory(connection, workspace_id, inbound)?;
+                Ok(missing)
+            })? {
+                applied_additions = applied_additions.saturating_add(1);
+            }
+            Ok(())
+        },
+    )?;
     Ok(TeamReconcileReport {
         schema: TEAM_RECONCILE_SCHEMA_V1,
         command: "team memories reconcile",
         team_id: team.team_id,
         applied_additions,
-        applied_removals: 0,
-        inspected_events: inspected,
-        mesh_primitives: vec!["mesh_import_ledger", "memories"],
+        applied_removals,
+        inspected_events: withdrawals.saturating_add(creates),
+        mesh_primitives: vec!["mesh_import_ledger", "mesh_body_cache_metadata", "memories"],
     })
 }
 
@@ -6081,7 +7418,8 @@ pub fn rotate_local_signing_key(
     })
 }
 
-/// Replay local origin membership events onto `team_members` in seq order.
+/// Replay local membership events. A signed removal dominates additions
+/// regardless of cross-origin ordering.
 pub fn reconcile_local_team_membership(
     connection: &DbConnection,
     workspace_id: &str,
@@ -6091,9 +7429,17 @@ pub fn reconcile_local_team_membership(
         .next()
         .ok_or_else(|| OriginStreamError::Encode("no local team genesis".to_owned()))?;
     apply_imported_team_port_migrations(connection, workspace_id)?;
-    let rows = connection
-        .list_mesh_manifest_origin_events(256)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    // Reading the replay input inside the write fence prevents a stale
+    // addition from restoring a member removed by a concurrent command.
+    connection.with_transaction_error(|| reconcile_membership_rows(connection, workspace_id, team))
+}
+
+fn reconcile_membership_rows(
+    connection: &DbConnection,
+    workspace_id: &str,
+    team: TeamRecord,
+) -> Result<TeamReconcileReport, OriginStreamError> {
+    let rows = connection.team_manifest_events(&team.team_id)?;
     let mut desired: std::collections::BTreeMap<String, (String, String, String)> =
         std::collections::BTreeMap::new();
     let mut inspected = 0_usize;
@@ -6116,30 +7462,28 @@ pub fn reconcile_local_team_membership(
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or(team.display_name.as_str())
                     .to_owned();
-                desired.insert(
-                    origin_node_id,
-                    ("active".to_owned(), display_name, row.produced_at.clone()),
-                );
+                desired.entry(origin_node_id).or_insert_with(|| {
+                    ("active".to_owned(), display_name, row.produced_at.clone())
+                });
             }
-            TEAM_MEMBER_REMOVED_OPERATION | TEAM_LEFT_OPERATION => {
-                let origin_node_id = payload
+            TEAM_MEMBER_REMOVED_OPERATION
+            | TEAM_LEFT_OPERATION
+            | TEAM_REMOVAL_APPLIED_OPERATION => {
+                let mut origin_node_id = payload
                     .document_payload
                     .get("originNodeId")
                     .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        payload
-                            .document_payload
-                            .get("memberId")
-                            .and_then(serde_json::Value::as_str)
-                            .and_then(|member_id| {
-                                connection
-                                    .get_team_member(member_id)
-                                    .ok()
-                                    .flatten()
-                                    .map(|member| member.origin_node_id)
-                            })
-                    });
+                    .map(str::to_owned);
+                if origin_node_id.is_none()
+                    && let Some(id) = payload
+                        .document_payload
+                        .get("memberId")
+                        .and_then(serde_json::Value::as_str)
+                    && let Some(member) = connection.get_team_member(id)?
+                    && member.team_id == team.team_id
+                {
+                    origin_node_id = Some(member.origin_node_id);
+                }
                 let Some(origin_node_id) = origin_node_id else {
                     continue;
                 };
@@ -6161,16 +7505,12 @@ pub fn reconcile_local_team_membership(
     let mut applied_removals = 0_usize;
     for (origin_node_id, (state, display_name, produced_at)) in desired {
         if let Some(member) = find_member_by_origin_node(connection, &origin_node_id)? {
-            if member.state == state {
+            if member.team_id != team.team_id || member.state == state {
                 continue;
             }
-            connection
-                .set_team_member_state(&member.member_id, &state)
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+            connection.set_team_member_state(&member.member_id, &state)?;
             if state == "removed" {
-                connection
-                    .revoke_team_member_nodes(&member.member_id)
-                    .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+                connection.revoke_team_member_nodes(&member.member_id)?;
                 applied_removals = applied_removals.saturating_add(1);
             } else {
                 applied_additions = applied_additions.saturating_add(1);
@@ -6183,7 +7523,11 @@ pub fn reconcile_local_team_membership(
                 &origin_node_id,
                 &display_name,
                 origin_node_id == team.origin_node_id,
-                "reconcile",
+                if origin_node_id == team.origin_node_id {
+                    "team_genesis"
+                } else {
+                    "member_added_node"
+                },
                 &produced_at,
                 None,
             )?;
@@ -6282,6 +7626,19 @@ pub fn list_team_activity(
         .transpose()?;
     let mut events = Vec::new();
     let mut clock_anomalies = Vec::new();
+    // An old signed representation describes what was offered then. Only
+    // the current cache entry can say whether it is still available.
+    let available: BTreeSet<_> = connection
+        .list_mesh_body_cache_metadata(workspace_id)?
+        .into_iter()
+        .filter(|body| {
+            body.origin_node_id == team.origin_node_id
+                && body.origin_workspace_id == workspace_id
+                && body.cache_status == "available"
+                && !cache_record_expired(body)
+        })
+        .filter_map(|body| body_ref_field(&body, "originEventId"))
+        .collect();
     let origin_rows = connection
         .list_all_mesh_origin_events(&team.team_id, 1000)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
@@ -6312,8 +7669,8 @@ pub fn list_team_activity(
                 kind: payload.memory_kind.unwrap_or_else(|| "note".to_owned()),
                 level: payload.level.unwrap_or_else(|| "semantic".to_owned()),
                 produced_at: row.produced_at.clone(),
-                body_available: payload.body_representation.as_deref() == Some("exact")
-                    || payload.body_representation.as_deref() == Some("already_redacted"),
+                body_available: inbound_body_is_fetchable(payload.body_representation.as_deref())
+                    && available.contains(&row.event_id),
                 source: "origin_event".to_owned(),
             },
             Ok(OriginEventPayload::Manifest(payload)) => TeamActivityItem {
@@ -6345,6 +7702,7 @@ pub fn list_team_activity(
     let memories = connection
         .list_memories(workspace_id, None, false)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+    let mut bodies = TeamBodyVisibility::default();
     for memory in memories {
         if memory.trust_class != "peer_human_attested" {
             continue;
@@ -6385,6 +7743,8 @@ pub fn list_team_activity(
         {
             continue;
         }
+        let body_available =
+            !memory.content.starts_with("[ee.team.history]") && bodies.allows(connection, &memory);
         let item = TeamActivityItem {
             event_id: memory
                 .provenance_uri
@@ -6398,7 +7758,7 @@ pub fn list_team_activity(
             kind: memory.kind,
             level: memory.level,
             produced_at,
-            body_available: !memory.content.starts_with("[ee.team.history]"),
+            body_available,
             source: "inbound_projection".to_owned(),
         };
         let is_anomaly = produced
@@ -6788,38 +8148,25 @@ pub fn adopt_team_project(
     })
 }
 
-/// Record the joining node on the inviter after a successful redeem.
-pub fn record_inviter_side_join_member(
-    connection: &DbConnection,
-    workspace_id: &str,
-    granted: &TeamJoinGrantedV1,
-    joiner_node_id: &str,
-    display_name: &str,
-    joined_at: &str,
-    joiner_verifying_key: Option<&str>,
-) -> Result<(), OriginStreamError> {
-    persist_team_member(
-        connection,
-        workspace_id,
-        &granted.team_id,
-        joiner_node_id,
-        display_name,
-        false,
-        "invite_ceremony",
-        joined_at,
-        joiner_verifying_key,
-    )?;
-    Ok(())
+fn invite_time(raw: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, OriginStreamError> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .map_err(|_| OriginStreamError::Encode("invalid invite timestamp".to_owned()))
 }
 
-fn invite_auth_floor(
+fn check_invite_floor(
     connection: &DbConnection,
     team_id: &str,
-) -> Result<String, OriginStreamError> {
-    Ok(connection
-        .team_invite_auth_floor(team_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
-        .unwrap_or_default())
+    raw: &str,
+) -> Result<(), OriginStreamError> {
+    let now = invite_time(raw)?;
+    if let Some(floor) = connection.team_invite_auth_floor(team_id)?
+        && now < invite_time(&floor)?
+    {
+        return Err(OriginStreamError::Encode(
+            "team_invite_clock_rollback: below the authorization clock floor".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse an invite, prove it over TCP join, and persist the granted team.
@@ -6866,13 +8213,17 @@ pub fn join_team_with_code_on_store(
             "join display name must not be empty".to_owned(),
         ));
     }
-    if let Some(attempt) = connection
-        .get_team_join_attempt(&parsed.invite_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?
+    let existing = connection.get_team_join_attempt(&parsed.invite_id)?;
+    if let Some(attempt) = existing.as_ref()
         && (attempt.phase == "granted" || attempt.phase == "first_sync_complete")
-        && let Some(granted_json) = attempt.granted_json.as_deref()
-        && let Ok(granted) = serde_json::from_str::<TeamJoinGrantedV1>(granted_json)
     {
+        // A damaged committed grant must never fall back to redemption.
+        let granted = attempt
+            .granted_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str::<TeamJoinGrantedV1>(json).ok())
+            .ok_or_else(|| OriginStreamError::Db("missing or invalid saved grant".to_owned()))?;
+        verify_grant_binding(&parsed, &granted)?;
         let report = persist_granted_join_with_store(
             connection,
             workspace_id,
@@ -6883,19 +8234,12 @@ pub fn join_team_with_code_on_store(
             workspace_path,
             Some(parsed.inviter_verifying_key.as_str()).filter(|key| key.len() == 64),
         )?;
-        if attempt.phase == "first_sync_complete" {
-            return Ok(TeamJoinReport {
-                first_sync: TeamJoinFirstSync {
-                    complete: true,
-                    imported_events: 0,
-                },
-                ..report
-            });
-        }
         return complete_join_first_sync(
             connection,
             workspace_id,
             address,
+            workspace_path.map(|_| parsed.endpoint.as_str()),
+            workspace_path,
             &parsed.invite_id,
             &granted,
             &attempt.joiner_node_id,
@@ -6904,14 +8248,15 @@ pub fn join_team_with_code_on_store(
             report,
         );
     }
+    // Expiry limits new redemption. It cannot undo a confirmed grant.
+    if invite_time(produced_at)? >= invite_time(&parsed.expires_at)? {
+        return Err(OriginStreamError::Encode("invite expired".to_owned()));
+    }
     if parsed.inviter_verifying_key.len() != 64 {
         return Err(OriginStreamError::Encode(
             "invite is missing the inviter verifying key; remint with a key store".to_owned(),
         ));
     }
-    let existing = connection
-        .get_team_join_attempt(&parsed.invite_id)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let joiner_node_id = match existing.as_ref() {
         Some(attempt) => attempt.joiner_node_id.clone(),
         None => format!("node_{}", random_hex_32()?),
@@ -6993,6 +8338,7 @@ pub fn join_team_with_code_on_store(
     )?;
     let granted = serde_json::from_value::<TeamJoinGrantedV1>(read_join_payload(&mut stream)?)
         .map_err(|error| OriginStreamError::Encode(format!("join grant decode: {error}")))?;
+    verify_grant_binding(&parsed, &granted)?;
     let pair = derive_team_pair_key(
         &parsed.secret,
         &granted.team_id,
@@ -7002,7 +8348,7 @@ pub fn join_team_with_code_on_store(
         &hello.joiner_nonce,
         &challenge.inviter_nonce,
     );
-    if granted.pair_confirmation != pair_confirmation(&pair) {
+    if !matches_team_hash(&granted.pair_confirmation, pair_confirmation_hash(&pair)) {
         return Err(OriginStreamError::Encode(
             "pair key confirmation mismatch".to_owned(),
         ));
@@ -7015,23 +8361,6 @@ pub fn join_team_with_code_on_store(
             &pair,
             produced_at,
         )?;
-        // Grant is already on the wire. Enroll is how this node EventFetch/BodyFetch
-        // the inviter; a missing workspace row must not drop the membership persist.
-        let _ = enroll_team_pair_peer(
-            connection,
-            workspace_id,
-            &granted.team_id,
-            &granted.origin_node_id,
-            &granted.display_name,
-            &parsed.endpoint,
-            granted.hello_port,
-            produced_at,
-            if granted.origin_workspace_id.is_empty() {
-                parsed.origin_workspace_id.as_str()
-            } else {
-                granted.origin_workspace_id.as_str()
-            },
-        );
     }
     let granted_json = serde_json::to_string(&granted)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
@@ -7061,6 +8390,8 @@ pub fn join_team_with_code_on_store(
         connection,
         workspace_id,
         address,
+        workspace_path.map(|_| parsed.endpoint.as_str()),
+        workspace_path,
         &parsed.invite_id,
         &granted,
         &joiner_node_id,
@@ -7070,10 +8401,31 @@ pub fn join_team_with_code_on_store(
     )
 }
 
+fn verify_grant_binding(
+    invite: &TeamInviteCodeV1,
+    granted: &TeamJoinGrantedV1,
+) -> Result<(), OriginStreamError> {
+    if granted.schema != TEAM_JOIN_GRANTED_SCHEMA_V1
+        || granted.team_id != invite.team_id
+        || granted.origin_node_id != invite.origin_node_id
+        || granted.genesis_event_hash != invite.genesis_event_hash
+        || granted.hello_port != invite.hello_port
+        || granted.origin_workspace_id.is_empty()
+        || granted.origin_workspace_id != invite.origin_workspace_id
+    {
+        return Err(OriginStreamError::PayloadInvalid(
+            "team grant does not match the invite".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn complete_join_first_sync(
     connection: &DbConnection,
     workspace_id: &str,
     address: std::net::SocketAddr,
+    enrollment_endpoint: Option<&str>,
+    workspace_path: Option<&std::path::Path>,
     invite_id: &str,
     granted: &TeamJoinGrantedV1,
     joiner_node_id: &str,
@@ -7081,62 +8433,139 @@ fn complete_join_first_sync(
     timeout: std::time::Duration,
     mut report: TeamJoinReport,
 ) -> Result<TeamJoinReport, OriginStreamError> {
-    match run_join_first_sync(
-        connection,
-        workspace_id,
-        address,
-        &granted.team_id,
-        &granted.origin_node_id,
-        joiner_node_id,
-        timeout,
-    ) {
-        Ok(imported) => {
-            report.first_sync = TeamJoinFirstSync {
-                complete: true,
-                imported_events: imported,
-            };
-            if !report
-                .mesh_primitives
-                .iter()
-                .any(|item| *item == "mesh_sync")
-            {
-                report.mesh_primitives.push("mesh_sync");
-            }
-            let granted_json = serde_json::to_string(granted)
-                .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
-            let existing = connection
-                .get_team_join_attempt(invite_id)
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-            connection
-                .upsert_team_join_attempt(&UpsertTeamJoinAttemptInput {
-                    invite_id: invite_id.to_owned(),
-                    team_id: granted.team_id.clone(),
-                    joiner_node_id: joiner_node_id.to_owned(),
-                    joiner_nonce: existing
-                        .as_ref()
-                        .map(|attempt| attempt.joiner_nonce.clone())
-                        .unwrap_or_default(),
-                    inviter_nonce: existing.and_then(|attempt| attempt.inviter_nonce),
-                    phase: "first_sync_complete".to_owned(),
-                    granted_json: Some(granted_json),
-                    updated_at: produced_at.to_owned(),
-                })
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?;
-        }
-        Err(_) => {}
+    let attempt = connection
+        .get_team_join_attempt(invite_id)?
+        .filter(|row| {
+            row.team_id == granted.team_id
+                && row.joiner_node_id == joiner_node_id
+                && matches!(row.phase.as_str(), "granted" | "first_sync_complete")
+        })
+        .ok_or_else(|| OriginStreamError::Db("missing confirmed join attempt".to_owned()))?;
+    let members = connection.list_team_members(&granted.team_id)?;
+    let active = |node: &str, is_self: bool| {
+        members.iter().any(|member| {
+            member.origin_node_id == node
+                && member.is_self == is_self
+                && member.workspace_id == workspace_id
+                && member.state == "active"
+        })
+    };
+    if !active(joiner_node_id, true) || !active(&granted.origin_node_id, false) {
+        return Err(OriginStreamError::Db(
+            "join membership is missing or inactive".to_owned(),
+        ));
     }
+    if attempt.phase == "first_sync_complete" {
+        // A committed retry needs no network, but a legacy empty success
+        // is not a receipt for the invited genesis.
+        let genesis = connection.get_mesh_import_ledger_event(
+            workspace_id,
+            &granted.origin_node_id,
+            &granted.origin_workspace_id,
+            1,
+        )?;
+        if !genesis.is_some_and(|row| {
+            row.event_hash == granted.genesis_event_hash && row.import_decision == "allow"
+        }) {
+            return Err(OriginStreamError::Db(
+                "completed join is missing its genesis receipt".to_owned(),
+            ));
+        }
+    } else {
+        // The store-backed CLI needs the peer row for a durable cursor.
+        // Do this only after checking both active memberships. Enrollment
+        // must never reactivate a removed member on a retry.
+        if let Some(endpoint) = enrollment_endpoint
+            && let Err(error) = enroll_team_pair_peer(
+                connection,
+                workspace_id,
+                &granted.team_id,
+                &granted.origin_node_id,
+                &granted.display_name,
+                endpoint,
+                granted.hello_port,
+                produced_at,
+                &granted.origin_workspace_id,
+            )
+        {
+            report.first_sync.failure = Some(error.into());
+            return Ok(report);
+        }
+        if let Err(failure) = run_join_first_sync(
+            connection,
+            workspace_id,
+            workspace_path,
+            address,
+            granted,
+            joiner_node_id,
+            timeout,
+            &mut report.first_sync.imported_events,
+        ) {
+            report.first_sync.failure = Some(failure);
+            return Ok(report);
+        }
+        if connection
+            .upsert_team_join_attempt(&UpsertTeamJoinAttemptInput {
+                invite_id: attempt.invite_id,
+                team_id: attempt.team_id,
+                joiner_node_id: attempt.joiner_node_id,
+                joiner_nonce: attempt.joiner_nonce,
+                inviter_nonce: attempt.inviter_nonce,
+                phase: "first_sync_complete".to_owned(),
+                granted_json: attempt.granted_json,
+                updated_at: produced_at.to_owned(),
+            })
+            .is_err()
+        {
+            report.first_sync.failure = Some(TeamJoinSyncFailure::Storage);
+            return Ok(report);
+        }
+    }
+    report.first_sync.phase = "first_sync_complete";
+    report.first_sync.complete = true;
+    report.mesh_primitives.push("mesh_sync");
     Ok(report)
 }
+
+const JOIN_SYNC_PAGE: u32 = 32;
 
 fn run_join_first_sync(
     connection: &DbConnection,
     workspace_id: &str,
+    workspace_path: Option<&std::path::Path>,
     address: std::net::SocketAddr,
-    team_id: &str,
-    origin_node_id: &str,
+    granted: &TeamJoinGrantedV1,
     joiner_node_id: &str,
     timeout: std::time::Duration,
-) -> Result<u32, OriginStreamError> {
+    imported: &mut u32,
+) -> Result<(), TeamJoinSyncFailure> {
+    // A previous invocation can have committed a prefix before losing the
+    // connection or the final phase write. Resume after that exact prefix.
+    let mut cursor = SyncRoundTip {
+        origin_node_id: granted.origin_node_id.clone(),
+        origin_workspace_id: granted.origin_workspace_id.clone(),
+        last_seq: 0,
+        tip_event_hash: None,
+    };
+    // Signed origin sequences start at zero. The import ledger requires
+    // positive positions, so ledger position N+1 represents origin event N.
+    let mut next_seq = 0;
+    for row in connection.list_mesh_import_ledger_events(
+        workspace_id,
+        &granted.origin_node_id,
+        &granted.origin_workspace_id,
+    )? {
+        if row.seq != next_seq + 1
+            || row.prev_event_hash != cursor.tip_event_hash
+            || row.import_decision != "allow"
+            || (row.seq == 1 && row.event_hash != granted.genesis_event_hash)
+        {
+            return Err(TeamJoinSyncFailure::Metadata);
+        }
+        cursor.last_seq = next_seq;
+        cursor.tip_event_hash = Some(row.event_hash);
+        next_seq = row.seq;
+    }
     let request = crate::mesh::hello::build_request(
         "team-join-first-sync",
         format!("nodekey:{joiner_node_id}"),
@@ -7149,19 +8578,26 @@ fn run_join_first_sync(
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
     let payload = serde_json::from_slice(&payload_bytes)
         .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
-    let (_, sync) = exchange_live_mesh_round(
+    let (hello, sync) = exchange_live_mesh_round(
         address,
         timeout,
         payload,
-        &SyncRoundRequest::new(Vec::new(), 0, 32),
+        &SyncRoundRequest::new(vec![cursor.clone()], next_seq, JOIN_SYNC_PAGE),
     )
-    .map_err(|error| OriginStreamError::Encode(error.to_string()))?;
+    .map_err(|_| TeamJoinSyncFailure::Exchange)?;
+    if hello["schema"] != crate::mesh::hello::HELLO_RESPONSE_SCHEMA_V1
+        || hello["requestId"] != "team-join-first-sync"
+    {
+        return Err(TeamJoinSyncFailure::Metadata);
+    }
     apply_join_first_sync_events(
         connection,
         workspace_id,
-        team_id,
-        origin_node_id,
-        &sync.events,
+        workspace_path,
+        granted,
+        &cursor,
+        &sync,
+        imported,
     )
 }
 
@@ -7217,102 +8653,108 @@ pub(crate) fn resolve_own_origin_node_id(
 fn apply_join_first_sync_events(
     connection: &DbConnection,
     workspace_id: &str,
-    team_id: &str,
-    origin_node_id: &str,
-    events: &[crate::mesh::bootstrap_envelope::SyncRoundEvent],
-) -> Result<u32, OriginStreamError> {
-    let producer_peer_id = team_pair_peer_handle(team_id, origin_node_id);
-    // bd-1jpg7: propagate. This function has an error channel (its only caller
-    // already wrapped the return in `Ok(..)`), so a db failure here fails the
-    // sync round instead of disabling the echo guard for the whole batch.
-    //
-    // `None` is the not-yet-enrolled case and keeps the previous behaviour of
-    // an unmatched guard, which is sound for a different reason than the one
-    // the old code accidentally relied on: a node with no `is_self` row has
-    // emitted no origin material, so no inbound event can be an echo of ours.
-    // That is a deliberate decision recorded on the bead, not an accident of
-    // `unwrap_or_default()`. The explicit match is therefore kept on purpose and
-    // the lint that would collapse it is silenced here rather than upstream.
-    #[allow(clippy::manual_unwrap_or_default)]
-    let own_origin = match resolve_own_origin_node_id(connection)? {
-        Some(own_origin) => own_origin,
-        None => String::new(),
+    workspace_path: Option<&std::path::Path>,
+    granted: &TeamJoinGrantedV1,
+    cursor: &SyncRoundTip,
+    sync: &SyncRoundResponse,
+    imported: &mut u32,
+) -> Result<(), TeamJoinSyncFailure> {
+    let [tip] = sync.tips.as_slice() else {
+        return Err(TeamJoinSyncFailure::Metadata);
     };
+    if tip.origin_node_id != granted.origin_node_id
+        || tip.origin_workspace_id != granted.origin_workspace_id
+        || tip.last_seq < cursor.last_seq
+        || tip.tip_event_hash.is_none()
+        || sync.events.len() > JOIN_SYNC_PAGE as usize
+        || (sync.events.is_empty() && cursor != tip)
+    {
+        return Err(TeamJoinSyncFailure::Metadata);
+    }
+    let producer_peer_id = team_pair_peer_handle(&granted.team_id, &granted.origin_node_id);
+    let own_origin = resolve_own_origin_node_id(connection)?.ok_or(TeamJoinSyncFailure::Storage)?;
     let now = chrono::Utc::now().to_rfc3339();
-    let mut imported = 0_u32;
-    for event in events {
-        if matches!(
-            origin_node_is_active_member(connection, &event.origin_node_id),
-            Ok(Some(false))
-        ) {
-            continue;
+    let mut last_seq = cursor.last_seq;
+    let mut previous = cursor.tip_event_hash.as_deref();
+    for event in &sync.events {
+        let inbound = serde_json::from_str::<InboundOriginEvent>(&event.payload_json)
+            .map_err(|_| TeamJoinSyncFailure::Metadata)?;
+        if event.origin_node_id != granted.origin_node_id
+            || event.origin_workspace_id != granted.origin_workspace_id
+            || event.seq != if previous.is_some() { last_seq + 1 } else { 0 }
+            || event.seq > tip.last_seq
+            || (event.seq == 0 && event.event_hash != granted.genesis_event_hash)
+            || (event.seq == tip.last_seq && tip.tip_event_hash.as_ref() != Some(&event.event_hash))
+            || inbound.team_id != granted.team_id
+            || inbound.origin_node_id != event.origin_node_id
+            || inbound.seq != event.seq
+            || inbound.event_hash != event.event_hash
+            || inbound.prev_event_hash.as_deref() != previous
+        {
+            return Err(TeamJoinSyncFailure::Metadata);
         }
-        let inbound = serde_json::from_str::<InboundOriginEvent>(&event.payload_json).ok();
-        if let Some(inbound) = inbound.as_ref() {
-            let verifier = TeamMemberKeyVerifier { connection };
-            match ingest_origin_event(
-                connection,
-                &verifier,
-                &own_origin,
-                &std::collections::BTreeSet::new(),
-                inbound,
-                now.as_str(),
-            ) {
-                Ok(IngestDisposition::Applied) => {}
-                Ok(_) | Err(_) => continue,
-            }
-            let _ = project_inbound_team_memory(connection, workspace_id, inbound);
+        if ingest_origin_event(
+            connection,
+            &TeamMemberKeyVerifier { connection },
+            &own_origin,
+            &std::collections::BTreeSet::new(),
+            &inbound,
+            &now,
+        )? != IngestDisposition::Applied
+        {
+            return Err(TeamJoinSyncFailure::Metadata);
         }
-        let parsed = serde_json::from_str::<serde_json::Value>(&event.payload_json).ok();
-        let raw_event_id = parsed
-            .as_ref()
-            .and_then(|value| value.get("eventId").and_then(serde_json::Value::as_str))
-            .unwrap_or(event.event_hash.as_str());
+        let raw_event_id = inbound.event_id.clone();
         let suffix = event.event_hash.trim_start_matches("blake3:");
         let compact = suffix.chars().take(24).collect::<String>();
         let event_id = if raw_event_id.starts_with("mesh_evt_") {
-            raw_event_id.to_owned()
+            raw_event_id
         } else {
             format!("mesh_evt_{compact}")
         };
-        if connection
-            .insert_mesh_import_ledger_event(&InsertMeshImportLedgerEventInput {
-                workspace_id: workspace_id.to_owned(),
-                event_id,
-                origin_node_id: event.origin_node_id.clone(),
-                origin_workspace_id: event.origin_workspace_id.clone(),
-                producer_peer_id: Some(producer_peer_id.to_owned()),
-                seq: event.seq.max(1),
-                prev_event_hash: parsed.as_ref().and_then(|value| {
-                    value
-                        .get("prevEventHash")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                }),
-                event_hash: event.event_hash.clone(),
-                event_kind: "create".to_owned(),
-                logical_memory_id: format!("mem_{compact}"),
-                content_hash: event.event_hash.clone(),
-                material_lane: "metadata".to_owned(),
-                redaction_class: "metadataOnly".to_owned(),
-                trust_lane: "peerAgent".to_owned(),
-                import_decision: "allow".to_owned(),
-                local_memory_id: None,
-                body_cache_key: None,
-                policy_failure_surface_json: None,
-                policy_decision_json: None,
-                event_json: event.payload_json.clone(),
-                imported_at: None,
-            })
-            .is_ok()
+        let row = InsertMeshImportLedgerEventInput {
+            workspace_id: workspace_id.to_owned(),
+            event_id,
+            origin_node_id: event.origin_node_id.clone(),
+            origin_workspace_id: event.origin_workspace_id.clone(),
+            producer_peer_id: Some(producer_peer_id.clone()),
+            seq: event.seq + 1,
+            prev_event_hash: inbound.prev_event_hash.clone(),
+            event_hash: event.event_hash.clone(),
+            event_kind: "create".to_owned(),
+            logical_memory_id: format!("mem_{compact}"),
+            content_hash: event.event_hash.clone(),
+            material_lane: "metadata".to_owned(),
+            redaction_class: "metadataOnly".to_owned(),
+            trust_lane: "peerAgent".to_owned(),
+            import_decision: "allow".to_owned(),
+            local_memory_id: None,
+            body_cache_key: None,
+            policy_failure_surface_json: None,
+            policy_decision_json: None,
+            event_json: event.payload_json.clone(),
+            imported_at: None,
+        };
+        if let Some(path) = workspace_path
+            && inbound.payload_schema
+                == crate::mesh::origin_stream::MANIFEST_EVENT_PAYLOAD_SCHEMA_V1
         {
-            imported = imported.saturating_add(1);
+            persist_admitted_manifest(connection, path, &row, &inbound)?;
+        } else if inbound.payload_schema
+            == crate::mesh::origin_stream::MEMORY_EVENT_PAYLOAD_SCHEMA_V1
+        {
+            persist_admitted_memory(connection, &row, &inbound)?;
+        } else {
+            connection.insert_mesh_import_ledger_event(&row)?;
         }
+        *imported += 1;
+        last_seq = event.seq;
+        previous = Some(&event.event_hash);
     }
-    if imported > 0 {
+    if *imported > 0 {
         let mut details = crate::mesh::audit::MeshAuditDetails::default();
         if let Err(error) = details
-            .insert_count("imported_event_count", u64::from(imported))
+            .insert_count("imported_event_count", u64::from(*imported))
             .and_then(|()| {
                 details.insert_digest(
                     "peer_id_hash",
@@ -7354,14 +8796,32 @@ fn apply_join_first_sync_events(
             );
         }
     }
-    if let Err(error) = apply_imported_team_port_migrations(connection, workspace_id) {
-        tracing::warn!(
-            workspace_id,
-            error = %error,
-            "failed to apply imported teamPortMigrated locators after join first-sync"
-        );
+    apply_imported_team_port_migrations(connection, workspace_id)?;
+    if connection
+        .get_mesh_peer(workspace_id, &producer_peer_id)?
+        .is_some()
+    {
+        connection.upsert_mesh_peer_cursor(&crate::db::UpsertMeshPeerCursorInput {
+            workspace_id: workspace_id.to_owned(),
+            peer_id: producer_peer_id,
+            origin_node_id: granted.origin_node_id.clone(),
+            origin_workspace_id: granted.origin_workspace_id.clone(),
+            last_seq,
+            tip_event_hash: previous.map(str::to_owned),
+            tip_audit_hash: None,
+            status: if last_seq == tip.last_seq {
+                "current"
+            } else {
+                "behind"
+            }
+            .to_owned(),
+            updated_at: None,
+        })?;
     }
-    Ok(imported)
+    if last_seq != tip.last_seq {
+        return Err(TeamJoinSyncFailure::MoreEvents);
+    }
+    Ok(())
 }
 
 /// Persist a granted join as a local `teamJoined` origin event.
@@ -7428,46 +8888,50 @@ pub fn persist_granted_join_with_store(
         .as_ref()
         .map(|signer| signer as &dyn OriginSigner)
         .unwrap_or(&mac);
-    let appended = append_origin_event(
-        connection,
-        signer,
-        &OriginAppendRequest {
-            team_id: &granted.team_id,
-            origin_node_id: joiner_node_id,
-            payload,
-            required_features: Vec::new(),
+    // A retry recognizes the manifest as an existing membership. Commit
+    // it with both members and the clock floor, leaving the previously
+    // saved grant available for retry if any of these writes fail.
+    let appended = connection.with_transaction_error(|| {
+        let appended = append_origin_event_in_current_transaction(
+            connection,
+            signer,
+            &OriginAppendRequest {
+                team_id: &granted.team_id,
+                origin_node_id: joiner_node_id,
+                payload,
+                required_features: Vec::new(),
+                produced_at,
+                body_nonce: None,
+            },
+        )?;
+        persist_team_member(
+            connection,
+            workspace_id,
+            &granted.team_id,
+            &granted.origin_node_id,
+            &granted.display_name,
+            false,
+            "invite_ceremony",
             produced_at,
-            body_nonce: None,
-        },
-    )?;
-    persist_team_member(
-        connection,
-        workspace_id,
-        &granted.team_id,
-        granted.origin_node_id.as_str(),
-        &granted.display_name,
-        false,
-        "invite_ceremony",
-        produced_at,
-        inviter_verifying_key.filter(|key| key.len() == 64),
-    )?;
-    persist_team_member(
-        connection,
-        workspace_id,
-        &granted.team_id,
-        joiner_node_id,
-        display_name,
-        true,
-        "invite_ceremony",
-        produced_at,
-        ed25519
-            .as_ref()
-            .map(|signer| hex_encode(&signer.verifying_key_bytes()))
-            .as_deref(),
-    )?;
-    connection
-        .raise_team_invite_auth_floor(&granted.team_id, produced_at, produced_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+            inviter_verifying_key.filter(|key| key.len() == 64),
+        )?;
+        persist_team_member(
+            connection,
+            workspace_id,
+            &granted.team_id,
+            joiner_node_id,
+            display_name,
+            true,
+            "invite_ceremony",
+            produced_at,
+            ed25519
+                .as_ref()
+                .map(|signer| hex_encode(&signer.verifying_key_bytes()))
+                .as_deref(),
+        )?;
+        connection.raise_team_invite_auth_floor(&granted.team_id, produced_at, produced_at)?;
+        Ok::<_, OriginStreamError>(appended)
+    })?;
     Ok(TeamJoinReport {
         schema: TEAM_JOIN_SCHEMA_V1,
         command: "team join",
@@ -7514,11 +8978,26 @@ fn persist_team_member(
             "team member workspace_id must be wsp_ + 26 chars".to_owned(),
         ));
     }
+    // A peer may have been offline through both admission and removal.
+    // The signed local receipt persists the tombstone even without a row.
+    for event in connection.team_manifest_events(team_id)? {
+        if let OriginEventPayload::Manifest(payload) = parse_stored_payload(&event)?
+            && matches!(
+                payload.operation.as_str(),
+                TEAM_MEMBER_REMOVED_OPERATION
+                    | TEAM_REMOVAL_APPLIED_OPERATION
+                    | TEAM_LEFT_OPERATION
+            )
+            && payload.document_payload["originNodeId"] == origin_node_id
+        {
+            return Err(OriginStreamError::Encode("node was removed".to_owned()));
+        }
+    }
     if let Some(existing) = find_member_by_origin_node(connection, origin_node_id)? {
-        if existing.state != "active" {
-            connection
-                .set_team_member_state(&existing.member_id, "active")
-                .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+        if existing.team_id != team_id || existing.state != "active" {
+            return Err(OriginStreamError::Encode(
+                "node belongs to another team or was removed".to_owned(),
+            ));
         }
         if let Some(key) = verifying_key_hex.filter(|key| key.len() == 64) {
             connection
@@ -7593,9 +9072,18 @@ fn random_hex_32() -> Result<String, OriginStreamError> {
 }
 
 fn encode_invite_code(invite: &TeamInviteCodeV1) -> Result<String, OriginStreamError> {
-    let bytes =
-        serde_json::to_vec(invite).map_err(|error| OriginStreamError::Encode(error.to_string()))?;
-    Ok(format!("{TEAM_INVITE_CODE_PREFIX}{}", hex_encode(&bytes)))
+    use sha2::Digest;
+    let bytes = zeroize::Zeroizing::new(
+        serde_json::to_vec(invite).map_err(|error| OriginStreamError::Encode(error.to_string()))?,
+    );
+    let checksum = hex_encode(&sha2::Sha256::digest(&*bytes));
+    let code = format!("{TEAM_INVITE_CODE_PREFIX}{}.{checksum}", hex_encode(&bytes));
+    if code.len() > MAX_INVITE_CODE_BYTES {
+        return Err(OriginStreamError::Encode(
+            "invite exceeds input limit".to_owned(),
+        ));
+    }
+    Ok(code)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -7873,6 +9361,17 @@ mod tests {
         );
         let parsed = parse_team_invite_code(&minted.invite_code).expect("parse");
         assert_eq!(parsed.invite_id, minted.invite_id);
+        assert_eq!(parsed.invite_id.len(), 32);
+        assert_eq!(parsed.secret.len(), 64);
+        assert!(!format!("{parsed:?}").contains(&parsed.secret));
+        assert!(!format!("{minted:?}").contains(&minted.invite_code));
+        assert_eq!(parsed.expires_at, minted.expires_at);
+        let (body, checksum) = minted.invite_code.split_once('.').unwrap();
+        assert!(parse_team_invite_code(body).is_err());
+        let corrupt = format!("{body}00.{checksum}");
+        let error = parse_team_invite_code(&corrupt).unwrap_err().to_string();
+        assert!(error.contains("checksum") && !error.contains(body));
+        assert!(parse_team_invite_code(&"a".repeat(MAX_INVITE_CODE_BYTES + 1)).is_err());
         assert_eq!(parsed.origin_workspace_id, "wsp_persistfixture000000000001");
         let granted = redeem_team_invite(
             &connection,
@@ -7906,6 +9405,94 @@ mod tests {
     }
 
     #[test]
+    fn invite_floor_survives_offsets_fractional_seconds_expiry_and_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("ee.db");
+        let db = DbConnection::open_file(&path).unwrap();
+        db.migrate().unwrap();
+        let start = "2026-08-13T00:00:00Z";
+        let later = "2026-08-13T00:00:00.1+00:00";
+        let expiry = "2026-08-13T00:00:01Z";
+        create_local_team(&db, "wsp_persistfixture000000000001", "Review", start).unwrap();
+        assert!(mint_team_invite(&db, "127.0.0.1", start, start).is_err());
+        let minted = mint_team_invite(&db, "127.0.0.1", start, expiry).unwrap();
+        let id = &minted.invite_id;
+        let parsed = parse_team_invite_code(&minted.invite_code).unwrap();
+        resume_pending_invite(&db, id, later).expect("fraction after whole second");
+        let rollback = "2026-08-13T01:00:00+01:00";
+        assert!(revoke_team_invite(&db, id, rollback).is_err());
+        assert!(redeem_team_invite(&db, id, &parsed.secret, rollback).is_err());
+        assert!(redeem_team_invite(&db, id, &parsed.secret, expiry).is_err());
+        drop(db);
+        let db = DbConnection::open_file(&path).unwrap();
+        let floor = db.team_invite_auth_floor(&minted.team_id).unwrap();
+        assert_eq!(floor.as_deref(), Some(expiry));
+        assert!(resume_pending_invite(&db, id, later).is_err());
+        assert!(redeem_team_invite(&db, id, &parsed.secret, later).is_err());
+        assert!(resume_pending_invite(&db, id, expiry).is_err());
+    }
+
+    #[test]
+    fn invite_failed_enrollment_rolls_back_redemption_and_membership() {
+        let db = open_db();
+        let workspace = "wsp_persistfixture000000000001";
+        let keys = tempfile::tempdir().unwrap();
+        let start = "2020-01-01T00:00:00Z";
+        create_local_team(&db, workspace, "Review", start).unwrap();
+        let minted = mint_team_invite(&db, "127.0.0.1", start, "9999-12-31T23:59:59Z").unwrap();
+        let parsed = parse_team_invite_code(&minted.invite_code).unwrap();
+        let invite = db
+            .get_team_pending_invite(&minted.invite_id)
+            .unwrap()
+            .unwrap();
+        let signer =
+            Ed25519OriginSigner::load_or_create(keys.path(), &invite.origin_node_id, start)
+                .unwrap();
+        let hello = TeamJoinHelloV1 {
+            schema: TEAM_JOIN_HELLO_SCHEMA_V1.to_owned(),
+            invite_id: minted.invite_id.clone(),
+            joiner_node_id: format!("node_{}", random_hex_32().unwrap()),
+            joiner_display_name: "Joiner".to_owned(),
+            joiner_nonce: random_hex_32().unwrap(),
+            joiner_verifying_key: String::new(),
+            joiner_workspace_id: String::new(),
+            joiner_hello_port: 41888,
+        };
+        let challenge = sign_join_challenge(&signer, &invite, &hello).unwrap();
+        let mut proof = TeamJoinProveV1 {
+            schema: TEAM_JOIN_PROVE_SCHEMA_V1.to_owned(),
+            invite_id: hello.invite_id.clone(),
+            secret: parsed.secret.clone(),
+            joiner_node_id: hello.joiner_node_id.clone(),
+            joiner_display_name: "Wrong".to_owned(),
+            joiner_nonce: hello.joiner_nonce.clone(),
+            inviter_nonce: challenge.inviter_nonce.clone(),
+        };
+        let accept = |proof: &TeamJoinProveV1| {
+            accept_team_join(
+                &db,
+                workspace,
+                keys.path(),
+                "127.0.0.1:41888".parse().unwrap(),
+                &hello,
+                &challenge,
+                proof,
+            )
+        };
+        let mismatch = accept(&proof).unwrap_err();
+        assert!(mismatch.to_string().contains("challenge"));
+        proof
+            .joiner_display_name
+            .clone_from(&hello.joiner_display_name);
+        let failed = accept(&proof).unwrap_err();
+        assert!(failed.to_string().contains("empty origin_workspace_id"));
+        assert_eq!(db.list_team_members(&minted.team_id).unwrap().len(), 1);
+        let floor = db.team_invite_auth_floor(&minted.team_id).unwrap();
+        assert_eq!(floor.as_deref(), Some(start));
+        resume_pending_invite(&db, &minted.invite_id, start).expect("still pending");
+    }
+
+    #[test]
     fn resume_pending_invite_omits_the_secret() {
         let connection = open_db();
         create_local_team(
@@ -7922,13 +9509,16 @@ mod tests {
             "2026-08-20T00:00:00Z",
         )
         .expect("mint");
-        let resumed = resume_pending_invite(&connection, &minted.invite_id).expect("resume");
+        let resumed = resume_pending_invite(&connection, &minted.invite_id, "2026-08-13T00:15:00Z")
+            .expect("resume");
         assert_eq!(resumed.invite_id, minted.invite_id);
         assert_eq!(resumed.endpoint, minted.endpoint);
         assert_eq!(resumed.hello_port, minted.hello_port);
         assert!(resumed.invite_code.is_empty());
         revoke_team_invite(&connection, &minted.invite_id, "2026-08-13T00:30:00Z").expect("revoke");
-        assert!(resume_pending_invite(&connection, &minted.invite_id).is_err());
+        assert!(
+            resume_pending_invite(&connection, &minted.invite_id, "2026-08-13T00:45:00Z").is_err()
+        );
     }
 
     #[test]
@@ -8204,25 +9794,42 @@ mod tests {
         )
         .expect("create");
         let joiner = open_db();
-        let report = persist_granted_join(
-            &joiner,
-            "wsp_joinworkspace0000000000001",
-            &TeamJoinGrantedV1 {
-                schema: TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
-                team_id: created.team.team_id.clone(),
-                origin_node_id: created.team.origin_node_id.clone(),
-                display_name: created.team.display_name.clone(),
-                hello_port: created.team.hello_port,
-                genesis_event_hash: created.team.genesis_event_hash.clone(),
-                pair_confirmation: String::new(),
-                origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
-            },
-            "node_joinpersist000000000000000001",
-            "Priya",
-            "2026-08-13T03:00:00Z",
-        )
-        .expect("join");
+        let grant = TeamJoinGrantedV1 {
+            schema: TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
+            team_id: created.team.team_id.clone(),
+            origin_node_id: created.team.origin_node_id.clone(),
+            display_name: created.team.display_name.clone(),
+            hello_port: created.team.hello_port,
+            genesis_event_hash: created.team.genesis_event_hash.clone(),
+            pair_confirmation: String::new(),
+            origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
+        };
+        let persist = |name: &str| {
+            persist_granted_join(
+                &joiner,
+                "wsp_joinworkspace0000000000001",
+                &grant,
+                "node_joinpersist000000000000000001",
+                name,
+                "2026-08-13T03:00:00Z",
+            )
+        };
+        // The self member is the second insert. Its failure must roll
+        // back the first member and the manifest that drives replay.
+        let err = persist(" ").expect_err("blank self member name");
+        assert!(err.to_string().contains("member display name"));
+        assert!(load_local_teams(&joiner).unwrap().is_empty());
+        assert!(joiner.list_team_members(&grant.team_id).unwrap().is_empty());
+        assert!(
+            joiner
+                .team_invite_auth_floor(&grant.team_id)
+                .unwrap()
+                .is_none()
+        );
+        let report = persist("Priya").expect("retry from the saved grant");
         assert!(report.joined);
+        assert_eq!(report.team.seq, 0);
+        assert!(!persist("Priya").unwrap().joined);
         assert_eq!(report.team.team_id, created.team.team_id);
         let status = local_team_status(&joiner).expect("status");
         assert_eq!(status.team_count, 1);
@@ -9709,6 +11316,18 @@ mod tests {
 
     #[test]
     fn serve_one_bootstrap_join_redeems_and_records_the_joiner() {
+        exercise_join_first_sync(false);
+    }
+
+    #[test]
+    fn join_first_sync_disconnect_resumes_without_redeeming_again() {
+        exercise_join_first_sync(true);
+    }
+
+    fn exercise_join_first_sync(disconnect: bool) {
+        // As in the production broker loopback test, this bounds a real
+        // exchange including signing, pair-key storage and DB commits.
+        const EXCHANGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
         let keys = tempfile::tempdir().unwrap();
         let inviter = open_db();
         inviter
@@ -9750,9 +11369,10 @@ mod tests {
             64
         );
         let invite_code = minted.invite_code.clone();
-        let joiner_keys = tempfile::tempdir().unwrap();
-        let joiner_path = joiner_keys.path().to_path_buf();
+        let invite_id = minted.invite_id.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
         let client = std::thread::spawn(move || {
+            let joiner_keys = tempfile::tempdir().unwrap();
             let joiner = open_db();
             joiner
                 .insert_workspace(
@@ -9763,37 +11383,83 @@ mod tests {
                     },
                 )
                 .expect("joiner workspace");
-            join_team_with_code_on_store(
-                &joiner,
-                "wsp_joinworkspace0000000000001",
-                &invite_code,
-                "Priya",
-                &joined_at_text,
-                std::time::Duration::from_secs(5),
-                Some(joiner_path.as_path()),
-            )
+            // An unrelated client can reach the listener before the real join.
+            drop(std::net::TcpStream::connect(address).expect("stray probe"));
+            ready_tx.send(()).expect("responder ready");
+            let join = || {
+                join_team_with_code_on_store(
+                    &joiner,
+                    "wsp_joinworkspace0000000000001",
+                    &invite_code,
+                    "Priya",
+                    &joined_at_text,
+                    EXCHANGE_TIMEOUT,
+                    Some(joiner_keys.path()),
+                )
+            };
+            let attempt = || joiner.get_team_join_attempt(&invite_id).unwrap().unwrap();
+            if disconnect {
+                let interrupted = join().expect("membership committed");
+                assert!(interrupted.joined);
+                assert!(!interrupted.first_sync.complete);
+                assert_eq!(
+                    interrupted.first_sync.failure,
+                    Some(TeamJoinSyncFailure::Exchange)
+                );
+                assert_eq!(attempt().phase, "granted");
+            }
+            let joined = join().expect("join");
+            let saved = attempt();
+            assert_eq!(saved.phase, "first_sync_complete");
+            assert_eq!(saved.joiner_node_id, joined.team.origin_node_id);
+            let replay = join().expect("completed join needs no network");
+            assert!(!replay.joined && replay.first_sync.complete);
+            assert_eq!(replay.first_sync.imported_events, 0);
+            assert_eq!(attempt().joiner_node_id, saved.joiner_node_id);
+            assert_eq!(joiner.list_team_members(&saved.team_id).unwrap().len(), 2);
+            let ledger = joiner
+                .list_mesh_import_ledger_events_for_workspace("wsp_joinworkspace0000000000001")
+                .unwrap();
+            assert_eq!(ledger.len(), joined.first_sync.imported_events as usize);
+            assert_eq!(
+                ledger[0].event_hash,
+                parse_team_invite_code(&invite_code)
+                    .unwrap()
+                    .genesis_event_hash
+            );
+            joined
         });
+        // Migration runs on the client thread and can take much longer
+        // than a network exchange on a busy worker.
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("client setup");
         let granted = serve_one_bootstrap_join_with_store(
             &inviter,
             "wsp_persistfixture000000000001",
             &listener,
-            std::time::Duration::from_secs(5),
+            EXCHANGE_TIMEOUT,
             Some(keys.path()),
+            Some(&minted.invite_id),
         )
         .expect("serve");
+        if disconnect {
+            drop(accept_one_with_timeout(&listener, EXCHANGE_TIMEOUT).expect("first sync"));
+        }
         let served = serve_one_invite_first_sync(
             &inviter,
             "wsp_persistfixture000000000001",
             &listener,
-            std::time::Duration::from_secs(8),
+            EXCHANGE_TIMEOUT,
         )
         .expect("first sync serve");
         assert!(
             served >= 1,
             "invite waiter must serve origin genesis on first sync: served={served}"
         );
-        let joined = client.join().expect("client thread").expect("join");
-        assert!(joined.joined);
+        let joined = client.join().expect("client thread");
+        assert_eq!(joined.joined, !disconnect);
+        assert_eq!(joined.first_sync.phase, "first_sync_complete");
         assert_eq!(joined.team.team_id, granted.team_id);
         assert!(
             joined.first_sync.complete,
@@ -9832,6 +11498,7 @@ mod tests {
 
     #[test]
     fn join_team_first_sync_imports_origin_genesis() {
+        let keys = tempfile::tempdir().unwrap();
         let origin = open_db();
         origin
             .insert_workspace(
@@ -9842,11 +11509,12 @@ mod tests {
                 },
             )
             .expect("origin workspace");
-        let created = create_local_team(
+        let created = create_local_team_with_store(
             &origin,
             "wsp_persistfixture000000000001",
             "Analysts",
             "2026-08-13T00:00:00Z",
+            Some(keys.path()),
         )
         .expect("create");
         let genesis = origin
@@ -9865,46 +11533,131 @@ mod tests {
                 },
             )
             .expect("joiner workspace");
-        persist_granted_join(
+        let granted = TeamJoinGrantedV1 {
+            schema: TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
+            team_id: created.team.team_id.clone(),
+            origin_node_id: created.team.origin_node_id.clone(),
+            display_name: created.team.display_name.clone(),
+            hello_port: created.team.hello_port,
+            genesis_event_hash: created.team.genesis_event_hash.clone(),
+            pair_confirmation: String::new(),
+            origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
+        };
+        let signer = origin
+            .get_team_member_node(&granted.origin_node_id, 1)
+            .unwrap()
+            .unwrap();
+        persist_granted_join_with_store(
             &joiner,
             "wsp_joinworkspace0000000000001",
-            &TeamJoinGrantedV1 {
-                schema: TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
-                team_id: created.team.team_id.clone(),
-                origin_node_id: created.team.origin_node_id.clone(),
-                display_name: created.team.display_name.clone(),
-                hello_port: created.team.hello_port,
-                genesis_event_hash: created.team.genesis_event_hash.clone(),
-                pair_confirmation: String::new(),
-                origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
-            },
+            &granted,
             "node_joinerself00000000000000001",
             "Priya",
             "2026-08-13T04:00:00Z",
+            None,
+            Some(&signer.verifying_key_hex),
         )
         .expect("persist join");
-        let imported = apply_join_first_sync_events(
-            &joiner,
-            "wsp_joinworkspace0000000000001",
-            &created.team.team_id,
-            &created.team.origin_node_id,
-            &[crate::mesh::bootstrap_envelope::SyncRoundEvent {
-                origin_node_id: genesis.origin_node_id.clone(),
-                origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
-                seq: genesis.seq,
-                event_hash: genesis.event_hash.clone(),
-                payload_json: genesis.payload_json.clone(),
-            }],
+        let initial = SyncRoundTip {
+            origin_node_id: granted.origin_node_id.clone(),
+            origin_workspace_id: granted.origin_workspace_id.clone(),
+            last_seq: 0,
+            tip_event_hash: None,
+        };
+        let tip = SyncRoundTip {
+            tip_event_hash: Some(genesis.event_hash.clone()),
+            ..initial.clone()
+        };
+        let mut page = SyncRoundResponse {
+            schema: SYNC_ROUND_SCHEMA_V1.to_owned(),
+            events: Vec::new(),
+            tips: vec![tip.clone()],
+        };
+        let apply = |cursor: &SyncRoundTip, response: &SyncRoundResponse| {
+            let mut imported = 0;
+            let result = apply_join_first_sync_events(
+                &joiner,
+                "wsp_joinworkspace0000000000001",
+                None,
+                &granted,
+                cursor,
+                response,
+                &mut imported,
+            );
+            if result == Err(TeamJoinSyncFailure::MoreEvents) {
+                assert_eq!(imported, 1);
+            }
+            result.map(|()| imported)
+        };
+        assert_eq!(apply(&initial, &page), Err(TeamJoinSyncFailure::Metadata));
+        page.events = load_invite_first_sync_events(
+            &origin,
+            &granted.origin_workspace_id,
+            &granted.team_id,
+            &granted.origin_node_id,
+            0,
+            1,
         )
-        .expect("join first sync must not fail to resolve our own origin id");
-        assert!(
-            imported >= 1,
-            "first sync must import the origin genesis {}: imported={imported}",
-            created.team.genesis_event_hash
-        );
+        .unwrap();
+        for case in 0..6 {
+            let mut invalid = page.clone();
+            match case {
+                0 => invalid.tips.clear(),
+                1 => invalid.tips[0].tip_event_hash = None,
+                2 => invalid.events[0].origin_workspace_id.push('x'),
+                3 => invalid.events[0].event_hash.push('x'),
+                4 => invalid.events[0].payload_json = genesis.payload_json.clone(),
+                _ => invalid.events[0].seq += 1,
+            }
+            assert_eq!(
+                apply(&initial, &invalid),
+                Err(TeamJoinSyncFailure::Metadata)
+            );
+        }
+        migrate_local_team_port(
+            &origin,
+            &granted.origin_workspace_id,
+            if granted.hello_port == 41999 {
+                42000
+            } else {
+                41999
+            },
+            "2026-08-13T04:01:00Z",
+            Some(keys.path()),
+        )
+        .expect("second signed event");
+        let second = load_invite_first_sync_events(
+            &origin,
+            &granted.origin_workspace_id,
+            &granted.team_id,
+            &granted.origin_node_id,
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(second[0].seq, 1);
+        page.tips[0].last_seq = 1;
+        page.tips[0].tip_event_hash = Some(second[0].event_hash.clone());
+        assert_eq!(apply(&initial, &page), Err(TeamJoinSyncFailure::MoreEvents));
+        page.events = second;
+        assert_eq!(apply(&tip, &page), Ok(1));
+        page.events.clear();
+        assert_eq!(apply(&tip, &page), Err(TeamJoinSyncFailure::Metadata));
+        assert_eq!(apply(&page.tips[0], &page), Ok(0));
         let ledger = joiner
             .list_mesh_import_ledger_events_for_workspace("wsp_joinworkspace0000000000001")
             .expect("ledger");
+        assert_eq!(ledger.len(), 2);
+        assert!(
+            ledger
+                .iter()
+                .any(|row| row.seq == 1 && row.event_hash == genesis.event_hash)
+        );
+        assert!(
+            ledger.iter().any(
+                |row| row.seq == 2 && row.prev_event_hash.as_ref() == Some(&genesis.event_hash)
+            )
+        );
         assert!(
             ledger
                 .iter()
@@ -10481,6 +12234,43 @@ mod tests {
     }
 
     #[test]
+    fn inbound_hydration_refuses_a_retired_cache_generation() {
+        let (db, id, available) = inbound_hydration_atomic_fixture();
+        let workspace = &available.workspace_id;
+        let original = db.get_memory(&id).unwrap().unwrap();
+        let stale = UpsertMeshBodyCacheMetadataInput::from(&available);
+        for status in [
+            "invalidated_pending_purge",
+            "evicted",
+            "purged",
+            "quarantined",
+            "expired",
+        ] {
+            let mut retired = stale.clone();
+            retired.cache_status = status.to_owned();
+            let current = db.upsert_mesh_body_cache_metadata(&retired).unwrap();
+            assert!(
+                update_body_if_current(&db, &available, &stale)
+                    .unwrap()
+                    .is_none()
+            );
+            hydrate_inbound_team_memory_body(&db, workspace, &available, b"hydrated team evidence")
+                .unwrap();
+            assert_eq!(db.get_memory(&id).unwrap().as_ref(), Some(&original));
+            assert_eq!(
+                db.get_mesh_body_cache_metadata(workspace, &available.body_cache_key)
+                    .unwrap(),
+                Some(current)
+            );
+            assert!(
+                db.list_pending_search_index_jobs(workspace, None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn inbound_hydration_rolls_back_and_retries_publication_enqueue_failure() {
         let (connection, memory_id, row) = inbound_hydration_atomic_fixture();
         let workspace_id = row.workspace_id.as_str();
@@ -10561,6 +12351,40 @@ mod tests {
             hydrated,
             "an already hydrated body must not be rewritten or queued again"
         );
+
+        assert!(connection.cancel_search_index_job(&jobs[0].id).unwrap());
+        connection
+            .execute_raw("UPDATE hydration_index_failpoint SET enabled = 1")
+            .unwrap();
+        let mut invalidated = UpsertMeshBodyCacheMetadataInput::from(&row);
+        invalidated.cache_status = "invalidated_pending_purge".to_owned();
+        connection
+            .upsert_mesh_body_cache_metadata(&invalidated)
+            .unwrap();
+        let repair =
+            || reconcile_team_body_cache(&connection, workspace_id, None, "2026-08-16T00:00:00Z");
+        assert!(matches!(repair(), Err(OriginStreamError::Db(_))));
+        let retained = connection.get_memory(&memory_id).unwrap().unwrap();
+        assert_eq!(retained.content, "hydrated team evidence");
+        assert!(!TeamBodyVisibility::default().allows(&connection, &retained));
+        assert_eq!(
+            connection
+                .get_mesh_body_cache_metadata(workspace_id, &row.body_cache_key)
+                .unwrap()
+                .unwrap()
+                .cache_status,
+            "invalidated_pending_purge"
+        );
+        connection
+            .execute_raw("UPDATE hydration_index_failpoint SET enabled = 0")
+            .unwrap();
+        repair().unwrap();
+        let repaired = connection.get_memory(&memory_id).unwrap().unwrap();
+        assert_eq!(repaired.content, "[ee.team.history] note blake3:deadbeef");
+        assert_eq!(repaired.provenance_uri, retained.provenance_uri);
+        let once = connection.logical_table_digests().unwrap();
+        repair().unwrap();
+        assert_eq!(connection.logical_table_digests().unwrap(), once);
     }
 
     #[test]
@@ -10788,10 +12612,15 @@ mod tests {
             preview_hash: None,
             size_bytes: None,
             cache_status: "available".to_owned(),
-            local_body_hash: None,
+            local_body_hash: Some(crate::mesh::cache::blake3_content_hash(
+                b"Acme Corp analysis from Priya",
+            )),
             cached_at: "2026-08-15T00:00:00Z".to_owned(),
             expires_at: None,
         };
+        connection
+            .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput::from(&row))
+            .expect("persist available cache entry");
         hydrate_inbound_team_memory_body(
             &connection,
             "wsp_persistfixture000000000001",
@@ -11097,22 +12926,34 @@ mod tests {
         let database = ee_dir.join("ee.db");
         let connection = crate::db::DbConnection::open_file(&database).expect("open");
         connection.migrate().expect("migrate");
-        connection
-            .insert_workspace(
+        let install_team = |store: &DbConnection| {
+            store
+                .insert_workspace(
+                    "wsp_persistfixture000000000001",
+                    &crate::db::CreateWorkspaceInput {
+                        path: workspace.path().display().to_string(),
+                        name: Some("hydrate-search".to_owned()),
+                    },
+                )
+                .expect("workspace");
+            create_local_team(
+                store,
                 "wsp_persistfixture000000000001",
-                &crate::db::CreateWorkspaceInput {
-                    path: workspace.path().display().to_string(),
-                    name: Some("hydrate-search".to_owned()),
-                },
+                "Analysts",
+                "2026-08-13T00:00:00Z",
             )
-            .expect("workspace");
-        create_local_team(
-            &connection,
-            "wsp_persistfixture000000000001",
-            "Analysts",
-            "2026-08-13T00:00:00Z",
-        )
-        .expect("create");
+            .expect("create");
+        };
+        install_team(&connection);
+        if store_dir != ".ee" {
+            // An alternate index supplies evidence. Only the workspace's
+            // own roster can authorize its producer for team search and pack.
+            let roster = DbConnection::open_file(&workspace.path().join(".ee/ee.db"))
+                .expect("workspace roster");
+            roster.migrate().expect("migrate roster");
+            install_team(&roster);
+            roster.close().expect("close roster");
+        }
         let stub_id = crate::models::MemoryId::from_uuid(uuid::Uuid::from_u128(0x11)).to_string();
         connection
             .insert_memory(
@@ -11154,10 +12995,15 @@ mod tests {
             preview_hash: None,
             size_bytes: None,
             cache_status: "available".to_owned(),
-            local_body_hash: None,
+            local_body_hash: Some(crate::mesh::cache::blake3_content_hash(
+                b"Acme Corp analysis from Priya",
+            )),
             cached_at: "2026-08-15T00:00:00Z".to_owned(),
             expires_at: None,
         };
+        connection
+            .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput::from(&row))
+            .expect("persist available cache entry");
         hydrate_inbound_team_memory_body(
             &connection,
             "wsp_persistfixture000000000001",
@@ -11216,7 +13062,72 @@ mod tests {
                 "alternate-store hydration must not publish files in the default index"
             );
         }
-        let search = crate::core::search::run_search(&crate::core::search::SearchOptions {
+        let direct_reads = |visible: bool| {
+            use crate::core::memory::{
+                DedupeCheckOptions, GetMemoryOptions, ListMemoriesOptions, MemoryTimelineOptions,
+                build_memory_timeline, check_for_duplicates, get_memory_details, list_memories,
+            };
+            let db = ee_dir.join("ee.db");
+            let show = get_memory_details(&GetMemoryOptions {
+                database_path: &db,
+                memory_id: &stub_id,
+                include_tombstoned: true,
+            });
+            assert!(show.error.is_none(), "{:?}", show.error);
+            assert_eq!(show.found, visible);
+            let list = list_memories(&ListMemoriesOptions {
+                database_path: &db,
+                workspace_path: workspace.path(),
+                level: None,
+                tag: None,
+                limit: 1,
+                include_tombstoned: true,
+            });
+            assert!(list.error.is_none(), "{:?}", list.error);
+            assert_eq!(list.total_count, u32::from(visible));
+            assert_eq!(list.memories.iter().any(|m| m.id == stub_id), visible);
+            let timeline = build_memory_timeline(&MemoryTimelineOptions {
+                database_path: &db,
+                workspace_path: workspace.path(),
+                topic: "Acme Corp",
+                as_of: "2099-01-01T00:00:00Z",
+                limit: 10,
+            })
+            .unwrap();
+            assert_eq!(
+                timeline
+                    .memories_then
+                    .iter()
+                    .any(|m| m.memory_id == stub_id),
+                visible
+            );
+            let duplicates = check_for_duplicates(&DedupeCheckOptions::new(
+                &db,
+                workspace.path(),
+                "Acme Corp analysis from Priya",
+            ));
+            assert!(duplicates.error.is_none());
+            assert_eq!(duplicates.has_warnings, visible);
+            let activity = list_team_activity(
+                &connection,
+                &row.workspace_id,
+                "2026-08-15T00:00:00Z",
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let received = activity
+                .events
+                .iter()
+                .find(|item| item.event_id == "evt_teamhydratesearch")
+                .unwrap();
+            assert_eq!(received.body_available, visible);
+        };
+        direct_reads(true);
+        let mut search_options = crate::core::search::SearchOptions {
             workspace_path: workspace.path().to_path_buf(),
             database_path: Some(database),
             index_dir: None,
@@ -11236,8 +13147,8 @@ mod tests {
             memory_scope: crate::models::MemoryScope::Team,
             no_global: false,
             strict_scope: false,
-        })
-        .expect("search");
+        };
+        let search = crate::core::search::run_search(&search_options).expect("search");
         let hit = search
             .results
             .iter()
@@ -11257,7 +13168,7 @@ mod tests {
         assert_eq!(provenance["originTimeAssurance"], "member_attested");
         assert_eq!(provenance["producedAt"], "2026-08-13T11:00:00Z");
 
-        let packed =
+        let run_pack = || {
             crate::core::context::run_context_pack(&crate::core::context::ContextPackOptions {
                 task_paths: Vec::new(),
                 workspace_path: workspace.path().to_path_buf(),
@@ -11296,7 +13207,9 @@ mod tests {
                 baseline_write: None,
                 no_lod: true,
             })
-            .expect("pack");
+            .expect("pack")
+        };
+        let packed = run_pack();
         assert!(
             packed
                 .data
@@ -11319,6 +13232,66 @@ mod tests {
             pack_json.contains("\"teamProvenance\"") && pack_json.contains("Analysts"),
             "ee pack --json must emit teamProvenance for the teammate item: {pack_json}"
         );
+
+        // Keep the exact same index and source text. Only the cache authority
+        // changes, so a stale reader cannot pass because of an empty index.
+        // Pin a real moment when the row and the team both existed. A
+        // pre-creation query would have no positive result to withdraw.
+        search_options.include_expired = true;
+        search_options.include_stale = true;
+        let expiry = chrono::Utc::now();
+        search_options.as_of = Some(expiry - chrono::Duration::nanoseconds(1));
+        let live = crate::core::search::run_search(&search_options)
+            .expect("historical search while cache is live");
+        assert!(
+            live.results.iter().any(|hit| hit.doc_id == stub_id),
+            "live peer must be visible at the pinned instant: {live:?}"
+        );
+        let mut retired = UpsertMeshBodyCacheMetadataInput::from(&row);
+        if store_dir == ".ee" {
+            retired.expires_at = Some(expiry.to_rfc3339());
+        } else {
+            retired.cache_status = "invalidated_pending_purge".to_owned();
+        }
+        connection
+            .upsert_mesh_body_cache_metadata(&retired)
+            .unwrap();
+        direct_reads(false);
+        let check_hidden = || {
+            let hits = crate::core::search::run_search(&search_options).expect("search again");
+            assert!(hits.results.iter().all(|hit| hit.doc_id != stub_id));
+            let packed = run_pack();
+            assert!(
+                packed
+                    .data
+                    .pack
+                    .items
+                    .iter()
+                    .all(|item| item.memory_id.to_string() != stub_id)
+            );
+            assert!(
+                !crate::output::render_context_response_json(&packed)
+                    .contains("analysis from Priya")
+            );
+        };
+        check_hidden();
+        assert_eq!(
+            connection.get_memory(&stub_id).unwrap().unwrap().content,
+            "Acme Corp analysis from Priya"
+        );
+        reconcile_team_body_cache(&connection, &row.workspace_id, None, "2026-08-19T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            connection.get_memory(&stub_id).unwrap().unwrap().content,
+            "[ee.team.history] note blake3:deadbeef"
+        );
+        check_hidden();
+        assert!(
+            drain_team_inbound_search_index(&connection, &row.workspace_id, workspace.path())
+                .unwrap()
+                > 0
+        );
+        check_hidden();
     }
 
     #[test]
@@ -11394,7 +13367,7 @@ mod tests {
                 origin_node_id: inbound.origin_node_id.clone(),
                 origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
                 producer_peer_id: None,
-                seq: inbound.seq.max(1),
+                seq: inbound.seq + 1,
                 prev_event_hash: inbound.prev_event_hash.clone(),
                 event_hash: inbound.event_hash.clone(),
                 event_kind: "create".to_owned(),
@@ -11552,7 +13525,7 @@ mod tests {
                 origin_node_id: inbound.origin_node_id.clone(),
                 origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
                 producer_peer_id: None,
-                seq: inbound.seq.max(1),
+                seq: inbound.seq + 1,
                 prev_event_hash: inbound.prev_event_hash.clone(),
                 event_hash: inbound.event_hash.clone(),
                 event_kind: "create".to_owned(),
@@ -11682,6 +13655,28 @@ mod tests {
                 .expect("project")
                 .expect("id");
         assert_ne!(projected, "mem_teambodies0000000000000001");
+        let assert_no_echo = || {
+            let workspace = "wsp_persistfixture000000000001";
+            let now = "2026-08-13T15:03:00Z";
+            for confirm in [false, true] {
+                let history = share_team_history(&receiver, workspace, now, confirm, 1, None)
+                    .expect("history excludes received memories");
+                assert!(history.items.is_empty());
+                assert_eq!(history.projected_count, 0);
+            }
+            let bodies = issue_approval_and_share_team_bodies_for_test(
+                &receiver,
+                workspace,
+                now,
+                1,
+                receiver_dir.path(),
+                "exact",
+            )
+            .expect("body publication excludes received memories");
+            assert!(bodies.items.is_empty());
+            assert_eq!(bodies.published_count, 0);
+        };
+        assert_no_echo();
         let key = team_body_cache_key("mem_teambodies0000000000000001");
         assert_eq!(
             pending_team_body_fetch_keys(&receiver, "wsp_persistfixture000000000001")
@@ -11706,6 +13701,26 @@ mod tests {
         assert_eq!(fetched.cache_status, "available");
         assert!(fetched.nonce_hex.is_some());
 
+        let deliver = |response: &BodyFetchResponse| {
+            apply_fetched_team_body(
+                &receiver,
+                "wsp_persistfixture000000000001",
+                receiver_dir.path(),
+                response,
+            )
+            .unwrap()
+        };
+        let mut invalid = fetched.clone();
+        invalid.nonce_hex = None;
+        let refused = deliver(&invalid);
+        assert_eq!(refused.cache_status, "metadata_only");
+        assert!(refused.body_hex.is_none() && refused.nonce_hex.is_none());
+        invalid = fetched.clone();
+        invalid.body_cache_key = "body_unknown00000000000000001".to_owned();
+        let refused = deliver(&invalid);
+        assert_eq!(refused.cache_status, "metadata_only");
+        assert!(refused.body_hex.is_none() && refused.nonce_hex.is_none());
+
         let wrong = apply_fetched_team_body(
             &receiver,
             "wsp_persistfixture000000000001",
@@ -11723,6 +13738,37 @@ mod tests {
         assert_eq!(wrong.cache_status, "quarantined");
         assert!(wrong.body_hex.is_none());
         assert!(wrong.nonce_hex.is_none());
+        let row = receiver
+            .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
+            .unwrap()
+            .unwrap();
+        let mut retired = UpsertMeshBodyCacheMetadataInput::from(&row);
+        for status in [
+            "quarantined",
+            "invalidated_pending_purge",
+            "evicted",
+            "purged",
+            "expired",
+        ] {
+            retired.cache_status = status.to_owned();
+            let observed = receiver.upsert_mesh_body_cache_metadata(&retired).unwrap();
+            let refused = deliver(&fetched);
+            assert_eq!(refused.cache_status, status);
+            assert!(refused.body_hex.is_none() && refused.nonce_hex.is_none());
+            assert_eq!(
+                receiver
+                    .get_mesh_body_cache_metadata(&row.workspace_id, &key)
+                    .unwrap(),
+                Some(observed)
+            );
+        }
+        assert!(
+            !receiver_dir
+                .path()
+                .join(".ee/mesh-body-cache")
+                .join(&key)
+                .exists()
+        );
 
         receiver
             .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput {
@@ -11781,6 +13827,7 @@ mod tests {
             "authorized BodyFetch must hydrate the team stub so search/pack can recall it"
         );
         assert_eq!(hydrated.trust_class, "peer_human_attested");
+        assert_no_echo();
     }
 
     #[cfg(unix)]
@@ -11887,6 +13934,26 @@ mod tests {
         .expect("retry");
         assert_eq!(applied, 1);
         assert_eq!(fetch_calls, 1);
+        let read = |recipient| {
+            read_team_body(
+                &receiver,
+                "wsp_persistfixture000000000001",
+                receiver_dir.path(),
+                &fetched.body_cache_key,
+                recipient,
+            )
+            .expect("read received body")
+        };
+        assert_eq!(read(None).body_hex, fetched.body_hex);
+        assert!(body_lane_allows_fetch(
+            &receiver,
+            "wsp_persistfixture000000000001",
+            &peer_id,
+            receiver_dir.path(),
+        ));
+        let onward = read(Some(&peer_id));
+        assert_eq!(onward.cache_status, "metadata_only");
+        assert!(onward.body_hex.is_none() && onward.nonce_hex.is_none());
         assert!(
             pending_team_body_fetch_keys(&receiver, "wsp_persistfixture000000000001")
                 .expect("drained")
@@ -11924,7 +13991,7 @@ mod tests {
         let joiner = open_db();
         joiner
             .upsert_team_join_attempt(&crate::db::UpsertTeamJoinAttemptInput {
-                invite_id: minted.invite_id,
+                invite_id: minted.invite_id.clone(),
                 team_id: created.team.team_id.clone(),
                 joiner_node_id: "node_joinresume000000000000000001".to_owned(),
                 joiner_nonce: "aa".repeat(16),
@@ -11945,6 +14012,12 @@ mod tests {
         )
         .expect("resume");
         assert!(report.joined);
+        assert!(!report.first_sync.complete);
+        assert_eq!(report.first_sync.phase, "granted");
+        assert_eq!(
+            report.first_sync.failure,
+            Some(TeamJoinSyncFailure::Exchange)
+        );
         assert_eq!(report.team.team_id, created.team.team_id);
     }
 
@@ -12035,6 +14108,166 @@ mod tests {
     }
 
     #[test]
+    fn removal_binds_key_lineage_cursors_invites_and_grants_and_rolls_back() {
+        let db = open_db();
+        let workspace = "wsp_persistfixture000000000001";
+        let other = "wsp_persistfixture000000000002";
+        let node = "node_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let start = "2026-08-13T01:00:00Z";
+        let now = "2026-08-13T02:00:00Z";
+        db.insert_workspace(
+            workspace,
+            &crate::db::CreateWorkspaceInput {
+                path: "/tmp/team-removal".to_owned(),
+                name: None,
+            },
+        )
+        .expect("workspace");
+        let team = create_local_team(&db, workspace, "Analysts", start)
+            .expect("team")
+            .team;
+        let own = db.list_team_members(&team.team_id).unwrap().remove(0);
+        let preview = |ws, id| preview_team_member_removal(&db, ws, id).expect("read");
+        assert!(preview(workspace, &own.member_id).is_none());
+        let enroll = || {
+            persist_team_member(
+                &db,
+                workspace,
+                &team.team_id,
+                node,
+                "Omar",
+                false,
+                "invite_ceremony",
+                start,
+                Some(&"ab".repeat(32)),
+            )
+        };
+        let id = enroll().expect("member");
+        assert!(preview(other, &id).is_none());
+        let review = || preview(workspace, &id).expect("active");
+        let apply = |hash| remove_team_member(&db, workspace, &id, hash, now, None);
+        let initial = review();
+        assert_eq!(initial.genesis_event_hash, team.genesis_event_hash);
+        assert!(initial.origin_cutoffs.iter().any(|cutoff| {
+            cutoff.event_hash.as_ref() == Some(&team.genesis_event_hash)
+                && cutoff.signing_key_generation == Some(1)
+        }));
+        assert_eq!(initial.active_signing_keys.len(), 1);
+        assert_eq!(initial.preview_hash, review().preview_hash);
+        assert!(apply("").unwrap().is_none());
+        db.insert_team_member_signing_key(node, 2, &"cd".repeat(32), start)
+            .unwrap();
+        assert!(apply(&initial.preview_hash).unwrap().is_none());
+        let rotated = review();
+        assert_eq!(rotated.active_signing_keys.len(), 2);
+        let peer = enroll_team_pair_peer(
+            &db,
+            workspace,
+            &team.team_id,
+            node,
+            "Omar",
+            "127.0.0.1",
+            48123,
+            start,
+            other,
+        )
+        .expect("enroll");
+        assert!(apply(&rotated.preview_hash).unwrap().is_none());
+        let routed = review();
+        assert_eq!(routed.affected_peer_ids, [peer.as_str()]);
+        db.upsert_mesh_peer_cursor(&crate::db::UpsertMeshPeerCursorInput {
+            workspace_id: workspace.to_owned(),
+            peer_id: peer.clone(),
+            origin_node_id: node.to_owned(),
+            origin_workspace_id: other.to_owned(),
+            last_seq: 4,
+            tip_event_hash: Some(format!("blake3:{}", "bc".repeat(32))),
+            tip_audit_hash: None,
+            status: "current".to_owned(),
+            updated_at: Some(start.to_owned()),
+        })
+        .unwrap();
+        assert!(apply(&routed.preview_hash).unwrap().is_none());
+        let synced = review();
+        assert!(
+            synced
+                .origin_cutoffs
+                .iter()
+                .any(|c| c.seq == 4 && c.signing_key_generation.is_none())
+        );
+        let pending =
+            mint_team_invite(&db, "127.0.0.1", start, "2026-08-14T00:00:00Z").expect("invite");
+        assert!(apply(&synced.preview_hash).unwrap().is_none());
+        let invited = review();
+        assert_eq!(invited.invalidated_invite_ids, [pending.invite_id.as_str()]);
+        set_local_team_paused(&db, true, start).unwrap();
+        assert!(apply(&invited.preview_hash).unwrap().is_none());
+        set_local_team_paused(&db, false, start).unwrap();
+        assert!(apply(&invited.preview_hash).unwrap().is_none());
+
+        // Exhaust the grant generation in this memory-only store. The error
+        // comes after append, member state, keys, floor and acknowledgements.
+        let mut route = UpsertMeshPeerInput {
+            workspace_id: workspace.to_owned(),
+            peer_id: peer.clone(),
+            origin_node_id: node.to_owned(),
+            display_name: None,
+            policy_summary_json: None,
+            enabled: false,
+            last_seen_at: Some(start.to_owned()),
+        };
+        db.upsert_mesh_peer(&route).unwrap();
+        route.enabled = true;
+        db.upsert_mesh_peer(&route).unwrap();
+        let generation = || db.mesh_lane_grant_generation(workspace, &peer).unwrap();
+        let before = generation();
+        assert!(before > 0);
+        let valid = review();
+        db.execute_raw("UPDATE mesh_lane_grant_states SET grant_generation = 9223372036854775807")
+            .unwrap();
+        assert!(apply(&valid.preview_hash).unwrap().is_none());
+        let exhausted = review();
+        assert!(apply(&exhausted.preview_hash).is_err());
+        assert_eq!(review().preview_hash, exhausted.preview_hash);
+        assert!(db.list_team_removal_acks(&team.team_id).unwrap().is_empty());
+        assert_eq!(db.team_manifest_events(&team.team_id).unwrap().len(), 1);
+        db.execute_raw(&format!(
+            "UPDATE mesh_lane_grant_states SET grant_generation = {before}"
+        ))
+        .unwrap();
+        let receipt = apply(&valid.preview_hash).unwrap().expect("commit");
+        assert_eq!(receipt.state, "removed");
+        assert_eq!(receipt.acknowledged_member_ids, [own.member_id]);
+        assert!(receipt.pending_member_ids.is_empty());
+        assert!(apply(&valid.preview_hash).unwrap().is_none());
+        assert!(enroll().is_err());
+        assert_eq!(generation(), before + 1);
+        assert!(!db.get_mesh_peer(workspace, &peer).unwrap().unwrap().enabled);
+        for key in [1, 2] {
+            assert_eq!(
+                db.get_team_member_node(node, key).unwrap().unwrap().state,
+                "revoked"
+            );
+        }
+        assert_eq!(
+            db.get_team_pending_invite(&pending.invite_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "revoked"
+        );
+        let events = db.list_all_mesh_origin_events(&team.team_id, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        let event = events.iter().find(|e| e.seq == 1).unwrap();
+        assert_eq!(Some(&event.event_hash), receipt.removal_event_hash.as_ref());
+        let OriginEventPayload::Manifest(payload) = parse_stored_payload(event).unwrap() else {
+            panic!("expected a signed manifest event");
+        };
+        assert_eq!(payload.operation, TEAM_MEMBER_REMOVED_OPERATION);
+        assert_eq!(payload.document_payload["previewHash"], valid.preview_hash);
+    }
+
+    #[test]
     fn removal_acknowledgement_matrix_stays_pending_until_audience_applies() {
         let connection = open_db();
         let created = create_local_team(
@@ -12068,14 +14301,34 @@ mod tests {
             None,
         )
         .expect("peer b");
-        remove_team_member(
+        let workspace = "wsp_persistfixture000000000001";
+        let review = preview_team_member_removal(&connection, workspace, &target)
+            .unwrap()
+            .expect("preview");
+        assert_eq!(review.acknowledgement_audience.len(), 2);
+        assert!(review.active_signing_keys.is_empty());
+        let receipt = remove_team_member(
             &connection,
             "wsp_persistfixture000000000001",
             &target,
+            &review.preview_hash,
             "2026-08-13T02:00:00Z",
             None,
         )
-        .expect("remove");
+        .expect("remove")
+        .expect("current");
+        assert_eq!(receipt.acknowledged_member_ids.len(), 1);
+        assert_eq!(receipt.pending_member_ids.len(), 1);
+        let schema = serde_json::from_str(&crate::output::render_schema_export_json(Some(
+            TEAM_MEMBER_REMOVE_SCHEMA_V1,
+        )))
+        .unwrap();
+        for report in [&review, &receipt] {
+            let mut value = serde_json::to_value(report).unwrap();
+            crate::testing::validate_json_schema_instance(&value, &schema).unwrap();
+            value["removalEventHash"] = serde_json::json!(42);
+            assert!(crate::testing::validate_json_schema_instance(&value, &schema).is_err());
+        }
         let acks = connection
             .list_team_removal_acks(&created.team.team_id)
             .expect("acks");
@@ -12102,14 +14355,22 @@ mod tests {
         assert!(listed.admission.local_tier1_unaffected);
         assert_eq!(listed.admission.max_event_batch_count, 512);
         assert_eq!(listed.admission.max_body_fetch_bytes, 512 * 1024);
-        let marked = acknowledge_team_removal_audience(
-            &connection,
-            "node_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            32,
-            "2026-08-13T02:30:00Z",
-        )
-        .expect("ack");
-        assert_eq!(marked, 1);
+        let hash = receipt
+            .removal_event_hash
+            .as_deref()
+            .expect("signed removal");
+        let acknowledge = |team, event, node| {
+            connection
+                .acknowledge_team_removal(team, event, node, "2026-08-13T02:30:00Z")
+                .expect("ack")
+        };
+        let team = &created.team.team_id;
+        let peer = "node_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(!acknowledge("team_other", hash, peer));
+        assert!(!acknowledge(team, &created.team.genesis_event_hash, peer));
+        assert!(!acknowledge(team, hash, &receipt.origin_node_id));
+        assert!(acknowledge(team, hash, peer));
+        assert!(!acknowledge(team, hash, peer));
         let healthy = inspect_team_health(&connection, "wsp_persistfixture000000000001", None)
             .expect("healthy");
         assert!(
@@ -12902,6 +15163,23 @@ mod tests {
         assert_eq!(fetched.cache_status, "available");
         let body = fetched.body_hex.expect("bytes");
         assert_eq!(body, hex_encode(b"body bytes stay in the hardened cache"));
+        let advertised = || {
+            list_team_activity(
+                &connection,
+                "wsp_persistfixture000000000001",
+                "2026-08-13T14:04:00Z",
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .events
+            .iter()
+            .any(|event| event.body_available)
+        };
+        assert!(advertised());
         assert!(
             fetched
                 .nonce_hex
@@ -12916,7 +15194,12 @@ mod tests {
         )
         .expect("unshare");
         assert_eq!(unshared.published_count, 1);
-        assert_eq!(unshared.items[0].cache_status, "evicted");
+        assert_eq!(unshared.items[0].cache_status, "invalidated_pending_purge");
+        assert_eq!(
+            unshared.items[0].revision_id,
+            published.items[0].revision_id
+        );
+        assert_eq!(unshared.skipped_count, 0);
         let cache_json = serde_json::to_string(&unshared).expect("json");
         assert!(!cache_json.contains("body bytes stay"));
         let denied = fetch_local_team_body(
@@ -12926,8 +15209,10 @@ mod tests {
             &team_body_cache_key("mem_teambodies0000000000000001"),
         )
         .expect("denied");
-        assert_eq!(denied.cache_status, "evicted");
+        assert_eq!(denied.cache_status, "invalidated_pending_purge");
         assert!(denied.body_hex.is_none());
+        assert!(denied.nonce_hex.is_none());
+        assert!(!advertised());
         let key = team_body_cache_key("mem_teambodies0000000000000001");
         let existing = connection
             .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
@@ -12963,6 +15248,74 @@ mod tests {
             .expect("reload")
             .expect("present");
         assert_eq!(after.cache_status, "available");
+
+        let verify = |input: &UpsertMeshBodyCacheMetadataInput, status: &str| {
+            connection.upsert_mesh_body_cache_metadata(input).unwrap();
+            assert_eq!(
+                reconcile_team_body_cache(
+                    &connection,
+                    &after.workspace_id,
+                    Some(workspace.path()),
+                    "2026-08-13T14:06:00Z",
+                )
+                .unwrap(),
+                1
+            );
+            let fetched =
+                fetch_local_team_body(&connection, &after.workspace_id, workspace.path(), &key)
+                    .unwrap();
+            assert_eq!(fetched.cache_status, status);
+            assert!(fetched.body_hex.is_none() && fetched.nonce_hex.is_none());
+        };
+        let mut old = UpsertMeshBodyCacheMetadataInput::from(&after);
+        old.cache_status = "evicted".to_owned();
+        verify(&old, "invalidated_pending_purge");
+        old.cache_status = "staging".to_owned();
+        old.size_bytes = Some(1);
+        verify(&old, "quarantined");
+        old.size_bytes = after.size_bytes;
+        old.local_body_hash = None;
+        verify(&old, "quarantined");
+        let mut expired = UpsertMeshBodyCacheMetadataInput::from(&after);
+        expired.expires_at = Some("2000-01-01T00:00:00Z".to_owned());
+        connection
+            .upsert_mesh_body_cache_metadata(&expired)
+            .unwrap();
+        let denied =
+            fetch_local_team_body(&connection, &after.workspace_id, workspace.path(), &key)
+                .unwrap();
+        assert_eq!(denied.cache_status, "expired");
+        assert!(denied.body_hex.is_none() && denied.nonce_hex.is_none());
+        verify(&expired, "expired");
+
+        // Local publication metadata survives a lost object. Neither a
+        // retry nor an old valid response may turn it into an inbound body.
+        let mut missing = UpsertMeshBodyCacheMetadataInput::from(&after);
+        missing.cache_status = "metadata_only".to_owned();
+        connection
+            .upsert_mesh_body_cache_metadata(&missing)
+            .unwrap();
+        assert!(
+            pending_team_body_fetch_keys(&connection, &after.workspace_id)
+                .unwrap()
+                .is_empty()
+        );
+        let rejected = apply_fetched_team_body(
+            &connection,
+            &after.workspace_id,
+            workspace.path(),
+            &crate::mesh::bootstrap_envelope::BodyFetchResponse {
+                body_hex: Some(body),
+                ..fetched
+            },
+        )
+        .unwrap();
+        assert_eq!(rejected.cache_status, "metadata_only");
+        assert!(rejected.body_hex.is_none() && rejected.nonce_hex.is_none());
+        let withdrawn =
+            unshare_team_bodies(&connection, &after.workspace_id, "2026-08-15T00:00:00Z").unwrap();
+        assert_eq!(withdrawn.published_count, 1);
+        assert_eq!(withdrawn.items[0].cache_status, "invalidated_pending_purge");
     }
 
     #[cfg(unix)]
@@ -13216,16 +15569,21 @@ mod tests {
             "2026-08-13T18:03:00Z",
         )
         .expect("reconcile-invalidate");
-        assert_eq!(folded, 1);
-        let after_purge = fetch_local_team_body(
+        assert_eq!(folded, 0, "the cache file is still present");
+        let denied = fetch_local_team_body(
             &connection,
             "wsp_persistfixture000000000001",
             workspace.path(),
             &key,
         )
-        .expect("post-purge");
-        assert_eq!(after_purge.cache_status, "evicted");
-        assert!(after_purge.body_hex.is_none());
+        .expect("pending");
+        assert_eq!(denied.cache_status, "invalidated_pending_purge");
+        assert!(denied.body_hex.is_none() && denied.nonce_hex.is_none());
+        let repeat =
+            unshare_team_bodies(&connection, &existing.workspace_id, "2026-08-13T18:03:01Z")
+                .expect("idempotent invalidation");
+        assert_eq!(repeat.published_count, 0);
+        assert_eq!(repeat.skipped_count, 1);
 
         let leftover = reconcile_team_body_cache(
             &connection,
@@ -13235,11 +15593,55 @@ mod tests {
         )
         .expect("reconcile-leftover-file");
         assert_eq!(leftover, 0);
-        let still_evicted = connection
+        let pending = connection
             .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
             .expect("reload")
             .expect("present");
-        assert_eq!(still_evicted.cache_status, "evicted");
+        assert_eq!(pending.cache_status, "invalidated_pending_purge");
+        assert_eq!(pending.cached_at, "2026-08-13T18:02:00Z");
+        assert!(
+            workspace
+                .path()
+                .join(".ee/mesh-body-cache")
+                .join(&key)
+                .is_file()
+        );
+
+        // Simulate a crash after a separate object's removal but before
+        // completion was recorded. No directory handle means no proof.
+        let mut absent = UpsertMeshBodyCacheMetadataInput::from(&pending);
+        absent.body_cache_key = "body_missing00000000000000001".to_owned();
+        connection.upsert_mesh_body_cache_metadata(&absent).unwrap();
+        let retry = |path| {
+            reconcile_team_body_cache(
+                &connection,
+                &pending.workspace_id,
+                path,
+                "2026-08-13T18:04:05Z",
+            )
+            .unwrap()
+        };
+        assert_eq!(retry(None), 0);
+        #[cfg(unix)]
+        {
+            execute_team_steward_once(&connection, Some(workspace.path())).expect("run steward");
+            assert_eq!(retry(Some(workspace.path())), 0);
+            assert_eq!(
+                connection
+                    .get_mesh_body_cache_metadata(&pending.workspace_id, &key)
+                    .unwrap()
+                    .as_ref(),
+                Some(&pending)
+            );
+            assert_eq!(
+                connection
+                    .get_mesh_body_cache_metadata(&pending.workspace_id, &absent.body_cache_key)
+                    .unwrap()
+                    .unwrap()
+                    .cache_status,
+                "evicted"
+            );
+        }
 
         connection
             .upsert_mesh_body_cache_metadata(&UpsertMeshBodyCacheMetadataInput {
@@ -13662,6 +16064,21 @@ mod tests {
             .expect("read row")
             .expect("row present");
         assert_eq!(row_after.cache_status, "quarantined");
+        assert_eq!(row_after.cached_at, "2026-08-13T22:05:00Z");
+        let repeated = reconcile_team_body_cache(
+            &connection,
+            "wsp_persistfixture000000000001",
+            Some(workspace.path()),
+            "2026-08-13T22:06:00Z",
+        )
+        .expect("repeat reconciliation");
+        assert_eq!(repeated, 0);
+        assert_eq!(
+            connection
+                .get_mesh_body_cache_metadata("wsp_persistfixture000000000001", &key)
+                .expect("read after repeat"),
+            Some(row_after)
+        );
     }
 
     #[test]

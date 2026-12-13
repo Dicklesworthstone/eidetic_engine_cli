@@ -1653,10 +1653,9 @@ pub fn run_context_pack(options: &ContextPackOptions) -> Result<ContextResponse,
     run_context_pack_with_performance(options, PACK_COMMAND).map(|run| run.response)
 }
 
-/// Execute the production pack path against an index built with an explicitly
-/// supplied embedder. Evaluation must use the same embedder for documents and
-/// queries, independently of models installed on the host.
-pub(crate) fn run_context_pack_with_embedder(
+/// Run a fixture through production packing with its own corpus and embedder.
+/// Even checking whether a user store exists can change the degradation list.
+pub(crate) fn run_fixture_context_pack(
     options: &ContextPackOptions,
     embedder: Arc<dyn crate::search::Embedder>,
 ) -> Result<ContextResponse, ContextPackError> {
@@ -1666,7 +1665,10 @@ pub(crate) fn run_context_pack_with_embedder(
             PACK_COMMAND,
             &mut Deterministic::from_seed(0),
             PackRecordPersistence::Seeded,
-            ContextPackControl::new(&cx, None, None),
+            ContextPackControl {
+                isolated_workspace: true,
+                ..ContextPackControl::new(&cx, None, None)
+            },
             Some(embedder),
             None,
         )
@@ -3013,24 +3015,24 @@ pub(crate) fn finish_coalesced_context_pack_request(
                     options.baseline_write.as_ref(),
                     &mut pack_persistence,
                 )
-                .map_err(|error| error.to_string());
+                .map(Some);
                 persist_connection = Some(connection);
                 result
             }
             Err(error) => Err(error.to_string()),
         }
     } else {
-        Ok(())
+        Ok(None)
     };
 
     check_coalesced_caller_control(deadline_at, cancellation_flag)?;
-    let persist_succeeded = options.persist_pack && persist_result.is_ok();
-    if let Err(persist_error) = persist_result {
+    let persist_succeeded = matches!(persist_result, Ok(Some(_)));
+    if let Err(persist_error) = &persist_result {
         run.response.data.degraded.retain(|entry| {
             entry.code != GLOBAL_ITEMS_NOT_PERSISTED_CODE
                 && entry.code != CROSS_SHARD_ITEMS_NOT_PERSISTED_CODE
         });
-        let (message, repair) = context_pack_persist_failed_message_and_repair(&persist_error);
+        let (message, repair) = context_pack_persist_failed_message_and_repair(persist_error);
         push_degradation(
             &mut run.response.data.degraded,
             "context_pack_persist_failed",
@@ -3103,6 +3105,8 @@ pub(crate) fn finish_coalesced_context_pack_request(
         });
     }
 
+    // The coalesced draft and any shared cache entry must be free of caller IDs.
+    run.response.data.ledger_pack_id = persist_result.ok().flatten();
     Ok(run)
 }
 
@@ -3205,6 +3209,7 @@ enum PackRecordPersistence {
 #[derive(Clone, Copy)]
 struct ContextPackControl<'a> {
     cx: &'a asupersync::Cx,
+    isolated_workspace: bool,
     deadline: Option<Instant>,
     cancellation_flag: Option<&'a AtomicBool>,
     why_not: Option<&'a why_not::WhyNotSelectionProbe>,
@@ -3219,6 +3224,7 @@ impl<'a> ContextPackControl<'a> {
         let now = Instant::now();
         Self {
             cx,
+            isolated_workspace: false,
             deadline: deadline.and_then(|duration| now.checked_add(duration)),
             cancellation_flag,
             why_not: None,
@@ -3826,6 +3832,7 @@ async fn run_context_pack_attempt(
             Some(&SearchWorkspaceProbeState {
                 runtime_profile: runtime_profile.clone(),
                 output_redaction_enabled,
+                isolated_workspace: control.isolated_workspace,
             }),
             determinism.shared_child("search.rerank"),
             fast_embedder_override.or_else(|| {
@@ -3921,12 +3928,16 @@ async fn run_context_pack_attempt(
         let existing_ids;
         let (selection, global_memories, global_feedback) = if needs_index_fallback {
             // A failed workspace index must not hide the separate global store.
-            let (memories, feedback) = global_store_fallback_memories(
-                &fallback_options,
-                checked_context_read_snapshot(&read_pool, &read_snapshot)?,
-                &mut degraded,
-                &mut search_preloaded_memories,
-            )?;
+            let (memories, feedback) = if control.isolated_workspace {
+                (Vec::new(), None)
+            } else {
+                global_store_fallback_memories(
+                    &fallback_options,
+                    checked_context_read_snapshot(&read_pool, &read_snapshot)?,
+                    &mut degraded,
+                    &mut search_preloaded_memories,
+                )?
+            };
             (
                 if options.include_tombstoned {
                     FallbackMemorySelection::All
@@ -5230,7 +5241,7 @@ async fn run_context_pack_attempt(
                         options.baseline_write.as_ref(),
                         &mut pack_persistence,
                     )
-                    .map_err(|error| error.to_string()),
+                    .map(Some),
                     PackRecordPersistence::Seeded => persist_pack_record_seeded_measured(
                         &connection,
                         &options.workspace_path,
@@ -5243,10 +5254,9 @@ async fn run_context_pack_attempt(
                         options.baseline_write.as_ref(),
                         &mut pack_persistence,
                     )
-                    .map(|_| ())
-                    .map_err(|error| error.to_string()),
+                    .map(Some),
                     PackRecordPersistence::SpeculativeL2Only
-                    | PackRecordPersistence::DeferredToCaller => Ok(()),
+                    | PackRecordPersistence::DeferredToCaller => Ok(None),
                 };
                 persist_connection = Some(connection);
                 result
@@ -5270,7 +5280,7 @@ async fn run_context_pack_attempt(
                                 options.baseline_write.as_ref(),
                                 &mut pack_persistence,
                             )
-                            .map_err(|error| error.to_string()),
+                            .map(Some),
                             PackRecordPersistence::Seeded => persist_pack_record_seeded_measured(
                                 &connection,
                                 &options.workspace_path,
@@ -5283,10 +5293,9 @@ async fn run_context_pack_attempt(
                                 options.baseline_write.as_ref(),
                                 &mut pack_persistence,
                             )
-                            .map(|_| ())
-                            .map_err(|error| error.to_string()),
+                            .map(Some),
                             PackRecordPersistence::SpeculativeL2Only
-                            | PackRecordPersistence::DeferredToCaller => Ok(()),
+                            | PackRecordPersistence::DeferredToCaller => Ok(None),
                         };
                         persist_connection = Some(connection);
                         result
@@ -5302,15 +5311,15 @@ async fn run_context_pack_attempt(
             }
         }
     } else {
-        Ok(())
+        Ok(None)
     };
     if options.persist_pack {
-        run_after_pack_persistence_hook(control.cx, persist_result.is_ok());
+        run_after_pack_persistence_hook(control.cx, matches!(persist_result, Ok(Some(_))));
     }
     control.check()?;
-    let persist_succeeded = options.persist_pack && persist_result.is_ok();
+    let persist_succeeded = matches!(persist_result, Ok(Some(_)));
     pack_persistence.succeeded = persist_succeeded;
-    if let Err(persist_error) = persist_result {
+    if let Err(persist_error) = &persist_result {
         // The "persisted without its global items" notice was added before
         // the write so the persisted record and hash include it. No pack was
         // persisted, so it would now contradict `context_pack_persist_failed`.
@@ -5318,7 +5327,7 @@ async fn run_context_pack_attempt(
             entry.code != GLOBAL_ITEMS_NOT_PERSISTED_CODE
                 && entry.code != CROSS_SHARD_ITEMS_NOT_PERSISTED_CODE
         });
-        let (message, repair) = context_pack_persist_failed_message_and_repair(&persist_error);
+        let (message, repair) = context_pack_persist_failed_message_and_repair(persist_error);
         push_degradation(
             &mut response.data.degraded,
             "context_pack_persist_failed",
@@ -5445,6 +5454,8 @@ async fn run_context_pack_attempt(
             });
         }
     }
+    // Attach only after cache publication. A later cache hit did not commit this row.
+    response.data.ledger_pack_id = persist_result.ok().flatten();
     trace.record_pack_persistence_subspans();
     trace.record_elapsed("total", total_start);
 
@@ -8391,6 +8402,7 @@ fn persist_pack_record(
         None,
         &mut subspans,
     )
+    .map(|_| ())
 }
 
 fn persist_pack_record_measured(
@@ -8403,7 +8415,7 @@ fn persist_pack_record_measured(
     task_lens: Option<&ContextTaskLens>,
     baseline: Option<&PackBaselineWrite>,
     subspans: &mut PackPersistenceSubspans,
-) -> Result<(), String> {
+) -> Result<String, String> {
     persist_pack_record_with_pack_id(
         connection,
         workspace_path,
@@ -8416,7 +8428,6 @@ fn persist_pack_record_measured(
         PackId::now(),
         subspans,
     )
-    .map(|_| ())
 }
 
 #[allow(dead_code, reason = "N4.3 staged token-threaded pack ID helper")]
@@ -11384,7 +11395,12 @@ fn canonical_pack_hash_degraded(
     let mut canonical: Vec<ContextResponseDegradation> = degraded
         .iter()
         .filter(|entry| !crate::pack::is_non_canonical_telemetry_degradation_code(&entry.code))
-        .cloned()
+        .map(|entry| ContextResponseDegradation {
+            code: entry.code.clone(),
+            severity: entry.severity,
+            message: entry.pack_message().to_owned(),
+            repair: entry.repair.clone(),
+        })
         .collect();
     canonical.sort_by(|left, right| {
         left.code
@@ -12753,6 +12769,7 @@ fn candidates_from_search_for_task_paths(
     // seal authority, including their revision roots. Batch it once; malformed
     // rows fall back to isolated reads so one invalid lineage or sidecar cannot
     // suppress unrelated eligible memories.
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
     let mut candidate_seals = connection
         .get_effective_memory_seals_batch(&memory_ids_refs)
         .map(|seals| {
@@ -12764,6 +12781,11 @@ fn candidates_from_search_for_task_paths(
                         .is_some_and(crate::models::MemorySeal::is_sealed)
                     {
                         ContextMemorySealAdmission::Sealed
+                    } else if memories
+                        .get(id)
+                        .is_some_and(|m| !bodies.allows(connection, m))
+                    {
+                        ContextMemorySealAdmission::LookupUnavailable
                     } else {
                         ContextMemorySealAdmission::Admit
                     };
@@ -16501,7 +16523,10 @@ fn context_memory_seal_admission(
 ) -> ContextMemorySealAdmission {
     match connection.get_effective_memory_seal(&memory.id) {
         Ok(Some(seal)) if seal.is_sealed() => ContextMemorySealAdmission::Sealed,
-        Ok(_) => ContextMemorySealAdmission::Admit,
+        Ok(_) if crate::mesh::team::TeamBodyVisibility::default().allows(connection, memory) => {
+            ContextMemorySealAdmission::Admit
+        }
+        Ok(_) => ContextMemorySealAdmission::LookupUnavailable,
         Err(error) => {
             push_degradation(
                 degraded,
@@ -18344,18 +18369,18 @@ fn filter_context_pack_candidates_by_query_relative_elbow(
         ))
     });
     let evidence_count = evidence_count.saturating_sub(evidence_candidates.len());
-    let cutoffs = floors
-        .iter()
-        .map(|(source, floor)| format!("{source}={:.4}", canonical_pack_explanation_score(*floor)))
-        .collect::<Vec<_>>()
-        .join(", ");
     push_degradation(
         degraded,
         "context_filtered_results",
         ContextResponseSeverity::Low,
-        format!(
-            "{} memory, {rule_count} procedural rule, and {evidence_count} imported evidence candidates excluded by heuristic_uncalibrated query-relative elbow admission (below_relevance_floor); per-source cutoffs: {cutoffs}. These cutoffs are ranking heuristics, not calibrated confidence.",
-            omitted.len(),
+        ContextResponseDegradation::adaptive_filter_message(
+            &format!(
+                "{} memory, {rule_count} procedural rule, and {evidence_count} imported evidence candidates excluded by heuristic_uncalibrated query-relative elbow admission (below_relevance_floor).",
+                omitted.len(),
+            ),
+            floors
+                .iter()
+                .map(|(source, floor)| (*source, canonical_pack_explanation_score(*floor))),
         ),
         Some("Pass --relevance-floor 0 to disable default relevance admission.".to_owned()),
     );
@@ -18704,23 +18729,21 @@ fn apply_direct_evidence_query_relative_floor(
     });
     let excluded = before - candidates.len();
     if excluded > 0 {
-        let cutoffs = best_by_source
-            .iter()
-            .map(|(source, best)| {
-                format!(
-                    "{source}={:.4}",
-                    canonical_pack_explanation_score(best * DIRECT_EVIDENCE_RELATIVE_FLOOR)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
         push_degradation(
             degraded,
             "context_evidence_below_relative_floor",
             ContextResponseSeverity::Low,
-            format!(
-                "{excluded} imported evidence candidate(s) without lexical subject evidence scored below {:.0}% of the best evidence match in their own retrieval source and were left out of the pack; per-source cutoffs: {cutoffs}. These cutoffs are ranking heuristics, not calibrated confidence.",
-                DIRECT_EVIDENCE_RELATIVE_FLOOR * 100.0
+            ContextResponseDegradation::adaptive_filter_message(
+                &format!(
+                    "{excluded} imported evidence candidate(s) without lexical subject evidence scored below {:.0}% of the best evidence match in their own retrieval source and were left out of the pack.",
+                    DIRECT_EVIDENCE_RELATIVE_FLOOR * 100.0
+                ),
+                best_by_source.iter().map(|(source, best)| {
+                    (
+                        *source,
+                        canonical_pack_explanation_score(best * DIRECT_EVIDENCE_RELATIVE_FLOOR),
+                    )
+                }),
             ),
             Some("Pass --relevance-floor 0 to include every admitted evidence match.".to_owned()),
         );

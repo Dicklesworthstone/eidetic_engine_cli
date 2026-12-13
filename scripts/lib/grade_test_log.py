@@ -9,11 +9,10 @@ summary line says which process or which target emitted it:
 TWO WAYS THAT HAPPENS, and a repair for either one alone leaves the other:
 
   NESTED   a test re-executes its own binary via current_exe() with --exact.
-           src/core/backup.rs:25986 does this with `.status()`, which INHERITS
-           stdio, so the child's `running 1 test` and `test result: ok.` land in
-           the parent's log on every run. (orient.rs:2771 and index.rs:3982 do
-           the same spawn but with `.output()`, so their child output is
-           captured and only surfaces on failure.)
+           The profile recovery test in src/core/backup.rs once used
+           `.status()`, inheriting stdio and adding the child's `running 1 test`
+           and `test result: ok.` to the parent's log. It now captures child
+           output. Keep rejecting ambiguous logs from other test helpers.
 
   SEQUENTIAL  one invocation runs several targets, or one script runs several
            invocations into one log. scripts/verify.sh makes 3 `cargo test`

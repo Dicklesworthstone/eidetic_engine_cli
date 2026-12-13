@@ -1347,6 +1347,7 @@ fn load_rule_why_report(
         crate::search::RuleIndexProjection::new(rule, &workspace.path, tags, source_ids);
     let rule = projection.rule();
     let mut source_memories = Vec::new();
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
     let mut lineage_valid = true;
     for id in projection.source_memory_ids() {
         if MemoryId::from_str(id)
@@ -1366,6 +1367,7 @@ fn load_rule_why_report(
             continue;
         };
         if source.tombstoned_at.is_some()
+            || !bodies.allows(conn, &source)
             || conn
                 .get_memory_superseded_at(id)
                 .map_err(|error| format!("Failed to query source revision: {error}"))?
@@ -1851,6 +1853,12 @@ fn explain_memory_in_scope_with_budget(
             );
         }
     };
+
+    // A cached projection can outlive its authorization. Exclude it before
+    // building either a full or a degraded explanation, including result IDs.
+    if !crate::mesh::team::TeamBodyVisibility::default().allows(conn, &memory) {
+        return WhyReport::not_found(memory_id.to_owned());
+    }
 
     // Seal authority is required even when damaged or legacy storage contains
     // a populated body. Resolve it once in the caller's source snapshot and

@@ -3924,6 +3924,12 @@ fn context_pack_l2_hit_is_byte_identical_to_fresh_after_registered_volatile_fiel
     let producer = run(&pack_args, false)?;
     persist_artifact("l2_identity_producer", &producer);
     ensure_success(&producer, "persisted producer pack")?;
+    let producer_json = stdout_json(&producer)?;
+    let producer_id = json_str(&producer_json, "/data/ledgerPackId", "producer ledger ID")?;
+    ensure(
+        producer_id.parse::<ee::models::PackId>().is_ok(),
+        "producer must expose a typed ledger ID",
+    )?;
 
     let mut readonly_args = pack_args.to_vec();
     readonly_args.insert(readonly_args.len() - 1, "--read-only");
@@ -3953,6 +3959,12 @@ fn context_pack_l2_hit_is_byte_identical_to_fresh_after_registered_volatile_fiel
 
     let hit_json = stdout_json(&hit)?;
     let fresh_json = stdout_json(&fresh)?;
+    for value in [&hit_json, &fresh_json] {
+        ensure(
+            value.pointer("/data/ledgerPackId").is_none(),
+            "read-only pack must never borrow the producer's replay ID",
+        )?;
+    }
     let hit_hash = hit_json.pointer("/data/pack/hash").cloned();
     ensure(hit_hash.is_some(), "the hit response must carry pack.hash")?;
     ensure_equal(

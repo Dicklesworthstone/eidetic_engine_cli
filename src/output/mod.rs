@@ -1853,6 +1853,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
             FieldProfile::Summary => &[
                 "command",
                 "embed_backend",
+                "ledgerPackId",
                 "request",
                 "pack",
                 "budget",
@@ -1863,6 +1864,7 @@ fn preset_fields_for_command(command: &str, preset: FieldProfile) -> &'static [&
             FieldProfile::Standard => &[
                 "command",
                 "embed_backend",
+                "ledgerPackId",
                 "request",
                 "pack",
                 "items",
@@ -3708,6 +3710,9 @@ pub fn render_context_response_json_with_options(
     b.field_bool("success", response.success);
     b.field_object("data", |d| {
         d.field_str("command", response.data.command);
+        if let Some(id) = &response.data.ledger_pack_id {
+            d.field_str("ledgerPackId", &crate::models::public_pack_id(id));
+        }
         if let Some(serving) = &response.serving {
             d.field_str("servingPath", serving.path.as_str());
             d.field_str("retrievalPath", serving.retrieval_path());
@@ -4219,6 +4224,14 @@ fn context_response_cached_json_with_top_level_degraded(
     let Some(object) = value.as_object_mut() else {
         return cached_json.to_owned();
     };
+    // Cache replay never commits a record, even if a cached envelope contains
+    // the original producer's delivery metadata.
+    if let Some(data) = object
+        .get_mut("data")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        data.remove("ledgerPackId");
+    }
     if !object.contains_key("degraded") {
         let degraded = object
             .get("data")
@@ -4438,6 +4451,9 @@ pub fn render_context_response_jsonl(response: &ContextResponse) -> String {
     let mut header = JsonBuilder::with_capacity(256);
     header.field_str("schema", "ee.context.jsonl.header.v1");
     header.field_str("packHash", context_pack_hash(response));
+    if let Some(id) = &response.data.ledger_pack_id {
+        header.field_str("ledgerPackId", &crate::models::public_pack_id(id));
+    }
     header.field_str("query", &response.data.request.query);
     header.field_u32("usedTokens", response.data.pack.used_tokens);
     header.field_u32("maxTokens", response.data.pack.budget.max_tokens());
@@ -11878,6 +11894,317 @@ pub struct SchemaEntry {
     definition: fn() -> String,
 }
 
+// Team commands share implementation reports. The public contract describes
+// the data emitted by the command, never the underlying manifest or RPC.
+macro_rules! team_result {
+    ($suffix:literal, $command:literal) => {
+        SchemaEntry {
+            id: concat!("ee.team.", $suffix, ".v1"),
+            version: "1",
+            description: concat!("Result data for ee team ", $command),
+            category: "team",
+            definition: || {
+                team_result_definition(
+                    concat!("ee.team.", $suffix, ".v1"),
+                    concat!("team ", $command),
+                )
+            },
+        }
+    };
+}
+
+fn team_result_definition(id: &str, command: &str) -> String {
+    use crate::mesh::cache::MeshCacheStatus;
+    use serde_json::{Value, json};
+
+    // Optional extensions (freshness, invite grants and cursors) may be
+    // absent. Require all fields in each declared core shape together.
+    fn object(properties: Value) -> Value {
+        let names = properties
+            .as_object()
+            .into_iter()
+            .flat_map(|map| map.keys())
+            .collect::<Vec<_>>();
+        json!({"type": "object", "required": names, "properties": properties})
+    }
+    fn array(items: Value) -> Value {
+        json!({"type": "array", "items": items})
+    }
+    let text = json!({"type": "string"});
+    let flag = json!({"type": "boolean"});
+    let count = json!({"type": "integer", "minimum": 0});
+    let nullable = json!({"type": ["string", "null"]});
+    let port = json!({"type": "integer", "minimum": 0, "maximum": 65535});
+    let cache_status = || {
+        let statuses = [
+            MeshCacheStatus::MetadataOnly,
+            MeshCacheStatus::Staging,
+            MeshCacheStatus::Available,
+            MeshCacheStatus::Quarantined,
+            MeshCacheStatus::InvalidatedPendingPurge,
+            MeshCacheStatus::Evicted,
+            MeshCacheStatus::Expired,
+            MeshCacheStatus::Purged,
+        ];
+        json!({"enum": statuses.map(MeshCacheStatus::as_str)})
+    };
+    let team = || {
+        object(json!({
+            "teamId": text, "originNodeId": text, "displayName": text, "helloPort": port,
+            "genesisEventId": text, "genesisEventHash": text, "seq": count, "producedAt": text
+        }))
+    };
+    let sync = || {
+        object(json!({
+            "once": {"const": true}, "mode": text, "contactedPeers": flag,
+            "supervisor": object(json!({
+                "schema": text, "health": text, "mode": text, "daemonized": flag,
+                "peerCount": count, "activePeerCount": count, "contactedPeers": flag,
+                "localCommandsBlocked": flag
+            })),
+            "exportCommand": text, "importCommand": text,
+            "degraded": array(object(json!({"code": text, "message": text})))
+        }))
+    };
+    let shape = match command {
+        "team create" => object(json!({
+            "created": flag, "team": team(), "nextCommands": array(text.clone())
+        })),
+        "team status" | "team members list" => object(json!({
+            "teamCount": count, "teams": array(team()),
+            "members": array(object(json!({
+                "memberId": text, "teamId": text, "workspaceId": text, "displayName": text,
+                "isSelf": flag, "originNodeId": text, "boundVia": text, "joinedAt": text,
+                "state": {"enum": ["active", "removed"]}
+            }))),
+            "admission": object(json!({
+                "maxEventBatchCount": count, "maxEventBatchBytes": count,
+                "maxBodyFetchBytes": count, "maxIndexJobsPerRound": count,
+                "localTier1Unaffected": flag, "peerSnapshotCount": count,
+                "throttledPeerCount": count, "budgetExhaustedPeerCount": count,
+                "coalescedExhaustion": flag
+            })),
+            "budgets": object(json!({
+                "schema": {"const": crate::mesh::team::TEAM_BUDGETS_SCHEMA_V1},
+                "joinEventBatchCount": count, "signedRelayEventBatchBytes": count,
+                "bodyFetchBytes": count, "indexJobsPerRound": count,
+                "concurrentRequestsPerPeer": count, "freeSpaceFloorBytes": count,
+                "localTier1Unaffected": flag
+            })),
+            "paused": flag, "stewardWouldSync": flag
+        })),
+        "team invite" => {
+            let mut invite = object(json!({
+                "teamId": text, "inviteId": text, "endpoint": text, "helloPort": port,
+                "expiresAt": text, "inviteCode": text, "firstSyncServed": flag, "unboundWarning": text
+            }));
+            invite["properties"]["displayLabel"] = text.clone();
+            invite["oneOf"] = json!([
+                object(json!({
+                    "inviteCode": {"type": "string", "minLength": 1},
+                    "route": {"enum": ["foreground", "broker"]},
+                    "waiting": flag, "resumeCommand": text
+                })),
+                object(json!({"inviteCode": {"const": ""}}))
+            ]);
+            invite
+        }
+        "team join" => json!({"oneOf": [
+            object(json!({
+                "joined": flag, "team": team(),
+                "firstSync": object(json!({
+                    "phase": {"const": "first_sync_complete"},
+                    "complete": {"const": true}, "importedEvents": count
+                }))
+            })),
+            object(json!({
+                "dryRun": {"const": true}, "localChecksPassed": {"const": true},
+                "checksumValid": {"const": true}, "expiresAt": text,
+                "route": {"enum": ["loopback", "tailnet"]},
+                "serverContacted": {"const": false}, "redeemed": {"const": false}, "warning": text
+            }))
+        ]}),
+        "team revoke" => json!({"oneOf": [
+            object(json!({"variant": {"const": "invite"}, "inviteId": text, "revoked": {"const": true}, "revokedAt": text})),
+            object(json!({"variant": {"const": "before_floor"}, "allBeforeFloor": {"const": true}, "revokedCount": count, "revokedAt": text}))
+        ]}),
+        "team share history" => object(json!({
+            "teamId": text, "confirmed": flag, "consentHash": text, "candidateCount": count,
+            "projectedCount": count, "skippedCount": count,
+            "items": array(object(json!({
+                "memoryId": text, "revisionId": text, "level": text, "kind": text,
+                "createdAt": text, "alreadyProjected": flag
+            })))
+        })),
+        "team share bodies" | "team unshare bodies" => {
+            let (representation, confirmed) = if command == "team unshare bodies" {
+                (json!({"const": "withdrawn"}), json!({"const": true}))
+            } else {
+                (json!({"enum": ["exact", "already_redacted"]}), flag)
+            };
+            object(json!({
+                "teamId": text, "confirmed": confirmed, "consentHash": text, "candidateCount": count,
+                "publishedCount": count, "skippedCount": count, "representation": representation,
+                "items": array(object(json!({
+                    "memoryId": text, "revisionId": text, "sizeBytes": count, "cacheStatus": cache_status()
+                })))
+            }))
+        }
+        "team members remove" => {
+            let mut result = object(json!({
+                "teamId": text, "memberId": text, "originNodeId": text, "displayName": text,
+                "genesisEventHash": text, "manifestGeneration": text, "materializerGeneration": text,
+                "state": {"enum": ["preview", "removed"]},
+                "previewHash": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                "targetNodeIds": array(text.clone()),
+                "activeSigningKeys": array(object(json!({
+                    "nodeId": text, "memberId": text, "teamId": text, "state": {"const": "active"},
+                    "verifyingKeyHex": text, "signingKeyGeneration": count, "boundAt": text
+                }))),
+                "originCutoffs": array(object(json!({
+                    "originNodeId": text, "originWorkspaceId": nullable, "peerId": nullable,
+                    "signingKeyGeneration": {"type": ["integer", "null"], "minimum": 0},
+                    "seq": count, "eventHash": nullable, "auditHash": nullable, "status": text
+                }))),
+                "remainingMembers": array(object(json!({
+                    "memberId": text, "teamId": text, "workspaceId": text, "displayName": text,
+                    "isSelf": flag, "originNodeId": text, "boundVia": text, "joinedAt": text,
+                    "state": {"const": "active"}
+                }))),
+                "acknowledgementAudience": array(text.clone()), "affectedPeerIds": array(text.clone()),
+                "invalidatedInviteIds": array(text.clone()), "warning": text,
+                "removalEventHash": nullable, "acknowledgedMemberIds": array(text.clone()),
+                "pendingMemberIds": array(text.clone())
+            }));
+            result["oneOf"] = json!([
+                {"properties": {"state": {"const": "preview"}, "removalEventHash": {"type": "null"}}},
+                {"properties": {"state": {"const": "removed"}, "removalEventHash": {"type": "string"}}}
+            ]);
+            result
+        }
+        "team members add-node" | "team members rotate-key" | "team leave" => {
+            let state = match command {
+                "team members add-node" => json!({"const": "active"}),
+                "team members rotate-key" => {
+                    json!({"type": "string", "pattern": "^generation:[0-9]+$"})
+                }
+                _ => json!({"const": "removed"}),
+            };
+            object(json!({
+                "teamId": text, "memberId": text, "originNodeId": text, "state": state
+            }))
+        }
+        "team members reconcile" | "team projects reconcile" => object(json!({
+            "teamId": text, "appliedAdditions": count, "appliedRemovals": count,
+            "inspectedEvents": count
+        })),
+        "team members revalidate" => object(json!({
+            "teamId": text, "kind": text, "allowedDomain": nullable, "checked": count,
+            "attested": count, "suspended": count, "missing": count,
+            "members": array(object(json!({
+                "memberId": text, "originNodeId": text, "isSelf": flag,
+                "disposition": text, "state": text
+            })))
+        })),
+        "team idp require" | "team idp status" => object(json!({
+            "teamId": text, "kind": text, "allowedDomain": nullable, "policyGeneration": count
+        })),
+        "team idp set" => object(json!({
+            "teamId": text, "issuer": text, "clientId": text, "capability": text, "discoveryHash": text
+        })),
+        "team idp device" => json!({"oneOf": [
+            object(json!({
+                "variant": {"const": "plan"},
+                "teamId": text, "userCode": text, "verificationUri": text, "capability": text,
+                "expiresIn": count, "interval": count, "deadlineSecs": count,
+                "firstWaitSecs": count, "curlArgv": array(text.clone())
+            })),
+            object(json!({
+                "variant": {"const": "poll"},
+                "teamId": text, "userCode": text, "verificationUri": text,
+                "curlExitCode": {"type": "integer"}, "hasAccessToken": flag, "hasRefreshToken": flag
+            }))
+        ]}),
+        "team idp attest" => object(json!({
+            "teamId": text, "memberId": text, "subject": text, "matchedGroups": array(text.clone())
+        })),
+        "team sync" => sync(),
+        "team pause" | "team resume" => object(json!({
+            "teamId": text, "paused": {"const": command == "team pause"}, "pauseGeneration": count
+        })),
+        "team activity" => {
+            let events = array(object(json!({
+                "eventId": text, "originNodeId": text, "kind": text, "level": text,
+                "producedAt": text, "bodyAvailable": flag, "source": text
+            })));
+            object(json!({
+                "teamId": text, "asOf": text, "timeFilterBasis": text, "sequenceComplete": flag,
+                "eventCount": count, "events": events, "clockAnomalies": events
+            }))
+        }
+        "team projects list" | "team projects share" | "team projects adopt" => object(json!({
+            "teamId": text, "minted": flag, "projectCount": count,
+            "projects": array(object(json!({
+                "projectId": text, "teamId": text, "displayName": text, "localPath": text,
+                "source": text, "createdAt": text
+            })))
+        })),
+        "team fetch body" => json!({
+            "required": ["bodyCacheKey", "cacheStatus", "sizeBytes"],
+            "properties": {
+                "bodyCacheKey": text, "cacheStatus": cache_status(), "sizeBytes": count,
+                "bodyHex": {"type": "string", "pattern": "^([a-fA-F0-9]{2})*$"},
+                "nonceHex": {"type": "string", "pattern": "^([a-fA-F0-9]{2})+$"}
+            },
+            "oneOf": [
+                {"properties": {"cacheStatus": {"const": "available"}}, "required": ["bodyHex"]},
+                {
+                    "properties": {"cacheStatus": {"not": {"const": "available"}}},
+                    "not": {"anyOf": [{"required": ["bodyHex"]}, {"required": ["nonceHex"]}]}
+                }
+            ]
+        }),
+        "team steward once" => json!({"oneOf": [
+            {"allOf": [sync(), object(json!({"variant": {"const": "sync"}}))]},
+            object(json!({
+                "variant": {"const": "skipped"},
+                "teamId": text, "paused": flag, "ranSync": {"const": false},
+                "activeMemberCount": count, "outcome": text, "reason": text,
+                "appliedAdditions": count, "appliedRemovals": count
+            }))
+        ]}),
+        "team doctor" => object(json!({
+            "posture": text, "checks": array(object(json!({
+                "name": text, "status": text, "message": text
+            })))
+        })),
+        "team credentials backup" | "team credentials restore" => object(json!({
+            "action": {"const": if command.ends_with("backup") { "backup" } else { "restore" }},
+            "path": text, "storePresent": flag, "pairCount": count,
+            "signingCount": count, "overwrite": flag, "createdAt": text
+        })),
+        "team port show" | "team port migrate" => object(json!({
+            "teamId": text, "genesisEventHash": text, "genesisHelloPort": port,
+            "currentHelloPort": port, "configuredHelloPort": port, "portGeneration": count,
+            "migrated": flag, "pairKeysUnchanged": flag, "grantsUnchanged": flag,
+            "peerEndpointsRewritten": count
+        })),
+        _ => Value::Bool(false),
+    };
+    json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": id, "type": "object",
+        "description": format!("Data returned by ee {command} in the ee.response.v2 success envelope."),
+        "required": ["schema", "command"],
+        "properties": {
+            "schema": {"const": id}, "command": {"const": command},
+            "meshPrimitives": array(text)
+        },
+        "allOf": [shape]
+    })
+    .to_string()
+}
+
 /// All public schemas exposed by ee.
 pub const fn public_schemas() -> &'static [SchemaEntry] {
     &[
@@ -11902,6 +12229,41 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             category: "context",
             definition: pack_response_schema_definition,
         },
+        team_result!("create", "create"),
+        team_result!("status", "status"),
+        team_result!("invite", "invite"),
+        team_result!("join", "join"),
+        team_result!("revoke", "revoke"),
+        team_result!("share.history", "share history"),
+        team_result!("share.bodies", "share bodies"),
+        team_result!("unshare.bodies", "unshare bodies"),
+        team_result!("members.list", "members list"),
+        team_result!("members.remove", "members remove"),
+        team_result!("members.add_node", "members add-node"),
+        team_result!("members.rotate_key", "members rotate-key"),
+        team_result!("members.reconcile", "members reconcile"),
+        team_result!("members.revalidate", "members revalidate"),
+        team_result!("idp.require", "idp require"),
+        team_result!("idp.status", "idp status"),
+        team_result!("idp.set", "idp set"),
+        team_result!("idp.device", "idp device"),
+        team_result!("idp.attest", "idp attest"),
+        team_result!("leave", "leave"),
+        team_result!("sync", "sync"),
+        team_result!("pause", "pause"),
+        team_result!("resume", "resume"),
+        team_result!("activity", "activity"),
+        team_result!("projects.share", "projects share"),
+        team_result!("projects.adopt", "projects adopt"),
+        team_result!("projects.list", "projects list"),
+        team_result!("projects.reconcile", "projects reconcile"),
+        team_result!("fetch.body", "fetch body"),
+        team_result!("steward.once", "steward once"),
+        team_result!("doctor", "doctor"),
+        team_result!("credentials.backup", "credentials backup"),
+        team_result!("credentials.restore", "credentials restore"),
+        team_result!("port.show", "port show"),
+        team_result!("port.migrate", "port migrate"),
         SchemaEntry {
             id: "ee.pack.replay.v2",
             version: "2",
@@ -25244,6 +25606,7 @@ mod tests {
             "success": true,
             "data": {
                 "command": "pack",
+                "ledgerPackId": "pack_00000000000000000000000001",
                 "embed_backend": "hash_fallback",
                 "pack": {
                     "schema": crate::models::PACK_SCHEMA_V2,
@@ -25267,6 +25630,7 @@ mod tests {
         let parsed: serde_json::Value =
             serde_json::from_str(&rendered).map_err(|error| error.to_string())?;
 
+        assert!(parsed.pointer("/data/ledgerPackId").is_none());
         ensure_top_level_degraded_mirrors_data_degraded(&parsed, "cached context response")?;
         ensure_equal(
             &parsed["degraded"][0]["code"].as_str(),

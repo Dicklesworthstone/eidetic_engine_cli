@@ -97,47 +97,90 @@ pub fn in_memory_lexical_index() -> frankensearch::SearchResult<TantivyIndex> {
     configure_lexical_analyzer(TantivyIndex::in_memory()?)
 }
 
-/// Consolidate multiple searchable segments produced by a multi-threaded full
-/// rebuild into a single segment so Tantivy's `SearcherGeneration` segment map
-/// has a single deterministic `segment_ord = 0` across processes.
+/// Write a fresh generation in input order. Even a one-ULP change in native
+/// multi-term scores can move a result across the fusion cutoff. Consolidating
+/// parallel writers by random segment ID only stabilizes the segment count.
+/// Use Frankensearch's schema and registered analyzer, but select the writer
+/// width explicitly on its native handle. Incremental upserts use the adapter.
 #[cfg(feature = "lexical-bm25")]
-pub fn consolidate_lexical_segments(path: &Path) -> frankensearch::SearchResult<()> {
-    use frankensearch::lexical_tantivy::tantivy_crate::{Index, IndexWriter, TantivyDocument};
+pub(crate) fn write_ordered_lexical_generation(
+    cx: &asupersync::Cx,
+    path: &Path,
+    documents: &[IndexableDocument],
+) -> frankensearch::SearchResult<()> {
+    use frankensearch::lexical_tantivy::tantivy_crate::{
+        IndexReader, TantivyDocument, Term, indexer::NoMergePolicy,
+    };
 
-    let index =
-        Index::open_in_dir(path).map_err(|error| frankensearch::SearchError::SubsystemError {
-            subsystem: "tantivy",
-            source: Box::new(error),
-        })?;
-    let mut segment_ids = index.searchable_segment_ids().map_err(|error| {
+    fn failure(
+        error: impl std::error::Error + Send + Sync + 'static,
+    ) -> frankensearch::SearchError {
         frankensearch::SearchError::SubsystemError {
             subsystem: "tantivy",
             source: Box::new(error),
         }
-    })?;
-    if segment_ids.len() > 1 {
-        segment_ids.sort();
-        let mut writer: IndexWriter<TantivyDocument> = index
-            .writer_with_num_threads(1, 50_000_000)
-            .map_err(|error| frankensearch::SearchError::SubsystemError {
-                subsystem: "tantivy",
-                source: Box::new(error),
-            })?;
-        writer.merge(&segment_ids).wait().map_err(|error| {
-            frankensearch::SearchError::SubsystemError {
-                subsystem: "tantivy",
-                source: Box::new(error),
-            }
-        })?;
-        let _ = writer.garbage_collect_files().wait();
-        writer.wait_merging_threads().map_err(|error| {
-            frankensearch::SearchError::SubsystemError {
-                subsystem: "tantivy",
-                source: Box::new(error),
-            }
-        })?;
     }
-    Ok(())
+
+    let checkpoint = || {
+        cx.checkpoint()
+            .map_err(|error| frankensearch::SearchError::Cancelled {
+                phase: "lexical.rebuild".to_owned(),
+                reason: error.to_string(),
+            })
+    };
+    checkpoint()?;
+    // Drop the adapter's auto-width writer before acquiring the native lock.
+    let index = create_lexical_index(path)?.index_handle();
+    let schema = index.schema();
+    let id = schema.get_field("id").map_err(failure)?;
+    let content = schema.get_field("content").map_err(failure)?;
+    let title = schema.get_field("title").map_err(failure)?;
+    let metadata = schema.get_field("metadata_json").map_err(failure)?;
+    let ordinal = schema.get_field("ord").map_err(failure)?;
+    let mut writer = index
+        .writer_with_num_threads::<TantivyDocument>(1, 50_000_000)
+        .map_err(failure)?;
+    writer.set_merge_policy(Box::new(NoMergePolicy));
+    if !index.searchable_segment_ids().map_err(failure)?.is_empty() {
+        return Err(failure(std::io::Error::other(
+            "nonempty lexical staging index",
+        )));
+    }
+    for (position, document) in documents.iter().enumerate() {
+        checkpoint()?;
+        let mut row = TantivyDocument::new();
+        row.add_text(id, &document.id);
+        row.add_text(content, &document.content);
+        row.add_text(title, document.title.as_deref().unwrap_or(""));
+        if !document.metadata.is_empty() {
+            row.add_text(
+                metadata,
+                serde_json::to_string(&document.metadata).map_err(failure)?,
+            );
+        }
+        row.add_u64(ordinal, u64::try_from(position).map_err(failure)?);
+        writer.delete_term(Term::from_field_text(id, &document.id));
+        writer.add_document(row).map_err(failure)?;
+    }
+    checkpoint()?;
+    writer.commit().map_err(failure)?;
+    if index.searchable_segment_ids().map_err(failure)?.len() > 1 {
+        // A single writer flushes consecutive ranges when it fills its heap.
+        // Tantivy's metadata order can differ from their logical order.
+        let reader: IndexReader = index.reader().map_err(failure)?;
+        let mut segments = Vec::new();
+        for segment in reader.searcher().segment_readers() {
+            checkpoint()?;
+            let column = segment.fast_fields().u64("ord").map_err(failure)?;
+            segments.push((column.min_value(), segment.segment_id()));
+        }
+        segments.sort_unstable_by_key(|&(start, _)| start);
+        let ids: Vec<_> = segments.into_iter().map(|(_, id)| id).collect();
+        drop(reader);
+        writer.merge(&ids).wait().map_err(failure)?;
+    }
+    writer.wait_merging_threads().map_err(failure)?;
+    checkpoint()
 }
 
 /// Preserve Frankensearch's tokenizer, offsets, positions, Unicode handling,
@@ -3845,6 +3888,78 @@ mod tests {
             );
         }
         Ok(hits.into_iter().map(|hit| hit.doc_id.to_string()).collect())
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn full_lexical_rebuild_preserves_physical_order_and_exact_scores() -> Result<(), String> {
+        use super::{IndexableDocument, LexicalRead};
+        use frankensearch::lexical_tantivy::tantivy_crate::IndexReader;
+
+        crate::core::run_cli_future(async {
+            let cx = asupersync::Cx::current().ok_or("test runtime context missing")?;
+            let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let documents: Vec<_> = (0..1299)
+                .map(|i| {
+                    let id = format!("evidence-{i:04}");
+                    let body = format!(
+                        "release workflow checksums {} {}",
+                        "publishing ".repeat(i % 7),
+                        "artifacts ".repeat(i % 11)
+                    );
+                    IndexableDocument::new(id.clone(), body)
+                        .with_title("verification")
+                        .with_metadata("fixtureId", id)
+                })
+                .collect();
+            let mut baseline = None;
+            for name in ["source", "restored"] {
+                let dir = root.path().join(name);
+                crate::core::index::build_lexical_tier(&cx, &dir, &documents)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let path = dir.join("lexical");
+                let index = super::open_lexical_index_read_only(&path)
+                    .map_err(|error| error.to_string())?;
+                let reader: IndexReader =
+                    index.index_handle().reader().map_err(|e| e.to_string())?;
+                let searcher = reader.searcher();
+                let [segment] = searcher.segment_readers() else {
+                    return Err("full generation must have one searchable segment".to_owned());
+                };
+                let ord = segment
+                    .fast_fields()
+                    .u64("ord")
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(ord.num_docs() as usize, documents.len());
+                for position in 0..ord.num_docs() {
+                    assert_eq!(ord.first(position), Some(u64::from(position)));
+                }
+                let hits = index
+                    .search(
+                        &cx,
+                        "verification releases workflow publish artifacts checksums",
+                        160,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?;
+                assert_eq!(hits.len(), 160);
+                let mut observed = Vec::new();
+                for hit in hits {
+                    let metadata = hit.metadata.ok_or("missing hydrated metadata")?;
+                    assert_eq!(metadata["fixtureId"], hit.doc_id.as_str());
+                    observed.push((hit.doc_id, hit.score.to_bits()));
+                }
+                if let Some(expected) = &baseline {
+                    assert_eq!(&observed, expected);
+                } else {
+                    baseline = Some(observed);
+                }
+                assert!(super::write_ordered_lexical_generation(&cx, &path, &documents).is_err());
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?
     }
 
     #[cfg(feature = "lexical-bm25")]

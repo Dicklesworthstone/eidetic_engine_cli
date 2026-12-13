@@ -12,6 +12,26 @@ Human `ee search` prints the same compact suffix on the hit line
 `ee insights --section peerConflicts --json` when a teammate row
 overlaps or contradicts a local memory.
 
+## Read a team result
+
+Check the exit status, `success` and the envelope's `degraded` array.
+On success, `data.command` names the requested command and `data.schema`
+identifies the JSON Schema for the **data object**. Use the ID verbatim.
+
+```bash
+ee team members list --workspace . --json
+ee schema export ee.team.members.list.v1 --json
+ee schema list --json | jq '.data.schemas[] | select(.category == "team")'
+```
+
+Member listing and status share a membership view. Each has its own ID.
+The `team steward run-once` alias reports `team steward once`. Check
+`data.variant` for `skipped` or `sync` before reading supervisor details.
+For `team idp device`, the variants are `plan` and `poll`. For `team revoke`,
+they are `invite` and `before_floor`. Check `firstSync.complete` after join,
+`confirmed` before relying on a share, and `cacheStatus` and the presence
+of `bodyHex` before using a body. A refusal uses the error envelope.
+
 ## Safe first commands
 
 ```bash

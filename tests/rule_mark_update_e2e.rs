@@ -1101,6 +1101,10 @@ fn sourced_rule_pack_replay_and_item_outcome_preserve_native_identity() -> TestR
     let pack_hash = pack["hash"]
         .as_str()
         .ok_or_else(|| "pack response missing hash".to_owned())?;
+    let pack_id = packed["data"]["ledgerPackId"]
+        .as_str()
+        .filter(|id| id.parse::<ee::models::PackId>().is_ok())
+        .ok_or("native rule pack must return a committed receipt")?;
     let items = pack["items"]
         .as_array()
         .ok_or_else(|| "pack response missing items".to_owned())?;
@@ -1179,14 +1183,6 @@ fn sourced_rule_pack_replay_and_item_outcome_preserve_native_identity() -> TestR
                 .ok_or_else(|| format!("rule {rule_id} missing after packing"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let pack_ids = connection
-        .list_pack_record_ids_by_hash_for_workspace(&source_before.workspace_id, pack_hash, 8)
-        .map_err(|error| error.to_string())?;
-    ensure(
-        pack_ids.len() == 1,
-        "the emitted hash addresses one persisted pack",
-    )?;
-    let pack_id = &pack_ids[0];
     let stored_rules = connection
         .get_pack_rule_items(pack_id)
         .map_err(|error| error.to_string())?;
@@ -1227,7 +1223,9 @@ fn sourced_rule_pack_replay_and_item_outcome_preserve_native_identity() -> TestR
 
     let replay = run_json("replay_native_pack", &["pack", "replay", pack_id])?;
     ensure(
-        replay["data"]["replay"]["status"] == "available",
+        replay["data"]["replay"]["status"] == "available"
+            && replay["data"]["pack"]["id"] == pack_id
+            && replay["data"]["pack"]["packHash"] == pack_hash,
         "native pack replay passes ledger verification",
     )?;
     let replay_items = replay["data"]["replay"]["selectedItems"]
@@ -1260,10 +1258,27 @@ fn sourced_rule_pack_replay_and_item_outcome_preserve_native_identity() -> TestR
         .ok_or_else(|| "selected rule missing rank".to_owned())?
         .to_string();
     let event_id = "fb_00000000000000000000000721";
+    let preview = run_json(
+        "preview_unique_hash",
+        &[
+            "outcome",
+            "--pack",
+            pack_hash,
+            "--item",
+            &rank,
+            "--signal",
+            "helpful",
+            "--dry-run",
+        ],
+    )?;
+    ensure(
+        preview["data"]["dryRun"] == true && preview["data"]["target"]["id"] == rule_ids[0],
+        "a unique hash resolves the same native rule in preview",
+    )?;
     let outcome_args = [
         "outcome",
         "--pack",
-        pack_hash,
+        pack_id,
         "--item",
         &rank,
         "--signal",
@@ -1333,7 +1348,7 @@ fn sourced_rule_pack_replay_and_item_outcome_preserve_native_identity() -> TestR
                 })?)
                 .map_err(|error| error.to_string())?;
             ensure(
-                evidence["packId"] == pack_hash
+                evidence["packId"] == pack_id
                     && evidence["entityKind"] == "rule"
                     && evidence["entityId"] == before.id
                     && evidence["itemRank"] == selected["rank"]

@@ -379,11 +379,24 @@ mod tests {
         ]
     }
 
+    // The fixture's structured tool failure may already be withheld by
+    // live admission. A rejected source cannot test witness validation.
+    fn admitted_transcript(source: &Fixture) -> TestResult<String> {
+        let id = EvidenceId::from_uuid(uuid::Uuid::from_u128(0x8a01)).to_string();
+        insert_transcript(source, &id, format!("{}:6", source.session))?;
+        source
+            .db
+            .get_search_admitted_evidence_span(&id, WS)?
+            .ok_or("ordinary transcript must be eligible before witness validation")?;
+        Ok(id)
+    }
+
     #[test]
     fn source_hydration_cannot_launder_an_invalid_retrieval_witness_before_ranking() -> TestResult {
         let (_root, source, options) = fixture(true)?;
         let card = source.current_card()?;
-        for id in [&card.id, &source.failure] {
+        let transcript = admitted_transcript(&source)?;
+        for id in [&card.id, &transcript] {
             let before = source
                 .db
                 .get_search_admitted_evidence_span(id, WS)?
@@ -469,6 +482,7 @@ mod tests {
 
         let (_root, source, options) = fixture(true)?;
         let card = source.current_card()?;
+        let transcript = admitted_transcript(&source)?;
         for metadata in invalid_retrieval_witnesses() {
             let mut diag = empty_diag_search_result(
                 SearchSourceMode::LexicalOnly,
@@ -477,15 +491,15 @@ mod tests {
                 10,
                 SearchFusionWeights::default(),
             );
-            // The failure exists only in the raw arms. The card's witness is
+            // The transcript exists only in the raw arms. The card's witness is
             // carried only by its final hit. Both must be rejected, while the
             // metadata-free semantic repair survives on every surface.
             diag.candidate_metadata
-                .insert(source.failure.clone(), metadata.clone());
+                .insert(transcript.clone(), metadata.clone());
             let mut final_card = hit(&card.id);
             final_card.metadata = Some(metadata);
             diag.final_hits = vec![final_card, hit(&source.repair)];
-            for (index, id) in [&source.failure, &card.id, &source.repair]
+            for (index, id) in [&transcript, &card.id, &source.repair]
                 .into_iter()
                 .enumerate()
             {
@@ -521,7 +535,7 @@ mod tests {
             assert_eq!(diag.fusion.per_doc_contribution[0].doc_id, source.repair);
             assert_eq!(diag.final_hits.len(), 1);
             assert_eq!(diag.final_hits[0].doc_id, source.repair);
-            assert!(!diag.candidate_metadata.contains_key(&source.failure));
+            assert!(!diag.candidate_metadata.contains_key(&transcript));
             assert_eq!(degraded.len(), 1);
             assert_eq!(degraded[0].code, "evidence_live_admission_filtered");
             assert!(degraded[0].message.contains("Filtered 2 indexed evidence"));
@@ -700,23 +714,16 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn altered_reserved_locator_cannot_masquerade_as_an_ordinary_transcript() -> TestResult {
-        let (_root, source, options) = fixture(true)?;
-        let card = source.current_card()?;
-        let id = EvidenceId::from_uuid(uuid::Uuid::from_u128(0x8a00)).to_string();
+    fn insert_transcript(source: &Fixture, id: &str, cass_span_id: String) -> TestResult {
         let excerpt = "A stored summary claims that the cache was fixed.".to_owned();
         source.db.insert_evidence_span(
-            &id,
+            id,
             &CreateEvidenceSpanInput {
                 workspace_id: WS.to_owned(),
                 session_id: source.session.clone(),
                 memory_id: None,
                 producer_kind: EvidenceProducerKind::CassImport,
-                cass_span_id: format!(
-                    "ee-incident-card:{}:{id}",
-                    crate::core::incident_card::INCIDENT_CARD_DERIVATION
-                ),
+                cass_span_id,
                 span_kind: "message".to_owned(),
                 start_line: 6,
                 end_line: 6,
@@ -728,6 +735,22 @@ mod tests {
                 metadata_json: None,
                 inherited_redaction_classes: Vec::new(),
             },
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn altered_reserved_locator_cannot_masquerade_as_an_ordinary_transcript() -> TestResult {
+        let (_root, source, options) = fixture(true)?;
+        let card = source.current_card()?;
+        let id = EvidenceId::from_uuid(uuid::Uuid::from_u128(0x8a00)).to_string();
+        insert_transcript(
+            &source,
+            &id,
+            format!(
+                "ee-incident-card:{}:{id}",
+                crate::core::incident_card::INCIDENT_CARD_DERIVATION
+            ),
         )?;
         let stored = source
             .db

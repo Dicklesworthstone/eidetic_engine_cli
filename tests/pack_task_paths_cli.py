@@ -5,12 +5,15 @@ Every mutation goes through ee. Command logs and isolated stores are retained on
 failure. Optional model downloads and ambient EE configuration are disabled.
 """
 from __future__ import annotations
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def main() -> None:
@@ -21,16 +24,23 @@ def main() -> None:
     workspace = root / 'workspace'
     workspace.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith('EE_')}
-    env.update(EE_EMBED_DOWNLOAD='off', NO_COLOR='1', XDG_DATA_HOME=str(root/'data'),
+    env.update(EE_EMBED_DOWNLOAD='off', NO_COLOR='1', HOME=str(root), XDG_STATE_HOME=str(root/'state'),
+               XDG_DATA_HOME=str(root/'data'),
                XDG_CONFIG_HOME=str(root/'config'), XDG_CACHE_HOME=str(root/'cache'))
     logfile = root/'commands.jsonl'
+    digest = hashlib.sha256()
+    with binary.open('rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
     print(f'Task pack command log: {logfile}', flush=True)
 
     def execute(*args: str, ok: bool = True, frames: bool = False):
         cmd = [str(binary), '--workspace', str(workspace), '--json', *args]
+        start = time.monotonic_ns()
         out = subprocess.run(cmd, cwd=root, env=env, text=True, capture_output=True,
                              timeout=240, check=False)
-        event = dict(command=cmd, exitCode=out.returncode, stdout=out.stdout, stderr=out.stderr)
+        event = dict(command=cmd, exitCode=out.returncode, stdout=out.stdout, stderr=out.stderr,
+                     binarySha256=digest.hexdigest(), durationMs=(time.monotonic_ns() - start) // 1_000_000)
         with logfile.open('a') as log:
             log.write(json.dumps(event)+'\n')
         assert (out.returncode == 0) == ok, event
@@ -48,13 +58,11 @@ def main() -> None:
         ('file_pattern', 'tests/*.rs', 'outboxpathcanary TestGuidance: use a deterministic test clock for expiry checks.'),
         ('workspace', None, 'outboxpathcanary GeneralGuidance: retain source provenance when publishing changes.'),
     ]
-    sources = []
     for i, (scope, pattern, body) in enumerate(rules):
         saved = execute('remember', f'Independent source observation number {i} about engineering decisions.',
                         '--kind', 'fact', '--level', 'semantic', '--source', f'manual://scope-source-{i}')
         source = saved.get('memoryId') or saved.get('memory_id')
         assert source, saved
-        sources.append(source)
         flags = ['--scope-pattern', pattern] if pattern else []
         added = execute('rule', 'add', body, '--scope', scope, *flags, '--maturity', 'validated',
                         '--source-memory', source, '--confidence', '0.95', '--utility', '0.9')
@@ -81,7 +89,12 @@ def main() -> None:
 
     def pack(paths: list[str], persist: bool = False):
         targets = [part for path in paths for part in ['--task-path', path]]
-        return execute('pack', query, *flags, *targets, *([] if persist else ['--read-only']))
+        data = execute('pack', query, *flags, *targets, *([] if persist else ['--read-only']))
+        if persist:
+            assert re.fullmatch(r'pack_[0-7][0-9A-HJKMNP-TV-Z]{25}', data['ledgerPackId'])
+        else:
+            assert 'ledgerPackId' not in data
+        return data
 
     def selected(data):
         return json.dumps(data['pack']['items'])
@@ -121,11 +134,16 @@ def main() -> None:
 
     persisted = pack(paths, persist=True)
     assert persisted['request']['taskPaths'] == paths
-    why = execute('why', sources[0])
-    selection = why['selection']['latestPackSelection']
-    pack_id = selection['packId']
+    pack_id = persisted['ledgerPackId']
     replay = execute('pack', 'replay', pack_id)
+    assert replay['pack']['id'] == pack_id and replay['pack']['packHash'] == persisted['pack']['hash']
     assert replay['replay']['status'] == 'available', replay
+    def rule_selection(items, id_key):
+        assert items and all(item['entityKind'] == 'rule' and 'memoryId' not in item for item in items)
+        return [(item['rank'], item[id_key], item['entityRevision'], item['section']) for item in items]
+
+    assert rule_selection(persisted['pack']['items'], 'ruleId') == rule_selection(
+        replay['replay']['selectedItems'], 'entityId')
     records = replay['replay']['ledger']['request']['taskPaths']
     assert [record['text'] for record in records] == paths, replay
     assert all(not record['redacted'] and record['hash'].startswith('blake3:') for record in records)
@@ -136,19 +154,37 @@ def main() -> None:
     other_paths = ['src/payments/other.rs', 'tests/expiry.rs']
     different_scope = pack(other_paths, persist=True)
     assert different_scope['pack']['hash'] != persisted['pack']['hash']
-    other_id = execute('why', sources[0])['selection']['latestPackSelection']['packId']
+    other_id = different_scope['ledgerPackId']
     assert other_id != pack_id
-    compared = execute('pack', 'diff', pack_id, other_id)['diff']
+    diff = execute('pack', 'diff', pack_id, other_id)
+    assert diff['packA']['id'] == pack_id and diff['packB']['id'] == other_id
+    compared = diff['diff']
     assert compared['summary']['replayable'] is True and compared['summary']['hashMatch'] is False, compared
     assert 'task_paths_changed' in compared['likelyCauses'], compared
     assert 'memory_or_index_state_changed' not in compared['likelyCauses'], compared
     identical = execute('pack', 'diff', pack_id, pack_id)['diff']
     assert identical['summary']['hashMatch'] is True and identical['likelyCauses'] == ['no_change'], identical
 
-    stream = execute('pack', query, *flags, '--task-path', paths[0], '--stream', '--read-only', frames=True)
-    headers = [frame for frame in stream if frame.get('kind') == 'header']
-    assert len(headers) == 1 and headers[0]['taskPaths'] == [paths[0]], stream
-    assert any(frame.get('kind') in ['trailer', 'complete', 'footer'] for frame in stream), stream
+    for options in [('--read-only',), ()]:
+        stream = execute('pack', query, *flags, '--task-path', paths[0], '--stream', *options, frames=True)
+        header, *items, trailer = stream
+        assert header['kind'] == 'header' and header['taskPaths'] == [paths[0]]
+        assert all(frame['packId'] == header['packId'] for frame in stream)
+        assert items and all(frame['kind'] == 'item' for frame in items)
+        assert trailer['kind'] == 'trailer' and trailer['totalItems'] == len(items)
+        assert all('ledgerPackId' not in frame for frame in stream[:-1])
+        if options:
+            assert 'ledgerPackId' not in trailer
+            continue
+        receipt = trailer['ledgerPackId']
+        assert receipt not in (pack_id, other_id)
+        saved = execute('pack', 'replay', receipt)
+        assert saved['pack']['id'] == receipt and saved['pack']['packHash'] == trailer['packHash']
+        selection = saved['replay']['selectedItems']
+        assert rule_selection(items, 'ruleId') == rule_selection(selection, 'entityId')
+        assert rule_selection(items, 'ruleId') == rule_selection(directory['pack']['items'], 'ruleId')
+        assert all(item['why'] and item['provenance'] for item in items)
+    assert execute('pack', 'replay', pack_id)['replay']['ledger'] == replay['replay']['ledger']
     print('PASS: literal task scopes, canonical hashes, rejection, durable replay and stream targets', flush=True)
 
 

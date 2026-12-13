@@ -11,11 +11,12 @@ the daemon. JSON is the agent-facing surface.
 ee team create --name "Analysts" --workspace . --json
 ee team invite --workspace . --json
 # or pin the locator: ee team invite --endpoint "$HANA_ADDR" --workspace . --json
-# crash-resume the waiter without re-emitting the secret:
-# ee team invite --wait --resume "$INVITE_ID" --workspace . --json
+# Only after interruption, resume with data.inviteId
+ee team invite --wait --resume "$INVITE_ID" --workspace . --json
 
-# Priya — join over live TCP using the invite code
-ee team join --invite "$INVITE" --workspace . --json
+# Priya — paste at the hidden Unix terminal prompt for each command
+ee team join --dry-run --workspace . --json
+ee team join --workspace . --json
 
 # Either side — status, members, health
 ee team status --workspace . --json
@@ -35,6 +36,25 @@ ee mesh hello-responder run --workspace .
 # status.members[] carry reachability + lastSeenAt (Hana: synced 4m ago)
 # status.pendingInvites[] carries inviteId for ee team revoke --invite-id
 ```
+
+Hana shares only `data.inviteCode` over a private channel. Keep that
+terminal open while `data.waiting` is true. The command prints one JSON
+object before waiting. A later failure goes to stderr and exits nonzero.
+Use `--wait` to wait even with a broker or `--no-wait` to require an
+acknowledged broker route. The default is 72 hours. Use `--ttl 30m` for a
+shorter window. Any admitted holder can redeem the code once. A label
+such as `--for Priya` does not restrict access. Revoke unused invites.
+
+For automation, pipe one line to `ee team join --invite-stdin --json`.
+Keep codes out of arguments, environment variables and logs. The local
+preview checks the code and its embedded expiry. Only a real join can
+confirm revocation, prior use, server-side expiry and authorization.
+
+If Priya sees `team_join_incomplete` (exit 6), the grant is saved. Check
+`error.details.firstSync.failure` and make sure Hana's responder is running.
+Retry the join from the same workspace with the original invite on stdin.
+Keep any custom `--database` and `--name` options. Priya can proceed once
+the command exits zero and `data.firstSync.phase` is `first_sync_complete`.
 
 Share metadata first. Bodies are a separate, confirm-gated publication.
 
@@ -70,6 +90,13 @@ ee team activity --limit 100 --cursor "$NEXT" --as-of "$(date -u +%Y-%m-%dT%H:%M
 # search/pack/ask/why carry teamProvenance; activity lists member + project + origin time + bodyAvailable
 ```
 
+To stop serving bodies from this workspace, run
+`ee team unshare bodies --confirm --workspace . --json`. The original
+memories stay local. A cache entry marked `invalidated_pending_purge`
+cannot be fetched. Its file may still exist. Steward can record `evicted`
+once it verifies the file is absent and flushes the cache directory.
+Unsharing does not erase copies already held by teammates.
+
 Pause fences network exchange without deleting membership. Resume
 reopens it. Leave is a self-removal, not a tombstone of origin history.
 
@@ -78,6 +105,26 @@ ee team pause --workspace . --json
 ee team resume --confirm --workspace . --json
 ee team leave --confirm --workspace . --json
 ```
+
+## Remove a peer
+
+Use the peer's member ID from `ee team members list`. In a terminal, run
+`ee team members remove --member-id "$MEMBER_ID"`, check the review, and
+type `yes` to confirm. For automation, review the JSON first and save its
+`data.previewHash` as `PREVIEW_HASH`.
+
+```bash
+ee team members remove --member-id "$MEMBER_ID" --preview --workspace . --json
+ee team members remove --member-id "$MEMBER_ID" --preview-hash "$PREVIEW_HASH" --workspace . --json
+```
+
+Check the target nodes, signing keys, origin cutoffs, remaining members,
+routes and pending invitations. Removal disables those routes and revokes
+pending invitations. A stale review returns `team_member_removal_preview_stale`.
+Review the new state before retrying. The receipt lists members still
+awaiting acknowledgement. Offline members can remain exposed until they
+apply the event. Already-synced copies remain on the removed machine.
+Other members keep their shares.
 
 ## Identity (optional)
 

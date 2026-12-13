@@ -3,6 +3,7 @@
   "success": true,
   "data": {
     "command": "pack",
+    "ledgerPackId": "[PACK_ID]",
     "servingPath": "in_process",
     "retrievalPath": "in_process",
     "fallbackReason": null,

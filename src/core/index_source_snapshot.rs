@@ -902,12 +902,17 @@ mod tests {
 
     #[cfg(feature = "lexical-bm25")]
     fn source_session(db: &DbConnection) -> String {
-        let id = crate::models::SessionId::from_uuid(uuid::Uuid::from_u128(0x7100)).to_string();
+        insert_source_session(db, 0x7100, "bounded-source-session")
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    fn insert_source_session(db: &DbConnection, seed: u128, locator: &str) -> String {
+        let id = crate::models::SessionId::from_uuid(uuid::Uuid::from_u128(seed)).to_string();
         db.insert_session(
             &id,
             &crate::db::CreateSessionInput {
                 workspace_id: WORKSPACE.to_owned(),
-                cass_session_id: "bounded-source-session".to_owned(),
+                cass_session_id: locator.to_owned(),
                 source_path: None,
                 agent_name: Some("codex".to_owned()),
                 model: None,
@@ -1818,6 +1823,35 @@ mod tests {
                 persisted.into_indexable().metadata
             );
         }
+    }
+
+    #[cfg(feature = "lexical-bm25")]
+    #[test]
+    fn session_projection_order_survives_portable_locator_replacement() {
+        let (_root, db, path) = fixture();
+        let second = insert_source_session(&db, 0x7101, "cass-a");
+        let first = insert_source_session(&db, 0x7100, "cass-z");
+        let cx = asupersync::Cx::for_testing();
+        let expected = vec![MEMORY.to_owned(), first, second];
+        let check_order = || {
+            let snapshot = super::super::collect_workspace_index_source_snapshot(&db, WORKSPACE)
+                .expect("full rebuild snapshot");
+            let read = DbConnection::open_file_read_only(&path).expect("read-only store");
+            let live = capture(&read, || {
+                read_only_documents_in_current_snapshot(&cx, &read, WORKSPACE, 16, 128 * 1024)
+            })
+            .expect("live snapshot")
+            .expect("complete corpus");
+            for documents in [snapshot.documents, live] {
+                let ids: Vec<_> = documents.into_iter().map(|doc| doc.id).collect();
+                assert_eq!(ids, expected);
+            }
+        };
+        check_order();
+        // The backup format deliberately strips the private CASS locator.
+        db.execute_raw("UPDATE sessions SET cass_session_id = 'ee-session:' || id")
+            .expect("portable locators");
+        check_order();
     }
 
     #[cfg(feature = "lexical-bm25")]

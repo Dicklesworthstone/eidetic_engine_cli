@@ -1297,6 +1297,7 @@ pub(crate) const DRY_RUN_CAPABLE: &[&str] = &[
     "task-frame create",
     "task-frame subgoal add",
     "task-frame update",
+    "team join",
     "tripwire check",
     "verification provenance",
     "verify provenance",
@@ -2196,7 +2197,104 @@ impl EffectManifest {
         effect
     }
 
+    fn foreground_sync_effect(command: &'static str) -> CommandEffect {
+        CommandEffect::external_io_write(
+            command,
+            vec![
+                "mesh_peers",
+                "mesh_peer_cursors",
+                "mesh_import_ledger",
+                "mesh_origin_events",
+                "mesh_origin_dispositions",
+                "mesh_lane_grant_states",
+                "team_members",
+                "team_member_nodes",
+                "team_member_signing_keys",
+                "team_removal_acknowledgements",
+                "memories",
+                "mesh_body_cache_metadata",
+                "search_index_jobs",
+                "audit_log",
+            ],
+            Vec::new(),
+            "origin peer cursor plus event content hash",
+            "Exchange foreground sync pages with peers and apply admitted events and signed removals",
+        )
+    }
+
     fn external_io_write_commands() -> Vec<CommandEffect> {
+        let mut invite = CommandEffect::external_io_write(
+            "team invite",
+            vec![
+                "team_pending_invites",
+                "team_invite_auth_floor",
+                "team_members",
+                "team_member_nodes",
+                "team_member_signing_keys",
+                "mesh_peers",
+            ],
+            vec![
+                "<workspace>/.ee/keys/mesh/",
+                "bootstrap join TCP listener or responder control socket",
+            ],
+            "invite id",
+            "Mint a team invite and serve it unless a running broker confirms its route",
+        );
+        invite.mutation_contract = CommandMutationContract {
+            transaction_scope: Some(
+                "mint and redemption each update the clock in their transaction",
+            ),
+            audit_surface: Some("team_pending_invites and team_invite_auth_floor"),
+            db_generation_effect: "records issuance, revocation and redemption",
+            index_generation_effect: "none",
+            dry_run_behavior: None,
+            recovery_behavior: "resume a pending invitation by ID without disclosing its code again",
+            ..CommandMutationContract::audited_mutation("invite id")
+        };
+        invite.runtime_contract = CommandRuntimeContract {
+            runtime_class: RuntimeClass::LongRunning,
+            default_budget_ms: Some(72 * 60 * 60 * 1000),
+            cancellation_points: &["before_mint", "waiting_for_join", "waiting_for_first_sync"],
+            partial_progress_policy: "a pending invite survives interruption until its expiry",
+            outcome_mapping: "ready before waiting, nonzero exit on unconfirmed redemption",
+        };
+        let mut join = CommandEffect::external_io_write(
+            "team join",
+            vec![
+                "team_members",
+                "team_member_nodes",
+                "team_member_signing_keys",
+                "team_join_attempts",
+                "team_invite_auth_floor",
+                "mesh_peers",
+                "mesh_lane_grant_states",
+                "team_removal_acknowledgements",
+                "mesh_origin_events",
+                "mesh_import_ledger",
+                "mesh_peer_cursors",
+            ],
+            vec!["<workspace>/.ee/keys/mesh/"],
+            "invite id plus joining node id",
+            "Redeem an invite, persist membership and verify the first metadata sync",
+        );
+        join.mutation_contract = CommandMutationContract {
+            transaction_scope: Some("separate commits for the grant and first metadata sync"),
+            audit_surface: Some("team_join_attempts and mesh_import_ledger"),
+            db_generation_effect: "records the join attempt, membership and imported events",
+            index_generation_effect: "none during the preview",
+            dry_run_behavior: Some(
+                "check the code and local prerequisites without contacting the inviter or saving a join attempt",
+            ),
+            recovery_behavior: "retry from the same workspace to finish a saved grant",
+            ..CommandMutationContract::audited_mutation("invite id plus joining node id")
+        };
+        join.runtime_contract = CommandRuntimeContract {
+            runtime_class: RuntimeClass::MultiStage,
+            default_budget_ms: Some(120_000),
+            cancellation_points: &["before_hello", "before_proof", "before_first_sync"],
+            partial_progress_policy: "a saved grant can resume without redeeming again",
+            outcome_mapping: "local preview, completed join, retryable incomplete sync or error",
+        };
         vec![
             Self::daemon_command_effect(),
             // Writes an encrypted recovery envelope OUTSIDE the workspace, so it
@@ -2296,7 +2394,7 @@ impl EffectManifest {
             //
             //   team fetch body          peer body fetch on a cache miss
             //                            (foreground_cli::fetch_pending_team_bodies_from_paths)
-            //   team invite --wait       binds a TcpListener and serves one
+            //   team invite              binds a TcpListener and serves one
             //                            bootstrap join plus first sync
             //   team join                TcpStream::connect_timeout to the inviter
             //   team members revalidate  tailscale socket + CLI probe
@@ -2329,36 +2427,12 @@ impl EffectManifest {
                 "team id plus device code",
                 "Plan, or with --execute run, the RFC 8628 device-code ceremony through a constrained curl invocation",
             ),
-            CommandEffect::external_io_write(
-                "team invite",
-                vec![
-                    "team_pending_invites",
-                    "team_invite_auth_floor",
-                    "team_members",
-                    "team_member_nodes",
-                    "team_member_signing_keys",
-                ],
-                vec![
-                    "<workspace>/.ee/keys/mesh/",
-                    "bootstrap join TCP listener (--wait)",
-                ],
-                "team id plus invite endpoint plus invite expiry",
-                "Mint a team invite, and with --wait serve one bootstrap join and first sync over a bound TCP listener",
-            ),
-            CommandEffect::external_io_write(
-                "team join",
-                vec![
-                    "team_members",
-                    "team_member_nodes",
-                    "team_member_signing_keys",
-                    "team_join_attempts",
-                    "team_invite_auth_floor",
-                    "mesh_peers",
-                ],
-                vec!["<workspace>/.ee/keys/mesh/"],
-                "invite id plus joining node id",
-                "Redeem an invite code against the inviter over TCP and persist the resulting membership and peer locator",
-            ),
+            invite,
+            join,
+            // Both commands run the same foreground transport and apply
+            // signed membership changes together with the inbound ledger.
+            Self::foreground_sync_effect("mesh sync"),
+            Self::foreground_sync_effect("team sync"),
             CommandEffect::external_io_write(
                 "team members revalidate",
                 vec!["team_member_identity"],
@@ -2369,6 +2443,9 @@ impl EffectManifest {
             CommandEffect::external_io_write(
                 "team steward run-once",
                 vec![
+                    "mesh_origin_events",
+                    "mesh_peer_cursors",
+                    "mesh_lane_grant_states",
                     "team_members",
                     "team_member_nodes",
                     "team_member_signing_keys",
@@ -2591,27 +2668,6 @@ impl EffectManifest {
                 vec!["mesh_peers", "mesh_import_ledger", "search_index_jobs"],
                 "origin peer cursor plus event content hash",
                 "Import a mesh artifact by replaying idempotent peer events",
-            ),
-            // Honest classification (bd-6dmhw): the production sync transport
-            // is a deliberate no-op until M1 real transport lands
-            // (bd-tc-epic-qzk7o.3.x); the command performs no peer network
-            // I/O today. Restore external_io_write with the transport.
-            CommandEffect::append_only_write(
-                "mesh sync",
-                vec!["mesh_peers", "mesh_import_ledger", "search_index_jobs"],
-                "origin peer cursor plus event content hash",
-                "Run one foreground sync cycle over locally available peer state; network transport is deferred",
-            ),
-            // `ee team sync` checks team posture and then calls
-            // `handle_mesh_sync` directly (src/cli/team.rs), so its blast
-            // radius is `mesh sync`'s, not a separate one. Declared next to it
-            // deliberately: if the `mesh sync` surface changes, this row has to
-            // change with it (bd-qked7).
-            CommandEffect::append_only_write(
-                "team sync",
-                vec!["mesh_peers", "mesh_import_ledger", "search_index_jobs"],
-                "origin peer cursor plus event content hash",
-                "Refuse while the team is paused, then delegate one foreground mesh sync cycle",
             ),
             CommandEffect::append_only_write(
                 "verification ingest",
@@ -3346,8 +3402,10 @@ impl EffectManifest {
             CommandEffect::durable_write(
                 "team leave",
                 vec![
+                    "mesh_origin_events",
                     "team_members",
                     "team_member_nodes",
+                    "team_member_signing_keys",
                     "team_invite_auth_floor",
                     "team_removal_acknowledgements",
                 ],
@@ -3377,12 +3435,17 @@ impl EffectManifest {
             CommandEffect::durable_write(
                 "team members remove",
                 vec![
+                    "mesh_origin_events",
+                    "mesh_peers",
+                    "mesh_lane_grant_states",
                     "team_members",
                     "team_member_nodes",
+                    "team_member_signing_keys",
+                    "team_pending_invites",
                     "team_invite_auth_floor",
                     "team_removal_acknowledgements",
                 ],
-                "Retire a member and its nodes, raise the invite auth floor, and record the removal acknowledgement",
+                "Preview without writing, or confirm the reviewed removal to revoke peer routes, signing keys and pending invites and record acknowledgements",
             ),
             CommandEffect::durable_write_with_workspace_files(
                 "team members rotate-key",
@@ -3453,7 +3516,7 @@ impl EffectManifest {
             CommandEffect::durable_write(
                 "team unshare bodies",
                 vec!["mesh_body_cache_metadata"],
-                "Withdraw represented memory bodies by clearing their body-cache metadata",
+                "Stop serving locally shared bodies and retain their pending purge state",
             ),
             CommandEffect::durable_write(
                 "verification provenance",

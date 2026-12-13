@@ -21394,7 +21394,7 @@ mod tests {
         )
         .expect("publish index");
 
-        let options = test_coalesce_context_options(
+        let mut options = test_coalesce_context_options(
             &workspace,
             None,
             None,
@@ -21402,6 +21402,10 @@ mod tests {
             true,
             true,
         );
+        // Only the two explicit, verified workspace memories participate.
+        // With swarm scope, --no-global on a host with a global store emits
+        // a live advisory that correctly prevents reuse of a cached response.
+        options.memory_scope = MemoryScope::Verified;
 
         // 1. Capture uncoalesced baseline (read-only copy of exact pack bytes).
         let mut baseline_opts = options.clone();
@@ -21508,7 +21512,12 @@ mod tests {
         assert!(degraded1.is_empty());
         assert!(degraded2.is_empty());
 
-        let normalize_timing = |mut value: serde_json::Value| {
+        let normalize_delivery = |mut value: serde_json::Value| {
+            // The request-specific IDs are checked against the actual rows below.
+            value["data"]
+                .as_object_mut()
+                .expect("response data")
+                .remove("ledgerPackId");
             if let Some(slo) = value.pointer_mut("/data/pack/slo") {
                 if let Some(actuals) = slo.get_mut("actuals") {
                     actuals["elapsedMs"] = serde_json::json!(0);
@@ -21543,6 +21552,16 @@ mod tests {
         )
         .expect("json_base");
 
+        assert!(json_base.pointer("/data/ledgerPackId").is_none());
+        let committed_id = |json: &serde_json::Value| {
+            json.pointer("/data/ledgerPackId")
+                .and_then(serde_json::Value::as_str)
+                .expect("each coalesced caller must receive a durable selection ID")
+                .to_owned()
+        };
+        let first_id = committed_id(&json1);
+        let second_id = committed_id(&json2);
+        assert_ne!(first_id, second_id);
         assert_eq!(
             run1.response.data.pack.hash, baseline_run.response.data.pack.hash,
             "coalesced leader pack hash must match uncoalesced baseline"
@@ -21552,19 +21571,19 @@ mod tests {
             "coalesced follower pack hash must match uncoalesced baseline"
         );
         assert_eq!(
-            normalize_timing(json1),
-            normalize_timing(json2),
-            "coalesced leader and follower responses must be byte-identical"
+            normalize_delivery(json1),
+            normalize_delivery(json2),
+            "coalesced leader and follower must receive the same canonical output"
         );
         assert_eq!(
-            normalize_timing(
+            normalize_delivery(
                 serde_json::from_str(&render_context_response_json_with_options(
                     &run1.response,
                     render_opts
                 ),)
                 .expect("json1 re-parse")
             ),
-            normalize_timing(json_base),
+            normalize_delivery(json_base),
             "coalesced response must match uncoalesced canonical output"
         );
 
@@ -21578,6 +21597,13 @@ mod tests {
             2,
             "both leader and follower must persist their own pack_records row"
         );
+        for id in [&first_id, &second_id] {
+            assert!(
+                pack_records
+                    .iter()
+                    .any(|row| &row.1 == id && row.2 == workspace_id)
+            );
+        }
         let audits = verify
             .list_audit_entries(Some(&workspace_id), Some(200))
             .expect("list audits");
@@ -21623,8 +21649,25 @@ mod tests {
                 .l2_store_receipt
                 .as_ref()
                 .is_some_and(|receipt| receipt.was_cache_hit),
-            "follow-up read-only pack must hit the L2 entry populated by the coalesced leader"
+            "read-only pack missed leader entry {:?}, degradation codes {:?}",
+            run1.l2_store_receipt,
+            l2_hit_run
+                .response
+                .data
+                .degraded
+                .iter()
+                .map(|entry| entry.code.as_str())
+                .collect::<Vec<_>>()
         );
+        assert_eq!(
+            l2_hit_run.l2_store_receipt.as_ref().map(|r| &r.key),
+            run1.l2_store_receipt.as_ref().map(|r| &r.key)
+        );
+        let cached: serde_json::Value = serde_json::from_str(
+            &render_context_response_json_with_options(&l2_hit_run.response, render_opts),
+        )
+        .expect("read-only cached response");
+        assert!(cached.pointer("/data/ledgerPackId").is_none());
         assert_eq!(
             l2_hit_run.response.data.pack.hash, baseline_run.response.data.pack.hash,
             "L2 cache hit hash must match baseline"

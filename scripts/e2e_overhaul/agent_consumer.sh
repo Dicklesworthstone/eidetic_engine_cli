@@ -1,98 +1,60 @@
 #!/usr/bin/env bash
 # J8 - reference agent-consumer contract test.
 
-set -uo pipefail
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-DEFAULT_AGENT_BUILD_ROOT="${EE_AGENT_BUILD_ROOT:-/Volumes/USBNVME16TB/temp_agent_space}"
-
-if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ -d "$DEFAULT_AGENT_BUILD_ROOT" ]; then
-    mkdir -p "$DEFAULT_AGENT_BUILD_ROOT/cargo-target" "$DEFAULT_AGENT_BUILD_ROOT/tmp" 2>/dev/null || true
-    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$DEFAULT_AGENT_BUILD_ROOT/cargo-target}"
-    export TMPDIR="${EE_AGENT_TMPDIR:-$DEFAULT_AGENT_BUILD_ROOT/tmp}"
-fi
-
-if [ -n "${CARGO_TARGET_DIR:-}" ]; then
-    EE_BINARY="${EE_BINARY:-${CARGO_TARGET_DIR%/}/release/ee}"
-else
-    EE_BINARY="${EE_BINARY:-$REPO_ROOT/target/release/ee}"
-fi
+# shellcheck source=scripts/e2e_overhaul/lib/shared.sh
+source "$SCRIPT_DIR/lib/shared.sh"
+require_jq
+epic_setup "j8_agent_consumer"
+set -e
 
 CONSUMER="$REPO_ROOT/scripts/agent_consume_pack.py"
-CORPUS_SEED="$REPO_ROOT/tests/fixtures/corpus/corpus_2026_05_10_seed.sh"
-WORKSPACE="$(mktemp -d "${TMPDIR:-/tmp}/ee-e2e-agent-consumer.XXXXXX")"
-# shellcheck source=scripts/lib/ee_binary_resolution.sh
-source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
-ee_isolate_data_dirs "$WORKSPACE"
-PACK_JSON="$WORKSPACE/pack.json"
-PROMPT_FRAGMENT="$WORKSPACE/prompt_fragment.md"
-
-# shellcheck source=scripts/lib/e2e_logger.sh
-source "$REPO_ROOT/scripts/lib/e2e_logger.sh"
-e2e_log_start "j8_agent_consumer"
-e2e_log_note "workspace_left_for_inspection=$WORKSPACE"
-
-fail() {
-    e2e_log_assert_eq "$1" "$2" "$3" >/dev/null 2>&1 || true
+seed="Prepare release by checking the saffron manifest."
+pack() {
+    ee_workspace pack "prepare release" --max-tokens 1000 --json
 }
 
-if [ ! -x "$EE_BINARY" ]; then
-    echo "j8: ee binary not executable at $EE_BINARY" >&2
-    fail "missing_binary" "ok" "j8_ee_binary_executable"
-    e2e_log_end
-    exit 2
-fi
+# The query, title and echoed command cannot satisfy the evidence check.
+empty="$(pack)"
+assert_jq "$empty" '.success and (.data.pack.items == [])' true j8_empty_control
+empty_text="$("$CONSUMER" --from-stdin <<<"$empty")"
+[[ "$empty_text" != *"$seed"* ]] || exit 3
 
-if [ ! -x "$CONSUMER" ]; then
-    echo "j8: consumer not executable at $CONSUMER" >&2
-    fail "missing_consumer" "ok" "j8_consumer_executable"
-    e2e_log_end
-    exit 2
-fi
+saved="$(ee_workspace remember "$seed" --level procedural --kind rule --no-propose-candidates --json)"
+assert_jq "$saved" '.success and .data.persisted' true j8_seed_persisted
+id="$(jq -er '.data.memoryId | select(startswith("mem_"))' <<<"$saved")"
+pack > "$EPIC_WORKSPACE/pack.json"
+response="$(cat "$EPIC_WORKSPACE/pack.json")"
+assert_jq "$response" '.success and (.data.pack.items | length == 1)' true j8_selected_one
+assert_jq "$response" '.data.pack.items[0].memoryId' "$id" j8_selected_id
+assert_jq "$response" '.data.pack.items[0].content' "$seed" j8_selected_content
+why="$(jq -er '.data.pack.items[0].why | strings | select(length > 0)' <<<"$response")"
+source_uri="$(jq -er '.data.pack.items[0].provenance[0].uri | strings | select(length > 0)' <<<"$response")"
 
-"$EE_BINARY" init --workspace "$WORKSPACE" --json >/dev/null
-CORPUS_TOLERATE_REJECT=1 EE_BINARY="$EE_BINARY" "$CORPUS_SEED" "$WORKSPACE" >/dev/null 2>&1 || true
+primary="$("$CONSUMER" --from-stdin <<<"$response")"
+fallback="$(jq 'del(.data.pack.text)' <<<"$response" | "$CONSUMER" --from-stdin)"
+e2e_log_assert_eq "$primary" "$(jq -er '.data.pack.text' <<<"$response")" j8_prefer_public_text
+assert_contains() {
+    local present=no
+    if [[ "$1" == *"$2"* ]]; then present=yes; fi
+    e2e_log_assert_eq "$present" yes "$3"
+}
 
-if "$EE_BINARY" pack "prepare release" \
-    --workspace "$WORKSPACE" --max-tokens 1000 --json > "$PACK_JSON" 2>"$WORKSPACE/pack.stderr"; then
-    e2e_log_assert_eq "0" "0" "j8_pack_json_command_succeeded" || true
-else
-    fail "pack_failed" "ok" "j8_pack_json_command_succeeded"
-fi
+check_fragment() {
+    local mode="$1" fragment="$2"
+    printf '%s\n' "$fragment" > "$EPIC_WORKSPACE/$mode.md"
+    e2e_log_assert_num "$(wc -c < "$EPIC_WORKSPACE/$mode.md")" -le 8000 "j8_${mode}_bytes"
+    assert_contains "$fragment" "$seed" "j8_${mode}_seed"
+    assert_contains "$fragment" "$id" "j8_${mode}_id"
+    assert_contains "$fragment" "$source_uri" "j8_${mode}_source"
+    assert_contains "$fragment" "$why" "j8_${mode}_why"
+    [[ "$fragment" == "# Context Pack:"* && "$fragment" != *'\.'* ]] || exit 3
+}
+check_fragment primary "$primary"
+check_fragment fallback "$fallback"
 
-if "$CONSUMER" --from-stdin < "$PACK_JSON" > "$PROMPT_FRAGMENT"; then
-    e2e_log_assert_eq "0" "0" "j8_consumer_command_succeeded" || true
-else
-    fail "consumer_failed" "ok" "j8_consumer_command_succeeded"
-fi
-
-if [ -s "$PROMPT_FRAGMENT" ]; then
-    e2e_log_assert_eq "nonempty" "nonempty" "j8_prompt_fragment_nonempty" || true
-else
-    fail "empty" "nonempty" "j8_prompt_fragment_nonempty"
-fi
-
-if grep -q "# Context Pack:" "$PROMPT_FRAGMENT"; then
-    e2e_log_assert_eq "present" "present" "j8_prompt_fragment_has_title" || true
-else
-    fail "missing" "present" "j8_prompt_fragment_has_title"
-fi
-
-BYTES="$(wc -c < "$PROMPT_FRAGMENT" | tr -d ' ')"
-e2e_log_assert_num "$BYTES" -le 8000 "j8_prompt_fragment_max_bytes" || true
-
-if grep -q '\\\.' "$PROMPT_FRAGMENT"; then
-    fail "escape_leakage" "none" "j8_prompt_fragment_no_dot_escape_leakage"
-else
-    e2e_log_assert_eq "none" "none" "j8_prompt_fragment_no_dot_escape_leakage" || true
-fi
-
-MEANINGFUL_LINES="$(grep -Ev '^[[:space:]]*(#.*)?$' "$CONSUMER" | wc -l | tr -d ' ')"
-e2e_log_assert_num "$MEANINGFUL_LINES" -le 50 "j8_consumer_meaningful_lines_le_50" || true
-
-e2e_log_end
-if [ "$EE_TEST_LOG_ASSERTS_FAIL" -gt 0 ]; then
-    exit 3
-fi
-exit 0
+malformed="$(jq '.data.pack |= (del(.text) | .items = [null])' <<<"$response" | "$CONSUMER" --from-stdin)"
+e2e_log_assert_eq "$malformed" '<!-- ee error: malformed_pack_response -->' j8_no_malformed_content
+python3 -B "$REPO_ROOT/scripts/agent_consume_pack_test.py"

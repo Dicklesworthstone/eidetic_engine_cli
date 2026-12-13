@@ -288,6 +288,8 @@ fn quantize_pack_score_field(object: &mut serde_json::Map<String, serde_json::Va
 fn normalize_pack_envelope(stdout: &str) -> Result<String, String> {
     let mut envelope: serde_json::Value =
         serde_json::from_str(stdout).map_err(|error| format!("pack envelope not JSON: {error}"))?;
+    // Each write is checked against its own row before comparing canonical fields.
+    envelope["data"]["ledgerPackId"] = serde_json::json!("[PACK_ID]");
     if !ee::obs::normalize_pack_slo_measurements(&mut envelope)? {
         return Err("pack envelope missing SLO measurements".to_owned());
     }
@@ -371,12 +373,17 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
         ensure_command_success(&remember, &format!("remember '{content}'"))?;
     }
 
-    // Step 3: Run context query multiple times
+    // These are repeated decisions over the same inputs. Keep the clock
+    // fixed even if the five processes straddle a UTC minute boundary.
+    let decision = chrono::Utc::now();
+    let as_of = decision.to_rfc3339();
     let query_args = [
         "--workspace",
         &workspace,
         "pack",
         "code review and testing",
+        "--as-of",
+        &as_of,
         "--max-tokens",
         "2000",
         "--json",
@@ -384,6 +391,7 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
 
     let mut hashes = Vec::new();
     let mut outputs = Vec::new();
+    let mut ledger_ids = std::collections::BTreeSet::new();
 
     for i in 0..5 {
         let output = run_ee(&query_args)?;
@@ -391,10 +399,32 @@ fn pack_hash_is_deterministic_across_runs() -> TestResult {
 
         let stdout = stdout_string(&output)?;
         let json = stdout_json(&output)?;
-        let normalized = normalize_pack_envelope(&stdout)?;
-
+        ensure(
+            json["data"]["request"]["recencyReferenceUnixMinute"]
+                == decision.timestamp().div_euclid(60),
+            format!("run {i}: pack did not honor the fixed decision minute"),
+        )?;
         let hash =
             extract_pack_hash(&json).ok_or_else(|| format!("run {i}: missing pack.hash field"))?;
+        let id = json
+            .pointer("/data/ledgerPackId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| format!("run {i}: missing committed ledger ID"))?;
+        ensure(
+            ledger_ids.insert(id.to_owned()),
+            format!("run {i}: repeated a prior call's ledger ID"),
+        )?;
+        let committed = pack_record_ids_for_selection(
+            tempdir.path(),
+            "code review and testing",
+            &hash,
+            &extract_item_ids(&json),
+        )?;
+        ensure(
+            committed.iter().any(|record| record == id),
+            format!("run {i}: response ID does not identify the selected items"),
+        )?;
+        let normalized = normalize_pack_envelope(&stdout)?;
 
         hashes.push(hash);
         outputs.push(normalized);
@@ -527,11 +557,14 @@ fn pack_item_ordering_is_deterministic() -> TestResult {
     }
 
     // Run context multiple times and collect item orderings
+    let as_of = chrono::Utc::now().to_rfc3339();
     let query_args = [
         "--workspace",
         &workspace,
         "pack",
         "testing rules",
+        "--as-of",
+        &as_of,
         "--max-tokens",
         "4000",
         "--json",
@@ -545,6 +578,7 @@ fn pack_item_ordering_is_deterministic() -> TestResult {
 
         let json = stdout_json(&output)?;
         let item_ids = extract_item_ids(&json);
+        ensure(!item_ids.is_empty(), format!("run {i}: no items to order"))?;
         orderings.push(item_ids);
     }
 
@@ -625,6 +659,19 @@ fn pack_query_file_persists_selection_ledger() -> TestResult {
 }
 
 #[test]
+#[cfg(unix)]
+fn task_scoped_rules_stream_and_replay_by_receipt() -> TestResult {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pack_task_paths_cli.py");
+    let run = std::process::Command::new("python3")
+        .args(["-B", "-I"])
+        .arg(script)
+        .arg(env!("CARGO_BIN_EXE_ee"))
+        .output()
+        .map_err(|error| format!("start task path scenario: {error}"))?;
+    ensure_command_success(&run, "task path selections, stream and replay")
+}
+
+#[test]
 fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     let tempdir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let workspace = tempdir.path().to_string_lossy().to_string();
@@ -686,13 +733,15 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     let first_hash =
         extract_pack_hash(&first_json).ok_or_else(|| "first pack missing hash".to_owned())?;
     let first_item_ids = extract_item_ids(&first_json);
-    assert_pack_ledger_persisted(tempdir.path(), query_text, &first_hash, &first_item_ids)?;
-    let before_ids =
-        pack_record_ids_for_selection(tempdir.path(), query_text, &first_hash, &first_item_ids)?;
-    let first_pack_id = before_ids
-        .first()
-        .ok_or_else(|| "first pack record id missing".to_owned())?
-        .clone();
+    let first_pack_id = first_json
+        .pointer("/data/ledgerPackId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "first pack response missing ledgerPackId".to_owned())?
+        .to_owned();
+    ensure(
+        first_pack_id.parse::<ee::models::PackId>().is_ok() && !first_item_ids.is_empty(),
+        "first pack response must identify a nonempty committed selection",
+    )?;
 
     let replay = run_ee(&[
         "--json",
@@ -810,16 +859,123 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
         second_item_ids == first_item_ids,
         "same input should select the same pack item order",
     )?;
-    assert_pack_ledger_persisted(tempdir.path(), query_text, &second_hash, &second_item_ids)?;
-    let after_ids =
-        pack_record_ids_for_selection(tempdir.path(), query_text, &second_hash, &second_item_ids)?;
-    let second_pack_id = after_ids
-        .iter()
-        .find(|id| !before_ids.contains(id))
-        .ok_or_else(|| {
-            format!("second pack record id missing; before={before_ids:?}, after={after_ids:?}")
-        })?
-        .clone();
+    let second_pack_id = second_json
+        .pointer("/data/ledgerPackId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| "second pack response missing ledgerPackId".to_owned())?
+        .to_owned();
+    ensure(
+        second_pack_id.parse::<ee::models::PackId>().is_ok() && second_pack_id != first_pack_id,
+        "same hash must still return the second call's own committed selection",
+    )?;
+
+    let preview = |target: &str| {
+        run_ee(&[
+            "--json",
+            "--workspace",
+            &workspace,
+            "outcome",
+            "--pack",
+            target,
+            "--item",
+            "1",
+            "--signal",
+            "helpful",
+            "--dry-run",
+        ])
+    };
+    let ambiguous = preview(&first_hash)?;
+    let refusal = stdout_json(&ambiguous)?;
+    ensure(
+        !ambiguous.status.success()
+            && refusal["error"]["message"] == "Multiple selections share this pack hash."
+            && refusal["error"]["repair"]
+                .as_str()
+                .is_some_and(|repair| repair.contains("data.ledgerPackId")),
+        "a shared hash cannot identify the intended outcome record",
+    )?;
+    for id in [&first_pack_id, &second_pack_id] {
+        ensure_command_success(&preview(id)?, "preview by committed ledger ID")?;
+    }
+
+    // A later selection with the same hash must not redirect the first handle.
+    let original = run_ee(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "pack",
+        "replay",
+        &first_pack_id,
+    ])?;
+    ensure_command_success(&original, "replay first selection after second write")?;
+    ensure(
+        stdout_json(&original)?["data"]["replay"]["ledger"]
+            == replay_json["data"]["replay"]["ledger"],
+        "the first handle must still replay its original ledger",
+    )?;
+
+    // Ask for exactly the same IDs against an empty store and a shared store
+    // that has the rows under another workspace. Neither may return evidence.
+    let other = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let other_root = other.path().to_string_lossy().into_owned();
+    ensure_command_success(
+        &run_ee(&["--workspace", &other_root, "init", "--json"])?,
+        "init second workspace",
+    )?;
+    let database = tempdir.path().join(".ee/ee.db");
+    let database = database.to_str().ok_or("database path is not UTF-8")?;
+    let mut grade = vec![
+        "--json",
+        "--workspace",
+        &other_root,
+        "outcome",
+        "--pack",
+        &first_pack_id,
+        "--item",
+        "1",
+        "--signal",
+        "helpful",
+        "--dry-run",
+    ];
+    let absent = run_ee(&grade)?;
+    grade.extend_from_slice(&["--database", database]);
+    let denied = run_ee(&grade)?;
+    let absent_json = stdout_json(&absent)?;
+    let denied_json = stdout_json(&denied)?;
+    ensure(
+        !absent.status.success()
+            && absent.status.code() == denied.status.code()
+            && absent_json["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.starts_with("pack_ledger_missing:"))
+            && denied_json["error"] == absent_json["error"]
+            && denied_json["data"].is_null(),
+        "feedback preview disclosed a foreign selection",
+    )?;
+    for lookup in [
+        &["pack", "replay", first_pack_id.as_str()][..],
+        &["pack", "diff", &first_pack_id, &second_pack_id],
+        &["context-show", &first_pack_id],
+    ] {
+        let mut args = vec!["--json", "--workspace", &other_root];
+        args.extend_from_slice(lookup);
+        let missing = run_ee(&args)?;
+        args.extend_from_slice(&["--database", database]);
+        let foreign = run_ee(&args)?;
+        let absent = stdout_json(&missing)?;
+        let denied = stdout_json(&foreign)?;
+        ensure(
+            !missing.status.success()
+                && missing.status.code() == foreign.status.code()
+                && absent["error"]["code"] == "not_found"
+                && absent["error"]["repair"]
+                    .as_str()
+                    .is_some_and(|repair| repair.contains("data.ledgerPackId"))
+                && denied["error"] == absent["error"]
+                && denied["data"].is_null(),
+            format!("missing and out-of-scope lookups must agree for {lookup:?}"),
+        )?;
+    }
 
     let diff = run_ee(&[
         "--json",
@@ -859,6 +1015,52 @@ fn pack_replay_and_diff_work_for_real_pack_records() -> TestResult {
     ensure(
         diff_json.pointer("/data/diff/likelyCauses") == Some(&serde_json::json!(["no_change"])),
         "pack diff should explain repeated packs as no_change",
+    )?;
+
+    // The same rank in each receipt identifies the same original memory.
+    // Resolve both after the second write, then replay after scoring changed.
+    for (id, signal, count) in [
+        (&first_pack_id, "helpful", 1),
+        (&second_pack_id, "harmful", 2),
+    ] {
+        let outcome = run_ee(&[
+            "--json",
+            "--workspace",
+            &workspace,
+            "outcome",
+            "--pack",
+            id,
+            "--item",
+            "1",
+            "--signal",
+            signal,
+        ])?;
+        ensure_command_success(&outcome, signal)?;
+        let report = stdout_json(&outcome)?;
+        let data = &report["data"];
+        ensure(
+            data["status"] == "recorded"
+                && data["target"]["verified"] == true
+                && data["target"]["id"] == first_item_ids[0]
+                && data["event"]["signal"] == signal
+                && data["event"]["evidenceJsonPresent"] == true
+                && data["feedback"]["totalCount"] == count,
+            format!("{signal} feedback did not reach the recorded item: {data}"),
+        )?;
+    }
+    let graded = run_ee(&[
+        "--json",
+        "--workspace",
+        &workspace,
+        "pack",
+        "replay",
+        &first_pack_id,
+    ])?;
+    ensure_command_success(&graded, "replay after feedback")?;
+    ensure(
+        stdout_json(&graded)?["data"]["replay"]["ledger"]
+            == replay_json["data"]["replay"]["ledger"],
+        "feedback changed the historical selection",
     )
 }
 
@@ -884,11 +1086,14 @@ fn low_match_pack_is_deterministic() -> TestResult {
     ensure_command_success(&remember, "remember")?;
 
     // Run context query for unrelated topic
+    let as_of = chrono::Utc::now().to_rfc3339();
     let query_args = [
         "--workspace",
         &workspace,
         "pack",
         "quantum physics formulas xyz123",
+        "--as-of",
+        &as_of,
         "--json",
     ];
 
@@ -899,20 +1104,15 @@ fn low_match_pack_is_deterministic() -> TestResult {
         ensure_command_success(&output, &format!("context run {i}"))?;
 
         let json = stdout_json(&output)?;
-        if let Some(hash) = extract_pack_hash(&json) {
-            hashes.push(hash);
-        }
+        hashes.push(extract_pack_hash(&json).ok_or_else(|| format!("run {i}: missing hash"))?);
     }
 
-    // If hashes exist, they should be identical
-    if hashes.len() > 1 {
-        let first = &hashes[0];
-        for (i, hash) in hashes.iter().enumerate().skip(1) {
-            ensure(
-                hash == first,
-                format!("low-match pack hash mismatch: run 0 = {first}, run {i} = {hash}"),
-            )?;
-        }
+    let first = &hashes[0];
+    for (i, hash) in hashes.iter().enumerate().skip(1) {
+        ensure(
+            hash == first,
+            format!("low-match pack hash mismatch: run 0 = {first}, run {i} = {hash}"),
+        )?;
     }
 
     Ok(())

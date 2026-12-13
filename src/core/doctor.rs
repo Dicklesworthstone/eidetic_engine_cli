@@ -8965,9 +8965,16 @@ mod remote_embedding_endpoint_tests {
             warn_check.message
         );
     }
+}
+
+#[cfg(test)]
+mod mesh_auto_enrollment_tests {
+    use super::*;
+    use std::fs;
 
     #[test]
-    fn doctor_mesh_auto_enrollment_reads_workspace_discovery_cache_mismatch() -> TestResult {
+    fn doctor_mesh_auto_enrollment_reads_workspace_discovery_cache_mismatch() -> Result<(), String>
+    {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = dir.path();
         let ee_dir = workspace.join(".ee");
@@ -8987,34 +8994,32 @@ mod remote_embedding_endpoint_tests {
             .map_err(|error| error.to_string())?;
 
         let probe = DoctorMeshAutoEnrollmentProbe::gather(Some(workspace));
-        ensure(probe.mesh_enabled, true, "mesh enabled via config.toml")?;
-        ensure(
-            probe.discovery_cache_status,
-            "refresh_required",
+        assert!(probe.mesh_enabled, "mesh enabled via config.toml");
+        assert_eq!(
+            probe.discovery_cache_status, "refresh_required",
             "doctor discovery cache status",
-        )?;
-        ensure(
+        );
+        assert_eq!(
             probe.discovery_cache_stale_beyond_workspace,
             Some(true),
             "doctor flags stale beyond workspace",
-        )?;
-        ensure(
+        );
+        assert_eq!(
             probe.discovery_cache_hit,
             Some(false),
             "doctor discovery cache miss",
-        )?;
+        );
 
         let report = DoctorMeshAutoEnrollmentReport::from_probe(&probe);
-        ensure(
-            report.discovery_cache.status,
-            "refresh_required",
+        assert_eq!(
+            report.discovery_cache.status, "refresh_required",
             "report discovery cache status",
-        )?;
-        ensure(
+        );
+        assert_eq!(
             report.discovery_cache.stale_beyond_workspace,
             Some(true),
             "report stale beyond workspace",
-        )?;
+        );
         if !report
             .degraded
             .iter()
@@ -9041,11 +9046,11 @@ mod remote_embedding_endpoint_tests {
         crate::mesh::discovery_cache::save_discovery_cache(workspace, &matching)
             .map_err(|error| error.to_string())?;
         let ok_probe = DoctorMeshAutoEnrollmentProbe::gather(Some(workspace));
-        ensure(
+        assert_eq!(
             ok_probe.discovery_cache_stale_beyond_workspace,
             Some(false),
             "canonical bound workspace_id never triggers workspace mismatch",
-        )?;
+        );
         let ok_report = DoctorMeshAutoEnrollmentReport::from_probe(&ok_probe);
         if ok_report
             .degraded
@@ -9061,7 +9066,7 @@ mod remote_embedding_endpoint_tests {
     }
 
     #[test]
-    fn doctor_mesh_auto_enrollment_emits_cached_body_hash_mismatch() -> TestResult {
+    fn doctor_mesh_auto_enrollment_emits_cached_body_hash_mismatch() -> Result<(), String> {
         let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = dir.path();
         let ee_dir = workspace.join(".ee");
@@ -9070,7 +9075,7 @@ mod remote_embedding_endpoint_tests {
             .map_err(|error| error.to_string())?;
         let db_path = ee_dir.join("ee.db");
         let db = DbConnection::open_file(&db_path).map_err(|error| error.to_string())?;
-        crate::db::migrations::run_migrations(&db).map_err(|error| error.to_string())?;
+        db.migrate().map_err(|error| error.to_string())?;
         let workspace_id = crate::core::workspace::bound_workspace_id_from_path(workspace);
         db.insert_workspace(
             &workspace_id,

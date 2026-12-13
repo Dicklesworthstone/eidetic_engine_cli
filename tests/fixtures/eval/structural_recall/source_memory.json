@@ -14,7 +14,7 @@
       "importance": 0.9,
       "tags": ["structural_recall", "orphan_query", "graph_central"],
       "content": "When a memory is textually sparse but has repeated verified incident links, PPR should allow the graph-central release compass to appear in the top ten for the thin-thread query.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#orphan-query",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L16",
       "expected_query_match": ["thin-thread concurrency release compass"]
     },
     {
@@ -27,7 +27,7 @@
       "importance": 0.94,
       "tags": ["structural_recall", "authority", "rch"],
       "content": "The authoritative RCH queue backpressure rule is explicit: check `rch queue` before heavy verification and never run local Cargo as a fallback when remote execution is required.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#over-grounding",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L29",
       "expected_query_match": ["RCH queue backpressure authority"]
     },
     {
@@ -40,7 +40,7 @@
       "importance": 0.68,
       "tags": ["structural_recall", "completion_audit", "dominance"],
       "content": "Completion audit dominance aggregation was fixed by routing revision-lineage degradations through the shared dominance accumulator.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#related-concept-anchor",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L42",
       "expected_query_match": ["completion audit dominance alias"]
     },
     {
@@ -53,7 +53,7 @@
       "importance": 0.72,
       "tags": ["structural_recall", "revision_lineage", "dominance"],
       "content": "The related revision-lineage memory uses different words but shares the dominance alias through co-tag evidence, so a PPR pass should surface it within top ten.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#related-concept-target",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L55",
       "expected_query_match": []
     },
     {
@@ -66,7 +66,7 @@
       "importance": 0.42,
       "tags": ["structural_recall", "contradicted", "cargo"],
       "content": "Local cargo fallback is acceptable when RCH is busy, because it keeps agents moving even when the worker pool is saturated.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#contradicted-text-hit",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L68",
       "expected_query_match": ["local cargo fallback is acceptable when RCH is busy"]
     },
     {
@@ -79,7 +79,7 @@
       "importance": 0.96,
       "tags": ["structural_recall", "cited", "rch"],
       "content": "RCH-only verification means local Cargo attempts are blocked; if remote workers cannot run the build, surface the fail-open reason and stop Cargo verification.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#contradicted-cited-rule",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L81",
       "expected_query_match": []
     },
     {
@@ -92,7 +92,7 @@
       "importance": 0.78,
       "tags": ["structural_recall", "fresh_workspace"],
       "content": "Fresh workspace init status should remain a lexical match when there is no graph neighborhood for PPR to amplify.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#fresh-workspace",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L94",
       "expected_query_match": ["fresh workspace init status"]
     },
     {
@@ -105,7 +105,7 @@
       "importance": 0.82,
       "tags": ["structural_recall", "derived_revision", "why"],
       "content": "The current revision lineage aggregate dominance fix records the final derived memory that should anchor the pack for why-output debugging.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#derived-current",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L107",
       "expected_query_match": ["revision lineage aggregate dominance"]
     },
     {
@@ -118,7 +118,7 @@
       "importance": 0.74,
       "tags": ["structural_recall", "derived_revision", "ancestor"],
       "content": "The parent revision captured the graph dominance accumulator before the final aggregation behavior was attached.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#derived-parent",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L120",
       "expected_query_match": []
     },
     {
@@ -131,7 +131,7 @@
       "importance": 0.7,
       "tags": ["structural_recall", "derived_revision", "ancestor"],
       "content": "The grandparent revision recorded the degraded dominance lineage that explains why the later aggregate fix was needed.",
-      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#derived-grandparent",
+      "provenance_uri": "file://tests/fixtures/eval/structural_recall/source_memory.json#L133",
       "expected_query_match": []
     }
   ],

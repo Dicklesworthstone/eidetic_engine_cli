@@ -324,6 +324,10 @@ fn context_cli_args(
         candidate_pool.to_string(),
         "--profile".to_string(),
         profile.as_str().to_string(),
+        // All three calls decide validity and recency at the same instant,
+        // after the last fixture memory was committed.
+        "--as-of".to_string(),
+        Utc::now().to_rfc3339(),
         "--json".to_string(),
     ];
     if no_coverage_fill {
@@ -384,6 +388,15 @@ fn context_canonical_json_bytes(workspace: &Path, args: &[String]) -> Result<Vec
     let stdout = run_ee_checked(workspace, args, "ee context", "measured")?;
     let mut value: serde_json::Value = serde_json::from_str(&stdout)
         .map_err(|error| format!("context stdout not JSON: {error}"))?;
+    // Independent stores allocate their own IDs for the same canonical pack.
+    let id = value
+        .pointer_mut("/data/ledgerPackId")
+        .ok_or_else(|| "persisting pack must return a ledger ID".to_owned())?;
+    id.as_str()
+        .ok_or_else(|| "ledger ID must be a string".to_owned())?
+        .parse::<ee::models::PackId>()
+        .map_err(|error| format!("invalid ledger ID: {error}"))?;
+    *id = serde_json::json!("[PACK_ID]");
     strip_volatile_fields(&mut value);
     // bd-j3reo / bd-4w1up: strip_volatile_fields does not apply the registered
     // timing channel (src/obs/volatile_fields.rs, bd-8ig10). The wall-clock
@@ -2824,11 +2837,42 @@ fn context_pack_json_replays_across_copied_store_tuple() {
             let copied_args = args_with_copied_store(&args, clone.path());
             let source_bytes = context_canonical_json_bytes(source.path(), &args)
                 .map_err(|failure| replay_case_error(case, &did_not_complete, failure))?;
-            let clone_bytes = context_canonical_json_bytes(source.path(), &copied_args)
+
+            // Pack hash v7 binds the canonical database address. Restore the
+            // untouched snapshot at that address for full byte equality. Keep
+            // the first run's store separate, including its new ledger row.
+            let store = source.path().join(".ee");
+            fs::rename(&store, source.path().join("first-run"))
+                .map_err(|error| TestCaseError::fail(error.to_string()))?;
+            copy_dir_all(&clone.path().join(".ee"), &store).map_err(TestCaseError::fail)?;
+            let clone_bytes = context_canonical_json_bytes(source.path(), &args)
                 .map_err(|failure| replay_case_error(case, &did_not_complete, failure))?;
 
+            if let Some(offset) = first_diff_byte_offset(&source_bytes, &clone_bytes) {
+                return Err(TestCaseError::fail(format!(
+                    "same-address replay differs at {offset}: {:?} vs {:?}",
+                    diff_window(&source_bytes, offset),
+                    diff_window(&clone_bytes, offset)
+                )));
+            }
             prop_assert_eq!(hash_bytes(&source_bytes), hash_bytes(&clone_bytes));
-            prop_assert_eq!(source_bytes, clone_bytes);
+            prop_assert_eq!(&source_bytes, &clone_bytes);
+
+            // A byte copy at a different address retains the same ordered
+            // selections, but must never inherit the original store identity.
+            let moved_bytes = context_canonical_json_bytes(source.path(), &copied_args)
+                .map_err(|failure| replay_case_error(case, &did_not_complete, failure))?;
+            let pack = |bytes: &[u8]| -> Result<serde_json::Value, TestCaseError> {
+                let mut value: serde_json::Value = serde_json::from_slice(bytes)
+                    .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                Ok(value["data"]["pack"].take())
+            };
+            let original = pack(&source_bytes)?;
+            let moved = pack(&moved_bytes)?;
+            prop_assert!(original["items"].is_array());
+            prop_assert_eq!(&original["items"], &moved["items"]);
+            prop_assert!(original["hash"].is_string() && moved["hash"].is_string());
+            prop_assert_ne!(&original["hash"], &moved["hash"]);
             Ok(())
         },
     );

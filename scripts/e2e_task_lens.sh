@@ -103,13 +103,17 @@ assert_jq "$pack_lens_out" '(.data.pack.hash // "") | startswith("blake3:")' \
 assert_jq "$pack_lens_out" '(.data.pack.items // []) | length >= 1' \
     "lens pack selected at least one item"
 pack_hash="$(jq_text "$pack_lens_out" '.data.pack.hash')"
+assert_jq "$pack_lens_out" '(.data.ledgerPackId // "") | test("^pack_[0-7][0-9A-HJKMNP-TV-Z]{25}$")' \
+    "lens pack returns its committed selection"
+pack_id="$(jq_text "$pack_lens_out" '.data.ledgerPackId')"
 
 step "why exposes latest persisted pack selection"
 why_out="$(run_json why_memory --workspace "$WS" why "$memory_id" --json)"
 assert_jq "$why_out" '.success == true' "ee why succeeds for selected memory"
 assert_jq "$why_out" '(.data.selection.latestPackSelection.packId // "") | startswith("pack_")' \
     "why exposes latest pack selection id"
-pack_id="$(jq_text "$why_out" '.data.selection.latestPackSelection.packId')"
+assert_json "$why_out" '.data.selection.latestPackSelection.packId' "$pack_id" \
+    "why identifies the selection just committed"
 if printf '%s' "$why_out" | jq -e '.data.selection.latestPackSelection.taskLens.id == "bugfix"' >/dev/null 2>&1; then
     _harness_pass "why latest pack selection cites task lens"
 else
@@ -118,6 +122,7 @@ fi
 
 step "pack replay shows recorded task lens id/version/hash"
 replay_out="$(run_json pack_replay --workspace "$WS" pack replay "$pack_id" --json)"
+assert_json "$replay_out" '.data.pack.id' "$pack_id" "replay uses the lens receipt"
 assert_jq "$replay_out" '.schema == "ee.pack.replay.v2" and .success == true' \
     "pack replay succeeds"
 assert_jq "$replay_out" '.data.replay.status == "available"' \

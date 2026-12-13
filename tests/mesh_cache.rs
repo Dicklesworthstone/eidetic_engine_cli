@@ -1,13 +1,8 @@
 //! Executable SRR6.26 mesh cache retention checks.
 //!
-//! Imported by path while adjacent mesh module surfaces are actively owned by
-//! other swarm lanes.
+//! Exercise the same cache implementation used by the CLI.
 
-#[path = "../src/mesh/cache.rs"]
-#[allow(dead_code)]
-mod cache;
-
-use cache::{
+use ee::mesh::cache::{
     MeshCacheBodyFetchDecision, MeshCacheEntry, MeshCacheEvictionReason, MeshCacheLane,
     MeshCacheQuotaKind, MeshCacheQuotaWarningSeverity, MeshCacheQuotas, MeshCacheRetentionInput,
     MeshCacheStatus, blake3_content_hash, decide_body_fetch_lifecycle, eager_replication_warnings,

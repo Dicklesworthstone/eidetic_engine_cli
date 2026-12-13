@@ -14,7 +14,7 @@ use std::future::{Future, poll_fn};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::num::NonZeroU64;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -176,20 +176,34 @@ where
         .map_err(|error| format!("asupersync runtime failed: {error}"))?
 }
 
-/// Keep the regression watchdog outside the runtime under test. An async
-/// timeout around the old broken accept would itself re-poll the socket and
-/// accidentally deliver the cancellation that the product failed to observe.
-fn lifecycle_test_child(test_name: &str) -> TestResult<bool> {
+fn lifecycle_parent_command(test_name: &str) -> TestResult<Option<Command>> {
     const CHILD_MARKER: &str = "EE_MESH_RESPONDER_LIFECYCLE_TEST_CHILD";
     if std::env::var(CHILD_MARKER).as_deref() == Ok(test_name) {
-        return Ok(true);
+        return Ok(None);
     }
-    let mut child = Command::new(std::env::current_exe().map_err(|error| error.to_string())?)
+    let mut command = Command::new(std::env::current_exe().map_err(|error| error.to_string())?);
+    command
         .args(["--exact", test_name, "--nocapture", "--test-threads=1"])
         .env(CHILD_MARKER, test_name)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(Some(command))
+}
+
+fn lifecycle_test_child(test_name: &str) -> TestResult<bool> {
+    let Some(command) = lifecycle_parent_command(test_name)? else {
+        return Ok(true);
+    };
+    watch_lifecycle_child(test_name, command)?;
+    Ok(false)
+}
+
+/// Keep the regression watchdog outside the runtime under test. An async
+/// timeout around the old broken accept would itself re-poll the socket and
+/// accidentally deliver the cancellation that the product failed to observe.
+fn watch_lifecycle_child(test_name: &str, mut command: Command) -> TestResult {
+    let mut child = command
         .spawn()
         .map_err(|error| format!("start lifecycle regression {test_name}: {error}"))?;
     let started = Instant::now();
@@ -215,7 +229,7 @@ fn lifecycle_test_child(test_name: &str) -> TestResult<bool> {
                     String::from_utf8_lossy(&output.stderr),
                 ));
             }
-            return Ok(false);
+            return Ok(());
         }
         if started.elapsed() >= watchdog {
             let _ = child.kill();
@@ -541,7 +555,9 @@ fn real_tailscale_localapi_binds_status_and_whois_to_kernel_source() -> TestResu
             .canonicalize()
             .map_err(|error| format!("canonicalize real responder workspace: {error}"))?;
         let ee_dir = workspace_path.join(".ee");
-        std::fs::create_dir(&ee_dir)
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&ee_dir)
             .map_err(|error| format!("create real responder state dir: {error}"))?;
         let database_path = ee_dir.join("ee.db");
         let connection = DbConnection::open_file(&database_path)
@@ -762,20 +778,12 @@ fn durable_registration_rejects_cross_workspace_database_and_key_store_mixtures(
         .path()
         .canonicalize()
         .map_err(|error| format!("canonicalize workspace b: {error}"))?;
-    std::fs::create_dir(workspace_a.join(".ee"))
-        .map_err(|error| format!("create workspace a state dir: {error}"))?;
-    std::fs::create_dir(workspace_b.join(".ee"))
-        .map_err(|error| format!("create workspace b state dir: {error}"))?;
-    std::fs::set_permissions(
-        workspace_a.join(".ee"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .map_err(|error| format!("secure workspace a state dir: {error}"))?;
-    std::fs::set_permissions(
-        workspace_b.join(".ee"),
-        std::fs::Permissions::from_mode(0o700),
-    )
-    .map_err(|error| format!("secure workspace b state dir: {error}"))?;
+    for workspace in [&workspace_a, &workspace_b] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(workspace.join(".ee"))
+            .map_err(|error| format!("create private responder state dir: {error}"))?;
+    }
     let database_a = workspace_a.join(".ee/ee.db");
     let database_b = workspace_b.join(".ee/ee.db");
     let connection_a = DbConnection::open_file(&database_a)
@@ -1936,6 +1944,7 @@ fn same_euid_control_register_rejects_relative_paths_before_connect() -> TestRes
     let relative = ResponderControlRequest {
         schema: ee::mesh::responder_broker::RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
         op: ResponderControlOp::Register,
+        invite_id: None,
         nonce: "0123456789abcdef".to_owned(),
         workspace_id: "wsp_control".to_owned(),
         team_id: "team_control".to_owned(),
@@ -2233,6 +2242,7 @@ fn route_with_database(
     registered
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct ControlRouteFixture {
     workspace_path: PathBuf,
     database_path: PathBuf,
@@ -2247,7 +2257,11 @@ impl ControlRouteFixture {
     fn seed(path: &Path, label: &str) -> TestResult<Self> {
         let workspace_path = path.canonicalize().map_err(|error| error.to_string())?;
         let state_path = workspace_path.join(".ee");
-        std::fs::create_dir_all(&state_path).map_err(|error| error.to_string())?;
+        // Match ee init even when the builder's umask permits group writes.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state_path)
+            .map_err(|error| error.to_string())?;
         let database_path = state_path.join("ee.db");
         let connection =
             DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
@@ -2392,6 +2406,7 @@ impl ControlRouteFixture {
         ResponderControlRequest {
             schema: ee::mesh::responder_broker::RESPONDER_CONTROL_SCHEMA_V1.to_owned(),
             op,
+            invite_id: None,
             nonce: "0123456789abcdef".to_owned(),
             workspace_id: self.workspace_id.clone(),
             team_id: "team_loopback".to_owned(),
@@ -2438,15 +2453,26 @@ impl ControlRouteFixture {
 
 #[test]
 fn control_registration_rebinds_live_routes_on_the_same_listener_address() -> TestResult {
-    if !lifecycle_test_child(
-        "control_registration_rebinds_live_routes_on_the_same_listener_address",
-    )? {
-        return Ok(());
+    const TEST: &str = "control_registration_rebinds_live_routes_on_the_same_listener_address";
+    const ROUTES: &str = "EE_TEST_CONTROL_ROUTES";
+    if let Some(mut command) = lifecycle_parent_command(TEST)? {
+        // Both migrations can outlast the watchdog on a busy builder. Keep
+        // the stores alive in the parent and time only the live lifecycle.
+        let workspace_a = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace_b = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let routes = [
+            ControlRouteFixture::seed(workspace_a.path(), "a")?,
+            ControlRouteFixture::seed(workspace_b.path(), "b")?,
+        ];
+        command.env(
+            ROUTES,
+            serde_json::to_string(&routes).map_err(|error| error.to_string())?,
+        );
+        return watch_lifecycle_child(TEST, command);
     }
-    let workspace_a = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let workspace_b = tempfile::tempdir().map_err(|error| error.to_string())?;
-    let route_a = ControlRouteFixture::seed(workspace_a.path(), "a")?;
-    let route_b = ControlRouteFixture::seed(workspace_b.path(), "b")?;
+    let [route_a, route_b]: [ControlRouteFixture; 2] =
+        serde_json::from_str(&std::env::var(ROUTES).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
     let local_api_dir = tempfile::tempdir().map_err(|error| error.to_string())?;
     let fake = FakeLocalApi::spawn_until_stopped(local_api_dir.path())?;
     let control_path = local_api_dir.path().join("responder.sock");
@@ -3109,7 +3135,7 @@ fn seed_inviter_team_and_invite(database_path: &Path, endpoint: &str) -> TestRes
         Some(workspace_path),
     )
     .map_err(|error| format!("create inviter team: {error}"))?;
-    let minted = ee::mesh::team::mint_team_invite_with_store(
+    let mut minted = ee::mesh::team::mint_team_invite_with_store(
         &connection,
         endpoint,
         CREATED_AT,
@@ -3117,7 +3143,7 @@ fn seed_inviter_team_and_invite(database_path: &Path, endpoint: &str) -> TestRes
         Some(workspace_path),
     )
     .map_err(|error| format!("mint inviter invite: {error}"))?;
-    Ok(minted.invite_code)
+    Ok(std::mem::take(&mut minted.invite_code))
 }
 
 #[test]
@@ -3194,6 +3220,13 @@ fn production_broker_answers_unsigned_bootstrap_join_and_persists_team_joined() 
     };
     if !report.joined {
         return Err("live join did not persist teamJoined".to_owned());
+    }
+    // This broker accepted only the grant and is gone before the sync.
+    if report.first_sync.complete
+        || report.first_sync.phase != "granted"
+        || report.first_sync.failure != Some(ee::mesh::team::TeamJoinSyncFailure::Exchange)
+    {
+        return Err("join reported success without a first sync".to_owned());
     }
     let status = ee::mesh::team::local_team_status(&joiner)
         .map_err(|error| format!("joiner status: {error}"))?;
@@ -3304,8 +3337,8 @@ fn production_broker_declines_bootstrap_join_with_wrong_secret() -> TestResult {
             .map_err(|error| format!("parse join challenge: {error}"))?;
     let prove = ee::mesh::team::TeamJoinProveV1 {
         schema: ee::mesh::team::TEAM_JOIN_PROVE_SCHEMA_V1.to_owned(),
-        invite_id: parsed.invite_id,
-        secret: "ffffffffffffffffffffffffffffffff".to_owned(),
+        invite_id: parsed.invite_id.clone(),
+        secret: "f".repeat(64),
         joiner_node_id: hello.joiner_node_id,
         joiner_display_name: hello.joiner_display_name,
         joiner_nonce: hello.joiner_nonce,
