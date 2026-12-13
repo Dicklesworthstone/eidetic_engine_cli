@@ -6688,6 +6688,125 @@ pub(super) fn persist_admitted_manifest(
     })
 }
 
+/// Both initial sync and later rounds call this after signature and import
+/// admission. Keep the projection, its receiver identity and receipt atomic.
+pub(super) fn persist_admitted_memory(
+    connection: &DbConnection,
+    row: &InsertMeshImportLedgerEventInput,
+    event: &InboundOriginEvent,
+) -> Result<(), OriginStreamError> {
+    let payload = serde_json::from_value::<MemoryEventPayload>(event.payload.clone())
+        .map_err(|error| OriginStreamError::PayloadInvalid(error.to_string()))?;
+    if row.import_decision != "allow"
+        || row.origin_node_id != event.origin_node_id
+        || row.event_hash != event.event_hash
+        || event.seq.checked_add(1) != Some(row.seq)
+        || !payload.logical_memory_id.starts_with("mem_")
+        || payload.logical_memory_id.len() <= 6
+    {
+        return Err(OriginStreamError::PayloadInvalid(
+            "unbound memory event".to_owned(),
+        ));
+    }
+    let mut receipt = row.clone();
+    receipt
+        .logical_memory_id
+        .clone_from(&payload.logical_memory_id);
+    receipt.event_kind = match payload.operation {
+        MemoryEventOperation::Create => "create",
+        MemoryEventOperation::Revise => "revise",
+        MemoryEventOperation::Tombstone => "tombstone",
+        MemoryEventOperation::ShareWithdraw => "shareWithdraw",
+    }
+    .to_owned();
+    receipt.body_cache_key = inbound_body_is_fetchable(payload.body_representation.as_deref())
+        .then(|| team_body_cache_key(&payload.logical_memory_id));
+    connection.with_transaction_error(|| {
+        receipt.local_memory_id =
+            project_inbound_team_memory(connection, &row.workspace_id, event)?;
+        if payload.operation == MemoryEventOperation::ShareWithdraw {
+            apply_peer_withdrawal(connection, row, event, &payload.logical_memory_id)?;
+        }
+        let stored = connection.insert_mesh_import_ledger_event(&receipt)?;
+        if stored.import_decision != "allow" {
+            return Err(OriginStreamError::PayloadInvalid(
+                "memory import refused".to_owned(),
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A signed withdrawal requests cooperative invalidation on a receiving
+/// node. It is distinct from the local publisher's unshare command.
+fn apply_peer_withdrawal(
+    connection: &DbConnection,
+    row: &InsertMeshImportLedgerEventInput,
+    event: &InboundOriginEvent,
+    logical_id: &str,
+) -> Result<(), OriginStreamError> {
+    let invalid = || OriginStreamError::PayloadInvalid("unbound body withdrawal".to_owned());
+    let previous = connection
+        .get_mesh_import_ledger_event(
+            &row.workspace_id,
+            &row.origin_node_id,
+            &row.origin_workspace_id,
+            event.seq,
+        )?
+        .ok_or_else(invalid)?;
+    if previous.import_decision != "allow"
+        || event.prev_event_hash.as_ref() != Some(&previous.event_hash)
+    {
+        return Err(invalid());
+    }
+    let key = team_body_cache_key(logical_id);
+    let Some(body) = connection.get_mesh_body_cache_metadata(&row.workspace_id, &key)? else {
+        return Ok(());
+    };
+    if body.origin_node_id != event.origin_node_id
+        || body.logical_memory_id != logical_id
+        || body_ref_field(&body, "revisionId").is_some()
+        || matches!(
+            body.cache_status.as_str(),
+            "invalidated_pending_purge" | "evicted" | "purged"
+        )
+    {
+        return Ok(());
+    }
+    // The key alone is only a logical ID. Check the admitted create event
+    // in this origin stream, including older receipts with no local ID.
+    let create_id = body_ref_field(&body, "originEventId").ok_or_else(invalid)?;
+    let stream = connection.list_mesh_import_ledger_events(
+        &row.workspace_id,
+        &row.origin_node_id,
+        &row.origin_workspace_id,
+    )?;
+    let bound = stream.iter().any(|entry| {
+        let Ok(create) = serde_json::from_str::<InboundOriginEvent>(&entry.event_json) else {
+            return false;
+        };
+        entry.import_decision == "allow"
+            && entry.seq < row.seq
+            && create.event_id == create_id
+            && create.team_id == event.team_id
+            && create.origin_node_id == event.origin_node_id
+            && create.event_hash == entry.event_hash
+            && serde_json::from_value::<MemoryEventPayload>(create.payload).is_ok_and(|source| {
+                source.operation == MemoryEventOperation::Create
+                    && source.logical_memory_id == logical_id
+                    && source.body_commitment == body.content_hash
+            })
+    });
+    if !bound {
+        return Err(invalid());
+    }
+    let mut unavailable = UpsertMeshBodyCacheMetadataInput::from(&body);
+    unavailable.cache_status = "invalidated_pending_purge".to_owned();
+    unavailable.cached_at = Some(chrono::Utc::now().to_rfc3339());
+    connection.upsert_mesh_body_cache_metadata(&unavailable)?;
+    Ok(())
+}
+
 /// Project an applied inbound memory event into the local memory table.
 ///
 /// Body bytes stay off the wire: the local row is a metadata stub whose
@@ -8339,7 +8458,6 @@ fn apply_join_first_sync_events(
         {
             return Err(TeamJoinSyncFailure::Metadata);
         }
-        project_inbound_team_memory(connection, workspace_id, &inbound)?;
         let raw_event_id = inbound.event_id.clone();
         let suffix = event.event_hash.trim_start_matches("blake3:");
         let compact = suffix.chars().take(24).collect::<String>();
@@ -8376,6 +8494,10 @@ fn apply_join_first_sync_events(
                 == crate::mesh::origin_stream::MANIFEST_EVENT_PAYLOAD_SCHEMA_V1
         {
             persist_admitted_manifest(connection, path, &row, &inbound)?;
+        } else if inbound.payload_schema
+            == crate::mesh::origin_stream::MEMORY_EVENT_PAYLOAD_SCHEMA_V1
+        {
+            persist_admitted_memory(connection, &row, &inbound)?;
         } else {
             connection.insert_mesh_import_ledger_event(&row)?;
         }
