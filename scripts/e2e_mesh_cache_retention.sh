@@ -218,8 +218,12 @@ if peer_case:
     def recall(label, visible, *index):
         with step(label, exit=0, search=visible, pack=visible, searchText=visible, packText=visible) as out:
             args = ("mesh cache integrity", "--no-global", "--relevance-floor", "0", *index)
+            if index == missing:
+                require(not Path(index[1]).exists(), "fallback index already exists")
             hits = receive("search", *args, result=out)["results"]
             items = receive("pack", *args, "--max-tokens", "4000")["pack"]["items"]
+            if index == missing:
+                require(not Path(index[1]).exists(), "unexpected fallback publication")
             out.update(search=any(r["docId"] == peer_id for r in hits),
                        pack=any(r["memoryId"] == peer_id for r in items),
                        searchText=body.decode() in json.dumps(hits), packText=body.decode() in json.dumps(items))
@@ -249,9 +253,15 @@ if peer_case:
             out.update(status=metadata()[original][0], stub=content == "[ee.team.history] note " + commitment,
                        stable=observed == repaired and (cache / original).read_bytes() == body)
     rebuilt = ("--index-dir", str(peer / "rebuilt"))
-    with step("rebuild", exit=0, published=True) as out:
+    with step("rebuild", exit=0, published=True, controlSearch=True, controlPack=True) as out:
+        control = receive("remember", "Heliotrope calibration is local to this workspace.",
+                          "--level", "semantic", "--kind", "note")["memoryId"]
         receive("index", "rebuild", *rebuilt, result=out)
-        out.update(published=(peer / "rebuilt" / "meta.json").is_file())
+        hits = receive("search", "heliotrope calibration", *rebuilt)["results"]
+        items = receive("pack", "heliotrope calibration", *rebuilt)["pack"]["items"]
+        out.update(published=(peer / "rebuilt" / "meta.json").is_file(),
+                   controlSearch=any(r["docId"] == control for r in hits),
+                   controlPack=any(r["memoryId"] == control for r in items))
     recall("rebuilt", False, *rebuilt)
     with step("owner", exit=0, searchable=True, packed=True) as out:
         hits = invoke("search", "mesh cache integrity", result=out)["data"]["results"]
