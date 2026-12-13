@@ -1888,7 +1888,10 @@ fn install_reclaims_released_wrappers_without_claiming_user_python() -> TestResu
                 assert_eq!(installed_doc["hooks"][event], json!([expected_user_group]));
                 assert_eq!(groups.len(), 1, "only the EE hook should move");
             }
-            assert_eq!(groups.last().unwrap()["hooks"][0]["command"], snippet.command);
+            assert_eq!(
+                groups.last().unwrap()["hooks"][0]["command"],
+                snippet.command
+            );
             let repeated = generate_harness_hook_install(&opts).map_err(|error| error.message())?;
             assert!(repeated.written_paths.is_empty());
             assert_eq!(fs::read(&settings_path).unwrap(), installed_bytes);
