@@ -2040,7 +2040,7 @@ def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> 
 
 def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], spans: int) -> None:
     """A diagnostic comparison can contradict, but never replace, authenticated recovery."""
-    if not isinstance(recovery, dict) or any(
+    if not isinstance(recovery, dict) or "repeat_mismatch" in recovery or any(
         not _is_strict_int(recovery.get(key)) or recovery[key] != 0
         for key in ("divergent", "search_divergent")
     ):
@@ -3084,6 +3084,7 @@ def self_test() -> int:
         corpus_refused("both recovery modes must use one source ranking", split)
         for label, path, value in (
             ("recovery drift", ("recovery", "divergent"), 1),
+            ("unstable pack", ("recovery", "repeat_mismatch"), {"store": "source"}),
             ("search drift", ("recovery", "search_divergent"), 1),
             ("empty recovery", ("recovery", "comparisons"), []),
             ("duplicate mode", ("recovery", "comparisons", 1, "mode"), "none"),

@@ -1307,6 +1307,18 @@ def recovery_selection(pack):
             "omissions": recovery_digest([pack["skippedTotal"], pack.get("skipped")])}
 
 
+def recovery_pack_delta(before, after):
+    """Use the same comparison across stores and within a repeated read."""
+    a, b = before["ranked"], after["ranked"]
+    first = next((i for i, (x, y) in enumerate(zip(a, b), 1) if x != y),
+                 min(len(a), len(b)) + 1 if len(a) != len(b) else None)
+    left, right = collections.Counter(a), collections.Counter(b)
+    return {"first_rank_delta": first,
+            "version_multiset_changed": collections.Counter(before["versions"]) != collections.Counter(after["versions"]),
+            "added": sum((right - left).values()), "missing": sum((left - right).values()),
+            "different": [k for k in before if before[k] != after[k]]}
+
+
 def recovery_omissions(items, source, restored, inventory):
     """Separate withdrawn evidence from missing selections that remain eligible.
 
@@ -1549,7 +1561,16 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
                 selection = recovery_selection(data.get("pack"))
                 checked[name]["pack"] += check_recovered_evidence(inventories[name], "pack", data["pack"]["items"])
                 if attempt == 2 and selections[name] != selection:
-                    raise Harness(f"non-repeatable recovery pack for {name} on {q['id']}")
+                    # A later replay may be stable. Keep the original difference
+                    # without storing query text, excerpts or citations.
+                    previous = selections[name]
+                    report["repeat_mismatch"] = {
+                        "query_id": q["id"], "store": name, **recovery_pack_delta(previous, selection),
+                        "attempt_digests": [{k: recovery_digest(v) for k, v in attempt_data.items()}
+                                            for attempt_data in (previous, selection)],
+                    }
+                    raise Harness(f"non-repeatable recovery pack for {name} on {q['id']}",
+                                  "recovery_pack_not_repeatable")
                 selections[name] = selection
         source = selections["source"]
         required = set(q["relevant"])
@@ -1559,19 +1580,11 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
         for mode in ("none", "minimal"):
             other = selections[mode]
             concepts = recovery_support_diff(support["source"], support[mode], inventories[mode])
-            a, b = source["ranked"], other["ranked"]
-            first = next((i for i, (x, y) in enumerate(zip(a, b), 1) if x != y),
-                         min(len(a), len(b)) + 1 if len(a) != len(b) else None)
-            comparisons.append({"query_id": q["id"], "mode": mode, "first_rank_delta": first,
-                                "source_count": len(a), "restored_count": len(b),
-                                "version_multiset_changed": (collections.Counter(source["versions"])
-                                                             != collections.Counter(other["versions"])),
-                                "added": sum((collections.Counter(b) - collections.Counter(a)).values()),
-                                "missing": sum((collections.Counter(a) - collections.Counter(b)).values()),
+            comparisons.append({"query_id": q["id"], "mode": mode, **recovery_pack_delta(source, other),
+                                "source_count": len(source["ranked"]), "restored_count": len(other["ranked"]),
                                 **recovery_omissions(responses["source"]["pack"]["items"], source,
                                                      other, inventories[mode]),
                                 "required_concepts": {"required": len(required), **concepts},
-                                "different": [k for k in source if source[k] != other[k]],
                                 "source_digests": {k: recovery_digest(v) for k, v in source.items()},
                                 "restored_digests": {k: recovery_digest(v) for k, v in other.items()}})
         event("recovery_query", id=q["id"], comparisons=len(comparisons))
@@ -2881,6 +2894,17 @@ def self_test(ee=None, keep=False):
                 "non_evidence": {"items": 1, "versioned": 0}},
                 "distinct_versions_lost": 1, "distinct_versions_gained": 1})
         moved = recovery_selection(selection(list(reversed(items))))
+        delta = recovery_pack_delta(source, moved)
+        arm("repeat report distinguishes reordering from membership or version loss",
+            delta["first_rank_delta"] == 1 and delta["missing"] == delta["added"] == 0
+            and not delta["version_multiset_changed"] and "ranked" in delta["different"])
+        truncated = recovery_pack_delta(source, dict(source, ranked=source["ranked"][:-1]))
+        arm("repeat report catches a lost duplicate after a common prefix",
+            truncated["first_rank_delta"] == len(items) and truncated["missing"] == 1)
+        score_only = recovery_pack_delta(selected, dict(selected, scores=[]))
+        arm("repeat report isolates score changes without exposing evidence",
+            score_only["different"] == ["scores"] and score_only["first_rank_delta"] is None
+            and item["content"] not in json.dumps(score_only))
         same = recovery_omissions(items, source, moved, {"ev_a": original, "ev_b": original})
         arm("rank-only differences lose no evidence or versions",
             not any(row["items"] for row in same["missing_by_eligibility"].values())
