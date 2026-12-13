@@ -374,7 +374,7 @@ pub(super) fn admit_hits(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{ScoreSource, SearchDedupMode, SearchSourceMode, SpeedMode};
+    use super::super::{ScoreSource, SearchDedupMode, SearchSourceMode, SpeedMode, simulate_ddl};
     use super::*;
     use crate::db::{CreateProceduralRuleInput, CreateWorkspaceInput};
     use crate::models::MemoryScope;
@@ -1037,8 +1037,11 @@ mod tests {
     fn broken_relation_storage_withholds_rules_but_keeps_unrelated_evidence() -> TestResult {
         let (_temp, options, db) = fixture()?;
         insert(&db, RULE, WORKSPACE, "validated")?;
-        db.execute_raw("ALTER TABLE rule_tags RENAME TO unavailable_rule_tags")
-            .map_err(|e| e.to_string())?;
+        simulate_ddl(
+            &db,
+            "ALTER TABLE rule_tags RENAME TO unavailable_rule_tags",
+            "hide rule tags before admission",
+        )?;
         let mut degraded = Vec::new();
         let hits = admit_hits(
             &options,
@@ -1051,8 +1054,11 @@ mod tests {
         assert_eq!(degraded.len(), 1);
         assert_eq!(degraded[0].code, "rule_live_admission_filtered");
         assert!(!degraded[0].message.contains("unavailable_rule_tags"));
-        db.execute_raw("ALTER TABLE unavailable_rule_tags RENAME TO rule_tags")
-            .map_err(|e| e.to_string())?;
+        simulate_ddl(
+            &db,
+            "ALTER TABLE unavailable_rule_tags RENAME TO rule_tags",
+            "restore rule tags after admission",
+        )?;
         assert_eq!(
             admit_hits(&options, vec![hit(RULE)], &mut Vec::new(), None).len(),
             1
