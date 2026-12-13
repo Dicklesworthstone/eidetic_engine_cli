@@ -1749,7 +1749,7 @@ fn install_reclaims_released_wrappers_without_claiming_user_python() -> TestResu
     let wrappers = fixture["wrappers"].as_array().unwrap();
     assert_eq!(
         wrappers.len(),
-        18,
+        20,
         "exercise every published or prior-main body"
     );
     for target in [HarnessHookTarget::ClaudeCode, HarnessHookTarget::Codex] {
@@ -1814,7 +1814,12 @@ fn install_reclaims_released_wrappers_without_claiming_user_python() -> TestResu
                         "type": "command", "command": legacy, "timeout": 10
                     }));
             }
-            let event = snippet.event.as_str();
+            // Reproduce mixed, unmarked Bash groups on the event where
+            // v0.20.0 and older releases installed them.
+            let event = match snippet.event.as_str() {
+                "PostToolUseFailure" => "PostToolUse",
+                event => event,
+            };
             let original = serde_json::to_vec_pretty(&serde_json::json!({
                 "hooks": {event: [mixed_group]}
             }))
@@ -1841,9 +1846,14 @@ fn install_reclaims_released_wrappers_without_claiming_user_python() -> TestResu
             let installed_doc: Value =
                 serde_json::from_slice(&installed_bytes).map_err(|error| error.to_string())?;
             let groups = installed_doc["hooks"][&snippet.event].as_array().unwrap();
-            assert_eq!(groups.len(), 2, "{target:?} {}", wrapper["sourceRefs"]);
-            assert_eq!(groups[0], expected_user_group, "custom Python must survive");
-            assert_eq!(groups[1]["hooks"][0]["command"], snippet.command);
+            if event == snippet.event.as_str() {
+                assert_eq!(groups.len(), 2, "{target:?} {}", wrapper["sourceRefs"]);
+                assert_eq!(groups[0], expected_user_group, "custom Python must survive");
+            } else {
+                assert_eq!(installed_doc["hooks"][event], json!([expected_user_group]));
+                assert_eq!(groups.len(), 1, "only the EE hook should move");
+            }
+            assert_eq!(groups.last().unwrap()["hooks"][0]["command"], snippet.command);
             let repeated = generate_harness_hook_install(&opts).map_err(|error| error.message())?;
             assert!(repeated.written_paths.is_empty());
             assert_eq!(fs::read(&settings_path).unwrap(), installed_bytes);
