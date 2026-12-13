@@ -28,6 +28,7 @@ enum RevisionState {
     Superseded(DateTime<Utc>),
     Sealed,
     Quarantined,
+    PeerBodyUnavailable,
     Malformed,
 }
 
@@ -36,7 +37,7 @@ impl RevisionState {
         match self {
             Self::Current => true,
             Self::Superseded(at) => reference < at,
-            Self::Sealed | Self::Quarantined | Self::Malformed => false,
+            Self::Sealed | Self::Quarantined | Self::PeerBodyUnavailable | Self::Malformed => false,
         }
     }
 }
@@ -51,6 +52,7 @@ fn states(
 ) -> Result<BTreeMap<String, RevisionState>, DbError> {
     let ids: Vec<_> = ids.iter().copied().collect();
     let mut result = BTreeMap::new();
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
     for page in ids.chunks(PAGE_SIZE) {
         let placeholders = (1..=page.len())
             .map(|index| format!("?{index}"))
@@ -106,9 +108,10 @@ fn states(
             };
         // Read the same bounded identity page as the other authority tables.
         // Point-reading every memory makes pre-ranking admission issue one SQL
-        // statement per hit, even though no body or per-hit work is required.
+        // statement per hit. Only peer projections need a body comparison.
+        let mut peer_ids = Vec::new();
         let revision_sql = format!(
-            "SELECT id, workspace_id, superseded_at FROM memories WHERE id IN ({placeholders}) ORDER BY id ASC"
+            "SELECT id, workspace_id, superseded_at, trust_class, provenance_uri FROM memories WHERE id IN ({placeholders}) ORDER BY id ASC"
         );
         for row in connection.query(&revision_sql, &parameters)? {
             let Some(Value::Text(id)) = row.get(0) else {
@@ -158,7 +161,31 @@ fn states(
             {
                 state = RevisionState::Quarantined;
             }
+            if matches!(state, RevisionState::Current | RevisionState::Superseded(_))
+                && let Some(Value::Text(event)) = row.get(4)
+                && let Some(Value::Text(trust)) = row.get(3)
+                && crate::mesh::team::TeamBodyVisibility::needs_check(trust, event)
+            {
+                peer_ids.push(id.clone());
+            }
             result.insert(id.clone(), state);
+        }
+        if !peer_ids.is_empty() {
+            let refs = peer_ids.iter().map(String::as_str).collect::<Vec<_>>();
+            let peers = connection.get_memories_batch(&refs).ok();
+            for id in peer_ids {
+                let allowed = match &peers {
+                    Some(rows) => rows.get(&id).is_some_and(|m| bodies.allows(connection, m)),
+                    None => connection
+                        .get_memory(&id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| bodies.allows(connection, &m)),
+                };
+                if !allowed {
+                    result.insert(id, RevisionState::PeerBodyUnavailable);
+                }
+            }
         }
     }
     Ok(result)
@@ -261,6 +288,7 @@ fn admitted_ids<'a>(
     let mut superseded = 0usize;
     let mut sealed = 0usize;
     let mut quarantined = 0usize;
+    let mut unavailable_bodies = 0usize;
     let mut malformed = 0usize;
     let admitted = ids
         .filter(|id| match states.get(*id).copied() {
@@ -274,6 +302,10 @@ fn admitted_ids<'a>(
             }
             Some(RevisionState::Quarantined) => {
                 quarantined += 1;
+                false
+            }
+            Some(RevisionState::PeerBodyUnavailable) => {
+                unavailable_bodies += 1;
                 false
             }
             Some(state) if !state.visible_at(reference) => {
@@ -313,6 +345,14 @@ fn admitted_ids<'a>(
             severity: "low".to_owned(),
             message: format!("Withheld {quarantined} memory candidates with pending feedback quarantine review. Historical reference times, indexed trust labels and inclusion flags do not release a review hold."),
             repair: Some("Review pending feedback with ee outcome quarantine list in the addressed workspace.".to_owned()),
+        });
+    }
+    if unavailable_bodies > 0 {
+        degraded.push(SearchDegradation {
+            code: "team_body_unavailable".to_owned(),
+            severity: "low".to_owned(),
+            message: format!("Withheld {unavailable_bodies} peer memory candidates whose current cache records did not authorize their content."),
+            repair: Some("ee team steward once --json".to_owned()),
         });
     }
     admitted

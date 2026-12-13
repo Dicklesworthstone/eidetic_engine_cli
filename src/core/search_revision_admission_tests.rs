@@ -326,7 +326,7 @@ fn bounded_batches_preserve_candidate_order_and_defer_unknown_store_identities()
     );
     let revision_reads: Vec<_> = queries
         .iter()
-        .filter(|sql| sql.starts_with("SELECT id, workspace_id, superseded_at FROM memories WHERE"))
+        .filter(|sql| sql.starts_with("SELECT id, workspace_id, superseded_at, trust_class, provenance_uri FROM memories WHERE"))
         .collect();
     assert_eq!(
         revision_reads.len(),
@@ -334,7 +334,7 @@ fn bounded_batches_preserve_candidate_order_and_defer_unknown_store_identities()
         "513 stored candidates plus one unknown identity require three revision reads"
     );
     assert!(revision_reads.iter().all(|sql| {
-        sql.starts_with("SELECT id, workspace_id, superseded_at FROM memories WHERE id IN (")
+        sql.starts_with("SELECT id, workspace_id, superseded_at, trust_class, provenance_uri FROM memories WHERE id IN (")
             && sql.ends_with("ORDER BY id ASC")
     }));
     assert_eq!(
@@ -364,7 +364,7 @@ fn local_memory_admission_rejects_missing_rows_and_keeps_the_callers_snapshot() 
         queries
             .iter()
             .filter(|sql| {
-                sql.starts_with("SELECT id, workspace_id, superseded_at FROM memories WHERE")
+                sql.starts_with("SELECT id, workspace_id, superseded_at, trust_class, provenance_uri FROM memories WHERE")
             })
             .count(),
         1,

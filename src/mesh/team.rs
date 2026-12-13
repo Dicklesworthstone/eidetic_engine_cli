@@ -5,7 +5,7 @@
 //! live transcript, and inbound origin events verify against `team_member_nodes`.
 //! This module still does not advertise `mesh.team.memory.v1`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -2662,6 +2662,86 @@ fn cache_record_expired(row: &crate::db::StoredMeshBodyCacheMetadata) -> bool {
     })
 }
 
+type TeamBodyRecords = BTreeMap<String, Option<crate::db::StoredMeshBodyCacheMetadata>>;
+
+/// One source snapshot, shared by all pages of a read. Local-only requests
+/// never open the mesh tables. A peer body is a revocable copy even after
+/// hydration has made it a normal memory document in an older index.
+#[derive(Default)]
+pub(crate) struct TeamBodyVisibility {
+    by_workspace: BTreeMap<String, Option<TeamBodyRecords>>,
+}
+
+impl TeamBodyVisibility {
+    pub(crate) fn needs_check(trust: &str, event: &str) -> bool {
+        trust == "peer_human_attested"
+            || event.starts_with(crate::mesh::origin_stream::ORIGIN_EVENT_ID_PREFIX)
+    }
+
+    pub(crate) fn allows(&mut self, db: &DbConnection, memory: &crate::db::StoredMemory) -> bool {
+        let Some(event) = memory.provenance_uri.as_deref() else {
+            return true;
+        };
+        if !Self::needs_check(&memory.trust_class, event) {
+            return true;
+        }
+        let rows = self
+            .by_workspace
+            .entry(memory.workspace_id.clone())
+            .or_insert_with(|| {
+                let mut by_event = BTreeMap::new();
+                for row in db
+                    .list_mesh_body_cache_metadata(&memory.workspace_id)
+                    .ok()?
+                {
+                    let Some(id) = body_ref_field(&row, "originEventId") else {
+                        continue;
+                    };
+                    if body_ref_field(&row, "revisionId").is_none() {
+                        // An ambiguous event cannot authorize either copy.
+                        by_event
+                            .entry(id)
+                            .and_modify(|slot| *slot = None)
+                            .or_insert(Some(row));
+                    }
+                }
+                Some(by_event)
+            });
+        let Some(rows) = rows else {
+            return false;
+        };
+        let Some(row) = rows.get(event) else {
+            // History-only shares have no fetchable cache record. Never
+            // interpret a lost cache reference as permission to serve text.
+            return !event.starts_with(crate::mesh::origin_stream::ORIGIN_EVENT_ID_PREFIX)
+                || is_team_history_metadata(memory);
+        };
+        let Some(row) = row else {
+            return false;
+        };
+        if body_ref_field(row, "localMemoryId").is_some_and(|id| id != memory.id) {
+            return false;
+        }
+        if row.cache_status == "metadata_only" && row.local_body_hash.is_none() {
+            return memory.content == team_history_stub(&memory.kind, &row.content_hash);
+        }
+        row.cache_status == "available"
+            && !cache_record_expired(row)
+            && body_matches_cache_record(row, memory.content.as_bytes())
+    }
+}
+
+fn is_team_history_metadata(memory: &crate::db::StoredMemory) -> bool {
+    memory
+        .content
+        .strip_prefix(&team_history_stub(&memory.kind, "blake3:"))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn team_history_stub(kind: &str, commitment: &str) -> String {
+    format!("[ee.team.history] {kind} {commitment}")
+}
+
 /// Read one published body from the hardened local cache. Unshared or
 /// missing rows stay metadata-only and never return bytes.
 pub fn fetch_local_team_body(
@@ -2837,16 +2917,7 @@ fn nonce_hex_for_body_row(
     connection: &DbConnection,
     row: &crate::db::StoredMeshBodyCacheMetadata,
 ) -> Option<String> {
-    let event_id = row
-        .body_ref_json
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-        .and_then(|value| {
-            value
-                .get("originEventId")
-                .and_then(serde_json::Value::as_str)
-                .map(ToOwned::to_owned)
-        })?;
+    let event_id = body_ref_field(row, "originEventId")?;
     connection.mesh_origin_event_nonce(&event_id).ok().flatten()
 }
 
@@ -2924,6 +2995,9 @@ fn local_inbound_memory_id_for_body_row(
     workspace_id: &str,
     row: &crate::db::StoredMeshBodyCacheMetadata,
 ) -> Option<String> {
+    if body_ref_field(row, "revisionId").is_some() {
+        return None;
+    }
     if let Some(local_id) =
         body_ref_field(row, "localMemoryId").filter(|id| id.starts_with("mem_") && id.len() == 30)
     {
@@ -2953,7 +3027,7 @@ fn hydrate_inbound_team_memory_body(
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Ok(());
     };
-    if row.workspace_id != workspace_id {
+    if row.workspace_id != workspace_id || !body_matches_cache_record(row, bytes) {
         return Ok(());
     }
     let Some(origin_event_id) = body_ref_field(row, "originEventId") else {
@@ -3007,10 +3081,20 @@ fn hydrate_inbound_team_memory_body_in_current_transaction(
         || existing.trust_class != "peer_human_attested"
         || existing.provenance_uri.as_deref() != Some(origin_event_id)
         || !existing.content.starts_with("[ee.team.history]")
+        || existing.content == text
         || connection.get_memory_superseded_at(&existing.id)?.is_some()
     {
         return Ok(());
     }
+    replace_team_projection_in_current_transaction(connection, &existing, text)
+}
+
+fn replace_team_projection_in_current_transaction(
+    connection: &DbConnection,
+    existing: &crate::db::StoredMemory,
+    text: &str,
+) -> Result<(), OriginStreamError> {
+    let workspace_id = existing.workspace_id.as_str();
     let changed = connection.apply_memory_curation_update(
         &existing.id,
         &crate::db::ApplyMemoryCurationInput {
@@ -3022,7 +3106,7 @@ fn hydrate_inbound_team_memory_body_in_current_transaction(
     )?;
     if changed {
         // The source generation and its publication obligation must commit
-        // together. Failed enqueue leaves the stub available for cache retry.
+        // together. Failed enqueue leaves the old projection for retry.
         enqueue_inbound_memory_index_job(
             connection,
             workspace_id,
@@ -3031,6 +3115,49 @@ fn hydrate_inbound_team_memory_body_in_current_transaction(
         )?;
     }
     Ok(())
+}
+
+/// Cache invalidation commits before this repair. A failed index enqueue
+/// must never roll an unavailable cache record back to "available".
+fn retire_inbound_team_body(
+    connection: &DbConnection,
+    row: &crate::db::StoredMeshBodyCacheMetadata,
+) -> Result<(), OriginStreamError> {
+    if row.local_body_hash.is_none() || matches!(row.cache_status.as_str(), "available" | "staging")
+    {
+        return Ok(());
+    }
+    let Some(event) = body_ref_field(row, "originEventId") else {
+        return Ok(());
+    };
+    let Some(id) = local_inbound_memory_id_for_body_row(connection, &row.workspace_id, row) else {
+        return Ok(());
+    };
+    let Some(memory) = connection.get_memory(&id)? else {
+        return Ok(());
+    };
+    let stub = team_history_stub(&memory.kind, &row.content_hash);
+    if memory.workspace_id != row.workspace_id
+        || memory.trust_class != "peer_human_attested"
+        || memory.provenance_uri.as_deref() != Some(&event)
+        || memory.tombstoned_at.is_some()
+        || memory.content == stub
+        || !body_matches_cache_record(row, memory.content.as_bytes())
+    {
+        return Ok(());
+    }
+    connection.with_transaction_error(|| {
+        if connection
+            .get_mesh_body_cache_metadata(&row.workspace_id, &row.body_cache_key)?
+            .as_ref()
+            == Some(row)
+            && connection.get_memory(&id)?.as_ref() == Some(&memory)
+            && connection.get_memory_superseded_at(&id)?.is_none()
+        {
+            replace_team_projection_in_current_transaction(connection, &memory, &stub)?;
+        }
+        Ok(())
+    })
 }
 
 /// Drain coalesced inbound Incremental jobs so `--memory-scope team`
@@ -3118,12 +3245,18 @@ pub fn apply_fetched_team_body(
     else {
         return Ok(withheld("metadata_only"));
     };
+    // Owner publications carry a source revision. A missing local object
+    // must not become an inbound fetch or a way to re-publish that revision.
+    if body_ref_field(&row, "revisionId").is_some() {
+        return Ok(withheld("metadata_only"));
+    }
     if row.cache_status == "available" {
         // Retry/upgrade: the cache may already be published while the
         // inbound stub is still "[ee.team.history] …". Hydrate from the
         // local bytes so search/pack can recall teammate text without a
         // second BodyFetch.
         hydrate_available_inbound_team_body(connection, workspace_id, workspace_path, &row)?;
+        drain_team_inbound_search_index(connection, workspace_id, workspace_path)?;
         return fetch_local_team_body(
             connection,
             workspace_id,
@@ -3175,7 +3308,7 @@ pub fn apply_fetched_team_body(
         return Ok(withheld("metadata_only"));
     };
     hydrate_inbound_team_memory_body(connection, workspace_id, &available, &bytes)?;
-    let _ = drain_team_inbound_search_index(connection, workspace_id, workspace_path);
+    drain_team_inbound_search_index(connection, workspace_id, workspace_path)?;
     fetch_local_team_body(
         connection,
         workspace_id,
@@ -3200,9 +3333,7 @@ fn hydrate_available_inbound_team_body(
     let Some(bytes) = local.body_hex.as_deref().and_then(hex_decode) else {
         return Ok(());
     };
-    hydrate_inbound_team_memory_body(connection, workspace_id, row, &bytes)?;
-    let _ = drain_team_inbound_search_index(connection, workspace_id, workspace_path);
-    Ok(())
+    hydrate_inbound_team_memory_body(connection, workspace_id, row, &bytes)
 }
 
 /// Walk available inbound cache rows and hydrate leftover history stubs.
@@ -3218,7 +3349,7 @@ fn rematerialize_available_inbound_team_bodies(
         .map_err(|error| OriginStreamError::Db(error.to_string()))?;
     let mut attempted = 0_usize;
     for row in rows {
-        if row.cache_status != "available" {
+        if row.cache_status != "available" || body_ref_field(&row, "revisionId").is_some() {
             continue;
         }
         hydrate_available_inbound_team_body(connection, workspace_id, workspace_path, &row)?;
@@ -3227,8 +3358,13 @@ fn rematerialize_available_inbound_team_bodies(
     Ok(attempted)
 }
 
-/// Body-cache keys waiting on an authorized fetch. Filesystem presence is
-/// not authority; only `metadata_only` rows are returned.
+fn pending_inbound_body(row: &crate::db::StoredMeshBodyCacheMetadata) -> bool {
+    row.cache_status == "metadata_only"
+        && !cache_record_expired(row)
+        && body_ref_field(row, "revisionId").is_none()
+}
+
+/// Body-cache keys still eligible for an inbound fetch.
 pub fn pending_team_body_fetch_keys(
     connection: &DbConnection,
     workspace_id: &str,
@@ -3237,7 +3373,7 @@ pub fn pending_team_body_fetch_keys(
         .list_mesh_body_cache_metadata(workspace_id)
         .map_err(|error| OriginStreamError::Db(error.to_string()))?
         .into_iter()
-        .filter(|row| row.cache_status == "metadata_only")
+        .filter(pending_inbound_body)
         .map(|row| row.body_cache_key)
         .collect())
 }
@@ -3483,6 +3619,9 @@ pub fn retry_pending_team_body_fetches(
             let Some(fetched) = fetch(peer_id, &key) else {
                 continue;
             };
+            if fetched.body_cache_key != key {
+                continue;
+            }
             let published =
                 apply_fetched_team_body(connection, workspace_id, workspace_path, &fetched)?;
             if published.cache_status == "available" {
@@ -3946,7 +4085,10 @@ fn invalidate_team_body_shares(
         let revision_id = body_ref_field(&existing, "revisionId").unwrap_or_else(|| {
             history_revision_id(&existing.logical_memory_id, &existing.cached_at)
         });
-        let status = if matches!(existing.cache_status.as_str(), "available" | "staging") {
+        let status = if matches!(
+            existing.cache_status.as_str(),
+            "available" | "staging" | "metadata_only"
+        ) {
             let mut meta = UpsertMeshBodyCacheMetadataInput::from(&existing);
             meta.cache_status = "invalidated_pending_purge".to_owned();
             if let Some(raw) = &existing.body_ref_json
@@ -4041,16 +4183,21 @@ pub fn reconcile_team_body_cache(
             }
             _ => None,
         };
-        let Some(next) = next else {
+        let Some(next) = next.filter(|next| *next != row.cache_status) else {
+            retire_inbound_team_body(connection, &row)?;
             continue;
         };
-        if next == row.cache_status {
-            continue;
+        if next == "evicted" {
+            // Keep the pending obligation if its source repair cannot commit.
+            retire_inbound_team_body(connection, &row)?;
         }
         let mut meta = UpsertMeshBodyCacheMetadataInput::from(&row);
         meta.cache_status = next.to_owned();
         meta.cached_at = Some(produced_at.to_owned());
-        if update_body_if_current(connection, &row, &meta)?.is_some() {
+        if let Some(updated) = update_body_if_current(connection, &row, &meta)? {
+            if next != "evicted" {
+                retire_inbound_team_body(connection, &updated)?;
+            }
             changed = changed.saturating_add(1);
         }
     }
@@ -4222,8 +4369,8 @@ pub fn execute_team_steward_once(
         let (deferred, promoted) = retry_deferred_pairings(connection, &workspace_id, path)?;
         report.deferred_pairings = deferred;
         report.applied_pair_promotions = promoted;
-        let _ = rematerialize_available_inbound_team_bodies(connection, &workspace_id, path);
-        let _ = drain_team_inbound_search_index(connection, &workspace_id, path);
+        rematerialize_available_inbound_team_bodies(connection, &workspace_id, path)?;
+        drain_team_inbound_search_index(connection, &workspace_id, path)?;
     }
     report.stalled_cursors = stalled_peer_cursor_count(connection, &workspace_id)?;
     report.mesh_primitives = vec![
@@ -4910,10 +5057,7 @@ pub fn inspect_team_health(
             repair: (staging > 0 || pending_purge > 0)
                 .then(|| "ee team steward once --workspace .".to_owned()),
         });
-        let pending_fetches = rows
-            .iter()
-            .filter(|row| row.cache_status == "metadata_only")
-            .count();
+        let pending_fetches = rows.iter().filter(|row| pending_inbound_body(row)).count();
         checks.push(TeamDoctorCheck {
             name: "inbound_body_fetches".to_owned(),
             status: if pending_fetches == 0 {
@@ -6597,7 +6741,7 @@ pub fn project_inbound_team_memory(
                 workspace_id: workspace_id.to_owned(),
                 level: level.to_owned(),
                 kind: kind.to_owned(),
-                content: format!("[ee.team.history] {} {}", kind, payload.body_commitment),
+                content: team_history_stub(kind, &payload.body_commitment),
                 workflow_id: None,
                 confidence: 0.5,
                 utility: 0.5,
@@ -11839,6 +11983,40 @@ mod tests {
             hydrated,
             "an already hydrated body must not be rewritten or queued again"
         );
+
+        assert!(connection.cancel_search_index_job(&jobs[0].id).unwrap());
+        connection
+            .execute_raw("UPDATE hydration_index_failpoint SET enabled = 1")
+            .unwrap();
+        let mut invalidated = UpsertMeshBodyCacheMetadataInput::from(&row);
+        invalidated.cache_status = "invalidated_pending_purge".to_owned();
+        connection
+            .upsert_mesh_body_cache_metadata(&invalidated)
+            .unwrap();
+        let repair =
+            || reconcile_team_body_cache(&connection, workspace_id, None, "2026-08-16T00:00:00Z");
+        assert!(matches!(repair(), Err(OriginStreamError::Db(_))));
+        let retained = connection.get_memory(&memory_id).unwrap().unwrap();
+        assert_eq!(retained.content, "hydrated team evidence");
+        assert!(!TeamBodyVisibility::default().allows(&connection, &retained));
+        assert_eq!(
+            connection
+                .get_mesh_body_cache_metadata(workspace_id, &row.body_cache_key)
+                .unwrap()
+                .unwrap()
+                .cache_status,
+            "invalidated_pending_purge"
+        );
+        connection
+            .execute_raw("UPDATE hydration_index_failpoint SET enabled = 0")
+            .unwrap();
+        repair().unwrap();
+        let repaired = connection.get_memory(&memory_id).unwrap().unwrap();
+        assert_eq!(repaired.content, "[ee.team.history] note blake3:deadbeef");
+        assert_eq!(repaired.provenance_uri, retained.provenance_uri);
+        let once = connection.logical_table_digests().unwrap();
+        repair().unwrap();
+        assert_eq!(connection.logical_table_digests().unwrap(), once);
     }
 
     #[test]
@@ -12066,7 +12244,9 @@ mod tests {
             preview_hash: None,
             size_bytes: None,
             cache_status: "available".to_owned(),
-            local_body_hash: None,
+            local_body_hash: Some(crate::mesh::cache::blake3_content_hash(
+                b"Acme Corp analysis from Priya",
+            )),
             cached_at: "2026-08-15T00:00:00Z".to_owned(),
             expires_at: None,
         };
@@ -12447,7 +12627,9 @@ mod tests {
             preview_hash: None,
             size_bytes: None,
             cache_status: "available".to_owned(),
-            local_body_hash: None,
+            local_body_hash: Some(crate::mesh::cache::blake3_content_hash(
+                b"Acme Corp analysis from Priya",
+            )),
             cached_at: "2026-08-15T00:00:00Z".to_owned(),
             expires_at: None,
         };
@@ -12512,7 +12694,7 @@ mod tests {
                 "alternate-store hydration must not publish files in the default index"
             );
         }
-        let search = crate::core::search::run_search(&crate::core::search::SearchOptions {
+        let mut search_options = crate::core::search::SearchOptions {
             workspace_path: workspace.path().to_path_buf(),
             database_path: Some(database),
             index_dir: None,
@@ -12532,8 +12714,8 @@ mod tests {
             memory_scope: crate::models::MemoryScope::Team,
             no_global: false,
             strict_scope: false,
-        })
-        .expect("search");
+        };
+        let search = crate::core::search::run_search(&search_options).expect("search");
         let hit = search
             .results
             .iter()
@@ -12553,7 +12735,7 @@ mod tests {
         assert_eq!(provenance["originTimeAssurance"], "member_attested");
         assert_eq!(provenance["producedAt"], "2026-08-13T11:00:00Z");
 
-        let packed =
+        let run_pack = || {
             crate::core::context::run_context_pack(&crate::core::context::ContextPackOptions {
                 task_paths: Vec::new(),
                 workspace_path: workspace.path().to_path_buf(),
@@ -12592,7 +12774,9 @@ mod tests {
                 baseline_write: None,
                 no_lod: true,
             })
-            .expect("pack");
+            .expect("pack")
+        };
+        let packed = run_pack();
         assert!(
             packed
                 .data
@@ -12615,6 +12799,63 @@ mod tests {
             pack_json.contains("\"teamProvenance\"") && pack_json.contains("Analysts"),
             "ee pack --json must emit teamProvenance for the teammate item: {pack_json}"
         );
+
+        // Keep the exact same index and source text. Only the cache authority
+        // changes, so a stale reader cannot pass because of an empty index.
+        let mut retired = UpsertMeshBodyCacheMetadataInput::from(&row);
+        if store_dir == ".ee" {
+            retired.expires_at = Some("2000-01-02T00:00:00Z".to_owned());
+        } else {
+            retired.cache_status = "invalidated_pending_purge".to_owned();
+        }
+        search_options.include_expired = true;
+        search_options.include_stale = true;
+        search_options.as_of = Some("2000-01-01T00:00:00Z".parse().unwrap());
+        assert!(
+            crate::core::search::run_search(&search_options)
+                .expect("historical search while cache is live")
+                .results
+                .iter()
+                .any(|hit| hit.doc_id == stub_id)
+        );
+        connection
+            .upsert_mesh_body_cache_metadata(&retired)
+            .unwrap();
+        let check_hidden = || {
+            let hits = crate::core::search::run_search(&search_options).expect("search again");
+            assert!(hits.results.iter().all(|hit| hit.doc_id != stub_id));
+            let packed = run_pack();
+            assert!(
+                packed
+                    .data
+                    .pack
+                    .items
+                    .iter()
+                    .all(|item| item.memory_id.to_string() != stub_id)
+            );
+            assert!(
+                !crate::output::render_context_response_json(&packed)
+                    .contains("analysis from Priya")
+            );
+        };
+        check_hidden();
+        assert_eq!(
+            connection.get_memory(&stub_id).unwrap().unwrap().content,
+            "Acme Corp analysis from Priya"
+        );
+        reconcile_team_body_cache(&connection, &row.workspace_id, None, "2026-08-19T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            connection.get_memory(&stub_id).unwrap().unwrap().content,
+            "[ee.team.history] note blake3:deadbeef"
+        );
+        check_hidden();
+        assert!(
+            drain_team_inbound_search_index(&connection, &row.workspace_id, workspace.path())
+                .unwrap()
+                > 0
+        );
+        check_hidden();
     }
 
     #[test]
@@ -14592,6 +14833,35 @@ mod tests {
         assert_eq!(denied.cache_status, "expired");
         assert!(denied.body_hex.is_none() && denied.nonce_hex.is_none());
         verify(&expired, "expired");
+
+        // Local publication metadata survives a lost object. Neither a
+        // retry nor an old valid response may turn it into an inbound body.
+        let mut missing = UpsertMeshBodyCacheMetadataInput::from(&after);
+        missing.cache_status = "metadata_only".to_owned();
+        connection
+            .upsert_mesh_body_cache_metadata(&missing)
+            .unwrap();
+        assert!(
+            pending_team_body_fetch_keys(&connection, &after.workspace_id)
+                .unwrap()
+                .is_empty()
+        );
+        let rejected = apply_fetched_team_body(
+            &connection,
+            &after.workspace_id,
+            workspace.path(),
+            &crate::mesh::bootstrap_envelope::BodyFetchResponse {
+                body_hex: Some(body),
+                ..fetched
+            },
+        )
+        .unwrap();
+        assert_eq!(rejected.cache_status, "metadata_only");
+        assert!(rejected.body_hex.is_none() && rejected.nonce_hex.is_none());
+        let withdrawn =
+            unshare_team_bodies(&connection, &after.workspace_id, "2026-08-15T00:00:00Z").unwrap();
+        assert_eq!(withdrawn.published_count, 1);
+        assert_eq!(withdrawn.items[0].cache_status, "invalidated_pending_purge");
     }
 
     #[cfg(unix)]

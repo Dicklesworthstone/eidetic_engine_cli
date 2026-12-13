@@ -12769,6 +12769,7 @@ fn candidates_from_search_for_task_paths(
     // seal authority, including their revision roots. Batch it once; malformed
     // rows fall back to isolated reads so one invalid lineage or sidecar cannot
     // suppress unrelated eligible memories.
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
     let mut candidate_seals = connection
         .get_effective_memory_seals_batch(&memory_ids_refs)
         .map(|seals| {
@@ -12780,6 +12781,11 @@ fn candidates_from_search_for_task_paths(
                         .is_some_and(crate::models::MemorySeal::is_sealed)
                     {
                         ContextMemorySealAdmission::Sealed
+                    } else if memories
+                        .get(id)
+                        .is_some_and(|m| !bodies.allows(connection, m))
+                    {
+                        ContextMemorySealAdmission::LookupUnavailable
                     } else {
                         ContextMemorySealAdmission::Admit
                     };
@@ -16517,7 +16523,10 @@ fn context_memory_seal_admission(
 ) -> ContextMemorySealAdmission {
     match connection.get_effective_memory_seal(&memory.id) {
         Ok(Some(seal)) if seal.is_sealed() => ContextMemorySealAdmission::Sealed,
-        Ok(_) => ContextMemorySealAdmission::Admit,
+        Ok(_) if crate::mesh::team::TeamBodyVisibility::default().allows(connection, memory) => {
+            ContextMemorySealAdmission::Admit
+        }
+        Ok(_) => ContextMemorySealAdmission::LookupUnavailable,
         Err(error) => {
             push_degradation(
                 degraded,

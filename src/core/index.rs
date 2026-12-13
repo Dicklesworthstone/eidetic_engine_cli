@@ -5181,6 +5181,7 @@ fn memory_documents_with_anchors_with_cx(
 ) -> Result<Vec<CanonicalSearchDocument>, IndexRebuildError> {
     let mut documents = Vec::with_capacity(memories.len());
     let mut metadata_queries = 0;
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
     for chunk in memories.chunks(crate::db::MEMORY_INDEX_METADATA_BATCH_SIZE) {
         if let Some(cx) = request {
             index_checkpoint(cx)?;
@@ -5195,6 +5196,7 @@ fn memory_documents_with_anchors_with_cx(
             if !seals
                 .get(&memory.id)
                 .is_some_and(crate::models::MemorySeal::is_sealed)
+                && bodies.allows(db, memory)
             {
                 admitted.push(memory);
             }
@@ -11095,10 +11097,12 @@ fn current_index_corpus_counts_with_snapshot(
     let memory_ids: Vec<&str> = memories.iter().map(|memory| memory.id.as_str()).collect();
     let seals = db.get_effective_memory_seals_batch(&memory_ids)?;
     let mut indexable_memory_count = 0_usize;
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
     for memory in &memories {
         if !seals
             .get(&memory.id)
             .is_some_and(crate::models::MemorySeal::is_sealed)
+            && bodies.allows(db, memory)
         {
             indexable_memory_count = indexable_memory_count.saturating_add(1);
         }

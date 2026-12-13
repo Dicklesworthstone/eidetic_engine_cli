@@ -18774,6 +18774,7 @@ fn apply_tombstone_visibility_with_connection(
     let mut seal_lookup_failed = 0usize;
     let mut memory_lookup_failed = 0usize;
     let reference_time = options.as_of.unwrap_or_else(Utc::now);
+    let mut bodies = crate::mesh::team::TeamBodyVisibility::default();
 
     {
         let mut handle_loaded_memory =
@@ -18796,6 +18797,11 @@ fn apply_tombstone_visibility_with_connection(
                         seal_lookup_failed = seal_lookup_failed.saturating_add(1);
                         return None;
                     }
+                }
+                // Query suggestions and exclusion probes can arrive here
+                // independently of pre-ranking revision admission.
+                if !bodies.allows(connection, memory) {
+                    return None;
                 }
                 if memory.tombstoned_at.is_some() {
                     if options.include_tombstoned {

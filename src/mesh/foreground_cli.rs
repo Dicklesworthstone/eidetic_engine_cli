@@ -1634,8 +1634,12 @@ pub async fn contact_authenticated_body_fetch(
         .await
         .map_err(|error| error.to_string())?;
     session.close();
-    serde_json::from_value(reply.payload)
-        .map_err(|error| format!("authenticated peer did not return body fetch: {error}"))
+    let response: BodyFetchResponse = serde_json::from_value(reply.payload)
+        .map_err(|error| format!("authenticated peer did not return body fetch: {error}"))?;
+    if response.body_cache_key != body_cache_key {
+        return Err("authenticated peer returned a different body cache key".to_owned());
+    }
+    Ok(response)
 }
 
 /// Apply a token-free identity-attest frame over an authenticated session.
