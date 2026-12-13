@@ -18643,7 +18643,7 @@ fn collect_direct_evidence_pack_candidates_with_probe(
     if let Some(probe) = why_not {
         probe.observe_incident_preference(&candidates, &verified_card_sources);
     }
-    collapse_duplicate_evidence(&mut candidates, degraded);
+    collapse_duplicate_evidence(&mut candidates, degraded, why_not);
     if let Some(probe) = why_not {
         probe.observe_evidence(&candidates, OmissionCause::Duplicate);
     }
@@ -18750,7 +18750,7 @@ fn apply_direct_evidence_query_relative_floor(
     }
 }
 
-/// Identify repeated complete reader texts without discarding their meaning.
+/// Map each repeated reader text to its first ranked occurrence.
 ///
 /// Equality includes source kind and role, role labels, numbers, case,
 /// punctuation, whitespace and order. Token overlap cannot prove equivalence: one changed operand, version
@@ -18758,12 +18758,15 @@ fn apply_direct_evidence_query_relative_floor(
 /// already-bounded candidate text so deduplication does not clone transcripts.
 fn duplicate_evidence_positions<'a>(
     contents: impl IntoIterator<Item = (&'a str, Option<&'a str>, &'a str)>,
-) -> std::collections::BTreeSet<usize> {
-    let mut seen = std::collections::BTreeSet::new();
+) -> BTreeMap<usize, usize> {
+    let mut seen = BTreeMap::new();
     contents
         .into_iter()
         .enumerate()
-        .filter_map(|(index, content)| (!seen.insert(content)).then_some(index))
+        .filter_map(|(index, content)| {
+            let first = *seen.entry(content).or_insert(index);
+            (index != first).then_some((index, first))
+        })
         .collect()
 }
 
@@ -18773,6 +18776,7 @@ fn duplicate_evidence_positions<'a>(
 fn collapse_duplicate_evidence(
     candidates: &mut Vec<DirectEvidencePackCandidate>,
     degraded: &mut Vec<ContextResponseDegradation>,
+    why_not: Option<&why_not::WhyNotSelectionProbe>,
 ) {
     let duplicates = duplicate_evidence_positions(candidates.iter().map(|candidate| {
         (
@@ -18781,9 +18785,20 @@ fn collapse_duplicate_evidence(
             candidate.item.content.as_str(),
         )
     }));
+    // Observe the actual representative before positions change. It can
+    // still lose a later budget decision, which the final report checks.
+    if let Some(probe) = why_not {
+        let key = |i: usize| ContextPackEntityKey::Evidence(candidates[i].item.evidence_id.clone());
+        for (&duplicate, &first) in &duplicates {
+            if probe.matches(&key(duplicate)) {
+                probe.represented_by_key(&key(first), OmissionCause::Duplicate);
+                break;
+            }
+        }
+    }
     let mut position = 0;
     candidates.retain(|_| {
-        let keep = !duplicates.contains(&position);
+        let keep = !duplicates.contains_key(&position);
         position += 1;
         keep
     });
@@ -18873,7 +18888,7 @@ mod exact_evidence_duplicate_tests {
                     text
                 ))
             ),
-            std::collections::BTreeSet::from([2, 3, 4]),
+            std::collections::BTreeMap::from([(2, 0), (3, 1), (4, 0)]),
         );
         assert!(duplicate_evidence_positions(std::iter::empty()).is_empty());
         assert!(duplicate_evidence_positions([("message", Some("assistant"), content)]).is_empty());

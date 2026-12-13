@@ -579,6 +579,45 @@ fn why_not_native_targets_match_the_live_pack_and_never_persist() -> TestResult 
 
 #[cfg(feature = "lexical-bm25")]
 #[test]
+fn why_not_exact_duplicate_tracks_the_representative_through_selection() -> TestResult {
+    let fixture = Fixture::new()?;
+    let text = "The quasar release checksum verification passed for version 1.2.0.";
+    let pair = [
+        fixture.evidence(0x491, text)?,
+        fixture.evidence(0x492, text)?,
+    ];
+    fixture.index()?;
+    let packed = run_context_pack(&fixture.options)?;
+    let [winner] = packed.data.pack.evidence_items.as_slice() else {
+        return Err("expected one representative for two identical spans".into());
+    };
+    let first = EvidenceId::from_str(&winner.evidence_id)?;
+    assert!(pair.contains(&first));
+    let duplicate = pair.into_iter().find(|id| *id != first).ok_or("same id")?;
+    let counts = fixture.counts()?;
+    for (tokens, selected) in [(1000, true), (1, false)] {
+        let mut options = fixture.options.clone();
+        options.max_tokens = Some(tokens);
+        let report =
+            explain_why_not_entity_default(&options, PackEntityRef::EvidenceSpan(duplicate))?;
+        assert!(!report.selected);
+        assert_eq!(report.primary_reason, "represented_by_other_item");
+        assert_eq!(report.reason_source, "authoritative");
+        assert_eq!(
+            report.represented_by,
+            Some(PackEntityRef::EvidenceSpan(first).into())
+        );
+        assert_eq!(report.representative_selected, Some(selected));
+        let winner = explain_why_not_entity_default(&options, PackEntityRef::EvidenceSpan(first))?;
+        assert_eq!(winner.selected, selected);
+        assert!(winner.represented_by.is_none());
+    }
+    assert_eq!(fixture.counts()?, counts);
+    Ok(())
+}
+
+#[cfg(feature = "lexical-bm25")]
+#[test]
 fn why_not_evidence_reports_real_budget_and_live_quarantine() -> TestResult {
     let fixture = Fixture::new()?;
     let safe = fixture.evidence(

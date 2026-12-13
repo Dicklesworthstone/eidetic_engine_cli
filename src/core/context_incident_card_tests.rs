@@ -1436,7 +1436,7 @@ fn identical_projected_evidence_is_packed_once_without_merging_distinct_facts() 
         .map(|id| fixture.db.get_evidence_span(id).unwrap().unwrap())
         .collect::<Vec<_>>();
     let mut degraded = Vec::new();
-    collapse_duplicate_evidence(&mut candidates, &mut degraded);
+    collapse_duplicate_evidence(&mut candidates, &mut degraded, None);
     let kept = candidates
         .iter()
         .map(|candidate| candidate.item.evidence_id.as_str())
@@ -1457,7 +1457,7 @@ fn identical_projected_evidence_is_packed_once_without_merging_distinct_facts() 
             .starts_with("1 imported evidence candidate(s)")
     );
     let mut repeated_degraded = Vec::new();
-    collapse_duplicate_evidence(&mut candidates, &mut repeated_degraded);
+    collapse_duplicate_evidence(&mut candidates, &mut repeated_degraded, None);
     assert!(repeated_degraded.is_empty());
     for span in before {
         assert_eq!(fixture.db.get_evidence_span(&span.id).unwrap(), Some(span));
@@ -1511,7 +1511,7 @@ fn stored_evidence_keeps_numbers_negation_command_order_and_late_qualifications(
         .map(|candidate| candidate.item.clone())
         .collect::<Vec<_>>();
     let mut degraded = Vec::new();
-    collapse_duplicate_evidence(&mut candidates, &mut degraded);
+    collapse_duplicate_evidence(&mut candidates, &mut degraded, None);
     assert!(degraded.is_empty());
     assert_eq!(
         candidates
@@ -1567,7 +1567,7 @@ fn plain_reader_bodies_retain_their_original_source_roles_and_kinds() {
         .map(|id| fixture.candidate(id, 0.8))
         .collect::<Vec<_>>();
     let mut degraded = Vec::new();
-    collapse_duplicate_evidence(&mut candidates, &mut degraded);
+    collapse_duplicate_evidence(&mut candidates, &mut degraded, None);
     assert_eq!(
         candidates
             .iter()
