@@ -6467,7 +6467,7 @@ max_bytes = 1048576
             Ed25519OriginSigner::from_seed(signing.generation.get(), signing.seed.as_bytes());
         let logical = "mem_teambodies0000000000000001";
         let nonce = [7_u8; 32];
-        let send = |operation| {
+        let send = |logical: &str, operation| {
             let creation = operation == MemoryEventOperation::Create;
             let appended = append_origin_event(
                 &producer,
@@ -6508,8 +6508,8 @@ max_bytes = 1048576
                 ..event.clone()
             }
         };
-        let create = send(MemoryEventOperation::Create);
-        let withdraw = send(MemoryEventOperation::ShareWithdraw);
+        let create = send(logical, MemoryEventOperation::Create);
+        let withdraw = send(logical, MemoryEventOperation::ShareWithdraw);
         let receive = |frame| {
             let mut single = page.clone();
             single.events = vec![frame];
@@ -6720,6 +6720,75 @@ max_bytes = 1048576
         );
         let late = team::apply_fetched_team_body(&receiver, ws, root, &bytes).unwrap();
         assert!(late.body_hex.is_none() && late.nonce_hex.is_none());
+        assert_eq!(reconcile().applied_removals, 0);
+
+        // An earlier bad receipt must neither make its missing body
+        // fetchable nor prevent a later valid withdrawal from taking effect.
+        let other = "mem_teambodies0000000000000002";
+        let other_key = team::team_body_cache_key(other);
+        let other_body = || {
+            receiver
+                .get_mesh_body_cache_metadata(ws, &other_key)
+                .unwrap()
+                .unwrap()
+        };
+        assert_eq!(
+            receive(send(other, MemoryEventOperation::Create)).events_accepted,
+            1
+        );
+        let other_bytes = BodyFetchResponse {
+            body_cache_key: other_key.clone(),
+            ..bytes
+        };
+        team::apply_fetched_team_body(&receiver, ws, root, &other_bytes).unwrap();
+        let live = other_body();
+        assert_eq!(live.cache_status, "available");
+        assert_eq!(
+            receive(send(other, MemoryEventOperation::ShareWithdraw)).events_accepted,
+            1
+        );
+        assert_eq!(other_body().cache_status, "invalidated_pending_purge");
+        assert_eq!(
+            receiver
+                .execute(
+                    "UPDATE mesh_body_cache_metadata SET body_cache_key = 'body_held_again',
+                     body_ref_json = NULL WHERE body_cache_key = ?1",
+                    &[sqlmodel_core::Value::Text(key.clone())],
+                )
+                .unwrap(),
+            1
+        );
+        let mut wrong_position: serde_json::Value =
+            serde_json::from_str(&withdraw.payload_json).unwrap();
+        wrong_position["seq"] = serde_json::json!(withdraw.seq + 1);
+        for invalid in [broken, wrong_position] {
+            set_receipt("allow", &invalid.to_string());
+            receiver
+                .upsert_mesh_body_cache_metadata(
+                    &crate::db::UpsertMeshBodyCacheMetadataInput::from(&live),
+                )
+                .unwrap();
+            assert_eq!(other_body(), live);
+            assert!(matches!(
+                team::reconcile_inbound_team_memories(&receiver, ws),
+                Err(crate::mesh::origin_stream::OriginStreamError::PayloadInvalid(_))
+            ));
+            assert_eq!(other_body().cache_status, "invalidated_pending_purge");
+            assert!(
+                receiver
+                    .get_mesh_body_cache_metadata(ws, &key)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                team::pending_team_body_fetch_keys(&receiver, ws)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        set_receipt("allow", &withdraw.payload_json);
+        assert_eq!(reconcile().applied_removals, 1);
+        assert_eq!(cache().cache_status, "invalidated_pending_purge");
         assert_eq!(reconcile().applied_removals, 0);
     }
 
