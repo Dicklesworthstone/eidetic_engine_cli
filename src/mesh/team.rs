@@ -6774,21 +6774,32 @@ fn admitted_memory_event(
 
 fn verified_peer_event(
     connection: &DbConnection,
+    workspace_id: &str,
     event: &InboundOriginEvent,
 ) -> Result<bool, OriginStreamError> {
-    let own_origin = resolve_own_origin_node_id(connection)?.unwrap_or_default();
     // Key lineage rows describe a generation and may carry no team ID.
-    // Membership binds the origin to this team. The signature verifier
+    // Membership binds both endpoints to this workspace. The verifier
     // independently checks the exact active signing generation below.
-    if !find_member_by_origin_node(connection, &event.origin_node_id)?.is_some_and(|member| {
-        member.team_id == event.team_id && member.state == "active" && !member.is_self
+    let members = connection.list_team_members(&event.team_id)?;
+    let active =
+        |member: &StoredTeamMember| member.workspace_id == workspace_id && member.state == "active";
+    let local = members
+        .iter()
+        .find(|member| active(member) && member.is_self && !member.origin_node_id.is_empty())
+        .ok_or_else(|| {
+            OriginStreamError::PayloadInvalid(
+                "cannot verify a peer memory without an active local team identity".to_owned(),
+            )
+        })?;
+    if !members.iter().any(|member| {
+        active(member) && !member.is_self && member.origin_node_id == event.origin_node_id
     }) {
         return Ok(false);
     }
     Ok(crate::mesh::origin_stream::classify_inbound(
         connection,
         &TeamMemberKeyVerifier { connection },
-        &own_origin,
+        &local.origin_node_id,
         &BTreeSet::new(),
         event,
     )? == IngestDisposition::Applied)
@@ -6855,7 +6866,7 @@ fn apply_peer_withdrawal(
     }) {
         return Ok(false);
     }
-    if !verified_peer_event(connection, event)? {
+    if !verified_peer_event(connection, &row.workspace_id, event)? {
         return Err(invalid());
     }
     // New references give the exact primary key. A legacy row may only
@@ -6898,7 +6909,7 @@ fn apply_peer_withdrawal(
         || source.operation != MemoryEventOperation::Create
         || source.logical_memory_id != logical_id
         || !inbound_body_is_fetchable(source.body_representation.as_deref())
-        || !verified_peer_event(connection, &create)?
+        || !verified_peer_event(connection, &row.workspace_id, &create)?
     {
         return Err(invalid());
     }
@@ -7178,7 +7189,7 @@ pub fn reconcile_inbound_team_memories(
                 );
             }
             if connection.with_transaction_error(|| -> Result<bool, OriginStreamError> {
-                if fetchable && !verified_peer_event(connection, inbound)? {
+                if fetchable && !verified_peer_event(connection, workspace_id, inbound)? {
                     return Ok(false);
                 }
                 let missing = connection.get_memory(&memory_id)?.is_none();
