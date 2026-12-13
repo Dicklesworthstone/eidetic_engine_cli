@@ -11901,6 +11901,14 @@ pub struct WhyNotArgs {
     #[arg(long, value_name = "N")]
     pub max_tokens: Option<u32>,
 
+    /// Use the same decision time as a pack built with --as-of.
+    #[arg(long, value_name = "RFC3339", value_parser = parse_rfc3339_arg)]
+    pub as_of: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// Match the pack's relevance cutoff (0.0..=1.0). Zero disables adaptive admission.
+    #[arg(long, value_name = "FLOAT", value_parser = parse_relevance_floor_arg)]
+    pub relevance_floor: Option<f32>,
+
     /// Candidate pool size for retrieval.
     #[arg(long, value_name = "N")]
     pub candidate_pool: Option<u32>,
@@ -58698,11 +58706,11 @@ where
         candidate_pool: args.candidate_pool,
         max_results: args.max_results,
         include_tombstoned: false,
-        as_of: None,
+        as_of: args.as_of,
         include_expired: false,
         include_future: false,
         include_stale: false,
-        relevance_floor: None,
+        relevance_floor: args.relevance_floor,
         redaction_level: BackupRedaction::Minimal.to_model(),
         memory_scope: MemoryScope::Swarm,
         no_global: false,
@@ -104349,6 +104357,10 @@ demos:
                 "src/main.rs",
                 "--max-results",
                 "2",
+                "--as-of",
+                "2026-08-13T02:00:00+02:00",
+                "--relevance-floor",
+                "0",
                 "--json",
             ])
             .map_err(|error| error.to_string())?;
@@ -104362,6 +104374,18 @@ demos:
                 "literal task targets",
             )?;
             ensure_equal(&args.max_results, &Some(2), "mixed result cap")?;
+            ensure_equal(
+                &args.as_of,
+                &Some(super::parse_rfc3339_arg("2026-08-13T00:00:00Z")?),
+                "pinned pack time",
+            )?;
+            ensure_equal(&args.relevance_floor, &Some(0.0), "explicit zero cutoff")?;
+        }
+        for (flag, invalid) in [("--as-of", "yesterday"), ("--relevance-floor", "1.5")] {
+            assert!(
+                Cli::try_parse_from(["ee", "why-not", "--gaps", "--task", "verify", flag, invalid])
+                    .is_err()
+            );
         }
         Ok(())
     }

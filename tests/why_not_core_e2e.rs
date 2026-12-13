@@ -58,7 +58,12 @@ fn init_fixture_workspace(workspace_path: &Path) -> TestResult {
     Ok(())
 }
 
-fn remember_fixture(workspace_path: &Path, db_path: &Path, content: &str) -> TestResult<String> {
+fn remember_fixture(
+    workspace_path: &Path,
+    db_path: &Path,
+    content: &str,
+    valid_from: Option<&str>,
+) -> TestResult<String> {
     let report = remember_memory(&RememberMemoryOptions {
         workspace_path,
         database_path: Some(db_path),
@@ -69,7 +74,7 @@ fn remember_fixture(workspace_path: &Path, db_path: &Path, content: &str) -> Tes
         tags: Some("why-not,e2e"),
         confidence: 0.9,
         source: None,
-        valid_from: None,
+        valid_from,
         valid_to: None,
         dry_run: false,
         auto_link: false,
@@ -215,9 +220,9 @@ fn setup_with_competitors(
     init_fixture_workspace(&workspace_path)?;
 
     for competitor in competitors {
-        remember_fixture(&workspace_path, &database_path, competitor)?;
+        remember_fixture(&workspace_path, &database_path, competitor, None)?;
     }
-    let memory_id_raw = remember_fixture(&workspace_path, &database_path, content)?;
+    let memory_id_raw = remember_fixture(&workspace_path, &database_path, content, None)?;
     let memory_id = MemoryId::from_str(&memory_id_raw).map_err(|error| format!("{error:?}"))?;
 
     let report = explain_why_not_default(
@@ -227,6 +232,45 @@ fn setup_with_competitors(
     .map_err(|error| format!("explain_why_not_default failed: {error:?}"))?;
     let json = serde_json::to_value(&report).map_err(|error| error.to_string())?;
     Ok((temp_dir, json, memory_id_raw))
+}
+
+#[test]
+fn why_not_cli_matches_pack_at_the_pinned_validity_boundary() -> TestResult {
+    let temp = TempDir::new().map_err(|error| error.to_string())?;
+    let root = temp.path();
+    init_fixture_workspace(root)?;
+    let task = "release verification schedule";
+    let start = "2098-01-01T00:00:00Z";
+    let id = remember_fixture(root, &db_path(root), task, Some(start))?;
+    let run = |args: &[&str], instant: &str| -> TestResult<Value> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_ee"))
+            .current_dir(root)
+            .env("HOME", root.join("home"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            .env("EE_EMBED_DOWNLOAD", "off")
+            .args(args)
+            .args(["--as-of", instant, "--relevance-floor", "0", "--json"])
+            .output()
+            .map_err(|error| error.to_string())?;
+        let response: Value =
+            serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
+        assert!(output.status.success(), "{response}");
+        assert_eq!(response["success"], true);
+        Ok(response)
+    };
+    for (instant, expected) in [("2097-12-31T23:59:59Z", false), (start, true)] {
+        let packed = run(&["pack", task, "--read-only"], instant)?;
+        let items = packed["data"]["pack"]["items"]
+            .as_array()
+            .ok_or("missing pack items")?;
+        assert_eq!(items.iter().any(|item| item["memoryId"] == id), expected);
+        let why = run(&["why-not", &id, "--task", task], instant)?;
+        assert_eq!(why["data"]["memoryId"], id);
+        assert_eq!(why["data"]["selected"], expected, "{why}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -386,7 +430,12 @@ fn why_not_missing_memory_id_errors() -> TestResult {
     let database_path = db_path(&workspace_path);
     init_fixture_workspace(&workspace_path)?;
     // Seed one unrelated memory so the lookup below has a populated store.
-    let _ = remember_fixture(&workspace_path, &database_path, "unrelated seed memory")?;
+    let _ = remember_fixture(
+        &workspace_path,
+        &database_path,
+        "unrelated seed memory",
+        None,
+    )?;
 
     let absent = MemoryId::from_uuid(uuid::Uuid::from_u128(0x5151_5151));
     let result = explain_why_not_default(
@@ -419,6 +468,7 @@ fn why_not_is_deterministic_across_runs() -> TestResult {
         &workspace_path,
         &database_path,
         "Run cargo fmt --check before the release verification step.",
+        None,
     )?;
     let memory_id = MemoryId::from_str(&memory_id_raw).map_err(|error| format!("{error:?}"))?;
     let task = "prepare release verification";
