@@ -225,7 +225,8 @@ if peer_case:
     def recall(label, visible, *index, daemon=None):
         with step(label, exit=0, search=visible, pack=visible, searchText=visible, packText=visible) as out:
             if label in ("indexed", "stale_index", "rebuilt"):
-                resumed = receive("resume")
+                resumed = receive("resume")["report"]
+                require(resumed["schema"] == "ee.resume.v1", "wrong resume schema")
                 entries = {item["memoryId"]: item["content"]
                            for session in resumed["sessions"] for item in session["items"]}
                 require(control in entries and (peer_id in entries) == visible and
