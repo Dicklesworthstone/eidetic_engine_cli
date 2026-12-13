@@ -7542,46 +7542,50 @@ pub fn persist_granted_join_with_store(
         .as_ref()
         .map(|signer| signer as &dyn OriginSigner)
         .unwrap_or(&mac);
-    let appended = append_origin_event(
-        connection,
-        signer,
-        &OriginAppendRequest {
-            team_id: &granted.team_id,
-            origin_node_id: joiner_node_id,
-            payload,
-            required_features: Vec::new(),
+    // A retry recognizes the manifest as an existing membership. Commit
+    // it with both members and the clock floor, leaving the previously
+    // saved grant available for retry if any of these writes fail.
+    let appended = connection.with_transaction_error(|| {
+        let appended = append_origin_event_in_current_transaction(
+            connection,
+            signer,
+            &OriginAppendRequest {
+                team_id: &granted.team_id,
+                origin_node_id: joiner_node_id,
+                payload,
+                required_features: Vec::new(),
+                produced_at,
+                body_nonce: None,
+            },
+        )?;
+        persist_team_member(
+            connection,
+            workspace_id,
+            &granted.team_id,
+            &granted.origin_node_id,
+            &granted.display_name,
+            false,
+            "invite_ceremony",
             produced_at,
-            body_nonce: None,
-        },
-    )?;
-    persist_team_member(
-        connection,
-        workspace_id,
-        &granted.team_id,
-        granted.origin_node_id.as_str(),
-        &granted.display_name,
-        false,
-        "invite_ceremony",
-        produced_at,
-        inviter_verifying_key.filter(|key| key.len() == 64),
-    )?;
-    persist_team_member(
-        connection,
-        workspace_id,
-        &granted.team_id,
-        joiner_node_id,
-        display_name,
-        true,
-        "invite_ceremony",
-        produced_at,
-        ed25519
-            .as_ref()
-            .map(|signer| hex_encode(&signer.verifying_key_bytes()))
-            .as_deref(),
-    )?;
-    connection
-        .raise_team_invite_auth_floor(&granted.team_id, produced_at, produced_at)
-        .map_err(|error| OriginStreamError::Db(error.to_string()))?;
+            inviter_verifying_key.filter(|key| key.len() == 64),
+        )?;
+        persist_team_member(
+            connection,
+            workspace_id,
+            &granted.team_id,
+            joiner_node_id,
+            display_name,
+            true,
+            "invite_ceremony",
+            produced_at,
+            ed25519
+                .as_ref()
+                .map(|signer| hex_encode(&signer.verifying_key_bytes()))
+                .as_deref(),
+        )?;
+        connection.raise_team_invite_auth_floor(&granted.team_id, produced_at, produced_at)?;
+        Ok::<_, OriginStreamError>(appended)
+    })?;
     Ok(TeamJoinReport {
         schema: TEAM_JOIN_SCHEMA_V1,
         command: "team join",
@@ -8318,25 +8322,42 @@ mod tests {
         )
         .expect("create");
         let joiner = open_db();
-        let report = persist_granted_join(
-            &joiner,
-            "wsp_joinworkspace0000000000001",
-            &TeamJoinGrantedV1 {
-                schema: TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
-                team_id: created.team.team_id.clone(),
-                origin_node_id: created.team.origin_node_id.clone(),
-                display_name: created.team.display_name.clone(),
-                hello_port: created.team.hello_port,
-                genesis_event_hash: created.team.genesis_event_hash.clone(),
-                pair_confirmation: String::new(),
-                origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
-            },
-            "node_joinpersist000000000000000001",
-            "Priya",
-            "2026-08-13T03:00:00Z",
-        )
-        .expect("join");
+        let grant = TeamJoinGrantedV1 {
+            schema: TEAM_JOIN_GRANTED_SCHEMA_V1.to_owned(),
+            team_id: created.team.team_id.clone(),
+            origin_node_id: created.team.origin_node_id.clone(),
+            display_name: created.team.display_name.clone(),
+            hello_port: created.team.hello_port,
+            genesis_event_hash: created.team.genesis_event_hash.clone(),
+            pair_confirmation: String::new(),
+            origin_workspace_id: "wsp_persistfixture000000000001".to_owned(),
+        };
+        let persist = |name: &str| {
+            persist_granted_join(
+                &joiner,
+                "wsp_joinworkspace0000000000001",
+                &grant,
+                "node_joinpersist000000000000000001",
+                name,
+                "2026-08-13T03:00:00Z",
+            )
+        };
+        // The self member is the second insert. Its failure must roll
+        // back the first member and the manifest that drives replay.
+        let err = persist(" ").expect_err("blank self member name");
+        assert!(err.to_string().contains("member display name"));
+        assert!(load_local_teams(&joiner).unwrap().is_empty());
+        assert!(joiner.list_team_members(&grant.team_id).unwrap().is_empty());
+        assert!(
+            joiner
+                .team_invite_auth_floor(&grant.team_id)
+                .unwrap()
+                .is_none()
+        );
+        let report = persist("Priya").expect("retry from the saved grant");
         assert!(report.joined);
+        assert_eq!(report.team.seq, 0);
+        assert!(!persist("Priya").unwrap().joined);
         assert_eq!(report.team.team_id, created.team.team_id);
         let status = local_team_status(&joiner).expect("status");
         assert_eq!(status.team_count, 1);
