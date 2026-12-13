@@ -2112,6 +2112,10 @@ def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], 
                     or comparison["missing"] or comparison["added"]
                     or comparison.get("first_rank_delta", "missing") is not None):
                 raise ValueError("recovery summary disagrees with result counts or order")
+            # Only evidence spans contribute support. A single span can
+            # support several concepts, but an empty set cannot support any.
+            if surface == "pack" and supported and not comparison["source_evidence"]:
+                raise ValueError("recovery reports concept support without selected evidence")
             if key[1] == "none":
                 totals[surface] += comparison["source_evidence"] * (2 if surface == "pack" else 1)
     if any(recovery["checked_evidence"][store] != totals for store in ("source", "none", "minimal")):
@@ -3138,6 +3142,18 @@ def self_test() -> int:
         for row in mismatched["recovery"]["comparisons"]:
             row["required_concepts"]["required"] = 2
         corpus_refused("recovery must use the measured query requirements", mismatched)
+        unsupported = copy.deepcopy(measured)
+        for row in unsupported["recovery"]["comparisons"]:
+            if row["query_id"] == "one":
+                row["source_evidence"] = row["restored_evidence"] = 0
+        for totals in unsupported["recovery"]["checked_evidence"].values():
+            totals["pack"] = 2
+        corpus_refused("recovery cannot support a concept with no evidence", unsupported)
+        for row in unsupported["recovery"]["comparisons"]:
+            if row["query_id"] == "one":
+                row["required_concepts"].update(source=0, restored=0)
+        verify_corpus_receipt(unsupported, populated, auxiliary, cand_repo)
+        check("a recovery query without support can have zero selected evidence", True)
         for label, path, value in (
             ("recovery drift", ("recovery", "divergent"), 1),
             ("unstable pack", ("recovery", "repeat_mismatch"), {"store": "source"}),
