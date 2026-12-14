@@ -3361,6 +3361,8 @@ pub struct RunnerOptions {
     pub item_limit: Option<u64>,
     /// Resume a freshness sweep after the last examined memory ID.
     pub after_memory: Option<String>,
+    /// Snapshot family for archived-row pruning; defaults to memory links.
+    pub graph_snapshot_prune_type: Option<GraphSnapshotType>,
     /// Workspace path used to resolve the default database and workspace row.
     pub workspace_path: Option<PathBuf>,
     /// Explicit database path for maintenance handlers.
@@ -3419,6 +3421,12 @@ impl RunnerOptions {
     #[must_use]
     pub fn with_after_memory(mut self, memory_id: impl Into<String>) -> Self {
         self.after_memory = Some(memory_id.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_graph_snapshot_prune_type(mut self, graph_type: GraphSnapshotType) -> Self {
+        self.graph_snapshot_prune_type = Some(graph_type);
         self
     }
 
@@ -6632,6 +6640,27 @@ impl ManualRunner {
         &self,
         budget: &mut JobBudgetState,
     ) -> (RunOutcome, Option<u64>, Option<String>, Option<JsonValue>) {
+        let graph_type = self
+            .options
+            .graph_snapshot_prune_type
+            .unwrap_or(GraphSnapshotType::MemoryLinks);
+        if !matches!(
+            graph_type,
+            GraphSnapshotType::MemoryLinks
+                | GraphSnapshotType::CausalEvidence
+                | GraphSnapshotType::RevisionDag
+                | GraphSnapshotType::RuleProvenance
+                | GraphSnapshotType::ContradictionSubgraph
+        ) {
+            return steward_job_failure(
+                GRAPH_SNAPSHOT_PRUNE_JOB_SCHEMA_V1,
+                "graph_snapshot_prune_type_unsupported",
+                format!("Graph snapshot pruning does not support {graph_type}"),
+                self.options.dry_run,
+                self.options.database_path.as_deref(),
+                "See ee maintenance graph-snapshot-prune --help for supported --graph values.",
+            );
+        }
         let opened = match self.open_workspace_database_for_job(
             GRAPH_SNAPSHOT_PRUNE_JOB_SCHEMA_V1,
             "graph_snapshot_prune",
@@ -6640,7 +6669,6 @@ impl ManualRunner {
             Ok(opened) => opened,
             Err(result) => return result,
         };
-        let graph_type = GraphSnapshotType::MemoryLinks;
         let lock_owner = if self.options.dry_run {
             None
         } else {
@@ -17125,6 +17153,271 @@ mod tests {
             true,
             "refresh-conflict lock should release after the runner returns",
         )?;
+        connection.close().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn graph_snapshot_prune_rejects_unsupported_families_before_store_access() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        for graph_type in [
+            GraphSnapshotType::SessionGraph,
+            GraphSnapshotType::ProcedureGraph,
+            GraphSnapshotType::EvidenceGraph,
+            GraphSnapshotType::Composite,
+            GraphSnapshotType::RetrievalAffinity,
+        ] {
+            for dry_run in [false, true] {
+                let database_path = temp
+                    .path()
+                    .join(format!("unsupported-{graph_type}-{dry_run}.db"));
+                let mut runner = ManualRunner::new(
+                    RunnerOptions::new()
+                        .with_database_path(database_path.clone())
+                        .with_workspace_id(SCORE_WORKSPACE_ID)
+                        .with_graph_snapshot_prune_type(graph_type)
+                        .with_dry_run(dry_run),
+                );
+                let result = runner.run_job_type(JobType::GraphSnapshotPrune, None);
+                ensure(result.outcome, RunOutcome::Failed, "unsupported family fails")?;
+                let details = result
+                    .details
+                    .ok_or_else(|| "missing unsupported-family result".to_owned())?;
+                ensure(
+                    details["code"].as_str(),
+                    Some("graph_snapshot_prune_type_unsupported"),
+                    "specific rejection",
+                )?;
+                ensure(
+                    details["dryRun"].as_bool(),
+                    Some(dry_run),
+                    "requested preview mode",
+                )?;
+                ensure(
+                    details["durableMutation"].as_bool(),
+                    Some(false),
+                    "rejection is nonmutating",
+                )?;
+                ensure(database_path.exists(), false, "rejection never opens the store")?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manual_runner_graph_snapshot_prune_bounds_each_family_and_workspace() -> TestResult {
+        let families = [
+            GraphSnapshotType::MemoryLinks,
+            GraphSnapshotType::CausalEvidence,
+            GraphSnapshotType::RevisionDag,
+            GraphSnapshotType::RuleProvenance,
+            GraphSnapshotType::ContradictionSubgraph,
+        ];
+        for (family_index, graph_type) in families.into_iter().enumerate() {
+            let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let database_path = temp.path().join("ee.db");
+            let other_workspace = "wsp_00000000000000000000009903";
+            let other_type = families[(family_index + 1) % families.len()];
+            let ids = [
+                "gsnap_0000000000000000000000931",
+                "gsnap_0000000000000000000000932",
+                "gsnap_0000000000000000000000933",
+                "gsnap_0000000000000000000000934",
+                "gsnap_0000000000000000000000935",
+                "gsnap_0000000000000000000000936",
+                "gsnap_0000000000000000000000937",
+                "gsnap_0000000000000000000000938",
+            ];
+            {
+                let connection =
+                    DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+                connection.migrate().map_err(|error| error.to_string())?;
+                for workspace_id in [SCORE_WORKSPACE_ID, other_workspace] {
+                    connection
+                        .insert_workspace(
+                            workspace_id,
+                            &CreateWorkspaceInput {
+                                path: temp.path().join(workspace_id).to_string_lossy().into_owned(),
+                                name: Some("graph-family-retention".to_owned()),
+                            },
+                        )
+                        .map_err(|error| error.to_string())?;
+                }
+                let cases = [
+                    (GraphSnapshotStatus::Archived, "2000-01-01"),
+                    (GraphSnapshotStatus::Archived, "2000-01-02"),
+                    (GraphSnapshotStatus::Archived, "2999-01-01"),
+                    (GraphSnapshotStatus::Valid, "2000-01-01"),
+                    (GraphSnapshotStatus::Stale, "2000-01-01"),
+                    (GraphSnapshotStatus::Invalid, "2000-01-01"),
+                    (GraphSnapshotStatus::Archived, "2000-01-01"),
+                    (GraphSnapshotStatus::Archived, "2000-01-01"),
+                ];
+                for (index, (status, created_at)) in cases.into_iter().enumerate() {
+                    let id = ids[index];
+                    connection
+                        .insert_graph_snapshot(
+                            id,
+                            &CreateGraphSnapshotInput {
+                                workspace_id: if index == 7 {
+                                    other_workspace.to_owned()
+                                } else {
+                                    SCORE_WORKSPACE_ID.to_owned()
+                                },
+                                snapshot_version: usize_to_u64(index) + 1,
+                                schema_version: "ee.graph.snapshot.v1".to_owned(),
+                                graph_type: if index == 6 { other_type } else { graph_type },
+                                node_count: 2,
+                                edge_count: 1,
+                                metrics_json: r#"{"nodes":["a","b"],"edges":[["a","b"]]}"#
+                                    .to_owned(),
+                                content_hash: format!("blake3:family-prune-{index}"),
+                                source_generation: 1,
+                                expires_at: None,
+                            },
+                        )
+                        .map_err(|error| error.to_string())?;
+                    connection
+                        .update_graph_snapshot_status(id, status)
+                        .map_err(|error| error.to_string())?;
+                    connection
+                        .execute_raw(&format!(
+                            "UPDATE graph_snapshots SET created_at = '{created_at}T00:00:00Z' \
+                             WHERE id = '{id}'"
+                        ))
+                        .map_err(|error| error.to_string())?;
+                }
+                let before_cutoff = connection
+                    .list_archived_graph_snapshot_prune_candidates(
+                        SCORE_WORKSPACE_ID,
+                        graph_type,
+                        "2000-01-02T00:00:00Z",
+                        100,
+                    )
+                    .map_err(|error| error.to_string())?;
+                ensure(before_cutoff.len(), 1, "cutoff equality is retained")?;
+                ensure(
+                    before_cutoff[0].snapshot.id.as_str(),
+                    ids[0],
+                    "only the strictly older same-family row is eligible",
+                )?;
+                connection.close().map_err(|error| error.to_string())?;
+            }
+
+            let options = RunnerOptions::new()
+                .with_database_path(database_path.clone())
+                .with_workspace_id(SCORE_WORKSPACE_ID)
+                .with_graph_snapshot_prune_type(graph_type)
+                .with_item_limit(1)
+                .with_time_limit(60_000);
+            let mut preview = ManualRunner::new(options.clone().with_dry_run(true));
+            let result = preview.run_job_type(JobType::GraphSnapshotPrune, None);
+            ensure(result.outcome, RunOutcome::Success, "family preview outcome")?;
+            let details = result
+                .details
+                .ok_or_else(|| "missing prune preview".to_owned())?;
+            ensure(
+                details["graphType"].as_str(),
+                Some(graph_type.as_str()),
+                "selected family",
+            )?;
+            ensure(details["candidateCount"].as_u64(), Some(1), "bounded preview")?;
+            ensure(details["prunedCount"].as_u64(), Some(0), "preview keeps rows")?;
+            ensure(
+                details["lock"]["acquired"].as_bool(),
+                Some(false),
+                "preview takes no lock",
+            )?;
+            ensure(details["lock"]["holderId"].is_null(), true, "preview has no holder")?;
+            ensure(details["retentionDays"].as_i64(), Some(7), "retention window")?;
+            ensure(
+                details["lock"]["ttlSeconds"].as_u64(),
+                Some(300),
+                "separate lock lease",
+            )?;
+
+            for expected_count in [1, 1, 0] {
+                let mut runner = ManualRunner::new(options.clone());
+                let result = runner.run_job_type(JobType::GraphSnapshotPrune, None);
+                ensure(result.outcome, RunOutcome::Success, "family durable outcome")?;
+                let details = result
+                    .details
+                    .ok_or_else(|| "missing prune result".to_owned())?;
+                ensure(
+                    details["prunedCount"].as_u64(),
+                    Some(expected_count),
+                    "bounded prune and repeated no-op",
+                )?;
+                ensure(
+                    details["lock"]["acquired"].as_bool(),
+                    Some(true),
+                    "durable family lock",
+                )?;
+            }
+            let connection =
+                DbConnection::open_file(&database_path).map_err(|error| error.to_string())?;
+            for (index, id) in ids.into_iter().enumerate() {
+                ensure(
+                    connection
+                        .get_graph_snapshot(id)
+                        .map_err(|error| error.to_string())?
+                        .is_some(),
+                    index >= 2,
+                    "retain young, active, invalid, stale, other-family and other-workspace rows",
+                )?;
+            }
+            for lock_id in [
+                graph_snapshot_prune_lock_id(SCORE_WORKSPACE_ID, graph_type),
+                graph_snapshot_refresh_lock_id(SCORE_WORKSPACE_ID, graph_type),
+            ] {
+                ensure(
+                    connection
+                        .is_lock_held(&lock_id)
+                        .map_err(|error| error.to_string())?
+                        .is_none(),
+                    true,
+                    "family locks release after each job",
+                )?;
+            }
+            connection.close().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_snapshot_prune_locks_allow_another_family_and_workspace() -> TestResult {
+        let connection = DbConnection::open_memory().map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        let first = acquire_graph_snapshot_prune_lock_owner(
+            &connection,
+            SCORE_WORKSPACE_ID,
+            GraphSnapshotType::CausalEvidence,
+        )
+        .map_err(|error| error.message())?;
+        ensure(
+            acquire_graph_snapshot_prune_lock_owner(
+                &connection,
+                SCORE_WORKSPACE_ID,
+                GraphSnapshotType::CausalEvidence,
+            )
+            .is_err(),
+            true,
+            "same-family prune conflicts",
+        )?;
+        let other_family = acquire_graph_snapshot_prune_lock_owner(
+            &connection,
+            SCORE_WORKSPACE_ID,
+            GraphSnapshotType::RuleProvenance,
+        )
+        .map_err(|error| error.message())?;
+        let other_workspace = acquire_graph_snapshot_prune_lock_owner(
+            &connection,
+            "wsp_00000000000000000000009903",
+            GraphSnapshotType::CausalEvidence,
+        )
+        .map_err(|error| error.message())?;
+        drop(other_workspace);
+        drop(other_family);
+        drop(first);
         connection.close().map_err(|error| error.to_string())
     }
 

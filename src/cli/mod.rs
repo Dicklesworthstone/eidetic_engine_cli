@@ -3099,6 +3099,10 @@ pub struct JobRunArgs {
     #[arg(value_name = "KIND", value_parser = parse_maintenance_job_type)]
     pub kind: JobType,
 
+    /// Operational graph family to prune; requires graph_snapshot_prune.
+    #[arg(long, value_name = "GRAPH", value_parser = parse_graph_snapshot_prune_type)]
+    pub graph: Option<crate::db::GraphSnapshotType>,
+
     /// Database path. Defaults to <workspace>/.ee/ee.db.
     #[arg(long, value_name = "PATH")]
     pub database: Option<PathBuf>,
@@ -3166,6 +3170,10 @@ pub struct MaintenanceRunArgs {
     #[arg(long = "job", default_value = "decay_sweep", value_name = "JOB", value_parser = parse_maintenance_job_type)]
     pub job: JobType,
 
+    /// Operational graph family to prune; requires graph_snapshot_prune.
+    #[arg(long, value_name = "GRAPH", value_parser = parse_graph_snapshot_prune_type)]
+    pub graph: Option<crate::db::GraphSnapshotType>,
+
     /// Database path. Defaults to <workspace>/.ee/ee.db.
     #[arg(long, value_name = "PATH")]
     pub database: Option<PathBuf>,
@@ -3207,6 +3215,10 @@ pub struct MaintenanceRunArgs {
 /// Arguments for `ee maintenance graph-snapshot-prune`.
 #[derive(Clone, Debug, Parser, PartialEq)]
 pub struct MaintenanceGraphSnapshotPruneArgs {
+    /// Operational graph family whose archived snapshots should be pruned.
+    #[arg(long, default_value = "memory_links", value_name = "GRAPH", value_parser = parse_graph_snapshot_prune_type)]
+    pub graph: crate::db::GraphSnapshotType,
+
     /// Database path. Defaults to <workspace>/.ee/ee.db.
     #[arg(long, value_name = "PATH")]
     pub database: Option<PathBuf>,
@@ -3287,6 +3299,22 @@ impl MaintenanceWalCheckpointMode {
 /// Arguments for `ee maintenance status`.
 #[derive(Clone, Debug, Default, Parser, PartialEq)]
 pub struct MaintenanceStatusArgs {}
+
+fn parse_graph_snapshot_prune_type(raw: &str) -> Result<crate::db::GraphSnapshotType, String> {
+    use crate::db::GraphSnapshotType;
+
+    match raw {
+        "memory_links" => Ok(GraphSnapshotType::MemoryLinks),
+        "causal" | "causal_evidence" => Ok(GraphSnapshotType::CausalEvidence),
+        "revision" | "revision_dag" => Ok(GraphSnapshotType::RevisionDag),
+        "rules" | "rule_provenance" => Ok(GraphSnapshotType::RuleProvenance),
+        "contradictions" | "contradiction_subgraph" => Ok(GraphSnapshotType::ContradictionSubgraph),
+        _ => Err(format!(
+            "unsupported graph family {raw:?}; expected memory_links, causal_evidence, \
+             revision_dag, rule_provenance, or contradiction_subgraph"
+        )),
+    }
+}
 
 fn parse_maintenance_job_type(raw: &str) -> Result<JobType, String> {
     let canonical = match raw {
@@ -69509,6 +69537,7 @@ where
         MaintenanceJobRunRequest {
             command: "job run",
             job_type: args.kind,
+            graph_snapshot_prune_type: args.graph,
             database: args.database.as_ref(),
             index_dir: args.index_dir.as_ref(),
             dry_run: args.dry_run,
@@ -69536,6 +69565,7 @@ where
         MaintenanceJobRunRequest {
             command: "maintenance run",
             job_type: args.job,
+            graph_snapshot_prune_type: args.graph,
             database: args.database.as_ref(),
             index_dir: args.index_dir.as_ref(),
             dry_run: args.dry_run,
@@ -69563,6 +69593,7 @@ where
         MaintenanceJobRunRequest {
             command: "maintenance graph-snapshot-prune",
             job_type: JobType::GraphSnapshotPrune,
+            graph_snapshot_prune_type: Some(args.graph),
             database: args.database.as_ref(),
             index_dir: None,
             dry_run: args.dry_run,
@@ -70070,6 +70101,7 @@ where
 struct MaintenanceJobRunRequest<'a> {
     command: &'static str,
     job_type: JobType,
+    graph_snapshot_prune_type: Option<crate::db::GraphSnapshotType>,
     database: Option<&'a PathBuf>,
     index_dir: Option<&'a PathBuf>,
     dry_run: bool,
@@ -70089,6 +70121,15 @@ fn run_maintenance_job<W>(
 where
     W: Write,
 {
+    if request.graph_snapshot_prune_type.is_some()
+        && request.job_type != JobType::GraphSnapshotPrune
+    {
+        let error = DomainError::Usage {
+            message: "--graph requires the graph_snapshot_prune job.".to_owned(),
+            repair: Some("ee job run graph_snapshot_prune --help".to_owned()),
+        };
+        return write_domain_error(&error, cli.renderer(), stdout, &mut std::io::stderr());
+    }
     if request.after_memory.is_some()
         && (request.job_type != JobType::FreshnessSweep
             || request
@@ -70204,7 +70245,12 @@ where
         request.command.replace(' ', "_"),
         uuid::Uuid::now_v7().simple()
     );
-    let _lock = if let Some(workspace_path) = selected_workspace.as_ref() {
+    // Snapshot pruning owns family-specific refresh and prune advisory locks.
+    // A workspace-wide file lock would serialize unrelated graph families and
+    // create maintenance state even for an otherwise read-only prune preview.
+    let _lock = if request.job_type == JobType::GraphSnapshotPrune {
+        None
+    } else if let Some(workspace_path) = selected_workspace.as_ref() {
         Some(
             match crate::steward::try_acquire_maintenance_job_lock(workspace_path, &lock_holder) {
                 Ok(lock) => lock,
@@ -70299,6 +70345,9 @@ where
     if let Some(after_memory) = request.after_memory {
         runner_options = runner_options.with_after_memory(after_memory);
     }
+    if let Some(graph_type) = request.graph_snapshot_prune_type {
+        runner_options = runner_options.with_graph_snapshot_prune_type(graph_type);
+    }
 
     let mut runner = crate::steward::ManualRunner::new(runner_options);
     let mut degraded = Vec::new();
@@ -70367,6 +70416,12 @@ where
             crate::steward::RunOutcome::Success => "maintenance_job_failed",
         };
         let mut repair = format!("ee job run {}", request.job_type.as_str());
+        if request.job_type == JobType::GraphSnapshotPrune {
+            let graph_type = request
+                .graph_snapshot_prune_type
+                .unwrap_or(crate::db::GraphSnapshotType::MemoryLinks);
+            repair.push_str(&format!(" --graph {}", graph_type.as_str()));
+        }
         for (flag, path) in [
             ("workspace", selected_workspace.as_deref()),
             ("database", request.database.map(PathBuf::as_path)),
@@ -88271,6 +88326,257 @@ mod tests {
         )
     }
 
+    fn graph_snapshot_prune_cli_forms() -> [Vec<&'static str>; 3] {
+        [
+            vec!["job", "run", "graph_snapshot_prune"],
+            vec!["maintenance", "run", "--job", "graph_snapshot_prune"],
+            vec!["maintenance", "graph-snapshot-prune"],
+        ]
+    }
+
+    fn initialized_graph_prune_workspace() -> Result<tempfile::TempDir, String> {
+        let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = directory.path().to_string_lossy().into_owned();
+        let (exit, stdout, stderr) =
+            invoke(&["ee", "--workspace", &workspace, "--json", "init"]);
+        ensure_equal(
+            &exit,
+            &ProcessExitCode::Success,
+            &format!("initialize graph prune fixture: {stdout}"),
+        )?;
+        ensure(stderr.is_empty(), "graph prune fixture init stderr")?;
+        Ok(directory)
+    }
+
+    #[test]
+    fn graph_snapshot_prune_family_selection_reaches_every_cli_entrypoint() -> TestResult {
+        let directory = initialized_graph_prune_workspace()?;
+        let workspace = directory.path().to_string_lossy().into_owned();
+        let state = directory.path().join(".ee");
+        for command in graph_snapshot_prune_cli_forms() {
+            for graph in [
+                None,
+                Some("memory_links"),
+                Some("causal_evidence"),
+                Some("revision_dag"),
+                Some("rule_provenance"),
+                Some("contradiction_subgraph"),
+            ] {
+                let mut arguments = vec!["ee", "--workspace", &workspace, "--json"];
+                arguments.extend(command.iter().copied());
+                arguments.push("--dry-run");
+                if let Some(graph) = graph {
+                    arguments.extend(["--graph", graph]);
+                }
+                let (exit, stdout, stderr) = invoke(&arguments);
+                ensure_equal(
+                    &exit,
+                    &ProcessExitCode::Success,
+                    &format!("selected graph family reaches the runner: {stdout}"),
+                )?;
+                ensure(stderr.is_empty(), "graph prune preview stderr")?;
+                let response: serde_json::Value =
+                    serde_json::from_str(&stdout).map_err(|error| error.to_string())?;
+                let details = &response["data"]["results"][0]["details"];
+                ensure_equal(
+                    &details["graphType"],
+                    &serde_json::json!(graph.unwrap_or("memory_links")),
+                    "selected family and backward-compatible default",
+                )?;
+                ensure_equal(
+                    &details["lock"]["acquired"],
+                    &serde_json::json!(false),
+                    "preview acquires no graph advisory locks",
+                )?;
+                ensure(
+                    details["lock"]
+                        .get("holderId")
+                        .is_some_and(serde_json::Value::is_null),
+                    "preview has no graph lock owner",
+                )?;
+                ensure_equal(
+                    &response["data"]["history"]["persisted"],
+                    &serde_json::json!(false),
+                    "preview writes no maintenance history",
+                )?;
+                for file in ["maintenance-job.lock", "maintenance-jobs.jsonl"] {
+                    ensure(
+                        !state.join(file).exists(),
+                        "prune preview creates no workspace lock or history file",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_snapshot_prune_parser_limits_families_and_accepts_documented_aliases() -> TestResult {
+        for (alias, canonical) in [
+            ("causal", "causal_evidence"),
+            ("revision", "revision_dag"),
+            ("rules", "rule_provenance"),
+            ("contradictions", "contradiction_subgraph"),
+        ] {
+            for command in graph_snapshot_prune_cli_forms() {
+                let mut arguments = vec!["ee"];
+                arguments.extend(command);
+                arguments.extend(["--graph", alias]);
+                let cli = Cli::try_parse_from(arguments).map_err(|error| error.to_string())?;
+                let family = match cli.command {
+                    Some(Command::Job(super::JobCommand::Run(args))) => args.graph,
+                    Some(Command::Maintenance(MaintenanceCommand::Run(args))) => args.graph,
+                    Some(Command::Maintenance(MaintenanceCommand::GraphSnapshotPrune(args))) => {
+                        Some(args.graph)
+                    }
+                    _ => return Err("expected a graph snapshot prune command".to_owned()),
+                };
+                ensure_equal(
+                    &family.map(|family| family.as_str()),
+                    &Some(canonical),
+                    "graph alias normalizes to one operational family",
+                )?;
+            }
+        }
+        for graph in [
+            "all",
+            "session_graph",
+            "procedure_graph",
+            "evidence_graph",
+            "composite",
+            "retrieval_affinity",
+            "unknown",
+        ] {
+            for command in graph_snapshot_prune_cli_forms() {
+                let mut arguments = vec!["ee"];
+                arguments.extend(command);
+                arguments.extend(["--graph", graph]);
+                ensure(
+                    Cli::try_parse_from(arguments).is_err(),
+                    format!("unsupported graph family must be rejected: {graph}"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_selection_for_other_jobs_fails_before_creating_maintenance_state() -> TestResult {
+        for command in [
+            vec!["job", "run", "health_check"],
+            vec!["maintenance", "run", "--job", "health_check"],
+        ] {
+            for dry_run in [false, true] {
+                let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+                let workspace = directory.path().to_string_lossy().into_owned();
+                let mut arguments = vec!["ee", "--workspace", &workspace, "--json"];
+                arguments.extend(command.iter().copied());
+                arguments.extend(["--graph", "causal_evidence"]);
+                if dry_run {
+                    arguments.push("--dry-run");
+                }
+                let (exit, stdout, _) = invoke(&arguments);
+                ensure_equal(
+                    &exit,
+                    &ProcessExitCode::Usage,
+                    "graph selection is restricted to snapshot pruning",
+                )?;
+                ensure_contains(
+                    &stdout,
+                    "--graph requires the graph_snapshot_prune job",
+                    "usage error explains the job restriction",
+                )?;
+                ensure(
+                    !directory.path().join(".ee").exists(),
+                    "wrong-job graph selection creates no store, lock, or history",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_snapshot_prune_missing_store_preview_preserves_family_in_repair() -> TestResult {
+        for command in graph_snapshot_prune_cli_forms() {
+            let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = directory.path().to_string_lossy().into_owned();
+            let mut arguments = vec!["ee", "--workspace", &workspace, "--json"];
+            arguments.extend(command);
+            arguments.extend(["--graph", "causal_evidence", "--dry-run"]);
+            let (exit, stdout, _) = invoke(&arguments);
+            ensure(
+                exit != ProcessExitCode::Success,
+                "a missing graph store cannot produce a successful prune preview",
+            )?;
+            let response: serde_json::Value =
+                serde_json::from_str(&stdout).map_err(|error| error.to_string())?;
+            let degraded = response["data"]["degraded"]
+                .as_array()
+                .ok_or_else(|| "missing-store prune must explain the failed job".to_owned())?;
+            ensure(
+                degraded.iter().any(|entry| {
+                    entry["repair"].as_str().is_some_and(|repair| {
+                        repair.contains("ee job run graph_snapshot_prune --graph causal_evidence")
+                    })
+                }),
+                "failed prune repair retains the selected graph family",
+            )?;
+            ensure_equal(
+                &response["data"]["history"]["persisted"],
+                &serde_json::json!(false),
+                "failed preview writes no maintenance history",
+            )?;
+            ensure(
+                !directory.path().join(".ee").exists(),
+                "missing-store preview must not create a workspace lock or initialize a store",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn graph_snapshot_prune_bypasses_only_the_workspace_maintenance_lock() -> TestResult {
+        let directory = initialized_graph_prune_workspace()?;
+        let workspace = directory.path().to_string_lossy().into_owned();
+        let _lock = crate::steward::try_acquire_maintenance_job_lock(
+            directory.path(),
+            "cli-graph-prune-lock-regression",
+        )
+        .map_err(|error| error.message)?;
+        for command in graph_snapshot_prune_cli_forms() {
+            let mut arguments = vec!["ee", "--workspace", &workspace, "--json"];
+            arguments.extend(command);
+            arguments.extend(["--graph", "revision_dag", "--dry-run"]);
+            let (exit, stdout, _) = invoke(&arguments);
+            ensure_equal(
+                &exit,
+                &ProcessExitCode::Success,
+                &format!("unrelated workspace maintenance cannot block graph preview: {stdout}"),
+            )?;
+        }
+        let (exit, stdout, _) = invoke(&[
+            "ee",
+            "--workspace",
+            &workspace,
+            "--json",
+            "job",
+            "run",
+            "health_check",
+            "--dry-run",
+        ]);
+        ensure(
+            exit != ProcessExitCode::Success,
+            "other maintenance jobs still honor the workspace lock",
+        )?;
+        let response: serde_json::Value =
+            serde_json::from_str(&stdout).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &response["data"]["results"],
+            &serde_json::json!([]),
+            "a blocked non-prune job never reaches its runner",
+        )
+    }
+
     #[test]
     fn freshness_sweep_cursor_is_available_through_both_maintenance_commands() -> TestResult {
         let cursor = crate::testing::mem("freshness_cursor");
@@ -88337,6 +88643,7 @@ mod tests {
                 super::MaintenanceJobRunRequest {
                     command: "job run",
                     job_type: kind,
+                    graph_snapshot_prune_type: None,
                     database: None,
                     index_dir: None,
                     dry_run: false,
@@ -88382,6 +88689,7 @@ mod tests {
                     super::MaintenanceJobRunRequest {
                         command: "job run",
                         job_type: crate::steward::JobType::HealthCheck,
+                        graph_snapshot_prune_type: None,
                         database: None,
                         index_dir: None,
                         dry_run,
@@ -105116,6 +105424,7 @@ demos:
                     super::MaintenanceJobRunRequest {
                         command,
                         job_type: crate::steward::JobType::CassImport,
+                        graph_snapshot_prune_type: None,
                         database: None,
                         index_dir: None,
                         dry_run,

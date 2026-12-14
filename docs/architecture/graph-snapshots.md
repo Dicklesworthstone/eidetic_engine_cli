@@ -62,18 +62,41 @@ Snapshot status is per `(workspace_id, graph_type)`.
 6. `archived` and `invalid` snapshots are never selected as the latest usable
    snapshot for runtime features.
 
+For the four typed operational families, a source that becomes empty replaces an
+existing snapshot with an explicit empty snapshot through the same transaction.
+The previous snapshot is archived and its algorithm results are evicted.
+Initially empty sources remain report-only. A preview, memory-budget refusal, or
+source-decoding error preserves the previous snapshot. Export accepts empty
+typed snapshots only when their known schema, family, centrality marker, and
+both copies of the empty topology agree.
+
 ## Eviction Policy
 
 Archived snapshots are bounded derived data.
 
 - Retention target: keep archived snapshots for 7 days.
-- On-demand command: `ee maintenance graph-snapshot-prune --workspace . --json`.
-- Maintenance job equivalent: `ee maintenance run --job graph_snapshot_prune --json`.
-- Dry-run mode must report candidate counts and bytes without deleting rows.
+- On-demand command: `ee maintenance graph-snapshot-prune --workspace . --graph causal_evidence --json`.
+- The `--graph` selector accepts one of `memory_links`, `causal_evidence`,
+  `revision_dag`, `rule_provenance`, or `contradiction_subgraph`. Omitting it
+  preserves the `memory_links` default.
+- Equivalent job routes are `ee maintenance run --job graph_snapshot_prune --graph causal_evidence --json`
+  and `ee job run graph_snapshot_prune --graph causal_evidence --json`.
+- `--graph` is rejected for other maintenance jobs. Unsupported families,
+  retrieval affinity, and `all` are rejected before store access.
+- Each run is scoped to one workspace and one family. `--item-limit` bounds the
+  archived rows examined and deleted; the default is 10,000. Repeated bounded
+  runs drain an old backlog.
+- Dry-run mode reports candidate counts and bytes without deleting rows,
+  acquiring advisory or workspace maintenance locks, or writing job history.
 - Durable mode removes only rows with `status = archived` and
   `created_at < now - 7 days`.
 - Durable mode must never remove `valid`, `stale`, or `invalid` rows.
 - The source rows that built the snapshot are never deleted by snapshot pruning.
+
+A zero-candidate result is a successful prune no-op. It does not assert that the
+source graph is empty or that refresh succeeded. Preview results describe the
+candidate set at the time of the read; a later durable run evaluates eligibility
+again under its locks.
 
 The prune command is intentionally separate from `cache_pruning`. General cache
 cleanup can call the same implementation later, but the graph snapshot policy
@@ -111,7 +134,10 @@ Rules:
 
 The refresh implementation uses these per-type `graph_snapshot` lock IDs, so
 different graph families can refresh independently while same-type writers stay
-serialized.
+serialized. Graph snapshot pruning bypasses the generic CLI workspace maintenance
+lock and uses its two family-scoped advisory locks. Database writes remain
+subject to the ordinary database writer fence. Other maintenance jobs retain
+their existing workspace lock.
 
 ## Memory And Disk Budgets
 
@@ -289,12 +315,13 @@ links, evidence, revisions, packs, or source databases.
   workspace, graph type, status, and cutoff timestamp. (Implemented for
   archived candidate listing and prune execution.)
 - Add `GraphSnapshotPrune` to the maintenance job taxonomy. (Taxonomy entry and
-  DB-backed runner surface are implemented for `memory_links`.)
+  DB-backed runner surface support all five operational families.)
 - Add the `ee maintenance graph-snapshot-prune` command or an equivalent
   subcommand that delegates to the same job handler. (Dedicated CLI route is
   implemented and delegates to the `GraphSnapshotPrune` steward job.)
 - Add `ee.graph.snapshot_prune.v1` schema documentation if the prune command
-  emits its own payload. (Schema artifact added for the planned payload.)
+  emits its own payload. (Schema covers all five families and nullable preview
+  lock holders.)
 - Add a focused unit test for per-type lock independence and prune/refresh
   conflict behavior.
 - Add a focused unit test that a new valid snapshot archives only older valid
@@ -313,16 +340,16 @@ comments so agents can distinguish documented policy from implemented behavior.
 | Area | Current status | Remaining proof |
 | --- | --- | --- |
 | Lifecycle policy document | Documented here, including family list, status transitions, 7-day retention, locks, budgets, refresh cadence, and JSON shape. | Keep this page updated when the runtime surface changes. |
-| Same-type archival | Implemented for persisted graph snapshot writes: a new valid snapshot archives prior valid snapshots for the same workspace and graph type. | Clean remote Cargo gate after active graph-wrapper compile blockers clear. |
+| Same-type archival | A new valid snapshot archives prior valid snapshots for the same workspace and family. Typed sources that become empty persist an empty replacement and evict old algorithm results. | Execute the new populated-to-empty, source-error, and export regressions through RCH. |
 | Per-type refresh locks | Implemented for refresh writes with graph-type scoped `graph_snapshot` advisory lock IDs. | Keep the focused lock-scope test green under the full remote suite. |
 | Prune repository helpers | Implemented for archived candidate listing and prune execution in `DbConnection`. | Keep the focused archived-row safety test green under the remote suite. |
 | Prune response schema | Documented as `docs/schemas/ee.graph.snapshot_prune.v1.json`; exported through the public schema registry with drift coverage. | Keep the schema aligned as graph-family and lock options expand. |
-| Prune job taxonomy | Implemented as `graph_snapshot_prune` in the maintenance job taxonomy with DB-backed candidate listing and bounded archived-row pruning for `memory_links`. | Extend options to every operational graph family when those snapshot producers are wired. |
-| Prune CLI/job surface | `ee maintenance graph-snapshot-prune --dry-run --json` delegates to the `GraphSnapshotPrune` steward job and emits `ee.graph.snapshot_prune.v1` details inside the maintenance response. Dry-runs report `lock.acquired=false`; durable runs include a concrete holder. | Add per-graph-type CLI options once non-`memory_links` families are live. |
+| Prune job taxonomy | `graph_snapshot_prune` performs bounded archived-row pruning for any one of the five operational families. Public runner options reject unsupported families before store access. | Execute the all-family runner matrix and unsupported-family regressions through RCH. |
+| Prune CLI/job surface | The dedicated command, `maintenance run`, and `job run` thread `--graph` into the same runner. The default remains `memory_links`. Previews report `lock.acquired=false` and `holderId=null`; durable runs include a holder. | Execute parser, dispatch, and preview side-effect coverage through RCH. |
 | Prune locking | Implemented for durable prune jobs with a per-type `graph_snapshot_prune` advisory lock plus the matching per-type `graph_snapshot` lock, so pruning conflicts with same-family refresh while different graph families remain independently lockable. | Keep the focused prune/refresh conflict test green under the remote suite. |
-| Prune safety test | Implemented as a focused DB helper test for archived same-type rows older than cutoff; CLI route has focused parser/JSON surface coverage and the steward runner has DB-backed lock/release coverage. | Extend with per-family CLI options once the non-`memory_links` snapshot producers are wired. |
+| Prune safety test | Coverage includes strict cutoff equality, old archived rows, young/active/stale/invalid rows, other families and workspaces, bounded repeated runs, and independent family locks. | New tests are authored; runtime verification remains pending. |
 | Storage footprint contract | Implemented as a DB-level 5k-memory fixture contract that stores one compact metrics payload for each operational snapshot family and checks <= 50 MB per family / <= 250 MB total. | Replace the compact fixture with live producer output once all five family builders are wired. |
-| RCH verification | Partial historical focused passes exist for lock behavior; broad verification is currently blocked by unrelated graph-wrapper compile drift. | RCH-only focused and relevant broader gates after compile blockers clear; no local Cargo fallback. |
+| RCH verification | Historical evidence predates these lifecycle and family-selector changes. The current changes received source review only; no attached execution environment was available. | RCH-only focused and relevant broader gates; no local Cargo fallback. |
 
 ## Non-Goals
 

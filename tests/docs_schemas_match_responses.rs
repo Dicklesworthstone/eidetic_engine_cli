@@ -1087,6 +1087,29 @@ fn graph_snapshot_prune_schema_documents_archived_row_safety() -> TestResult {
         .ok_or_else(|| "graph snapshot prune schema must include an example".to_owned())?;
     validate_json_schema(example, &schema, &schema, "$.examples[0]")
         .map_err(|error| format!("graph snapshot prune example invalid: {error}"))?;
+    for graph_type in [
+        "memory_links",
+        "causal_evidence",
+        "revision_dag",
+        "rule_provenance",
+        "contradiction_subgraph",
+    ] {
+        for dry_run in [false, true] {
+            let mut report = example.clone();
+            report["graphType"] = serde_json::json!(graph_type);
+            report["dryRun"] = serde_json::json!(dry_run);
+            report["lock"]["resourceId"] =
+                serde_json::json!(format!("wsp_release_readiness:{graph_type}"));
+            report["lock"]["acquired"] = serde_json::json!(!dry_run);
+            report["lock"]["holderId"] = if dry_run {
+                Value::Null
+            } else {
+                serde_json::json!("graph-snapshot-prune-schema-fixture")
+            };
+            validate_json_schema(&report, &schema, &schema, "$.prune")
+                .map_err(|error| format!("{graph_type} dry_run={dry_run}: {error}"))?;
+        }
+    }
 
     Ok(())
 }

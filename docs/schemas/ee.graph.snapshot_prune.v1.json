@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://eidetic-engine/schemas/ee.graph.snapshot_prune.v1.json",
   "title": "ee.graph.snapshot_prune.v1",
-  "description": "Dry-run or durable graph snapshot prune report for archived derived rows.",
+  "description": "Dry-run or durable prune report for archived derived rows in one workspace and operational graph family. The default family is memory_links; causal_evidence, revision_dag, rule_provenance, and contradiction_subgraph are also supported. Zero candidates is a successful prune no-op, not a refresh or graph-health verdict.",
   "type": "object",
   "required": [
     "schema",
@@ -92,7 +92,8 @@
         "resourceType": "graph_snapshot_prune",
         "resourceId": "wsp_release_readiness:memory_links",
         "ttlSeconds": 300,
-        "acquired": true
+        "acquired": false,
+        "holderId": null
       },
       "degraded": []
     }
@@ -133,7 +134,7 @@
         "resourceId": { "type": "string", "minLength": 1 },
         "ttlSeconds": { "type": "integer", "minimum": 0 },
         "acquired": { "type": "boolean" },
-        "holderId": { "type": "string" }
+        "holderId": { "type": ["string", "null"] }
       }
     },
     "degradation": {
