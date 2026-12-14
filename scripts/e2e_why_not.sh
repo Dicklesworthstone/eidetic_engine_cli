@@ -205,22 +205,23 @@ remember_fixture() {
     printf '%s' "$memory_id"
 }
 
-why_not_fixture() {
-    local workspace="${1:?workspace required}"
-    local memory_id="${2:?memory id required}"
-    local task="${3:?task required}"
-
-    run_ee_json why-not \
-        "$memory_id" \
-        --task "$task" \
-        --workspace "$workspace" \
-        --candidate-pool 20 \
-        --max-tokens 1000 \
-        --json
+# Match without_timing_entries in tests/why_not_core_e2e.rs. Elapsed
+# warnings vary with load. Keep every other filter, degradation and hint.
+why_not_decision() {
+    jq -ceS '
+        .data
+        | "pack_assembly_elapsed_over_budget" as $elapsed
+        | [.degraded[], .filtersApplied[]
+           | select(.code == $elapsed) | (.message, .detail) | strings] as $messages
+        | .degraded |= map(select(.code != $elapsed))
+        | .filtersApplied |= map(select(.code != $elapsed))
+        | .counterfactualHints |= map(select(.rationale as $r | $messages | index($r) == null))
+    ' <<< "$1"
 }
 
 harness_init "why_not"
 require_tool jq
+require_tool python3
 
 selected_ee_bin="$(select_why_not_binary)" || selected_ee_bin=""
 if [ -n "$selected_ee_bin" ]; then
@@ -255,11 +256,13 @@ log_event "note" \
     "unrelatedMemoryId" "$unrelated_memory_id"
 
 step "selected memory reports authoritative selected path"
+decision_time="$(python3 -c 'import datetime as d; print(d.datetime.now(d.timezone.utc).isoformat())')"
 selected_first=""
 selected_second=""
 run_ee_capture selected_first \
     "why-not selected first" \
     why-not "$release_memory_id" \
+    --as-of "$decision_time" \
     --task "prepare release verification" \
     --workspace "$workspace" \
     --candidate-pool 20 \
@@ -268,6 +271,7 @@ run_ee_capture selected_first \
 run_ee_capture selected_second \
     "why-not selected second" \
     why-not "$release_memory_id" \
+    --as-of "$decision_time" \
     --task "prepare release verification" \
     --workspace "$workspace" \
     --candidate-pool 20 \
@@ -281,16 +285,19 @@ assert_json "$selected_first" '.data.selected' "true" "why-not selected flag"
 assert_json "$selected_first" '.data.primaryReason' "selected" "why-not selected primary reason"
 assert_json "$selected_first" '.data.reasonSource' "authoritative" "why-not selected reason source"
 assert_jq "$selected_first" '.data.counterfactualHints | type == "array"' "why-not selected hints array"
-assert_eq \
-    "$(printf '%s' "$selected_first" | jq -c '.data')" \
-    "$(printf '%s' "$selected_second" | jq -c '.data')" \
-    "why-not selected output is deterministic"
+if first_decision="$(why_not_decision "$selected_first")" &&
+    second_decision="$(why_not_decision "$selected_second")"; then
+    assert_eq "$first_decision" "$second_decision" "why-not selected output is deterministic"
+else
+    _harness_fail "could not compare the two why-not decisions"
+fi
 
 # A large candidate pool cannot guarantee a lexical match. Prove that the
 # weaker hit is selected, then change only the requested relevance floor.
 step "explicit cutoff reports authoritative omitted_by_score_floor"
 floor_args=(
     why-not "$unrelated_memory_id"
+    --as-of "$decision_time"
     --task "prepare release verification gate smoothie"
     --workspace "$workspace"
     --candidate-pool 20
