@@ -32,10 +32,10 @@ peer_case = sys.argv[2] == "--live-peer-cache"
 root = Path(tempfile.mkdtemp(prefix="ee-cache-", dir=os.getenv("EE_E2E_TMPDIR"))).resolve()
 # No agent store, external helper, service discovery or model download.
 env = dict(PATH=str(root / "no-helpers"), HOME=str(root), EE_EMBED_DOWNLOAD="off",
+           XDG_CONFIG_HOME=str(root / "CONFIG"), XDG_DATA_HOME=str(root / "DATA"),
+           XDG_CACHE_HOME=str(root / "CACHE"), XDG_STATE_HOME=str(root / "STATE"),
            XDG_RUNTIME_DIR=str(root / "RUNTIME"),
            EE_MESH_ENABLED="true", EE_WORKSPACE_REGISTRY=str(root / "registry.json"))
-for name in ("CONFIG", "DATA", "CACHE", "STATE"):
-    env["XDG_" + name + "_HOME"] = str(root / name)
 (root / "RUNTIME").mkdir()
 body = b"Synthetic mesh cache integrity observation."
 code = "mesh_cached_body_hash_mismatch"
