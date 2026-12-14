@@ -30467,6 +30467,11 @@ fn resolve_cli_database_path(
 ) -> Result<PathBuf, DomainError> {
     crate::core::config_surface::resolve_workspace_database_path(workspace_path, explicit).map_err(
         |error| {
+            if let Some(tracked_path) =
+                crate::core::config_surface::is_git_tracked_store_refusal(&error)
+            {
+                return crate::core::config_surface::git_tracked_store_domain_error(tracked_path);
+            }
             let default_path = workspace_path.join(".ee").join("ee.db");
             if explicit.is_none()
                 && let Ok(Some(link)) =
@@ -44386,20 +44391,11 @@ where
     let addressed_database_path = match args.database.as_deref() {
         Some(path) => resolve_cli_workspace_path(path),
         None => {
-            let configured = match resolve_cli_database_path(&workspace_path, None) {
+            match crate::core::orient::resolve_addressed_orient_database_path(&workspace_path) {
                 Ok(path) => path,
                 Err(domain_error) => {
                     return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
                 }
-            };
-            let canonical_default =
-                crate::config::workspace::canonical_workspace_root_or_lexical(&workspace_path)
-                    .join(".ee")
-                    .join("ee.db");
-            if configured == canonical_default {
-                crate::core::orient::resolved_addressed_database_path(&workspace_path)
-            } else {
-                configured
             }
         }
     };
@@ -55464,7 +55460,8 @@ fn try_append_journal_via_daemon(
         serde_json::json!({}),
     );
     capability_request.workspace_id = Some(workspace.clone());
-    let capabilities = client_round_trip_before(&socket_path, &capability_request, deadline).ok()?;
+    let capabilities =
+        client_round_trip_before(&socket_path, &capability_request, deadline).ok()?;
     if capabilities.error.is_some() {
         return None;
     }
@@ -55651,16 +55648,17 @@ where
     };
 
     let entry_id = crate::core::journal::generate_journal_entry_id();
-    let prepared =
-        if args.daemon_write && crate::core::journal::journal_capture_enabled(&workspace_path) {
-            match crate::core::journal::prepare_journal_daemon_write(&options, &draft, entry_id.clone())
-            {
-                Ok(prepared) => Some(prepared),
-                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-            }
-        } else {
-            None
-        };
+    let prepared = if args.daemon_write
+        && crate::core::journal::journal_capture_enabled(&workspace_path)
+    {
+        match crate::core::journal::prepare_journal_daemon_write(&options, &draft, entry_id.clone())
+        {
+            Ok(prepared) => Some(prepared),
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        }
+    } else {
+        None
+    };
     // The entry ID deduplicates a lost acknowledgement only inside one store.
     // Keep the admitted workspace and database fixed through receipt lookup
     // and direct fallback even if configuration changes during the RPC.
@@ -78236,9 +78234,8 @@ mod tests {
         let workspace = workspace_path.to_string_lossy().into_owned();
         let ee_dir = workspace_path.join(".ee");
         fs::create_dir_all(&ee_dir).map_err(|error| error.to_string())?;
-        let config_path = ee_dir.join("config.toml");
-        fs::write(
-            &config_path,
+        let _user_cfg = crate::core::config_surface::install_test_user_config(
+            &workspace_path,
             "[storage]\ndatabase_path = \".ee/custom-cli.db\"\n",
         )
         .map_err(|error| error.to_string())?;
@@ -78450,8 +78447,11 @@ mod tests {
         // Negative control: invalid [storage].database_path must fail closed
         // with Configuration across these CLI commands instead of silently
         // falling back to .ee/ee.db.
-        fs::write(&config_path, "[storage]\ndatabase_path = \"\"\n")
-            .map_err(|error| error.to_string())?;
+        let _invalid_user_cfg = crate::core::config_surface::install_test_user_config(
+            &workspace_path,
+            "[storage]\ndatabase_path = \"\"\n",
+        )
+        .map_err(|error| error.to_string())?;
         for (label, argv) in [
             (
                 "db status",
@@ -105891,8 +105891,8 @@ demos:
             .map_err(|error| error.to_string())?;
         fs::create_dir_all(workspace.join(".ee")).map_err(|error| error.to_string())?;
         fs::create_dir_all(workspace.join("selected-store")).map_err(|error| error.to_string())?;
-        fs::write(
-            workspace.join(".ee/config.toml"),
+        let _user_cfg = crate::core::config_surface::install_test_user_config(
+            &workspace,
             "[storage]\ndatabase_path = \"selected-store/memory.db\"\nindex_dir = \"selected-index/nested\"\n",
         )
         .map_err(|error| error.to_string())?;

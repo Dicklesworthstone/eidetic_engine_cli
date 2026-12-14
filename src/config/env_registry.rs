@@ -69,6 +69,8 @@ pub enum EnvVar {
     AgentName,
     /// `EE_AGENT_MODE`
     AgentMode,
+    /// `EE_ALLOW_TRACKED_STORE`
+    AllowTrackedStore,
     /// `EE_AMBIENT_CONTEXT`
     AmbientContext,
     /// `EE_AMBIENT_CONTEXT_STATE_DIR`
@@ -346,6 +348,7 @@ impl EnvVar {
         &[
             Self::AgentName,
             Self::AgentMode,
+            Self::AllowTrackedStore,
             Self::AmbientContext,
             Self::AmbientContextStateDir,
             Self::AmbientContextVerbosity,
@@ -489,6 +492,7 @@ impl EnvVar {
         match self {
             Self::AgentName => "EE_AGENT_NAME",
             Self::AgentMode => "EE_AGENT_MODE",
+            Self::AllowTrackedStore => "EE_ALLOW_TRACKED_STORE",
             Self::AmbientContext => "EE_AMBIENT_CONTEXT",
             Self::AmbientContextStateDir => "EE_AMBIENT_CONTEXT_STATE_DIR",
             Self::AmbientContextVerbosity => "EE_AMBIENT_CONTEXT_VERBOSITY",
@@ -638,6 +642,9 @@ impl EnvVar {
         match self {
             Self::AgentName => "Identify the current agent for scoped memory retrieval.",
             Self::AgentMode => "Use agent-oriented output defaults.",
+            Self::AllowTrackedStore => {
+                "Allow ambient workspace commands to open or write a git-tracked SQLite store."
+            }
             Self::AmbientContext => "Enable or disable proactive ambient context hook injection.",
             Self::AmbientContextStateDir => {
                 "Override the ambient hook de-duplication state directory."
@@ -1078,7 +1085,8 @@ impl EnvVar {
             | Self::CurationAutoPromoteMaxPerRun
             | Self::CurationDerivedPreviewLimit
             | Self::RememberCurationSyncBudgetMs => "curation",
-            Self::DatabasePath
+            Self::AllowTrackedStore
+            | Self::DatabasePath
             | Self::DemoEvidenceRoot
             | Self::DoctorBlastRadius
             | Self::E2eRetentionManifest

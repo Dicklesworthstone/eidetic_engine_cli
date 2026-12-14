@@ -1857,6 +1857,9 @@ pub(crate) fn admit_recent_context_memories_with_connection(
     if context_memory_tier_admission_enabled(&options.workspace_path).unwrap_or(false) {
         apply_memory_tier_candidate_admission(connection, &mut candidates, &mut degraded);
     }
+    // Enforce the same instruction-authority policy as `ee pack` on the
+    // orient-fast recency lane before truncating to `limit` (#97).
+    filter_candidates_by_instruction_authority(&mut candidates, &mut degraded);
     candidates.sort_by(|left, right| {
         let left_created_at = metadata
             .get(&left.memory_id.to_string())

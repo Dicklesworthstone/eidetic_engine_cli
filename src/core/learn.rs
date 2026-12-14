@@ -4761,8 +4761,11 @@ mod tests {
         let repair_prefix = "ee config explain storage.database_path --workspace ";
 
         for configuration in ["[storage]\ndatabase_path = ''\n", "[storage\n"] {
-            fs::write(workspace.path().join(".ee/config.toml"), configuration)
-                .map_err(|error| error.to_string())?;
+            let _user_cfg = crate::core::config_surface::install_test_user_config(
+                workspace.path(),
+                configuration,
+            )
+            .map_err(|error| error.to_string())?;
             for (surface, result) in [
                 (
                     "gaps",
@@ -4824,8 +4827,8 @@ mod tests {
         let database = workspace.path().join(".ee/learning-authority.db");
         fs::copy(&default_database, &database).map_err(|error| error.to_string())?;
         let default_before = fs::read(&default_database).map_err(|error| error.to_string())?;
-        fs::write(
-            workspace.path().join(".ee/config.toml"),
+        let _user_cfg = crate::core::config_surface::install_test_user_config(
+            workspace.path(),
             "[storage]\ndatabase_path = '.ee/learning-authority.db'\n",
         )
         .map_err(|error| error.to_string())?;

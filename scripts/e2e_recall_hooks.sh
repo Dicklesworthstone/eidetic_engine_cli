@@ -71,8 +71,9 @@ def run(label, ws, env, args, *, event=None, refused=False):
     body = json.loads(out.stdout) if out.stdout.strip() else {}
     code = body.get("error", {}).get("code")
     if refused:
-        require(out.returncode == 2 and body.get("schema") == "ee.error.v2" and code == "configuration",
-                label + ".configuration")
+        require(out.returncode == 10 and body.get("schema") == "ee.error.v2"
+                and code == "workspace_store_missing",
+                label + ".refused")
     else:
         require(out.returncode == 0, label + ".exit")
         if event is None and args[0] != "preflight":
@@ -111,7 +112,7 @@ def hooks(label, env):
 def untrusted(label):
     before = snapshot()
     source = run(label + ".source", workspace, {}, ["config", "explain", "storage.database_path"])
-    require(source["data"]["sourceLayer"] == "project", label + ".source")
+    require(source["data"]["sourceLayer"] == "default", label + ".source")
     for args in (["search", "release"], ["pack", "release", "--read-only"]):
         run(label + "." + args[0], workspace, {}, args, refused=True)
     report = run(label + ".resume", workspace, {}, ["resume"])["data"]["report"]

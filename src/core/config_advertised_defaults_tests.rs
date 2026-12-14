@@ -998,22 +998,23 @@ fn storage_database_path_and_index_dir_honor_precedence_and_fs_boundary() {
         canonical_ws.join(".ee/index")
     );
 
-    // Project config redirects relative paths inside the workspace.
+    // Project config cannot redirect storage paths (#97); workspace keeps its
+    // default isolated store even when .ee/config.toml specifies [storage].
     let project =
         "[storage]\ndatabase_path = \".ee/alt/custom.db\"\nindex_dir = \".ee/alt-index\"\n";
     let project_merged = layered(Some(project), &[]);
     assert_eq!(
         workspace_database_path_from_with_boundary(&workspace, &project_merged, Some(&boundary))
             .unwrap(),
-        canonical_ws.join(".ee/alt/custom.db")
+        canonical_ws.join(".ee/ee.db")
     );
     assert_eq!(
         workspace_index_dir_from_with_boundary(&workspace, None, &project_merged, Some(&boundary))
             .unwrap(),
-        canonical_ws.join(".ee/alt-index")
+        canonical_ws.join(".ee/index")
     );
 
-    // Env overrides project config.
+    // Env overrides default storage paths within EE_FS_BOUNDARY.
     let env_db = canonical_sandbox.join("env-store/ee.db");
     let env_idx = canonical_sandbox.join("env-index");
     let env_merged = layered(

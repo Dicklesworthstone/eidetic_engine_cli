@@ -219,8 +219,8 @@ fn configured_queue_and_index_are_pinned_through_durable_publication() -> TestRe
     )?;
     default_connection.close()?;
     let original_default = std::fs::read(&default_database)?;
-    std::fs::write(
-        fixture.workspace.join(".ee/config.toml"),
+    let _user_cfg = crate::core::config_surface::install_test_user_config(
+        &fixture.workspace,
         "[storage]\ndatabase_path = \"selected-store/ee.db\"\nindex_dir = \"selected-index/nested\"\n",
     )?;
     let selected_index = fixture.workspace.join("selected-index/nested");
@@ -259,8 +259,8 @@ fn missing_or_invalid_configured_database_never_uses_the_default_queue() -> Test
     let fixture = QueuedIndexFixture::new()?;
     let original_default = std::fs::read(&fixture.database)?;
     let configured_database = fixture.workspace.join("never-created/nested/ee.db");
-    std::fs::write(
-        fixture.workspace.join(".ee/config.toml"),
+    let _missing_cfg = crate::core::config_surface::install_test_user_config(
+        &fixture.workspace,
         "[storage]\ndatabase_path = \"never-created/nested/ee.db\"\n",
     )?;
     let options = tick_options(&fixture.workspace, Arc::new(AtomicBool::new(false)))?;
@@ -274,8 +274,8 @@ fn missing_or_invalid_configured_database_never_uses_the_default_queue() -> Test
     assert_eq!(fixture.job()?.status, "pending");
     assert_eq!(std::fs::read(&fixture.database)?, original_default);
 
-    std::fs::write(
-        fixture.workspace.join(".ee/config.toml"),
+    let _invalid_cfg = crate::core::config_surface::install_test_user_config(
+        &fixture.workspace,
         "[storage]\ndatabase_path = 42\n",
     )?;
     assert!(tick_options(&fixture.workspace, Arc::new(AtomicBool::new(false))).is_err());
@@ -297,7 +297,8 @@ fn configured_background_storage_rejects_symlink_escapes_before_execution() -> T
         "[storage]\ndatabase_path = \"escape/ee.db\"\n",
         "[storage]\nindex_dir = \"escape/missing/index\"\n",
     ] {
-        std::fs::write(fixture.workspace.join(".ee/config.toml"), config)?;
+        let _user_cfg =
+            crate::core::config_surface::install_test_user_config(&fixture.workspace, config)?;
         let error = tick_options(&fixture.workspace, Arc::new(AtomicBool::new(false)))
             .err()
             .ok_or("escaped background storage was accepted")?;

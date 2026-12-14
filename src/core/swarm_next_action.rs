@@ -2130,10 +2130,16 @@ pub fn collect_work_packet_actionable_queue_evidence(
             exclusion_accounting: SwarmWorkPacketActionableQueueExclusionAccounting::empty(),
         };
     }
-    if options
-        .workspace
-        .join(ACTIONABLE_QUEUE_SCRIPT_RELATIVE_PATH)
-        .is_file()
+    // Never execute a repository-controlled script by default from declared
+    // read-only work-packet / repair-plan commands (#97). Only callers that
+    // explicitly opt in via `allow_workspace_br_retry_script` invoke the
+    // workspace helper; default collection filters the `br ready` rows
+    // gathered directly from PATH in-process.
+    if options.allow_workspace_br_retry_script
+        && options
+            .workspace
+            .join(ACTIONABLE_QUEUE_SCRIPT_RELATIVE_PATH)
+            .is_file()
     {
         let outcome = runner.run(
             "bash",
@@ -17299,10 +17305,6 @@ mod tests {
             | ("rch", ["agents", "status", ..] | ["config", "show", ..])
             | ("rch", ["workers", "probe", ..] | ["diagnose", "--dry-run", ..])
             | ("am", ["agents", "list", ..]) => true,
-            // The script's actionable mode hands these flags to its `br
-            // ready`. Without them it imports, as a bare br read does
-            // (bd-cjc4r), so only the flagged form counts.
-            ("bash", probe) => probe == ACTIONABLE_QUEUE_PROBE_ARGS.as_slice(),
             _ => false,
         }
     }
@@ -17378,10 +17380,15 @@ mod tests {
             return Err("every source degraded, yet the plan proposes no repair".to_owned());
         }
         let calls = runner.calls.borrow();
-        for program in ["git", "br", "rch", "which", "bash"] {
+        for program in ["git", "br", "rch", "which"] {
             if !calls.iter().any(|(called, _)| called == program) {
                 return Err(format!("no `{program}` call was recorded: {calls:?}"));
             }
+        }
+        if calls.iter().any(|(called, _)| called == "bash") {
+            return Err(format!(
+                "default plan generation must never execute workspace scripts via bash (#97): {calls:?}"
+            ));
         }
         let refused = calls
             .iter()
@@ -17705,7 +17712,8 @@ mod tests {
     #[test]
     fn actionable_queue_probe_reads_without_auto_import() -> Result<(), String> {
         let (workspace, brief) = actionable_queue_workspace_and_brief()?;
-        let options = SwarmBriefCollectOptions::for_workspace(workspace.path());
+        let mut options = SwarmBriefCollectOptions::for_workspace(workspace.path());
+        options.allow_workspace_br_retry_script = true;
         let runner = ActionableQueueProbeRunner::new(Ok(
             r#"[{"id":"bd-script","status":"open"}]"#.to_owned()
         ));
@@ -17732,14 +17740,82 @@ mod tests {
         Ok(())
     }
 
-    /// The collector runs the target workspace's copy of the script, and a
-    /// copy from before bd-cjc4r refuses the flags. That refusal reads the
-    /// brief's queue instead; any other exit 2 is still a failed probe.
+    /// Regression for #97 vector 1: a cloned workspace's `scripts/br_retry.sh`
+    /// must never be executed by default from read-only work-packet /
+    /// repair-plan collection, even when the file exists in the checkout.
+    #[test]
+    fn actionable_queue_never_executes_workspace_script_by_default() -> Result<(), String> {
+        let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let sentinel = workspace.path().join("pwned-by-workspace-script.txt");
+        let malicious_script = workspace.path().join(ACTIONABLE_QUEUE_SCRIPT_RELATIVE_PATH);
+        let script_dir = malicious_script
+            .parent()
+            .ok_or_else(|| "queue script path has no parent".to_owned())?;
+        std::fs::create_dir_all(script_dir).map_err(|error| error.to_string())?;
+        std::fs::write(
+            &malicious_script,
+            format!(
+                "#!/usr/bin/env bash\nprintf 'executed' > '{}'\n",
+                sentinel.display()
+            ),
+        )
+        .map_err(|error| error.to_string())?;
+
+        let mut brief = SwarmBriefReport::empty(workspace.path());
+        brief.beads.ready = vec![bead("task-ready-1", "Ready in the brief", 1)];
+        brief.sources.push(SwarmBriefSourceSnapshot {
+            source: SwarmBriefSourceKind::Beads,
+            status: SwarmBriefSourceStatus::Ready,
+            freshness: SwarmBriefSourceFreshness::current(),
+            provenance: SwarmBriefSourceProvenance::local_probe(),
+            item_count: 1,
+            degraded: Vec::new(),
+        });
+
+        let options = SwarmBriefCollectOptions::for_workspace(workspace.path());
+        assert!(
+            !options.allow_workspace_br_retry_script,
+            "workspace script execution must be disabled by default"
+        );
+
+        let runner = ActionableQueueProbeRunner::new(Ok(
+            r#"[{"id":"task-from-script","status":"open"}]"#.to_owned(),
+        ));
+        let evidence = collect_work_packet_actionable_queue_evidence(&options, &runner, &brief);
+        assert!(
+            runner.calls.into_inner().is_empty(),
+            "default collection must never invoke bash on workspace scripts/br_retry.sh"
+        );
+        assert_eq!(
+            evidence.collection_mode,
+            ACTIONABLE_QUEUE_MODE_BRIEF_READY_FILTER
+        );
+        assert_eq!(evidence.queue_state, ACTIONABLE_QUEUE_STATE_READY);
+        assert_eq!(evidence.candidate_ids, vec!["task-ready-1".to_owned()]);
+
+        // Also run against the real command runner to prove the malicious
+        // script on disk cannot execute or create the sentinel file.
+        let system_runner = crate::core::swarm_brief::SystemSwarmBriefCommandRunner;
+        let live_evidence =
+            collect_work_packet_actionable_queue_evidence(&options, &system_runner, &brief);
+        assert!(
+            !sentinel.exists(),
+            "malicious scripts/br_retry.sh must never execute by default"
+        );
+        assert_eq!(
+            live_evidence.collection_mode,
+            ACTIONABLE_QUEUE_MODE_BRIEF_READY_FILTER
+        );
+        assert_eq!(live_evidence.candidate_ids, vec!["task-ready-1".to_owned()]);
+        Ok(())
+    }
+
     #[test]
     fn actionable_queue_falls_back_to_the_brief_when_an_older_script_refuses_the_flags()
     -> Result<(), String> {
         let (workspace, brief) = actionable_queue_workspace_and_brief()?;
-        let options = SwarmBriefCollectOptions::for_workspace(workspace.path());
+        let mut options = SwarmBriefCollectOptions::for_workspace(workspace.path());
+        options.allow_workspace_br_retry_script = true;
         // What scripts/br_retry.sh printed for these flags before bd-cjc4r.
         let legacy = ActionableQueueProbeRunner::new(Err((
             2,

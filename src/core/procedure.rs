@@ -4609,8 +4609,8 @@ mod tests {
             true,
         )?;
         connection.close().map_err(|error| error.to_string())?;
-        fs::write(
-            workspace.join(".ee/config.toml"),
+        let _user_cfg = crate::core::config_surface::install_test_user_config(
+            &workspace,
             "[storage]\ndatabase_path = '.ee/authority/procedures.db'\n",
         )
         .map_err(|error| error.to_string())?;
@@ -4718,9 +4718,9 @@ mod tests {
         let database_path = workspace.join(".ee/ee.db");
         let before = fs::read(&database_path).map_err(|error| error.to_string())?;
         for configured_path in ["", ".ee/missing-procedures.db"] {
-            fs::write(
-                workspace.join(".ee/config.toml"),
-                format!("[storage]\ndatabase_path = '{configured_path}'\n"),
+            let _user_cfg = crate::core::config_surface::install_test_user_config(
+                &workspace,
+                &format!("[storage]\ndatabase_path = '{configured_path}'\n"),
             )
             .map_err(|error| error.to_string())?;
             let listed = list_procedures(&ProcedureListOptions {

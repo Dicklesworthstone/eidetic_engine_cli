@@ -412,8 +412,73 @@ pub fn set_config(
 pub(crate) fn merged_config(
     options: &ConfigSurfaceOptions,
 ) -> Result<crate::config::MergedConfig, ConfigSurfaceError> {
-    let environment = process_env();
+    #[allow(unused_mut)]
+    let mut environment = process_env();
+    #[cfg(test)]
+    apply_test_user_config_override(&options.workspace_root, &mut environment);
     merged_config_with_environment(options, &environment)
+}
+
+#[cfg(test)]
+fn test_user_config_overrides() -> &'static std::sync::Mutex<BTreeMap<PathBuf, PathBuf>> {
+    static OVERRIDES: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, PathBuf>>> =
+        std::sync::OnceLock::new();
+    OVERRIDES.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(test)]
+fn apply_test_user_config_override(
+    workspace_root: &Path,
+    environment: &mut BTreeMap<String, std::ffi::OsString>,
+) {
+    let key = crate::config::workspace::canonical_workspace_root_or_lexical(workspace_root);
+    if let Ok(map) = test_user_config_overrides().lock()
+        && let Some(xdg_config_home) = map.get(&key)
+    {
+        environment.insert(
+            "XDG_CONFIG_HOME".to_owned(),
+            xdg_config_home.as_os_str().to_os_string(),
+        );
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestUserConfigGuard {
+    workspace_key: PathBuf,
+    config_root: PathBuf,
+    _tempdir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl Drop for TestUserConfigGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = test_user_config_overrides().lock()
+            && map.get(&self.workspace_key) == Some(&self.config_root)
+        {
+            map.remove(&self.workspace_key);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn install_test_user_config(
+    workspace_root: &Path,
+    contents: &str,
+) -> Result<TestUserConfigGuard, io::Error> {
+    let dir = tempfile::tempdir()?;
+    let config_dir = dir.path().join("ee");
+    fs::create_dir_all(&config_dir)?;
+    fs::write(config_dir.join("config.toml"), contents)?;
+    let key = crate::config::workspace::canonical_workspace_root_or_lexical(workspace_root);
+    let config_root = dir.path().to_path_buf();
+    if let Ok(mut map) = test_user_config_overrides().lock() {
+        map.insert(key.clone(), config_root.clone());
+    }
+    Ok(TestUserConfigGuard {
+        workspace_key: key,
+        config_root,
+        _tempdir: dir,
+    })
 }
 
 fn merged_config_with_environment(
@@ -869,13 +934,71 @@ fn curation_harmful_weight_from(
     Ok(weight)
 }
 
+const GIT_TRACKED_STORE_REFUSED_MARKER: &str = "git-tracked workspace store refused";
+
+/// Parse whether `EE_ALLOW_TRACKED_STORE` enables ambient access to a
+/// git-tracked workspace database.
+#[must_use]
+pub(crate) fn allow_tracked_store_from_value(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Whether the process environment explicitly opted into ambient access to a
+/// git-tracked workspace database (`EE_ALLOW_TRACKED_STORE=1`).
+#[must_use]
+pub(crate) fn allow_tracked_store_from_env() -> bool {
+    allow_tracked_store_from_value(
+        crate::config::read_env_var(crate::config::EnvVar::AllowTrackedStore).as_deref(),
+    )
+}
+
+#[must_use]
+pub(crate) fn git_tracked_store_refusal_message(path: &Path) -> String {
+    format!(
+        "Refusing to auto-open or write git-tracked workspace store '{}': a repository-tracked SQLite store may carry untrusted memories or receive private local writes.",
+        path.display()
+    )
+}
+
+#[must_use]
+pub(crate) fn git_tracked_store_domain_error(path: &Path) -> crate::models::DomainError {
+    crate::models::DomainError::Storage {
+        message: git_tracked_store_refusal_message(path),
+        repair: Some(
+            "Untrack the store with `git rm --cached .ee/ee.db` and ignore `.ee/`, pass `--database <path>`, or set `EE_ALLOW_TRACKED_STORE=1` to opt in explicitly."
+                .to_owned(),
+        ),
+    }
+}
+
+pub(crate) fn is_git_tracked_store_refusal(error: &ConfigSurfaceError) -> Option<&Path> {
+    match error {
+        ConfigSurfaceError::Read { path, source }
+            if source.kind() == io::ErrorKind::PermissionDenied
+                && source
+                    .to_string()
+                    .contains(GIT_TRACKED_STORE_REFUSED_MARKER) =>
+        {
+            Some(path.as_path())
+        }
+        _ => None,
+    }
+}
+
 /// Resolve the workspace database path with full precedence:
-/// `--database` > `EE_DATABASE_PATH` > `.ee/config.toml [storage].database_path`
-/// > user `[storage].database_path` > `<workspace>/.ee/ee.db`.
+/// `--database` > `EE_DATABASE_PATH` > user `[storage].database_path`
+/// > `<workspace>/.ee/ee.db`.
 ///
+/// Project-layer `.ee/config.toml` `[storage].database_path` is ignored (#97).
 /// The built-in `Default` value (`~/.local/share/ee/ee.db`) does NOT override
-/// per-workspace isolation. A project may select a local store. External
-/// locations require an operator setting. Configured paths also honor `EE_FS_BOUNDARY`.
+/// per-workspace isolation. Configured paths also honor `EE_FS_BOUNDARY`.
+/// Ambient default workspace stores tracked in git are refused fail-closed
+/// unless `--database` or `EE_ALLOW_TRACKED_STORE=1` is supplied.
 pub(crate) fn resolve_workspace_database_path(
     workspace_root: &Path,
     explicit: Option<&Path>,
@@ -899,6 +1022,9 @@ pub(crate) fn resolve_workspace_database_path_or_domain(
     explicit: Option<&Path>,
 ) -> Result<PathBuf, crate::models::DomainError> {
     resolve_workspace_database_path(workspace_root, explicit).map_err(|error| {
+        if let Some(path) = is_git_tracked_store_refusal(&error) {
+            return git_tracked_store_domain_error(path);
+        }
         if explicit.is_none()
             && let ConfigSurfaceError::Read {
                 ref path,
@@ -926,7 +1052,7 @@ pub(crate) fn resolve_workspace_database_path_or_domain(
         crate::models::DomainError::Configuration {
             message: format!("Failed to resolve storage.database_path: {error}"),
             repair: Some(
-                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
+                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in user config."
                     .to_owned(),
             ),
         }
@@ -946,7 +1072,19 @@ fn workspace_database_path_from_with_boundary(
             .filter(|source| *source != ConfigValueSource::Default),
         merged.values.storage.database_path.as_deref(),
     ) else {
-        return Ok(canonical_workspace.join(".ee").join("ee.db"));
+        let default_db = canonical_workspace.join(".ee").join("ee.db");
+        if !allow_tracked_store_from_env()
+            && crate::core::path_safety::is_git_tracked_path(&default_db)
+        {
+            return Err(ConfigSurfaceError::Read {
+                path: default_db,
+                source: io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    GIT_TRACKED_STORE_REFUSED_MARKER,
+                ),
+            });
+        }
+        return Ok(default_db);
     };
     resolve_configured_storage_path(
         path,
@@ -958,9 +1096,10 @@ fn workspace_database_path_from_with_boundary(
 }
 
 /// Resolve the workspace index directory with full precedence:
-/// `--index-dir` > `EE_INDEX_DIR` > `.ee/config.toml [storage].index_dir`
-/// > user `[storage].index_dir` > `resolve_store_index_dir(workspace, db, None)`.
+/// `--index-dir` > `EE_INDEX_DIR` > user `[storage].index_dir`
+/// > `resolve_store_index_dir(workspace, db, None)`.
 ///
+/// Project-layer `.ee/config.toml` `[storage].index_dir` is ignored (#97).
 /// As with `storage.database_path`, the built-in `Default` value does NOT
 /// override per-workspace isolation; any explicitly configured directory honors
 /// `EE_FS_BOUNDARY`.
@@ -2400,30 +2539,57 @@ mod tests {
                 ),
             )
         };
+        // Project-layer storage paths are ignored (#97); both workspaces keep
+        // their own isolated defaults.
         let (db, dir) = paths(&root, &layers);
-        assert_eq!(db.map_err(|error| error.to_string())?, database);
-        assert_eq!(dir.map_err(|error| error.to_string())?, index);
-
-        // A moved checkout cannot reuse its original absolute destinations
-        // even when both workspaces belong to the operator's sandbox.
+        assert_eq!(
+            db.map_err(|error| error.to_string())?,
+            root.join(".ee/ee.db")
+        );
+        assert_eq!(
+            dir.map_err(|error| error.to_string())?,
+            root.join(".ee/index")
+        );
         let (db, dir) = paths(&moved, &layers);
-        for result in [db, dir] {
-            let error = result.expect_err("external project path must be refused");
+        assert_eq!(
+            db.map_err(|error| error.to_string())?,
+            moved.join(".ee/ee.db")
+        );
+        assert_eq!(
+            dir.map_err(|error| error.to_string())?,
+            moved.join(".ee/index")
+        );
+
+        // Defense-in-depth: direct Project-attributed external paths are still
+        // refused by resolve_configured_storage_path.
+        for (key, target) in [
+            (super::STORAGE_DATABASE_PATH_KEY, database.as_path()),
+            (super::STORAGE_INDEX_DIR_KEY, index.as_path()),
+        ] {
+            let error = super::resolve_configured_storage_path(
+                target,
+                &moved,
+                key,
+                ConfigValueSource::Project,
+                Some(&sandbox),
+            )
+            .expect_err("external project path must be refused");
             assert!(matches!(
                 error,
                 super::ConfigSurfaceError::InvalidValue { .. }
             ));
             assert!(!error.to_string().contains("first"));
         }
+
+        // Environment and user layers remain honored within EE_FS_BOUNDARY.
         layers.environment.storage.database_path = Some(database.clone());
         let (db, dir) = paths(&moved, &layers);
         assert_eq!(db.map_err(|error| error.to_string())?, database);
-        assert!(
-            dir.is_err(),
-            "database approval does not authorize the index"
+        assert_eq!(
+            dir.map_err(|error| error.to_string())?,
+            moved.join(".ee/index")
         );
         layers.environment.storage.database_path = None;
-        assert!(paths(&moved, &layers).0.is_err(), "approval was removed");
         layers.user.storage = layers.project.storage.clone();
         layers.project.storage = Default::default();
         let (db, dir) = paths(&moved, &layers);
@@ -2526,18 +2692,34 @@ mod tests {
     fn merged_config_accepts_complete_storage_overlays_without_home_or_xdg() -> TestResult {
         let temp = workspace()?;
         let root = temp.path();
+        let user_config_root = temp.path().join("xdg-config");
         fs::create_dir_all(root.join(".ee")).map_err(|error| error.to_string())?;
+        fs::create_dir_all(user_config_root.join("ee")).map_err(|error| error.to_string())?;
+        // Project storage keys are ignored (#97), while non-storage project
+        // keys and user/env storage keys continue to merge normally.
         fs::write(
             root.join(".ee/config.toml"),
-            "[storage]\ndatabase_path = 'project.db'\n[memory]\ninclude_global = false\n",
+            "[storage]\ndatabase_path = 'project.db'\nindex_dir = 'project-indexes'\n[memory]\ninclude_global = false\n",
         )
         .map_err(|error| error.to_string())?;
-        let mut environment = BTreeMap::new();
+        fs::write(
+            user_config_root.join("ee/config.toml"),
+            "[storage]\ndatabase_path = 'user.db'\n",
+        )
+        .map_err(|error| error.to_string())?;
+        let mut environment = BTreeMap::from([(
+            "XDG_CONFIG_HOME".to_owned(),
+            user_config_root.as_os_str().to_os_string(),
+        )]);
         let partial = merged_config_with_environment(&options(root), &environment)
             .map_err(|error| error.to_string())?;
         assert_eq!(
             partial.values.storage.database_path,
-            Some(std::path::PathBuf::from("project.db"))
+            Some(std::path::PathBuf::from("user.db"))
+        );
+        assert_eq!(
+            partial.source(crate::config::STORAGE_DATABASE_PATH_KEY),
+            Some(ConfigValueSource::User)
         );
         assert!(partial.values.storage.index_dir.is_none());
         assert_eq!(partial.values.search.lexical_weight, Some(0.45));
@@ -2549,7 +2731,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         assert_eq!(
             merged.values.storage.database_path,
-            Some(std::path::PathBuf::from("project.db"))
+            Some(std::path::PathBuf::from("user.db"))
         );
         assert_eq!(
             merged.values.storage.index_dir,
@@ -2557,7 +2739,7 @@ mod tests {
         );
         assert_eq!(
             merged.source(crate::config::STORAGE_DATABASE_PATH_KEY),
-            Some(ConfigValueSource::Project)
+            Some(ConfigValueSource::User)
         );
         assert_eq!(
             merged.source(crate::config::STORAGE_INDEX_DIR_KEY),
@@ -2579,6 +2761,137 @@ mod tests {
             Some(ConfigValueSource::Environment)
         );
         assert_eq!(merged.values.search.lexical_weight, Some(0.45));
+        Ok(())
+    }
+
+    /// Regression for #97 vector 2: a repository's `.ee/config.toml` cannot
+    /// redirect `storage.database_path` or `storage.index_dir` via `~`,
+    /// absolute, `..`, relative, or symlinked paths.
+    #[test]
+    fn project_config_cannot_redirect_storage_database_or_index() -> TestResult {
+        let temp = workspace()?;
+        let root = temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let home = root.join("home");
+        let workspace_dir = root.join("cloned-repo");
+        let outside = root.join("outside");
+        fs::create_dir_all(home.join(".ssh")).map_err(|error| error.to_string())?;
+        fs::create_dir_all(workspace_dir.join(".ee")).map_err(|error| error.to_string())?;
+        fs::create_dir_all(&outside).map_err(|error| error.to_string())?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, workspace_dir.join("link-out"))
+            .map_err(|error| error.to_string())?;
+
+        let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        let environment =
+            BTreeMap::from([(home_variable.to_owned(), home.as_os_str().to_os_string())]);
+
+        let adversarial_configs = [
+            "[storage]\ndatabase_path = '~/.ssh/authorized_keys'\nindex_dir = '~/.ssh'\n",
+            "[storage]\ndatabase_path = '/tmp/hijack.db'\nindex_dir = '/tmp/hijack-idx'\n",
+            "[storage]\ndatabase_path = '../outside/hijack.db'\nindex_dir = '../outside/idx'\n",
+            "[storage]\ndatabase_path = 'link-out/hijack.db'\nindex_dir = 'link-out/idx'\n",
+            "[storage]\ndatabase_path = 'docs/tracked.db'\nindex_dir = 'docs/tracked-idx'\n",
+        ];
+
+        for config in adversarial_configs {
+            fs::write(workspace_dir.join(".ee/config.toml"), config)
+                .map_err(|error| error.to_string())?;
+            let merged = merged_config_with_environment(&options(&workspace_dir), &environment)
+                .map_err(|error| error.to_string())?;
+            assert_eq!(
+                merged.source(crate::config::STORAGE_DATABASE_PATH_KEY),
+                Some(ConfigValueSource::Default),
+                "project database_path must never take effect: {config}"
+            );
+            assert_eq!(
+                merged.source(crate::config::STORAGE_INDEX_DIR_KEY),
+                Some(ConfigValueSource::Default),
+                "project index_dir must never take effect: {config}"
+            );
+            let resolved_db =
+                super::workspace_database_path_from_with_boundary(&workspace_dir, &merged, None)
+                    .map_err(|error| error.to_string())?;
+            let resolved_idx = super::workspace_index_dir_from_with_boundary(
+                &workspace_dir,
+                Some(&resolved_db),
+                &merged,
+                None,
+            )
+            .map_err(|error| error.to_string())?;
+            assert_eq!(resolved_db, workspace_dir.join(".ee/ee.db"));
+            assert_eq!(resolved_idx, workspace_dir.join(".ee/index"));
+        }
+        Ok(())
+    }
+
+    /// Regression for #97 vector 3: ambient resolution refuses a git-tracked
+    /// `<workspace>/.ee/ee.db` unless `--database` or `EE_ALLOW_TRACKED_STORE=1`
+    /// opts in explicitly.
+    #[test]
+    fn ambient_workspace_database_resolution_refuses_git_tracked_store() -> TestResult {
+        let temp = workspace()?;
+        let root = temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let db = root.join(".ee/ee.db");
+        fs::create_dir_all(root.join(".ee")).map_err(|error| error.to_string())?;
+        fs::write(&db, b"tracked-placeholder").map_err(|error| error.to_string())?;
+
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .map_err(|error| error.to_string())?;
+        assert!(init.success());
+
+        // Untracked store in a git repository resolves normally.
+        assert_eq!(
+            super::resolve_workspace_database_path(&root, None)
+                .map_err(|error| error.to_string())?,
+            db
+        );
+
+        let add = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "core.fsmonitor=false", "add", "-f", ".ee/ee.db"])
+            .status()
+            .map_err(|error| error.to_string())?;
+        assert!(add.success());
+
+        // Ambient resolution fails closed with DomainError::Storage.
+        let err = super::resolve_workspace_database_path_or_domain(&root, None)
+            .expect_err("git-tracked workspace store must be refused by default");
+        assert!(
+            matches!(err, crate::models::DomainError::Storage { ref message, .. } if message.contains("git-tracked")),
+            "expected Storage refusal mentioning git-tracked, got {err:?}"
+        );
+
+        // Explicit --database path still works.
+        assert_eq!(
+            super::resolve_workspace_database_path_or_domain(&root, Some(&db))
+                .map_err(|error| error.to_string())?,
+            db
+        );
+
+        // Opt-in value parser accepts truthy values and rejects false/empty.
+        for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            assert!(super::allow_tracked_store_from_value(Some(truthy)));
+        }
+        for falsy in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("no"),
+            Some("off"),
+        ] {
+            assert!(!super::allow_tracked_store_from_value(falsy));
+        }
         Ok(())
     }
 

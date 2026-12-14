@@ -1650,6 +1650,24 @@ impl std::error::Error for EnvironmentConfigError {
 #[must_use]
 pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
     let mut sources = BTreeMap::new();
+    // Storage destinations steer where `ee` reads and writes durable state, so
+    // a repository's own `.ee/config.toml` must never choose them (#97,
+    // matching `#67` for `cass.binary`). Only CLI flags, environment
+    // (`EE_DATABASE_PATH` / `EE_INDEX_DIR`), and user config may set them.
+    if layers.project.storage.database_path.is_some() {
+        tracing::warn!(
+            target: "ee::config::merge",
+            key = STORAGE_DATABASE_PATH_KEY,
+            "ignoring project-layer storage.database_path from .ee/config.toml; configure storage paths in user config, EE_DATABASE_PATH, or --database"
+        );
+    }
+    if layers.project.storage.index_dir.is_some() {
+        tracing::warn!(
+            target: "ee::config::merge",
+            key = STORAGE_INDEX_DIR_KEY,
+            "ignoring project-layer storage.index_dir from .ee/config.toml; configure storage paths in user config, EE_INDEX_DIR, or --index-dir"
+        );
+    }
     let values = ConfigFile {
         storage: StorageConfig {
             database_path: pick_field(
@@ -1657,7 +1675,7 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
                 STORAGE_DATABASE_PATH_KEY,
                 &layers.cli.storage.database_path,
                 &layers.environment.storage.database_path,
-                &layers.project.storage.database_path,
+                &None,
                 &layers.user.storage.database_path,
                 &layers.defaults.storage.database_path,
             ),
@@ -1666,7 +1684,7 @@ pub fn merge_config(layers: &ConfigLayers) -> MergedConfig {
                 STORAGE_INDEX_DIR_KEY,
                 &layers.cli.storage.index_dir,
                 &layers.environment.storage.index_dir,
-                &layers.project.storage.index_dir,
+                &None,
                 &layers.user.storage.index_dir,
                 &layers.defaults.storage.index_dir,
             ),
@@ -3193,23 +3211,23 @@ mod tests {
     }
 
     #[test]
-    fn storage_overlays_merge_in_every_layer_without_ambient_defaults() {
+    fn storage_overlays_merge_in_trusted_layers_and_ignore_project_layer() {
         let defaults = built_in_config(&PathExpander::default());
         assert!(defaults.storage.database_path.is_none());
         assert!(defaults.storage.index_dir.is_none());
         for source in [
             ConfigValueSource::Cli,
             ConfigValueSource::Environment,
-            ConfigValueSource::Project,
             ConfigValueSource::User,
         ] {
             let mut layers = ConfigLayers::with_defaults(defaults.clone());
             let layer = match source {
                 ConfigValueSource::Cli => &mut layers.cli,
                 ConfigValueSource::Environment => &mut layers.environment,
-                ConfigValueSource::Project => &mut layers.project,
                 ConfigValueSource::User => &mut layers.user,
-                ConfigValueSource::Default => unreachable!("explicit layer only"),
+                ConfigValueSource::Project | ConfigValueSource::Default => {
+                    unreachable!("trusted explicit layer only")
+                }
             };
             layer.storage.database_path = Some(PathBuf::from("explicit.db"));
             layer.storage.index_dir = Some(PathBuf::from("explicit-indexes"));
@@ -3227,13 +3245,38 @@ mod tests {
             assert_eq!(merged.values.search.lexical_weight, Some(0.45));
             assert_eq!(merged.values.memory.include_global, Some(true));
         }
+
+        // Regression for #97 vector 2: project `.ee/config.toml` must never
+        // redirect storage.database_path or storage.index_dir.
+        for (db_path, idx_dir) in [
+            ("~/.ssh/authorized_keys", "~/.ssh"),
+            ("/etc/passwd", "/tmp/evil-index"),
+            ("../escape/ee.db", "../escape/index"),
+            ("symlink-dir/ee.db", "symlink-dir/index"),
+            ("README.md", "src"),
+        ] {
+            let mut layers = ConfigLayers::with_defaults(defaults.clone());
+            layers.project.storage.database_path = Some(PathBuf::from(db_path));
+            layers.project.storage.index_dir = Some(PathBuf::from(idx_dir));
+            let merged = merge_config(&layers);
+            assert!(
+                merged.values.storage.database_path.is_none(),
+                "project database_path {db_path} must be ignored"
+            );
+            assert!(
+                merged.values.storage.index_dir.is_none(),
+                "project index_dir {idx_dir} must be ignored"
+            );
+            assert_eq!(merged.source(STORAGE_DATABASE_PATH_KEY), None);
+            assert_eq!(merged.source(STORAGE_INDEX_DIR_KEY), None);
+        }
     }
 
     #[test]
     fn partial_storage_overlay_does_not_require_an_unused_builtin_path() {
         let defaults = built_in_config(&PathExpander::default());
         let mut database_only = ConfigLayers::with_defaults(defaults.clone());
-        database_only.project.storage.database_path = Some(PathBuf::from("explicit.db"));
+        database_only.user.storage.database_path = Some(PathBuf::from("explicit.db"));
         let merged = merge_config(&database_only);
         assert_eq!(
             merged.values.storage.database_path,
@@ -4136,12 +4179,12 @@ mod tests {
 
         ensure_equal(
             &merged.values.storage.database_path,
-            &Some(PathBuf::from("/project/ee.db")),
-            "project beats user database path",
+            &Some(PathBuf::from("/user/ee.db")),
+            "user database path wins because project layer is ignored (#97)",
         )?;
         ensure_equal(
             &merged.source(STORAGE_DATABASE_PATH_KEY),
-            &Some(ConfigValueSource::Project),
+            &Some(ConfigValueSource::User),
             "database path source",
         )?;
         ensure_equal(

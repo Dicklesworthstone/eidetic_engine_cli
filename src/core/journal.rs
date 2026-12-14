@@ -3019,12 +3019,19 @@ fn effective_database_path(
     database_path: Option<&Path>,
 ) -> Result<PathBuf, DomainError> {
     crate::core::config_surface::resolve_workspace_database_path(workspace_path, database_path)
-        .map_err(|error| DomainError::Configuration {
-            message: format!("Failed to resolve storage.database_path: {error}"),
-            repair: Some(
-                "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in `.ee/config.toml`."
-                    .to_owned(),
-            ),
+        .map_err(|error| {
+            if let Some(tracked_path) =
+                crate::core::config_surface::is_git_tracked_store_refusal(&error)
+            {
+                return crate::core::config_surface::git_tracked_store_domain_error(tracked_path);
+            }
+            DomainError::Configuration {
+                message: format!("Failed to resolve storage.database_path: {error}"),
+                repair: Some(
+                    "Run `ee config get storage.database_path` and check `--database`, `EE_DATABASE_PATH`, or `[storage].database_path` in user config."
+                        .to_owned(),
+                ),
+            }
         })
 }
 
@@ -3050,18 +3057,19 @@ fn validate_journal_database_path(database_path: &Path) -> Result<(), DomainErro
     // a filesystem boundary. Check the original path before preparation can
     // canonicalize away that evidence. The shared walker also enforces any
     // configured boundary before inspecting the path.
-    let symlink = super::path_safety::first_existing_symlink_component(database_path).map_err(
-        |error| DomainError::Configuration {
-            message: format!(
-                "Invalid journal database path {}: {error}",
-                database_path.display()
-            ),
-            repair: Some(
-                "Select a journal database path within the configured filesystem boundary."
-                    .to_owned(),
-            ),
-        },
-    )?;
+    let symlink =
+        super::path_safety::first_existing_symlink_component(database_path).map_err(|error| {
+            DomainError::Configuration {
+                message: format!(
+                    "Invalid journal database path {}: {error}",
+                    database_path.display()
+                ),
+                repair: Some(
+                    "Select a journal database path within the configured filesystem boundary."
+                        .to_owned(),
+                ),
+            }
+        })?;
     if let Some(symlink) = symlink {
         return Err(DomainError::Configuration {
             message: format!(
@@ -3830,11 +3838,16 @@ mod tests {
                 },
             )
             .map_err(|error| error.to_string())?;
-        ensure_equal(&stored.len(), &1, "receipt lookup does not duplicate the row")
+        ensure_equal(
+            &stored.len(),
+            &1,
+            "receipt lookup does not duplicate the row",
+        )
     }
 
     #[test]
-    fn daemon_preparation_refuses_missing_selected_database_without_creating_storage() -> TestResult {
+    fn daemon_preparation_refuses_missing_selected_database_without_creating_storage() -> TestResult
+    {
         let (_dir, workspace_path, database_path) = seed_journal_workspace("jrn-missing-store")?;
         let missing_parent = workspace_path.join("missing-journal-store");
         let missing_database = missing_parent.join("ee.db");
@@ -3848,7 +3861,10 @@ mod tests {
             &body_draft("a missing selected store must not redirect capture"),
             generate_journal_entry_id(),
         );
-        ensure(result.is_err(), "a missing selected database must be rejected")?;
+        ensure(
+            result.is_err(),
+            "a missing selected database must be rejected",
+        )?;
         ensure(
             !missing_parent.exists() && !missing_database.exists(),
             "preparation must not create the selected database or its parent",

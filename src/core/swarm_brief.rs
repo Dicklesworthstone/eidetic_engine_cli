@@ -212,6 +212,10 @@ pub struct SwarmBriefCollectOptions {
     pub agent_mail_snapshot_path: Option<PathBuf>,
     pub agent_inventory_only_connectors: Option<Vec<String>>,
     pub command_timeout_ms: u64,
+    /// Explicit opt-in to execute `<workspace>/scripts/br_retry.sh`. Always
+    /// `false` by default so read-only collection never runs repository code
+    /// from an untrusted checkout (#97).
+    pub allow_workspace_br_retry_script: bool,
 }
 
 impl SwarmBriefCollectOptions {
@@ -226,6 +230,7 @@ impl SwarmBriefCollectOptions {
             agent_mail_snapshot_path: None,
             agent_inventory_only_connectors: None,
             command_timeout_ms: DEFAULT_SWARM_SOURCE_COMMAND_TIMEOUT_MS,
+            allow_workspace_br_retry_script: false,
         }
     }
 }

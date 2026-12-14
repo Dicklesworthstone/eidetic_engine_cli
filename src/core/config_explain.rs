@@ -231,7 +231,7 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
             valid_range: "filesystem path",
             status: ConfigRuntimeStatus::Active,
             caveat: Some(
-                "Precedence: --database > EE_DATABASE_PATH > .ee/config.toml [storage].database_path > user config > <workspace>/.ee/ee.db. The built-in default preserves per-workspace isolation; any explicit override is enforced against EE_FS_BOUNDARY.",
+                "Precedence: --database > EE_DATABASE_PATH > user config [storage].database_path > <workspace>/.ee/ee.db. Project-layer .ee/config.toml is ignored for security (#97). The built-in default preserves per-workspace isolation; any explicit override is enforced against EE_FS_BOUNDARY.",
             ),
         },
         ConfigKnob {
@@ -241,7 +241,7 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
             valid_range: "filesystem path",
             status: ConfigRuntimeStatus::Active,
             caveat: Some(
-                "Precedence: --index-dir > EE_INDEX_DIR > .ee/config.toml [storage].index_dir > user config > <store>/.ee/index. Explicit overrides are enforced against EE_FS_BOUNDARY.",
+                "Precedence: --index-dir > EE_INDEX_DIR > user config [storage].index_dir > <store>/.ee/index. Project-layer .ee/config.toml is ignored for security (#97). Explicit overrides are enforced against EE_FS_BOUNDARY.",
             ),
         },
     ]

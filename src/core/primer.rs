@@ -384,12 +384,24 @@ pub fn assemble_primer(
     let mut keyword_gate_admitted = Vec::new();
     let markdown = settings.format == PrimerFormat::Markdown;
 
-    // Redaction gate first: a memory whose body would require redaction
-    // above the workspace [privacy] defaults is skipped with a counted skip
-    // reason rather than leaked or mangled (ADR 0065 §4).
+    let mut instruction_filtered_count = 0_usize;
+    let mut instruction_signal_codes: BTreeSet<&'static str> = BTreeSet::new();
+
+    // Redaction and instruction-authority gates first: a memory whose body
+    // would require redaction above the workspace [privacy] defaults or
+    // carries prompt-injection authority signals (#97) is skipped rather than
+    // leaked into ambient orientation or cached primers (ADR 0065 §4).
     let admitted: Vec<&PrimerCandidate> = candidates
         .iter()
         .filter(|candidate| {
+            let authority_codes =
+                crate::policy::detect_instruction_like_content(&candidate.content)
+                    .authority_signal_codes();
+            if !authority_codes.is_empty() {
+                instruction_filtered_count += 1;
+                instruction_signal_codes.extend(authority_codes);
+                return false;
+            }
             if !settings.redact_secrets {
                 return true;
             }
@@ -418,6 +430,23 @@ pub fn assemble_primer(
             false
         })
         .collect();
+    if instruction_filtered_count > 0 {
+        degraded.push(PrimerDegradation {
+            code: "context_filtered_results".to_owned(),
+            severity: "medium".to_owned(),
+            message: format!(
+                "{instruction_filtered_count} primer candidates excluded by instruction-authority policy ({}). Stored memories remain unchanged.",
+                instruction_signal_codes
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+            repair: Some(
+                "Inspect the excluded memories with `ee why` before revising stored guidance."
+                    .to_owned(),
+            ),
+        });
+    }
 
     let authority_of = |memory_id: &str| -> f64 {
         centrality
@@ -795,7 +824,7 @@ fn run_primer_with_global_lane_at(
     // admission before cache lookup, and version the key so pre-admission cached
     // responses cannot reappear after every seal or review hold is resolved.
     let cache_config_hash = format!(
-        "{cache_config_hash}+seals:{seal_authority_hash}+graph:{centrality_state_hash}+validity:{validity_state_hash}+review:{review_authority_hash}"
+        "{cache_config_hash}+seals:{seal_authority_hash}+graph:{centrality_state_hash}+validity:{validity_state_hash}+review:{review_authority_hash}+instruction_authority:v1"
     );
 
     if !refresh
@@ -810,6 +839,10 @@ fn run_primer_with_global_lane_at(
         // Rows cached before per-memory skip detail existed carry only the
         // count; reassemble instead of serving a count without its ids.
         && (report.meta.skipped.redaction == 0 || !report.meta.redaction_skips.is_empty())
+        // Re-screen cached items so a pre-populated `primer_cache` row shipped
+        // in an untrusted SQLite file cannot bypass instruction-authority
+        // filtering (#97).
+        && primer_report_passes_instruction_authority(&report)
     {
         report.cache_hit = true;
         return Ok(report);
@@ -894,6 +927,22 @@ fn run_primer_with_global_lane_at(
         )?;
     }
     Ok(report)
+}
+
+fn primer_report_passes_instruction_authority(report: &PrimerReport) -> bool {
+    let items_ok = report.sections.iter().all(|section| {
+        section.items.iter().all(|item| {
+            crate::policy::detect_instruction_like_content(&item.line)
+                .authority_signal_codes()
+                .is_empty()
+        })
+    });
+    let markdown_ok = report.rendered_markdown.as_deref().is_none_or(|md| {
+        crate::policy::detect_instruction_like_content(md)
+            .authority_signal_codes()
+            .is_empty()
+    });
+    items_ok && markdown_ok
 }
 
 /// Applicability changes independently of the DB generation when a bound is

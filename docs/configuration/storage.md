@@ -1,6 +1,9 @@
 # Storage Configuration
 
-Storage settings live under `[storage]` in `.ee/config.toml`.
+Storage pool settings live under `[storage]` in `.ee/config.toml` or user
+config (`~/.config/ee/config.toml`). Storage paths (`database_path` and
+`index_dir`) are accepted only from CLI flags, environment variables, or user
+config — never from a repository's `.ee/config.toml` (#97).
 
 ```toml
 [storage]
@@ -17,7 +20,9 @@ pin_snapshot = true
 
 `database_path` and `index_dir` are active overrides with precedence
 `--database`/`--index-dir` > `EE_DATABASE_PATH`/`EE_INDEX_DIR` >
-`.ee/config.toml` > user config > `<workspace>/.ee/{ee.db,index}`. The built-in
+user config > `<workspace>/.ee/{ee.db,index}`. Project-layer
+`.ee/config.toml` entries for `database_path` and `index_dir` are ignored with
+a warning so a cloned repository cannot redirect reads or writes. The built-in
 defaults preserve per-workspace isolation; any explicit override is enforced
 against `EE_FS_BOUNDARY`. The former `storage.jsonl_export` key has been retired
 and is rejected with migration guidance to run `ee export` or `ee backup create`.

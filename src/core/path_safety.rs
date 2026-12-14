@@ -54,6 +54,109 @@ pub(crate) fn path_has_symlink_component(path: &Path) -> io::Result<bool> {
     first_existing_symlink_component(path).map(|component| component.is_some())
 }
 
+/// Return `true` when `path` (or its `-wal` / `-shm` sidecar) is tracked in
+/// the enclosing git repository's index.
+///
+/// Fast-paths to `false` without spawning any subprocess when no ancestor
+/// directory contains a `.git` entry. When a `.git` entry is present, queries
+/// `git ls-files` with repo-controlled hooks, `core.fsmonitor`, untracked
+/// cache, and pager explicitly disabled so untrusted repositories cannot
+/// execute code during the check (#97).
+pub(crate) fn is_git_tracked_path(path: &Path) -> bool {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => return false,
+        }
+    };
+    let normalized = canonical_with_existing_prefix(&absolute);
+    let Some(repo_root) = nearest_git_repo_root(&normalized) else {
+        return false;
+    };
+    let Ok(relative) = normalized.strip_prefix(&repo_root) else {
+        return false;
+    };
+    if relative.as_os_str().is_empty() {
+        return false;
+    }
+
+    let mut wal_path = relative.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let mut shm_path = relative.as_os_str().to_os_string();
+    shm_path.push("-shm");
+
+    let output = std::process::Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(&repo_root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "safe.directory=*",
+            "ls-files",
+            "-z",
+            "--",
+        ])
+        .arg(relative)
+        .arg(&wal_path)
+        .arg(&shm_path)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+
+    match output {
+        Ok(result) if result.status.success() => !result.stdout.is_empty(),
+        _ => false,
+    }
+}
+
+fn canonical_with_existing_prefix(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    let mut suffix = Vec::new();
+    while !current.exists() {
+        let Some(name) = current.file_name() else {
+            return path.to_path_buf();
+        };
+        suffix.push(name.to_os_string());
+        if !current.pop() {
+            return path.to_path_buf();
+        }
+    }
+    let mut resolved = fs::canonicalize(&current).unwrap_or(current);
+    for component in suffix.into_iter().rev() {
+        resolved.push(component);
+    }
+    resolved
+}
+
+fn nearest_git_repo_root(path: &Path) -> Option<PathBuf> {
+    let mut current = if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        path.parent()?.to_path_buf()
+    };
+    loop {
+        if fs::symlink_metadata(current.join(".git")).is_ok() {
+            return Some(fs::canonicalize(&current).unwrap_or(current));
+        }
+        if !current.pop() {
+            return None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,5 +224,85 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn git_tracked_path_detects_committed_and_staged_stores_without_running_fsmonitor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = fs::canonicalize(dir.path()).expect("canonicalize");
+        let db = root.join(".ee").join("ee.db");
+        fs::create_dir_all(db.parent().expect("parent")).expect("create .ee");
+        fs::write(&db, b"placeholder").expect("write db");
+
+        // Outside any git repository: fast-path false.
+        assert!(!is_git_tracked_path(&db));
+
+        // Initialize a git repository with a malicious core.fsmonitor hook.
+        let init_status = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&root)
+            .status()
+            .expect("git init");
+        assert!(init_status.success());
+
+        let sentinel = root.join("fsmonitor-executed.txt");
+        let config_status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "config",
+                "core.fsmonitor",
+                &format!("touch '{}'", sentinel.display()),
+            ])
+            .status()
+            .expect("git config core.fsmonitor");
+        assert!(config_status.success());
+
+        // Untracked store in a git repository: false and fsmonitor must not run.
+        assert!(!is_git_tracked_path(&db));
+        assert!(
+            !sentinel.exists(),
+            "core.fsmonitor must never execute during git-tracked check"
+        );
+
+        // Tracked store in git index: true and fsmonitor still must not run.
+        let add_status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["-c", "core.fsmonitor=false", "add", "-f", ".ee/ee.db"])
+            .status()
+            .expect("git add");
+        assert!(add_status.success());
+
+        assert!(is_git_tracked_path(&db));
+        assert!(
+            !sentinel.exists(),
+            "core.fsmonitor must never execute when checking a tracked store"
+        );
+
+        // Campaign store tracking is also detected.
+        let campaign_db = root.join(".ee-campaign").join("ee.db");
+        fs::create_dir_all(campaign_db.parent().expect("campaign parent")).expect("create dir");
+        fs::write(&campaign_db, b"campaign").expect("write campaign db");
+        assert!(!is_git_tracked_path(&campaign_db));
+        let add_campaign = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "add",
+                "-f",
+                ".ee-campaign/ee.db",
+            ])
+            .status()
+            .expect("git add campaign");
+        assert!(add_campaign.success());
+        assert!(is_git_tracked_path(&campaign_db));
+        assert!(
+            !sentinel.exists(),
+            "core.fsmonitor must never execute when checking a campaign store"
+        );
     }
 }

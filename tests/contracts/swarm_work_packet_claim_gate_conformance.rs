@@ -1663,10 +1663,11 @@ fn actionable_queue_collection_is_read_only_and_records_command_ids() -> TestRes
     let context = "actionable no-mutation fixture";
     let stdout = string_at(&fixture, "/scriptStdout", context)?;
 
-    // The repo root ships scripts/br_retry.sh, so the collector takes the
-    // first-class script path; the recording runner proves the only command
-    // it ever issues is the read-only queue probe.
-    let options = SwarmBriefCollectOptions::for_workspace(repo_root());
+    // When a caller explicitly opts into the repo script path, the recording
+    // runner proves the only command it ever issues is the read-only queue
+    // probe. Default options never execute workspace scripts (#97).
+    let mut options = SwarmBriefCollectOptions::for_workspace(repo_root());
+    options.allow_workspace_br_retry_script = true;
     let runner = RecordingRunner {
         responses: vec![(
             "bash".to_owned(),
@@ -1793,6 +1794,7 @@ fn requested_candidate_hydration_escapes_bounded_recommendation_and_queue_projec
 
     let mut options = SwarmBriefCollectOptions::for_workspace(tempdir.path());
     options.enabled_sources = [SwarmBriefSourceKind::Beads].into_iter().collect();
+    options.allow_workspace_br_retry_script = true;
     let runner = recording_runner_from_fixture(&fixture, context)?;
     let mut expected_calls = runner.scripted_commands();
 

@@ -5894,8 +5894,8 @@ mod tests {
         let local_id = seed_handoff_workspace(&connection, &workspace, 9101)?;
         let foreign_id = seed_handoff_workspace(&connection, &workspace.join("foreign"), 9102)?;
         connection.close().map_err(|error| error.to_string())?;
-        fs::write(
-            workspace.join(".ee/config.toml"),
+        let _user_cfg = crate::core::config_surface::install_test_user_config(
+            &workspace,
             "[storage]\ndatabase_path = 'selected.db'\n",
         )
         .map_err(|error| error.to_string())?;
@@ -5975,8 +5975,8 @@ mod tests {
         let capsule_path = create_test_capsule(&workspace, false, None)?;
         let database = workspace.join(".ee/ee.db");
         let before = fs::read(&database).map_err(|error| error.to_string())?;
-        fs::write(
-            workspace.join(".ee/config.toml"),
+        let _missing_cfg = crate::core::config_surface::install_test_user_config(
+            &workspace,
             "[storage]\ndatabase_path = 'missing.db'\n",
         )
         .map_err(|error| error.to_string())?;
@@ -6027,8 +6027,9 @@ mod tests {
         );
 
         for configuration in ["[storage]\ndatabase_path = ''\n", "[storage\n"] {
-            fs::write(workspace.join(".ee/config.toml"), configuration)
-                .map_err(|error| error.to_string())?;
+            let _invalid_cfg =
+                crate::core::config_surface::install_test_user_config(&workspace, configuration)
+                    .map_err(|error| error.to_string())?;
             assert!(matches!(
                 resume_handoff(&options),
                 Err(DomainError::Configuration { .. })

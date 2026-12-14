@@ -227,8 +227,7 @@ pub const METHOD_WRITE_JOURNAL: &str = "ee.daemon.write_journal";
 pub const METHOD_WRITE_JOURNAL_V2: &str = "ee.daemon.write_journal.v2";
 
 /// The daemon validates the caller-selected store before accepting a write.
-pub const DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1: &str =
-    "ee.daemon.journal_storage_binding.v1";
+pub const DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1: &str = "ee.daemon.journal_storage_binding.v1";
 
 /// Error code returned when journal write params cannot be decoded or the
 /// requested database does not match the daemon's configured store.
@@ -2834,6 +2833,11 @@ fn dispatch_memory_read(request: &DaemonRequest) -> DaemonResponse {
             .map_err(|error| format!("Workspace is unavailable: {error}"))?;
         let database =
             canonical_contained_path(&workspace, &workspace.join(".ee/ee.db"), "database")?;
+        if !crate::core::config_surface::allow_tracked_store_from_env()
+            && crate::core::path_safety::is_git_tracked_path(&database)
+        {
+            return Err(crate::core::config_surface::git_tracked_store_refusal_message(&database));
+        }
         let (response, markdown) = if request.method == METHOD_ORIENT_HOOK {
             let params: DaemonOrientHookParams = serde_json::from_value(request.params.clone())
                 .map_err(|error| format!("Invalid orientation request: {error}"))?;
@@ -8543,10 +8547,14 @@ fn daemon_method_authority(method: &str) -> Option<DaemonAuthority> {
         METHOD_CAPABILITIES | METHOD_ECHO | METHOD_SHUTDOWN | METHOD_TELEMETRY => {
             Some(DaemonAuthority::SameUid)
         }
-        METHOD_CONTEXT | METHOD_SEARCH | METHOD_PACK_SEARCH | METHOD_WRITE
-        | METHOD_WRITE_JOURNAL | METHOD_WRITE_JOURNAL_V2 | METHOD_ORIENT_HOOK | METHOD_RECALL => {
-            Some(DaemonAuthority::SameUidWorkspace)
-        }
+        METHOD_CONTEXT
+        | METHOD_SEARCH
+        | METHOD_PACK_SEARCH
+        | METHOD_WRITE
+        | METHOD_WRITE_JOURNAL
+        | METHOD_WRITE_JOURNAL_V2
+        | METHOD_ORIENT_HOOK
+        | METHOD_RECALL => Some(DaemonAuthority::SameUidWorkspace),
         _ => None,
     }
 }
@@ -17281,7 +17289,11 @@ mod tests {
             let fixture = DaemonRememberReportFixture::new();
             fixture.seed_recent_memories("Preserve the original source.", None, 1);
             let before = fs::read(&fixture.database_path).unwrap();
-            fs::write(fixture.workspace_path.join(".ee/config.toml"), config).unwrap();
+            let _user_cfg = crate::core::config_surface::install_test_user_config(
+                &fixture.workspace_path,
+                config,
+            )
+            .unwrap();
             let mut keyed = fixture.params("A missing configured store must refuse the write.");
             keyed.idempotency_key = Some("missing-configured-key".to_owned());
             for result in [
@@ -17325,7 +17337,11 @@ mod tests {
             "[storage]\ndatabase_path = \"escape/ee.db\"\n",
             "[storage]\nindex_dir = \"escape/missing/index\"\n",
         ] {
-            fs::write(fixture.workspace_path.join(".ee/config.toml"), config).unwrap();
+            let _user_cfg = crate::core::config_surface::install_test_user_config(
+                &fixture.workspace_path,
+                config,
+            )
+            .unwrap();
             let mut keyed =
                 fixture.params("Configured paths retain the daemon workspace boundary.");
             keyed.idempotency_key = Some("confined-key".to_owned());
@@ -17354,6 +17370,7 @@ mod tests {
     struct DaemonRememberReportFixture {
         _directory: tempfile::TempDir,
         _embedder_guard: crate::core::index::TestWorkspaceEmbedderStackGuard,
+        _user_config_guard: Option<crate::core::config_surface::TestUserConfigGuard>,
         workspace_path: PathBuf,
         database_path: PathBuf,
         workspace_id: String,
@@ -17387,6 +17404,7 @@ mod tests {
             Self {
                 _directory: directory,
                 _embedder_guard: embedder_guard,
+                _user_config_guard: None,
                 workspace_path,
                 database_path,
                 workspace_id,
@@ -17410,11 +17428,13 @@ mod tests {
                 )
                 .expect("selected workspace identity");
             connection.close().expect("close selected DB");
-            fs::write(
-                self.workspace_path.join(".ee/config.toml"),
-                "[storage]\ndatabase_path = \"selected-store/ee.db\"\nindex_dir = \"selected-index/nested\"\n",
-            )
-            .expect("configured storage");
+            self._user_config_guard = Some(
+                crate::core::config_surface::install_test_user_config(
+                    &self.workspace_path,
+                    "[storage]\ndatabase_path = \"selected-store/ee.db\"\nindex_dir = \"selected-index/nested\"\n",
+                )
+                .expect("configured storage"),
+            );
             self.database_path = database;
             default_database
         }

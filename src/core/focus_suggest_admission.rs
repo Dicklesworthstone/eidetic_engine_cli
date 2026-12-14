@@ -286,8 +286,8 @@ mod tests {
         use crate::core::focus::{FocusScope, FocusSetOptions, set_focus};
 
         let store = Store::at("selected.db");
-        std::fs::write(
-            store.workspace.join(".ee/config.toml"),
+        let _user_cfg = crate::core::config_surface::install_test_user_config(
+            &store.workspace,
             "[storage]\ndatabase_path = 'selected.db'\n",
         )
         .unwrap();
@@ -362,8 +362,11 @@ mod tests {
             93,
             "Default-store memory must not replace configured authority.",
         );
-        let config = store.workspace.join(".ee/config.toml");
-        std::fs::write(&config, "[storage]\ndatabase_path = 'missing.db'\n").unwrap();
+        let _missing_cfg = crate::core::config_surface::install_test_user_config(
+            &store.workspace,
+            "[storage]\ndatabase_path = 'missing.db'\n",
+        )
+        .unwrap();
         let report = suggest_focus(&store.options()).unwrap();
         assert!(report.recommendations.is_empty());
         assert!(
@@ -375,7 +378,11 @@ mod tests {
         assert!(!store.workspace.join("missing.db").exists());
         assert!(store.db.get_memory(&id).unwrap().is_some());
 
-        std::fs::write(&config, "[storage]\ndatabase_path = [\n").unwrap();
+        let _malformed_cfg = crate::core::config_surface::install_test_user_config(
+            &store.workspace,
+            "[storage]\ndatabase_path = [\n",
+        )
+        .unwrap();
         let error = suggest_focus(&store.options()).unwrap_err();
         assert!(matches!(error, DomainError::Configuration { .. }));
         assert!(store.db.get_memory(&id).unwrap().is_some());
