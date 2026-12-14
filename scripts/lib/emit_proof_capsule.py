@@ -1996,6 +1996,12 @@ def _recovery_reductions(recovery: dict[str, Any], mode: str) -> dict[str, int]:
 
 def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> None:
     """Require one successful observation per store and operation, including both pack attempts."""
+    if (recovery.get("operating_profile") != "workstation"
+            or not _is_strict_int(recovery.get("candidate_pool")) or recovery["candidate_pool"] != 96
+            or not _is_strict_int(recovery.get("pack_tokens")) or recovery["pack_tokens"] != 1600):
+        raise ValueError("recovery did not use the fixed workload")
+    pack_limits = dict(candidate_pool=96, pack_tokens=1600)
+    search_profile = dict(operating_profile="workstation", profile_source="workspace_config")
     expected = {}
     for mode in ("none", "minimal"):
         arm = recovery[mode]
@@ -2036,6 +2042,12 @@ def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> 
                 or not _is_strict_int(command["exit"]) or command["exit"] != 0 or "error_code" in command
                 or type(seconds) not in (float, int) or not 0 <= seconds < math.inf):
             raise ValueError("inconsistent recovery command outcome")
+        operation = phase.partition(".")[2].partition(".")[0]
+        if operation in ("pack", "search"):
+            required = pack_limits if operation == "pack" else search_profile
+            actual = {key: command.get(key) for key in required}
+            if _judgment_digest(actual) != _judgment_digest(required):
+                raise ValueError("recovery command used a different profile or budget")
 
 
 def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], spans: int) -> None:
@@ -3099,9 +3111,13 @@ def self_test() -> int:
                 phases[f"{store}.pack.{query}.1"] = phases[f"{store}.pack.{query}.2"] = None
                 phases[f"{store}.search.{query}"] = "success"
         measured["recovery"] = {
+            "operating_profile": "workstation", "candidate_pool": 96, "pack_tokens": 1600,
             "divergent": 0, "search_divergent": 0, "source_spans_checked": 4,
             "checked_evidence": {store: dict(pack=4, search=2) for store in stores},
-            "commands": [dict(phase=phase, status=status, exit=0, seconds=0.1)
+            "commands": [dict(phase=phase, status=status, exit=0, seconds=0.1,
+                              **(dict(candidate_pool=96, pack_tokens=1600) if ".pack." in phase else
+                                 dict(operating_profile="workstation", profile_source="workspace_config")
+                                 if ".search." in phase else {}))
                          for phase, status in phases.items()],
             "none": dict(export=unchanged, restore=unchanged, verify_issues=[], inventory=inventory),
             "minimal": dict(
@@ -3156,6 +3172,13 @@ def self_test() -> int:
         check("a recovery query without support can have zero selected evidence", True)
         for label, path, value in (
             ("recovery drift", ("recovery", "divergent"), 1),
+            ("different operating profile", ("recovery", "operating_profile"), "portable"),
+            ("unbound candidate pool", ("recovery", "candidate_pool"), None),
+            ("different token budget", ("recovery", "pack_tokens"), 800),
+            ("capped first pack", ("recovery", "commands", 9, "candidate_pool"), 48),
+            ("float repeat budget", ("recovery", "commands", 10, "pack_tokens"), 1600.0),
+            ("missing search profile", ("recovery", "commands", 11, "operating_profile"), None),
+            ("uncontrolled search profile", ("recovery", "commands", 11, "profile_source"), "host_probe"),
             ("unstable pack", ("recovery", "repeat_mismatch"), {"store": "source"}),
             ("search drift", ("recovery", "search_divergent"), 1),
             ("empty recovery", ("recovery", "comparisons"), []),

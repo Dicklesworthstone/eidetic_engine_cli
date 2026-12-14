@@ -1374,6 +1374,31 @@ def recovery_selected_ranks(items):
     return selected
 
 
+# Hold the recovery workload constant even if available host memory changes
+# between subprocesses. Earlier retrieval measurements retain their defaults.
+# Optional later retention writes use the same pinned source workspace.
+RECOVERY_PROFILE = "workstation"
+RECOVERY_POOL = 96
+RECOVERY_TOKENS = 1600
+
+
+def recovery_pack_clock(instant):
+    """Reproduce the explicit v7 reference_time component from src/core/context.rs."""
+    if not isinstance(instant, str):
+        raise ValueError("missing recovery time")
+    when = datetime.datetime.fromisoformat(instant)
+    if when.tzinfo != datetime.timezone.utc or when.isoformat(timespec="milliseconds") != instant:
+        raise ValueError("expected a UTC recovery time with millisecond precision")
+    canonical = instant.removesuffix("+00:00") + "Z"
+    fields = (b"schema", b"ee.pack.hash_input.v7", b"component", b"reference_time",
+              b"mode", b"explicit", b"instant", canonical.encode())
+    encoded = b"".join(len(field).to_bytes(8, "little") + field for field in fields)
+    digest = importlib.import_module("check-readme-invariants").blake3_hex(encoded)
+    epoch = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+    return dict(recency_minute=(when - epoch) // datetime.timedelta(minutes=1),
+                reference_time="blake3:" + digest)
+
+
 def recovery_explanation(data, key, task_hash, budget, used, selected):
     """Bind a native why-not result to its target and the observed restored pack.
 
@@ -1406,7 +1431,8 @@ def recovery_explanation(data, key, task_hash, budget, used, selected):
     if reason == "omitted_by_candidate_pool":
         cutoff = data.get("candidatePoolCutoff")
         if (not isinstance(cutoff, dict) or type(cutoff.get("rank")) is not int
-                or type(cutoff.get("limit")) is not int or not 0 < cutoff["limit"] < cutoff["rank"]):
+                or type(cutoff.get("limit")) is not int or cutoff["limit"] != RECOVERY_POOL
+                or cutoff["rank"] <= cutoff["limit"] or "scores" in data):
             raise Harness("missing or inconsistent recovery candidate cutoff")
         result.update(candidate_rank=cutoff["rank"], candidate_limit=cutoff["limit"])
     elif "candidatePoolCutoff" in data:
@@ -1502,7 +1528,7 @@ def recovery_search_diff(before, after):
             "restored_digest": recovery_digest(after)}
 
 
-def recovery_observation(phase, rc, body, seconds):
+def recovery_observation(phase, rc, body, seconds, *, clock=None, query=None):
     """Keep failure diagnostics without retaining a query, path, or error message."""
     def label(value):
         return value if isinstance(value, str) and re.fullmatch("[a-z][a-z0-9_]{0,63}", value) else None
@@ -1511,6 +1537,43 @@ def recovery_observation(phase, rc, body, seconds):
     status = label(data.get("status")) if isinstance(data, dict) else None
     receipt = {"phase": phase, "exit": rc, "status": status, "seconds": seconds}
     if not rc and isinstance(data, dict) and body.get("success") is True:
+        operation = phase.partition(".")[2].partition(".")[0]
+        if operation == "pack":
+            request, pack = data.get("request"), data.get("pack")
+            budget = pack.get("budget") if isinstance(pack, dict) else None
+            audit = pack.get("selectionAudit") if isinstance(pack, dict) else None
+            if (not isinstance(request, dict) or not isinstance(budget, dict)
+                    or not isinstance(audit, dict) or "status" in data
+                    or type(request.get("candidatePool")) is not int or request["candidatePool"] != RECOVERY_POOL
+                    or type(request.get("maxTokens")) is not int or request["maxTokens"] != RECOVERY_TOKENS
+                    or type(budget.get("maxTokens")) is not int or budget["maxTokens"] != RECOVERY_TOKENS
+                    or type(budget.get("usedTokens")) is not int or not 0 <= budget["usedTokens"] <= RECOVERY_TOKENS
+                    or type(audit.get("budgetUsed")) is not int or audit["budgetUsed"] != budget["usedTokens"]):
+                receipt["error_code"] = "recovery_pack_limits_mismatch"
+                return receipt, None
+            receipt.update(candidate_pool=request["candidatePool"], pack_tokens=budget["maxTokens"])
+            snapshot = pack.get("snapshotIdentity")
+            components = snapshot.get("components") if isinstance(snapshot, dict) else None
+            minute = request.get("recencyReferenceUnixMinute")
+            if (clock is None or type(minute) is not int or minute != clock["recency_minute"]
+                    or not isinstance(components, dict) or snapshot.get("inputSchema") != "ee.pack.hash_input.v7"
+                    or components.get("referenceTime") != clock["reference_time"]):
+                receipt["error_code"] = "recovery_pack_clock_mismatch"
+                return receipt, None
+            receipt.update(recency_minute=minute, reference_time=components["referenceTime"])
+            if not query or request.get("query") != query or pack.get("query") != query:
+                receipt["error_code"] = "recovery_query_mismatch"
+                return receipt, None
+        elif operation == "search":
+            runtime = data.get("profileRuntime")
+            if (not isinstance(runtime, dict) or runtime.get("activeProfile") != RECOVERY_PROFILE
+                    or runtime.get("source") != "workspace_config" or status != "success"):
+                receipt["error_code"] = "recovery_profile_mismatch"
+                return receipt, None
+            receipt.update(operating_profile=runtime["activeProfile"], profile_source=runtime["source"])
+            if not query or data.get("query") != query:
+                receipt["error_code"] = "recovery_query_mismatch"
+                return receipt, None
         return receipt, data
     error = body.get("error") if isinstance(body, dict) else None
     error = error if isinstance(error, dict) else {}
@@ -1534,12 +1597,15 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
     report["workers"] = workers
     # The recovery regression was observed at this fixed budget. It is a
     # separate workload from the main retrieval run's --pack-tokens.
-    report["pack_tokens"] = 1600
+    report.update(pack_tokens=RECOVERY_TOKENS, candidate_pool=RECOVERY_POOL,
+                  operating_profile=RECOVERY_PROFILE)
+    pack_args = ("--max-tokens", str(RECOVERY_TOKENS), "--candidate-pool", str(RECOVERY_POOL))
     pin_override = env.get("EE_READ_POOL_MAX_PIN_SECONDS")
     if pin_override is not None and not re.fullmatch("[0-9]{1,12}", pin_override):
         raise Harness("invalid recovery read snapshot lifetime")
     report["pin_override_seconds"] = int(pin_override) if pin_override is not None else None
     receipts = report["commands"] = []
+    clock = None
 
     def observe(phase, ws, *args):
         start = time.monotonic()
@@ -1548,7 +1614,8 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
         except Harness as error:
             return ({"phase": phase, "exit": None, "status": None,
                      "seconds": time.monotonic() - start, "error_code": error.code or "unknown"}, None)
-        return recovery_observation(phase, rc, body, seconds)
+        query = args[1] if args[0] in ("pack", "search") else None
+        return recovery_observation(phase, rc, body, seconds, clock=clock, query=query)
 
     def require_success(receipt, data):
         if data is None:
@@ -1621,10 +1688,21 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
         if any(actual.values()):
             raise Harness("restored identities, revisions or policy differ from the export")
     for name, ws in stores.items():
+        # Only generated workspaces reach this point. Never replace a
+        # pre-existing configuration, including one returned by restore.
+        directory = os.path.join(ws, ".ee")
+        assert_no_symlink_component(directory, "recovery workspace")
+        try:
+            with open(os.path.join(directory, "config.toml"), "x", encoding="utf-8") as config:
+                config.write(f'[profile]\nselected = "{RECOVERY_PROFILE}"\n')
+        except OSError as error:
+            raise Harness(f"cannot pin recovery profile for {name}",
+                          "recovery_profile_unavailable") from error
         checked[name] = {"pack": 0, "search": 0}
         if call(name + ".rebuild", ws, "index", "rebuild").get("status") != "success":
             raise Harness("recovered index rebuild did not succeed")
-    instant = report["as_of"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    instant = report["as_of"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
+    clock = recovery_pack_clock(instant)
     comparisons = report["comparisons"] = []
     admitted = {}
     restored_packs = {}
@@ -1633,7 +1711,7 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
         evidence = {}
         for attempt in (1, 2):
             responses = query_stores(f"pack.{q['id']}.{attempt}", "pack", q["query"], "--read-only",
-                                     "--as-of", instant, "--max-tokens", str(report["pack_tokens"]))
+                                     "--as-of", instant, *pack_args)
             for name, data in responses.items():
                 if "ledgerPackId" in data:
                     raise Harness("read-only recovery pack returned a persisted receipt")
@@ -1725,8 +1803,7 @@ def compare_recovery(ee, workspace, env, queries, report, *, source_digest, path
                     entry["same_identity_rank"] = retained
                     continue
                 receipt, data = observe(f"{mode}.why_not.{q['id']}.{rank}", stores[mode],
-                                        "why-not", key, "--task", q["query"], "--as-of", instant,
-                                        "--max-tokens", str(report["pack_tokens"]))
+                                        "why-not", key, "--task", q["query"], "--as-of", instant, *pack_args)
                 entry["command"] = receipt
                 entry["explanation"] = recovery_explanation(
                     require_success(receipt, data), key, task_hash, report["pack_tokens"], used, selected)
@@ -1943,7 +2020,7 @@ def main():
     parser.add_argument("--qualify-retention", action="store_true",
                         help="perform 200 additional writes on the isolated store after measuring quality")
     parser.add_argument("--compare-recovery", action="store_true",
-                        help="compare fixed-time packs and searches after private and minimal restores, "
+                        help="compare fixed-time packs and searches on the workstation profile (96 candidates, 1600 tokens), "
                              "then explain still-admitted evidence omissions with why-not")
     parser.add_argument("--selection-replay", action="store_true",
                         help="compare five-slot choices on real CASS search prefixes and measure request costs")
@@ -2886,6 +2963,58 @@ def self_test(ee=None, keep=False):
                 data is None and receipt["error_code"] == "unknown" and "private" not in json.dumps(receipt))
         receipt, data = recovery_observation("verify", 0, {"success": True, "data": {"status": "degraded"}}, 1.2)
         arm("degraded success remains visible", receipt["status"] == "degraded" and data == {"status": "degraded"})
+        # Two real CLI observations one millisecond apart had identical selections.
+        clock = recovery_pack_clock("2026-12-14T03:34:08.609+00:00")
+        reference = "blake3:b058869133a1f62a7e38dab54a43077ec3ef20f1cce9f86e915004e452e72496"
+        arm("explicit v7 clock matches the CLI", clock == dict(recency_minute=29953654, reference_time=reference))
+        snapshot = dict(inputSchema="ee.pack.hash_input.v7", components=dict(referenceTime=reference))
+        request = dict(candidatePool=96, maxTokens=1600, query="task", recencyReferenceUnixMinute=29953654)
+        limits = dict(request=request, pack=dict(query="task", snapshotIdentity=snapshot,
+                      budget=dict(maxTokens=1600, usedTokens=130), selectionAudit=dict(budgetUsed=130)))
+        profile = dict(activeProfile="workstation", source="workspace_config")
+        search_data = dict(status="success", profileRuntime=profile, query="task")
+
+        def observation(phase, payload):
+            return recovery_observation(phase, 0, dict(success=True, data=payload), 1.0, clock=clock, query="task")
+
+        for phase, payload, expected in (
+            ("source.pack.q00.1", limits, dict(candidate_pool=96, pack_tokens=1600, **clock)),
+            ("minimal.search.q00", search_data, dict(operating_profile="workstation", profile_source="workspace_config")),
+        ):
+            observed, data = observation(phase, payload)
+            arm(f"record actual limits for {phase}", data is payload and expected.items() <= observed.items())
+        for label, payload in (
+            ("portable cap", dict(limits, request=dict(request, candidatePool=48))),
+            ("float pool", dict(limits, request=dict(request, candidatePool=96.0))),
+            ("token request", dict(limits, request=dict(request, maxTokens=800))),
+            ("budget", dict(limits, pack=dict(limits["pack"], budget=dict(maxTokens=800, usedTokens=130)))),
+            ("audit", dict(limits, pack=dict(limits["pack"], selectionAudit=dict(budgetUsed=131)))),
+            ("missing request", dict(limits, request=None)),
+        ):
+            observed, data = observation("minimal.pack.q00.2", payload)
+            arm(f"reject inconsistent {label}", data is None and observed["error_code"] == "recovery_pack_limits_mismatch")
+        later = "blake3:f8a4ed7aa2d5ca892eab359368ba9c4f784b0520989624c264ba622fe6143c6e"
+        for label, payload in (
+            ("wrong minute", dict(limits, request=dict(request, recencyReferenceUnixMinute=29953655))),
+            ("float minute", dict(limits, request=dict(request, recencyReferenceUnixMinute=29953654.0))),
+            ("absent snapshot", dict(limits, pack=dict(limits["pack"], snapshotIdentity=None))),
+            ("wrong schema", dict(limits, pack=dict(limits["pack"], snapshotIdentity=dict(snapshot, inputSchema=None)))),
+            ("same minute, different instant", dict(limits, pack=dict(limits["pack"], snapshotIdentity=dict(
+                snapshot, components=dict(referenceTime=later))))),
+        ):
+            observed, data = observation("source.pack.q00.1", payload)
+            arm(f"reject {label}", data is None and observed["error_code"] == "recovery_pack_clock_mismatch")
+        for phase, payload in (
+            ("none.pack.q00.1", dict(limits, request=dict(request, query="other"))),
+            ("minimal.pack.q00.2", dict(limits, pack=dict(limits["pack"], query="other"))),
+            ("source.search.q00", dict(search_data, query="other")),
+        ):
+            observed, data = observation(phase, payload)
+            arm(f"reject wrong query for {phase}", data is None and observed["error_code"] == "recovery_query_mismatch"
+                and "other" not in json.dumps(observed))
+        for runtime in (None, dict(profile, source="host_probe"), dict(profile, activeProfile="portable")):
+            observed, data = observation("none.search.q00", dict(search_data, profileRuntime=runtime))
+            arm("reject unpinned recovery search", data is None and observed["error_code"] == "recovery_profile_mismatch")
         before = {"a": original, "b": quarantined}
         arm("unchanged restored inventory", not any(recovery_diff(before, before).values()))
         delta = recovery_diff(before, {"a": denied, "b": denied})
@@ -3048,6 +3177,8 @@ def self_test(ee=None, keep=False):
                                      candidate_rank=97, candidate_limit=96))
         for label, changed in (
             ("missing cutoff", dict(trimmed, candidatePoolCutoff=None)),
+            ("different effective pool", dict(trimmed, candidatePoolCutoff=dict(rank=97, limit=48))),
+            ("unearned selection scores", dict(trimmed, scores=dict(targetRelevance=0.5))),
             ("inside pool", dict(trimmed, candidatePoolCutoff=dict(rank=96, limit=96))),
             ("boolean limit", dict(trimmed, candidatePoolCutoff=dict(rank=97, limit=True))),
             ("unexpected cutoff", dict(miss, candidatePoolCutoff=trimmed["candidatePoolCutoff"])),
