@@ -52,6 +52,11 @@ ISOLATED_SHARED_LIBS = (
     "e2e_lib/agent_ergonomics_lib.sh",
 )
 
+XDG_DATA_HOME_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])XDG_DATA_HOME=")
+HOME_OR_XDG_CONFIG_ASSIGN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:HOME|XDG_CONFIG_HOME)="
+)
+
 
 def strip_comments(text: str) -> str:
     lines: list[str] = []
@@ -74,8 +79,8 @@ def is_isolated_shell_script(text: str) -> bool:
         return True
     if "ee_isolate_data_dirs" in code:
         return True
-    has_xdg_data = "XDG_DATA_HOME=" in code
-    has_home_or_config = ("HOME=" in code) or ("XDG_CONFIG_HOME=" in code)
+    has_xdg_data = bool(XDG_DATA_HOME_ASSIGN_RE.search(code))
+    has_home_or_config = bool(HOME_OR_XDG_CONFIG_ASSIGN_RE.search(code))
     return has_xdg_data and has_home_or_config
 
 
@@ -224,6 +229,16 @@ def self_test() -> int:
             "explicit HOME + XDG_DATA_HOME isolates",
             '#!/usr/bin/env bash\nexport HOME="$TMP/home"\nexport XDG_DATA_HOME="$TMP/data"\n"$EE_BIN" status --json\n',
             0,
+        ),
+        (
+            "explicit XDG_DATA_HOME + XDG_CONFIG_HOME isolates",
+            '#!/usr/bin/env bash\nexport XDG_DATA_HOME="$TMP/data"\nexport XDG_CONFIG_HOME="$TMP/config"\n"$EE_BIN" status --json\n',
+            0,
+        ),
+        (
+            "XDG_DATA_HOME alone is NOT isolation",
+            '#!/usr/bin/env bash\nexport XDG_DATA_HOME="$TMP/data"\n"$EE_BIN" status --json\n',
+            1,
         ),
         (
             "EE_EMBED_DOWNLOAD alone is NOT isolation",

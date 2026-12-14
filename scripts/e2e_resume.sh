@@ -66,8 +66,8 @@ ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-resume-e2e.XXXXXX")"
 WS="${ROOT}/ws"
 LOG_DIR="${ROOT}/logs"
 EVENT_LOG="${LOG_DIR}/events.jsonl"
-export XDG_DATA_HOME="${ROOT}/xdg"
-mkdir -p "${WS}" "${LOG_DIR}" "${XDG_DATA_HOME}"
+ee_isolate_data_dirs "${ROOT}"
+mkdir -p "${WS}" "${LOG_DIR}"
 : >"${EVENT_LOG}"
 
 event() {
