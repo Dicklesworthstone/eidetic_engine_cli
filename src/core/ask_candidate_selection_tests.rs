@@ -471,3 +471,53 @@ fn shared_conflict_gate_rejects_non_finite_values() {
         }
     }
 }
+
+#[test]
+fn unanswered_questions_do_not_consume_the_bounded_answer_slots() {
+    let mut request = request();
+    request.min_confidence = 0.0;
+    let mut rows: Vec<_> = (0..ASK_CANDIDATE_SCAN_CAP + 40)
+        .map(|index| {
+            candidate(
+                &format!("question-{index:05}"),
+                "Run cargo fmt before release?",
+            )
+        })
+        .collect();
+    rows.push(candidate("answer", "Run cargo fmt before release."));
+    for _ in 0..2 {
+        let selected = select_candidates(
+            &request,
+            &tokenize_for_ask(&request.question),
+            &rows,
+            2,
+        )
+        .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].memory_id, "answer");
+        let report = evaluate_ask(&request, &rows);
+        assert!(!report.abstained && !report.extractiveness_violated);
+        assert_eq!(report.citations.len(), 1);
+        assert_eq!(report.citations[0].memory_id, "answer");
+        rows.reverse();
+    }
+}
+
+#[test]
+fn omitted_questions_still_participate_in_full_source_identity_validation() {
+    let rows = [
+        candidate("same", "Which backend?"),
+        candidate("same", "Should we use mysql?"),
+        candidate("answer", "Run cargo fmt before release."),
+    ];
+    for limit in [0, 1, ASK_CANDIDATE_SCAN_CAP] {
+        assert!(matches!(
+            select_candidates(&request(), &[], &rows, limit),
+            Err(SelectionError::AmbiguousSource)
+        ));
+    }
+    let report = evaluate_ask(&request(), &rows);
+    assert!(report.abstained && report.extractiveness_violated);
+    assert!(report.citations.is_empty());
+    assert_eq!(report.candidates_scanned, rows.len());
+}

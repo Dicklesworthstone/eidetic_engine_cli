@@ -88,10 +88,10 @@ pub(super) fn preserve_distinct_answers<'a>(
         {
             continue;
         }
-        let entry = RankedCandidate {
-            candidate,
-            score: best_span_score(request, question_terms, candidate, scorer),
+        let Some(score) = best_span_score(request, question_terms, candidate, scorer) else {
+            continue;
         };
+        let entry = RankedCandidate { candidate, score };
         if !entry.score.is_finite() || entry.score <= 0.0 || entry.score < request.min_confidence {
             continue;
         }
@@ -151,7 +151,7 @@ fn corroborated_answers<'a>(
     limit: usize,
     support_limit: usize,
 ) -> Vec<RankedCandidate<'a>> {
-    use crate::core::ask::{segment_spans, tokenize_for_ask};
+    use crate::core::ask::{answer_spans, tokenize_for_ask};
 
     let max_support = support_limit.min(limit);
     if max_support < 2 {
@@ -180,14 +180,16 @@ fn corroborated_answers<'a>(
             // chunk_by only yields nonempty slices, ordered by source ID
             // within one body/confidence/trust/feedback signature.
             let first = signature[0];
-            let score = best_span_score(request, question_terms, first, scorer);
+            let Some(score) = best_span_score(request, question_terms, first, scorer) else {
+                continue;
+            };
             if !score.is_finite() || score <= 0.0 || score >= request.min_confidence {
                 continue;
             }
             // Clustering requires a posting hit even for exact copies. A
             // symbol-only span (or all stopwords) cannot corroborate merely
             // because a semantic scorer returns a positive number for it.
-            let support_score = segment_spans(&first.content)
+            let support_score = answer_spans(&first.content)
                 .into_iter()
                 .filter_map(|(start, end)| {
                     let text = &first.content[start..end];

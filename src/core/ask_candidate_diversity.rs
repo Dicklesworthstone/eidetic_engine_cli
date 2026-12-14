@@ -48,13 +48,10 @@ pub(super) fn preserve_independent_support<'a>(
     let mut representatives: BTreeMap<&str, RankedCandidate<'a>> = BTreeMap::new();
     let mut best: BTreeSet<RankedCandidate<'a>> = BTreeSet::new();
     for candidate in unique.values().copied() {
-        if candidate.content.trim().is_empty() {
+        let Some(score) = best_span_score(request, question_terms, candidate, scorer) else {
             continue;
-        }
-        let entry = RankedCandidate {
-            candidate,
-            score: best_span_score(request, question_terms, candidate, scorer),
         };
+        let entry = RankedCandidate { candidate, score };
         if entry.score < minimum {
             continue;
         }

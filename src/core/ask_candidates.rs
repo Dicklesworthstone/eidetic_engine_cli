@@ -9,8 +9,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use super::{
-    AskCandidate, AskContradiction, AskRequest, SpanScorer, has_negation, same_conflict_topic,
-    score_candidate_span, score_span, segment_spans, tokenize_for_ask, trust_tilt,
+    AskCandidate, AskContradiction, AskRequest, SpanScorer, answer_spans, has_negation,
+    same_conflict_topic, score_candidate_span, score_span, tokenize_for_ask, trust_tilt,
 };
 
 #[path = "ask_candidate_diversity.rs"]
@@ -68,8 +68,8 @@ fn best_span_score(
     question_terms: &[String],
     candidate: &AskCandidate,
     scorer: SpanScorer<'_>,
-) -> f32 {
-    segment_spans(&candidate.content)
+) -> Option<f32> {
+    answer_spans(&candidate.content)
         .into_iter()
         .map(|(start, end)| {
             score_candidate_span(
@@ -80,7 +80,7 @@ fn best_span_score(
                 scorer,
             )
         })
-        .fold(0.0, f32::max)
+        .reduce(f32::max)
 }
 
 /// Admit relevant independent sources, protecting supported opposition.
@@ -135,13 +135,10 @@ pub(super) fn select_candidates_with_scorer<'a>(
 
     let mut retained: BinaryHeap<RankedCandidate<'a>> = BinaryHeap::new();
     for candidate in unique.values().copied() {
-        if candidate.content.trim().is_empty() {
+        let Some(score) = best_span_score(request, question_terms, candidate, scorer) else {
             continue;
-        }
-        let ranked = RankedCandidate {
-            candidate,
-            score: best_span_score(request, question_terms, candidate, scorer),
         };
+        let ranked = RankedCandidate { candidate, score };
         if retained.len() < limit {
             retained.push(ranked);
         } else if let Some(mut worst) = retained.peek_mut()
@@ -244,15 +241,17 @@ fn preserve_linked_opposition<'a>(
         let Some(&other) = unique.get(other_id.as_str()) else {
             continue;
         };
-        if other.content.trim().is_empty()
-            || conflict_score(
-                anchor.score,
-                anchor.candidate.confidence * trust_tilt(&anchor.candidate.trust_class),
-                other.confidence * trust_tilt(&other.trust_class),
-                link.confidence,
-                request.min_confidence,
-            )
-            .is_none()
+        let Some(score) = best_span_score(request, question_terms, other, scorer) else {
+            continue;
+        };
+        if conflict_score(
+            anchor.score,
+            anchor.candidate.confidence * trust_tilt(&anchor.candidate.trust_class),
+            other.confidence * trust_tilt(&other.trust_class),
+            link.confidence,
+            request.min_confidence,
+        )
+        .is_none()
         {
             continue;
         }
@@ -264,7 +263,7 @@ fn preserve_linked_opposition<'a>(
             let last = ranked.len() - 1;
             ranked[last] = RankedCandidate {
                 candidate: other,
-                score: best_span_score(request, question_terms, other, scorer),
+                score,
             };
             ranked.sort();
         }
@@ -299,20 +298,19 @@ fn preserve_inferred_opposition<'a>(
     }
     // Match all_spans' raw-score anchor, including its earliest-byte tie
     // break. The candidate's first sentence need not be its best answer.
-    let Some((start, end)) =
-        segment_spans(&anchor.candidate.content)
-            .into_iter()
-            .find(|&(start, end)| {
-                score_candidate_span(
-                    request,
-                    anchor.candidate,
-                    question_terms,
-                    &anchor.candidate.content[start..end],
-                    scorer,
-                )
-                .total_cmp(&anchor.score)
-                    == Ordering::Equal
-            })
+    let Some((start, end)) = answer_spans(&anchor.candidate.content)
+        .into_iter()
+        .find(|&(start, end)| {
+            score_candidate_span(
+                request,
+                anchor.candidate,
+                question_terms,
+                &anchor.candidate.content[start..end],
+                scorer,
+            )
+            .total_cmp(&anchor.score)
+                == Ordering::Equal
+        })
     else {
         return;
     };
@@ -321,7 +319,7 @@ fn preserve_inferred_opposition<'a>(
     let anchor_negated = has_negation(anchor_text);
     let mut opposition: Option<RankedCandidate<'a>> = None;
     for candidate in unique.values().copied() {
-        for (start, end) in segment_spans(&candidate.content) {
+        for (start, end) in answer_spans(&candidate.content) {
             let text = &candidate.content[start..end];
             let numeric_opposition = super::numeric_conflict(anchor_text, text);
             if (has_negation(text) == anchor_negated
@@ -354,10 +352,13 @@ fn preserve_inferred_opposition<'a>(
     }
     // Only the candidate is reserved; its body, byte offsets, trust and
     // confidence remain unchanged. Rank it by its best span as usual.
+    let Some(score) = best_span_score(request, question_terms, opposition.candidate, scorer) else {
+        return;
+    };
     let last = ranked.len() - 1;
     ranked[last] = RankedCandidate {
         candidate: opposition.candidate,
-        score: best_span_score(request, question_terms, opposition.candidate, scorer),
+        score,
     };
     ranked.sort();
 }

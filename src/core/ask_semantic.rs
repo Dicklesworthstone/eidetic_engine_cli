@@ -18,8 +18,8 @@ use crate::search::Embedder;
 
 use super::{
     AskCandidate, AskReport, AskRequest, SPAN_W1_LEXICAL, SPAN_W2_SEMANTIC, SPAN_W3_TRUST,
-    evaluate_ask, evaluate_ask_scored, jaccard_similarity, native, question_coverage,
-    segment_spans, selection, tokenize_for_ask, trust_tilt,
+    answer_spans, evaluate_ask, evaluate_ask_scored, jaccard_similarity, native, question_coverage,
+    selection, tokenize_for_ask, trust_tilt,
 };
 
 const EMBEDDING_BATCH_SIZE: usize = 64;
@@ -72,6 +72,20 @@ pub fn evaluate_ask_with_local_model(
     let caller_cx = Cx::current();
     if caller_cx.as_ref().is_some_and(|cx| checkpoint(cx).is_err()) {
         return finish_evaluation(request, candidates, Err(SemanticFailure::Cancelled));
+    }
+    if candidates
+        .iter()
+        .all(|candidate| answer_spans(&candidate.content).is_empty())
+    {
+        // No answer evidence means no model work is applicable, not that the
+        // model failed. Preserve the ordinary abstention and identity checks.
+        return finish_evaluation(
+            request,
+            candidates,
+            Ok(SemanticScores {
+                by_text: BTreeMap::new(),
+            }),
+        );
     }
     let selected = crate::core::index::local_read_only_embedder(connection, workspace_id);
     // A cancelled model load must not become a successful lexical answer just
@@ -259,23 +273,24 @@ impl<'a> SemanticScores<'a> {
         embedder: &dyn Embedder,
     ) -> Result<Self, SemanticFailure> {
         checkpoint(cx)?;
-        let space = SemanticSpace::capture(cx, embedder)?;
-        let query = embed_one(cx, embedder, &space, question).await?;
-        let query_norm = vector_norm_squared(&query, space.dimension)
-            .filter(|norm| *norm > 0.0)
-            .ok_or(SemanticFailure::Unavailable)?;
-
         let texts: BTreeSet<&'a str> = candidates
             .iter()
             .flat_map(|candidate| {
-                segment_spans(&candidate.content)
+                answer_spans(&candidate.content)
                     .into_iter()
                     .map(move |(start, end)| &candidate.content[start..end])
             })
             .collect();
         if texts.is_empty() {
-            return Err(SemanticFailure::Unavailable);
+            return Ok(Self {
+                by_text: BTreeMap::new(),
+            });
         }
+        let space = SemanticSpace::capture(cx, embedder)?;
+        let query = embed_one(cx, embedder, &space, question).await?;
+        let query_norm = vector_norm_squared(&query, space.dimension)
+            .filter(|norm| *norm > 0.0)
+            .ok_or(SemanticFailure::Unavailable)?;
         let texts: Vec<_> = texts.into_iter().collect();
         let mut by_text = BTreeMap::new();
         for batch in texts.chunks(EMBEDDING_BATCH_SIZE) {
@@ -620,6 +635,41 @@ mod runtime_tests {
     }
 
     #[test]
+    fn semantic_inference_sees_answers_but_never_unanswered_questions() {
+        let _ambient = Cx::set_current(None);
+        let (mut request, mut rows) = fixture();
+        request.min_confidence = 0.0;
+        let answer = rows[0].content.clone();
+        let question = "Should we run cargo fmt on source before release?";
+        rows[0].content = question.to_owned();
+        let empty_model = RuntimeProbe::new(false);
+        let empty = evaluate_with_prepared_model(&request, &rows, &empty_model, None).unwrap();
+        assert!(empty.abstained && !empty.extractiveness_violated);
+        assert!(!empty.semantic_degraded, "no evidence is not a model failure");
+        assert_eq!(empty.confidence, 0.0);
+        assert_eq!(empty_model.calls.load(Ordering::SeqCst), 0);
+
+        rows[0].content = format!("{question} {answer}");
+        let mixed_model = RuntimeProbe::new(false);
+        let mixed = evaluate_with_prepared_model(&request, &rows, &mixed_model, None).unwrap();
+        assert!(!mixed.abstained && !mixed.semantic_degraded);
+        assert_eq!(
+            mixed_model.calls.load(Ordering::SeqCst),
+            2,
+            "query plus the one answer span"
+        );
+        assert_eq!(mixed.citations.len(), 1);
+        let citation = &mixed.citations[0];
+        assert_eq!(citation.text, answer);
+        assert_eq!(citation.byte_start, question.len() + 1);
+        assert_eq!(
+            rows[0].content.get(citation.byte_start..citation.byte_end),
+            Some(answer.as_str())
+        );
+        assert!(Cx::current().is_none());
+    }
+
+    #[test]
     fn existing_caller_cancellation_is_not_replaced_by_a_new_budget() {
         let _ambient = Cx::set_current(None);
         let (request, rows) = fixture();
@@ -719,7 +769,7 @@ mod runtime_tests {
         let texts: BTreeSet<_> = rows
             .iter()
             .flat_map(|row| {
-                segment_spans(&row.content)
+                answer_spans(&row.content)
                     .into_iter()
                     .map(move |(start, end)| &row.content[start..end])
             })

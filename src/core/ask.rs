@@ -325,6 +325,17 @@ pub struct AskReport {
 /// This is an evidence segmenter, not a Markdown renderer: block quotes,
 /// indented code and nested container syntax are not interpreted.
 pub fn segment_spans(content: &str) -> Vec<(usize, usize)> {
+    segment_spans_inner(content, false)
+}
+
+/// Questions remain useful curation evidence, but cannot answer or corroborate
+/// an ask. Exclude them before scoring: a zero score would still admit them
+/// when the caller requests a zero confidence floor.
+fn answer_spans(content: &str) -> Vec<(usize, usize)> {
+    segment_spans_inner(content, true)
+}
+
+fn segment_spans_inner(content: &str, omit_questions: bool) -> Vec<(usize, usize)> {
     let bytes = content.as_bytes();
     let mut spans = Vec::new();
     let mut prose_start = 0;
@@ -348,7 +359,7 @@ pub fn segment_spans(content: &str) -> Vec<(usize, usize)> {
                     fence = None;
                 }
             } else if marker != b'`' || !bytes[tail..next_line].contains(&b'`') {
-                segment_ask_prose(&mut spans, content, prose_start, line_start);
+                segment_ask_prose(&mut spans, content, prose_start, line_start, omit_questions);
                 fence = Some((line_start, marker, width));
             }
         }
@@ -360,7 +371,7 @@ pub fn segment_spans(content: &str) -> Vec<(usize, usize)> {
         // sentence or the first accidental triple-backtick inside its body.
         push_span(&mut spans, content, block_start, bytes.len());
     } else {
-        segment_ask_prose(&mut spans, content, prose_start, bytes.len());
+        segment_ask_prose(&mut spans, content, prose_start, bytes.len(), omit_questions);
     }
     spans
 }
@@ -385,24 +396,30 @@ fn ask_fence_line(bytes: &[u8], start: usize, end: usize) -> Option<(u8, usize, 
     (width >= 3).then_some((marker, width, tail))
 }
 
-fn segment_ask_prose(spans: &mut Vec<(usize, usize)>, content: &str, start: usize, end: usize) {
+fn segment_ask_prose(
+    spans: &mut Vec<(usize, usize)>,
+    content: &str,
+    start: usize,
+    end: usize,
+    omit_questions: bool,
+) {
     let bytes = content.as_bytes();
     let mut paragraph_start = start;
     let mut line_start = start;
     while line_start < end {
         let next_line = advance_to_newline(bytes, line_start).min(end);
         if content[line_start..next_line].trim().is_empty() {
-            segment_ask_sentences(spans, content, paragraph_start, line_start);
+            segment_ask_sentences(spans, content, paragraph_start, line_start, omit_questions);
             paragraph_start = next_line;
         } else if ask_list_content_start(bytes, line_start, next_line).is_some()
             && paragraph_start < line_start
         {
-            segment_ask_sentences(spans, content, paragraph_start, line_start);
+            segment_ask_sentences(spans, content, paragraph_start, line_start, omit_questions);
             paragraph_start = line_start;
         }
         line_start = next_line;
     }
-    segment_ask_sentences(spans, content, paragraph_start, end);
+    segment_ask_sentences(spans, content, paragraph_start, end, omit_questions);
 }
 
 /// Return the first byte after a list marker, not the beginning of the span.
@@ -474,7 +491,13 @@ fn ask_byte_is_escaped(bytes: &[u8], start: usize, position: usize) -> bool {
     slashes % 2 == 1
 }
 
-fn segment_ask_sentences(spans: &mut Vec<(usize, usize)>, content: &str, start: usize, end: usize) {
+fn segment_ask_sentences(
+    spans: &mut Vec<(usize, usize)>,
+    content: &str,
+    start: usize,
+    end: usize,
+    omit_questions: bool,
+) {
     let bytes = content.as_bytes();
     let code_ends = ask_inline_code_ends(bytes, start, end);
     let mut span_start = start;
@@ -492,6 +515,17 @@ fn segment_ask_sentences(spans: &mut Vec<(usize, usize)>, content: &str, start: 
             }
             continue;
         }
+        if omit_questions
+            && let Some(question_end) = ask_question_end(content, i, end)
+            && !ask_byte_is_escaped(bytes, start, i)
+        {
+            // The following answer may start lowercase. Preserve its original
+            // byte range while omitting the question and its closing delimiters.
+            let following = content[question_end..end].trim_start();
+            i = end - following.len();
+            span_start = i;
+            continue;
+        }
         if matches!(bytes[i], b'.' | b'!' | b'?')
             && !ask_byte_is_escaped(bytes, start, i)
             && !(bytes[i] == b'.' && is_abbreviation_end(content, i))
@@ -499,7 +533,7 @@ fn segment_ask_sentences(spans: &mut Vec<(usize, usize)>, content: &str, start: 
             let remainder = &content[i + 1..end];
             let following = remainder.trim_start();
             if following.len() != remainder.len()
-                && following.chars().next().is_none_or(char::is_uppercase)
+                && (omit_questions || following.chars().next().is_none_or(char::is_uppercase))
             {
                 push_span(spans, content, span_start, i + 1);
                 i = end - following.len();
@@ -510,6 +544,29 @@ fn segment_ask_sentences(spans: &mut Vec<(usize, usize)>, content: &str, start: 
         i += char_len_at(bytes, i);
     }
     push_span(spans, content, span_start, end);
+}
+
+fn ask_question_end(content: &str, position: usize, end: usize) -> Option<usize> {
+    let mut chars = content[position..end].char_indices();
+    let (_, first) = chars.next()?;
+    if !matches!(first, '?' | '？' | '؟') {
+        return None;
+    }
+    // Code has already been protected by the segmenter. Closing quotation or
+    // Markdown punctuation does not make a prose question an assertion.
+    // An embedded question mark in a URL or operator is not a boundary.
+    for (offset, ch) in chars {
+        if ch.is_whitespace() {
+            return Some(position + offset);
+        }
+        if !matches!(
+            ch,
+            '?' | '？' | '؟' | '!' | '！' | '"' | '\'' | '”' | '’' | ')' | ']' | '}' | '*' | '_'
+        ) {
+            return None;
+        }
+    }
+    Some(end)
 }
 
 fn push_span(spans: &mut Vec<(usize, usize)>, content: &str, start: usize, end: usize) {
@@ -721,6 +778,46 @@ mod code_evidence_segmentation_tests {
                 body
             );
         }
+    }
+
+    #[test]
+    fn answer_segmentation_omits_questions_without_changing_source_segmentation() {
+        let text = "  Which backend?\r\nThe backend is mysql.  ";
+        assert_eq!(slices(text), ["Which backend?", "The backend is mysql."]);
+        for (text, answer) in [
+            (text, "The backend is mysql."),
+            ("Which backend? mysql is the backend.", "mysql is the backend."),
+            ("The backend is mysql. which backend?", "The backend is mysql."),
+            ("The backend is mysql. \"Which backend?\"", "The backend is mysql."),
+            ("**Which backend?**\u{2003}Use mysql.", "Use mysql."),
+            ("“Which backend?” Use mysql.", "Use mysql."),
+            ("Quel serveur？\r\nUtiliser mysql.", "Utiliser mysql."),
+            ("أي خادم؟ mysql.", "mysql."),
+        ] {
+            let ranges = answer_spans(text);
+            assert_eq!(ranges.len(), 1, "{text:?}");
+            let (start, end) = ranges[0];
+            assert_eq!(text.get(start..end), Some(answer));
+            assert_eq!(start, text.find(answer).expect("answer remains in the source"));
+        }
+    }
+
+    #[test]
+    fn literal_question_marks_remain_answer_evidence() {
+        for text in [
+            "Use `read()?` before parsing.",
+            "Use ``value ` key? next`` for the literal.",
+            "Use https://example.test/search?q=mysql for lookup.",
+            "The literal suffix is \\?",
+            "```rust\nlet value = read()?;\n```",
+            "~~~text\nA literal question?\n~~~",
+            "````text\n```\nA literal question?",
+        ] {
+            assert_eq!(answer_spans(text), [(0, text.len())], "{text:?}");
+        }
+        assert!(answer_spans("Should we use `read()?`?").is_empty());
+        assert!(answer_spans("- Which backend?").is_empty());
+        assert!(answer_spans("postgres? mysql?").is_empty());
     }
 }
 
@@ -1147,7 +1244,7 @@ fn evaluate_ask_inner(
     // Score every span of every candidate
     let mut all_spans: Vec<AskSpan> = Vec::new();
     for candidate in candidates {
-        let span_ranges = segment_spans(&candidate.content);
+        let span_ranges = answer_spans(&candidate.content);
         for (start, end) in span_ranges {
             let text = candidate.content[start..end].to_owned();
             let score = score_candidate_span(request, candidate, &question_terms, &text, scorer);
@@ -1233,7 +1330,7 @@ fn evaluate_ask_inner(
 
         let counterfactual_hint = if nearest_evidence.is_empty() {
             format!(
-                "no memory mentions {}; the corpus has no stored evidence for this question",
+                "the corpus has no stored answer evidence for {}",
                 request.question.trim()
             )
         } else {

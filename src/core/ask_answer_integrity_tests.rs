@@ -357,3 +357,119 @@ fn subthreshold_opposition_does_not_suppress_a_supported_answer() {
     assert_eq!(report.citations.len(), 1);
     assert_eq!(report.citations[0].memory_id, "format");
 }
+
+#[test]
+fn question_only_evidence_abstains_even_with_a_zero_confidence_floor() {
+    for minimum in [0.0, ASK_MIN_CONFIDENCE_DEFAULT, 1.0] {
+        let mut request = request("Which backend?");
+        request.min_confidence = minimum;
+        let rows = [
+            candidate("question-a", "Which backend?"),
+            candidate("question-b", "**Which backend?**"),
+            candidate("question-c", "Which backend？"),
+        ];
+        let report = evaluate_ask(&request, &rows);
+        assert!(report.abstained && !report.extractiveness_violated);
+        assert_eq!(report.confidence, 0.0);
+        assert!(report.answer_text.is_none());
+        assert!(report.citations.is_empty());
+        assert!(report.sides.is_none());
+        assert!(!report.conflict_detected);
+        assert!(report.nearest_evidence.as_ref().unwrap().is_empty());
+        assert_eq!(report.candidates_scanned, rows.len());
+        assert!(
+            report
+                .counterfactual_hint
+                .as_deref()
+                .unwrap()
+                .contains("no stored answer evidence")
+        );
+    }
+}
+
+#[test]
+fn mixed_question_and_answer_cites_only_the_original_answer_bytes() {
+    for (body, answer) in [
+        (
+            "Should mysql be the backend? mysql is the backend.",
+            "mysql is the backend.",
+        ),
+        (
+            "The backend is mysql. should mysql be the backend?",
+            "The backend is mysql.",
+        ),
+        (
+            "  Quel serveur mysql？\r\nCafé deployments use mysql.  ",
+            "Café deployments use mysql.",
+        ),
+    ] {
+        let rows = [candidate("answer", body)];
+        let report = evaluate_ask(&request("mysql"), &rows);
+        assert!(!report.abstained && !report.extractiveness_violated);
+        assert_eq!(report.citations.len(), 1);
+        let citation = &report.citations[0];
+        assert_eq!(citation.text, answer);
+        assert_eq!(citation.byte_start, body.find(answer).unwrap());
+        assert_eq!(
+            body.get(citation.byte_start..citation.byte_end),
+            Some(answer)
+        );
+        assert_eq!(citation.provenance_uri, rows[0].provenance_uri);
+    }
+}
+
+#[test]
+fn copied_questions_cannot_corroborate_an_insufficient_assertion() {
+    let request = request("alpha beta gamma delta");
+    let mut answer = candidate("answer", "Alpha beta.");
+    answer.confidence = 0.5;
+    let baseline = evaluate_ask(&request, &[answer.clone()]);
+    assert!(baseline.abstained);
+    let mut rows = vec![answer];
+    for index in 0..20 {
+        let mut question = candidate(&format!("question-{index}"), "Alpha beta?");
+        question.confidence = 0.5;
+        rows.push(question);
+    }
+    for _ in 0..2 {
+        let report = evaluate_ask(&request, &rows);
+        assert!(report.abstained && !report.extractiveness_violated);
+        assert_eq!(report.confidence, baseline.confidence);
+        assert_eq!(report.confidence_components.corroboration, 1.0);
+        assert_eq!(
+            report.nearest_evidence.as_ref().unwrap()[0].memory_id,
+            "answer"
+        );
+        rows.reverse();
+    }
+}
+
+#[test]
+fn an_unanswered_question_cannot_supply_inferred_or_linked_opposition() {
+    let rows = [
+        candidate("answer", "Run cargo fmt before release."),
+        candidate("question", "Never run cargo fmt before release?"),
+    ];
+    let mut request = request("Run cargo fmt before release");
+    let baseline = evaluate_ask(&request, &rows[..1]);
+    assert!(!baseline.abstained);
+    for explicit in [false, true] {
+        if explicit {
+            request.contradictions.push(AskContradiction {
+                id: "question-link".to_owned(),
+                src_memory_id: "answer".to_owned(),
+                dst_memory_id: "question".to_owned(),
+                confidence: 1.0,
+                source: "human".to_owned(),
+            });
+        }
+        let report = evaluate_ask(&request, &rows);
+        assert!(!report.abstained && !report.extractiveness_violated);
+        assert!(!report.conflict_detected);
+        assert!(report.conflict_link.is_none());
+        assert!(report.sides.is_none());
+        assert_eq!(report.confidence, baseline.confidence);
+        assert_eq!(report.citations.len(), 1);
+        assert_eq!(report.citations[0].memory_id, "answer");
+    }
+}
