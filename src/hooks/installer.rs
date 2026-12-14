@@ -2732,7 +2732,7 @@ fn harness_hook_snippets(target: HarnessHookTarget, ee_binary: &Path) -> Vec<Har
             timeout_seconds: 10,
             async_hook: false,
             installable: true,
-            purpose: "Capture non-zero Bash command outcomes through `ee journal append --source hook` without blocking the harness.".to_owned(),
+            purpose: "Capture Bash command failures through `ee journal append --source hook` without blocking the harness.".to_owned(),
         },
         HarnessHookSnippet {
             id: "ee-ambient-session-orient".to_owned(),
@@ -3221,14 +3221,24 @@ if not isinstance(response, dict):
 # text format override a structured PostToolUse result from Codex.
 event = data.get("hook_event_name") or data.get("hookEventName")
 if event == "PostToolUseFailure" or (event is None and not response):
+    if data.get("is_interrupt") is True:
+        sys.exit(0)
     error = data.get("error")
-    if not isinstance(error, str) or not error.startswith("Exit code "):
+    if not isinstance(error, str) or not error.strip():
         sys.exit(0)
-    first_line, _, stderr_tail = error.partition("\n")
-    code = first_line[len("Exit code "):].rstrip("\r")
-    if len(code) > 19 or not code.isascii() or not code.isdecimal():
+    if error.startswith("Exit code "):
+        first_line, _, stderr_tail = error.partition("\n")
+        code = first_line[len("Exit code "):].rstrip("\r")
+        if len(code) > 19 or not code.isascii() or not code.isdecimal():
+            sys.exit(0)
+        exit_code = int(code)
+    elif event == "PostToolUseFailure":
+        # Shell startup failures have no process exit status. The explicit
+        # failure event is the evidence; preserve its diagnostic unchanged.
+        exit_code = None
+        stderr_tail = error
+    else:
         sys.exit(0)
-    exit_code = int(code)
 else:
     exit_code = response.get("exit_code", response.get("exitCode", response.get("status")))
     if isinstance(exit_code, bool) or not isinstance(exit_code, (int, str)):
@@ -3238,7 +3248,7 @@ else:
     except Exception:
         sys.exit(0)
     stderr_tail = str(response.get("stderr") or response.get("stderr_tail") or response.get("output") or "")
-if exit_code == 0 or not -(1 << 63) <= exit_code < (1 << 63):
+if exit_code is not None and (exit_code == 0 or not -(1 << 63) <= exit_code < (1 << 63)):
     sys.exit(0)
 command = str(tool_input.get("command") or "")
 cwd = data.get("cwd") or ""
@@ -3253,7 +3263,7 @@ try:
 except UnicodeEncodeError:
     session = ""
 entry = {
-    "body": "Harness observed a non-zero Bash exit code.",
+    "body": "Harness observed a Bash command failure.",
     "kind": "command_failure",
     "sessionKey": session or None,
     "cmd": command or None,
@@ -4054,6 +4064,8 @@ fn is_legacy_unmanaged_ee_hook_command(command: &str, snippet: &HarnessHookSnipp
             "4219e17718541be71bec15cb0c4cb74c0216661853e7d1e507b8075fea3f0014",
         ],
         "ee-journal-bash-failure" => &[
+            // Complete wrapper before preserving failures without an exit code.
+            "560c3976e1bdacf71b7a44befc15eda45864bbaa2f205c07af6ecf16a25e237d",
             // v0.20.0 on PostToolUse, then the first failure-event wrapper.
             "da06ee2e086dc8a8e8acd3d531eb2bff0ae5c419fa2028261205f74d27d33dde",
             "563ab24983fbe13bf0d64bd0f6b399212b7eb91505dc4afd612838c2ca95649b",
@@ -7033,13 +7045,49 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
             "Exit code 1_2",
             "Exit code 2 failed",
             "Exit code 9223372036854775808",
-            "interrupted\nExit code 2",
         ] {
             events.push(serde_json::json!({
                 "hook_event_name": "PostToolUseFailure",
                 "tool_name": "Bash",
                 "tool_input": {"command": "ls missing"},
                 "error": error,
+            }));
+        }
+        for error in [
+            serde_json::json!(null),
+            serde_json::json!(""),
+            serde_json::json!(" \t\r\n"),
+            serde_json::json!(42),
+            serde_json::json!({}),
+            serde_json::json!([]),
+        ] {
+            events.push(serde_json::json!({
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls missing"},
+                "error": error,
+            }));
+        }
+        for event in [
+            None,
+            Some("PostToolUse"),
+            Some("PreToolUse"),
+            Some("PostToolBatch"),
+        ] {
+            events.push(serde_json::json!({
+                "hook_event_name": event,
+                "tool_name": "Bash",
+                "tool_input": {"command": "ls missing"},
+                "error": "spawn /bin/bash ENOENT",
+            }));
+        }
+        for error in ["Exit code 130\ninterrupted", "shell process aborted"] {
+            events.push(serde_json::json!({
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": {"command": "sleep 100"},
+                "error": error,
+                "is_interrupt": true,
             }));
         }
         events.push(serde_json::json!({
@@ -7117,6 +7165,54 @@ pathlib.Path("journal-hook-capture.json").write_text(json.dumps({"argv": sys.arg
             entry["stderrTail"],
             "ls: missing: No such file or directory"
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_shell_startup_failure_preserves_diagnostic_without_an_exit_code() -> TestResult {
+        let temp = TempDir::new().map_err(|error| error.to_string())?;
+        let binary = journal_hook_probe_binary(temp.path())?;
+        for error in [
+            "spawn /bin/bash ENOENT".to_owned(),
+            format!(
+                "  Failed to start shell\n{}\0diagnostic tail  ",
+                "失敗".repeat(1500)
+            ),
+        ] {
+            let event = serde_json::json!({
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "Bash",
+                "tool_input": {"command": "npm test"},
+                "error": error,
+                "is_interrupt": false,
+                "session_id": "shell-startup-failure",
+                "cwd": temp.path(),
+            });
+            let output =
+                run_python_hook_probe(post_bash_failure_python(), &event, temp.path(), &binary)?;
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.is_empty());
+            let captured: serde_json::Value = serde_json::from_slice(
+                &fs::read(temp.path().join("journal-hook-capture.json"))
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+            assert_eq!(
+                captured["argv"],
+                serde_json::json!(["journal", "append", "--stdin", "--source", "hook", "--json"])
+            );
+            let payload = captured["stdin"].as_str().ok_or("missing journal payload")?;
+            assert_eq!(payload.lines().count(), 1);
+            let entry: serde_json::Value =
+                serde_json::from_str(payload).map_err(|error| error.to_string())?;
+            assert!(entry["exitCode"].is_null());
+            assert_eq!(entry["kind"], "command_failure");
+            assert_eq!(entry["body"], "Harness observed a Bash command failure.");
+            assert_eq!(entry["stderrTail"], error);
+            assert_eq!(entry["cmd"], "npm test");
+            assert_eq!(entry["sessionKey"], "shell-startup-failure");
+        }
         Ok(())
     }
 

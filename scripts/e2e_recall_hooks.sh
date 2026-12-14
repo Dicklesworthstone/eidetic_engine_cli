@@ -317,4 +317,42 @@ assert_jq "$journal_out" '.data.entries[0] |
 log_event "recall_hooks_step" step post_tool_use_failure command "generated PostToolUseFailure command" exit_code "$post_rc" elapsed_ms 0 \
     assertion "journal capture recorded"
 
+step "capture a Claude shell startup failure without an exit status"
+startup_payload="$(jq -nc --arg cwd "$WS" '{
+    hook_event_name:"PostToolUseFailure",
+    tool_name:"Bash",
+    session_id:"recall-hooks-startup",
+    cwd:$cwd,
+    tool_input:{command:"npm test"},
+    error:"spawn /bin/bash ENOENT",
+    is_interrupt:false
+}')"
+startup_stdout="$LOG_DIR/shell_startup_failure.stdout.txt"
+startup_stderr="$LOG_DIR/shell_startup_failure.stderr.txt"
+run_json_hook "shell_startup_failure" "$post_cmd" "$startup_payload" "$startup_stdout" "$startup_stderr"
+startup_rc=$?
+assert_eq "$startup_rc" "0" "shell startup failure hook exits zero"
+assert_eq "$(cat "$startup_stdout" "$startup_stderr")" "" "startup failure hook stays silent"
+journal_out="$(ee_json journal list --workspace "$WS" --session recall-hooks-startup --json)"
+assert_jq "$journal_out" '.success == true and (.data.entries | length) == 1' \
+    "one shell startup failure stores exactly one session entry"
+assert_jq "$journal_out" '.data.entries[0] |
+    .source == "hook" and .kind == "command_failure" and .sessionKey == "recall-hooks-startup" and
+    .body == "Harness observed a Bash command failure." and
+    .structured.cmd == "npm test" and (.structured | has("exitCode")) and
+    .structured.exitCode == null and .structured.stderrTail == "spawn /bin/bash ENOENT"' \
+    "startup diagnostic is retained without a fabricated exit status"
+
+step "ignore an interrupted Claude failure event"
+interrupt_payload="$(jq -c '.is_interrupt = true' <<<"$startup_payload")"
+interrupt_stdout="$LOG_DIR/interrupted_failure.stdout.txt"
+interrupt_stderr="$LOG_DIR/interrupted_failure.stderr.txt"
+run_json_hook "interrupted_failure" "$post_cmd" "$interrupt_payload" "$interrupt_stdout" "$interrupt_stderr"
+interrupt_rc=$?
+assert_eq "$interrupt_rc" "0" "interrupted failure hook exits zero"
+assert_eq "$(cat "$interrupt_stdout" "$interrupt_stderr")" "" "interrupted failure hook stays silent"
+journal_out="$(ee_json journal list --workspace "$WS" --session recall-hooks-startup --json)"
+assert_jq "$journal_out" '.success == true and (.data.entries | length) == 1' \
+    "an interrupted failure event does not add a command failure"
+
 harness_summary

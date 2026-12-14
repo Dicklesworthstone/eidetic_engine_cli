@@ -17,10 +17,11 @@ a reviewed distillation or remember command promotes the evidence.
 
 ## Hook-Fed Capture
 
-After upgrading from v0.20.0, refresh the managed Claude Code hooks once.
-The settings file contains a copy of the old command, so replacing the
-binary alone leaves it on the success event. If you installed with
-`--settings-path`, use the same path for both commands.
+After upgrading, refresh the managed Claude Code hooks once. The settings
+file contains a copy of the hook command, so replacing the binary alone
+leaves the installed parser unchanged. Refreshing hooks from v0.20.0 also
+moves failure capture from the success event to the failure event. If you
+installed with `--settings-path`, use the same path for both commands.
 
 ```bash
 ee hook claude-code --print --workspace . --json
@@ -30,12 +31,17 @@ ee hook claude-code --install --workspace . --json
 Claude Code runs the Bash journal hook on `PostToolUseFailure`. The hook
 reads `tool_input.command`, takes the exit code from the first line of
 `error` (for example, `Exit code 2`), and sends the remaining lines as
-`stderrTail`. Successful Claude Bash calls skip the journal hook. Codex
-continues to use `PostToolUse` and the structured `tool_response` status.
+`stderrTail`. If the shell could not start and the failure event carries a
+diagnostic without an exit-code line, the hook preserves that diagnostic
+with `exitCode: null`. It skips events marked `is_interrupt: true` and
+successful Claude Bash calls. Codex continues to use `PostToolUse` and the
+structured `tool_response` status. Claude documents these failure payloads
+in its [hooks reference](https://code.claude.com/docs/en/hooks#posttoolusefailure).
 
 After a failed Bash command, check `ee journal list --workspace . --json`
-for a `command_failure` entry with source `hook` and the expected
-`structured.exitCode`.
+for a `command_failure` entry with source `hook`, the diagnostic in
+`structured.stderrTail`, and `structured.exitCode` when the process returned
+an exit status.
 
 Harness hooks should use the journal for ephemeral observations:
 
