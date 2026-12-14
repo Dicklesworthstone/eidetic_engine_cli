@@ -1,5 +1,33 @@
 # Migrating from `ee` v0.1 to v0.2 (bd-17c65.11.5 / K5)
 
+## Graph diff completeness
+
+`ee graph diff` now emits `ee.graph.diff.v2`. The historical
+`ee.graph.diff.v1` schema remains unchanged and exportable through
+`ee schema export`.
+
+Summary counts now describe the full comparison before any detail cap:
+community births/deaths can exceed 64, centrality movers can exceed 10,
+and `communitiesMatched` includes both changed and unchanged matches.
+Clients must use these counters rather than array lengths for totals.
+
+Structural and community detail arrays use `detailCap: 64`; centrality
+movers declare `moversCap: 10`. Changed matched-community details are now
+bounded too. The report's `truncated` object adds `communitiesMatched`,
+`communityBirths`, `communityDeaths`, `communityMembers`, and
+`centralityMovers`. Flags are true only when entries are omitted.
+
+Matched communities add full `joinedCount` and `leftCount`, with
+`joinedTruncated` and `leftTruncated`. Birth/death endpoints add
+`membersTruncated`, while `size` remains their full member count.
+`truncated.communityMembers` also covers clipped membership in a community
+omitted by the outer cap.
+
+All CLI selectors require distinct snapshots. A missing side or a pair
+that resolves to the same snapshot returns the existing low-severity
+`graph_diff_snapshot_missing` degradation with a refresh repair, including
+explicit identical IDs and `--since` at or after the newest snapshot.
+
 ## Daemon resident search response
 
 New daemons advertise and emit `ee.daemon.search.response.v4`. Its strict

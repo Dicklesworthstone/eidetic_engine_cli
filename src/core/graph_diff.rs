@@ -19,9 +19,11 @@ use fnx_classes::Graph;
 use fnx_runtime::CompatibilityMode;
 use serde::Serialize;
 
-/// Wire schema id for the diff report.
+/// Historical wire schema retained for schema export.
 pub const GRAPH_DIFF_SCHEMA_V1: &str = "ee.graph.diff.v1";
-/// Governor truncation point for every detail array (declared in the report).
+/// Wire schema with full summary counts and explicit detail truncation.
+pub const GRAPH_DIFF_SCHEMA_V2: &str = "ee.graph.diff.v2";
+/// Governor truncation point for structural and community detail arrays.
 pub const GRAPH_DIFF_DETAIL_CAP: usize = 64;
 /// Top-N centrality movers reported.
 pub const GRAPH_DIFF_MOVERS_CAP: usize = 10;
@@ -304,8 +306,13 @@ pub struct CommunityMatch {
     pub from_fingerprint: String,
     pub to_fingerprint: String,
     pub jaccard: f64,
+    /// Full membership churn counts, independent of the detail cap.
+    pub joined_count: usize,
+    pub left_count: usize,
     pub joined: Vec<String>,
     pub left: Vec<String>,
+    pub joined_truncated: bool,
+    pub left_truncated: bool,
 }
 
 /// A community present on only one side after fingerprint matching.
@@ -313,8 +320,10 @@ pub struct CommunityMatch {
 #[serde(rename_all = "camelCase")]
 pub struct CommunityEndpoint {
     pub fingerprint: String,
+    /// Full community size, independent of the member detail cap.
     pub size: usize,
     pub members: Vec<String>,
+    pub members_truncated: bool,
 }
 
 /// Community-level delta between two snapshots.
@@ -366,6 +375,7 @@ fn endpoint(members: &BTreeSet<String>) -> CommunityEndpoint {
         fingerprint: fingerprint(members),
         size: members.len(),
         members: listed,
+        members_truncated: members.len() > GRAPH_DIFF_DETAIL_CAP,
     }
 }
 
@@ -378,6 +388,22 @@ pub fn diff_communities(
     from_edges: &BTreeMap<String, DiffEdge>,
     to_edges: &BTreeMap<String, DiffEdge>,
 ) -> CommunityDelta {
+    diff_communities_with_counts(from_edges, to_edges).delta
+}
+
+/// Counts are captured before any outer detail arrays are bounded.
+struct CommunityDiff {
+    delta: CommunityDelta,
+    changed_count: usize,
+    birth_count: usize,
+    death_count: usize,
+    members_truncated: bool,
+}
+
+fn diff_communities_with_counts(
+    from_edges: &BTreeMap<String, DiffEdge>,
+    to_edges: &BTreeMap<String, DiffEdge>,
+) -> CommunityDiff {
     let from = louvain_from_edges(from_edges);
     let to = louvain_from_edges(to_edges);
 
@@ -413,6 +439,8 @@ pub fn diff_communities(
             unchanged += 1;
             continue;
         }
+        let joined_count = joined.len();
+        let left_count = left.len();
         let mut joined = joined;
         let mut left = left;
         joined.truncate(GRAPH_DIFF_DETAIL_CAP);
@@ -421,8 +449,12 @@ pub fn diff_communities(
             from_fingerprint: fingerprint(&from[i]),
             to_fingerprint: fingerprint(&to[j]),
             jaccard: overlap,
+            joined_count,
+            left_count,
             joined,
             left,
+            joined_truncated: joined_count > GRAPH_DIFF_DETAIL_CAP,
+            left_truncated: left_count > GRAPH_DIFF_DETAIL_CAP,
         });
     }
 
@@ -440,15 +472,30 @@ pub fn diff_communities(
         .collect();
     deaths.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
     births.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
+    matched.sort_by(|a, b| a.from_fingerprint.cmp(&b.from_fingerprint));
+    let changed_count = matched.len();
+    let birth_count = births.len();
+    let death_count = deaths.len();
+    // Include clipping in communities omitted by the outer cap as well.
+    let members_truncated = matched
+        .iter()
+        .any(|pair| pair.joined_truncated || pair.left_truncated)
+        || births.iter().chain(&deaths).any(|entry| entry.members_truncated);
     deaths.truncate(GRAPH_DIFF_DETAIL_CAP);
     births.truncate(GRAPH_DIFF_DETAIL_CAP);
-    matched.sort_by(|a, b| a.from_fingerprint.cmp(&b.from_fingerprint));
+    matched.truncate(GRAPH_DIFF_DETAIL_CAP);
 
-    CommunityDelta {
-        matched,
-        births,
-        deaths,
-        unchanged,
+    CommunityDiff {
+        delta: CommunityDelta {
+            matched,
+            births,
+            deaths,
+            unchanged,
+        },
+        changed_count,
+        birth_count,
+        death_count,
+        members_truncated,
     }
 }
 
@@ -462,7 +509,8 @@ pub struct CentralityMover {
     pub delta: f64,
 }
 
-/// Which detail arrays hit the governor cap.
+/// Which detail arrays omitted entries beyond their declared cap.
+/// Exactly-at-cap arrays are complete and therefore report false.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffTruncation {
@@ -470,6 +518,13 @@ pub struct DiffTruncation {
     pub nodes_removed: bool,
     pub edges_added: bool,
     pub edges_removed: bool,
+    /// Changed matched-community details; unchanged matches are only counted.
+    pub communities_matched: bool,
+    pub community_births: bool,
+    pub community_deaths: bool,
+    /// Any joined, left, or endpoint member list exceeded the detail cap.
+    pub community_members: bool,
+    pub centrality_movers: bool,
 }
 
 /// Reference to one side of the diff.
@@ -500,7 +555,7 @@ pub struct DiffSummary {
     pub centrality_omitted: usize,
 }
 
-/// The full `ee.graph.diff.v1` report payload.
+/// The full `ee.graph.diff.v2` report payload.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GraphDiffReport {
@@ -515,8 +570,10 @@ pub struct GraphDiffReport {
     pub edges_removed: Vec<DiffEdge>,
     pub communities: CommunityDelta,
     pub movers: Vec<CentralityMover>,
-    /// Governor truncation point for every detail array.
+    /// Governor truncation point for structural and community detail arrays.
     pub detail_cap: usize,
+    /// Separate, smaller cap for the most significant centrality movers.
+    pub movers_cap: usize,
     pub truncated: DiffTruncation,
 }
 
@@ -590,19 +647,20 @@ pub fn diff_snapshots(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.memory_id.cmp(&b.memory_id))
     });
+    let centrality_movers = movers.len();
     movers.truncate(GRAPH_DIFF_MOVERS_CAP);
 
-    let communities = diff_communities(&from.edges, &to.edges);
+    let community_diff = diff_communities_with_counts(&from.edges, &to.edges);
 
     let summary = DiffSummary {
         nodes_added: nodes_added_full.len(),
         nodes_removed: nodes_removed_full.len(),
         edges_added: edges_added_full.len(),
         edges_removed: edges_removed_full.len(),
-        communities_matched: communities.matched.len() + communities.unchanged,
-        community_births: communities.births.len(),
-        community_deaths: communities.deaths.len(),
-        centrality_movers: movers.len(),
+        communities_matched: community_diff.changed_count + community_diff.delta.unchanged,
+        community_births: community_diff.birth_count,
+        community_deaths: community_diff.death_count,
+        centrality_movers,
         centrality_omitted,
     };
     let truncated = DiffTruncation {
@@ -610,6 +668,11 @@ pub fn diff_snapshots(
         nodes_removed: nodes_removed_full.len() > GRAPH_DIFF_DETAIL_CAP,
         edges_added: edges_added_full.len() > GRAPH_DIFF_DETAIL_CAP,
         edges_removed: edges_removed_full.len() > GRAPH_DIFF_DETAIL_CAP,
+        communities_matched: community_diff.changed_count > GRAPH_DIFF_DETAIL_CAP,
+        community_births: community_diff.birth_count > GRAPH_DIFF_DETAIL_CAP,
+        community_deaths: community_diff.death_count > GRAPH_DIFF_DETAIL_CAP,
+        community_members: community_diff.members_truncated,
+        centrality_movers: centrality_movers > GRAPH_DIFF_MOVERS_CAP,
     };
 
     let mut nodes_added = nodes_added_full;
@@ -622,7 +685,7 @@ pub fn diff_snapshots(
     edges_removed.truncate(GRAPH_DIFF_DETAIL_CAP);
 
     GraphDiffReport {
-        schema: GRAPH_DIFF_SCHEMA_V1,
+        schema: GRAPH_DIFF_SCHEMA_V2,
         graph_type: graph_type.to_owned(),
         from: snapshot_ref(from),
         to: snapshot_ref(to),
@@ -631,9 +694,10 @@ pub fn diff_snapshots(
         nodes_removed,
         edges_added,
         edges_removed,
-        communities,
+        communities: community_diff.delta,
         movers,
         detail_cap: GRAPH_DIFF_DETAIL_CAP,
+        movers_cap: GRAPH_DIFF_MOVERS_CAP,
         truncated,
     }
 }
@@ -643,8 +707,9 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::{
-        COMMUNITY_MATCH_JACCARD_THRESHOLD, DiffEdge, GRAPH_DIFF_DETAIL_CAP, SnapshotGraphView,
-        diff_communities, diff_snapshots, edge_key, parse_snapshot_graph, snapshot_at_or_before,
+        COMMUNITY_MATCH_JACCARD_THRESHOLD, DiffEdge, GRAPH_DIFF_DETAIL_CAP, GRAPH_DIFF_MOVERS_CAP,
+        GRAPH_DIFF_SCHEMA_V2, SnapshotGraphView, diff_communities, diff_snapshots, edge_key,
+        parse_snapshot_graph, snapshot_at_or_before,
     };
     use std::collections::BTreeMap;
 
@@ -857,6 +922,191 @@ mod tests {
         assert_eq!(report.nodes_added.len(), GRAPH_DIFF_DETAIL_CAP);
         assert!(report.truncated.nodes_added);
         assert_eq!(report.detail_cap, GRAPH_DIFF_DETAIL_CAP);
+    }
+
+    fn star_groups(id: &str, version: u32, sizes: &[usize]) -> SnapshotGraphView {
+        let mut snapshot = view(id, version, &[], &[]);
+        for (group, size) in sizes.iter().copied().enumerate() {
+            let hub = format!("g{group:03}_n000");
+            for member in 0..size {
+                let node = format!("g{group:03}_n{member:03}");
+                snapshot.nodes.insert(node.clone(), None);
+                if member == 0 {
+                    continue;
+                }
+                let key = edge_key(&hub, &node, "related", false);
+                snapshot.edges.insert(
+                    key.clone(),
+                    DiffEdge {
+                        key,
+                        source: hub.clone(),
+                        target: node,
+                        relation: "related".to_owned(),
+                        directed: false,
+                    },
+                );
+            }
+        }
+        snapshot
+    }
+
+    #[test]
+    fn community_birth_and_death_totals_survive_detail_caps() {
+        let from = star_groups("from", 1, &[2]);
+        for count in [
+            GRAPH_DIFF_DETAIL_CAP - 1,
+            GRAPH_DIFF_DETAIL_CAP,
+            GRAPH_DIFF_DETAIL_CAP + 1,
+            GRAPH_DIFF_DETAIL_CAP + 2,
+        ] {
+            let to = star_groups("to", 2, &vec![2; count + 1]);
+            let forward = diff_snapshots("memory_links", &from, &to);
+            let reverse = diff_snapshots("memory_links", &to, &from);
+            assert_eq!(forward.summary.community_births, count);
+            assert_eq!(reverse.summary.community_deaths, count);
+            assert_eq!(forward.summary.communities_matched, 1);
+            assert_eq!(forward.communities.unchanged, 1);
+            assert_eq!(forward.communities.births.len(), count.min(GRAPH_DIFF_DETAIL_CAP));
+            assert_eq!(reverse.communities.deaths, forward.communities.births);
+            assert_eq!(forward.truncated.community_births, count > GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(reverse.truncated.community_deaths, count > GRAPH_DIFF_DETAIL_CAP);
+            assert!(!forward.truncated.community_deaths);
+            assert!(!forward.truncated.community_members);
+            assert_eq!(forward, diff_snapshots("memory_links", &from, &to));
+        }
+    }
+
+    #[test]
+    fn changed_community_details_are_bounded_without_losing_unchanged_totals() {
+        let unchanged = GRAPH_DIFF_DETAIL_CAP + 1;
+        for changed in [0, GRAPH_DIFF_DETAIL_CAP, GRAPH_DIFF_DETAIL_CAP + 1] {
+            let from = star_groups("from", 1, &vec![2; changed + unchanged]);
+            let mut sizes = vec![3; changed];
+            sizes.extend(vec![2; unchanged]);
+            let to = star_groups("to", 2, &sizes);
+            let report = diff_snapshots("memory_links", &from, &to);
+            assert_eq!(report.summary.communities_matched, changed + unchanged);
+            assert_eq!(report.communities.unchanged, unchanged);
+            assert_eq!(report.communities.matched.len(), changed.min(GRAPH_DIFF_DETAIL_CAP));
+            assert_eq!(report.truncated.communities_matched, changed > GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(report.summary.community_births, 0);
+            assert_eq!(report.summary.community_deaths, 0);
+            assert!(report.communities.matched.iter().all(|pair| {
+                pair.joined_count == 1
+                    && pair.joined.len() == 1
+                    && pair.left_count == 0
+                    && pair.left.is_empty()
+                    && !pair.joined_truncated
+                    && !pair.left_truncated
+            }));
+            let fingerprints: Vec<&str> = report
+                .communities
+                .matched
+                .iter()
+                .map(|pair| pair.from_fingerprint.as_str())
+                .collect();
+            assert!(fingerprints.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
+
+    #[test]
+    fn community_membership_churn_counts_and_flags_survive_nested_caps() {
+        let from = star_groups("from", 1, &[GRAPH_DIFF_DETAIL_CAP + 1]);
+        for joined in [GRAPH_DIFF_DETAIL_CAP, GRAPH_DIFF_DETAIL_CAP + 1] {
+            let to = star_groups("to", 2, &[GRAPH_DIFF_DETAIL_CAP + 1 + joined]);
+            let forward = diff_snapshots("memory_links", &from, &to);
+            let reverse = diff_snapshots("memory_links", &to, &from);
+            assert_eq!(forward.summary.communities_matched, 1);
+            assert_eq!(forward.communities.matched.len(), 1);
+            assert_eq!(reverse.communities.matched.len(), 1);
+            let growth = &forward.communities.matched[0];
+            let shrink = &reverse.communities.matched[0];
+            assert_eq!(growth.joined_count, joined);
+            assert_eq!(shrink.left_count, joined);
+            assert_eq!(growth.joined.len(), GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(shrink.left, growth.joined);
+            assert_eq!(growth.joined_truncated, joined > GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(shrink.left_truncated, joined > GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(forward.truncated.community_members, joined > GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(reverse.truncated.community_members, joined > GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(growth.left_count, 0);
+            assert_eq!(shrink.joined_count, 0);
+            assert!(!growth.left_truncated);
+            assert!(!shrink.joined_truncated);
+        }
+    }
+
+    #[test]
+    fn community_endpoint_sizes_and_flags_survive_member_caps() {
+        let empty = view("empty", 1, &[], &[]);
+        for size in [GRAPH_DIFF_DETAIL_CAP, GRAPH_DIFF_DETAIL_CAP + 1] {
+            let populated = star_groups("populated", 2, &[size]);
+            let birth = diff_snapshots("memory_links", &empty, &populated);
+            let death = diff_snapshots("memory_links", &populated, &empty);
+            assert_eq!(birth.summary.community_births, 1);
+            assert_eq!(birth.communities.births.len(), 1);
+            let endpoint = &birth.communities.births[0];
+            assert_eq!(endpoint.size, size);
+            assert_eq!(endpoint.members.len(), GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(endpoint.members_truncated, size > GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(birth.truncated.community_members, size > GRAPH_DIFF_DETAIL_CAP);
+            assert_eq!(death.communities.deaths, birth.communities.births);
+            assert_eq!(death.truncated.community_members, birth.truncated.community_members);
+        }
+    }
+
+    #[test]
+    fn clipped_members_in_omitted_communities_still_mark_the_report_incomplete() {
+        let empty = view("empty", 1, &[], &[]);
+        let mut sizes = vec![2; GRAPH_DIFF_DETAIL_CAP];
+        sizes.push(GRAPH_DIFF_DETAIL_CAP + 1);
+        let populated = star_groups("populated", 2, &sizes);
+        let report = diff_snapshots("memory_links", &empty, &populated);
+        assert_eq!(report.summary.community_births, GRAPH_DIFF_DETAIL_CAP + 1);
+        assert!(report.truncated.community_births);
+        assert!(report.truncated.community_members);
+        assert!(report.communities.births.iter().all(|entry| !entry.members_truncated));
+    }
+
+    #[test]
+    fn mover_totals_and_missing_rank_counts_are_independent_of_top_ten_details() {
+        for count in [GRAPH_DIFF_MOVERS_CAP, GRAPH_DIFF_MOVERS_CAP + 1] {
+            let mut from = view("from", 1, &[], &[]);
+            let mut to = view("to", 2, &[], &[]);
+            for index in 0..count {
+                let id = format!("m{index:03}");
+                from.nodes.insert(id.clone(), Some(0.125));
+                to.nodes.insert(id, Some(0.25));
+            }
+            from.nodes.insert("unchanged".to_owned(), Some(0.5));
+            to.nodes.insert("unchanged".to_owned(), Some(0.5));
+            from.nodes.insert("missing_from".to_owned(), None);
+            to.nodes.insert("missing_from".to_owned(), Some(0.5));
+            from.nodes.insert("missing_to".to_owned(), Some(0.5));
+            to.nodes.insert("missing_to".to_owned(), None);
+            from.nodes.insert("removed".to_owned(), Some(0.5));
+            to.nodes.insert("added".to_owned(), Some(0.5));
+            let report = diff_snapshots("memory_links", &from, &to);
+            assert_eq!(report.summary.centrality_movers, count);
+            assert_eq!(report.summary.centrality_omitted, 2);
+            assert_eq!(report.movers.len(), GRAPH_DIFF_MOVERS_CAP);
+            assert_eq!(report.movers_cap, GRAPH_DIFF_MOVERS_CAP);
+            assert_eq!(report.truncated.centrality_movers, count > GRAPH_DIFF_MOVERS_CAP);
+            assert_eq!(report.movers[0].memory_id, "m000");
+            assert_eq!(report.movers[GRAPH_DIFF_MOVERS_CAP - 1].memory_id, "m009");
+            let reverse = diff_snapshots("memory_links", &to, &from);
+            assert_eq!(reverse.summary.centrality_movers, count);
+            assert_eq!(reverse.summary.centrality_omitted, 2);
+            for (forward, backward) in report.movers.iter().zip(&reverse.movers) {
+                assert_eq!(forward.memory_id, backward.memory_id);
+                assert_eq!(forward.delta, -backward.delta);
+            }
+            let wire = serde_json::to_value(&report).unwrap();
+            assert_eq!(wire["schema"], GRAPH_DIFF_SCHEMA_V2);
+            assert_eq!(wire["moversCap"], GRAPH_DIFF_MOVERS_CAP);
+            assert_eq!(wire["summary"]["centralityMovers"], count);
+            assert_eq!(wire["truncated"]["centralityMovers"], count > GRAPH_DIFF_MOVERS_CAP);
+        }
     }
 
     #[test]

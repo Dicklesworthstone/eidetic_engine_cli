@@ -241,35 +241,115 @@ else
     event resolved_pair_rerun_refused_stale fail "exit ${LAST_EXIT}; $(head -c 250 "${LAST_STDOUT}")"
 fi
 
-# --- graph diff between two real snapshots (bd-3a1op.5) ------------------
-# Snapshot the pre-resolve-era graph, grow it, snapshot again, then diff.
-run_ee graph snapshot refresh --graph memory_links --workspace "${WS}" --json
+# --- graph diff in an isolated workspace (bd-graph-diff-summary-o03f8) ---
+# Earlier curation work must not supply hidden snapshot history to this test.
+DIFF_WS="${ROOT}/diff-ws"
+mkdir -p "${DIFF_WS}"
+run_ee init --workspace "${DIFF_WS}" --json
+run_ee remember "First endpoint for an isolated temporal graph." \
+    --workspace "${DIFF_WS}" --level semantic --kind fact --no-auto-link --json
+DIFF_A="$(remember_id)"
+run_ee remember "Second endpoint for an isolated temporal graph." \
+    --workspace "${DIFF_WS}" --level semantic --kind fact --no-auto-link --json
+DIFF_B="$(remember_id)"
+run_ee memory link "${DIFF_A}" "${DIFF_B}" --relation related --workspace "${DIFF_WS}" --json
+run_ee graph snapshot refresh --graph memory_links --workspace "${DIFF_WS}" --json
 SNAP1_EXIT=$LAST_EXIT
+SNAP1_ID="$(jq -r '.data.reports[0].snapshot.id // empty' "${LAST_STDOUT}")"
+if [[ "${SNAP1_EXIT}" -eq 0 && -n "${SNAP1_ID}" ]] \
+    && jq -e '.data.reports[0].snapshot.snapshotVersion == 1' "${LAST_STDOUT}" >/dev/null 2>&1; then
+    event diff_single_snapshot_prepared pass
+else
+    event diff_single_snapshot_prepared fail "snap1=${SNAP1_EXIT} id=${SNAP1_ID}"
+fi
+
+# Every selector must refuse to manufacture a comparison from one snapshot.
+for selector in default from to same since; do
+    DIFF_SELECTOR_ARGS=()
+    case "${selector}" in
+        from) DIFF_SELECTOR_ARGS=(--from "${SNAP1_ID}") ;;
+        to) DIFF_SELECTOR_ARGS=(--to "${SNAP1_ID}") ;;
+        same) DIFF_SELECTOR_ARGS=(--from "${SNAP1_ID}" --to "${SNAP1_ID}") ;;
+        since) DIFF_SELECTOR_ARGS=(--since "9999-12-31T23:59:59Z") ;;
+    esac
+    run_ee graph diff --graph memory_links --workspace "${DIFF_WS}" --json "${DIFF_SELECTOR_ARGS[@]}"
+    if [[ "${LAST_EXIT}" -eq 0 ]] \
+        && jq -e '.data.schema == "ee.graph.diff.v2"
+            and .data.status == "snapshot_missing"
+            and .data.availableSnapshots == 1
+            and (.data | has("report") | not)
+            and ([.degraded[]? | select(.code == "graph_diff_snapshot_missing" and .severity == "low")] | length == 1)' \
+            "${LAST_STDOUT}" >/dev/null 2>&1; then
+        event "diff_single_snapshot_${selector}_reports_missing" pass
+    else
+        event "diff_single_snapshot_${selector}_reports_missing" fail "exit ${LAST_EXIT}; $(head -c 250 "${LAST_STDOUT}")"
+    fi
+done
+
 run_ee remember "Diff-era memory: the snapshot family gained a node." \
-    --workspace "${WS}" --level semantic --kind fact --tags "diff" --json
+    --workspace "${DIFF_WS}" --level semantic --kind fact --tags "diff" --no-auto-link --json
 MEM_D="$(remember_id)"
-run_ee memory link "${MEM_C}" "${MEM_D}" --relation related --workspace "${WS}" --json
+run_ee memory link "${DIFF_B}" "${MEM_D}" --relation related --workspace "${DIFF_WS}" --json
 LINK_CD=$LAST_EXIT
-run_ee graph snapshot refresh --graph memory_links --workspace "${WS}" --json
+run_ee graph snapshot refresh --graph memory_links --workspace "${DIFF_WS}" --json
 SNAP2_EXIT=$LAST_EXIT
-if [[ "${SNAP1_EXIT}" -eq 0 && "${LINK_CD}" -eq 0 && "${SNAP2_EXIT}" -eq 0 && -n "${MEM_D}" ]]; then
+SNAP2_ID="$(jq -r '.data.reports[0].snapshot.id // empty' "${LAST_STDOUT}")"
+if [[ "${SNAP1_EXIT}" -eq 0 && "${LINK_CD}" -eq 0 && "${SNAP2_EXIT}" -eq 0 && -n "${MEM_D}" && -n "${SNAP2_ID}" ]]; then
     event diff_snapshots_prepared pass
 else
     event diff_snapshots_prepared fail "snap1=${SNAP1_EXIT} link=${LINK_CD} snap2=${SNAP2_EXIT} d=${MEM_D}"
 fi
 
-run_ee graph diff --graph memory_links --workspace "${WS}" --json
+run_ee graph diff --graph memory_links --workspace "${DIFF_WS}" --json
 if [[ "${LAST_EXIT}" -eq 0 ]] \
-    && jq -e --arg d "${MEM_D}" \
-        '.data.report.schema == "ee.graph.diff.v1"
-         and (.data.report.summary.edgesAdded >= 1)
+    && jq -e --arg d "${MEM_D}" --arg from "${SNAP1_ID}" --arg to "${SNAP2_ID}" \
+        '.data.report.schema == "ee.graph.diff.v2"
+         and .data.report.from.snapshotId == $from
+         and .data.report.to.snapshotId == $to
+         and .data.report.summary.edgesAdded == 1
+         and .data.report.summary.nodesAdded == 1
          and ([.data.report.nodesAdded[]? | select(. == $d)] | length == 1)
-         and (.data.report.detailCap >= 1)' \
+         and .data.report.detailCap == 64
+         and .data.report.moversCap == 10
+         and (.data.report.truncated | length == 9)
+         and ([.data.report.truncated[] | type == "boolean"] | all)' \
         "${LAST_STDOUT}" >/dev/null 2>&1; then
     event diff_reports_planted_growth pass
 else
     event diff_reports_planted_growth fail "exit ${LAST_EXIT}; $(head -c 300 "${LAST_STDOUT}")"
 fi
+
+run_ee graph diff --graph memory_links --workspace "${DIFF_WS}" \
+    --from "${SNAP2_ID}" --to "${SNAP1_ID}" --json
+if [[ "${LAST_EXIT}" -eq 0 ]] \
+    && jq -e --arg d "${MEM_D}" \
+        '.data.report.schema == "ee.graph.diff.v2"
+         and .data.report.summary.edgesRemoved == 1
+         and .data.report.summary.nodesRemoved == 1
+         and ([.data.report.nodesRemoved[]? | select(. == $d)] | length == 1)' \
+        "${LAST_STDOUT}" >/dev/null 2>&1; then
+    event diff_reverse_reports_planted_removal pass
+else
+    event diff_reverse_reports_planted_removal fail "exit ${LAST_EXIT}; $(head -c 300 "${LAST_STDOUT}")"
+fi
+
+# Even with history available, an explicit or --since self-comparison is missing a side.
+for selector in same since; do
+    if [[ "${selector}" == "same" ]]; then
+        DIFF_SELECTOR_ARGS=(--from "${SNAP2_ID}" --to "${SNAP2_ID}")
+    else
+        DIFF_SELECTOR_ARGS=(--since "9999-12-31T23:59:59Z")
+    fi
+    run_ee graph diff --graph memory_links --workspace "${DIFF_WS}" --json "${DIFF_SELECTOR_ARGS[@]}"
+    if [[ "${LAST_EXIT}" -eq 0 ]] \
+        && jq -e '.data.status == "snapshot_missing" and .data.availableSnapshots == 2
+            and ([.degraded[]? | select(.code == "graph_diff_snapshot_missing")] | length == 1)' \
+            "${LAST_STDOUT}" >/dev/null 2>&1; then
+        event "diff_two_snapshots_${selector}_reports_missing" pass
+    else
+        event "diff_two_snapshots_${selector}_reports_missing" fail "exit ${LAST_EXIT}; $(head -c 250 "${LAST_STDOUT}")"
+    fi
+done
 
 echo
 echo "graph intel e2e: ${STEP} steps, ${FAILURES} failures; root ${ROOT}"

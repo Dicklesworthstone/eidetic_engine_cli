@@ -12637,6 +12637,13 @@ pub const fn public_schemas() -> &'static [SchemaEntry] {
             definition: graph_diff_schema_definition,
         },
         SchemaEntry {
+            id: "ee.graph.diff.v2",
+            version: "2",
+            description: "Temporal structural diff with full summary counts, bounded community and centrality details, and explicit nested truncation (ADR 0066).",
+            category: "graph",
+            definition: graph_diff_v2_schema_definition,
+        },
+        SchemaEntry {
             id: "ee.graph.snapshot_prune.v1",
             version: "1",
             description: "Graph snapshot archived-row prune report",
@@ -14408,6 +14415,10 @@ fn conflict_proposal_schema_definition() -> String {
 
 fn graph_diff_schema_definition() -> String {
     include_str!("../../docs/schemas/ee.graph.diff.v1.json").to_string()
+}
+
+fn graph_diff_v2_schema_definition() -> String {
+    include_str!("../../docs/schemas/ee.graph.diff.v2.json").to_string()
 }
 
 fn orient_schema_definition() -> String {

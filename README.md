@@ -1800,7 +1800,7 @@ for the evidence and curation contract.
 | `ee graph centrality-refresh [--dry-run]` | Refresh PageRank / betweenness metrics |
 | `ee graph feature-enrichment [--dry-run]` | Compute bounded graph-derived retrieval features |
 | `ee graph suggest-links [--limit N] [--min-score S] [--propose]` | Typed link prediction (related/supports/contradicts) with blended, explained scoring; `--propose` writes curation candidates, never links directly (`ee.graph.suggest_links.v1`) |
-| `ee graph diff [--graph <family>] [--from ID] [--to ID] [--since RFC3339]` | Temporal structural diff between two persisted snapshots: content-hash-keyed add/remove sets, fingerprint-matched community deltas, persisted-centrality movers (`ee.graph.diff.v1`) |
+| `ee graph diff [--graph <family>] [--from ID] [--to ID] [--since RFC3339]` | Temporal structural diff between two persisted snapshots: content-hash-keyed add/remove sets, fingerprint-matched community deltas, persisted-centrality movers with full counts and explicit detail limits (`ee.graph.diff.v2`) |
 | `ee insights [--section <name>] [--explain <id>] --json` | Inspect graph-derived findings and memory-centric topology |
 | `ee proximity <memory-a> <memory-b> --json` | Explain Gomory-Hu min-cut proximity between two memory nodes |
 | `ee economy report [--artifact-type TYPE] [--min-utility SCORE] [--include-debt] [--include-reserves] --json` | Report memory utility, cost, maintenance debt, tail-risk reserves, and attention-budget posture without mutating ranking state |

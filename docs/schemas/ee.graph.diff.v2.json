@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://eidetic-engine/schemas/ee.graph.diff.v2.json",
+  "title": "ee.graph.diff.v2",
+  "description": "Temporal structural diff between two persisted graph snapshots of one family. Summary counts cover the complete comparison, including unchanged matched communities and every centrality mover. Structural and community detail arrays contain at most detailCap entries; movers contain at most moversCap entries. Truncation is explicit at both the report and nested community level. Communities use deterministic best-overlap Jaccard matching; centrality uses persisted ranks only.",
+  "type": "object",
+  "required": [
+    "schema",
+    "graphType",
+    "from",
+    "to",
+    "summary",
+    "nodesAdded",
+    "nodesRemoved",
+    "edgesAdded",
+    "edgesRemoved",
+    "communities",
+    "movers",
+    "detailCap",
+    "moversCap",
+    "truncated"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "ee.graph.diff.v2"
+    },
+    "graphType": {
+      "type": "string"
+    },
+    "from": {
+      "$ref": "#/$defs/snapshotRef"
+    },
+    "to": {
+      "$ref": "#/$defs/snapshotRef"
+    },
+    "summary": {
+      "type": "object",
+      "description": "Full counts before detail truncation. communitiesMatched includes changed and unchanged pairs; centralityMovers counts all nonzero persisted-rank changes.",
+      "required": [
+        "nodesAdded",
+        "nodesRemoved",
+        "edgesAdded",
+        "edgesRemoved",
+        "communitiesMatched",
+        "communityBirths",
+        "communityDeaths",
+        "centralityMovers",
+        "centralityOmitted"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "nodesAdded": { "type": "integer", "minimum": 0 },
+        "nodesRemoved": { "type": "integer", "minimum": 0 },
+        "edgesAdded": { "type": "integer", "minimum": 0 },
+        "edgesRemoved": { "type": "integer", "minimum": 0 },
+        "communitiesMatched": { "type": "integer", "minimum": 0 },
+        "communityBirths": { "type": "integer", "minimum": 0 },
+        "communityDeaths": { "type": "integer", "minimum": 0 },
+        "centralityMovers": { "type": "integer", "minimum": 0 },
+        "centralityOmitted": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "nodesAdded": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string" }
+    },
+    "nodesRemoved": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "type": "string" }
+    },
+    "edgesAdded": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/edge" }
+    },
+    "edgesRemoved": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/edge" }
+    },
+    "communities": {
+      "type": "object",
+      "required": ["matched", "births", "deaths", "unchanged"],
+      "additionalProperties": false,
+      "properties": {
+        "matched": {
+          "type": "array",
+          "description": "Changed matched pairs ordered by fromFingerprint. Unchanged pairs are counted separately.",
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "required": [
+              "fromFingerprint",
+              "toFingerprint",
+              "jaccard",
+              "joinedCount",
+              "leftCount",
+              "joined",
+              "left",
+              "joinedTruncated",
+              "leftTruncated"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "fromFingerprint": { "type": "string" },
+              "toFingerprint": { "type": "string" },
+              "jaccard": { "type": "number", "minimum": 0.5, "maximum": 1.0 },
+              "joinedCount": { "type": "integer", "minimum": 0 },
+              "leftCount": { "type": "integer", "minimum": 0 },
+              "joined": {
+                "type": "array",
+                "maxItems": 64,
+                "items": { "type": "string" }
+              },
+              "left": {
+                "type": "array",
+                "maxItems": 64,
+                "items": { "type": "string" }
+              },
+              "joinedTruncated": { "type": "boolean" },
+              "leftTruncated": { "type": "boolean" }
+            }
+          }
+        },
+        "births": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/communityEndpoint" }
+        },
+        "deaths": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/communityEndpoint" }
+        },
+        "unchanged": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "movers": {
+      "type": "array",
+      "description": "Largest absolute persisted PageRank changes, with memoryId as the deterministic tie-break.",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "required": ["memoryId", "fromPagerank", "toPagerank", "delta"],
+        "additionalProperties": false,
+        "properties": {
+          "memoryId": { "type": "string" },
+          "fromPagerank": { "type": "number", "minimum": 0 },
+          "toPagerank": { "type": "number", "minimum": 0 },
+          "delta": { "type": "number" }
+        }
+      }
+    },
+    "detailCap": {
+      "type": "integer",
+      "const": 64
+    },
+    "moversCap": {
+      "type": "integer",
+      "const": 10
+    },
+    "truncated": {
+      "type": "object",
+      "description": "True only when entries were omitted, not when an array exactly reaches its cap. communitiesMatched concerns changed pairs; communityMembers covers any clipped nested member list, including communities omitted by an outer cap.",
+      "required": [
+        "nodesAdded",
+        "nodesRemoved",
+        "edgesAdded",
+        "edgesRemoved",
+        "communitiesMatched",
+        "communityBirths",
+        "communityDeaths",
+        "communityMembers",
+        "centralityMovers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "nodesAdded": { "type": "boolean" },
+        "nodesRemoved": { "type": "boolean" },
+        "edgesAdded": { "type": "boolean" },
+        "edgesRemoved": { "type": "boolean" },
+        "communitiesMatched": { "type": "boolean" },
+        "communityBirths": { "type": "boolean" },
+        "communityDeaths": { "type": "boolean" },
+        "communityMembers": { "type": "boolean" },
+        "centralityMovers": { "type": "boolean" }
+      }
+    }
+  },
+  "$defs": {
+    "snapshotRef": {
+      "type": "object",
+      "required": ["snapshotId", "snapshotVersion", "createdAt", "nodeCount", "edgeCount"],
+      "additionalProperties": false,
+      "properties": {
+        "snapshotId": { "type": "string" },
+        "snapshotVersion": { "type": "integer", "minimum": 0 },
+        "createdAt": { "type": "string" },
+        "nodeCount": { "type": "integer", "minimum": 0 },
+        "edgeCount": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": ["key", "source", "target", "relation", "directed"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string" },
+        "source": { "type": "string" },
+        "target": { "type": "string" },
+        "relation": { "type": "string" },
+        "directed": { "type": "boolean" }
+      }
+    },
+    "communityEndpoint": {
+      "type": "object",
+      "required": ["fingerprint", "size", "members", "membersTruncated"],
+      "additionalProperties": false,
+      "properties": {
+        "fingerprint": { "type": "string" },
+        "size": { "type": "integer", "minimum": 0 },
+        "members": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "type": "string" }
+        },
+        "membersTruncated": { "type": "boolean" }
+      }
+    }
+  }
+}

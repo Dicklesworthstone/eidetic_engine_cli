@@ -39900,6 +39900,8 @@ where
         (snapshots.get(1), snapshots.first())
     };
 
+    // A temporal diff needs two distinct snapshots, regardless of selector.
+    let from_row = from_row.filter(|from| to_row.is_some_and(|to| from.id != to.id));
     let (Some(from_row), Some(to_row)) = (from_row, to_row) else {
         let requested = args
             .from
@@ -39911,13 +39913,13 @@ where
             "schema": crate::models::RESPONSE_SCHEMA_V2,
             "success": true,
             "data": {
-                "schema": crate::core::graph_diff::GRAPH_DIFF_SCHEMA_V1,
+                "schema": crate::core::graph_diff::GRAPH_DIFF_SCHEMA_V2,
                 "graphType": graph_type.as_str(),
                 "status": "snapshot_missing",
                 "availableSnapshots": snapshots.len(),
             },
             "degraded": [missing(format!(
-                "Cannot diff {}: requested snapshots ({requested}) unavailable ({} on record; two needed).",
+                "Cannot diff {}: requested snapshots ({requested}) unavailable or identical ({} on record; two distinct snapshots needed).",
                 graph_type.as_str(),
                 snapshots.len()
             ))],
@@ -39926,7 +39928,7 @@ where
             output::Renderer::Human | output::Renderer::Markdown => write_stdout(
                 stdout,
                 &format!(
-                    "graph diff {}: snapshot(s) missing ({} on record; two needed). Run `ee graph snapshot refresh`.\n",
+                    "graph diff {}: snapshot(s) missing or identical ({} on record; two distinct snapshots needed). Run `ee graph snapshot refresh`.\n",
                     graph_type.as_str(),
                     snapshots.len()
                 ),

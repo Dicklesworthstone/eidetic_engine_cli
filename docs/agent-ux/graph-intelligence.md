@@ -115,7 +115,7 @@ ee graph diff --from <snapshot-id> --to <snapshot-id> --json    # explicit
 ee graph diff --since 2026-08-01T00:00:00Z --json               # nearest ≤ ts as from
 ```
 
-Report shape (`ee.graph.diff.v1`), summary counts first:
+Report shape (`ee.graph.diff.v2`), full summary counts first:
 
 - **Add/remove sets** for nodes and edges, keyed by content hash (blake3 over
   the canonical `src|relation|dst|directed` string, endpoint-canonical for
@@ -127,12 +127,26 @@ Report shape (`ee.graph.diff.v1`), summary counts first:
 - **Centrality movers.** Top 10 by |Δ pagerank| strictly from the values
   persisted inside each snapshot; nodes missing a persisted value on either
   side are omitted and counted in `summary.centralityOmitted`.
-- **Bounded detail.** Every detail array truncates at the declared
-  `detailCap` (64) with a per-array `truncated` flag — the governor point is
-  in the report, never silent.
+- **Full counts.** Summary totals are computed before detail truncation.
+  `summary.communitiesMatched` includes unchanged pairs, even though only
+  changed pairs appear in `communities.matched`. `summary.centralityMovers`
+  counts every nonzero persisted-rank change, including changes below the
+  top 10.
+- **Bounded detail.** Structural and community arrays, including changed
+  matches and nested member lists, contain at most `detailCap` (64) entries.
+  Centrality details have their own `moversCap` (10). The `truncated` flags
+  identify omitted entries; reaching a cap exactly does not mean clipping.
+- **Membership completeness.** Changed matches carry full `joinedCount`
+  and `leftCount`, plus `joinedTruncated` and `leftTruncated`. Birth/death
+  endpoints carry full `size` and `membersTruncated`. The aggregate
+  `truncated.communityMembers` covers clipped member lists even when their
+  community is omitted by an outer detail cap.
 
-Fewer than two usable snapshots emits `graph_diff_snapshot_missing` (low)
-with repair `ee graph snapshot refresh` instead of failing or fabricating.
+Every selector must resolve to two distinct usable snapshots. Missing
+history, identical explicit IDs, or a `--since` timestamp that selects the
+latest snapshot as both sides emits `graph_diff_snapshot_missing` (low)
+with repair `ee graph snapshot refresh`. The historical v1 schema remains
+exportable; new reports use v2.
 
 ## Degradation vocabulary
 
@@ -145,4 +159,5 @@ with repair `ee graph snapshot refresh` instead of failing or fabricating.
 
 E2E coverage: `scripts/e2e_graph_intel.sh` (verify.sh stage 6.1269) walks the
 full arc — prediction, propose+dedup, curate apply, conflict surface, resolve
-dry-run/apply/stale-refusal, and a planted-growth snapshot diff.
+dry-run/apply/stale-refusal, single-snapshot selector warnings in an isolated
+workspace, and a planted-growth snapshot diff in both directions.
