@@ -222,8 +222,16 @@ pub const DAEMON_WRITE_PARAMS_INVALID_CODE: &str = "daemon_write_params_invalid"
 /// (`SameUidWorkspace`).
 pub const METHOD_WRITE_JOURNAL: &str = "ee.daemon.write_journal";
 
-/// Error code returned when `ee.daemon.write_journal` params cannot be decoded
-/// into a journal write request shape.
+/// Store-bound journal writes use a distinct method so an older daemon
+/// cannot silently ignore the caller's database selection after a restart.
+pub const METHOD_WRITE_JOURNAL_V2: &str = "ee.daemon.write_journal.v2";
+
+/// The daemon validates the caller-selected store before accepting a write.
+pub const DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1: &str =
+    "ee.daemon.journal_storage_binding.v1";
+
+/// Error code returned when journal write params cannot be decoded or the
+/// requested database does not match the daemon's configured store.
 pub const DAEMON_JOURNAL_PARAMS_INVALID_CODE: &str = "daemon_journal_params_invalid";
 
 /// Error code returned when a request's `method` field does not match
@@ -2813,7 +2821,7 @@ fn dispatch_with_echo_policy_and_workspace_inner(
         METHOD_ORIENT_HOOK | METHOD_RECALL => dispatch_memory_read(request),
         METHOD_TELEMETRY => dispatch_telemetry(request),
         METHOD_WRITE => dispatch_write(request, write_router),
-        METHOD_WRITE_JOURNAL => dispatch_journal(request, write_router),
+        METHOD_WRITE_JOURNAL | METHOD_WRITE_JOURNAL_V2 => dispatch_journal(request, write_router),
         _ => unreachable!("registered daemon methods are handled above"),
     }
 }
@@ -6653,7 +6661,7 @@ fn daemon_write_repair_command(workspace_path: &Path, command: &str) -> String {
     format!("ee --workspace '{quoted_workspace}' {command}")
 }
 
-/// Dispatch `ee.daemon.write_journal`: route a journal write through the actor
+/// Dispatch a store-bound journal request: route a write through the actor
 /// (coalesced with sibling journal writes) when the actor is hosted, else
 /// execute it directly as a single-op batch (still durable, no coalescing). The
 /// request params ARE the `DaemonJournalParams` payload, carried verbatim into
@@ -6684,6 +6692,17 @@ fn dispatch_journal(
             request.workspace_id.clone(),
             DAEMON_JOURNAL_PARAMS_INVALID_CODE,
             message,
+        );
+    }
+    // Reject a different store before queueing. The actor checks again when
+    // executing the batch, since configuration may change while it waits.
+    if let Err(error) = journal_params.database_path() {
+        return DaemonResponse::err(
+            request.request_id.clone(),
+            request.agent_id.clone(),
+            request.workspace_id.clone(),
+            DAEMON_JOURNAL_PARAMS_INVALID_CODE,
+            error.message(),
         );
     }
     let operation = WriteOperation::Custom {
@@ -6753,6 +6772,7 @@ fn execute_write_operation(
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct DaemonJournalParams {
     workspace_path: PathBuf,
+    database_path: PathBuf,
     workspace_id: String,
     /// Caller-supplied id for idempotency (Inc 4); generated when absent.
     entry_id: Option<String>,
@@ -6776,7 +6796,24 @@ impl DaemonJournalParams {
     }
 
     fn database_path(&self) -> Result<PathBuf, crate::models::DomainError> {
-        daemon_configured_database_path(&self.workspace_path)
+        let configured = daemon_configured_database_path(&self.workspace_path)?;
+        let configured = admit_daemon_write_storage(&self.workspace_path, &configured, false)?;
+        if !self.database_path.is_absolute() {
+            return Err(daemon_storage_configuration_error(
+                "Journal database_path must be absolute.".to_owned(),
+            ));
+        }
+        let requested = self.database_path.canonicalize().map_err(|error| {
+            daemon_storage_configuration_error(format!(
+                "Cannot resolve the caller's journal database: {error}"
+            ))
+        })?;
+        if requested != configured {
+            return Err(daemon_storage_configuration_error(
+                "Journal database differs from the daemon's configured store. Retry without --daemon-write to use the selected database.".to_owned(),
+            ));
+        }
+        Ok(configured)
     }
 
     fn into_create_input(self) -> crate::db::CreateJournalEntryInput {
@@ -8507,7 +8544,7 @@ fn daemon_method_authority(method: &str) -> Option<DaemonAuthority> {
             Some(DaemonAuthority::SameUid)
         }
         METHOD_CONTEXT | METHOD_SEARCH | METHOD_PACK_SEARCH | METHOD_WRITE
-        | METHOD_WRITE_JOURNAL | METHOD_ORIENT_HOOK | METHOD_RECALL => {
+        | METHOD_WRITE_JOURNAL | METHOD_WRITE_JOURNAL_V2 | METHOD_ORIENT_HOOK | METHOD_RECALL => {
             Some(DaemonAuthority::SameUidWorkspace)
         }
         _ => None,
@@ -8588,7 +8625,8 @@ fn daemon_capabilities_result(policy: &DaemonDispatchPolicy) -> serde_json::Valu
             METHOD_SHUTDOWN,
             METHOD_TELEMETRY,
             METHOD_WRITE,
-            METHOD_WRITE_JOURNAL
+            METHOD_WRITE_JOURNAL,
+            METHOD_WRITE_JOURNAL_V2
         ],
         "authorization": {
             "ee.daemon.capabilities": daemon_method_authority(METHOD_CAPABILITIES).expect("registered method").as_wire_label(),
@@ -8601,9 +8639,14 @@ fn daemon_capabilities_result(policy: &DaemonDispatchPolicy) -> serde_json::Valu
             "ee.daemon.shutdown": daemon_method_authority(METHOD_SHUTDOWN).expect("registered method").as_wire_label(),
             "ee.daemon.telemetry": daemon_method_authority(METHOD_TELEMETRY).expect("registered method").as_wire_label(),
             "ee.daemon.write": daemon_method_authority(METHOD_WRITE).expect("registered method").as_wire_label(),
-            "ee.daemon.write_journal": daemon_method_authority(METHOD_WRITE_JOURNAL).expect("registered method").as_wire_label()
+            "ee.daemon.write_journal": daemon_method_authority(METHOD_WRITE_JOURNAL).expect("registered method").as_wire_label(),
+            "ee.daemon.write_journal.v2": daemon_method_authority(METHOD_WRITE_JOURNAL_V2).expect("registered method").as_wire_label()
         },
         "method_schemas": {
+            "ee.daemon.write_journal.v2": {
+                "response": "ee.daemon.write.v1",
+                "storage_binding": DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1
+            },
             "ee.daemon.write": {
                 "response": "ee.daemon.write.v1",
                 "idempotency": DAEMON_REMEMBER_IDEMPOTENCY_SCHEMA_V1,
@@ -14627,7 +14670,8 @@ mod tests {
                 METHOD_SHUTDOWN,
                 METHOD_TELEMETRY,
                 METHOD_WRITE,
-                METHOD_WRITE_JOURNAL
+                METHOD_WRITE_JOURNAL,
+                METHOD_WRITE_JOURNAL_V2
             ]))
         );
         assert_eq!(
@@ -14653,6 +14697,12 @@ mod tests {
                 .pointer("/authorization/ee.daemon.write_journal")
                 .and_then(serde_json::Value::as_str),
             Some(DaemonAuthority::SameUidWorkspace.as_wire_label())
+        );
+        assert_eq!(
+            result
+                .pointer("/method_schemas/ee.daemon.write_journal.v2/storage_binding")
+                .and_then(serde_json::Value::as_str),
+            Some(DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1)
         );
         assert_eq!(
             result
@@ -16017,6 +16067,10 @@ mod tests {
             daemon_method_authority(METHOD_WRITE_JOURNAL),
             Some(DaemonAuthority::SameUidWorkspace)
         );
+        assert_eq!(
+            daemon_method_authority(METHOD_WRITE_JOURNAL_V2),
+            Some(DaemonAuthority::SameUidWorkspace)
+        );
     }
 
     #[test]
@@ -16033,6 +16087,82 @@ mod tests {
         let response = dispatch_journal(&request, None);
         let error = response.error.as_ref().expect("invalid params -> error");
         assert_eq!(error.code, DAEMON_JOURNAL_PARAMS_INVALID_CODE);
+    }
+
+    #[test]
+    fn dispatch_journal_rejects_missing_or_mismatched_database_without_writes() {
+        let mut fixture = DaemonRememberReportFixture::new();
+        let default_database = fixture.redirect_storage();
+        let missing_database = fixture.workspace_path.join("missing-journal.db");
+        let default_before = fs::read(&default_database).expect("default source before rejection");
+        let selected_before =
+            fs::read(&fixture.database_path).expect("selected source before rejection");
+        let params = serde_json::to_value(fixture.journal_params("Rejected store binding."))
+            .expect("journal payload");
+        for database in [
+            None,
+            Some(serde_json::json!(default_database)),
+            Some(serde_json::json!("selected-store/ee.db")),
+            Some(serde_json::json!(missing_database)),
+        ] {
+            let mut payload = params.clone();
+            if let Some(database) = database {
+                payload["database_path"] = database;
+            } else {
+                payload
+                    .as_object_mut()
+                    .expect("journal object")
+                    .remove("database_path");
+            }
+            for method in [METHOD_WRITE_JOURNAL, METHOD_WRITE_JOURNAL_V2] {
+                let mut request = DaemonRequest::new(
+                    "req-journal-store-mismatch",
+                    TEST_AGENT_ID,
+                    method,
+                    payload.clone(),
+                );
+                request.workspace_id = Some(fixture.workspace_path.display().to_string());
+                let response = dispatch_journal(&request, None);
+                let error = response.error.expect("unbound store must be rejected");
+                assert_eq!(error.code, DAEMON_JOURNAL_PARAMS_INVALID_CODE);
+                assert!(response.result.is_none());
+            }
+        }
+        assert_eq!(fs::read(&default_database).unwrap(), default_before);
+        assert_eq!(fs::read(&fixture.database_path).unwrap(), selected_before);
+        assert!(!missing_database.exists());
+    }
+
+    #[test]
+    fn queued_journal_revalidates_store_before_transaction() {
+        use crate::core::write_owner::WriteOperation;
+
+        let mut fixture = DaemonRememberReportFixture::new();
+        let journal = fixture.journal_params("This entry was admitted before config changed.");
+        assert_eq!(
+            journal.database_path().expect("initial store admission"),
+            fixture.database_path
+        );
+        let queued = WriteOperation::Custom {
+            operation_type: DaemonJournalParams::ACTOR_OPERATION_TYPE.to_owned(),
+            payload: serde_json::to_value(journal).expect("queued journal payload"),
+        };
+        let default_database = fixture.redirect_storage();
+        let default_before = fs::read(&default_database).expect("original source before batch");
+        let selected_before =
+            fs::read(&fixture.database_path).expect("configured source before batch");
+        let error = execute_daemon_txn_batch(&[
+            fixture.operation("A queued neighbor must not commit to the changed store."),
+            queued,
+        ])
+        .expect_err("configuration drift must reject the batch before any write");
+        assert!(
+            error
+                .message()
+                .contains("differs from the daemon's configured store")
+        );
+        assert_eq!(fs::read(&default_database).unwrap(), default_before);
+        assert_eq!(fs::read(&fixture.database_path).unwrap(), selected_before);
     }
 
     #[test]
@@ -16084,6 +16214,7 @@ mod tests {
             operation_type: DaemonJournalParams::ACTOR_OPERATION_TYPE.to_string(),
             payload: serde_json::to_value(DaemonJournalParams {
                 workspace_path: workspace_path.clone(),
+                database_path: database_path.clone(),
                 workspace_id: workspace_id.clone(),
                 entry_id: Some(journal_id),
                 agent_name: Some("daemon-test".to_string()),
@@ -16918,6 +17049,7 @@ mod tests {
             operation_type: DaemonJournalParams::ACTOR_OPERATION_TYPE.to_owned(),
             payload: serde_json::to_value(DaemonJournalParams {
                 workspace_path: fixture.workspace_path.clone(),
+                database_path: fixture.database_path.clone(),
                 workspace_id: fixture.workspace_id.clone(),
                 entry_id: Some(journal_id.clone()),
                 agent_name: Some("mixed-caller".to_owned()),
@@ -17044,6 +17176,7 @@ mod tests {
             operation_type: DaemonJournalParams::ACTOR_OPERATION_TYPE.to_owned(),
             payload: serde_json::to_value(DaemonJournalParams {
                 workspace_path: fixture.workspace_path.clone(),
+                database_path: fixture.database_path.clone(),
                 workspace_id: fixture.workspace_id.clone(),
                 entry_id: Some(journal_id.clone()),
                 agent_name: Some("configured-daemon".to_owned()),
@@ -17284,6 +17417,23 @@ mod tests {
             .expect("configured storage");
             self.database_path = database;
             default_database
+        }
+
+        fn journal_params(&self, body: &str) -> DaemonJournalParams {
+            DaemonJournalParams {
+                workspace_path: self.workspace_path.clone(),
+                database_path: self.database_path.clone(),
+                workspace_id: self.workspace_id.clone(),
+                entry_id: Some(crate::core::journal::generate_journal_entry_id()),
+                agent_name: None,
+                session_key: None,
+                kind: "note".to_owned(),
+                source: "manual".to_owned(),
+                body: body.to_owned(),
+                structured: None,
+                redaction_report: "{}".to_owned(),
+                instruction_risk: "none".to_owned(),
+            }
         }
 
         fn params(&self, content: &str) -> DaemonWriteParams {
@@ -18361,6 +18511,7 @@ mod tests {
             operation_type: DaemonJournalParams::ACTOR_OPERATION_TYPE.to_owned(),
             payload: serde_json::to_value(DaemonJournalParams {
                 workspace_path: fixture.workspace_path.clone(),
+                database_path: fixture.database_path.clone(),
                 workspace_id: fixture.workspace_id.clone(),
                 entry_id: Some(journal_id.clone()),
                 agent_name: Some("daemon-test".to_owned()),

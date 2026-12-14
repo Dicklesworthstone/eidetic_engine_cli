@@ -19,11 +19,12 @@ use ee::daemon::protocol::{
     DaemonRequest, DaemonResponse, METHOD_ORIENT_HOOK, METHOD_PACK_SEARCH, METHOD_RECALL,
 };
 use ee::daemon::server::{
-    DAEMON_SEARCH_EXECUTION_FAILED_CODE, DAEMON_SEARCH_PARAMS_INVALID_CODE,
+    DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1, DAEMON_SEARCH_EXECUTION_FAILED_CODE,
+    DAEMON_SEARCH_PARAMS_INVALID_CODE,
     DAEMON_SEARCH_REQUEST_SCHEMA_V2, DAEMON_SEARCH_RESPONSE_SCHEMA_V3,
     DAEMON_SEARCH_RESPONSE_SCHEMA_V4, DaemonSearchResult, METHOD_CAPABILITIES, METHOD_CONTEXT,
     METHOD_ECHO, METHOD_SEARCH, METHOD_SHUTDOWN, METHOD_TELEMETRY, METHOD_WRITE,
-    METHOD_WRITE_JOURNAL, dispatch,
+    METHOD_WRITE_JOURNAL, METHOD_WRITE_JOURNAL_V2, dispatch,
 };
 use ee::db::{CreateWorkspaceInput, DbConnection};
 
@@ -162,7 +163,8 @@ fn capabilities_response() -> Value {
                 METHOD_SHUTDOWN,
                 METHOD_TELEMETRY,
                 METHOD_WRITE,
-                METHOD_WRITE_JOURNAL
+                METHOD_WRITE_JOURNAL,
+                METHOD_WRITE_JOURNAL_V2
             ],
             "authorization": {
                 "ee.daemon.capabilities": "same_uid",
@@ -172,9 +174,14 @@ fn capabilities_response() -> Value {
                 "ee.daemon.shutdown": "same_uid",
                 "ee.daemon.telemetry": "same_uid",
                 "ee.daemon.write": "same_uid_workspace",
-                "ee.daemon.write_journal": "same_uid_workspace"
+                "ee.daemon.write_journal": "same_uid_workspace",
+                "ee.daemon.write_journal.v2": "same_uid_workspace"
             },
             "method_schemas": {
+                "ee.daemon.write_journal.v2": {
+                    "response": "ee.daemon.write.v1",
+                    "storage_binding": DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1
+                },
                 "ee.daemon.search": {
                     "request": DAEMON_SEARCH_REQUEST_SCHEMA_V2,
                     "response": DAEMON_SEARCH_RESPONSE_SCHEMA_V4
@@ -1253,6 +1260,7 @@ fn daemon_request_schema_advertises_seed_methods() -> TestResult {
         METHOD_TELEMETRY,
         METHOD_WRITE,
         METHOD_WRITE_JOURNAL,
+        METHOD_WRITE_JOURNAL_V2,
     ] {
         if !methods.iter().any(|value| value.as_str() == Some(method)) {
             return Err(format!("request schema method enum missing {method}"));

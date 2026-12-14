@@ -100,6 +100,21 @@ were shortened. This can happen with a short, unchanged body. Byte counts
 labeled `Body counts` in the message refer only to the body. Body evidence
 retains its existing 16 KiB UTF-8 prefix limit after screening.
 
+### Daemon Writes
+
+For a single append, `--daemon-write` can use the daemon's write owner to
+batch transactions. The CLI fixes the selected database before contacting
+the daemon, including any `--database` or `EE_DATABASE_PATH` override.
+The daemon accepts the request only when that database matches its own
+configured store. Receipt lookup and direct fallback keep the same database
+and entry id, so a retry cannot copy an observation into a different store.
+
+This route requires the `ee.daemon.write_journal.v2` method and the
+`ee.daemon.journal_storage_binding.v1` capability. Older daemons and daemons
+using a different store fall back to a direct append. A missing selected
+database fails before a daemon write is attempted. JSONL batches continue
+to use the direct path.
+
 ## End-Of-Session Flush
 
 End a session by reviewing the journal before writing durable memory:

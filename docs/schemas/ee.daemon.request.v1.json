@@ -42,13 +42,14 @@
         "ee.daemon.shutdown",
         "ee.daemon.telemetry",
         "ee.daemon.write",
-        "ee.daemon.write_journal"
+        "ee.daemon.write_journal",
+        "ee.daemon.write_journal.v2"
       ],
-      "description": "Registered method dispatch name. `ee.daemon.capabilities` is mandatory negotiation before clients use method-specific schemas. `ee.daemon.search` is same-UID and workspace-bound, requires the strict nested `ee.daemon.search.request.v2` schema, and currently returns `ee.daemon.search.response.v4`; updated clients also accept the exact legacy v3 response contract. Clients must use canonical in-process search when the method or a compatible nested schema is absent."
+      "description": "Registered method dispatch name. `ee.daemon.capabilities` is mandatory negotiation before clients use method-specific schemas. `ee.daemon.search` is same-UID and workspace-bound, requires the strict nested `ee.daemon.search.request.v2` schema, and currently returns `ee.daemon.search.response.v4`; updated clients also accept the exact legacy v3 response contract. Clients must use canonical in-process search when the method or a compatible nested schema is absent. Journal clients require `ee.daemon.write_journal.v2` and its `ee.daemon.journal_storage_binding.v1` capability before writing; otherwise they append directly to the already selected database."
     },
     "params": {
       "type": "object",
-      "description": "Method-specific parameters. `ee.daemon.search` accepts only the camelCase fields declared by `ee.daemon.search.request.v2`: required `schema`, `query`, and `workspacePath`, plus canonical search options and the optional `explainPerformance` boolean. Unknown fields or a schema mismatch are rejected. Search paths must be absolute; the canonical workspace must equal the canonical envelope `workspace_id`, and explicit database/index paths must remain canonically contained by that workspace so symlink escapes are rejected. Other registered methods retain their documented method-specific shapes.",
+      "description": "Method-specific parameters. `ee.daemon.search` accepts only the camelCase fields declared by `ee.daemon.search.request.v2`: required `schema`, `query`, and `workspacePath`, plus canonical search options and the optional `explainPerformance` boolean. Unknown fields or a schema mismatch are rejected. Search paths must be absolute; the canonical workspace must equal the canonical envelope `workspace_id`, and explicit database/index paths must remain canonically contained by that workspace so symlink escapes are rejected. Journal write methods require an absolute `database_path` matching the daemon's configured database, checked before queueing and again before executing the transaction. The requested path never redirects the daemon to another database. Other registered methods retain their documented method-specific shapes.",
       "additionalProperties": true
     }
   }

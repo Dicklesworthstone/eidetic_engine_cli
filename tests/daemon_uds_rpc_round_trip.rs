@@ -49,7 +49,7 @@ use ee::daemon::{
         DAEMON_SEARCH_RESPONSE_SCHEMA_V4, DAEMON_UNKNOWN_METHOD_CODE,
         DAEMON_WRITE_PARAMS_INVALID_CODE, DaemonSearchResult, METHOD_CAPABILITIES, METHOD_CONTEXT,
         METHOD_ECHO, METHOD_PACK_SEARCH, METHOD_SEARCH, METHOD_SHUTDOWN, METHOD_TELEMETRY,
-        METHOD_WRITE, METHOD_WRITE_JOURNAL, client_round_trip, start_server,
+        METHOD_WRITE, METHOD_WRITE_JOURNAL, METHOD_WRITE_JOURNAL_V2, client_round_trip, start_server,
         start_server_for_workspace,
     },
 };
@@ -1272,7 +1272,8 @@ fn daemon_capabilities_advertises_schema_and_method_contract_over_wire() -> Test
                 METHOD_SHUTDOWN,
                 METHOD_TELEMETRY,
                 METHOD_WRITE,
-                METHOD_WRITE_JOURNAL
+                METHOD_WRITE_JOURNAL,
+                METHOD_WRITE_JOURNAL_V2
             ])),
         format!("capabilities methods wrong; got {result}"),
     )?;

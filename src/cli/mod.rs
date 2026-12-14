@@ -6946,8 +6946,8 @@ pub struct JournalAppendArgs {
     #[arg(long, action = ArgAction::SetTrue)]
     pub stdin: bool,
 
-    /// Route a single journal append through the live daemon write-owner when
-    /// its socket is reachable. Falls back to the direct path on daemon errors.
+    /// Route a single journal append through a live daemon that verifies the
+    /// selected database. Falls back to the same database on daemon errors.
     #[arg(long = "daemon-write", action = ArgAction::SetTrue, conflicts_with = "stdin")]
     pub daemon_write: bool,
 
@@ -55442,6 +55442,12 @@ fn try_append_journal_via_daemon(
     options: &crate::core::journal::JournalAppendOptions<'_>,
     prepared: &crate::core::journal::PreparedJournalDaemonWrite,
 ) -> Option<crate::core::journal::JournalAppendReport> {
+    use crate::daemon::protocol::DaemonRequest;
+    use crate::daemon::server::{
+        DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1, METHOD_CAPABILITIES, METHOD_WRITE_JOURNAL_V2,
+        client_round_trip_before,
+    };
+
     if !args.daemon_write {
         return None;
     }
@@ -55449,38 +55455,59 @@ fn try_append_journal_via_daemon(
         .daemon_socket
         .clone()
         .unwrap_or_else(|| crate::daemon::workspace_daemon_socket_path(options.workspace_path));
-    if !daemon_socket_accepts_connection(&socket_path) {
+    let deadline = Instant::now() + crate::daemon::DAEMON_DEFAULT_RPC_TIMEOUT;
+    let workspace = prepared.payload.workspace_path.display().to_string();
+    let mut capability_request = DaemonRequest::new(
+        format!("journal-capabilities-{}", prepared.payload.entry_id),
+        "ee-cli-journal",
+        METHOD_CAPABILITIES,
+        serde_json::json!({}),
+    );
+    capability_request.workspace_id = Some(workspace.clone());
+    let capabilities = client_round_trip_before(&socket_path, &capability_request, deadline).ok()?;
+    if capabilities.error.is_some() {
+        return None;
+    }
+    let capabilities = capabilities.result?;
+    let advertises = |field: &str, value: &str| {
+        capabilities[field]
+            .as_array()
+            .is_some_and(|values| values.iter().any(|item| item.as_str() == Some(value)))
+    };
+    // Older daemons ignore unknown journal fields. Do not send them a write
+    // whose selected database they cannot verify before committing.
+    if capabilities["protocol"].as_str() != Some("ee.daemon")
+        || !advertises("request_schemas", crate::daemon::DAEMON_REQUEST_SCHEMA_V1)
+        || !advertises("response_schemas", crate::daemon::DAEMON_RESPONSE_SCHEMA_V1)
+        || !advertises("methods", METHOD_WRITE_JOURNAL_V2)
+        || capabilities["authorization"][METHOD_WRITE_JOURNAL_V2].as_str()
+            != Some("same_uid_workspace")
+        || capabilities["method_schemas"][METHOD_WRITE_JOURNAL_V2]["storage_binding"].as_str()
+            != Some(DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1)
+        || !capabilities["workspace_path"].as_str().is_some_and(|path| {
+            Path::new(path).is_absolute()
+                && fs::canonicalize(path).is_ok_and(|path| path == prepared.payload.workspace_path)
+        })
+    {
         return None;
     }
     let params = serde_json::to_value(&prepared.payload).ok()?;
-    let mut request = crate::daemon::protocol::DaemonRequest::new(
+    let mut request = DaemonRequest::new(
         format!("journal-append-{}", prepared.payload.entry_id),
         "ee-cli-journal",
-        crate::daemon::server::METHOD_WRITE_JOURNAL,
+        METHOD_WRITE_JOURNAL_V2,
         params,
     );
-    // `ee.daemon.write_journal` carries `DaemonAuthority::SameUidWorkspace`, and
-    // `authorize_daemon_method` rejects the request outright when the envelope
-    // `workspace_id` is absent. `DaemonRequest::new` leaves it `None`, so every
-    // request from this path was refused as `daemon_method_unauthorized` and
-    // silently fell back to the direct write below — `--daemon-write` never
-    // reached the write owner. Address the same workspace the payload does, so
-    // the envelope and `params.workspacePath` agree by construction and the
-    // daemon's workspace binding can be satisfied rather than merely dodged.
-    request.workspace_id = Some(prepared.payload.workspace_path.display().to_string());
-    let response = crate::daemon::server::client_round_trip(&socket_path, &request).ok()?;
+    request.workspace_id = Some(workspace);
+    let response = client_round_trip_before(&socket_path, &request, deadline).ok()?;
     if response.error.is_some() {
         return None;
     }
     let result = response.result?;
-    if result.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
-        return None;
-    }
-    let entity_matches = result
-        .get("entityId")
-        .and_then(serde_json::Value::as_str)
-        .is_none_or(|entity_id| entity_id == prepared.payload.entry_id.as_str());
-    if !entity_matches {
+    if result["schema"].as_str() != Some("ee.daemon.write.v1")
+        || result["success"].as_bool() != Some(true)
+        || result["entityId"].as_str() != Some(prepared.payload.entry_id.as_str())
+    {
         return None;
     }
     crate::core::journal::journal_report_for_daemon_write(options, prepared).ok()
@@ -55624,16 +55651,33 @@ where
     };
 
     let entry_id = crate::core::journal::generate_journal_entry_id();
-    if args.daemon_write && crate::core::journal::journal_capture_enabled(&workspace_path) {
-        match crate::core::journal::prepare_journal_daemon_write(&options, &draft, entry_id.clone())
-        {
-            Ok(prepared) => {
-                if let Some(report) = try_append_journal_via_daemon(args, &options, &prepared) {
-                    return write_journal_append_report(cli, &report, stdout);
-                }
+    let prepared =
+        if args.daemon_write && crate::core::journal::journal_capture_enabled(&workspace_path) {
+            match crate::core::journal::prepare_journal_daemon_write(&options, &draft, entry_id.clone())
+            {
+                Ok(prepared) => Some(prepared),
+                Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
             }
-            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-        }
+        } else {
+            None
+        };
+    // The entry ID deduplicates a lost acknowledgement only inside one store.
+    // Keep the admitted workspace and database fixed through receipt lookup
+    // and direct fallback even if configuration changes during the RPC.
+    let options = crate::core::journal::JournalAppendOptions {
+        workspace_path: prepared.as_ref().map_or(options.workspace_path, |write| {
+            write.payload.workspace_path.as_path()
+        }),
+        database_path: prepared
+            .as_ref()
+            .map(|write| write.payload.database_path.as_path())
+            .or(options.database_path),
+        ..options
+    };
+    if let Some(prepared) = prepared.as_ref()
+        && let Some(report) = try_append_journal_via_daemon(args, &options, prepared)
+    {
+        return write_journal_append_report(cli, &report, stdout);
     }
 
     match crate::core::journal::append_journal_entry_with_id(&options, &draft, entry_id) {

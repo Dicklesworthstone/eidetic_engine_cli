@@ -32,10 +32,11 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -774,4 +775,310 @@ fn detached_daemon_process_identity_requires_exact_executable_and_socket() {
     ] {
         assert!(!is_owned_detached_daemon_command(&command, executable, socket), "unowned argv matched: {command}");
     }
+}
+
+fn journal_routing_command(socket_path: &Path) -> Result<Command, String> {
+    let mut command = daemon_command(socket_path)?;
+    command
+        .env_remove("EE_DATABASE_PATH")
+        .env_remove("EE_INDEX_DIR")
+        .env_remove("EE_FS_BOUNDARY")
+        .env("EE_DAEMON_WARM", "off")
+        .env("EE_JOURNAL_ENABLED", "true");
+    Ok(command)
+}
+
+fn successful_journal_routing_json(command: &mut Command) -> Result<Value, String> {
+    let output = command
+        .output()
+        .map_err(|error| format!("run journal routing fixture: {error}"))?;
+    ensure(
+        output.status.success(),
+        format!(
+            "journal routing fixture exited with {}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )?;
+    let response: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("decode journal routing response: {error}"))?;
+    ensure(
+        response["success"].as_bool() == Some(true),
+        format!("journal routing fixture reported failure: {response}"),
+    )?;
+    Ok(response)
+}
+
+fn journal_routing_row_count(database: &Path) -> Result<i64, String> {
+    let connection = ee::db::DbConnection::open_file_read_only(database)
+        .map_err(|error| format!("read journal fixture store: {error}"))?;
+    let rows = connection
+        .count_table_rows("journal_entries")
+        .map_err(|error| format!("count journal fixture entries: {error}"))?;
+    connection.close().map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+fn journal_routing_actor_batches(socket_path: &Path) -> Result<u64, String> {
+    let request = ee::daemon::protocol::DaemonRequest::new(
+        "journal-routing-telemetry",
+        "journal-routing-test",
+        ee::daemon::server::METHOD_TELEMETRY,
+        serde_json::json!({}),
+    );
+    let response = ee::daemon::server::client_round_trip(socket_path, &request)
+        .map_err(|error| format!("read journal daemon telemetry: {error}"))?;
+    ensure(
+        response.error.is_none(),
+        format!("journal daemon telemetry failed: {response:?}"),
+    )?;
+    response
+        .result
+        .and_then(|result| result.pointer("/groupCommit/batches").and_then(Value::as_u64))
+        .ok_or_else(|| "daemon telemetry is missing groupCommit.batches".to_owned())
+}
+
+#[test]
+fn journal_daemon_routing_preserves_selected_database_across_process_overrides() -> TestResult {
+    let socket_path = secure_socket_path("journal-store.sock")?;
+    let workspace = isolated_root_for_socket(&socket_path);
+    successful_journal_routing_json(
+        journal_routing_command(&socket_path)?.args(["init", "--skip-boilerplate", "--json"]),
+    )?;
+    let workspace = workspace.canonicalize().map_err(|error| error.to_string())?;
+    let alternate_workspace = workspace.join("alternate");
+    fs::create_dir(&alternate_workspace).map_err(|error| error.to_string())?;
+    successful_journal_routing_json(
+        journal_routing_command(&socket_path)?
+            .arg("--workspace")
+            .arg(&alternate_workspace)
+            .args(["init", "--skip-boilerplate", "--json"]),
+    )?;
+    let primary = workspace.join(".ee/ee.db");
+    let alternate = alternate_workspace.join(".ee/ee.db");
+
+    for daemon_override in [false, true] {
+        let result = (|| {
+            let mut start = journal_routing_command(&socket_path)?;
+            start
+                .args(["daemon", "start", "--json", "--socket"])
+                .arg(&socket_path);
+            if daemon_override {
+                start.env("EE_DATABASE_PATH", &alternate);
+            }
+            successful_journal_routing_json(&mut start)?;
+            // The two processes deliberately resolve different effective stores.
+            // Matching selections also have to reach the daemon write actor.
+            for (label, flag, environment, target, through_daemon) in [
+                ("default", false, false, &primary, !daemon_override),
+                ("explicit", true, false, &alternate, daemon_override),
+                ("environment", false, true, &alternate, daemon_override),
+            ] {
+                let before_primary = journal_routing_row_count(&primary)?;
+                let before_alternate = journal_routing_row_count(&alternate)?;
+                let before_batches = journal_routing_actor_batches(&socket_path)?;
+                let body = format!("journal routing {label}, daemon override {daemon_override}");
+                let mut append = journal_routing_command(&socket_path)?;
+                append
+                    .args(["journal", "append", &body, "--daemon-write", "--daemon-socket"])
+                    .arg(&socket_path)
+                    .arg("--json");
+                if flag {
+                    append.arg("--database").arg(&alternate);
+                }
+                if environment {
+                    append.env("EE_DATABASE_PATH", &alternate);
+                }
+                let response = successful_journal_routing_json(&mut append)?;
+                ensure(
+                    response.pointer("/data/entry/body").and_then(Value::as_str)
+                        == Some(body.as_str()),
+                    format!("journal append must return the stored observation: {response}"),
+                )?;
+                ensure(
+                    journal_routing_row_count(&primary)?
+                        == before_primary + i64::from(target == &primary)
+                        && journal_routing_row_count(&alternate)?
+                            == before_alternate + i64::from(target == &alternate),
+                    format!(
+                        "{label} with daemon override {daemon_override} must write exactly one row to {} and preserve the other store",
+                        target.display()
+                    ),
+                )?;
+                if through_daemon {
+                    ensure(
+                        journal_routing_actor_batches(&socket_path)? > before_batches,
+                        "matching stores must reach the real daemon write actor",
+                    )?;
+                }
+            }
+
+            let before = (
+                journal_routing_row_count(&primary)?,
+                journal_routing_row_count(&alternate)?,
+            );
+            let missing = workspace.join(".ee/missing-journal.db");
+            let output = journal_routing_command(&socket_path)?
+                .args([
+                    "journal",
+                    "append",
+                    "An absent target must never write elsewhere",
+                ])
+                .args(["--daemon-write", "--daemon-socket"])
+                .arg(&socket_path)
+                .arg("--database")
+                .arg(&missing)
+                .arg("--json")
+                .output()
+                .map_err(|error| error.to_string())?;
+            ensure(!output.status.success(), "an absent selected store must fail")?;
+            ensure(
+                !missing.exists()
+                    && before
+                        == (
+                            journal_routing_row_count(&primary)?,
+                            journal_routing_row_count(&alternate)?,
+                        ),
+                "an absent selected store must not create a database or mutate either live store",
+            )
+        })();
+        combine_test_results(result, teardown_daemon(&socket_path))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn journal_daemon_never_sends_a_legacy_write_even_after_peer_downgrade() -> TestResult {
+    use ee::daemon::protocol::{DaemonResponse, FrameReadError, read_request, write_response};
+    use ee::daemon::server::{
+        DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1, DAEMON_UNKNOWN_METHOD_CODE, METHOD_CAPABILITIES,
+        METHOD_WRITE_JOURNAL, METHOD_WRITE_JOURNAL_V2,
+    };
+
+    for peer_version in ["legacy", "missing_binding", "downgraded_after_capabilities"] {
+        let socket_path = secure_socket_path("journal-upgrade.sock")?;
+        successful_journal_routing_json(
+            journal_routing_command(&socket_path)?.args(["init", "--skip-boilerplate", "--json"]),
+        )?;
+        let workspace = isolated_root_for_socket(&socket_path)
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let database = workspace.join(".ee/ee.db");
+        let mut capabilities = serde_json::json!({
+            "protocol": "ee.daemon",
+            "workspace_path": workspace,
+            "request_schemas": [ee::daemon::DAEMON_REQUEST_SCHEMA_V1],
+            "response_schemas": [ee::daemon::DAEMON_RESPONSE_SCHEMA_V1],
+            "methods": [METHOD_CAPABILITIES, METHOD_WRITE_JOURNAL],
+            "authorization": {},
+            "method_schemas": {}
+        });
+        if peer_version != "legacy" {
+            capabilities["methods"] =
+                serde_json::json!([METHOD_CAPABILITIES, METHOD_WRITE_JOURNAL_V2]);
+            capabilities["authorization"][METHOD_WRITE_JOURNAL_V2] =
+                serde_json::json!("same_uid_workspace");
+        }
+        if peer_version == "downgraded_after_capabilities" {
+            capabilities["method_schemas"][METHOD_WRITE_JOURNAL_V2] = serde_json::json!({
+                "storage_binding": DAEMON_JOURNAL_STORAGE_BINDING_SCHEMA_V1
+            });
+        }
+        let listener = UnixListener::bind(&socket_path).map_err(|error| error.to_string())?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())?;
+        let finished = Arc::new(AtomicBool::new(false));
+        let peer_finished = Arc::clone(&finished);
+        // The peer records real framed requests. On the second connection it
+        // implements the old daemon's method table, including its refusal of v2.
+        let peer = std::thread::spawn(move || -> Result<Vec<_>, String> {
+            let mut requests = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !peer_finished.load(Ordering::Acquire) {
+                let mut stream = match listener.accept() {
+                    Ok((stream, _)) => stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err("journal protocol fixture timed out".to_owned());
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => return Err(error.to_string()),
+                };
+                stream
+                    .set_nonblocking(false)
+                    .map_err(|error| error.to_string())?;
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|error| error.to_string())?;
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .map_err(|error| error.to_string())?;
+                let request = match read_request(&mut stream) {
+                    Ok(request) => request,
+                    Err(FrameReadError::Eof) => continue,
+                    Err(error) => return Err(error.to_string()),
+                };
+                if request.method == METHOD_WRITE_JOURNAL {
+                    return Err("client sent an unfenced legacy journal write".to_owned());
+                }
+                let response = if request.method == METHOD_CAPABILITIES {
+                    DaemonResponse::ok(
+                        request.request_id.clone(),
+                        request.agent_id.clone(),
+                        request.workspace_id.clone(),
+                        capabilities.clone(),
+                    )
+                } else {
+                    DaemonResponse::err(
+                        request.request_id.clone(),
+                        request.agent_id.clone(),
+                        request.workspace_id.clone(),
+                        DAEMON_UNKNOWN_METHOD_CODE,
+                        "method unavailable after daemon replacement",
+                    )
+                };
+                write_response(&mut stream, &response).map_err(|error| error.to_string())?;
+                requests.push(request);
+            }
+            Ok(requests)
+        });
+
+        let outcome = successful_journal_routing_json(
+            journal_routing_command(&socket_path)?
+                .args(["journal", "append", "Retain capture through daemon upgrades"])
+                .args(["--daemon-write", "--daemon-socket"])
+                .arg(&socket_path)
+                .arg("--json"),
+        );
+        finished.store(true, Ordering::Release);
+        let requests = peer
+            .join()
+            .map_err(|_| "journal protocol fixture panicked".to_owned())??;
+        outcome?;
+        let expected_requests = if peer_version == "downgraded_after_capabilities" {
+            2
+        } else {
+            1
+        };
+        ensure(
+            requests.len() == expected_requests && requests[0].method == METHOD_CAPABILITIES,
+            format!("{peer_version} received unexpected requests: {requests:?}"),
+        )?;
+        if expected_requests == 2 {
+            ensure(
+                requests[1].method == METHOD_WRITE_JOURNAL_V2
+                    && requests[1].params["database_path"] == serde_json::json!(database),
+                "a replacement peer must receive only the versioned write with its selected store",
+            )?;
+        }
+        ensure(
+            journal_routing_row_count(&database)? == 1,
+            "a declined daemon route must fall back to exactly one local journal row",
+        )?;
+    }
+    Ok(())
 }

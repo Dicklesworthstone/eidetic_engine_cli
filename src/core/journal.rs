@@ -222,6 +222,8 @@ pub struct JournalEntryDraft {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct JournalDaemonWritePayload {
     pub workspace_path: PathBuf,
+    /// Canonical caller-selected store, fixed before any daemon request.
+    pub database_path: PathBuf,
     pub workspace_id: String,
     pub entry_id: String,
     pub agent_name: Option<String>,
@@ -912,10 +914,18 @@ pub fn prepare_journal_daemon_write(
         message: format!("{} ({})", error.message, error.code),
         repair: Some("ee journal append --help".to_owned()),
     })?;
+    let database_path = effective_database_path(&workspace_path, options.database_path)?;
+    validate_journal_database_path(&database_path)?;
+    let database_path =
+        crate::util::canonicalize_path(&database_path).map_err(|error| DomainError::Storage {
+            message: format!("Failed to resolve journal database: {error}"),
+            repair: Some("ee journal append --help".to_owned()),
+        })?;
     let workspace_id = crate::core::workspace::bound_workspace_id_from_path(&workspace_path);
     Ok(PreparedJournalDaemonWrite {
         payload: JournalDaemonWritePayload {
             workspace_path,
+            database_path,
             workspace_id,
             entry_id,
             agent_name: options.agent_name.clone(),
@@ -940,9 +950,7 @@ pub fn journal_report_for_daemon_write(
     options: &JournalAppendOptions<'_>,
     prepared: &PreparedJournalDaemonWrite,
 ) -> Result<JournalAppendReport, DomainError> {
-    let workspace_path = resolve_workspace_path(options.workspace_path)?;
-    let database_path = effective_database_path(&workspace_path, options.database_path)?;
-    let connection = open_journal_database(&database_path)?;
+    let connection = open_journal_database(&prepared.payload.database_path)?;
     let workspace_id = bound_workspace_id_or_hash(
         &connection,
         &prepared.payload.workspace_id,
@@ -3037,40 +3045,40 @@ fn resolve_workspace_path(path: &Path) -> Result<PathBuf, DomainError> {
     })
 }
 
-fn open_journal_database(database_path: &Path) -> Result<DbConnection, DomainError> {
-    let boundary = crate::util::fs_boundary().map_err(|error| DomainError::Configuration {
-        message: format!("Invalid filesystem boundary for journal database: {error}"),
-        repair: Some(
-            "Verify the configured filesystem boundary names an existing, non-symlink directory."
-                .to_owned(),
-        ),
-    })?;
-    if boundary.is_some() {
-        let symlink = super::path_safety::first_existing_symlink_component(database_path).map_err(
-            |error| DomainError::Configuration {
-                message: format!(
-                    "Invalid journal database path {}: {error}",
-                    database_path.display()
-                ),
-                repair: Some(
-                    "Select a journal database path within the configured filesystem boundary."
-                        .to_owned(),
-                ),
-            },
-        )?;
-        if let Some(symlink) = symlink {
-            return Err(DomainError::Configuration {
-                message: format!(
-                    "Refusing journal database through symlink {}",
-                    symlink.display()
-                ),
-                repair: Some("Select a database path without symlinked components.".to_owned()),
-            });
-        }
+fn validate_journal_database_path(database_path: &Path) -> Result<(), DomainError> {
+    // DbConnection refuses symlinked database files and parents even without
+    // a filesystem boundary. Check the original path before preparation can
+    // canonicalize away that evidence. The shared walker also enforces any
+    // configured boundary before inspecting the path.
+    let symlink = super::path_safety::first_existing_symlink_component(database_path).map_err(
+        |error| DomainError::Configuration {
+            message: format!(
+                "Invalid journal database path {}: {error}",
+                database_path.display()
+            ),
+            repair: Some(
+                "Select a journal database path within the configured filesystem boundary."
+                    .to_owned(),
+            ),
+        },
+    )?;
+    if let Some(symlink) = symlink {
+        return Err(DomainError::Configuration {
+            message: format!(
+                "Refusing journal database through symlink {}",
+                symlink.display()
+            ),
+            repair: Some("Select a database path without symlinked components.".to_owned()),
+        });
     }
     if !database_path.exists() {
         return Err(crate::core::storeless_workspace_error(database_path));
     }
+    Ok(())
+}
+
+fn open_journal_database(database_path: &Path) -> Result<DbConnection, DomainError> {
+    validate_journal_database_path(database_path)?;
     let connection =
         DbConnection::open_file(database_path).map_err(|error| DomainError::Storage {
             message: format!("Failed to open database: {error}"),
@@ -3759,6 +3767,137 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
         ensure_equal(&stored.len(), &1, "replay does not duplicate the row")
+    }
+
+    #[test]
+    fn daemon_receipt_uses_prepared_database_when_options_change() -> TestResult {
+        let (_dir, workspace_path, database_path) = seed_journal_workspace("jrn-receipt")?;
+        let (_other_dir, _other_workspace, other_database) =
+            seed_journal_workspace("jrn-receipt-other")?;
+        let options = JournalAppendOptions {
+            database_path: Some(&database_path),
+            ..append_options(&workspace_path, None, JournalSource::Manual)
+        };
+        let entry_id = generate_journal_entry_id();
+        let draft = body_draft("the receipt belongs to the originally selected store");
+        let prepared = super::prepare_journal_daemon_write(&options, &draft, entry_id.clone())
+            .map_err(|error| error.to_string())?;
+        ensure_equal(
+            &prepared.payload.database_path,
+            &database_path,
+            "daemon preparation retains the canonical selected database",
+        )?;
+        let first = append_journal_entry_with_id(&options, &draft, entry_id.clone())
+            .map_err(|error| error.to_string())?;
+        let first_entry = first.entry.as_ref().ok_or("persisted entry")?;
+        let other_before = fs::read(&other_database).map_err(|error| error.to_string())?;
+
+        let changed_options = JournalAppendOptions {
+            database_path: Some(&other_database),
+            ..options
+        };
+        let receipt = super::journal_report_for_daemon_write(&changed_options, &prepared)
+            .map_err(|error| error.to_string())?;
+        let receipt_entry = receipt.entry.as_ref().ok_or("daemon receipt entry")?;
+        ensure_equal(
+            &receipt_entry.entry_id,
+            &entry_id,
+            "receipt retrieves the prepared entry id despite changed options",
+        )?;
+        ensure_equal(
+            &receipt_entry.body,
+            &draft.body,
+            "receipt returns the stored observation",
+        )?;
+        ensure_equal(
+            &receipt_entry.created_at,
+            &first_entry.created_at,
+            "receipt returns the original stored row",
+        )?;
+        ensure_equal(
+            &fs::read(&other_database).map_err(|error| error.to_string())?,
+            &other_before,
+            "receipt lookup does not change the newly selected database",
+        )?;
+        let connection =
+            DbConnection::open_file_read_only(&database_path).map_err(|error| error.to_string())?;
+        let stored = connection
+            .list_journal_entries(
+                &first_entry.workspace_id,
+                &JournalEntryListFilter {
+                    limit: 10,
+                    ..JournalEntryListFilter::default()
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        ensure_equal(&stored.len(), &1, "receipt lookup does not duplicate the row")
+    }
+
+    #[test]
+    fn daemon_preparation_refuses_missing_selected_database_without_creating_storage() -> TestResult {
+        let (_dir, workspace_path, database_path) = seed_journal_workspace("jrn-missing-store")?;
+        let missing_parent = workspace_path.join("missing-journal-store");
+        let missing_database = missing_parent.join("ee.db");
+        let options = JournalAppendOptions {
+            database_path: Some(&missing_database),
+            ..append_options(&workspace_path, None, JournalSource::Manual)
+        };
+        let default_before = fs::read(&database_path).map_err(|error| error.to_string())?;
+        let result = super::prepare_journal_daemon_write(
+            &options,
+            &body_draft("a missing selected store must not redirect capture"),
+            generate_journal_entry_id(),
+        );
+        ensure(result.is_err(), "a missing selected database must be rejected")?;
+        ensure(
+            !missing_parent.exists() && !missing_database.exists(),
+            "preparation must not create the selected database or its parent",
+        )?;
+        ensure_equal(
+            &fs::read(&database_path).map_err(|error| error.to_string())?,
+            &default_before,
+            "preparation must leave the default database unchanged",
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_preparation_rejects_symlinked_database_files_and_parents() -> TestResult {
+        let (_dir, workspace_path, database_path) = seed_journal_workspace("jrn-symlink-store")?;
+        let file_link = workspace_path.join("journal-link.db");
+        let parent_link = workspace_path.join("journal-parent-link");
+        std::os::unix::fs::symlink(&database_path, &file_link)
+            .map_err(|error| error.to_string())?;
+        std::os::unix::fs::symlink(
+            database_path.parent().ok_or("database parent")?,
+            &parent_link,
+        )
+        .map_err(|error| error.to_string())?;
+        let before = fs::read(&database_path).map_err(|error| error.to_string())?;
+        // No boundary is installed for this test: ordinary database admission
+        // also forbids symlinks, before canonicalization can hide them.
+        for selected in [file_link, parent_link.join("ee.db")] {
+            let options = JournalAppendOptions {
+                database_path: Some(&selected),
+                ..append_options(&workspace_path, None, JournalSource::Manual)
+            };
+            let error = super::prepare_journal_daemon_write(
+                &options,
+                &body_draft("symlinked selected stores must be refused"),
+                generate_journal_entry_id(),
+            )
+            .err()
+            .ok_or("preparation must reject a symlinked database path")?;
+            ensure(
+                error.message().contains("symlink"),
+                "preparation reports the symlink before canonicalizing it",
+            )?;
+        }
+        ensure_equal(
+            &fs::read(&database_path).map_err(|error| error.to_string())?,
+            &before,
+            "symlink rejection leaves the target database unchanged",
+        )
     }
 
     #[test]
