@@ -27,10 +27,11 @@ checked-in Beads records. The durable research ledger is
 | 2026-10-02 → 2026-10-14 | **`0.18.0`** readable CASS evidence and failure-to-fix recall, incremental index publication again, rules and evidence ranked with memories in packs, 0.17.0 imports keep refreshing (#70), FrankenSQLite 0.4.10, Frankensearch 0.7.1. |
 | 2026-10-14 → 2026-11-21 | **`0.19.0`** keyed CASS commitments (#71), workspace-only filesystem boundaries (`EE_FS_BOUNDARY`, #88), daemon retrieval transparency and warm pack reuse (#87), honest reranker attestation metadata (#76), unified capability/dependency metadata (#74), native Go/Rust/Vitest/Jest failure-to-fix recall, strict fuzz lock verification (#75), live user-global seal admission fix, and security dependency updates (`cargo audit` 12 → 0). |
 | 2026-11-21 → 2026-12-09 | **`0.20.0`** live Personalized PageRank and `fnx 0.4.1` Louvain (#73), persisted recorder links (`V135`), `CandidateType::Revalidate` (`V136`) and code-anchor freshness sweeps, sentinel JSON value comparison (`V134`, #90), write-immune flood defense, epoch2 minisign release signing enforcement (#96), mesh audit ledger chaining and auto-enrollment guards, warm daemon typed fields and configured-store isolation, L2 pack cache fix, and the Franken-stack 0.6/0.5 closure (`asupersync 0.6.2`, `fsqlite 0.5.1`, `sqlmodel 0.6.0`, `frankensearch 0.8.0`, `tru 0.3.0`, `franken-agent-detection 0.4.1`). |
+| 2026-12-09 → 2026-12-14 | **`0.20.1`** untrusted-repository security hardening (#97: workspace `scripts/br_retry.sh`, project-layer `[storage]` overrides, `ee orient` instruction-authority filtering & git-tracked store refusal), `Cargo.toml` `license-file = "LICENSE"` alignment (#95), daemon journal store binding, and Bash hook startup failure capture. |
 
-Release surface (as of 2026-12-09):
+Release surface (as of 2026-12-14):
 
-- Latest **published** GitHub Release: [`v0.20.0`](https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/tag/v0.20.0) (2026-12-09), with six platform archives, per-archive `.sha256` sidecars and epoch2 `.minisig` signatures, epoch2-enforcing installers (`install.sh`, `install.ps1`), `SHA256SUMS` + `.minisig`, signed `ee-v0.20.0-manifest.json` + `.minisig`, and per-target signed SLSA `ee-{target}.provenance.json` + `.minisig` (satisfying `--require-provenance`).
+- Latest **published** GitHub Release: [`v0.20.1`](https://github.com/Dicklesworthstone/eidetic_engine_cli/releases/tag/v0.20.1) (2026-12-14), with six platform archives, per-archive `.sha256` sidecars and epoch2 `.minisig` signatures, epoch2-enforcing installers (`install.sh`, `install.ps1`), `SHA256SUMS` + `.minisig`, signed `ee-v0.20.1-manifest.json` + `.minisig`, and per-target signed SLSA `ee-{target}.provenance.json` + `.minisig` (satisfying `--require-provenance`).
 - `v0.14.3` is an annotated tag without a corresponding GitHub Release.
 - [`eidetic-engine 0.20.0`](https://crates.io/crates/eidetic-engine/0.20.0)
   is published on crates.io. Its complete dependency graph resolves from the
@@ -46,6 +47,7 @@ Release surface (as of 2026-12-09):
 
 | Version | Date | GitHub Release | Notes |
 | --- | --- | --- | --- |
+| [0.20.1](#0201---2026-12-14) | 2026-12-14 | yes | Untrusted-repository security hardening (#97: workspace script execution, project `[storage]` overrides, `ee orient` instruction-authority filtering & git-tracked store refusal), `license-file = "LICENSE"` metadata alignment (#95), daemon journal store binding, and Bash hook startup failure capture |
 | [0.20.0](#0200---2026-12-09) | 2026-12-09 | yes | Live PPR & `fnx 0.4.1` (#73), `V134`–`V136` migrations (sentinel JSON compare, recorder links, revalidate candidates), freshness sweeps, write-immune flood defense, epoch2 minisign installer enforcement (#96), mesh audit chain verification, configured-store isolation, Franken-stack 0.6/0.5 closure (`asupersync 0.6.2`, `fsqlite 0.5.1`, `sqlmodel 0.6.0`, `frankensearch 0.8.0`, `tru 0.3.0`, `franken-agent-detection 0.4.1`) |
 | [0.19.0](#0190---2026-11-21) | 2026-11-21 | yes | Keyed CASS commitments (#71), `EE_FS_BOUNDARY` (#88), daemon `servingPath`/`retrievalPath` and warm pack reuse (#87), honest reranker attestation (#76), unified capabilities (#74), native Go/Rust/Vitest/Jest error recall, strict fuzz lock checks, security dep updates (`cargo audit` 12 → 0) |
 | [0.18.0](#0180---2026-10-14) | 2026-10-14 | yes | Readable CASS evidence and failure-to-fix recall, incremental index publication, rules and evidence ranked with memories, 0.17.0 refresh compatibility (#70), FrankenSQLite 0.4.10, Frankensearch 0.7.1 |
@@ -81,6 +83,25 @@ GitHub Release page for asset lists and the original generated notes until a
 future changelog pass expands those rows into full capability sections.
 
 ## [Unreleased]
+
+## [0.20.1] - 2026-12-14
+
+Security and packaging patch release (`v0.20.0..69bd43479`) addressing all three
+untrusted-repository vectors reported in #97, aligning `Cargo.toml` license
+metadata with the repository `LICENSE` rider (#95), and shipping journal/hook
+reliability fixes.
+
+### Security
+
+- **Untrusted-repository hardening (#97, `69bd43479`):**
+  - **Workspace script execution:** read-only `work-packet` / `repair-plan` queue collection no longer auto-executes `<workspace>/scripts/br_retry.sh` by default (`allow_workspace_br_retry_script` defaults to `false`), resolving `br` from trusted `PATH` and filtering ready items in-process.
+  - **Project-layer storage overrides:** `.ee/config.toml` `[storage].database_path` and `[storage].index_dir` are now ignored with a warning (matching the `#67` `cass.binary` security precedent), preventing a cloned repo from redirecting `ee` writes outside the user's configured store.
+  - **Orient instruction-authority & git-tracked store refusal:** instruction-authority filtering now runs across all three `ee orient` lanes (`recent`, `relevant`, and `primer` with cache-key versioning), and ambient `.ee/ee.db` / `.ee-campaign/ee.db` files tracked by git are refused fail-closed via hook/fsmonitor-safe `git ls-files` unless explicitly opted in via `--database` or `EE_ALLOW_TRACKED_STORE=1`.
+
+### Packaging & Fixes
+
+- **License metadata alignment (#95, `86e9f234d`):** changed `Cargo.toml` from `license = "MIT"` to `license-file = "LICENSE"` to accurately reflect the `LICENSE` rider.
+- **Journal & hooks (`5e2a10112`, `69c92a69d`):** bind daemon journal capture and fallback to the selected store, and capture Bash hook startup failures when no exit status is present.
 
 ## [0.20.0] - 2026-12-09
 

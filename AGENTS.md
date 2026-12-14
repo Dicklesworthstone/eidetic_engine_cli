@@ -1090,18 +1090,18 @@ for the next authorized release (distinct from the historical inventory below):
   Signatures authenticate bytes and claims; they do not independently prove
   the build inputs, reproducibility, or a SLSA build level.
 
-**Historical asset inventory for v0.16.0–v0.20.0.** Measured with
-`gh release view <tag> --json assets` across these five releases; this describes
+**Historical asset inventory for v0.16.0–v0.20.1.** Measured with
+`gh release view <tag> --json assets` across these releases; this describes
 the published artifacts, not all releases in the project's history or proof
 that the next-release staging contract is complete:
 
-| asset | v0.20.0 | v0.19.0 | v0.18.0 | v0.17.0 | v0.16.0 |
-|---|---|---|---|---|---|
-| `ee-v{version}-manifest.json` | 1 | 0 | 0 | 0 | 0 |
-| `*.sigstore.json` | 0 | 0 | 0 | 0 | 0 |
-| `*.provenance.json` | 6 | 0 | 0 | 0 | 0 |
-| `release-probe-{target}.json` | 0 | 0 | 0 | 0 | 0 |
-| `*.minisig` | 14 | 7 | 7 | 7 | 0 |
+| asset | v0.20.1 | v0.20.0 | v0.19.0 | v0.18.0 | v0.17.0 | v0.16.0 |
+|---|---|---|---|---|---|---|
+| `ee-v{version}-manifest.json` | 1 | 1 | 0 | 0 | 0 | 0 |
+| `*.sigstore.json` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `*.provenance.json` | 6 | 6 | 0 | 0 | 0 | 0 |
+| `release-probe-{target}.json` | 0 | 0 | 0 | 0 | 0 | 0 |
+| `*.minisig` | 14 | 14 | 7 | 7 | 7 | 0 |
 
 - `ee-v{version}-manifest.json` was **not produced by the v0.16.0–v0.19.0 hand-cut flow.**
   `v0.20.0` ships `ee-v0.20.0-manifest.json` (+ `.minisig`) and 6
