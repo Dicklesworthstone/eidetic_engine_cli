@@ -948,28 +948,7 @@ pub(crate) fn materialize_source_memories_with_evidence(
     }
 
     for tier in &source.tiers {
-        let Some(range) = &tier.id_range else {
-            return Err(fixture_validation_error(format!(
-                "source tier `{}` is missing id_range",
-                tier.name
-            )));
-        };
-        let ids = expand_source_id_range(range, &tier.name)?;
-        let take_count = if tier.expected_memory_count == 0 {
-            ids.len()
-        } else {
-            let expected = usize::try_from(tier.expected_memory_count).unwrap_or(usize::MAX);
-            if expected > ids.len() {
-                return Err(fixture_validation_error(format!(
-                    "source tier `{}` declares {expected} memories but id_range supplies only {}",
-                    tier.name,
-                    ids.len()
-                )));
-            }
-            expected
-        };
-
-        for (offset, id) in ids.into_iter().take(take_count).enumerate() {
+        for (offset, id) in tier_source_ids(tier)?.into_iter().enumerate() {
             if !seen.insert(id.clone()) {
                 continue;
             }
@@ -1764,6 +1743,12 @@ fn validate_ask_quality_expectations(
         )?;
 
         if case.expect_abstention {
+            if case.expect_conflict {
+                return Err(fixture_validation_error(format!(
+                    "ask-quality case `{}` expects both abstention and conflict",
+                    case.case_id
+                )));
+            }
             if !case.expected_cited_memory_ids.is_empty() {
                 return Err(fixture_validation_error(format!(
                     "ask-quality case `{}` expects abstention but declares expected cited memories",
@@ -1795,20 +1780,42 @@ fn validate_ask_quality_expectations(
                     case.case_id
                 )));
             }
+            // Recall matches by label. Repeating a label would let the same
+            // observed side satisfy multiple independent expectations.
+            let mut labels = HashSet::new();
             for side in &case.expected_sides {
                 validate_required_label(&side.label, "expected_sides.label", &case.case_id)?;
+                if !labels.insert(side.label.as_str()) {
+                    return Err(fixture_validation_error(format!(
+                        "ask-quality case `{}` has duplicate conflict side `{}`",
+                        case.case_id, side.label
+                    )));
+                }
                 if side.cited_memory_ids.is_empty() {
                     return Err(fixture_validation_error(format!(
                         "ask-quality case `{}` side `{}` must cite at least one memory",
                         case.case_id, side.label
                     )));
                 }
+                validate_ask_memory_id_list(
+                    &side.cited_memory_ids,
+                    "expected_sides.cited_memory_ids",
+                    &case.case_id,
+                )?;
                 validate_known_ask_memory_ids(
                     &side.cited_memory_ids,
                     &source_ids,
                     "expected_sides.cited_memory_ids",
                     &case.case_id,
                 )?;
+                for id in &side.cited_memory_ids {
+                    if !case.expected_cited_memory_ids.contains(id) {
+                        return Err(fixture_validation_error(format!(
+                            "ask-quality case `{}` side `{}` requires `{id}` outside expected_cited_memory_ids",
+                            case.case_id, side.label
+                        )));
+                    }
+                }
             }
         } else if !case.expected_sides.is_empty() {
             return Err(fixture_validation_error(format!(
@@ -1864,7 +1871,7 @@ fn fixture_validation_error(message: impl Into<String>) -> DomainError {
 fn validate_required_label(value: &str, field: &str, case_id: &str) -> Result<(), DomainError> {
     if value.trim().is_empty() {
         return Err(fixture_validation_error(format!(
-            "pack-quality case `{case_id}` field `{field}` must not be empty"
+            "eval case `{case_id}` field `{field}` must not be empty"
         )));
     }
     Ok(())
@@ -2078,9 +2085,28 @@ fn source_memory_ids(source: &SourceMemoryFile) -> Result<HashSet<String>, Domai
         ids.insert(seed_memory.id.clone());
     }
     for tier in &source.tiers {
-        if let Some(range) = &tier.id_range {
-            ids.extend(expand_source_id_range(range, &tier.name)?);
+        ids.extend(tier_source_ids(tier)?);
+    }
+    Ok(ids)
+}
+
+// Validation and generation must agree on which IDs the tier can supply.
+// Take the prefix before removing overlaps so occupied IDs keep their ordinal.
+fn tier_source_ids(tier: &SourceMemoryTier) -> Result<Vec<String>, DomainError> {
+    let range = tier.id_range.as_ref().ok_or_else(|| {
+        fixture_validation_error(format!("source tier `{}` is missing id_range", tier.name))
+    })?;
+    let mut ids = expand_source_id_range(range, &tier.name)?;
+    if tier.expected_memory_count != 0 {
+        let expected = usize::try_from(tier.expected_memory_count).unwrap_or(usize::MAX);
+        if expected > ids.len() {
+            return Err(fixture_validation_error(format!(
+                "source tier `{}` declares {expected} memories but id_range supplies only {}",
+                tier.name,
+                ids.len()
+            )));
         }
+        ids.truncate(expected);
     }
     Ok(ids)
 }
@@ -3547,6 +3573,91 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), String>;
+
+    #[test]
+    fn eval_tier_validation_and_materialization_use_the_same_ids() -> TestResult {
+        let mut source: SourceMemoryFile = serde_json::from_str(include_str!(
+            "../../tests/fixtures/eval/data_size_tiers/source_memory.json"
+        ))
+        .map_err(|error| error.to_string())?;
+        source.tiers.truncate(1);
+        // The seed occupies slot one. A short tier must not admit slot three.
+        for (count, expected) in [(2, 2), (0, 6), (6, 6)] {
+            source.tiers[0].expected_memory_count = count;
+            let ids = source_memory_ids(&source).map_err(|error| error.to_string())?;
+            let rows = materialize_source_memories(&source).map_err(|error| error.to_string())?;
+            assert_eq!(ids.len(), expected);
+            assert_eq!(
+                ids,
+                rows.into_iter().map(|row| row.id).collect::<HashSet<_>>()
+            );
+            assert_eq!(ids.contains("mem_00000000000000000000000503"), count != 2);
+        }
+        source.tiers[0].expected_memory_count = 7;
+        assert!(source_memory_ids(&source).is_err());
+        source.tiers[0].expected_memory_count = 0;
+        source.tiers[0].id_range = None;
+        assert!(source_memory_ids(&source).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ask_fixture_rejects_ambiguous_or_unreachable_conflict_evidence() -> TestResult {
+        let scenario: FixtureScenario = serde_json::from_str(include_str!(
+            "../../tests/fixtures/eval/ask_v1/scenario.json"
+        ))
+        .map_err(|error| error.to_string())?;
+        let mut source: SourceMemoryFile = serde_json::from_str(include_str!(
+            "../../tests/fixtures/eval/ask_v1/source_memory.json"
+        ))
+        .map_err(|error| error.to_string())?;
+        source.tiers[0].expected_memory_count = 1;
+        validate_fixture_scenario(&scenario, &source).map_err(|error| error.to_string())?;
+
+        let rejected = |change: fn(&mut AskQualityCase), reason: &str| -> TestResult {
+            let mut changed = scenario.clone();
+            let case = changed
+                .ask_quality_expectations
+                .as_mut()
+                .and_then(|ask| ask.cases.iter_mut().find(|case| case.expect_conflict))
+                .ok_or("missing conflict case")?;
+            change(case);
+            match validate_fixture_scenario(&changed, &source) {
+                Err(DomainError::Configuration { message, .. }) if message.contains(reason) => {
+                    Ok(())
+                }
+                other => Err(format!(
+                    "expected configuration error containing {reason}: {other:?}"
+                )),
+            }
+        };
+        rejected(
+            |case| case.expected_sides[1] = case.expected_sides[0].clone(),
+            "duplicate conflict side",
+        )?;
+        rejected(
+            |case| {
+                let ids = &mut case.expected_sides[0].cited_memory_ids;
+                ids.push(ids[0].clone());
+            },
+            "duplicate memory ID",
+        )?;
+        rejected(
+            |case| case.expected_cited_memory_ids[0] = "mem_asknoise000000000000000048".into(),
+            "unknown memory ID",
+        )?;
+        rejected(
+            |case| {
+                case.expected_sides[0].cited_memory_ids[0] =
+                    "mem_asknoise000000000000000001".into();
+            },
+            "outside expected_cited_memory_ids",
+        )?;
+        rejected(
+            |case| case.expect_abstention = true,
+            "both abstention and conflict",
+        )
+    }
 
     #[test]
     fn pack_quality_tier_cadence_keeps_noise_out_of_judgments() -> TestResult {
