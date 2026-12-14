@@ -100,6 +100,7 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(HERE.parent))
 
 
 def _unestablished(item: str, reason: str, blocked_by: str | None = None) -> dict[str, Any]:
@@ -1996,11 +1997,14 @@ def _recovery_reductions(recovery: dict[str, Any], mode: str) -> dict[str, int]:
 
 def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> None:
     """Require one successful observation per store and operation, including both pack attempts."""
+    from real_shape_corpus.probe import recovery_pack_clock
+
     if (recovery.get("operating_profile") != "workstation"
             or not _is_strict_int(recovery.get("candidate_pool")) or recovery["candidate_pool"] != 96
             or not _is_strict_int(recovery.get("pack_tokens")) or recovery["pack_tokens"] != 1600):
         raise ValueError("recovery did not use the fixed workload")
     pack_limits = dict(candidate_pool=96, pack_tokens=1600)
+    clock = recovery_pack_clock(recovery.get("as_of"))
     search_profile = dict(operating_profile="workstation", profile_source="workspace_config")
     expected = {}
     for mode in ("none", "minimal"):
@@ -2048,6 +2052,9 @@ def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> 
             actual = {key: command.get(key) for key in required}
             if _judgment_digest(actual) != _judgment_digest(required):
                 raise ValueError("recovery command used a different profile or budget")
+        if operation == "pack" and (not _is_strict_int(command.get("recency_minute"))
+                                    or any(command.get(k) != v for k, v in clock.items())):
+            raise ValueError("recovery pack clock disagrees with the fixed time")
 
 
 def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], spans: int) -> None:
@@ -3110,12 +3117,15 @@ def self_test() -> int:
             for query in ("one", "two"):
                 phases[f"{store}.pack.{query}.1"] = phases[f"{store}.pack.{query}.2"] = None
                 phases[f"{store}.search.{query}"] = "success"
+        pack_receipt = dict(candidate_pool=96, pack_tokens=1600, recency_minute=29953654,
+                            reference_time="blake3:b058869133a1f62a7e38dab54a43077ec3ef20f1cce9f86e915004e452e72496")
         measured["recovery"] = {
+            "as_of": "2026-12-14T03:34:08.609+00:00",
             "operating_profile": "workstation", "candidate_pool": 96, "pack_tokens": 1600,
             "divergent": 0, "search_divergent": 0, "source_spans_checked": 4,
             "checked_evidence": {store: dict(pack=4, search=2) for store in stores},
             "commands": [dict(phase=phase, status=status, exit=0, seconds=0.1,
-                              **(dict(candidate_pool=96, pack_tokens=1600) if ".pack." in phase else
+                              **(pack_receipt if ".pack." in phase else
                                  dict(operating_profile="workstation", profile_source="workspace_config")
                                  if ".search." in phase else {}))
                          for phase, status in phases.items()],
@@ -3172,6 +3182,13 @@ def self_test() -> int:
         check("a recovery query without support can have zero selected evidence", True)
         for label, path, value in (
             ("recovery drift", ("recovery", "divergent"), 1),
+            ("missing recovery clock", ("recovery", "as_of"), None),
+            ("invalid recovery clock", ("recovery", "as_of"), "not-an-instant"),
+            ("naive recovery clock", ("recovery", "as_of"), "2026-12-14T03:34:08.609"),
+            ("different millisecond", ("recovery", "as_of"), "2026-12-14T03:34:08.610+00:00"),
+            ("wrong pack minute", ("recovery", "commands", 9, "recency_minute"), 29953655),
+            ("float pack minute", ("recovery", "commands", 9, "recency_minute"), 29953654.0),
+            ("missing repeat clock", ("recovery", "commands", 10, "reference_time"), None),
             ("different operating profile", ("recovery", "operating_profile"), "portable"),
             ("unbound candidate pool", ("recovery", "candidate_pool"), None),
             ("different token budget", ("recovery", "pack_tokens"), 800),
