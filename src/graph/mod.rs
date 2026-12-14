@@ -3623,7 +3623,8 @@ pub fn refresh_graph_snapshot(
 ///
 /// `memory_links` preserves the existing centrality-refresh behavior. Other
 /// graph types persist deterministic topology snapshots built from their
-/// source-of-truth tables.
+/// source-of-truth tables. When those sources become empty, a durable refresh
+/// replaces an existing snapshot so removed evidence cannot remain active.
 pub fn refresh_graph_snapshot_by_type(
     conn: &DbConnection,
     workspace_id: &str,
@@ -3716,7 +3717,12 @@ fn refresh_typed_graph_snapshot_with_owner(
         snapshot: None,
     };
 
-    if report.centrality.status == CentralityRefreshStatus::Refreshed {
+    let replaces_empty_source = report.centrality.status == CentralityRefreshStatus::EmptyGraph
+        && conn
+            .get_latest_graph_snapshot(workspace_id, graph_type)
+            .map_err(|error| GraphError::storage("inspect empty typed graph replacement", error))?
+            .is_some();
+    if report.centrality.status == CentralityRefreshStatus::Refreshed || replaces_empty_source {
         let persistence = GraphSnapshotPersistenceInput {
             graph_type,
             node_count: u32::try_from(topology.node_count)
@@ -6256,6 +6262,26 @@ fn canonical_graph_edges(edges: &[serde_json::Value]) -> Vec<&serde_json::Value>
     edges
 }
 
+fn is_explicit_empty_typed_snapshot(value: &serde_json::Value) -> bool {
+    value.get("schema").and_then(serde_json::Value::as_str) == Some("ee.graph.snapshot.metrics.v1")
+        && matches!(
+            value.get("graphType").and_then(serde_json::Value::as_str),
+            Some("causal_evidence" | "revision_dag" | "rule_provenance" | "contradiction_subgraph")
+        )
+        && value
+            .pointer("/centrality/status")
+            .and_then(serde_json::Value::as_str)
+            == Some("not_applicable")
+        && ["/nodes", "/edges", "/graph/nodes", "/graph/edges"]
+            .into_iter()
+            .all(|path| {
+                value
+                    .pointer(path)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(Vec::is_empty)
+            })
+}
+
 fn is_explicit_empty_memory_snapshot(value: &serde_json::Value) -> bool {
     value.get("schema").and_then(serde_json::Value::as_str) == Some("ee.graph.snapshot.metrics.v2")
         && value.get("graphType").and_then(serde_json::Value::as_str) == Some("memory_links")
@@ -6684,7 +6710,11 @@ fn parse_graph_snapshot_metrics(metrics_json: &str) -> GraphResult<ParsedGraphDo
         }
     }
 
-    if nodes_by_id.is_empty() && edges.is_empty() && !is_explicit_empty_memory_snapshot(&value) {
+    if nodes_by_id.is_empty()
+        && edges.is_empty()
+        && !is_explicit_empty_memory_snapshot(&value)
+        && !is_explicit_empty_typed_snapshot(&value)
+    {
         return Err(GraphError::invalid_snapshot_metrics(
             "missing nodes or edges",
         ));
@@ -12670,6 +12700,285 @@ mod tests {
         }
 
         connection.close().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn typed_graph_snapshot_initial_empty_sources_are_report_only() -> TestResult {
+        let connection = open_empty_projection_db()?;
+        for graph_type in [
+            GraphSnapshotType::CausalEvidence,
+            GraphSnapshotType::RevisionDag,
+            GraphSnapshotType::RuleProvenance,
+            GraphSnapshotType::ContradictionSubgraph,
+        ] {
+            let report = graph_result(super::refresh_graph_snapshot_by_type(
+                &connection,
+                WORKSPACE_ID,
+                graph_type,
+                &super::CentralityRefreshOptions::default(),
+            ))?;
+            assert_eq!(
+                report.centrality.status,
+                super::CentralityRefreshStatus::EmptyGraph
+            );
+            assert!(report.snapshot.is_none(), "{graph_type}");
+            assert!(
+                connection
+                    .get_latest_graph_snapshot(WORKSPACE_ID, graph_type)
+                    .map_err(|error| error.to_string())?
+                    .is_none(),
+                "{graph_type} must not create an initial empty snapshot"
+            );
+        }
+        connection.close().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn typed_graph_snapshot_replaces_removed_sources_and_evicts_old_results() -> TestResult {
+        for (graph_type, remove_sources) in [
+            (
+                GraphSnapshotType::CausalEvidence,
+                "DELETE FROM causal_evidence",
+            ),
+            (
+                GraphSnapshotType::RevisionDag,
+                "UPDATE memories SET tombstoned_at = '2026-05-15T00:00:00Z'",
+            ),
+            (
+                GraphSnapshotType::RuleProvenance,
+                "UPDATE procedural_rules SET tombstoned_at = '2026-05-15T00:00:00Z'",
+            ),
+            (
+                GraphSnapshotType::ContradictionSubgraph,
+                "UPDATE memories SET tombstoned_at = '2026-05-15T00:00:00Z'",
+            ),
+        ] {
+            let (connection, _, _) = seed_typed_graph_snapshot_db(graph_type)?;
+            let options = super::CentralityRefreshOptions::default();
+            let populated = graph_result(super::refresh_graph_snapshot_by_type(
+                &connection,
+                WORKSPACE_ID,
+                graph_type,
+                &options,
+            ))?;
+            let previous = populated
+                .snapshot
+                .ok_or_else(|| format!("{graph_type} populated snapshot missing"))?;
+            let refused = graph_result(super::refresh_graph_snapshot_by_type(
+                &connection,
+                WORKSPACE_ID,
+                graph_type,
+                &super::CentralityRefreshOptions {
+                    memory_budget_policy: crate::core::graph_memory_budget::MemoryBudgetPolicy {
+                        snapshot_cap_bytes: 1,
+                        ..crate::core::graph_memory_budget::MemoryBudgetPolicy::defaults()
+                    },
+                    ..Default::default()
+                },
+            ))?;
+            assert_eq!(
+                refused.centrality.status,
+                super::CentralityRefreshStatus::MemoryBudgetRefused
+            );
+            assert!(refused.snapshot.is_none());
+
+            let unrelated_id = "gsnap_0000000000000000000000341";
+            insert_graph_snapshot_with_version(
+                &connection,
+                unrelated_id,
+                r#"{"nodes":[{"id":"a"},{"id":"b"},{"id":"c"}],
+                    "edges":[{"source":"a","target":"b"},{"source":"b","target":"c"}]}"#,
+                1,
+            )?;
+            connection
+                .upsert_graph_algorithm_result(&CreateGraphAlgorithmResultInput {
+                    workspace_id: WORKSPACE_ID.to_owned(),
+                    snapshot_id: previous.id.clone(),
+                    algorithm: "pagerank".to_owned(),
+                    params_hash: "blake3:typed-empty-replacement".to_owned(),
+                    result_json: r#"{"scores":[["mem_a",0.9]]}"#.to_owned(),
+                    ttl_seconds: 300,
+                })
+                .map_err(|error| error.to_string())?;
+            connection
+                .execute_raw(remove_sources)
+                .map_err(|error| error.to_string())?;
+
+            let preview = graph_result(super::refresh_graph_snapshot_by_type(
+                &connection,
+                WORKSPACE_ID,
+                graph_type,
+                &super::CentralityRefreshOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            ))?;
+            assert_eq!(preview.centrality.status, super::CentralityRefreshStatus::DryRun);
+            assert!(preview.snapshot.is_none());
+            assert_eq!(
+                connection
+                    .get_latest_graph_snapshot(WORKSPACE_ID, graph_type)
+                    .map_err(|error| error.to_string())?
+                    .map(|snapshot| (snapshot.id, snapshot.status)),
+                Some((previous.id.clone(), GraphSnapshotStatus::Valid)),
+                "refusal and preview must preserve the prior {graph_type} snapshot"
+            );
+            assert_eq!(
+                connection
+                    .list_graph_algorithm_results(WORKSPACE_ID, &previous.id, None)
+                    .map_err(|error| error.to_string())?
+                    .len(),
+                1,
+                "preview must not evict cached results"
+            );
+
+            let report = graph_result(super::refresh_graph_snapshot_by_type(
+                &connection,
+                WORKSPACE_ID,
+                graph_type,
+                &options,
+            ))?;
+            assert_eq!(report.centrality.status, super::CentralityRefreshStatus::EmptyGraph);
+            let replacement = report
+                .snapshot
+                .ok_or_else(|| format!("{graph_type} empty replacement missing"))?;
+            assert_eq!(replacement.snapshot_version, previous.snapshot_version + 1);
+            let stored = connection
+                .get_latest_graph_snapshot(WORKSPACE_ID, graph_type)
+                .map_err(|error| error.to_string())?
+                .ok_or_else(|| format!("{graph_type} latest snapshot missing"))?;
+            assert_eq!(stored.id, replacement.id);
+            assert_eq!(stored.status, GraphSnapshotStatus::Valid);
+            assert_eq!(
+                (stored.node_count, stored.edge_count, stored.source_generation),
+                (0, 0, 0)
+            );
+            assert_eq!(
+                connection
+                    .get_graph_snapshot(&previous.id)
+                    .map_err(|error| error.to_string())?
+                    .map(|snapshot| snapshot.status),
+                Some(GraphSnapshotStatus::Archived)
+            );
+            assert_eq!(
+                connection
+                    .get_graph_snapshot(unrelated_id)
+                    .map_err(|error| error.to_string())?
+                    .map(|snapshot| snapshot.status),
+                Some(GraphSnapshotStatus::Valid),
+                "refresh must archive only the selected family"
+            );
+            assert!(
+                connection
+                    .list_graph_algorithm_results(WORKSPACE_ID, &previous.id, None)
+                    .map_err(|error| error.to_string())?
+                    .is_empty(),
+                "removed sources must not retain cached algorithm results"
+            );
+            let export = graph_result(super::export_graph_snapshot(
+                &connection,
+                &super::GraphExportOptions {
+                    workspace_id: WORKSPACE_ID.to_owned(),
+                    graph_type,
+                    ..Default::default()
+                },
+            ))?;
+            assert_eq!(export.status, super::GraphExportStatus::Exported);
+            assert_eq!((export.node_count, export.edge_count), (0, 0));
+            assert!(export.degraded.is_empty());
+            connection.close().map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_graph_snapshot_source_failure_preserves_previous_snapshot() -> TestResult {
+        let graph_type = GraphSnapshotType::CausalEvidence;
+        let (connection, _, _) = seed_typed_graph_snapshot_db(graph_type)?;
+        let report = graph_result(super::refresh_graph_snapshot_by_type(
+            &connection,
+            WORKSPACE_ID,
+            graph_type,
+            &super::CentralityRefreshOptions::default(),
+        ))?;
+        let previous = report
+            .snapshot
+            .ok_or_else(|| "populated causal snapshot missing".to_owned())?;
+        // Valid JSON passes storage constraints but is not the URI array the
+        // real source decoder requires. A source failure is not an empty graph.
+        connection
+            .execute_raw("UPDATE causal_evidence SET evidence_uris_json = '{}'")
+            .map_err(|error| error.to_string())?;
+        let error = super::refresh_graph_snapshot_by_type(
+            &connection,
+            WORKSPACE_ID,
+            graph_type,
+            &super::CentralityRefreshOptions::default(),
+        )
+        .err()
+        .ok_or_else(|| "malformed source must fail refresh".to_owned())?;
+        assert!(error.to_string().contains("parse causal evidence URIs"));
+        assert_eq!(
+            connection
+                .get_latest_graph_snapshot(WORKSPACE_ID, graph_type)
+                .map_err(|error| error.to_string())?
+                .map(|snapshot| (snapshot.id, snapshot.status)),
+            Some((previous.id, GraphSnapshotStatus::Valid))
+        );
+        assert!(
+            connection
+                .is_lock_held(&super::graph_snapshot_write_lock_id(WORKSPACE_ID, graph_type))
+                .map_err(|error| error.to_string())?
+                .is_none(),
+            "source failure must release the refresh lock"
+        );
+        connection.close().map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn empty_typed_snapshot_export_rejects_incomplete_or_unrecognized_payloads() -> TestResult {
+        let empty = graph_result(super::typed_graph_snapshot_topology_from_parts(
+            GraphSnapshotType::CausalEvidence,
+            Vec::new(),
+            Vec::new(),
+            0,
+        ))?;
+        let valid: serde_json::Value =
+            serde_json::from_str(&empty.metrics_json).map_err(|error| error.to_string())?;
+        for graph_type in [
+            "memory_links",
+            "session_graph",
+            "retrieval_affinity",
+            "unknown_graph",
+        ] {
+            let mut invalid = valid.clone();
+            invalid["graphType"] = serde_json::json!(graph_type);
+            assert!(super::parse_graph_snapshot_metrics(&invalid.to_string()).is_err());
+        }
+        for path in ["/nodes", "/edges", "/graph/nodes", "/graph/edges"] {
+            let mut invalid = valid.clone();
+            *invalid
+                .pointer_mut(path)
+                .ok_or_else(|| format!("fixture field {path} missing"))? = serde_json::Value::Null;
+            assert!(
+                super::parse_graph_snapshot_metrics(&invalid.to_string()).is_err(),
+                "{path}"
+            );
+        }
+        for (field, value) in [
+            ("schema", "ee.graph.snapshot.metrics.v2"),
+            ("centrality", "empty_graph"),
+        ] {
+            let mut invalid = valid.clone();
+            if field == "centrality" {
+                invalid["centrality"]["status"] = serde_json::json!(value);
+            } else {
+                invalid[field] = serde_json::json!(value);
+            }
+            assert!(super::parse_graph_snapshot_metrics(&invalid.to_string()).is_err());
+        }
+        assert!(super::parse_graph_snapshot_metrics("{}").is_err());
+        Ok(())
     }
 
     #[test]
