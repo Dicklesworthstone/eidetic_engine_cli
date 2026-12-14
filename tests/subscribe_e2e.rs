@@ -1,5 +1,5 @@
-use std::process::Output;
-use std::time::Instant;
+use std::process::{Output, Stdio};
+use std::time::{Duration, Instant};
 
 type TestResult = Result<(), String>;
 
@@ -9,6 +9,73 @@ fn run_ee(args: &[&str]) -> Result<Output, String> {
         .args(args)
         .output()
         .map_err(|error| format!("failed to run ee {}: {error}", args.join(" ")))
+}
+
+// Stream regressions must fail promptly when delivery loses an invalidation or
+// sleeps despite known backlog. These fixtures produce only a few JSON lines.
+fn run_stream(args: &[&str]) -> Result<Output, String> {
+    let temp = tempfile::tempdir().map_err(|error| format!("isolated tempdir: {error}"))?;
+    let mut child = crate::isolated_ee::isolated_ee_command(temp.path())?
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("failed to start stream: {error}"))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|error| format!("failed to collect stream output: {error}"));
+            }
+            Ok(None) if started.elapsed() < Duration::from_secs(30) => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let output = child
+                    .wait_with_output()
+                    .map_err(|error| format!("failed to collect timed-out stream: {error}"))?;
+                return Err(format!(
+                    "stream did not finish within 30 seconds: {}\nstdout:\n{}\nstderr:\n{}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                ));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("failed to wait for stream: {error}"));
+            }
+        }
+    }
+}
+
+fn stream_frames(output: &Output) -> Result<Vec<serde_json::Value>, String> {
+    let stdout = std::str::from_utf8(&output.stdout)
+        .map_err(|error| format!("stream stdout was not UTF-8: {error}"))?;
+    ensure(
+        stdout.is_empty() || stdout.ends_with('\n'),
+        "successful stream must end at a complete JSON line",
+    )?;
+    stdout
+        .lines()
+        .map(|line| {
+            serde_json::from_str(line)
+                .map_err(|error| format!("stream line was not JSON: {error}\n{line}"))
+        })
+        .collect()
+}
+
+fn poll_cursor(workspace: &str) -> Result<u64, String> {
+    let output = run_ee(&["--workspace", workspace, "subscribe", "poll", "--json"])?;
+    expect_success(&output, "poll current cursor")?;
+    stdout_json(&output, "poll current cursor")?["data"]["nextCursor"]
+        .as_u64()
+        .ok_or_else(|| "poll cursor must be u64".to_owned())
 }
 
 fn ensure(condition: bool, message: impl Into<String>) -> TestResult {
@@ -51,7 +118,7 @@ fn log_event(suite: &str, test: &str, phase: &str, event: &str, data: serde_json
     );
 }
 
-fn remember(workspace: &str, index: usize, tags: &str) -> TestResult {
+fn remember(workspace: &str, index: usize, tags: &str) -> Result<String, String> {
     let content = format!("Subscribe e2e procedural rule {index}.");
     let output = run_ee(&[
         "--workspace",
@@ -64,9 +131,15 @@ fn remember(workspace: &str, index: usize, tags: &str) -> TestResult {
         "rule",
         "--tags",
         tags,
+        "--no-auto-link",
+        "--no-propose-candidates",
         "--json",
     ])?;
-    expect_success(&output, "remember")
+    expect_success(&output, "remember")?;
+    stdout_json(&output, "remember")?["data"]["memory_id"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| "remember must return data.memory_id".to_owned())
 }
 
 #[test]
@@ -120,7 +193,7 @@ fn subscribe_poll_and_stream_replay_memory_deltas() -> TestResult {
         "second poll should not replay deltas",
     )?;
 
-    let stream = run_ee(&[
+    let stream = run_stream(&[
         "--workspace",
         &workspace,
         "subscribe",
@@ -367,5 +440,385 @@ fn subscribe_poll_reports_stale_cursor_with_real_database() -> TestResult {
             .iter()
             .any(|entry| entry["code"] == serde_json::json!("subscribe_cursor_stale")),
         "stale cursor degradation should be mirrored at the response top level",
+    )?;
+
+    let stream = run_stream(&[
+        "--workspace",
+        &workspace,
+        "subscribe",
+        "stream",
+        "--cursor",
+        "999999",
+        "--max-events",
+        "1",
+        "--json",
+    ])?;
+    ensure(!stream.status.success(), "stale stream must fail")?;
+    ensure(
+        stream.stdout.is_empty(),
+        "stale stream must acknowledge nothing",
+    )?;
+    let error: serde_json::Value = serde_json::from_slice(&stream.stderr)
+        .map_err(|error| format!("stale stream stderr must contain JSON: {error}"))?;
+    ensure(
+        error["schema"] == "ee.error.v2"
+            && error["error"]["code"] == "subscribe_stream_resync_required",
+        "stale stream must require reconciliation on stderr",
+    )
+}
+
+#[test]
+fn subscribe_stream_keeps_link_endpoints_atomic_and_resumes_next_change() -> TestResult {
+    let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = tempdir.path().to_string_lossy().to_string();
+    expect_success(
+        &run_ee(&["--workspace", &workspace, "init", "--json"])?,
+        "init",
+    )?;
+    let left = remember(&workspace, 1, "release")?;
+    let right = remember(&workspace, 2, "release")?;
+    let before = poll_cursor(&workspace)?;
+    let link = run_ee(&[
+        "--workspace",
+        &workspace,
+        "memory",
+        "link",
+        &right,
+        &left,
+        "--relation",
+        "supports",
+        "--actor",
+        "PRIVATE_SUBSCRIBE_ACTOR",
+        "--metadata",
+        "{\"annotation\":\"PRIVATE_SUBSCRIBE_LINK\"}",
+        "--json",
+    ])?;
+    expect_success(&link, "create link")?;
+    let following = remember(&workspace, 3, "release")?;
+
+    let output = run_stream(&[
+        "--workspace",
+        &workspace,
+        "subscribe",
+        "stream",
+        "--cursor",
+        &before.to_string(),
+        "--limit",
+        "1",
+        "--max-events",
+        "1",
+        "--json",
+    ])?;
+    expect_success(&output, "stream link")?;
+    let frames = stream_frames(&output)?;
+    ensure(
+        frames.len() == 1,
+        "one link must consume one change-frame slot",
+    )?;
+    let frame = &frames[0];
+    ensure(
+        frame["schema"] == "ee.subscribe.change.v1",
+        "link change schema",
+    )?;
+    let cursor = frame["cursor"]
+        .as_u64()
+        .ok_or_else(|| "link cursor must be u64".to_owned())?;
+    ensure(cursor > before, "link cursor must advance")?;
+    let events = frame["events"]
+        .as_array()
+        .ok_or_else(|| "link frame must contain events".to_owned())?;
+    ensure(events.len() == 2, "both link endpoints must share one frame")?;
+    let mut identities = Vec::new();
+    for event in events {
+        ensure(
+            event["schema"] == "ee.memory.invalidation.v1"
+                && event["reason"] == "memory_link_changed"
+                && event["cursor"] == frame["cursor"]
+                && event["workspaceId"] == frame["workspaceId"]
+                && event["changedFields"] == serde_json::json!(["links"]),
+            "link endpoint must be an identity invalidation at the outer cursor",
+        )?;
+        identities.push(
+            event["memoryId"]
+                .as_str()
+                .ok_or_else(|| "link endpoint must have memoryId".to_owned())?
+                .to_owned(),
+        );
+        for field in ["content", "tags", "agentName", "metadata", "relation"] {
+            ensure(event.get(field).is_none(), format!("link leaked {field}"))?;
+        }
+    }
+    identities.sort();
+    let mut expected = vec![left, right];
+    expected.sort();
+    ensure(
+        identities == expected,
+        "link must evict the two actual endpoints",
+    )?;
+    ensure(
+        !String::from_utf8_lossy(&output.stdout).contains("PRIVATE_SUBSCRIBE"),
+        "link delivery must not leak actor or annotations",
+    )?;
+
+    let resumed = run_stream(&[
+        "--workspace",
+        &workspace,
+        "subscribe",
+        "stream",
+        "--cursor",
+        &cursor.to_string(),
+        "--max-events",
+        "1",
+        "--json",
+    ])?;
+    expect_success(&resumed, "resume after link")?;
+    let frames = stream_frames(&resumed)?;
+    ensure(
+        frames.len() == 1
+            && frames[0]["schema"] == "ee.memory.delta.v1"
+            && frames[0]["memoryId"] == following
+            && frames[0]["kind"] == "created",
+        "resuming a complete link frame must preserve the next change",
+    )?;
+    ensure(
+        frames[0]["cursor"].as_u64().is_some_and(|next| next > cursor),
+        "resumed change must advance past the link",
+    )
+}
+
+#[test]
+fn subscribe_stream_delivers_revision_pair_and_subsequent_filter_exit() -> TestResult {
+    let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = tempdir.path().to_string_lossy().to_string();
+    expect_success(
+        &run_ee(&["--workspace", &workspace, "init", "--json"])?,
+        "init",
+    )?;
+    let original = remember(&workspace, 1, "release")?;
+    let before = poll_cursor(&workspace)?;
+    let revision = run_ee(&[
+        "--workspace",
+        &workspace,
+        "memory",
+        "revise",
+        &original,
+        "--content",
+        "Revised subscription delivery rule.",
+        "--reason",
+        "correction",
+        "--json",
+    ])?;
+    expect_success(&revision, "revise memory")?;
+    let revision_json = stdout_json(&revision, "revise memory")?;
+    let successor = revision_json["data"]["new_id"]
+        .as_str()
+        .ok_or_else(|| "revision must return data.new_id".to_owned())?;
+    let output = run_stream(&[
+        "--workspace",
+        &workspace,
+        "subscribe",
+        "stream",
+        "--cursor",
+        &before.to_string(),
+        "--filter",
+        "TAG=release",
+        "--limit",
+        "1",
+        "--max-events",
+        "1",
+        "--json",
+    ])?;
+    expect_success(&output, "stream revision")?;
+    let frames = stream_frames(&output)?;
+    ensure(
+        frames.len() == 1 && frames[0]["schema"] == "ee.subscribe.change.v1",
+        "revision must be one complete change frame",
+    )?;
+    let events = frames[0]["events"]
+        .as_array()
+        .ok_or_else(|| "revision frame must contain events".to_owned())?;
+    ensure(
+        events.len() == 2,
+        "revision must retire old identity and deliver new one",
+    )?;
+    ensure(
+        events[0]["schema"] == "ee.memory.invalidation.v1"
+            && events[0]["reason"] == "revision_superseded"
+            && events[0]["memoryId"] == original
+            && events[1]["schema"] == "ee.memory.delta.v1"
+            && events[1]["memoryId"] == successor,
+        "retirement must precede the successor within the revision frame",
+    )?;
+    for event in events {
+        ensure(
+            event["cursor"] == frames[0]["cursor"],
+            "both revision identities must use the outer cursor",
+        )?;
+    }
+    let cursor = frames[0]["cursor"]
+        .as_u64()
+        .ok_or_else(|| "revision cursor must be u64".to_owned())?;
+
+    let tags = run_ee(&[
+        "--workspace",
+        &workspace,
+        "memory",
+        "tags",
+        successor,
+        "--remove",
+        "release",
+        "--actor",
+        "PRIVATE_FILTER_ACTOR",
+        "--json",
+    ])?;
+    expect_success(&tags, "remove matching tag")?;
+    let output = run_stream(&[
+        "--workspace",
+        &workspace,
+        "subscribe",
+        "stream",
+        "--cursor",
+        &cursor.to_string(),
+        "--filter",
+        "TAG=release",
+        "--max-events",
+        "1",
+        "--json",
+    ])?;
+    expect_success(&output, "stream filter exit")?;
+    let frames = stream_frames(&output)?;
+    ensure(
+        frames.len() == 1
+            && frames[0]["schema"] == "ee.memory.invalidation.v1"
+            && frames[0]["memoryId"] == successor
+            && frames[0]["reason"] == "prior_filter_membership_unknown"
+            && frames[0]["affectedFilters"] == serde_json::json!(["tags"])
+            && frames[0]["cursor"].as_u64().is_some_and(|next| next > cursor),
+        "a filter exit must evict the identity even without any matching delta",
+    )?;
+    for field in ["content", "tags", "levels", "kinds", "trustClass", "agentName"] {
+        ensure(
+            frames[0].get(field).is_none(),
+            format!("filter invalidation leaked {field}"),
+        )?;
+    }
+    ensure(
+        !String::from_utf8_lossy(&output.stdout).contains("PRIVATE_FILTER_ACTOR"),
+        "filter invalidation must omit private actor metadata",
+    )
+}
+
+#[test]
+fn subscribe_stream_checkpoints_filtered_pages_and_drains_backlog_without_sleep() -> TestResult {
+    let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = tempdir.path().to_string_lossy().to_string();
+    expect_success(
+        &run_ee(&["--workspace", &workspace, "init", "--json"])?,
+        "init",
+    )?;
+    let before = poll_cursor(&workspace)?;
+    remember(&workspace, 1, "excluded")?;
+    let wanted = remember(&workspace, 2, "wanted")?;
+    let output = run_stream(&[
+        "--workspace",
+        &workspace,
+        "subscribe",
+        "stream",
+        "--cursor",
+        &before.to_string(),
+        "--filter",
+        "TAG=wanted",
+        "--limit",
+        "1",
+        "--interval-ms",
+        "600000",
+        "--max-events",
+        "1",
+        "--json",
+    ])?;
+    expect_success(&output, "drain filtered backlog")?;
+    let frames = stream_frames(&output)?;
+    ensure(frames.len() >= 2, "filtered page must produce a checkpoint")?;
+    let mut previous = before;
+    for (index, frame) in frames.iter().enumerate() {
+        let cursor = frame["cursor"]
+            .as_u64()
+            .ok_or_else(|| "each frame must contain a cursor".to_owned())?;
+        ensure(
+            cursor > previous,
+            "checkpoints and changes must advance monotonically",
+        )?;
+        previous = cursor;
+        if index + 1 < frames.len() {
+            ensure(
+                frame["schema"] == "ee.subscribe.checkpoint.v1",
+                "filtered history must advance through checkpoint frames",
+            )?;
+        } else {
+            ensure(
+                frame["schema"] == "ee.memory.delta.v1" && frame["memoryId"] == wanted,
+                "checkpoints must not consume the one-change maximum",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn subscribe_rejects_empty_filter_lists_before_opening_a_store() -> TestResult {
+    let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let workspace = tempdir.path().to_string_lossy().to_string();
+    for filter in [
+        "TAG=|+",
+        "LEVEL=;",
+        "WORKSPACE_ID=|",
+        "CHANGED_FIELDS=+;",
+        ",,",
+    ] {
+        for command in ["poll", "stream"] {
+            let mut args = vec![
+                "--workspace",
+                workspace.as_str(),
+                "subscribe",
+                command,
+                "--filter",
+                filter,
+                "--json",
+            ];
+            if command == "stream" {
+                args.extend(["--max-events", "0"]);
+            }
+            let output = run_ee(&args)?;
+            ensure(
+                !output.status.success(),
+                format!("{command} accepted {filter}"),
+            )?;
+            let error = stdout_json(&output, "invalid subscription filter")?;
+            ensure(
+                error["schema"] == "ee.error.v2"
+                    && error["error"]["code"] == "subscribe_filter_invalid",
+                format!("{command} must reject {filter} before accessing the store"),
+            )?;
+        }
+    }
+    let zero = run_stream(&[
+        "--workspace",
+        &workspace,
+        "subscribe",
+        "stream",
+        "--filter",
+        "TAG=release",
+        "--max-events",
+        "0",
+        "--json",
+    ])?;
+    expect_success(&zero, "zero-event stream without store")?;
+    ensure(
+        zero.stdout.is_empty() && zero.stderr.is_empty(),
+        "zero-event stream must emit nothing",
+    )?;
+    ensure(
+        !tempdir.path().join(".ee").join("ee.db").exists(),
+        "filter validation and zero-event delivery must not create a database",
     )
 }

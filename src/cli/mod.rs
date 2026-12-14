@@ -1684,9 +1684,9 @@ pub struct DecideRevisitArgs {
 /// Subcommands for `ee subscribe`.
 #[derive(Clone, Debug, Eq, PartialEq, Subcommand)]
 pub enum SubscribeCommand {
-    /// Return matching memory deltas since a cursor and exit.
+    /// Return matching memory deltas and invalidations since a cursor and exit.
     Poll(SubscribePollArgs),
-    /// Emit matching memory deltas as JSON Lines until interrupted.
+    /// Emit complete memory changes as JSON Lines until interrupted.
     Stream(SubscribeStreamArgs),
 }
 
@@ -1729,7 +1729,7 @@ pub struct SubscribeStreamArgs {
     #[arg(long = "interval-ms", default_value_t = 100)]
     pub interval_ms: u64,
 
-    /// Stop after emitting this many deltas. Primarily for harness tests.
+    /// Stop after N complete audit-change frames. Checkpoints do not count.
     #[arg(long, value_name = "N")]
     pub max_events: Option<u64>,
 
@@ -23073,16 +23073,16 @@ where
     if let Err(error) = validate_subscribe_stream_request(cli) {
         return write_domain_error(&error, cli.renderer(), stdout, stderr);
     }
+    let filter = match parse_subscribe_filter(args.filter.as_deref()) {
+        Ok(filter) => filter,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
     if args.max_events == Some(0) {
         return ProcessExitCode::Success;
     }
 
     let workspace_path = cli.resolve_workspace();
-    let filter = match parse_subscribe_filter(args.filter.as_deref()) {
-        Ok(filter) => filter,
-        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-    };
-    stream_subscribe_deltas(cli, args, &workspace_path, filter, stdout, stderr)
+    stream_subscribe_changes(cli, args, &workspace_path, filter, stdout, stderr)
 }
 
 fn validate_subscribe_stream_request(cli: &Cli) -> Result<(), DomainError> {
@@ -23097,7 +23097,7 @@ fn validate_subscribe_stream_request(cli: &Cli) -> Result<(), DomainError> {
     }
 }
 
-fn stream_subscribe_deltas<W, E>(
+fn stream_subscribe_changes<W, E>(
     cli: &Cli,
     args: &SubscribeStreamArgs,
     workspace_path: &Path,
@@ -23109,49 +23109,25 @@ where
     W: Write,
     E: Write,
 {
-    let mut cursor = args.cursor;
-    let mut emitted = 0_u64;
-    loop {
-        let options = SubscribePollOptions {
+    let options = crate::subscription::StreamOptions {
+        poll: SubscribePollOptions {
             workspace_path,
             database_path: args.database.as_deref(),
-            cursor,
-            filter: filter.clone(),
+            cursor: args.cursor,
+            filter,
             limit: args.limit,
-        };
-        let report = match poll_memory_deltas(&options) {
-            Ok(report) => report,
-            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-        };
-        cursor = report.next_cursor;
-        for delta in &report.deltas {
-            let line = match serde_json::to_string(delta) {
-                Ok(line) => line,
-                Err(error) => {
-                    let domain_error = DomainError::Storage {
-                        message: format!("Failed to serialize subscribe delta: {error}"),
-                        repair: Some(
-                            "Retry the stream or use `ee subscribe poll --json`.".to_owned(),
-                        ),
-                    };
-                    return write_domain_error(&domain_error, cli.renderer(), stdout, stderr);
-                }
-            };
-            if stdout.write_all(line.as_bytes()).is_err() || stdout.write_all(b"\n").is_err() {
-                return ProcessExitCode::Usage;
-            }
-            emitted += 1;
-            if let Some(max_events) = args.max_events {
-                if emitted >= max_events {
-                    let _ = stdout.flush();
-                    return ProcessExitCode::Success;
-                }
-            }
+        },
+        interval: Duration::from_millis(args.interval_ms.max(1)),
+        max_events: args.max_events,
+    };
+    let cx = asupersync::Cx::current();
+    match crate::subscription::run(cx.as_ref(), &options, stdout) {
+        Ok(_) => ProcessExitCode::Success,
+        Err(error) => {
+            // stdout may end in a partial frame after an interrupted write.
+            // Never append an error envelope to that resumable data stream.
+            write_domain_error(&error, cli.renderer(), stderr, &mut io::sink())
         }
-        if stdout.flush().is_err() {
-            return ProcessExitCode::Usage;
-        }
-        std::thread::sleep(Duration::from_millis(args.interval_ms.max(1)));
     }
 }
 

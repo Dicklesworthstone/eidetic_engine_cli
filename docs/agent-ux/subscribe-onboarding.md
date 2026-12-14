@@ -44,18 +44,26 @@ intact, preventing fetch-on-notification loops without losing audit history.
 ee subscribe stream --cursor 0 --filter LEVEL=procedural,TAG=release --json
 ```
 
-The current foreground stream emits ordinary `ee.memory.delta.v1` objects only;
-it does **not** forward the poll response's invalidations. Use the poll API above
-for complete cache reconciliation, including revisions, filter exits, and graph
-changes. Harness tests can use `--max-events N` to bound ordinary stream output.
+The foreground stream delivers matching deltas, identity-only invalidations,
+and cursor checkpoints through the same delivery API used by library callers.
+Persist a cursor only after processing its entire JSON line. A reconnect must
+use the same database, workspace, and filter.
 
-## Complete library delivery
+Use `--max-events N` to stop after N complete audit-change frames. A frame can
+contain several notices; checkpoints do not count toward this maximum. A maximum
+of zero validates the renderer and filter, then exits without reading the store
+or writing output. Filter validation failures use the normal CLI error envelope.
+Once delivery starts, errors go to stderr and the process exits unsuccessfully,
+keeping stdout available exclusively for resumable JSON Lines.
 
-`ee::subscription::run` is the implemented JSONL delivery API. Its
-`StreamOptions` contains the existing `SubscribePollOptions`, an idle interval,
-and an optional maximum number of complete audit-change frames. Pass the owning
-request's `Cx` to propagate cancellation into both polling and idle waits. The
-reader releases its database snapshot before writing or waiting.
+## Shared CLI and library delivery
+
+The CLI calls `ee::subscription::run` with the current request's `Cx`.
+Library callers can use the same JSONL delivery API: `StreamOptions` contains
+the existing `SubscribePollOptions`, an idle interval, and an optional maximum
+number of complete audit-change frames. Pass the owning request's `Cx` to
+propagate cancellation into both polling and idle waits. The reader releases
+its database snapshot before writing or waiting.
 
 This API emits native `ee.memory.delta.v1` and `ee.memory.invalidation.v1` objects
 for single-notice audit units. Multiple notices sharing one cursor travel in
@@ -78,13 +86,6 @@ delivery, not exactly-once processing or a queue reservation. A stale or degrade
 source page returns `subscribe_stream_resync_required` instead of silently
 rewinding the cursor. A changed workspace/database binding also stops delivery.
 
-**CLI integration is still pending.** The exact bridge is retained at
-`scripts/delivery/subscribe-stream-20261021.patch`. It connects the existing
-validated CLI entrypoint to this API and keeps delivery errors on stderr, away
-from possibly partial JSONL stdout. The bounded GitHub delivery attempt did not
-start and has been retired; neither a patch file nor this library API establishes
-that `ee subscribe stream` has switched implementations.
-
 ## Filter Keys
 
 - `LEVEL=working|episodic|semantic|procedural`
@@ -97,6 +98,12 @@ that `ee subscribe stream` has switched implementations.
 - `CHANGED_FIELDS=links` (graph endpoint invalidations)
 - `SINCE_MS=60000`
 
+List filters accept `|`, `+`, or `;` between values and require at least one
+nonempty value. Delimiter-only values such as `TAG=|+` and token-only filters
+such as `,,` fail with `subscribe_filter_invalid`; they never silently remove
+the requested constraint. Workspace identifiers retain their original case,
+while taxonomy values are normalized to lowercase.
+
 Filters are advisory and local-only. They do not create a queue or reserve
-events for a subscriber; reconnecting agents reconcile by polling from their
-last persisted cursor.
+events for a subscriber; reconnecting agents reconcile from their last
+persisted cursor.

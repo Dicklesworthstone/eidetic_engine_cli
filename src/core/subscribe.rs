@@ -276,13 +276,20 @@ pub fn parse_subscribe_filter(raw: Option<&str>) -> Result<SubscribeFilter, Doma
     let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return Ok(SubscribeFilter::default());
     };
-    let mut filter = SubscribeFilter::default();
-
-    for token in raw
+    let mut tokens = raw
         .split(',')
         .map(str::trim)
         .filter(|token| !token.is_empty())
-    {
+        .peekable();
+    if tokens.peek().is_none() {
+        return filter_error(
+            "Subscribe filter contains no KEY=value tokens.".to_owned(),
+            "Use KEY=value tokens, for example LEVEL=procedural,TAG=release.",
+        );
+    }
+    let mut filter = SubscribeFilter::default();
+
+    for token in tokens {
         let Some((key, value)) = token.split_once('=') else {
             return filter_error(
                 format!("Invalid subscribe filter token `{token}`."),
@@ -299,7 +306,7 @@ pub fn parse_subscribe_filter(raw: Option<&str>) -> Result<SubscribeFilter, Doma
         }
         match key.as_str() {
             "level" => {
-                for item in split_filter_values(value) {
+                for item in split_filter_values(value)? {
                     let level = MemoryLevel::from_str(&item).map_err(|error| {
                         subscribe_filter_domain_error(
                             format!("Invalid memory level `{item}`: {error}"),
@@ -310,7 +317,7 @@ pub fn parse_subscribe_filter(raw: Option<&str>) -> Result<SubscribeFilter, Doma
                 }
             }
             "kind" => {
-                for item in split_filter_values(value) {
+                for item in split_filter_values(value)? {
                     let kind = MemoryKind::from_str(&item).map_err(|error| {
                         subscribe_filter_domain_error(
                             format!("Invalid memory kind `{item}`: {error}"),
@@ -321,7 +328,7 @@ pub fn parse_subscribe_filter(raw: Option<&str>) -> Result<SubscribeFilter, Doma
                 }
             }
             "tag" | "tags" => {
-                for item in split_filter_values(value) {
+                for item in split_filter_values(value)? {
                     let tag = Tag::from_str(&item).map_err(|error| {
                         subscribe_filter_domain_error(
                             format!("Invalid tag `{item}`: {error}"),
@@ -344,7 +351,7 @@ pub fn parse_subscribe_filter(raw: Option<&str>) -> Result<SubscribeFilter, Doma
                 };
             }
             "workspaceid" | "workspace_id" => {
-                for item in split_filter_values_preserving_case(value) {
+                for item in split_filter_values_preserving_case(value)? {
                     filter.workspace_ids.insert(item);
                 }
             }
@@ -360,7 +367,7 @@ pub fn parse_subscribe_filter(raw: Option<&str>) -> Result<SubscribeFilter, Doma
                 filter.min_trust_class = Some(trust_class);
             }
             "changed" | "changedfield" | "changedfields" | "changed_field" | "changed_fields" => {
-                for item in split_filter_values(value) {
+                for item in split_filter_values(value)? {
                     filter.changed_fields.insert(normalize_changed_field(&item));
                 }
             }
@@ -573,22 +580,29 @@ fn normalize_key(value: &str) -> String {
 /// Workspace IDs are `wsp_` plus a Crockford base32 ULID and are therefore
 /// uppercase (`wsp_42GD1C8SZXBCYKBC6NP9PNZJT8`), so a value list that is
 /// lowercased can never equal the `workspace_id` carried on a delta.
-fn split_filter_values_preserving_case(value: &str) -> Vec<String> {
-    value
+fn split_filter_values_preserving_case(value: &str) -> Result<Vec<String>, DomainError> {
+    let values: Vec<String> = value
         .split(['|', '+', ';'])
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .map(str::to_owned)
-        .collect()
+        .collect();
+    if values.is_empty() {
+        return filter_error(
+            "Subscribe filter list contains no values.".to_owned(),
+            "Provide at least one filter value, for example TAG=release.",
+        );
+    }
+    Ok(values)
 }
 
 /// Split a filter value list and fold it to lowercase, for the filters whose
 /// vocabularies are lowercase identifiers (levels, kinds, tags, changed fields).
-fn split_filter_values(value: &str) -> Vec<String> {
-    split_filter_values_preserving_case(value)
+fn split_filter_values(value: &str) -> Result<Vec<String>, DomainError> {
+    Ok(split_filter_values_preserving_case(value)?
         .into_iter()
         .map(|item| item.to_ascii_lowercase())
-        .collect()
+        .collect())
 }
 
 fn normalize_changed_field(value: &str) -> String {
@@ -661,6 +675,75 @@ mod tests {
         assert_eq!(filter.tag_mode, TagMatchMode::All);
         assert_eq!(filter.min_trust_class, Some(TrustClass::AgentAssertion));
         assert!(filter.changed_fields.contains("level"));
+    }
+
+    #[test]
+    fn delimiter_only_filter_lists_never_disable_the_requested_constraint() {
+        for key in [
+            "LEVEL",
+            "KIND",
+            "TAG",
+            "TAGS",
+            "WORKSPACEID",
+            "WORKSPACE_ID",
+            "CHANGED",
+            "CHANGEDFIELD",
+            "CHANGEDFIELDS",
+            "CHANGED_FIELD",
+            "CHANGED_FIELDS",
+        ] {
+            for value in ["|", "+", ";", " | + ; "] {
+                let raw = format!("{key}={value}");
+                assert!(
+                    matches!(
+                        parse_subscribe_filter(Some(&raw)),
+                        Err(DomainError::UsageCodeWithDetails {
+                            code: SUBSCRIBE_FILTER_INVALID,
+                            ..
+                        })
+                    ),
+                    "delimiter-only filter must fail: {raw}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_empty_filter_tokens_fail_but_omitted_filters_remain_valid() {
+        for raw in [",", " , , "] {
+            assert!(matches!(
+                parse_subscribe_filter(Some(raw)),
+                Err(DomainError::UsageCodeWithDetails {
+                    code: SUBSCRIBE_FILTER_INVALID,
+                    ..
+                })
+            ));
+        }
+        for raw in [None, Some(""), Some("   ")] {
+            let filter = parse_subscribe_filter(raw).expect("unfiltered subscription");
+            assert!(filter.matches_delta(&sample_delta(), None));
+        }
+    }
+
+    #[test]
+    fn filter_lists_keep_workspace_case_and_normalize_taxonomy_values() {
+        let workspace = "wsp_42GD1C8SZXBCYKBC6NP9PNZJT8";
+        let raw = format!(
+            "LEVEL=|PROCEDURAL+semantic;,KIND=RULE,TAG=RELEASE|CI,WORKSPACE_ID=|{workspace};,CHANGED_FIELDS=CONTENT-HASH+LEVEL,"
+        );
+        let filter = parse_subscribe_filter(Some(&raw)).expect("nonempty value lists");
+        assert!(filter.levels.contains("procedural"));
+        assert!(filter.levels.contains("semantic"));
+        assert!(filter.kinds.contains("rule"));
+        assert!(filter.tags.contains("release"));
+        assert!(filter.tags.contains("ci"));
+        assert!(filter.workspace_ids.contains(workspace));
+        assert!(!filter.workspace_ids.contains(&workspace.to_ascii_lowercase()));
+        assert!(filter.changed_fields.contains("content_hash"));
+        assert!(filter.changed_fields.contains("level"));
+        let mut delta = sample_delta();
+        delta.workspace_id = Some(workspace.to_owned());
+        assert!(filter.matches_delta(&delta, None));
     }
 
     #[test]
