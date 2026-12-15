@@ -6447,6 +6447,55 @@ fn synthetic_dependency_planner_ignores_requested_worker_reports_filter_ignored(
 }
 
 #[test]
+fn remote_deadline_needs_a_terminal_marker_and_matching_exit() -> TestResult {
+    let deadline =
+        "[RCH] remote worker-a exceeded its configured deadline (exit 137); not retrying";
+    let killed = "[RCH] remote worker-a failed (exit 137)";
+    let nested = format!("{deadline}\n{killed}");
+    for (output, exit, timed_out) in [
+        (deadline, 137, true),
+        (killed, 137, false),
+        (nested.as_str(), 137, false),
+        (deadline, 101, false),
+    ] {
+        let (status, stdout, _) = run_script_with_env(
+            &[
+                "--no-write",
+                "--",
+                "cargo",
+                "check",
+                "--locked",
+                "--all-targets",
+            ],
+            &[
+                ("RCH_VERIFY_FAKE_OUTPUT", output),
+                ("RCH_VERIFY_FAKE_EXIT_CODE", &exit.to_string()),
+                ("RCH_WORKERS", "worker-a"),
+            ],
+        )?;
+        let report: Value = serde_json::from_str(&stdout)
+            .map_err(|error| format!("parse deadline receipt: {error}"))?;
+        if status.code() != Some(exit)
+            || report["exit_code"] != exit
+            || report["timed_out"] != timed_out
+            || (report["status"] == "capacity_or_timeout") != timed_out
+            || degraded_contains(&report, "rch_verify_capacity_or_timeout")? != timed_out
+        {
+            return Err(format!(
+                "wrong verdict for exit {exit} and {output}: {report}"
+            ));
+        }
+        if timed_out
+            && (report["worker_id"] != "worker-a"
+                || degraded_contains(&report, "rch_verify_remote_marker_missing")?)
+        {
+            return Err(format!("deadline lost its worker: {report}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn synthetic_remote_test_failure_with_timeout_env_is_remote_failure() -> TestResult {
     let (status, stdout, _stderr) = run_script_with_env(
         &[

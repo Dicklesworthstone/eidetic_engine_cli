@@ -1943,6 +1943,19 @@ extract_worker_id() {
         | tail -n 1
 }
 
+# A worker deadline can expire before our local watchdog does. Exit 137
+# alone also covers other kills, and tests can print example diagnostics.
+# Require RCH's terminal line and the same nonzero process exit.
+deadline_worker_id() {
+    local rc="$1" terminal
+    [ "$rc" -ne 0 ] || return 1
+    terminal="$(printf '%s' "$2" | tail -n 1)"
+    local pattern='^\[RCH\] remote ([A-Za-z0-9_.-]+) exceeded its configured deadline \(exit ([0-9]+)\); not retrying$'
+    [[ "$terminal" =~ $pattern ]] || return 1
+    [[ "${BASH_REMATCH[2]}" == "$rc" ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
 extract_dependency_planner_worker_id() {
     sed -n \
         -e 's/^.*Dependency planner fail-open on \([A-Za-z0-9_.-][A-Za-z0-9_.-]*\) \[RCH-E[0-9][0-9][0-9]\].*/\1/p' \
@@ -7967,13 +7980,18 @@ if [ "$primary_has_artifacts" -eq 1 ]; then
     record_attempt_artifacts "primary"
 fi
 
-worker_id="$(printf '%s' "$combined_output" | extract_worker_id)"
+if worker_id="$(deadline_worker_id "$exit_code" "$combined_output")"; then
+    RCH_ATTEMPT_TIMED_OUT=true
+else
+    worker_id="$(printf '%s' "$combined_output" | extract_worker_id)"
+fi
 planner_worker_id="$(printf '%s' "$combined_output" | extract_dependency_planner_worker_id)"
 disk_full_worker=""
 retried_after_disk_full=0
 retry_worker=""
 worker_filter_ignored=0
 if [ "$exit_code" -ne 0 ] \
+    && [ "$RCH_ATTEMPT_TIMED_OUT" = false ] \
     && printf '%s' "$combined_output" | is_worker_disk_full_output \
     && [ -n "$worker_id" ] \
     && [ "${RCH_VERIFY_DISABLE_DISK_FULL_RETRY:-0}" != "1" ]; then
@@ -8014,7 +8032,11 @@ if [ "$exit_code" -ne 0 ] \
 ${retry_note}
 ${retry_output}"
         exit_code="$retry_exit_code"
-        retry_worker="$(printf '%s' "$retry_output" | extract_worker_id)"
+        if retry_worker="$(deadline_worker_id "$retry_exit_code" "$retry_output")"; then
+            RCH_ATTEMPT_TIMED_OUT=true
+        else
+            retry_worker="$(printf '%s' "$retry_output" | extract_worker_id)"
+        fi
         if [ -n "$retry_worker" ]; then
             worker_id="$retry_worker"
         fi
