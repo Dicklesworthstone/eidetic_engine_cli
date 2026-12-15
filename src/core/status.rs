@@ -3874,8 +3874,8 @@ fn status_posture_report(
         posture_row(
             "shard_fanout",
             shard_fanout_posture_status(shard_fanout.posture),
-            shard_fanout_posture_reason(shard_fanout.posture),
-            shard_fanout_posture_fallback(shard_fanout.posture),
+            shard_fanout_posture_reason(shard_fanout),
+            shard_fanout_posture_fallback(shard_fanout),
         ),
         posture_row(
             "search",
@@ -4130,23 +4130,22 @@ const fn shard_fanout_posture_status(posture: ShardFanoutPosture) -> SubsystemPo
     }
 }
 
-const fn shard_fanout_posture_reason(posture: ShardFanoutPosture) -> Option<&'static str> {
-    match posture {
+fn shard_fanout_posture_reason(report: &ShardFanoutStatusReport) -> Option<&'static str> {
+    match report.posture {
         ShardFanoutPosture::Disabled => Some("shard_fanout_disabled"),
         ShardFanoutPosture::Enabled => None,
         ShardFanoutPosture::MigrationRequired => Some("shard_fanout_migration_required"),
-        ShardFanoutPosture::Degraded => Some("shard_fanout_degraded"),
+        ShardFanoutPosture::Degraded => report.degraded.first().map(|entry| entry.code),
         ShardFanoutPosture::NotInspected => Some("workspace_not_selected"),
     }
 }
 
-const fn shard_fanout_posture_fallback(posture: ShardFanoutPosture) -> Option<&'static str> {
-    match posture {
+fn shard_fanout_posture_fallback(report: &ShardFanoutStatusReport) -> Option<&'static str> {
+    match report.posture {
         ShardFanoutPosture::Disabled | ShardFanoutPosture::Enabled => None,
-        ShardFanoutPosture::MigrationRequired => {
-            Some("ee migrate shard-fanout --workspace . --dry-run --json")
+        ShardFanoutPosture::MigrationRequired | ShardFanoutPosture::Degraded => {
+            report.recovery.first().map(|action| action.command)
         }
-        ShardFanoutPosture::Degraded => Some("ee status --json"),
         ShardFanoutPosture::NotInspected => Some("ee status --workspace . --json"),
     }
 }
@@ -6701,6 +6700,31 @@ mod tests {
     use crate::models::CapabilityStatus;
 
     type TestResult = Result<(), String>;
+
+    #[test]
+    fn shard_fanout_status_includes_the_blocker_and_safe_inspection_command() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let shards = root.path().join("shards");
+        std::fs::create_dir_all(&shards).map_err(|error| error.to_string())?;
+        std::fs::write(root.path().join("catalog.db"), b"catalog")
+            .map_err(|error| error.to_string())?;
+        std::fs::write(shards.join("wsp_test.db"), b"shard").map_err(|error| error.to_string())?;
+        let report = resolve_shard_fanout_status(ShardFanoutResolverInput {
+            enabled: true,
+            workspace_id: Some("wsp_test".to_owned()),
+            workspace_root: Some(root.path().join("workspace")),
+            shards_dir_override: Some(shards),
+        });
+        assert_eq!(
+            shard_fanout_posture_reason(&report),
+            Some(crate::db::shard::SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE)
+        );
+        assert_eq!(
+            shard_fanout_posture_fallback(&report),
+            Some(report.recovery[0].command)
+        );
+        Ok(())
+    }
 
     fn ensure<T: std::fmt::Debug + PartialEq>(actual: T, expected: T, ctx: &str) -> TestResult {
         if actual == expected {

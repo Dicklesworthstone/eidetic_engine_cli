@@ -1,9 +1,7 @@
 //! Planning and rollback-preservation primitives for per-workspace database shard fan-out.
 //!
-//! Most functions only derive the catalog and shard paths that later migration
-//! beads can materialize. Rollback preservation is intentionally file-local and
-//! idempotent so migration apply code can make the legacy database recoverable
-//! before any shard layout is marked authoritative.
+//! Migration can materialize copies. Ordinary reads and writes still use the
+//! legacy database. No durable routing switch exists in this version.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -34,6 +32,7 @@ pub const SHARD_FANOUT_WORKSPACE_UNAVAILABLE_CODE: &str = "shard_fanout_workspac
 pub const SHARD_FANOUT_WORKSPACE_ID_UNSAFE_CODE: &str = "shard_fanout_workspace_id_unsafe";
 pub const SHARD_FANOUT_CATALOG_MISSING_CODE: &str = "shard_fanout_catalog_missing";
 pub const SHARD_FANOUT_SHARD_MISSING_CODE: &str = "shard_fanout_shard_missing";
+pub const SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE: &str = "shard_fanout_routing_unsupported";
 pub const SHARD_ATTACH_FAILED_CODE: &str = "shard_attach_failed";
 pub const CROSS_SHARD_SKEW_DETECTED_CODE: &str = "cross_shard_skew_detected";
 
@@ -199,6 +198,7 @@ pub struct ShardFanoutMigrationWorkspacePlan {
 pub struct ShardFanoutMigrationPlan {
     pub schema: &'static str,
     pub dry_run: bool,
+    pub routing_mode_after_apply: DbShardRoutingMode,
     pub source_database_path: PathBuf,
     pub preserved_source_database_path: PathBuf,
     pub source_database_hash: Option<String>,
@@ -778,6 +778,7 @@ pub fn plan_shard_fanout_migration(
     ShardFanoutMigrationPlan {
         schema: SHARD_FANOUT_MIGRATION_PLAN_SCHEMA_V1,
         dry_run: true,
+        routing_mode_after_apply: DbShardRoutingMode::Legacy,
         source_database_path,
         preserved_source_database_path,
         source_database_hash,
@@ -1240,7 +1241,7 @@ pub fn resolve_shard_fanout_status(input: ShardFanoutResolverInput) -> ShardFano
         degraded.push(ShardFanoutDegradation::new(
             SHARD_FANOUT_CATALOG_MISSING_CODE,
             "warning",
-            "Shard fan-out is enabled but the catalog database is missing.",
+            "Shard fan-out was requested but the catalog is missing. Ordinary commands still use the legacy database.",
             "Run ee migrate shard-fanout --workspace . --dry-run --json.",
         ));
         recovery.push(ShardFanoutRecoveryAction {
@@ -1253,7 +1254,7 @@ pub fn resolve_shard_fanout_status(input: ShardFanoutResolverInput) -> ShardFano
         degraded.push(ShardFanoutDegradation::new(
             SHARD_FANOUT_SHARD_MISSING_CODE,
             "warning",
-            "Shard fan-out catalog exists but the selected workspace shard is missing.",
+            "The selected workspace shard is missing. Ordinary commands still use the legacy database.",
             "Run ee migrate shard-fanout --workspace . --dry-run --json.",
         ));
         recovery.push(ShardFanoutRecoveryAction {
@@ -1263,7 +1264,20 @@ pub fn resolve_shard_fanout_status(input: ShardFanoutResolverInput) -> ShardFano
         });
         ShardFanoutPosture::MigrationRequired
     } else {
-        ShardFanoutPosture::Enabled
+        // Even a completed copy has no cutover receipt. A positive posture
+        // here would also authorize DbShardRouter::open and raw DB backups.
+        degraded.push(ShardFanoutDegradation::new(
+            SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE,
+            "high",
+            "Shard files exist, but this version cannot activate shard routing. Ordinary commands still use the legacy database.",
+            "Preserve both stores. Inspect the dry-run plan before any further migration.",
+        ));
+        recovery.push(ShardFanoutRecoveryAction {
+            priority: 1,
+            kind: "dry_run",
+            command: "ee migrate shard-fanout --workspace . --dry-run --json",
+        });
+        ShardFanoutPosture::Degraded
     };
 
     let migration_state = match posture {
@@ -1598,7 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn router_enabled_returns_authoritative_shard_handle() -> TestResult {
+    fn shard_files_alone_never_authorize_routing() -> TestResult {
         let temp = temp_root("ee-shard-router-authoritative")?;
         let data_root = temp.path().join("data");
         let shard_root = data_root.join("shards");
@@ -1608,28 +1622,24 @@ mod tests {
         let expected_shard = shard_file_path(&shard_root, "wsp_router_shard");
         std::fs::write(&expected_shard, b"shard").map_err(|error| error.to_string())?;
 
-        let router = DbShardRouter::resolve(ShardFanoutResolverInput {
+        let input = ShardFanoutResolverInput {
             enabled: true,
             workspace_id: Some("wsp_router_shard".to_owned()),
             workspace_root: Some(temp.path().join("workspace")),
-            shards_dir_override: Some(shard_root.clone()),
-        })
-        .map_err(|error| error.to_string())?;
-
-        assert_eq!(router.status().posture, ShardFanoutPosture::Enabled);
+            shards_dir_override: Some(shard_root),
+        };
+        let status = resolve_shard_fanout_status(input.clone());
+        assert!(status.catalog_exists && status.shard_exists);
+        assert_eq!(status.posture, ShardFanoutPosture::Degraded);
+        assert_eq!(status.migration_state, "blocked");
+        assert_eq!(status.shard_path.as_ref(), Some(&expected_shard));
+        assert_eq!(status.recovery[0].kind, "dry_run");
         assert_eq!(
-            router.handle().routing_mode,
-            DbShardRoutingMode::ShardFanout
-        );
-        assert_eq!(router.handle().workspace_id, "wsp_router_shard");
-        assert_eq!(router.handle().database_path, expected_shard);
-        assert_eq!(
-            router.handle().catalog_path,
-            data_root.join(SHARD_CATALOG_FILE_NAME)
-        );
-        assert_eq!(
-            router.handle().shard_id.as_deref(),
-            Some("wsp_router_shard")
+            DbShardRouter::resolve(input).expect_err("unverified shard"),
+            DbShardRouterError::ShardNotAuthoritative {
+                posture: ShardFanoutPosture::Degraded,
+                degraded_codes: vec![super::SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE],
+            }
         );
         Ok(())
     }

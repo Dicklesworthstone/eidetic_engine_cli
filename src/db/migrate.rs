@@ -15,9 +15,8 @@
 //! * uses stable ordering, fixed schema-migration timestamps, and deterministic
 //!   migration audit IDs so idempotent reruns do not duplicate rows.
 //!
-//! Down-stream beads (`bd-f6jfs.7`, `bd-f6jfs.9`) consume the structured
-//! report shape defined here so backup/restore and rollback paths can compose
-//! against a single source of truth for "what did the migration actually do".
+//! This operation produces copies for isolated inspection. It does not
+//! redirect normal reads or writes away from the legacy database.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -172,6 +171,7 @@ pub struct ShardFanoutMigrationApplyDegradation {
 pub struct ShardFanoutMigrationApplyReport {
     pub schema: &'static str,
     pub outcome: ShardFanoutMigrationOutcome,
+    pub routing_mode: shard::DbShardRoutingMode,
     pub plan_schema: &'static str,
     pub elapsed_ms: u64,
     pub source_database_path: PathBuf,
@@ -183,15 +183,6 @@ pub struct ShardFanoutMigrationApplyReport {
     pub workspaces: Vec<ShardFanoutMigrationWorkspaceOutcome>,
     pub preserved_source: Option<ShardFanoutPreservedSourceReport>,
     pub degraded: Vec<ShardFanoutMigrationApplyDegradation>,
-}
-
-impl ShardFanoutMigrationApplyReport {
-    /// Compatibility shim for the initial apply stub. Real row copy now
-    /// executes in this module, so this must remain false.
-    #[must_use]
-    pub fn row_copy_unimplemented(&self) -> bool {
-        false
-    }
 }
 
 /// Build the shard fan-out migration plan from a source database and annotate
@@ -264,7 +255,12 @@ pub fn plan_shard_fanout_migration_from_database(
         annotate_workspace_row_counts(source, &mut plan)?;
     }
     drop(plan_guard);
-    annotate_catalog_hash_mismatch_blockers(&mut plan)?;
+    for (index, blocker) in destination_blockers(&plan)? {
+        plan.workspaces[index].blockers.push(blocker.clone());
+        if !plan.blockers.iter().any(|entry| entry.code == blocker.code) {
+            plan.blockers.push(blocker);
+        }
+    }
 
     Ok(plan)
 }
@@ -310,6 +306,7 @@ pub fn apply_shard_fanout_migration(
         return Ok(ShardFanoutMigrationApplyReport {
             schema: SHARD_FANOUT_MIGRATION_APPLY_REPORT_SCHEMA_V1,
             outcome: ShardFanoutMigrationOutcome::Blocked,
+            routing_mode: shard::DbShardRoutingMode::Legacy,
             plan_schema: plan.schema,
             elapsed_ms: elapsed_ms(started),
             source_database_path: plan.source_database_path.clone(),
@@ -345,6 +342,14 @@ pub fn apply_shard_fanout_migration(
         )
     })?;
 
+    // A dry-run may be stale. Check *all* targets before creating the
+    // rollback image, catalog or first shard, including late conflicts.
+    if let Some((_, blocker)) = destination_blockers(plan)?.first() {
+        return Err(storage_error(
+            blocker.message.to_owned(),
+            Some(blocker.repair.to_owned()),
+        ));
+    }
     create_dir_all(shard_root)?;
     if let Some(parent) = catalog_path.parent() {
         create_dir_all(parent)?;
@@ -413,6 +418,7 @@ pub fn apply_shard_fanout_migration(
     Ok(ShardFanoutMigrationApplyReport {
         schema: SHARD_FANOUT_MIGRATION_APPLY_REPORT_SCHEMA_V1,
         outcome,
+        routing_mode: shard::DbShardRoutingMode::Legacy,
         plan_schema: plan.schema,
         elapsed_ms: elapsed_ms(started),
         source_database_path: plan.source_database_path.clone(),
@@ -476,62 +482,56 @@ fn annotate_workspace_row_counts(
     Ok(())
 }
 
-fn annotate_catalog_hash_mismatch_blockers(
-    plan: &mut ShardFanoutMigrationPlan,
-) -> Result<(), DomainError> {
+fn destination_exists(path: &Path) -> Result<bool, DomainError> {
+    shard::ensure_standalone_database(path)
+        .map_err(|error| storage_error(error.to_string(), None))?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Err(storage_error(
+            format!("Expected a regular file at {}.", path.display()),
+            Some("Choose a separate, empty migration directory.".to_owned()),
+        )),
+        Err(error) => Err(storage_error(
+            format!("Cannot inspect {}: {error}", path.display()),
+            None,
+        )),
+    }
+}
+
+fn destination_blockers(
+    plan: &ShardFanoutMigrationPlan,
+) -> Result<Vec<(usize, shard::ShardFanoutDegradation)>, DomainError> {
     let Some(catalog_path) = plan.catalog_path.as_ref() else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    if !catalog_path.exists() {
-        return Ok(());
+    if let Some(root) = &plan.shard_root {
+        shard::normalize_shard_root(root)
+            .map_err(|error| storage_error(format!("Unsafe shard root: {error:?}"), None))?;
     }
-    let catalog = DbConnection::open_file_read_only(catalog_path).map_err(|error| {
-        storage_error(
-            format!(
-                "Failed to open shard fan-out catalog {}: {error}",
-                catalog_path.display()
-            ),
-            Some("Inspect catalog directory permissions and rerun the migration.".to_owned()),
-        )
-    })?;
-    if !source_user_tables(&catalog)?.contains(CATALOG_TABLE) {
-        return Ok(());
-    }
-    let mut top_level_added = false;
-    for workspace in &mut plan.workspaces {
+    let catalog = if destination_exists(catalog_path)? {
+        let catalog = DbConnection::open_file_read_only(catalog_path)
+            .map_err(|error| storage_error(format!("Cannot open shard catalog: {error}"), None))?;
+        if !source_user_tables(&catalog)?.contains(CATALOG_TABLE) {
+            return Err(storage_error(
+                format!("Expected a shard catalog at {}.", catalog_path.display()),
+                Some("Choose a separate, empty migration directory.".to_owned()),
+            ));
+        }
+        Some(catalog)
+    } else {
+        None
+    };
+    let mut blockers = Vec::new();
+    for (index, workspace) in plan.workspaces.iter().enumerate() {
         let Some(shard_path) = workspace.shard_path.as_ref() else {
             continue;
         };
-        if !shard_path.exists() {
-            continue;
-        }
-        let Some(recorded_hash) = catalog_target_hash(&catalog, &workspace.workspace_id)? else {
-            continue;
-        };
-        let (current_hash, _) = blake3_file_hash(shard_path).map_err(|error| {
-            storage_error(
-                format!(
-                    "Failed to hash existing shard {}: {error}",
-                    shard_path.display()
-                ),
-                None,
-            )
-        })?;
-        if recorded_hash != current_hash {
-            let blocker = shard::ShardFanoutDegradation::new(
-                SHARD_FANOUT_TARGET_HASH_MISMATCH_CODE,
-                "high",
-                "Existing shard database hash does not match the hash recorded in shard_fanout_catalog.",
-                "Move the corrupt shard aside after operator review, then rerun `ee migrate shard-fanout --dry-run --json`.",
-            );
-            workspace.blockers.push(blocker.clone());
-            if !top_level_added {
-                plan.blockers.push(blocker);
-                top_level_added = true;
-            }
+        if let Some(blocker) = shard_destination_blocker(catalog.as_ref(), workspace, shard_path)? {
+            blockers.push((index, blocker));
         }
     }
-    Ok(())
+    Ok(blockers)
 }
 
 enum ShardCopyError {
@@ -579,7 +579,12 @@ fn copy_workspace_to_shard(
         create_dir_all(parent)?;
     }
 
-    reject_catalog_hash_mismatch(catalog, workspace, shard_path)?;
+    if let Some(blocker) = shard_destination_blocker(Some(catalog), workspace, shard_path)? {
+        return Err(storage_error(
+            blocker.message.to_owned(),
+            Some(blocker.repair.to_owned()),
+        ));
+    }
 
     let target = DbConnection::open(DatabaseConfig::file(shard_path.clone())).map_err(|error| {
         storage_error(
@@ -861,16 +866,27 @@ fn ensure_catalog_schema(catalog: &DbConnection) -> Result<(), DomainError> {
     })
 }
 
-fn reject_catalog_hash_mismatch(
-    catalog: &DbConnection,
+fn shard_destination_blocker(
+    catalog: Option<&DbConnection>,
     workspace: &ShardFanoutMigrationWorkspacePlan,
     shard_path: &Path,
-) -> Result<(), DomainError> {
-    if !shard_path.exists() {
-        return Ok(());
-    }
-    let Some(recorded_hash) = catalog_target_hash(catalog, &workspace.workspace_id)? else {
-        return Ok(());
+) -> Result<Option<shard::ShardFanoutDegradation>, DomainError> {
+    let exists = destination_exists(shard_path)?;
+    let recorded = match catalog {
+        Some(catalog) => catalog_target_hash(catalog, workspace, shard_path)?,
+        None => None,
+    };
+    let recorded_hash = match (exists, recorded) {
+        (false, None) => return Ok(None),
+        (true, Some(hash)) => hash,
+        _ => {
+            return Ok(Some(shard::ShardFanoutDegradation::new(
+                "shard_fanout_target_unverified",
+                "high",
+                "The shard file and its completed catalog receipt must either both exist or both be absent.",
+                "Preserve the existing files and inspect the catalog. Use a separate empty destination for a new copy.",
+            )));
+        }
     };
     let (current_hash, _) = blake3_file_hash(shard_path).map_err(|error| {
         storage_error(
@@ -882,34 +898,48 @@ fn reject_catalog_hash_mismatch(
         )
     })?;
     if recorded_hash == current_hash {
-        return Ok(());
+        return Ok(None);
     }
-    Err(storage_error(
-        format!(
-            "Existing shard hash mismatch for workspace {}: catalog recorded {}, current file is {}.",
-            workspace.workspace_id, recorded_hash, current_hash
-        ),
-        Some("Move the corrupt shard aside after operator review, then rerun `ee migrate shard-fanout --dry-run --json`.".to_owned()),
-    ))
+    Ok(Some(shard::ShardFanoutDegradation::new(
+        SHARD_FANOUT_TARGET_HASH_MISMATCH_CODE,
+        "high",
+        "Existing shard database hash does not match the hash recorded in shard_fanout_catalog.",
+        "Preserve both copies and inspect the changes before retrying the migration.",
+    )))
 }
 
 fn catalog_target_hash(
     catalog: &DbConnection,
-    workspace_id: &str,
+    workspace: &ShardFanoutMigrationWorkspacePlan,
+    shard_path: &Path,
 ) -> Result<Option<String>, DomainError> {
     let sql = format!(
-        "SELECT target_database_hash FROM {} WHERE workspace_id = ?1 AND migration_state = 'completed'",
+        "SELECT target_database_hash, migration_state, shard_path, source_database_path, source_database_hash FROM {} WHERE workspace_id = ?1",
         sqlite_identifier(CATALOG_TABLE)
     );
     let rows = catalog
-        .query(&sql, &[Value::Text(workspace_id.to_owned())])
+        .query(&sql, &[Value::Text(workspace.workspace_id.clone())])
         .map_err(|error| {
             storage_error(format!("Failed to inspect shard catalog: {error}"), None)
         })?;
-    Ok(rows
-        .first()
-        .and_then(|row| row.get(0).and_then(|value| value.as_str()))
-        .map(str::to_owned))
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let field = |index| row.get(index).and_then(|value| value.as_str());
+    if rows.len() == 1
+        && field(1) == Some("completed")
+        && field(2) == Some(path_string(shard_path)?.as_str())
+        && field(3) == Some(path_string(&workspace.source_database_path)?.as_str())
+        && field(4).is_some()
+        && field(4) == workspace.source_hash.as_deref()
+        && let Some(hash) = field(0).filter(|hash| !hash.is_empty())
+    {
+        return Ok(Some(hash.to_owned()));
+    }
+    Err(storage_error(
+        format!("Incomplete or mismatched shard receipt for workspace {}.", workspace.workspace_id),
+        Some("Preserve the catalog and shards. Check the source and destination paths and the source hash.".to_owned()),
+    ))
 }
 
 fn attach_source_database(target: &DbConnection, source_path: &Path) -> Result<(), DomainError> {
@@ -1657,6 +1687,7 @@ mod tests {
         ShardFanoutMigrationPlan {
             schema: SHARD_FANOUT_MIGRATION_PLAN_SCHEMA_V1,
             dry_run: false,
+            routing_mode_after_apply: shard::DbShardRoutingMode::Legacy,
             source_database_path: PathBuf::from("/tmp/ee-test-source.db"),
             preserved_source_database_path: PathBuf::from(
                 "/tmp/ee-test-source.pre-shard-fanout.db",
@@ -1703,11 +1734,8 @@ mod tests {
                 .iter()
                 .any(|entry| entry.code == SHARD_FANOUT_APPLY_PLAN_BLOCKED_CODE)
         );
-        assert!(
-            !report.row_copy_unimplemented(),
-            "blocked outcome must not emit the row-copy-unimplemented code: that only \
-             applies after source preservation actually ran"
-        );
+        assert_eq!(report.catalog_rows_written, 0);
+        assert_eq!(report.routing_mode, shard::DbShardRoutingMode::Legacy);
     }
 
     #[test]
@@ -1809,15 +1837,34 @@ mod tests {
 
         let plan = plan_shard_fanout_migration_from_database(source_path.clone(), Some(shard_root))
             .map_err(|error| error.to_string())?;
-        let first = plan.workspaces.first().ok_or("missing workspace")?;
-        let target_path = first.shard_path.as_ref().ok_or("missing shard")?;
+        assert_eq!(plan.workspaces.len(), 2);
+        let target_path = plan.workspaces[1]
+            .shard_path
+            .as_ref()
+            .ok_or("missing shard")?;
         create_dir_all(target_path.parent().ok_or("missing parent")?)
             .map_err(|error| error.to_string())?;
         // Every planned row is present, as are the rows of a second workspace.
         // There is no catalog receipt to detect this destination by file hash.
         fs::copy(&source_path, target_path).map_err(|error| error.to_string())?;
+        let before = blake3_file_hash(target_path).map_err(|error| error.to_string())?;
         let error = apply_shard_fanout_migration(&plan).expect_err("mixed workspace shard");
-        assert!(error.to_string().contains("contains a different workspace"));
+        assert!(error.to_string().contains("catalog receipt"));
+        assert!(!plan.preserved_source_database_path.exists());
+        let catalog = plan.catalog_path.as_ref().ok_or("missing catalog")?;
+        let first = plan.workspaces[0]
+            .shard_path
+            .as_ref()
+            .ok_or("missing first")?;
+        assert!(!catalog.exists() && !first.exists());
+        let replanned =
+            plan_shard_fanout_migration_from_database(source_path, plan.shard_root.clone())
+                .map_err(|error| error.to_string())?;
+        assert_eq!(replanned.blockers[0].code, "shard_fanout_target_unverified");
+        assert!(replanned.workspaces[0].blockers.is_empty());
+        assert_eq!(replanned.workspaces[1].blockers, replanned.blockers);
+        let after = blake3_file_hash(target_path).map_err(|error| error.to_string())?;
+        assert_eq!(after, before);
         let target =
             DbConnection::open_file_read_only(target_path).map_err(|error| error.to_string())?;
         assert_eq!(scalar_count(&target, "SELECT COUNT(*) FROM workspaces")?, 2);
@@ -1828,14 +1875,6 @@ mod tests {
                 "SELECT COUNT(*) FROM audit_log WHERE action = 'migration.shard_fanout'",
             )?,
             0
-        );
-        let catalog_path = plan.catalog_path.as_ref().ok_or("missing catalog")?;
-        let catalog =
-            DbConnection::open_file_read_only(catalog_path).map_err(|error| error.to_string())?;
-        assert!(
-            catalog_target_hash(&catalog, &first.workspace_id)
-                .map_err(|error| error.to_string())?
-                .is_none()
         );
         Ok(())
     }
@@ -1919,9 +1958,32 @@ mod tests {
             assert_eq!(workspace_a.row_counts_by_table.get(table), Some(&1));
         }
 
-        assert_unverified_shard_is_rolled_back(&plan)?;
+        let interrupted = plan_shard_fanout_migration_from_database(
+            source_path.clone(),
+            Some(temp.path().join("interrupted/shards")),
+        )
+        .map_err(|error| error.to_string())?;
+        assert_unverified_shard_is_rolled_back(&interrupted)?;
+        assert!(apply_shard_fanout_migration(&interrupted).is_err());
         let first = apply_shard_fanout_migration(&plan).map_err(|error| error.to_string())?;
         assert_eq!(first.outcome, ShardFanoutMigrationOutcome::Applied);
+        assert_eq!(
+            plan.routing_mode_after_apply,
+            shard::DbShardRoutingMode::Legacy
+        );
+        assert_eq!(first.routing_mode, shard::DbShardRoutingMode::Legacy);
+        let status = shard::resolve_shard_fanout_status(shard::ShardFanoutResolverInput {
+            enabled: true,
+            workspace_id: Some(WSP_A.to_owned()),
+            workspace_root: Some(temp.path().join("workspace")),
+            shards_dir_override: Some(shard_root.clone()),
+        });
+        assert!(status.catalog_exists && status.shard_exists);
+        assert_eq!(status.migration_state, "blocked");
+        assert_eq!(
+            status.degraded[0].code,
+            shard::SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE
+        );
         assert_eq!(first.catalog_rows_written, 2);
         assert!(
             first

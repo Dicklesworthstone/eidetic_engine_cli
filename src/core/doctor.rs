@@ -4309,6 +4309,10 @@ fn check_shard_fanout(workspace_path: Option<&Path>) -> CheckResult {
         shards_dir_override: read_env_var_os(EnvVar::ShardsDir).map(PathBuf::from),
     });
 
+    shard_fanout_check_result(&report)
+}
+
+fn shard_fanout_check_result(report: &crate::db::shard::ShardFanoutStatusReport) -> CheckResult {
     match report.posture {
         ShardFanoutPosture::Disabled => CheckResult::ok(
             "shard_fanout",
@@ -4324,16 +4328,28 @@ fn check_shard_fanout(workspace_path: Option<&Path>) -> CheckResult {
                     .map_or_else(|| "<unknown>".into(), |path| path.display().to_string())
             ),
         ),
-        ShardFanoutPosture::MigrationRequired => CheckResult::warning(
-            "shard_fanout",
-            "Shard fan-out is enabled but the catalog or workspace shard is not ready.",
-            error_codes::MIGRATION_REQUIRED,
-        ),
-        ShardFanoutPosture::Degraded => CheckResult::warning(
-            "shard_fanout",
-            "Shard fan-out configuration is unsafe and routing is blocked.",
-            error_codes::CONFIG_INVALID_VALUE,
-        ),
+        ShardFanoutPosture::MigrationRequired | ShardFanoutPosture::Degraded => {
+            let code = if report.posture == ShardFanoutPosture::MigrationRequired {
+                error_codes::MIGRATION_REQUIRED
+            } else {
+                error_codes::CONFIG_INVALID_VALUE
+            };
+            let mut check = CheckResult::warning(
+                "shard_fanout",
+                report
+                    .degraded
+                    .first()
+                    .map_or("Shard routing is blocked.", |entry| entry.message),
+                code,
+            );
+            // A schema migration cannot repair shard routing.
+            check.repair = report
+                .recovery
+                .first()
+                .map(|action| action.command)
+                .or_else(|| report.degraded.first().map(|entry| entry.repair));
+            check
+        }
         ShardFanoutPosture::NotInspected => CheckResult::warning(
             "shard_fanout",
             "Shard fan-out is enabled but no workspace was selected for inspection.",
@@ -5388,6 +5404,34 @@ mod tests {
 
     type TestResult = Result<(), String>;
     const TEST_WORKSPACE_ID: &str = "wsp_01234567890123456789012345";
+
+    #[test]
+    fn shard_fanout_warning_preserves_the_resolvers_dry_run_guidance() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let input = ShardFanoutResolverInput {
+            enabled: true,
+            workspace_id: Some(TEST_WORKSPACE_ID.to_owned()),
+            workspace_root: Some(root.path().join("workspace")),
+            shards_dir_override: Some(root.path().join("shards")),
+        };
+        let missing = resolve_shard_fanout_status(input.clone());
+        let check = shard_fanout_check_result(&missing);
+        assert_eq!(check.severity, CheckSeverity::Warning);
+        assert_eq!(check.repair, Some(missing.recovery[0].command));
+        std::fs::create_dir_all(&missing.shard_root).map_err(|error| error.to_string())?;
+        std::fs::write(&missing.catalog_path, b"catalog").map_err(|error| error.to_string())?;
+        std::fs::write(missing.shard_path.ok_or("missing shard path")?, b"shard")
+            .map_err(|error| error.to_string())?;
+        let blocked = resolve_shard_fanout_status(input);
+        let check = shard_fanout_check_result(&blocked);
+        assert_eq!(check.severity, CheckSeverity::Warning);
+        assert!(check.message.contains("legacy database"));
+        assert_eq!(
+            check.repair,
+            Some("ee migrate shard-fanout --workspace . --dry-run --json")
+        );
+        Ok(())
+    }
 
     fn ensure<T: std::fmt::Debug + PartialEq>(actual: T, expected: T, ctx: &str) -> TestResult {
         if actual == expected {

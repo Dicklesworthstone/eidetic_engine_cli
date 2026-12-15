@@ -19335,7 +19335,7 @@ mod tests {
     }
 
     #[test]
-    fn backup_derived_assets_include_authoritative_shard_fanout_layout() -> TestResult {
+    fn backup_excludes_unverified_shards_and_only_packages_enabled_layouts() -> TestResult {
         let tempdir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = tempdir.path().join("workspace");
         fs::create_dir_all(workspace.join(WORKSPACE_MARKER)).map_err(|error| error.to_string())?;
@@ -19347,7 +19347,7 @@ mod tests {
         let shard_path = shard_root.join("wsp_backup_shard.db");
         fs::write(&shard_path, b"workspace-shard-db").map_err(|error| error.to_string())?;
 
-        let status = resolve_shard_fanout_status(ShardFanoutResolverInput {
+        let mut status = resolve_shard_fanout_status(ShardFanoutResolverInput {
             enabled: true,
             workspace_id: Some(workspace_id.to_owned()),
             workspace_root: Some(workspace),
@@ -19355,9 +19355,29 @@ mod tests {
         });
         ensure_equal(
             status.posture,
-            ShardFanoutPosture::Enabled,
-            "shard fan-out fixture posture",
+            ShardFanoutPosture::Degraded,
+            "presence of two files cannot authorize backup",
         )?;
+        let mut degraded = Vec::new();
+        let mut payloads = Vec::new();
+        collect_shard_fanout_payloads_from_status(
+            &status,
+            "2026-05-21T00:00:00Z",
+            &mut degraded,
+            &mut payloads,
+        );
+        ensure(payloads.is_empty(), "omit unverified databases")?;
+        ensure(
+            degraded
+                .iter()
+                .any(|entry| entry.code == crate::db::shard::SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE),
+            "omitted shard assets need an explanation",
+        )?;
+
+        // Exercise the encoder separately. The current resolver deliberately
+        // never produces Enabled, even for a completed migration copy.
+        status.posture = ShardFanoutPosture::Enabled;
+        status.degraded.clear();
         let mut degraded = Vec::new();
         let mut payloads = Vec::new();
         collect_shard_fanout_payloads_from_status(
