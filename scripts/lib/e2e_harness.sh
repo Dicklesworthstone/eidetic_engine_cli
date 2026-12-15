@@ -59,6 +59,7 @@ HARNESS_FAILURES=()
 export JQ_READ_STATUS=""
 HARNESS_START_NS=0
 HARNESS_TMP_WORKSPACES=()
+_HARNESS_TMP_ROOT=""
 _HARNESS_TMP_WORKSPACES_ENV_SAVED=0
 
 # ---------------------------------------------------------------------------
@@ -108,8 +109,9 @@ harness_init() {
     fi
     # Some suites run commands directly after harness_init. Keep those and
     # commands between temporary workspaces away from the operator's store.
-    local harness_home
-    harness_home="$(mktemp -d "$(e2e_temp_root)/ee-harness.XXXXXX")" || exit 3
+    local base harness_home
+    base="$(e2e_temp_root)" || exit 3
+    harness_home="$(mktemp -d "$base/ee-harness.XXXXXX")" || exit 3
     ee_isolate_data_dirs "$harness_home"
     # Resolving a path and testing `-x` proves the executable BIT, not the
     # executable FORMAT. Measured 2026-09-18: the shared Cargo target
@@ -435,6 +437,90 @@ jq_read() {
     return 0
 }
 
+# Both concurrency suites measure a delta on the same isolated store.
+# A similarly named diagnostic or a nested count is not the DB total.
+ee_index_memory_count() {
+    python3 - "$1" "$2" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    response = json.load(handle)
+data = response["data"]
+count = data.get("dbMemoryCount")
+if (response.get("schema") != "ee.response.v2" or response.get("success") is not True
+        or data.get("command") != "index_status" or data.get("databasePath") != sys.argv[2] + "/.ee/ee.db"
+        or type(count) is not int or count < 0):
+    sys.exit("missing memory count for the isolated workspace")
+print(count)
+PY
+}
+
+# ee_verify_concurrent_writes <artifact root> <sentinel> <writers> [readers]
+# The diagnostic seeds an extra record. Counting hits alone lets that seed
+# hide a lost writer. Verify each acknowledgement against the final search.
+ee_verify_concurrent_writes() {
+    python3 - "$@" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+root, sentinel, writers = Path(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+readers = int(sys.argv[4]) if len(sys.argv) == 5 else None
+if writers <= 0 or (readers is not None and readers <= 0):
+    sys.exit("empty concurrency workload")
+
+def load(name, command):
+    with (root / name).open(encoding="utf-8") as handle:
+        response = json.load(handle)
+    data = response["data"]
+    if (response.get("schema") != "ee.response.v2" or response.get("success") is not True
+            or data.get("command") != command):
+        sys.exit(f"{name}: missing successful {command} response")
+    return data
+
+expected = {}
+def record(name, content):
+    data = load(name, "remember")
+    memory = data.get("memoryId")
+    if (data.get("database_path") != str(root / "workspace" / ".ee" / "ee.db")
+            or data.get("persisted") is not True or data.get("dry_run") is not False
+            or data.get("content") != content or not isinstance(memory, str) or not memory
+            or data.get("memory_id") != memory or memory in expected):
+        sys.exit(f"{name}: wrong store, content or duplicate memory")
+    expected[memory] = content
+
+def search(name, query):
+    data = load(name, "search")
+    rows = data.get("results")
+    if (data.get("query") != query or data.get("status") != "success" or data.get("errors")
+            or not isinstance(rows, list) or not rows or type(data.get("resultCount")) is not int
+            or data["resultCount"] != len(rows)):
+        sys.exit(f"{name}: unsuccessful or incomplete search")
+    found = set()
+    for row in rows:
+        memory = row.get("memoryId")
+        if (memory not in expected or memory in found or row.get("docId") != memory
+                or row.get("content") != expected[memory]):
+            sys.exit(f"{name}: unexpected or duplicate result")
+        found.add(memory)
+    return found
+
+workload = "contention" if readers is not None else "group-commit"
+for i in range(1, writers + 1):
+    record(f"remember-{i}.json", f"{sentinel} concurrent {workload} record {i} durable-under-load")
+required = set(expected)
+if readers is not None:
+    record("seed.json", f"{sentinel} seed record for read coalescing")
+    for i in range(1, readers + 1):
+        search(f"read-{i}.json", f"{sentinel} seed")
+hits = search("search.json", sentinel)
+if missing := required - hits:
+    sys.exit(f"search.json: missing {len(missing)} concurrent writes")
+print(len(hits))
+PY
+}
+
 # assert_exit <expected_code> <label> -- <command...>
 assert_exit() {
     local expected="$1" label="$2"; shift 2; [ "${1:-}" = "--" ] && shift
@@ -486,8 +572,15 @@ source "$E2E_HARNESS_DIR/e2e_tmproot.sh"
 # Cleaned up unless EE_E2E_KEEP=1.
 with_temp_workspace() {
     local __var="${1:?with_temp_workspace: variable name required}"
-    local __root; __root="$(e2e_temp_root)"
-    local __ws; __ws="$(mktemp -d "${__root%/}/ee-wiz-${HARNESS_TEST_NAME}-XXXXXX")" || exit 3
+    # Resolve each request, including a changed override. Save the absolute
+    # cleanup boundary so a later cd cannot redirect it.
+    _HARNESS_TMP_ROOT="$(e2e_temp_root)" || exit 3
+    if [[ "$HARNESS_TEST_NAME" == */* ]]; then
+        printf 'Expected a test name without path separators.\n' >&2
+        exit 3
+    fi
+    local __ws
+    __ws="$(mktemp -d "$_HARNESS_TMP_ROOT/ee-wiz-${HARNESS_TEST_NAME}-XXXXXX")" || exit 3
     mkdir -p "$__ws/db" "$__ws/index" || exit 3
     if [ "${_HARNESS_TMP_WORKSPACES_ENV_SAVED:-0}" -eq 0 ]; then
         _HARNESS_TMP_WORKSPACES_ENV_SAVED=1
@@ -532,19 +625,18 @@ end_temp_workspace() {
         if [ -n "${_HARNESS_SAVED_EE_EMBED_DOWNLOAD_SET:-}" ]; then export EE_EMBED_DOWNLOAD="$_HARNESS_SAVED_EE_EMBED_DOWNLOAD"; else unset EE_EMBED_DOWNLOAD; fi
         _HARNESS_TMP_WORKSPACES_ENV_SAVED=0
     fi
-    if [ "${EE_E2E_KEEP:-0}" != "1" ]; then
-        # Guard patterns come from e2e_temp_root, which cannot return empty, so
-        # neither arm can collapse to `/*` the way the inline expansions did.
+    if [[ "${EE_E2E_KEEP:-0}" != 1 && -n "$_HARNESS_TMP_ROOT" ]]; then
         local ws root
-        root="$(e2e_temp_root)"
+        root="$(ee_storage_root "$_HARNESS_TMP_ROOT")" || exit 3
         for ws in "${HARNESS_TMP_WORKSPACES[@]}"; do
-            case "$ws" in
-                "$root"/*|/tmp/*) rm -rf "$ws" 2>/dev/null || true ;;
+            case "${ws%/*}" in
+                "$root") rm -rf "$ws" 2>/dev/null || true ;;
                 *) printf 'e2e_harness: refusing to clean %s (outside %s)\n' "$ws" "$root" >&2 ;;
             esac
         done
-        HARNESS_TMP_WORKSPACES=()
     fi
+    HARNESS_TMP_WORKSPACES=()
+    _HARNESS_TMP_ROOT=""
 }
 
 # harness_summary — emit summary.json + human summary; exit 0 only if no FAIL.

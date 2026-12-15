@@ -43,8 +43,8 @@ emit_event_json() {
 
 run_self_test() {
     local st_base st_root st_out st_rc
-    st_base="$(e2e_temp_root)"
-    st_root="$(mktemp -d "${st_base%/}/ee-write-contention-selftest.XXXXXX")"
+    st_base="$(e2e_temp_root)" || exit 3
+    st_root="$(mktemp -d "${st_base%/}/ee-write-contention-selftest.XXXXXX")" || exit 3
 
     # Arm 1 (negative): missing EE_E2E_TMPDIR fails closed at temp_root_ok
     # before touching /ws or /logs and records the missing path in diagnosis.
@@ -117,7 +117,10 @@ fi
 # bd-79x8m: validate temp root and mktemp creation BEFORE resolving the binary
 # or deriving /ws and /logs paths, so a missing EE_E2E_TMPDIR can never collapse
 # ROOT to "" and attempt mkdir -p /ws /logs at the filesystem root.
-ROOT_BASE="$(e2e_temp_root)"
+ROOT_BASE="$(e2e_temp_root)" || {
+    emit_event_json temp_root_ok fail "temp root rejected: ${EE_E2E_TMPDIR:-${TMPDIR:-<default>}}"
+    exit 3
+}
 if [[ -z "${ROOT_BASE}" || ! -d "${ROOT_BASE}" ]]; then
     emit_event_json temp_root_ok fail "temp root missing or not a directory: ${ROOT_BASE:-<empty>}"
     echo "cannot continue without an existing temp root (${ROOT_BASE:-<empty>})" >&2

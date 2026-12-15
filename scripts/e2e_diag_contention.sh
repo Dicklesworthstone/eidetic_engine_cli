@@ -42,18 +42,20 @@ set -euo pipefail
 TEST_ID="diag_contention_real_surface"
 SCHEMA="ee.test_event.v1"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# bd-mfqa2: the macOS temp path is a PLATFORM preference, not a default for
-# every host. Resolved centrally; one wrong root here poisons every derived
-# artifact path below it.
-# shellcheck source=scripts/lib/e2e_tmproot.sh
+# shellcheck source=scripts/lib/e2e_harness.sh
 # shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
-ARTIFACT_ROOT="$(e2e_temp_root)/ee-e2e-diag-contention-$$"
+source "$REPO_ROOT/scripts/lib/e2e_harness.sh"
+WRITERS="${EE_DIAG_CONTENTION_E2E_WRITERS:-16}"
+READERS="${EE_DIAG_CONTENTION_E2E_READERS:-12}"
+if [[ ! "$WRITERS" =~ ^[1-9][0-9]*$ || ! "$READERS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Expected positive integer writer and reader counts" >&2
+  exit 3
+fi
+ROOT_BASE="$(e2e_temp_root)" || exit 3
+ARTIFACT_ROOT="$(mktemp -d "$ROOT_BASE/ee-e2e-diag-contention-XXXXXX")" || exit 3
 WORKSPACE="$ARTIFACT_ROOT/workspace"
 EVENT_LOG="$ARTIFACT_ROOT/diag_contention_events.jsonl"
 PERF_SUMMARY="$ARTIFACT_ROOT/diag_contention_perf_summary.json"
-WRITERS="${EE_DIAG_CONTENTION_E2E_WRITERS:-16}"
-READERS="${EE_DIAG_CONTENTION_E2E_READERS:-12}"
 SENTINEL="diag-contention-e2e-sentinel-$$"
 
 mkdir -p "$WORKSPACE"
@@ -149,59 +151,6 @@ run_ee_json() {
   fi
 }
 
-# Tolerant extractor: find an integer field anywhere in the JSON envelope.
-extract_int_field() {
-  local json_path="${1:?json path required}"
-  local field="${2:?field required}"
-  python3 - "$json_path" "$field" <<'PY'
-import json
-import sys
-
-path, field = sys.argv[1], sys.argv[2]
-with open(path, "r", encoding="utf-8") as handle:
-    payload = json.load(handle)
-
-target = field.replace("_", "").lower()
-found = []
-def walk(node):
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if key.replace("_", "").lower() == target and isinstance(value, (int, float)):
-                found.append(int(value))
-            walk(value)
-    elif isinstance(node, list):
-        for item in node:
-            walk(item)
-
-walk(payload)
-print(found[0] if found else -1)
-PY
-}
-
-count_search_results() {
-  local json_path="${1:?json path required}"
-  python3 - "$json_path" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as handle:
-    payload = json.load(handle)
-
-data = payload.get("data", {}) if isinstance(payload, dict) else {}
-candidates = [
-    data.get("results"),
-    data.get("search", {}).get("results") if isinstance(data.get("search"), dict) else None,
-    payload.get("results") if isinstance(payload, dict) else None,
-]
-for candidate in candidates:
-    if isinstance(candidate, list):
-        print(len(candidate))
-        break
-else:
-    print(-1)
-PY
-}
-
 # Validate the structural contract of an ee.diag.contention.v1 envelope and emit
 # a normalized (degraded-stripped) canonical form for determinism comparison.
 validate_contention_report() {
@@ -216,6 +165,8 @@ with open(path, "r", encoding="utf-8") as handle:
     payload = json.load(handle)
 
 errors = []
+if payload.get("success") is not True:
+    errors.append("contention command failed")
 if payload.get("schema") != "ee.response.v2":
     errors.append(f"envelope schema={payload.get('schema')!r} (want ee.response.v2)")
 data = payload.get("data", {})
@@ -294,8 +245,7 @@ run_ee_json "init_workspace" "$ARTIFACT_ROOT/init.json" init --workspace "$WORKS
 
 run_ee_json "status_baseline" "$ARTIFACT_ROOT/status-baseline.json" \
   index status --workspace "$WORKSPACE" --json
-baseline_count="$(extract_int_field "$ARTIFACT_ROOT/status-baseline.json" db_memory_count)"
-if [[ "$baseline_count" -lt 0 ]]; then
+if ! baseline_count="$(ee_index_memory_count "$ARTIFACT_ROOT/status-baseline.json" "$WORKSPACE")"; then
   emit_event "assert_fail" \
     "label" "baseline_db_memory_count_readable" \
     "expected" "db_memory_count present in index status --json" \
@@ -378,7 +328,7 @@ emit_event "assert_ok" "label" "all_concurrent_clients_succeed" \
 # ---- Detection: every concurrent write landed durably exactly once. ----
 run_ee_json "status_after_storm" "$ARTIFACT_ROOT/status.json" \
   index status --workspace "$WORKSPACE" --json
-db_count="$(extract_int_field "$ARTIFACT_ROOT/status.json" db_memory_count)"
+db_count="$(ee_index_memory_count "$ARTIFACT_ROOT/status.json" "$WORKSPACE")"
 db_delta=$((db_count - baseline_count))
 emit_event "durability_probe" \
   "label" "db_memory_count_delta" \
@@ -397,15 +347,14 @@ emit_event "assert_ok" "label" "all_writes_durable_exactly_once" "actual" "delta
 
 run_ee_json "search_sentinel" "$ARTIFACT_ROOT/search.json" \
   search "$SENTINEL" --workspace "$WORKSPACE" --limit "$((WRITERS * 2 + 4))" --json
-hits="$(count_search_results "$ARTIFACT_ROOT/search.json")"
-emit_event "retrieval_probe" "label" "sentinel_search_hits" "expected" ">=$WRITERS" "actual" "$hits"
-if [[ "$hits" -lt "$WRITERS" ]]; then
+if ! hits="$(ee_verify_concurrent_writes "$ARTIFACT_ROOT" "$SENTINEL" "$WRITERS" "$READERS")"; then
   emit_event "assert_fail" \
     "label" "all_writes_indexed_under_concurrency" \
-    "expected" "at least $WRITERS sentinel hits" \
-    "actual" "$hits"
+    "expected" "$WRITERS distinct writer memories and $READERS successful searches" \
+    "actual" "inconsistent writer or search results"
   exit 1
 fi
+emit_event "retrieval_probe" "label" "sentinel_search_hits" "expected" ">=$WRITERS" "actual" "$hits"
 emit_event "assert_ok" "label" "all_writes_indexed_under_concurrency" "actual" "hits=$hits"
 
 # ---- The diagnostic surface: well-formed + deterministic one-shot report. ----
@@ -551,7 +500,17 @@ emit_event "test_pass" \
 
 echo "event_log=$EVENT_LOG"
 echo "perf_summary=$PERF_SUMMARY"
-PASS_EVENT_COUNT="$(grep -c '"event":"assert_pass"\|"event":"test_pass"\|"event":"step_end"' "$EVENT_LOG" || true)"
-FAIL_EVENT_COUNT="$(grep -c '"event":"assert_fail"' "$EVENT_LOG" || true)"
-printf '[harness] diag_contention: %s pass, %s fail, writers=%s, readers=%s, storm_ms=%s -> PASS\n' \
-  "$PASS_EVENT_COUNT" "$FAIL_EVENT_COUNT" "$WRITERS" "$READERS" "$storm_elapsed_ms" >&2
+python3 - "$EVENT_LOG" "$WRITERS" "$READERS" "$storm_elapsed" <<'PY'
+from collections import Counter
+import json
+import sys
+
+path, writers, readers, elapsed = sys.argv[1:]
+with open(path, encoding="utf-8") as handle:
+    counts = Counter(json.loads(line)["kind"] for line in handle)
+passed, failed = counts["assert_ok"], counts["assert_fail"]
+if not passed or failed or counts["test_pass"] != 1:
+    sys.exit("missing or conflicting contention assertions")
+print(f"[harness] diag_contention: {passed} pass, {failed} fail, writers={writers}, "
+      f"readers={readers}, storm_ms={elapsed} -> PASS", file=sys.stderr)
+PY

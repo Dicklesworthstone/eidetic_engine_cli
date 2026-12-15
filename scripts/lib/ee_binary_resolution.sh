@@ -343,8 +343,9 @@ PY
 # Both provenance checks can launch ee before the caller sets up a workspace.
 # Keep the probe environment in the calling function's subshell.
 _ee_isolate_version_probe() {
-    local probe_root
-    probe_root="$(mktemp -d "$(e2e_temp_root)/ee-version.XXXXXX")" || exit 3
+    local base probe_root
+    base="$(e2e_temp_root)" || exit 3
+    probe_root="$(mktemp -d "$base/ee-version.XXXXXX")" || exit 3
     ee_isolate_data_dirs "$probe_root"
 }
 

@@ -50,7 +50,7 @@ source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
 # shellcheck source=scripts/lib/e2e_tmproot.sh
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
-ROOT_BASE="$(e2e_temp_root)"
+ROOT_BASE="$(e2e_temp_root)" || exit 3
 # bd-5lh8i: Reuse a deterministic slot directory by default instead of leaking
 # a new ee-global-lane-e2e.XXXXXX directory on every invocation, consistent
 # with the repository no-delete policy. Set EE_GLOBAL_LANE_UNIQUE=1 when an
@@ -58,16 +58,15 @@ ROOT_BASE="$(e2e_temp_root)"
 if [[ "${EE_GLOBAL_LANE_UNIQUE:-0}" == "1" ]]; then
     ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-global-lane-e2e.XXXXXX")" || exit 3
 else
-    ROOT="${EE_GLOBAL_LANE_ROOT:-${ROOT_BASE%/}/ee-global-lane-e2e}"
-    mkdir -p "${ROOT}" || exit 3
+    ROOT="$(ee_storage_root "${EE_GLOBAL_LANE_ROOT:-$ROOT_BASE/ee-global-lane-e2e}")" || exit 3
 fi
 RUN_TAG="gl-${BASHPID:-$$}-$(date +%s)"
-WS_A="${ROOT}/ws_a"
-WS_B="${ROOT}/ws_b"
-WS_C="${ROOT}/ws_c"
-LOG_DIR="${ROOT}/logs"
-EVENT_LOG="${LOG_DIR}/events.jsonl"
-RETENTION_MANIFEST="${ROOT}/e2e_retention_manifest.json"
+WS_A="$(ee_storage_root "$ROOT/ws_a")" || exit 3
+WS_B="$(ee_storage_root "$ROOT/ws_b")" || exit 3
+WS_C="$(ee_storage_root "$ROOT/ws_c")" || exit 3
+LOG_DIR="$(ee_storage_root "$ROOT/logs")" || exit 3
+EVENT_LOG="$(ee_storage_root "$LOG_DIR/events.jsonl")" || exit 3
+RETENTION_MANIFEST="$(ee_storage_root "$ROOT/e2e_retention_manifest.json")" || exit 3
 
 # bd-5lh8i: Preserve the host's shared model cache before redirecting
 # XDG_DATA_HOME to the hermetic global memory store, and default
@@ -95,7 +94,7 @@ if ! ee_require_current_binary "${REAL_EE}" "e2e_global_lane"; then
     exit 3
 fi
 mkdir -p "${WS_A}" "${WS_B}" "${WS_C}" "${LOG_DIR}" || exit 3
-: >"${EVENT_LOG}"
+: >"${EVENT_LOG}" || exit 3
 
 write_retention_manifest() {
     local exit_code=$?
@@ -143,6 +142,11 @@ event() {
 run_ee() {
     STEP=$((STEP + 1))
     local out="${LOG_DIR}/step${STEP}.stdout" err="${LOG_DIR}/step${STEP}.stderr"
+    # A deterministic slot may already contain links from another run.
+    if [[ -L "$out" || -L "$err" ]]; then
+        printf 'Refusing linked step logs under %s\n' "$LOG_DIR" >&2
+        exit 3
+    fi
     "${REAL_EE}" "$@" >"${out}" 2>"${err}"
     LAST_EXIT=$?
     LAST_STDOUT="${out}"

@@ -41,7 +41,7 @@ SPAWN_PATTERNS = (
 )
 
 SETUP = {
-    "lib/e2e_harness.sh": ("harness_init", "with_temp_workspace"),
+    "lib/e2e_harness.sh": ("harness_init", "with_temp_workspace", "ee_isolate_data_dirs"),
     "e2e_lib.sh": ("harness_init", "with_temp_workspace"),
     "lib/shared.sh": ("epic_setup", "ee_isolate_data_dirs"),
     "lib/fake_tailscale.sh": ("ft_init",),
@@ -56,6 +56,7 @@ FUNCTION = re.compile(r"^(?:function\s+)?(\w+)\s*\(\s*\)\s*\{")
 CAPTURE = re.compile(
     r'^(?:(?:local|export|readonly|declare)\s+)?[A-Za-z_]\w*="?\$\(\s*(\w+)(?=[\s)])'
 )
+CHILD_CALL = re.compile(r"^(\w+)(?:\s+[^;&|#]*)?(?:(?<![<>])&(?![&>])|\|(?!\|))")
 CONDITION_CALL = re.compile(r"^(?:if|elif|while|until)\s+(?:!\s+)?(\w+)(?=[\s;]|$)")
 CASE_CALL = re.compile(r"^[\w.*?|/-]+\)\s+(\w+)(?:\s+[^;&|]*)?\s*;;(?:\s*#.*)?$")
 SPAWN = re.compile(
@@ -108,6 +109,8 @@ def isolation_status(text: str) -> str:
             if line.endswith("}"):
                 body.append(line[:-1].rstrip(" ;"))
                 body = commands
+            elif line:
+                body.append(line)
             continue
         if line == "}":
             body = commands
@@ -149,12 +152,16 @@ def check_commands(
         # In result="$(read_pack ...)" the function runs now, with a copy
         # of the current environment. Its exports cannot protect later calls
         # in the parent. A quoted literal such as '$(read_pack)' does not run.
-        capture = CAPTURE.match(line)
         # A condition can dispatch a scenario, and an inline case arm can
         # call it in turn. Inspect possible calls without crediting setup
         # from a skipped arm. Unlike a substitution, a branch can unset a
         # root in the current shell.
-        call = capture or CONDITION_CALL.match(line) or CASE_CALL.match(line)
+        # Recognize case patterns (read|show) before looking for pipes.
+        branch = CONDITION_CALL.match(line) or CASE_CALL.match(line)
+        # Background jobs and the first command of a pipeline also run
+        # with a copy of the invoking shell's environment.
+        subshell = None if branch else CAPTURE.match(line) or CHILD_CALL.match(line)
+        call = branch or subshell
         if call and call[1] in functions and call[1] not in callers:
             name = call[1]
             child_loaded, child_exported = loaded.copy(), exported.copy()
@@ -164,7 +171,7 @@ def check_commands(
             if child == "unisolated":
                 return child
             dispatched |= child == "isolated"
-            if not capture:
+            if not subshell:
                 loaded.intersection_update(child_loaded)
                 exported.intersection_update(child_exported)
         # Substitutions in a setup argument execute before the helper.
@@ -185,7 +192,7 @@ def check_commands(
         ):
             exported.update(ROOTS)
             continue
-        if word in functions and word not in callers:
+        if word in functions and word not in callers and not subshell:
             pending.extend(
                 (command, (*callers, word)) for command in reversed(functions[word])
             )
@@ -396,6 +403,7 @@ def self_test() -> int:
     spawn = '"$EE_BIN" remember sample --json\n'
     reader = 'read_pack() { "$EE_BIN" pack query; }\n'
     capture = 'result="$(read_pack "$query")"\n'
+    prepare = source + "prepare() { " + setup.strip() + "; }\n"
     scenario = (
         'dispatch() {\ncase "$1" in\nread|show) read_pack ;;\nesac\n}\n'
         'if ! dispatch "$mode"; then\nexit 1\nfi\n'
@@ -429,6 +437,11 @@ def self_test() -> int:
         ("setup argument", source + 'ee_isolate_data_dirs "$(ee status)"\n'),
         ("no argument", source + "ee_isolate_data_dirs # scratch\n" + spawn),
         ("background setup", source + "ee_isolate_data_dirs tmp &\n" + spawn),
+        ("background helper", prepare + "prepare &\n" + spawn),
+        ("piped helper", prepare + "prepare tmp | cat\n" + spawn),
+        ("piped reader", reader + "read_pack | cat\n" + source + setup + spawn),
+        ("first command on function header", 'run() { ee status\n}\nrun\n' + source + setup + spawn),
+        ("sourcing the harness alone", 'source "$DIR/lib/e2e_harness.sh"\n' + spawn),
         (
             "second call after lost root",
             source + setup + "run() { ee status; }\nrun\nunset HOME\nrun\n",
@@ -461,6 +474,10 @@ def self_test() -> int:
             source + setup + "clear_root() { unset HOME; }\nresult=$(clear_root)\n" + spawn,
         ),
         ("called function", source + "prepare() {\n" + setup + "}\nprepare\n" + spawn),
+        ("foreground helper", prepare + "prepare || exit 3\n" + spawn),
+        ("redirected helper", prepare + "prepare 2>&1\n" + spawn),
+        ("background unset", source + setup + "clear_root() { unset HOME; }\nclear_root &\n" + spawn),
+        ("harness storage helper", 'source "$DIR/lib/e2e_harness.sh"\n' + setup + spawn),
         (
             "initialized harness",
             'source "$DIR/e2e_lib.sh"\nharness_init case\n' + spawn,

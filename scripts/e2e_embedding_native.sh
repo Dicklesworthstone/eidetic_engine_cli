@@ -57,7 +57,7 @@ fi
 # shellcheck source=scripts/lib/e2e_tmproot.sh
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
-ROOT_BASE="$(e2e_temp_root)"
+ROOT_BASE="$(e2e_temp_root)" || exit 3
 ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-embedding-native-e2e.XXXXXX")" || exit 3
 ee_isolate_data_dirs "$ROOT"
 if ! ee_require_current_binary "${REAL_EE}" "e2e_embedding_native"; then

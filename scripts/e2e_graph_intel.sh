@@ -56,8 +56,8 @@ fi
 # shellcheck source=scripts/lib/e2e_tmproot.sh
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
-ROOT_BASE="$(e2e_temp_root)"
-ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-graph-intel-e2e.XXXXXX")"
+ROOT_BASE="$(e2e_temp_root)" || exit 3
+ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-graph-intel-e2e.XXXXXX")" || exit 3
 WS="${ROOT}/ws"
 LOG_DIR="${ROOT}/logs"
 EVENT_LOG="${LOG_DIR}/events.jsonl"

@@ -23,7 +23,7 @@
 # NON-EMPTY IS LOAD-BEARING. An empty root is what let a cleanup guard's
 # `"${EE_E2E_TMPDIR%/}"/*` collapse to the pattern `/*`, which matches every
 # absolute path (fixed at 081e766fc). Callers may interpolate this value into
-# patterns, so it must never return empty.
+# patterns. Callers must stop on failure before using any derived path.
 
 if [ -z "${_EE_TMPROOT_SOURCED:-}" ]; then
 _EE_TMPROOT_SOURCED=1
@@ -32,7 +32,7 @@ _EE_TMPROOT_SOURCED=1
 #   1. an explicit EE_E2E_TMPDIR always wins (caller's choice is never overridden)
 #   2. macOS prefers /private/tmp when it exists
 #   3. everything else takes TMPDIR, then /tmp
-# Always prints a non-empty path with no trailing slash.
+# On success prints an absolute, non-root path with no trailing slash.
 e2e_temp_root() {
     local root="${EE_E2E_TMPDIR:-}"
     if [ -z "$root" ]; then
@@ -42,9 +42,7 @@ e2e_temp_root() {
             root="${TMPDIR:-/tmp}"
         fi
     fi
-    root="${root%/}"
-    [ -n "$root" ] || root="/tmp"
-    printf '%s' "$root"
+    ee_storage_root "$root"
 }
 
 # Clear the roots before exporting them again. Otherwise Bash can restore
@@ -78,16 +76,20 @@ ee_clear_storage_overrides() {
     done
 }
 
-# ee_isolate_data_dirs <root_dir> [--hidden] — Redirect home, XDG storage and
-# runtime paths. Turn off downloads and remove inherited model fault injection.
-ee_isolate_data_dirs() {
-    local root="${1:?ee_isolate_data_dirs: root directory required}"
+# Validate before mktemp or mkdir. Printing a path for command substitution
+# would silently drop trailing newlines and could select another directory.
+ee_storage_root() {
+    local root="${1:-}"
+    if [[ -z "$root" || "$root" == *$'\n'* ]]; then
+        printf 'Cannot use an empty or multiline ee test storage path.\n' >&2
+        return 3
+    fi
     # HOME and the XDG paths must keep naming this workspace after a child
     # changes directory. Refuse a stale or manually overridden PWD.
     if [[ "$root" != /* ]]; then
-        if [[ "${PWD:-}" != /* || ! "$PWD" -ef . ]]; then
+        if [[ "${PWD:-}" != /* || "$PWD" == *$'\n'* || ! "$PWD" -ef . ]]; then
             printf 'Cannot resolve relative ee test storage from this directory.\n' >&2
-            exit 3
+            return 3
         fi
         root="${PWD%/}/$root"
     fi
@@ -95,7 +97,7 @@ ee_isolate_data_dirs() {
     # components lexically or testing the final path with -L misses that hop.
     if [[ "$root/" == */../* ]]; then
         printf 'Cannot isolate ee test storage through a parent component.\n' >&2
-        exit 3
+        return 3
     fi
     # Both a trailing slash and a final /. force a directory lookup before
     # -L sees the root. Strip only these no-op suffixes, never resolve links.
@@ -108,12 +110,12 @@ ee_isolate_data_dirs() {
     done
     if [[ "$root" == / ]]; then
         printf 'Cannot use the filesystem root for ee test storage.\n' >&2
-        exit 3
+        return 3
     fi
     # The CLI refuses even a missing config file below a symlink. Expand
     # only verified macOS system aliases, never a link in the test layout.
-    if [[ "$root" == /tmp/* && -L /tmp && /tmp -ef /private/tmp ]] \
-        || [[ "$root" == /var/* && -L /var && /var -ef /private/var ]]; then
+    if [[ "$root/" == /tmp/* && -L /tmp && /tmp -ef /private/tmp ]] \
+        || [[ "$root/" == /var/* && -L /var && /var -ef /private/var ]]; then
         root="/private$root"
     fi
     # The leaf may not exist yet. Check each prefix before mkdir -p can
@@ -122,10 +124,18 @@ ee_isolate_data_dirs() {
     while [[ -n "$dir" ]]; do
         if [ -L "$dir" ]; then
             printf 'Cannot isolate ee storage through a symbolic link: %s\n' "$dir" >&2
-            exit 3
+            return 3
         fi
         dir="${dir%/*}"
     done
+    printf '%s' "$root"
+}
+
+# ee_isolate_data_dirs <root_dir> [--hidden] — Redirect home, XDG storage and
+# runtime paths. Turn off downloads and remove inherited model fault injection.
+ee_isolate_data_dirs() {
+    local root dir
+    root="$(ee_storage_root "${1:-}")" || exit 3
     local home_dir="$root/home" xdg_dir="$root/xdg"
     if [ "${2:-}" = --hidden ]; then
         home_dir="$root/.home"

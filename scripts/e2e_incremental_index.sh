@@ -9,13 +9,18 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # artifact path below it.
 # shellcheck source=scripts/lib/e2e_tmproot.sh
 # shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
-ARTIFACT_ROOT="$(e2e_temp_root)/ee-e2e-incremental-index-$$"
+source "$REPO_ROOT/scripts/lib/e2e_tmproot.sh"
+CORPUS_SIZE="${EE_INCREMENTAL_E2E_CORPUS_SIZE:-16}"
+if [[ ! "$CORPUS_SIZE" =~ ^[1-9][0-9]*$ || "$CORPUS_SIZE" -lt 6 ]]; then
+  echo "Expected at least six writes for two disjoint latency windows" >&2
+  exit 3
+fi
+ROOT_BASE="$(e2e_temp_root)" || exit 3
+ARTIFACT_ROOT="$(mktemp -d "$ROOT_BASE/ee-e2e-incremental-index-XXXXXX")" || exit 3
 WORKSPACE="$ARTIFACT_ROOT/workspace"
 EVENT_LOG="$ARTIFACT_ROOT/incremental_index_events.jsonl"
 LATENCY_LOG="$ARTIFACT_ROOT/remember_latency.tsv"
 PERF_SUMMARY="$ARTIFACT_ROOT/incremental_index_perf_summary.json"
-CORPUS_SIZE="${EE_INCREMENTAL_E2E_CORPUS_SIZE:-16}"
 SEARCH_QUERY="${EE_INCREMENTAL_E2E_QUERY:-incremental index e2e sentinel}"
 
 mkdir -p "$WORKSPACE"
@@ -115,41 +120,50 @@ run_ee_json() {
 compare_search_results() {
   local before="${1:?before search json required}"
   local after="${2:?after search json required}"
-  python3 - "$before" "$after" <<'PY'
+  python3 - "$before" "$after" "$SEARCH_QUERY" "$CORPUS_SIZE" <<'PY'
 import json
+from pathlib import Path
 import sys
 
-def load(path):
+def load(path, command):
     with open(path, "r", encoding="utf-8") as handle:
-        return json.load(handle)
+        response = json.load(handle)
+    data = response["data"]
+    if (response.get("schema") != "ee.response.v2" or response.get("success") is not True
+            or data.get("command") != command):
+        sys.exit(f"invalid {command} response")
+    return data
 
-def result_ids(payload):
-    data = payload.get("data", {})
-    candidates = [
-        data.get("results"),
-        data.get("search", {}).get("results") if isinstance(data.get("search"), dict) else None,
-        payload.get("results"),
-    ]
-    for candidate in candidates:
-        if isinstance(candidate, list):
-            ids = []
-            for item in candidate:
-                if isinstance(item, dict):
-                    ids.append(
-                        item.get("docId")
-                        or item.get("memoryId")
-                        or item.get("memory_id")
-                        or item.get("id")
-                        or ""
-                    )
-            return ids
-    return []
+root = Path(sys.argv[1]).parent
+written = {}
+for number in range(1, int(sys.argv[4]) + 1):
+    row = load(root / f"remember-{number}.json", "remember")
+    memory = row.get("memoryId")
+    content = f"incremental index e2e sentinel record {number} common-token release notes"
+    if (not isinstance(memory, str) or not memory or memory in written or row.get("memory_id") != memory
+            or row.get("database_path") != str(root / "workspace" / ".ee" / "ee.db")
+            or row.get("persisted") is not True or row.get("content") != content):
+        sys.exit(f"invalid incremental write {number}")
+    written[memory] = content
 
-before_ids = result_ids(load(sys.argv[1]))
-after_ids = result_ids(load(sys.argv[2]))
-if not before_ids:
-    print("incremental search returned no result ids")
-    sys.exit(1)
+def result_ids(path):
+    data = load(path, "search")
+    results = data.get("results")
+    if (data.get("query") != sys.argv[3] or data.get("status") != "success" or data.get("errors")
+            or not isinstance(results, list) or not 0 < len(results) <= 8
+            or type(data.get("resultCount")) is not int or data["resultCount"] != len(results)):
+        sys.exit("missing or incomplete incremental search")
+    ids = []
+    for hit in results:
+        memory = hit.get("memoryId")
+        if (memory not in written or memory in ids or hit.get("docId") != memory
+                or hit.get("content") != written[memory]):
+            sys.exit("unexpected or duplicate incremental result")
+        ids.append(memory)
+    return ids
+
+before_ids = result_ids(sys.argv[1])
+after_ids = result_ids(sys.argv[2])
 if before_ids != after_ids:
     print(f"incremental={before_ids} rebuild={after_ids}")
     sys.exit(1)
@@ -158,26 +172,30 @@ PY
 }
 
 assert_flat_latency() {
-  python3 - "$LATENCY_LOG" "${EE_INCREMENTAL_E2E_MAX_LATENCY_RATIO:-6.0}" "${EE_INCREMENTAL_E2E_LATENCY_SLACK_MS:-250.0}" <<'PY'
+  python3 - "$LATENCY_LOG" "${EE_INCREMENTAL_E2E_MAX_LATENCY_RATIO:-6.0}" "${EE_INCREMENTAL_E2E_LATENCY_SLACK_MS:-250.0}" "$CORPUS_SIZE" <<'PY'
+import math
 import statistics
 import sys
 
-path, ratio_raw, slack_raw = sys.argv[1:4]
+path, ratio_raw, slack_raw, count = sys.argv[1:]
 latencies = []
 with open(path, "r", encoding="utf-8") as handle:
-    for line in handle:
+    for index, line in enumerate(handle, 1):
         parts = line.strip().split("\t")
-        if len(parts) == 2:
-            latencies.append(float(parts[1]))
-if len(latencies) < 6:
-    print("too few latency samples")
-    sys.exit(1)
+        if len(parts) != 2 or parts[0] != str(index):
+            sys.exit("invalid latency sample order")
+        latencies.append(float(parts[1]))
+if len(latencies) != int(count) or len(latencies) < 6 or not all(0 < t < math.inf for t in latencies):
+    sys.exit("missing or invalid latency samples")
 first = statistics.mean(latencies[:3])
 last = statistics.mean(latencies[-3:])
 ratio = last / max(first, 1.0)
 allowed = float(ratio_raw)
 slack = float(slack_raw)
-if last > first * allowed + slack:
+limit = first * allowed + slack
+if not (allowed > 0 and slack >= 0 and math.isfinite(limit)):
+    sys.exit("invalid latency threshold")
+if last > limit:
     print(f"first_avg_ms={first:.3f} last_avg_ms={last:.3f} ratio={ratio:.3f}")
     sys.exit(1)
 print(f"first_avg_ms={first:.3f} last_avg_ms={last:.3f} ratio={ratio:.3f}")
@@ -296,9 +314,10 @@ run_ee_json "full_rebuild_baseline" "$ARTIFACT_ROOT/index-rebuild.json" \
 run_ee_json "search_after_full_rebuild" "$ARTIFACT_ROOT/search-after.json" \
   search "$SEARCH_QUERY" --workspace "$WORKSPACE" --limit 8 --json
 
-if comparison="$(compare_search_results "$ARTIFACT_ROOT/search-before.json" "$ARTIFACT_ROOT/search-after.json")"; then
+if comparison="$(compare_search_results "$ARTIFACT_ROOT/search-before.json" "$ARTIFACT_ROOT/search-after.json" 2>&1)"; then
   emit_event "assert_ok" "label" "incremental_search_matches_full_rebuild" "actual" "$comparison"
 else
+  printf '%s\n' "$comparison" >&2
   emit_event "assert_fail" \
     "label" "incremental_search_matches_full_rebuild" \
     "expected" "same result ids and ordering" \
@@ -306,9 +325,10 @@ else
   exit 1
 fi
 
-if flat="$(assert_flat_latency)"; then
+if flat="$(assert_flat_latency 2>&1)"; then
   emit_event "assert_ok" "label" "incremental_write_latency_flat" "actual" "$flat"
 else
+  printf '%s\n' "$flat" >&2
   emit_event "assert_fail" \
     "label" "incremental_write_latency_flat" \
     "expected" "last latency window within configured ratio and slack" \

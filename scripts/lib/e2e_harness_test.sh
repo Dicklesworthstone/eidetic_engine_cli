@@ -24,7 +24,7 @@
 # byte-for-byte what it was for all 207 callers; a change to a shared harness
 # that alters any existing verdict is a change to every gate at once.
 #
-# harness_init is deliberately NOT used: it calls ee_require_current_binary,
+# Summary tests deliberately skip harness_init. It calls ee_require_current_binary,
 # which correctly refuses on a host with no current native binary, and the
 # summary contract does not depend on a binary. Setting the counters directly
 # is what makes this runnable with no toolchain and no store.
@@ -33,8 +33,9 @@ set -u
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT" || exit 70
 
-WORK="${TMPDIR:-/tmp}/ee_harness_test.$$"
-mkdir -p "$WORK" || exit 70
+source scripts/lib/e2e_tmproot.sh
+base="$(e2e_temp_root)" || exit 70
+WORK="$(mktemp -d "$base/ee_harness_test.XXXXXX")" || exit 70
 FAILURES=0
 
 run_case() {
@@ -70,11 +71,14 @@ expect() {
         FAILURES=$((FAILURES + 1))
         return
     fi
-    got="$rc|$(python3 -c "
+    got="$rc|$(python3 - "$dir/summary.json" <<'PY'
 import json
-d = json.load(open('$dir/summary.json'))
-print(f\"{d['verdict']}|{d['asserted']}\")
-")"
+import sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    d = json.load(stream)
+print(f"{d['verdict']}|{d['asserted']}")
+PY
+)"
     if [ "$got" = "$want" ]; then
         printf '  ok    %-30s %s\n' "$name" "$got"
     else
@@ -180,10 +184,118 @@ else
     FAILURES=$((FAILURES + 1))
 fi
 
+# The workspace, DB and index must stay together if a test changes directory.
+(
+    source scripts/lib/e2e_harness.sh
+    HARNESS_TEST_NAME="relative"
+    cd -P "$WORK" || exit 1
+    mkdir "temp parent" || exit 1
+    export EE_E2E_TMPDIR="temp parent//./" EE_E2E_KEEP=1
+    ws=
+    with_temp_workspace ws
+    [[ "$ws" == "$PWD/temp parent/"* ]] || exit 1
+    cd "$ws" || exit 1
+    [[ "$ws" -ef . && "$HOME" -ef home && "$EE_INDEX_DIR" -ef index ]] || exit 1
+    [[ "$EE_DATABASE_PATH" == "$ws/db/ee.db" && "${EE_DATABASE_PATH%/*}" -ef db ]] || exit 1
+    (export EE_E2E_TMPDIR=..; with_temp_workspace other) 2>changed.err
+    [ "$?" = 3 ] || exit 1
+    end_temp_workspace
+)
+if [ "$?" = 0 ]; then
+    printf '  ok    relative workspace survives cd\n'
+else
+    printf '  FAIL  workspace paths changed after cd\n'
+    FAILURES=$((FAILURES + 1))
+fi
+
+# Checking after mktemp is too late. Even a refusal can leave files outside.
+(
+    source scripts/lib/e2e_harness.sh
+    HARNESS_TEST_NAME="linked"
+    cd -P "$WORK" || exit 1
+    mkdir outside || exit 1
+    ln -s outside linked || exit 1
+    export EE_E2E_TMPDIR=linked EE_BIN="${EE_BIN:-$PWD/no-executable}"
+    (with_temp_workspace ws) 2>workspace.err
+    [ "$?" = 3 ] || exit 1
+    (_ee_isolate_version_probe) 2>version.err
+    [ "$?" = 3 ] || exit 1
+    (harness_init linked) 2>init.err
+    [ "$?" = 3 ] || exit 1
+    entries="$(find outside -mindepth 1 -print)" || exit 1
+    [ -z "$entries" ] || exit 1
+    for invalid in / // /./ .. $'outside\n'; do
+        resolved="$(EE_E2E_TMPDIR="$invalid" e2e_temp_root 2>>invalid.err)"
+        [[ "$?" == 3 && -z "$resolved" ]] || exit 1
+    done
+)
+if [ "$?" = 0 ]; then
+    printf '  ok    invalid temporary roots refused before creation\n'
+else
+    printf '  FAIL  unsafe temporary root handling\n'
+    FAILURES=$((FAILURES + 1))
+fi
+
+# Exercise the shared verifier without a CLI. The missing-writer case has
+# exactly as many hits as writers, including one from the seed.
+(
+    source scripts/lib/e2e_harness.sh
+    python3 - "$WORK" <<'PY' || exit 1
+import json
+from pathlib import Path
+import sys
+
+for case in ("ok", "missing", "duplicate", "foreign", "reader", "count"):
+    root = Path(sys.argv[1]) / case
+    root.mkdir()
+    db = str(root / "workspace" / ".ee" / "ee.db")
+
+    def emit(name, command, **fields):
+        with (root / name).open("x", encoding="utf-8") as handle:
+            json.dump(dict(schema="ee.response.v2", success=True, data=dict(command=command, **fields)), handle)
+
+    emit("status.json", "index_status", databasePath=db, dbMemoryCount=True if case == "count" else 3)
+    hits = []
+    for i in range(3):
+        content = ("sample seed record for read coalescing" if i == 0
+                   else f"sample concurrent contention record {i} durable-under-load")
+        memory = f"mem_{i:026d}"
+        emit("seed.json" if i == 0 else f"remember-{i}.json", "remember", persisted=True, dry_run=False,
+             memoryId=memory, memory_id=memory, content=content,
+             database_path="outside" if case == "foreign" and i == 2 else db)
+        hits.append(dict(memoryId=memory, docId=memory, content=content))
+    emit("read-1.json", "search", status="success", query="sample seed", results=hits[:1],
+         resultCount=0 if case == "reader" else 1)
+    if case == "missing":
+        hits.pop()
+    if case == "duplicate":
+        hits[-1] = hits[1]
+    emit("search.json", "search", status="success", query="sample", results=hits, resultCount=len(hits))
+PY
+    count="$(ee_index_memory_count "$WORK/ok/status.json" "$WORK/ok/workspace")" || exit 1
+    [ "$count" = 3 ] || exit 1
+    if ee_index_memory_count "$WORK/count/status.json" "$WORK/count/workspace" 2>"$WORK/count.err"; then
+        exit 1
+    fi
+    hits="$(ee_verify_concurrent_writes "$WORK/ok" sample 2 1)" || exit 1
+    [ "$hits" = 3 ] || exit 1
+    for invalid in missing duplicate foreign reader; do
+        if ee_verify_concurrent_writes "$WORK/$invalid" sample 2 1 2>"$WORK/$invalid.err"; then
+            exit 1
+        fi
+    done
+)
+if [ "$?" = 0 ]; then
+    printf '  ok    concurrent searches account for every writer\n'
+else
+    printf '  FAIL  inconsistent concurrent write or search verification\n'
+    FAILURES=$((FAILURES + 1))
+fi
+
 printf '\n'
 if [ "$FAILURES" -ne 0 ]; then
     printf 'e2e_harness_test: %d arm(s) FAILED (work kept at %s)\n' "$FAILURES" "$WORK"
     exit 1
 fi
-printf 'e2e_harness_test: 10/10 arms passed\n'
+printf 'e2e_harness_test: 13/13 arms passed\n'
 exit 0
