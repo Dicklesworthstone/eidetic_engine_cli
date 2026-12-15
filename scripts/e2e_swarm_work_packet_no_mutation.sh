@@ -916,7 +916,7 @@ packet_exit=0
 if [ -n "$cmd" ]; then
     set +e
     (
-        cd "$sandbox"
+        cd "$sandbox" || exit 3
         PATH="$shim_bin:$PATH" \
         EE_PACKET_NO_MUTATION_BR_LOG="$call_log" \
         EE_PACKET_NO_MUTATION_CARGO_LOG="$cargo_log" \

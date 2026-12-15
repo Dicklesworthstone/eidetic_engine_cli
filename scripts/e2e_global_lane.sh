@@ -149,39 +149,86 @@ run_ee() {
     return 0
 }
 
+# An empty stream, an error envelope or two adjacent responses cannot
+# establish absence. Check the process and the single response together.
+succeeded() {
+    [[ "${LAST_EXIT}" -eq 0 ]] && jq -se --arg command "$1" '
+        length == 1 and .[0].success == true and .[0].data.command == $command
+    ' "${LAST_STDOUT}" >/dev/null 2>&1
+}
+
+remembered_id() {
+    succeeded remember && jq -er '
+        .data.memory_id | select(type == "string" and length > 0)
+    ' "${LAST_STDOUT}"
+}
+
+search_succeeded() {
+    succeeded search && jq -e '
+        .data | .errors == [] and (.results | type == "array")
+        and .resultCount == (.results | length)
+        and .status == (if .resultCount == 0 then "no_results" else "success" end)
+        and all(.results[]; .docId | type == "string" and length > 0)
+    ' "${LAST_STDOUT}" >/dev/null 2>&1
+}
+
+no_global_hits() {
+    jq -e --arg id "${GLOBAL_ID}" '
+        all(.data.results[]; .docId != $id and (.metadata.storeLane // .storeLane) != "global")
+    ' "${LAST_STDOUT}" >/dev/null 2>&1
+}
+
+# A repair hint can mention trust on *every* policy refusal. Only the
+# decision for the requested row identifies the reason for this refusal.
+promotion_refused() {
+    [[ "${LAST_EXIT}" -eq 7 ]] && jq -se --arg id "$1" --arg code "$2" --arg trust "${3:-}" '
+        length == 1 and (.[0].error | .code == "policy_denied"
+        and .details.executed == false and (.details.plan |
+            .memoryId == $id and .verdict == "refuse" and .detail.code == $code
+            and ($trust == "" or (.detail.message | contains($trust)))))
+    ' "${LAST_STDOUT}" >/dev/null 2>&1
+}
+
 # --- setup: three workspaces --------------------------------------------
 for ws in "${WS_A}" "${WS_B}" "${WS_C}"; do
     run_ee init --workspace "${ws}" --json
-    [[ "${LAST_EXIT}" -eq 0 ]] || event "init_$(basename "${ws}")" fail "init exit ${LAST_EXIT}"
+    succeeded init || event "init_$(basename "${ws}")" fail "init exit ${LAST_EXIT}"
 done
+[[ "${FAILURES}" -eq 0 ]] || exit 2
 event workspaces_initialized pass
 
 # --- evidence gate: promote from workspace A ----------------------------
 run_ee remember "Always run the schema drift gate before altering public JSON (${RUN_TAG})." \
     --workspace "${WS_A}" --level procedural --kind rule --json
-MEMORY_A="$(jq -r '.data.memoryId // .data.memory_id // .data.id // empty' "${LAST_STDOUT}")"
-if [[ -z "${MEMORY_A}" ]]; then
+if ! MEMORY_A="$(remembered_id)"; then
     event remember_workspace_rule fail "no memory id (exit ${LAST_EXIT})"
-else
-    event remember_workspace_rule pass
+    exit 2
 fi
+event remember_workspace_rule pass
 
-TRUST_A="$(
-    run_ee memory show "${MEMORY_A}" --workspace "${WS_A}" --json >/dev/null 2>&1
-    jq -r '.. | .trustClass? // .trust_class? // empty' "${LAST_STDOUT}" 2>/dev/null | head -1
-)"
+# Keep STEP in the parent so the next invocation cannot overwrite show.
+run_ee memory show "${MEMORY_A}" --workspace "${WS_A}" --json
+if ! succeeded "memory show" || ! TRUST_A="$(jq -er --arg id "${MEMORY_A}" '
+    .data | select(.found == true and .memoryId == $id and .memory.id == $id)
+    | .memory.trust_class | select(type == "string" and length > 0)
+' "${LAST_STDOUT}")"; then
+    event remember_workspace_rule_trust fail "missing trust class for saved row (exit ${LAST_EXIT})"
+    exit 2
+fi
 run_ee memory promote-global "${MEMORY_A}" --workspace "${WS_A}" --dry-run --json
 if [[ "${TRUST_A}" == "human_explicit" || "${TRUST_A}" == "agent_validated" ]]; then
-    if [[ "${LAST_EXIT}" -eq 0 ]]; then
+    if succeeded "memory promote-global" && jq -e --arg id "${MEMORY_A}" '
+        .data.report | .executed == false and .plan.memoryId == $id and .plan.verdict == "allow"
+    ' "${LAST_STDOUT}" >/dev/null 2>&1; then
         event promote_dry_run_plans pass
     else
-        event promote_dry_run_plans fail "promotable class ${TRUST_A} but dry-run exit ${LAST_EXIT}: $(head -c 200 "${LAST_STDOUT}")"
+        event promote_dry_run_plans fail "no allowed dry-run for saved row (exit ${LAST_EXIT})"
     fi
 else
-    if [[ "${LAST_EXIT}" -eq 7 ]] && grep -qi 'trust' "${LAST_STDOUT}"; then
+    if promotion_refused "${MEMORY_A}" global_promotion_evidence_gate "${TRUST_A}"; then
         event promote_undervalidated_refuses_exit7 pass
     else
-        event promote_undervalidated_refuses_exit7 fail "trust ${TRUST_A:-unknown}; exit ${LAST_EXIT} (wanted 7 + trust-naming reasons): $(head -c 250 "${LAST_STDOUT}")"
+        event promote_undervalidated_refuses_exit7 fail "expected trust refusal for ${TRUST_A} (exit ${LAST_EXIT})"
     fi
 fi
 
@@ -191,20 +238,29 @@ fi
 # dry-run assertion.
 if [[ "${TRUST_A}" == "human_explicit" || "${TRUST_A}" == "agent_validated" ]]; then
     run_ee memory promote-global "${MEMORY_A}" --workspace "${WS_A}" --json
-    PROMOTED_GID="$(jq -r '.data.report.globalMemoryId // empty' "${LAST_STDOUT}")"
-    if [[ "${LAST_EXIT}" -eq 0 && -n "${PROMOTED_GID}" ]]; then
+    if succeeded "memory promote-global" && PROMOTED_GID="$(jq -er --arg id "${MEMORY_A}" '
+        .data.report | select(.executed == true and .plan.memoryId == $id and .plan.verdict == "allow")
+        | .globalMemoryId | select(type == "string" and length > 0)
+    ' "${LAST_STDOUT}")"; then
         event promote_apply_creates_global_row pass
     else
-        event promote_apply_creates_global_row fail "exit ${LAST_EXIT}; $(head -c 250 "${LAST_STDOUT}")"
+        event promote_apply_creates_global_row fail "no executed promotion for saved row (exit ${LAST_EXIT})"
+        exit 2
     fi
 
     # Same content promoted from a DIFFERENT workspace must merge into the
     # existing global row, not create a duplicate.
     run_ee remember "Always run the schema drift gate before altering public JSON (${RUN_TAG})." \
         --workspace "${WS_B}" --level procedural --kind rule --json
-    MEMORY_B="$(jq -r '.data.memoryId // .data.memory_id // .data.id // empty' "${LAST_STDOUT}")"
+    if ! MEMORY_B="$(remembered_id)"; then
+        event remember_twin_rule fail "no twin memory id (exit ${LAST_EXIT})"
+        exit 2
+    fi
     run_ee memory promote-global "${MEMORY_B}" --workspace "${WS_B}" --dry-run --json
-    if jq -e '[.. | objects | select(.action? == "merge_into")] | length >= 1' \
+    if succeeded "memory promote-global" && jq -e --arg twin "${MEMORY_B}" --arg gid "${PROMOTED_GID}" '
+        .data.report | .executed == false and .plan.memoryId == $twin
+        and .plan.verdict == "allow" and .plan.detail.action == "merge_into"
+        and .plan.detail.globalMemoryId == $gid' \
         "${LAST_STDOUT}" >/dev/null 2>&1; then
         event twin_promotion_plans_merge_not_duplicate pass
     else
@@ -221,12 +277,14 @@ if [[ "${TRUST_A}" == "human_explicit" || "${TRUST_A}" == "agent_validated" ]]; 
     # supplied workspace database), drops the origin's confidence by the
     # clamped delta and records the feedback event on the global row.
     run_ee memory outcome-global "${PROMOTED_GID}" --signal harmful --workspace "${WS_A}" --json
-    if [[ "${LAST_EXIT}" -eq 0 ]] \
-        && jq -e '[.. | objects | select(has("appliedDelta"))] | first
-            | (.executed == true)
+    if succeeded "memory outcome-global" \
+        && jq -e --arg id "${MEMORY_A}" --arg gid "${PROMOTED_GID}" '
+            .data.report | .executed == true
+              and .globalMemoryId == $gid and .originMemoryId == $id
+              and (.appliedDelta | type == "number")
               and (.appliedDelta < 0)
-              and (.originConfidenceAfter != null)
-              and (.originConfidenceBefore != null)
+              and (.originConfidenceAfter | type == "number")
+              and (.originConfidenceBefore | type == "number")
               and (.originConfidenceAfter < .originConfidenceBefore)' \
             "${LAST_STDOUT}" >/dev/null 2>&1; then
         event harmful_outcome_backflows_to_origin pass
@@ -237,13 +295,12 @@ if [[ "${TRUST_A}" == "human_explicit" || "${TRUST_A}" == "agent_validated" ]]; 
     # A planted secret-like string must refuse promotion outright.
     run_ee remember "Deploy rule: export AWS_SECRET_ACCESS_KEY=AKIAIOSFODNN7EXAMPLEKEY99 before pushing." \
         --workspace "${WS_A}" --level procedural --kind rule --allow-secret-mention --json
-    SECRET_MEMORY="$(jq -r '.data.memoryId // .data.memory_id // .data.id // empty' "${LAST_STDOUT}")"
-    if [[ -n "${SECRET_MEMORY}" ]]; then
+    if SECRET_MEMORY="$(remembered_id)"; then
         run_ee memory promote-global "${SECRET_MEMORY}" --workspace "${WS_A}" --dry-run --json
-        if [[ "${LAST_EXIT}" -eq 7 ]] && grep -qiE 'redact|secret' "${LAST_STDOUT}"; then
+        if promotion_refused "${SECRET_MEMORY}" global_promotion_redaction_refused; then
             event secret_promotion_refused pass
         else
-            event secret_promotion_refused fail "exit ${LAST_EXIT} (wanted 7 + redaction reasons): $(head -c 250 "${LAST_STDOUT}")"
+            event secret_promotion_refused fail "expected redaction refusal for saved row (exit ${LAST_EXIT})"
         fi
     else
         event secret_promotion_refused fail "secret-bearing remember did not store (exit ${LAST_EXIT})"
@@ -255,9 +312,8 @@ fi
 # --- direct global authorship + cross-workspace surfacing ---------------
 run_ee remember "Global house rule: never git reset --hard in shared trees." \
     --global --level procedural --kind rule --json
-GLOBAL_ID="$(jq -r '.data.memoryId // .data.memory_id // .data.id // empty' "${LAST_STDOUT}")"
-if [[ "${LAST_EXIT}" -eq 0 && -n "${GLOBAL_ID}" ]]; then
-    if jq -e '.data.indexStatus == "indexed" and (.data.indexJobId | type == "string")' \
+if GLOBAL_ID="$(remembered_id)"; then
+    if jq -e '.data.indexStatus == "indexed" and (.data.indexJobId | type == "string" and length > 0)' \
         "${LAST_STDOUT}" >/dev/null 2>&1; then
         event remember_global_rule_indexed pass
     else
@@ -270,53 +326,54 @@ if [[ "${LAST_EXIT}" -eq 0 && -n "${GLOBAL_ID}" ]]; then
         event remember_global_rule_indexed fail "global write did not report an indexed derived asset: indexStatus=$(jq -c '.data.indexStatus' "${LAST_STDOUT}" 2>/dev/null) indexJobId=$(jq -c '.data.indexJobId' "${LAST_STDOUT}" 2>/dev/null) degraded=$(jq -c '[(.degraded // [])[] | .code]' "${LAST_STDOUT}" 2>/dev/null)"
     fi
 else
-    event remember_global_rule_indexed fail "exit ${LAST_EXIT}; id=${GLOBAL_ID}"
+    event remember_global_rule_indexed fail "missing global memory id (exit ${LAST_EXIT})"
+    exit 2
 fi
 
 run_ee search "never git reset hard shared trees" --workspace "${WS_B}" --json
-if jq -e '[.data.results[]? | select((.metadata.storeLane // .storeLane // "") == "global")] | length >= 1' \
+if search_succeeded && jq -e --arg id "${GLOBAL_ID}" \
+    'any(.data.results[]; .docId == $id and (.metadata.storeLane // .storeLane) == "global")' \
     "${LAST_STDOUT}" >/dev/null 2>&1; then
     event global_row_surfaces_in_other_workspace pass
 else
-    event global_row_surfaces_in_other_workspace fail "no storeLane=global hit in ws_b: $(head -c 250 "${LAST_STDOUT}")"
+    event global_row_surfaces_in_other_workspace fail "expected saved global ID in ws_b search (exit ${LAST_EXIT})"
 fi
 
 # The retired implementation matched arbitrary substrings in the complete
 # memory body (`sha` matched `shared`) and called the ratio a lexical score.
 # Frankensearch's tokenized lexical tier must not admit that distractor.
 run_ee search "sha" --workspace "${WS_B}" --relevance-floor 0 --json
-if jq -e --arg id "${GLOBAL_ID}" \
-    '[.data.results[]? | select(.docId == $id)] | length == 0' \
+if search_succeeded && jq -e --arg id "${GLOBAL_ID}" \
+    'all(.data.results[]; .docId != $id)' \
     "${LAST_STDOUT}" >/dev/null 2>&1; then
     event global_lane_rejects_substring_only_distractor pass
 else
-    event global_lane_rejects_substring_only_distractor fail "global retrieval still admitted substring-only overlap: $(head -c 250 "${LAST_STDOUT}")"
+    event global_lane_rejects_substring_only_distractor fail "invalid search or substring-only hit (exit ${LAST_EXIT})"
 fi
 
 # --- isolation: participate=false sees nothing, honestly ----------------
 run_ee config set memory.participate false --workspace "${WS_C}" --json
-[[ "${LAST_EXIT}" -eq 0 ]] && event participate_false_set pass \
+succeeded "config set" && event participate_false_set pass \
     || event participate_false_set fail "config set exit ${LAST_EXIT}: $(head -c 200 "${LAST_STDOUT}")"
 
 run_ee search "never git reset hard shared trees" --workspace "${WS_C}" --json
-GLOBAL_HITS_C="$(jq -r '[.data.results[]? | select((.metadata.storeLane // .storeLane // "") == "global")] | length' "${LAST_STDOUT}" 2>/dev/null || echo -1)"
-HAS_DISABLED_CODE="$(jq -r '[.degraded[]? , .data.degraded[]? | select(.code == "global_lane_disabled")] | length' "${LAST_STDOUT}" 2>/dev/null || echo 0)"
-if [[ "${GLOBAL_HITS_C}" == "0" && "${HAS_DISABLED_CODE}" != "0" ]]; then
+if ! search_succeeded; then
+    event participate_false_isolated_and_honest fail "invalid search response (exit ${LAST_EXIT})"
+elif ! no_global_hits; then
+    event participate_false_isolated_and_honest fail "global row in opted-out workspace"
+elif jq -e 'any(.degraded[]?, .data.degraded[]?; .code == "global_lane_disabled")' \
+    "${LAST_STDOUT}" >/dev/null 2>&1; then
     event participate_false_isolated_and_honest pass
-elif [[ "${GLOBAL_HITS_C}" == "0" ]]; then
-    # Name what WAS emitted. The lane is skipped silently on the default
-    # memory scope because the abstention is gated on an explicit
-    # MemoryScope::Global request, so the useful evidence is the list of codes
-    # that did appear (bd-c4eoq).
-    event participate_false_isolated_and_honest fail "isolated but no global_lane_disabled degraded entry; codes=$(jq -c '[(.degraded // [])[]? , (.data.degraded // [])[]? | .code]' "${LAST_STDOUT}" 2>/dev/null)"
 else
-    event participate_false_isolated_and_honest fail "global rows leaked into participate=false workspace (${GLOBAL_HITS_C})"
+    event participate_false_isolated_and_honest fail "isolated but no global_lane_disabled degraded entry; codes=$(jq -c '[(.degraded // [])[]? , (.data.degraded // [])[]? | .code]' "${LAST_STDOUT}" 2>/dev/null)"
 fi
 
 # --- demote-global tombstones and stops surfacing -----------------------
 run_ee memory demote-global "${GLOBAL_ID}" --workspace "${WS_A}" --json
-if [[ "${LAST_EXIT}" -eq 0 ]] \
-    && jq -e '.data.report.indexStatus == "indexed" and (.data.report.indexJobId | type == "string")' \
+if succeeded "memory demote-global" \
+    && jq -e --arg id "${GLOBAL_ID}" '.data.report |
+        .globalMemoryId == $id and .executed == true and .tombstoned == true
+        and .indexStatus == "indexed" and (.indexJobId | type == "string" and length > 0)' \
         "${LAST_STDOUT}" >/dev/null 2>&1; then
     event demote_global_succeeds_and_reindexes pass
 else
@@ -324,11 +381,10 @@ else
 fi
 
 run_ee search "never git reset hard shared trees" --workspace "${WS_B}" --json
-if jq -e '[.data.results[]? | select((.metadata.storeLane // .storeLane // "") == "global")] | length == 0' \
-    "${LAST_STDOUT}" >/dev/null 2>&1; then
+if search_succeeded && no_global_hits; then
     event demoted_row_stops_surfacing pass
 else
-    event demoted_row_stops_surfacing fail "tombstoned global row still surfaces: $(head -c 250 "${LAST_STDOUT}")"
+    event demoted_row_stops_surfacing fail "invalid search or remaining global hit (exit ${LAST_EXIT})"
 fi
 
 echo
