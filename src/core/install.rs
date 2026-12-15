@@ -333,7 +333,10 @@ pub fn plan_install(options: &InstallPlanOptions) -> InstallPlanReport {
 
     if let Some(manifest_path) = &options.manifest {
         match load_manifest(manifest_path, &target_triple, &mut findings) {
-            Ok(manifest) => {
+            Ok(InstallManifest {
+                manifest,
+                minisign_sidecar,
+            }) => {
                 manifest_status = "loaded".to_owned();
                 // A request constrains selection. It cannot relabel an older archive
                 // or change the version used for rollback and idempotency checks.
@@ -357,6 +360,12 @@ pub fn plan_install(options: &InstallPlanOptions) -> InstallPlanReport {
                 }
                 let verification = manifest.verify(options.artifact_root.as_deref());
                 for finding in &verification.findings {
+                    if minisign_sidecar.is_some()
+                        && finding.code == ReleaseVerificationCode::SignatureMissing
+                    {
+                        // The packaging verifier only understands Sigstore sidecars.
+                        continue;
+                    }
                     findings.push(map_release_finding(finding));
                 }
 
@@ -405,7 +414,16 @@ pub fn plan_install(options: &InstallPlanOptions) -> InstallPlanReport {
                         ));
                         "planned".to_owned()
                     };
-                    signature_status = if selected.signature.is_some() {
+                    signature_status = if let Some(sidecar) = minisign_sidecar {
+                        // Only Ready and Idempotent can be applied. Keep this plan
+                        // degraded even if the archive matches the declared hash.
+                        findings.push(InstallFinding::warning(
+                            InstallFindingCode::UpdateApplyUnsupported,
+                            format!("The release declares '{sidecar}'. This plan cannot authenticate the manifest or archive."),
+                            "Use the reviewed release installer to verify the epoch2 signatures before installation.",
+                        ));
+                        "unverified".to_owned()
+                    } else if selected.signature.is_some() {
                         "present".to_owned()
                     } else {
                         "missing".to_owned()
@@ -1104,11 +1122,16 @@ fn parse_ee_version_line(line: &str) -> Option<String> {
     }
 }
 
+struct InstallManifest {
+    manifest: ReleaseManifest,
+    minisign_sidecar: Option<String>,
+}
+
 fn load_manifest(
     path: &Path,
     target_triple: &str,
     findings: &mut Vec<InstallFinding>,
-) -> Result<ReleaseManifest, InstallFinding> {
+) -> Result<InstallManifest, InstallFinding> {
     match install_path_has_symlink_component(path) {
         Ok(Some(component)) => {
             return Err(InstallFinding::error(
@@ -1231,33 +1254,188 @@ fn load_manifest(
             "Regenerate the release manifest as a UTF-8 JSON file.",
         )
     })?;
-    collect_manifest_shape_findings(&raw, target_triple, findings);
-    serde_json::from_str(&raw).map_err(|error| {
+    let is_published = collect_manifest_shape_findings(&raw, target_triple, findings);
+    let invalid = |error: serde_json::Error| {
         InstallFinding::error(
             InstallFindingCode::ManifestInvalid,
             format!(
-                "release manifest '{}' is invalid JSON: {error}",
+                "release manifest '{}' could not be decoded: {error}",
                 path.display()
             ),
             "Regenerate the release manifest or pass a valid ee.release_manifest.v1 file.",
         )
+    };
+    if is_published {
+        let published: PublishedManifest = serde_json::from_str(&raw).map_err(invalid)?;
+        return published.for_target(target_triple);
+    }
+    Ok(InstallManifest {
+        manifest: serde_json::from_str(&raw).map_err(invalid)?,
+        minisign_sidecar: None,
     })
+}
+
+// DSR and the local packaging model share a schema id. DSR ships flat
+// entries and detached signatures. Never retry a malformed published
+// manifest as a local manifest with different verification semantics.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PublishedManifest {
+    schema: String,
+    repository: String,
+    release_version: String,
+    release_tag: String,
+    source: PublishedSource,
+    signing: PublishedSigning,
+    artifacts: Vec<PublishedArchive>,
+    #[serde(rename = "generatedAt")]
+    _generated_at: String,
+    #[serde(rename = "installers")]
+    _installers: Vec<serde::de::IgnoredAny>,
+    #[serde(rename = "toolchain")]
+    _toolchain: serde::de::IgnoredAny,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishedSource {
+    git_commit: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublishedSigning {
+    mechanism: String,
+    epoch: String,
+    public_key: String,
+    key_id: String,
+    trusted_comment_template: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PublishedArchive {
+    target: String,
+    filename: String,
+    bytes: u64,
+    sha256: String,
+    blake3: String,
+    signature_filename: String,
+    provenance_filename: String,
+    provenance_sha256: String,
+    provenance_signature_filename: String,
+    #[serde(rename = "glibcBaseline")]
+    _glibc_baseline: Option<String>,
+}
+
+impl PublishedManifest {
+    fn for_target(self, target: &str) -> Result<InstallManifest, InstallFinding> {
+        use crate::models::{
+            RELEASE_ARTIFACT_SCHEMA_V1, ReleaseArchiveFormat, ReleaseArtifact, ReleaseChecksum,
+            ReleaseChecksumAlgorithm, ReleaseInstallLayout, release_artifact_file_name,
+            release_artifact_id,
+        };
+
+        let invalid = |message| {
+            InstallFinding::error(
+                InstallFindingCode::ManifestInvalid,
+                message,
+                "Use the original signed DSR manifest for the requested ee release.",
+            )
+        };
+        let lower_hex = |value: &str, len: usize| {
+            value.len() == len
+                && value
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        };
+        // This is an identity check against signing/minisign-epoch2.pub.
+        // Matching the declared key does not verify a signature.
+        if self.schema != RELEASE_MANIFEST_SCHEMA_V1
+            || self.repository != "Dicklesworthstone/eidetic_engine_cli"
+            || self.release_version.trim().is_empty()
+            || self.release_tag != format!("v{}", self.release_version)
+            || !lower_hex(&self.source.git_commit, 40)
+            || self.signing.mechanism != "minisign"
+            || self.signing.epoch != "epoch2"
+            || self.signing.key_id != "1BBD79B28BF718D0"
+            || self.signing.public_key != "RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70"
+            || self.signing.trusted_comment_template
+                != format!("eidetic_engine_cli {} (<filename>)", self.release_tag)
+        {
+            return Err(invalid("unexpected DSR release or signing identity"));
+        }
+        let mut targets = std::collections::HashSet::new();
+        let mut selected = Vec::new();
+        let mut minisign_sidecar = None;
+        for entry in self.artifacts {
+            // DSR ships tar.xz on every platform, including Windows.
+            let format = ReleaseArchiveFormat::TarXz;
+            if !is_supported_release_target(&entry.target)
+                || !targets.insert(entry.target.clone())
+                || entry.filename
+                    != release_artifact_file_name(RELEASE_BINARY_NAME, &entry.target, format)
+                || entry.bytes == 0
+                || !lower_hex(&entry.sha256, 64)
+                || !lower_hex(&entry.blake3, 64)
+                || entry.signature_filename != format!("{}.minisig", entry.filename)
+                || entry.provenance_filename != format!("ee-{}.provenance.json", entry.target)
+                || !lower_hex(&entry.provenance_sha256, 64)
+                || entry.provenance_signature_filename
+                    != format!("{}.minisig", entry.provenance_filename)
+            {
+                return Err(invalid("invalid or duplicate DSR release archive"));
+            }
+            if entry.target != target {
+                continue;
+            }
+            // An offline install only needs the archive for this target.
+            minisign_sidecar = Some(entry.signature_filename);
+            selected.push(ReleaseArtifact {
+                schema: RELEASE_ARTIFACT_SCHEMA_V1.to_owned(),
+                artifact_id: release_artifact_id(
+                    RELEASE_BINARY_NAME,
+                    &self.release_version,
+                    target,
+                ),
+                release_version: self.release_version.clone(),
+                file_name: entry.filename,
+                target_triple: entry.target,
+                archive_format: format,
+                binary_name: RELEASE_BINARY_NAME.to_owned(),
+                checksum: ReleaseChecksum {
+                    algorithm: ReleaseChecksumAlgorithm::Sha256,
+                    value: entry.sha256,
+                },
+                signature: None,
+                provenance: None,
+                install: ReleaseInstallLayout::for_target(RELEASE_BINARY_NAME, target),
+                minimum_os: Vec::new(),
+                compatibility_notes: Vec::new(),
+            });
+        }
+        Ok(InstallManifest {
+            manifest: ReleaseManifest::new(self.release_version, self.source.git_commit, selected),
+            minisign_sidecar,
+        })
+    }
 }
 
 fn collect_manifest_shape_findings(
     raw: &str,
     target_triple: &str,
     findings: &mut Vec<InstallFinding>,
-) {
+) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return;
+        return false;
     };
+    let published = value.get("releaseTag").is_some() || value.get("signing").is_some();
     if value.get("schema").and_then(serde_json::Value::as_str) != Some(RELEASE_MANIFEST_SCHEMA_V1) {
-        return;
+        return published;
     }
 
     let Some(artifacts) = value.get("artifacts").and_then(serde_json::Value::as_array) else {
-        return;
+        return published;
     };
     if artifacts.is_empty() {
         findings.push(InstallFinding::error(
@@ -1265,7 +1443,7 @@ fn collect_manifest_shape_findings(
             "release manifest contains no artifacts",
             "Regenerate the release manifest after packaging at least one supported target.",
         ));
-        return;
+        return published;
     }
 
     let matching_targets = artifacts
@@ -1281,6 +1459,7 @@ fn collect_manifest_shape_findings(
             "Keep one artifact per target triple or split variants behind explicit target names.",
         ));
     }
+    published
 }
 
 fn manifest_artifact_target(artifact: &serde_json::Value) -> Option<&str> {
@@ -2908,6 +3087,146 @@ version = "9.8.7"
                     && finding.message.contains("symbolic link")
             }),
             "symlinked manifest parent should be reported as invalid",
+        )
+    }
+
+    fn published_manifest(bytes: &[u8]) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "ee.release_manifest.v1",
+            "repository": "Dicklesworthstone/eidetic_engine_cli",
+            "releaseVersion": "9.9.9",
+            "releaseTag": "v9.9.9",
+            "generatedAt": "2026-12-14T22:33:11Z",
+            "source": {"gitCommit": "a".repeat(40)},
+            "toolchain": {},
+            "installers": [],
+            "signing": {
+                "mechanism": "minisign",
+                "epoch": "epoch2",
+                "publicKey": "RWTQGPeLsnm9G7VFdFWkkcRi3wJK/PqsYxWC+oLNN74W9IjBxRU1Xu70",
+                "keyId": "1BBD79B28BF718D0",
+                "trustedCommentTemplate": "eidetic_engine_cli v9.9.9 (<filename>)"
+            },
+            "artifacts": [{
+                "target": "aarch64-apple-darwin",
+                "filename": "ee-aarch64-apple-darwin.tar.xz",
+                "bytes": bytes.len(),
+                "sha256": crate::models::sha256_hex(bytes),
+                "blake3": blake3::hash(bytes).to_hex().to_string(),
+                "glibcBaseline": null,
+                "signatureFilename": "ee-aarch64-apple-darwin.tar.xz.minisig",
+                "provenanceFilename": "ee-aarch64-apple-darwin.provenance.json",
+                "provenanceSha256": "b".repeat(64),
+                "provenanceSignatureFilename": "ee-aarch64-apple-darwin.provenance.json.minisig"
+            }]
+        })
+    }
+
+    #[test]
+    fn install_plan_reads_published_archive_without_granting_apply() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let dir = root
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let bytes = b"release archive";
+        let manifest = dir.join("ee-v9.9.9-manifest.json");
+        fs::write(&manifest, published_manifest(bytes).to_string())
+            .map_err(|error| error.to_string())?;
+        let mut options = InstallPlanOptions {
+            operation: InstallOperation::Update,
+            manifest: Some(manifest),
+            install_dir: Some(dir.join("bin")),
+            target_triple: Some("aarch64-apple-darwin".to_owned()),
+            offline: true,
+            ..InstallPlanOptions::default()
+        };
+        let plan = plan_install(&options);
+        ensure_equal(
+            plan.verification.checksum_status.as_str(),
+            "planned",
+            "offline",
+        )?;
+        let archive = "ee-aarch64-apple-darwin.tar.xz";
+        fs::write(dir.join(archive), bytes).map_err(|error| error.to_string())?;
+        options.artifact_root = Some(dir.clone());
+        let plan = plan_install(&options);
+        ensure_equal(plan.status, InstallPlanStatus::Degraded, "unsigned plan")?;
+        let artifact = plan.artifact.as_ref().ok_or("missing selected archive")?;
+        ensure_equal(artifact.file_name.as_str(), archive, "archive")?;
+        ensure_equal(artifact.signature.as_str(), "unverified", "signature")?;
+        ensure_equal(
+            plan.verification.checksum_status.as_str(),
+            "verified",
+            "SHA-256",
+        )?;
+        ensure(
+            !execute_install_plan(&plan, &dir).success,
+            "unverified apply",
+        )?;
+        ensure(
+            !dir.join("bin").exists(),
+            "dry run created install directory",
+        )?;
+
+        options.target_triple = Some("x86_64-apple-darwin".to_owned());
+        let absent = plan_install(&options);
+        ensure_equal(absent.status, InstallPlanStatus::Blocked, "wrong target")?;
+        ensure(absent.artifact.is_none(), "unrelated archive selected")?;
+        options.target_triple = Some("aarch64-apple-darwin".to_owned());
+        let other = dir.join("other");
+        fs::create_dir(&other).map_err(|error| error.to_string())?;
+        fs::write(other.join(archive), b"altered archive").map_err(|error| error.to_string())?;
+        options.artifact_root = Some(other);
+        let altered = plan_install(&options);
+        ensure_equal(
+            altered.status,
+            InstallPlanStatus::Blocked,
+            "altered archive",
+        )?;
+        ensure_equal(
+            altered.verification.checksum_status.as_str(),
+            "failed",
+            "digest",
+        )
+    }
+
+    #[test]
+    fn install_plan_refuses_mixed_or_inconsistent_published_metadata() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let dir = root
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        for (index, (pointer, replacement)) in [
+            ("/releaseTag", "v9.9.8"),
+            ("/signing/publicKey", "different-key"),
+            ("/signing/trustedCommentTemplate", "unbound"),
+            ("/artifacts/0/sha256", "bad"),
+            ("/artifacts/0/filename", "../archive.tar.xz"),
+            ("/artifacts/0/signatureFilename", "other.minisig"),
+            ("/artifacts/0/provenanceFilename", "../other.json"),
+            ("/source/gitCommit", "a"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut value = published_manifest(b"bytes");
+            *value.pointer_mut(pointer).ok_or("missing test field")? = replacement.into();
+            let file = dir.join(format!("invalid-{index}.json"));
+            fs::write(&file, value.to_string()).map_err(|error| error.to_string())?;
+            ensure(
+                load_manifest(&file, "aarch64-apple-darwin", &mut Vec::new()).is_err(),
+                pointer,
+            )?;
+        }
+        let mut mixed = published_manifest(b"bytes");
+        mixed["artifactCount"] = 1.into();
+        let file = dir.join("mixed.json");
+        fs::write(&file, mixed.to_string()).map_err(|error| error.to_string())?;
+        ensure(
+            load_manifest(&file, "aarch64-apple-darwin", &mut Vec::new()).is_err(),
+            "mixed manifest",
         )
     }
 
