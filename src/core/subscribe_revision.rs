@@ -222,6 +222,7 @@ pub(super) fn retirement_notices(
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+    use super::super::hydration_tests::{hide_tags, restore_tags};
     use super::*;
     use crate::core::memory::{ReviseMemoryOptions, ReviseReason, revise_memory};
     use crate::core::subscribe::{
@@ -515,8 +516,7 @@ mod tests {
         let f = Fixture::new();
         let from = f.seed(1);
         f.transition(&from, 2, "semantic");
-        f.db.execute_raw("ALTER TABLE memory_tags RENAME TO temporarily_hidden_tags")
-            .unwrap();
+        hide_tags(&f.db);
         let report = f
             .poll(
                 0,
@@ -534,8 +534,7 @@ mod tests {
             assert!(report.deltas.is_empty());
             assert!(report.invalidations.is_empty());
         }
-        f.db.execute_raw("ALTER TABLE temporarily_hidden_tags RENAME TO memory_tags")
-            .unwrap();
+        restore_tags(&f.path);
         let reader = DbConnection::open(DatabaseConfig::read_only_file(f.path.clone())).unwrap();
         let snapshot = super::super::SubscriptionSnapshot::begin(&reader).unwrap();
         let page = snapshot
@@ -576,12 +575,10 @@ mod tests {
         let f = Fixture::new();
         let from = f.seed(1);
         let (to, cursor) = f.transition(&from, 2, "procedural");
-        f.db.execute_raw("ALTER TABLE memory_tags RENAME TO temporarily_hidden_tags")
-            .unwrap();
+        hide_tags(&f.db);
         let error = f.poll(0, 10, None).unwrap_err();
         assert!(error.to_string().contains("no cursor was acknowledged"));
-        f.db.execute_raw("ALTER TABLE temporarily_hidden_tags RENAME TO memory_tags")
-            .unwrap();
+        restore_tags(&f.path);
         let report = f.poll(0, 10, None).unwrap();
         assert_eq!(report.deltas[0].memory_id, to);
         assert_eq!(report.invalidations[0].memory_id, from);

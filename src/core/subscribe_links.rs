@@ -516,13 +516,15 @@ mod tests {
 
     #[test]
     fn cancellation_between_edge_and_endpoint_reads_never_returns_a_pair() {
+        // Schema migration and fixture writes are not part of the request.
+        // Charging them to its timeout can cancel before the first edge read.
+        let f = Fixture::new();
+        let first = f.memory(1, false);
+        let second = f.memory(2, false);
+        let pending = vec![pending_edge(&f, &first, &second, 1)];
+        f.db.begin_read_snapshot().unwrap();
         let (f, pending) =
             crate::core::run_cli_with_cx(std::time::Duration::from_secs(30), |cx| async move {
-                let f = Fixture::new();
-                let first = f.memory(1, false);
-                let second = f.memory(2, false);
-                let pending = vec![pending_edge(&f, &first, &second, 1)];
-                f.db.begin_read_snapshot().unwrap();
                 let mut reads = 0;
                 let result = endpoints_observed(&f.db, &f.own, &pending, |table| {
                     assert_eq!(table, "memory_links");

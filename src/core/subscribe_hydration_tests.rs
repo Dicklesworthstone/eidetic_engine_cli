@@ -167,16 +167,27 @@ fn hydration_crosses_the_bulk_parameter_batch_boundary_without_losing_a_memory()
 
 // A real schema fault makes an unintended tag lookup observable without
 // mocking the database or counting calls to a fake bulk-read implementation.
-fn hide_tags(f: &Fixture) {
-    f.writer
-        .execute_raw("ALTER TABLE memory_tags RENAME TO subscription_hidden_tags")
-        .expect("temporarily hide the tag table");
+pub(super) fn hide_tags(db: &DbConnection) {
+    crate::core::search::simulate_ddl(
+        db,
+        "ALTER TABLE memory_tags RENAME TO subscription_hidden_tags",
+        "hide subscription tags",
+    )
+    .expect("temporarily hide the tag table");
 }
 
-fn restore_tags(f: &Fixture) {
-    f.writer
-        .execute_raw("ALTER TABLE subscription_hidden_tags RENAME TO memory_tags")
-        .expect("restore the tag table");
+pub(super) fn restore_tags(path: &std::path::Path) {
+    // Repair with a fresh writer after the poll releases its read snapshot.
+    // Only the single fixture rename can retry a snapshot conflict. A failed
+    // poll must still return its original error without consuming a cursor.
+    let repair = DbConnection::open_file(path).expect("open tag repair writer");
+    crate::core::search::simulate_ddl(
+        &repair,
+        "ALTER TABLE subscription_hidden_tags RENAME TO memory_tags",
+        "restore subscription tags",
+    )
+    .expect("restore the tag table");
+    repair.close().expect("close tag repair writer");
 }
 
 #[test]
@@ -189,7 +200,7 @@ fn metadata_excluded_pages_do_not_query_tags_and_still_acknowledge_scanned_rows(
         Some("memory"),
         audit_actions::MEMORY_CREATE,
     );
-    hide_tags(&f);
+    hide_tags(&f.writer);
     let report = poll_memory_deltas(&f.options(0, 100, Some("LEVEL=episodic")))
         .expect("excluded metadata never requires tag storage");
     assert!(report.deltas.is_empty());
@@ -207,12 +218,12 @@ fn a_failed_bulk_read_withholds_the_page_and_allows_retry_from_the_previous_curs
         Some("memory"),
         audit_actions::MEMORY_CREATE,
     );
-    hide_tags(&f);
+    hide_tags(&f.writer);
     let options = f.options(0, 100, Some("TAG=release"));
     let error = poll_memory_deltas(&options).expect_err("tag lookup must fail closed");
     assert!(!format!("{error:?}").contains("subscription_hidden_tags"));
     assert!(!format!("{error:?}").contains(FIRST));
-    restore_tags(&f);
+    restore_tags(&f.database);
     let report = poll_memory_deltas(&options).expect("the failed poll did not consume the cursor");
     assert_eq!(report.delta_count, 1);
     assert_eq!(report.next_cursor, cursor);
@@ -308,13 +319,13 @@ fn invalid_memory_id_and_lookahead_are_never_hydrated_or_acknowledged_as_a_match
         Some("memory"),
         audit_actions::MEMORY_CREATE,
     );
-    hide_tags(&f);
+    hide_tags(&f.writer);
     let page = poll_memory_deltas(&f.options(0, 1, None))
         .expect("invalid identity and lookahead must not trigger a tag read");
     assert!(page.deltas.is_empty());
     assert!(page.has_more);
     assert_eq!(page.next_cursor, invalid);
-    restore_tags(&f);
+    restore_tags(&f.database);
     let next = poll_memory_deltas(&f.options(page.next_cursor, 1, Some("TAG=release"))).unwrap();
     assert_eq!(next.delta_count, 1);
     assert_eq!(next.deltas[0].memory_id, FIRST);
@@ -331,7 +342,7 @@ fn metadata_exits_emit_identity_only_invalidations_without_tag_storage() {
         Some("memory"),
         audit_actions::MEMORY_UPDATE,
     );
-    hide_tags(&f);
+    hide_tags(&f.writer);
     let page = poll_memory_deltas(&f.options(0, 100, Some("LEVEL=episodic,TAG=release")))
         .expect("metadata exit needs no tags");
     assert!(page.deltas.is_empty());
@@ -425,13 +436,13 @@ fn metadata_invalidation_is_not_acknowledged_when_a_later_tag_batch_fails() {
         Some("memory"),
         audit_actions::MEMORY_UPDATE,
     );
-    hide_tags(&f);
+    hide_tags(&f.writer);
     let options = f.options(0, 100, Some("LEVEL=procedural,TAG=release"));
     assert!(
         poll_memory_deltas(&options).is_err(),
         "no partial page acknowledgement"
     );
-    restore_tags(&f);
+    restore_tags(&f.database);
     let page = poll_memory_deltas(&options).expect("retry includes both events");
     assert_eq!(page.invalidations.len(), 1);
     assert_eq!(page.invalidations[0].cursor, exit);
