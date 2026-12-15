@@ -6693,15 +6693,17 @@ impl ManualRunner {
         };
         let limit = match self.options.item_limit {
             Some(limit) => match u32::try_from(limit) {
-                Ok(limit) => limit,
-                Err(_) => {
+                Ok(limit) if limit <= GRAPH_SNAPSHOT_PRUNE_DEFAULT_LIMIT => limit,
+                _ => {
                     return steward_job_failure(
                         GRAPH_SNAPSHOT_PRUNE_JOB_SCHEMA_V1,
                         "graph_snapshot_prune_limit_too_large",
-                        "Graph snapshot prune item limit exceeds u32".to_owned(),
+                        format!(
+                            "Graph snapshot prune item limit exceeds {GRAPH_SNAPSHOT_PRUNE_DEFAULT_LIMIT}"
+                        ),
                         self.options.dry_run,
                         Some(&opened.database_path),
-                        "Use --item-limit with a value at or below 4294967295.",
+                        "Use the default batch size or a smaller --item-limit.",
                     );
                 }
             },
@@ -6767,41 +6769,38 @@ impl ManualRunner {
                 Some(details(0, 0)),
             ))
         };
-        let mut cache_result_counts_by_candidate = Vec::new();
-        if !self.options.dry_run {
-            for candidate in &candidates {
-                if let Some(stop) = checkpoint() {
-                    return stop;
-                }
-                let count = opened
-                    .connection
-                    .count_graph_algorithm_results(&opened.workspace_id, &candidate.id)
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(
-                            target: "ee::steward",
-                            workspace_id = opened.workspace_id.as_str(),
-                            snapshot_id = candidate.id.as_str(),
-                            error = %error,
-                            "graph snapshot prune could not count graph algorithm result cache rows before deletion"
-                        );
-                        0
-                    });
-                cache_result_counts_by_candidate.push(count);
-            }
-        }
         if let Some(stop) = checkpoint() {
             return stop;
         }
-        let pruned_count = if self.options.dry_run || candidates.is_empty() {
-            0
+        let (pruned_count, evicted) = if self.options.dry_run || candidates.is_empty() {
+            (0, 0)
         } else {
+            let mut stopped = None;
             match opened.connection.prune_archived_graph_snapshots(
                 &opened.workspace_id,
                 graph_type,
                 &cutoff_timestamp,
-                limit,
+                &candidates,
+                || {
+                    stopped = checkpoint();
+                    stopped.is_none()
+                },
             ) {
-                Ok(count) => count,
+                Ok(Some(counts)) => counts,
+                Ok(None) => {
+                    if let Some(stop) = stopped {
+                        return stop;
+                    }
+                    return steward_job_failure(
+                        GRAPH_SNAPSHOT_PRUNE_JOB_SCHEMA_V1,
+                        "graph_snapshot_prune_batch_changed",
+                        "The archived snapshots changed after selection. No snapshots were pruned."
+                            .to_owned(),
+                        false,
+                        Some(&opened.database_path),
+                        "Rerun the dry run to inspect the current batch.",
+                    );
+                }
                 Err(error) => {
                     let message = format!("Failed to prune archived graph snapshots: {error}");
                     return steward_job_failure(
@@ -6815,14 +6814,10 @@ impl ManualRunner {
                 }
             }
         };
-        let evicted_cache_result_count = cache_result_counts_by_candidate
-            .iter()
-            .take(usize::try_from(pruned_count).unwrap_or(usize::MAX))
-            .fold(0_u64, |total, count| total.saturating_add(*count));
-        if evicted_cache_result_count > 0 {
+        if evicted > 0 {
             emit_cache_evict(CacheEvictEvent {
                 reason: CacheEvictReason::OperatorRequest,
-                count: u32::try_from(evicted_cache_result_count).unwrap_or(u32::MAX),
+                count: u32::try_from(evicted).unwrap_or(u32::MAX),
             });
         }
         let pruned_bytes = candidates

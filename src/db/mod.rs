@@ -45087,16 +45087,15 @@ pub struct GraphSnapshotPruneCandidate {
     pub metrics_bytes: u64,
 }
 
-// The steward emits whole-second Z cutoffs. Stored UTC timestamps can
-// have fractions and numeric offsets, so text order can expire a newer
-// snapshot. Keep the preview and deletion on the same chronological window.
-// Reject bare numbers (also valid Julian days) and leave parse failures alone.
+// Julian dates give a coarse ordering. SQLite can normalize impossible
+// calendar dates and round fractional seconds, so only the RFC 3339
+// comparison below can authorize deletion.
 const GRAPH_SNAPSHOT_PRUNE_WINDOW: &str = "
     FROM graph_snapshots
     WHERE workspace_id = ?1 AND graph_type = ?2 AND status = 'archived'
       AND created_at LIKE '____-__-__T__:__:__%'
-      AND julianday(created_at) < julianday(?3)
-    ORDER BY julianday(created_at) ASC, snapshot_version ASC, id ASC LIMIT ?4";
+      AND julianday(created_at) <= julianday(?3)
+    ORDER BY julianday(created_at) ASC, snapshot_version ASC, id ASC LIMIT ?4 OFFSET ?5";
 
 /// Input for creating a new graph snapshot.
 #[derive(Debug, Clone)]
@@ -45438,65 +45437,115 @@ impl DbConnection {
         older_than: &str,
         limit: u32,
     ) -> Result<Vec<GraphSnapshotPruneCandidate>> {
-        let rows = self.query_for(
-            DbOperation::Query,
-            &format!(
-                "SELECT id, snapshot_version, created_at, content_hash, length(CAST(metrics_json AS BLOB)) {GRAPH_SNAPSHOT_PRUNE_WINDOW}"
-            ),
-            &[
-                Value::Text(workspace_id.to_string()),
-                Value::Text(graph_type.as_str().to_string()),
-                Value::Text(older_than.to_string()),
-                Value::from_u64_clamped(u64::from(limit)),
-            ],
-        )?;
-
-        rows.iter()
-            .map(stored_graph_snapshot_prune_candidate_from_row)
-            .collect()
+        let cutoff =
+            DateTime::parse_from_rfc3339(older_than).map_err(|error| DbError::MalformedRow {
+                operation: DbOperation::Query,
+                message: format!("invalid graph retention cutoff: {error}"),
+            })?;
+        let mut candidates = Vec::new();
+        let mut offset = 0_u64;
+        let page_size = limit.clamp(64, 10_000);
+        let sql = format!(
+            "SELECT id, snapshot_version, created_at, content_hash, length(CAST(metrics_json AS BLOB)) {GRAPH_SNAPSHOT_PRUNE_WINDOW}"
+        );
+        while candidates.len() < limit as usize {
+            let rows = self.query_for(
+                DbOperation::Query,
+                &sql,
+                &[
+                    Value::Text(workspace_id.to_owned()),
+                    Value::Text(graph_type.as_str().to_owned()),
+                    Value::Text(older_than.to_owned()),
+                    Value::from_u64_clamped(u64::from(page_size)),
+                    Value::from_u64_clamped(offset),
+                ],
+            )?;
+            for row in &rows {
+                let candidate = stored_graph_snapshot_prune_candidate_from_row(row)?;
+                if DateTime::parse_from_rfc3339(&candidate.created_at)
+                    .is_ok_and(|instant| instant < cutoff)
+                {
+                    candidates.push(candidate);
+                    if candidates.len() == limit as usize {
+                        break;
+                    }
+                }
+            }
+            if rows.len() < page_size as usize {
+                break;
+            }
+            offset = offset.saturating_add(u64::from(page_size));
+        }
+        Ok(candidates)
     }
 
-    /// Count cache rows subject to cascade without loading algorithm output.
-    pub(crate) fn count_graph_algorithm_results(
-        &self,
-        workspace_id: &str,
-        snapshot_id: &str,
-    ) -> Result<u64> {
-        let rows = self.query_for(
-            DbOperation::Query,
-            "SELECT COUNT(*) FROM graph_algorithm_results WHERE workspace_id = ?1 AND snapshot_id = ?2",
-            &[
-                Value::Text(workspace_id.to_owned()),
-                Value::Text(snapshot_id.to_owned()),
-            ],
-        )?;
-        let row = rows.first().ok_or_else(|| DbError::MalformedRow {
-            operation: DbOperation::Query,
-            message: "graph algorithm result count returned no row".to_owned(),
-        })?;
-        required_u64(row, 0, DbOperation::Query, "graph_algorithm_result_count")
-    }
-
-    /// Delete archived graph snapshots that are older than the retention cutoff.
+    /// Revalidate a preview under the write owner and delete exactly those IDs.
+    /// A changed window or a revoked budget leaves the batch untouched.
     pub fn prune_archived_graph_snapshots(
         &self,
         workspace_id: &str,
         graph_type: GraphSnapshotType,
         older_than: &str,
-        limit: u32,
-    ) -> Result<u64> {
-        self.execute_for(
-            DbOperation::Execute,
-            &format!(
-                "DELETE FROM graph_snapshots WHERE id IN (SELECT id {GRAPH_SNAPSHOT_PRUNE_WINDOW})"
-            ),
-            &[
-                Value::Text(workspace_id.to_string()),
-                Value::Text(graph_type.as_str().to_string()),
-                Value::Text(older_than.to_string()),
-                Value::from_u64_clamped(u64::from(limit)),
-            ],
-        )
+        candidates: &[GraphSnapshotPruneCandidate],
+        mut permit: impl FnMut() -> bool,
+    ) -> Result<Option<(u64, u64)>> {
+        if candidates.is_empty() {
+            return Ok(Some((0, 0)));
+        }
+        let limit = u32::try_from(candidates.len()).map_err(|_| DbError::MalformedRow {
+            operation: DbOperation::Execute,
+            message: "graph snapshot prune batch exceeds u32".to_owned(),
+        })?;
+        self.with_transaction(|| {
+            let current = self.list_archived_graph_snapshot_prune_candidates(
+                workspace_id, graph_type, older_than, limit,
+            )?;
+            if current != candidates {
+                return Ok(None);
+            }
+            let mut evicted = 0_u64;
+            let mut batches = Vec::new();
+            for batch in candidates.chunks(256) {
+                if !permit() {
+                    return Ok(None);
+                }
+                let ids = (2..=batch.len() + 1)
+                    .map(|i| format!("?{i}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut params = vec![Value::Text(workspace_id.to_owned())];
+                params.extend(batch.iter().map(|row| Value::Text(row.id.clone())));
+                let rows = self.query_for(
+                    DbOperation::Query,
+                    &format!("SELECT COUNT(*) FROM graph_algorithm_results WHERE workspace_id = ?1 AND snapshot_id IN ({ids})"),
+                    &params,
+                )?;
+                let row = rows.first().ok_or_else(|| DbError::MalformedRow {
+                    operation: DbOperation::Query,
+                    message: "graph algorithm result count returned no row".to_owned(),
+                })?;
+                evicted = evicted.saturating_add(required_u64(row, 0, DbOperation::Query, "count")?);
+                batches.push((ids, params));
+            }
+            if !permit() {
+                return Ok(None);
+            }
+            let mut deleted = 0_u64;
+            for (ids, params) in batches {
+                deleted += self.execute_for(
+                    DbOperation::Execute,
+                    &format!("DELETE FROM graph_snapshots WHERE workspace_id = ?1 AND status = 'archived' AND id IN ({ids})"),
+                    &params,
+                )?;
+            }
+            if deleted != u64::from(limit) {
+                return Err(DbError::MalformedRow {
+                    operation: DbOperation::Execute,
+                    message: "graph snapshot prune affected a different batch".to_owned(),
+                });
+            }
+            Ok(Some((deleted, evicted)))
+        })
     }
 
     /// Insert a graph algorithm witness row.
@@ -56504,6 +56553,8 @@ mod tests {
             (9, "2026-05-07T23:45:00-01:00"),
             (10, "0"),
             (11, "0000-xx-xxT00:00:00Z"),
+            (12, "2026-02-30T00:00:00Z"),
+            (13, "2026-04-20T00:00:00"),
         ];
         for (version, timestamp) in protected {
             let id = graph_snapshot_fixture_id(&format!("retain_{version}"));
@@ -56552,13 +56603,50 @@ mod tests {
             "candidate metrics byte count",
         )?;
 
+        let mut permits = 0;
+        let stopped = connection.prune_archived_graph_snapshots(
+            workspace_id,
+            GraphSnapshotType::MemoryLinks,
+            cutoff,
+            &candidates,
+            || {
+                permits += 1;
+                permits < 2
+            },
+        )?;
+        ensure_equal(&stopped, &None, "cancellation after cache count")?;
+        set_status_and_created_at(
+            &fresh_archived_id,
+            GraphSnapshotStatus::Archived,
+            "2026-04-29T00:00:00Z",
+        )?;
+        let changed = connection.prune_archived_graph_snapshots(
+            workspace_id,
+            GraphSnapshotType::MemoryLinks,
+            cutoff,
+            &candidates,
+            || true,
+        )?;
+        ensure_equal(&changed, &None, "must not substitute a newly eligible ID")?;
+        for id in [&old_archived_id, &fresh_archived_id] {
+            ensure(
+                connection.get_graph_snapshot(id)?.is_some(),
+                "changed batch must retain both snapshots",
+            )?;
+        }
+        set_status_and_created_at(
+            &fresh_archived_id,
+            GraphSnapshotStatus::Archived,
+            fresh_created_at,
+        )?;
         let pruned = connection.prune_archived_graph_snapshots(
             workspace_id,
             GraphSnapshotType::MemoryLinks,
             cutoff,
-            10,
+            &candidates,
+            || true,
         )?;
-        ensure_equal(&pruned, &1, "pruned row count")?;
+        ensure_equal(&pruned, &Some((1, 0)), "pruned row and cache counts")?;
         ensure(
             connection.get_graph_snapshot(&old_archived_id)?.is_none(),
             "old archived same-type snapshot must be pruned",
@@ -56577,13 +56665,20 @@ mod tests {
             )?;
         }
 
-        let second_prune = connection.prune_archived_graph_snapshots(
+        let remaining = connection.list_archived_graph_snapshot_prune_candidates(
             workspace_id,
             GraphSnapshotType::MemoryLinks,
             cutoff,
             10,
         )?;
-        ensure_equal(&second_prune, &0, "second prune is idempotent")?;
+        let second_prune = connection.prune_archived_graph_snapshots(
+            workspace_id,
+            GraphSnapshotType::MemoryLinks,
+            cutoff,
+            &remaining,
+            || true,
+        )?;
+        ensure_equal(&second_prune, &Some((0, 0)), "second prune is idempotent")?;
 
         for (version, timestamp) in protected {
             let id = graph_snapshot_fixture_id(&format!("retain_{version}"));
