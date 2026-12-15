@@ -3315,7 +3315,7 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
     // would read as pending migrations, but it is a store whose data is gone; a
     // truncated file fails the open below only after touching its sidecars.
     // Judge both from the header, before any open, so this never writes to them.
-    if let Some((code, reason)) = database_unreadable(workspace_path) {
+    if let Some((code, reason)) = unreadable_database_file(&database_path) {
         let message = if code.id == error_codes::DATABASE_EMPTY.id {
             empty_database_message(workspace_path, &database_path)
         } else {
@@ -3618,15 +3618,24 @@ fn empty_database_message(workspace_path: &Path, database_path: &Path) -> String
     )
 }
 
-/// Whether the workspace database is empty or visibly damaged, judged from its
-/// length and 100-byte SQLite header with plain reads (bd-xa6ud, bd-wswg0).
+/// Block dependent probes on an empty, visibly damaged or lost store.
+/// Judge damage from the length and 100-byte SQLite header (bd-xa6ud, bd-wswg0).
 /// Opening it, even read-only, writes its sidecars (`-wal`, `-shm`,
 /// `-fsqlite-ns-use`) and can initialise a 0-byte file, so every check that
 /// would open the store must consult this first and stay away when it answers.
-/// A missing database is not reported here; its own checks handle it. Damage
-/// the header cannot show is left to the normal open path.
+/// A fresh workspace retains its ordinary setup checks. If there are signs
+/// of a prior store, do not report a missing index or zero WAL bytes just
+/// because the engine cannot inspect them without the main database.
 pub(crate) fn database_unreadable(workspace_path: &Path) -> Option<(ErrorCode, String)> {
-    unreadable_database_file(&doctor_database_path(workspace_path))
+    let database_path = doctor_database_path(workspace_path);
+    if !database_path.exists() {
+        let reason = missing_store_recovery_reason(workspace_path, &database_path)?;
+        return Some((
+            error_codes::DATABASE_NOT_FOUND,
+            format!("the database is unavailable and {reason}"),
+        ));
+    }
+    unreadable_database_file(&database_path)
 }
 
 fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)> {
@@ -3682,11 +3691,17 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
 /// Report the database as the blocker instead of a missing index.
 fn search_index_blocked_by_database(workspace_path: &Path) -> Option<CheckResult> {
     let (code, reason) = database_unreadable(workspace_path)?;
-    Some(CheckResult::warning(
+    let mut check = CheckResult::warning(
         "search_index",
         format!("Search index not inspected: {reason}; see the database check."),
         code,
-    ))
+    );
+    if code == error_codes::DATABASE_NOT_FOUND {
+        // EE-E200 normally suggests init. Only the database check can
+        // recommend the next step when prior store evidence survives.
+        check.repair = None;
+    }
+    Some(check)
 }
 
 /// Presence-only scan of the foreign embedding-config env vars (never reads a
@@ -7250,6 +7265,37 @@ mod tests {
         assert!(!workspace.join("selected.db-shm").exists());
         assert_eq!(
             std::fs::read(sidecar).map_err(|error| error.to_string())?,
+            wal
+        );
+
+        let store = workspace.join(".ee");
+        std::fs::create_dir(&store).map_err(|error| error.to_string())?;
+        let orphan = store.join("ee.db-wal");
+        std::fs::write(&orphan, &wal).map_err(|error| error.to_string())?;
+        let doctor = DoctorReport::gather_for_workspace(workspace);
+        assert!(doctor.checks.iter().any(|check| {
+            check.name == "wal_pressure"
+                && check.message.contains("not inspected")
+                && check.repair.is_none()
+        }));
+        assert!(doctor.checks.iter().any(|check| {
+            check.name == "search_index"
+                && check.error_code == Some(error_codes::DATABASE_NOT_FOUND)
+                && check.repair.is_none()
+        }));
+        let plan = doctor.to_fix_plan();
+        assert!(plan.steps.iter().any(|step| {
+            step.subsystem == "database"
+                && step.command == "ee backup list --workspace ."
+                && step.fix_finding == Some("database_missing")
+        }));
+        assert!(!plan.steps.iter().any(|step| {
+            step.command.contains("ee init") || step.command.contains("ee index rebuild")
+        }));
+        assert!(!store.join("ee.db").exists());
+        assert!(!store.join("ee.db-shm").exists());
+        assert_eq!(
+            std::fs::read(orphan).map_err(|error| error.to_string())?,
             wal
         );
         Ok(())
