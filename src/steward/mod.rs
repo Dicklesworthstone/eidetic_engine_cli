@@ -6640,6 +6640,7 @@ impl ManualRunner {
         &self,
         budget: &mut JobBudgetState,
     ) -> (RunOutcome, Option<u64>, Option<String>, Option<JsonValue>) {
+        let started = Instant::now();
         let graph_type = self
             .options
             .graph_snapshot_prune_type
@@ -6732,36 +6733,65 @@ impl ManualRunner {
         };
         let candidate_count = usize_to_u64(candidates.len());
         budget.record(ResourceType::Items, candidate_count);
-        if budget_cancels_before_mutation(budget) {
-            return (
-                RunOutcome::Cancelled,
-                Some(candidate_count),
-                Some("Budget exceeded before graph snapshot pruning".to_owned()),
-                Some(Self::graph_snapshot_prune_details(
-                    GraphSnapshotPruneDetailsInput {
-                        workspace_id: &opened.workspace_id,
-                        graph_type,
-                        dry_run: self.options.dry_run,
-                        retention_days,
-                        cutoff_timestamp: &cutoff_timestamp,
-                        candidates: &candidates,
-                        pruned_count: 0,
-                        pruned_bytes: 0,
-                        lock_acquired: lock_owner.is_some(),
-                        lock_holder_id: lock_owner.as_ref().map(|owner| owner.holder_id.as_str()),
-                    },
-                )),
-            );
-        }
-        let cache_result_counts_by_candidate = if self.options.dry_run || candidates.is_empty() {
-            Vec::new()
-        } else {
-            graph_algorithm_result_counts_for_prune_candidates(
-                &opened.connection,
-                &opened.workspace_id,
-                &candidates,
-            )
+        let details = |pruned_count, pruned_bytes| {
+            Self::graph_snapshot_prune_details(GraphSnapshotPruneDetailsInput {
+                workspace_id: &opened.workspace_id,
+                graph_type,
+                dry_run: self.options.dry_run,
+                retention_days,
+                cutoff_timestamp: &cutoff_timestamp,
+                candidates: &candidates,
+                pruned_count,
+                pruned_bytes,
+                lock_acquired: lock_owner.is_some(),
+                lock_holder_id: lock_owner.as_ref().map(|owner| owner.holder_id.as_str()),
+            })
         };
+        // Listing snapshots and inspecting their cache entries can consume
+        // the entire budget. Check again after the last read, before DELETE.
+        let mut checkpoint = || {
+            budget.record_elapsed(started.elapsed());
+            let (outcome, message) = if self.cancellation_requested() {
+                (RunOutcome::Cancelled, "Shutdown requested")
+            } else if budget_times_out_before_mutation(budget) {
+                (RunOutcome::TimedOut, "Time budget exhausted")
+            } else if budget_cancels_before_mutation(budget) {
+                (RunOutcome::Cancelled, "Resource budget exhausted")
+            } else {
+                return None;
+            };
+            Some((
+                outcome,
+                Some(candidate_count),
+                Some(format!("{message} before graph snapshot pruning")),
+                Some(details(0, 0)),
+            ))
+        };
+        let mut cache_result_counts_by_candidate = Vec::new();
+        if !self.options.dry_run {
+            for candidate in &candidates {
+                if let Some(stop) = checkpoint() {
+                    return stop;
+                }
+                let count = opened
+                    .connection
+                    .count_graph_algorithm_results(&opened.workspace_id, &candidate.id)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(
+                            target: "ee::steward",
+                            workspace_id = opened.workspace_id.as_str(),
+                            snapshot_id = candidate.id.as_str(),
+                            error = %error,
+                            "graph snapshot prune could not count graph algorithm result cache rows before deletion"
+                        );
+                        0
+                    });
+                cache_result_counts_by_candidate.push(count);
+            }
+        }
+        if let Some(stop) = checkpoint() {
+            return stop;
+        }
         let pruned_count = if self.options.dry_run || candidates.is_empty() {
             0
         } else {
@@ -6806,20 +6836,7 @@ impl ManualRunner {
             RunOutcome::Success,
             Some(candidate_count),
             None,
-            Some(Self::graph_snapshot_prune_details(
-                GraphSnapshotPruneDetailsInput {
-                    workspace_id: &opened.workspace_id,
-                    graph_type,
-                    dry_run: self.options.dry_run,
-                    retention_days,
-                    cutoff_timestamp: &cutoff_timestamp,
-                    candidates: &candidates,
-                    pruned_count,
-                    pruned_bytes,
-                    lock_acquired: lock_owner.is_some(),
-                    lock_holder_id: lock_owner.as_ref().map(|owner| owner.holder_id.as_str()),
-                },
-            )),
+            Some(details(pruned_count, pruned_bytes)),
         )
     }
 
@@ -8770,31 +8787,6 @@ fn acquire_graph_snapshot_prune_lock_owner<'a>(
     }
 
     Ok(owner)
-}
-
-fn graph_algorithm_result_counts_for_prune_candidates(
-    conn: &DbConnection,
-    workspace_id: &str,
-    candidates: &[GraphSnapshotPruneCandidate],
-) -> Vec<u64> {
-    candidates
-        .iter()
-        .map(|candidate| {
-            match conn.count_graph_algorithm_results(workspace_id, &candidate.id) {
-                Ok(count) => count,
-                Err(error) => {
-                    tracing::warn!(
-                        target: "ee::steward",
-                        workspace_id,
-                        snapshot_id = candidate.id.as_str(),
-                        error = %error,
-                        "graph snapshot prune could not count graph algorithm result cache rows before deletion"
-                    );
-                    0
-                }
-            }
-        })
-        .collect()
 }
 
 fn steward_index_cancelled(
@@ -17518,6 +17510,35 @@ mod tests {
         let opts = RunnerOptions::new()
             .with_database_path(database_path.clone())
             .with_workspace_id(SCORE_WORKSPACE_ID);
+        // Exercise the handler after job admission. A later successful run
+        // must still find both the snapshot and its cached algorithm result.
+        for (shutdown, limit, expected) in [
+            (true, 60_000, RunOutcome::Cancelled),
+            (false, 0, RunOutcome::TimedOut),
+        ] {
+            let runner = ManualRunner::new(
+                opts.clone()
+                    .with_cancellation_flag(Arc::new(AtomicBool::new(shutdown))),
+            );
+            let mut budget = JobBudgetState::new("prune", "2026-05-15T00:00:00Z");
+            budget.add_budget(ResourceBudget::time_limit_ms(limit));
+            let ((outcome, count, _, details), events) =
+                capture_events(|| runner.execute_graph_snapshot_prune(&mut budget));
+            ensure(outcome, expected, "interrupted prune outcome")?;
+            ensure(count, Some(1), "snapshot remains eligible")?;
+            ensure(
+                budget.consumption.contains_key(&ResourceType::TimeMs),
+                true,
+                "handler accounts for elapsed time before deletion",
+            )?;
+            let details = details.ok_or_else(|| "missing interrupted prune details".to_owned())?;
+            ensure(details["prunedCount"].as_u64(), Some(0), "no deletion")?;
+            ensure(
+                events.iter().any(|event| event.target == CACHE_EVICT_EVENT),
+                false,
+                "no eviction on interruption",
+            )?;
+        }
         let mut runner = ManualRunner::new(opts);
 
         let (result, events) = capture_events(|| {
