@@ -796,6 +796,15 @@ pub fn preserve_shard_fanout_source_database(
 ) -> Result<ShardFanoutPreservedSourceReport, ShardFanoutPreserveSourceError> {
     let source_path = &plan.source_database_path;
     let preserved_path = &plan.preserved_source_database_path;
+    if source_path == preserved_path
+        || *preserved_path != preserved_legacy_database_path(source_path)
+    {
+        return Err(ShardFanoutPreserveSourceError::PreservedRead {
+            path: preserved_path.clone(),
+            message: "rollback requires an independent image at the planned sibling path"
+                .to_owned(),
+        });
+    }
     let source_metadata = fs::metadata(source_path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => ShardFanoutPreserveSourceError::MissingSource {
             path: source_path.clone(),
@@ -851,6 +860,20 @@ pub fn preserve_shard_fanout_source_database(
                     path: preserved_path.clone(),
                     message: "preserved path is not a regular file".to_owned(),
                 });
+            }
+            // A hard link matches the digest even as the live store changes.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if metadata.nlink() != 1
+                    || (metadata.dev(), metadata.ino())
+                        == (source_metadata.dev(), source_metadata.ino())
+                {
+                    return Err(ShardFanoutPreserveSourceError::PreservedRead {
+                        path: preserved_path.clone(),
+                        message: "rollback requires an independent database file".to_owned(),
+                    });
+                }
             }
             false
         }
@@ -1843,6 +1866,39 @@ mod tests {
         assert!(!second.copied);
         assert_eq!(second.source_hash, first.source_hash);
         assert_eq!(second.preserved_hash, first.preserved_hash);
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_refuses_using_the_rollback_image_as_its_own_source() -> TestResult {
+        let temp = temp_root("ee-shard-rollback-self")?;
+        let source = temp.path().join(PRE_SHARD_FANOUT_FILE_NAME);
+        std::fs::write(&source, b"legacy-db-v1").map_err(|error| error.to_string())?;
+        let plan = plan_shard_fanout_migration(ShardFanoutMigrationPlanInput {
+            source_database_path: source,
+            shards_dir_override: Some(temp.path().join("shards")),
+            workspaces: Vec::new(),
+        });
+        let error = preserve_shard_fanout_source_database(&plan).expect_err("same path");
+        assert!(error.to_string().contains("independent"), "{error}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserve_refuses_a_hard_link_even_when_hashes_match() -> TestResult {
+        let temp = temp_root("ee-shard-rollback-alias")?;
+        let source = temp.path().join("ee.db");
+        std::fs::write(&source, b"legacy-db-v1").map_err(|error| error.to_string())?;
+        let plan = plan_shard_fanout_migration(ShardFanoutMigrationPlanInput {
+            source_database_path: source.clone(),
+            shards_dir_override: Some(temp.path().join("shards")),
+            workspaces: Vec::new(),
+        });
+        std::fs::hard_link(&source, &plan.preserved_source_database_path)
+            .map_err(|error| error.to_string())?;
+        let error = preserve_shard_fanout_source_database(&plan).expect_err("linked rollback");
+        assert!(error.to_string().contains("independent"), "{error}");
         Ok(())
     }
 
