@@ -98,12 +98,11 @@ pub fn fix_database_empty(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_empty",
         "error",
-        workspace_root.join(".ee").join("ee.db"),
+        super::doctor::doctor_database_path(workspace_root),
         &[
-            "Do not run `ee init` or a migration over the empty file: that builds a fresh store and hides the loss.",
-            "List recoverable backups: `ee backup list --workspace .`.",
-            "Recover one with `ee backup restore` into a side path, inspect it, then move it into `.ee/`.",
-            "Or accept the loss: move `.ee/ee.db` aside and run `ee init --workspace .` to start an empty store.",
+            "Do not run `ee init` or a migration over the empty file. Preserve it and its sidecars together.",
+            "List backups with `ee backup list --workspace .`.",
+            "Use `ee backup restore` in a separate location and verify the recovered store before replacing anything.",
         ],
     )
 }
@@ -115,12 +114,11 @@ pub fn fix_database_corrupted(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_corrupted",
         "error",
-        workspace_root.join(".ee").join("ee.db"),
+        super::doctor::doctor_database_path(workspace_root),
         &[
-            "Keep the damaged file: copy `.ee/ee.db` aside before any recovery attempt.",
-            "Do not run `ee index rebuild` or a migration against it; both read the damaged store.",
-            "List recoverable backups: `ee backup list --workspace .`, recover one into a side path with `ee backup restore`, inspect it, then move it into `.ee/`.",
-            "Or accept the loss: move `.ee/ee.db` aside and run `ee init --workspace .` to start an empty store.",
+            "Keep the damaged file and its sidecars together before any recovery attempt.",
+            "Do not run `ee index rebuild` or a migration against the damaged store.",
+            "List backups with `ee backup list --workspace .`. Use `ee backup restore` in a separate location and verify the recovered store before replacing anything.",
         ],
     )
 }
@@ -174,23 +172,20 @@ pub fn fix_database_migration_drift(workspace_root: &Path) -> FixerDispatch {
     )
 }
 
-/// bd-rnqxs (EE-E200): the database file is missing. Index repair and
-/// migration both read it and would fail, so this records guidance only, the
-/// bd-xa6ud shape. The next step depends on whether the workspace ever held
-/// data: a surviving search index or backups mean the store was lost and must
-/// be recovered, not re-created; with neither, `ee init` creates it.
+/// Record guidance only. Use the same evidence as the missing-store detector
+/// even if a sidecar or an unreadable directory is the only remaining clue.
 #[must_use]
 pub fn fix_database_missing(workspace_root: &Path) -> FixerDispatch {
-    let path = workspace_root.join(".ee").join("ee.db");
-    if super::doctor::prior_data_evidence(workspace_root).is_empty() {
+    let path = super::doctor::doctor_database_path(workspace_root);
+    if let Some(reason) = super::doctor::store_recovery_reason(workspace_root, &path) {
         FixerDispatch::manual(
             "database_missing",
             "warning",
             path,
             &[
-                "Nothing shows this workspace ever held data: it has no search index and no backups.",
-                "Create the store: `ee init --workspace .`.",
-                "If it did hold data, do not init first: list recoverable backups with `ee backup list --workspace .`.",
+                &format!("Review the missing store because {reason}."),
+                "Do not run `ee init` or a migration. Preserve the store and its sidecars together.",
+                "List backups with `ee backup list --workspace .`. Verify any restore in a separate location before replacing anything.",
             ],
         )
     } else {
@@ -199,10 +194,9 @@ pub fn fix_database_missing(workspace_root: &Path) -> FixerDispatch {
             "warning",
             path,
             &[
-                "The database is missing, but this workspace held data: its search index or backups still exist.",
-                "Do not run `ee init` or a migration: that builds a fresh empty store and hides the loss.",
-                "List recoverable backups: `ee backup list --workspace .`, recover one into a side path with `ee backup restore`, inspect it, then move it into `.ee/`.",
-                "Or accept the loss: run `ee init --workspace .` to start an empty store.",
+                "No prior store evidence was found. Confirm this is a new workspace first.",
+                "If it once held data, inspect backups with `ee backup list --workspace .` before initializing.",
+                "Create the store: `ee init --workspace .`. Only use this for a new workspace.",
             ],
         )
     }
@@ -1175,8 +1169,8 @@ mod tests {
         }
     }
 
-    /// bd-rnqxs: `ee init` only when nothing shows the workspace ever held
-    /// data; a surviving index or backups point at recovery instead.
+    /// A surviving index, a sidecar or an inconclusive inspection rules out
+    /// recommending initialization, including in manual instructions.
     #[test]
     fn missing_database_guidance_depends_on_prior_data_evidence() {
         let steps = |dispatch: &FixerDispatch| match &dispatch.op {
@@ -1203,6 +1197,20 @@ mod tests {
         let text = steps(&fix_database_missing(lost.path()));
         assert!(text.contains("Do not run `ee init`"), "{text}");
         assert!(text.contains("ee backup list --workspace ."), "{text}");
+        assert!(!text.contains("ee init --workspace"), "{text}");
+
+        for entry in ["ee.db-wal", "ee.db-shm", "ee.db-journal", "backups"] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let store = root.path().join(".ee");
+            std::fs::create_dir(&store).expect("store");
+            std::fs::write(store.join(entry), b"").expect("empty file");
+            let dispatch = fix_database_missing(root.path());
+            assert!(dispatch.op.is_advisory());
+            let text = steps(&dispatch);
+            assert!(text.contains("ee backup list --workspace ."), "{entry}");
+            assert!(!text.contains("ee init --workspace"), "{entry}");
+            assert!(!store.join("ee.db").exists());
+        }
     }
 
     fn root() -> PathBuf {

@@ -2076,18 +2076,19 @@ impl IntegrityDiagnosticsReport {
         let mut provenance_sample = None;
 
         if !database_path.exists() {
+            let missing = missing_database_check(&options.workspace_path, &database_path);
             checks.push(IntegrityDiagnosticCheck::warning(
                 "database_exists",
-                format!("Database not found at {}.", database_path.display()),
-                Some("ee init --workspace ."),
+                missing.message.clone(),
+                missing.repair,
             ));
             degraded.push(IntegrityDiagnosticDegradation {
                 code: "integrity_database_missing",
                 severity: "medium",
-                message: "Integrity checks require an initialized ee database.".to_string(),
-                repair: Some("ee init --workspace ."),
+                message: missing.message,
+                repair: missing.repair,
             });
-            let canary = canary_for_missing_database(options);
+            let canary = canary_for_missing_database(options, missing.repair);
             return Self::finalize(
                 options,
                 database_path,
@@ -2388,7 +2389,10 @@ impl IntegrityDiagnosticsReport {
     }
 }
 
-fn canary_for_missing_database(options: &IntegrityDiagnosticsOptions) -> IntegrityCanaryReport {
+fn canary_for_missing_database(
+    options: &IntegrityDiagnosticsOptions,
+    repair: Option<&'static str>,
+) -> IntegrityCanaryReport {
     if !options.create_canary {
         return IntegrityCanaryReport::not_requested();
     }
@@ -2400,7 +2404,7 @@ fn canary_for_missing_database(options: &IntegrityDiagnosticsOptions) -> Integri
             memory_id: INTEGRITY_CANARY_MEMORY_ID,
             status: IntegrityCanaryStatus::DryRun,
             message: "Would create the integrity canary after the database exists.".to_string(),
-            repair: Some("ee init --workspace ."),
+            repair,
         };
     }
 
@@ -2410,7 +2414,7 @@ fn canary_for_missing_database(options: &IntegrityDiagnosticsOptions) -> Integri
         memory_id: INTEGRITY_CANARY_MEMORY_ID,
         status: IntegrityCanaryStatus::Skipped,
         message: "Canary creation skipped because the database is missing.".to_string(),
-        repair: Some("ee init --workspace ."),
+        repair,
     }
 }
 
@@ -2933,8 +2937,12 @@ impl FrankenHealthSummary {
 }
 
 fn check_runtime() -> CheckResult {
-    match build_cli_runtime() {
-        Ok(_runtime) => CheckResult::ok("runtime", "Asupersync runtime initialized successfully."),
+    runtime_check_result(build_cli_runtime().map(drop))
+}
+
+fn runtime_check_result(result: crate::core::RuntimeResult<()>) -> CheckResult {
+    match result {
+        Ok(()) => CheckResult::ok("runtime", "Asupersync runtime initialized successfully."),
         Err(error) => CheckResult::error(
             "runtime",
             format!("Asupersync runtime initialization failed: {error}"),
@@ -3286,7 +3294,7 @@ fn check_private_state_permissions(
 #[path = "doctor_database_failure.rs"]
 mod database_failure;
 
-fn doctor_database_path(workspace_path: &Path) -> PathBuf {
+pub(super) fn doctor_database_path(workspace_path: &Path) -> PathBuf {
     crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
         .unwrap_or_else(|_| workspace_path.join(".ee").join("ee.db"))
 }
@@ -3301,27 +3309,7 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
     };
     let database_path = doctor_database_path(workspace_path);
     if !database_path.exists() {
-        // bd-rnqxs: a missing database beside a surviving index or backups is
-        // lost data, so the next step is recovery, never `ee init` over it.
-        let evidence = prior_data_evidence(workspace_path);
-        if evidence.is_empty() {
-            return CheckResult::warning(
-                "database",
-                format!("Database file not found at {}.", database_path.display()),
-                error_codes::DATABASE_NOT_FOUND,
-            );
-        }
-        let mut check = CheckResult::warning(
-            "database",
-            format!(
-                "Database file not found at {}, but this workspace previously held data (its {} still exist). Do not run ee init over it; recover from a backup (ee backup list --workspace .).",
-                database_path.display(),
-                evidence.join(" and ")
-            ),
-            error_codes::DATABASE_NOT_FOUND,
-        );
-        check.repair = Some("ee backup list --workspace .");
-        return check;
+        return missing_database_check(workspace_path, &database_path);
     }
     // bd-wswg0 / bd-xa6ud: a zero-byte file opens as a valid empty database and
     // would read as pending migrations, but it is a store whose data is gone; a
@@ -3332,7 +3320,7 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
             empty_database_message(workspace_path, &database_path)
         } else {
             format!(
-                "Database readiness check failed: {reason}. Keep the file, recover from a backup (ee backup list --workspace .) or move it aside and re-initialize."
+                "Database readiness check failed because {reason}. Preserve the file and its sidecars. Inspect backups with ee backup list --workspace ."
             )
         };
         return CheckResult::error("database", message, code);
@@ -3525,47 +3513,93 @@ fn doctor_index_status(
     get_index_status_with_connection(options, Some(&connection))
 }
 
-/// What an empty store's workspace still holds that shows it once had data
-/// (bd-wswg0): a populated search index or backup directory. An empty list
-/// means ee cannot tell, not that the store never held data.
-pub(crate) fn prior_data_evidence(workspace_path: &Path) -> Vec<&'static str> {
-    let has_entries =
-        |path: PathBuf| std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some());
-    let mut evidence = Vec::new();
-    let database_path = doctor_database_path(workspace_path);
-    let index_dir = crate::core::config_surface::resolve_workspace_index_dir(
+/// Return the first reason to preserve state for review. Even an empty WAL
+/// or an unreadable directory rules out assuming this is a fresh workspace.
+/// Neither proves that user data was lost or that a backup is recoverable.
+pub(super) fn store_recovery_reason(
+    workspace_path: &Path,
+    database_path: &Path,
+) -> Option<&'static str> {
+    use std::io::ErrorKind::NotFound;
+
+    match std::fs::symlink_metadata(database_path) {
+        Ok(metadata) if !metadata.is_file() => return Some("the store path is not a regular file"),
+        Err(error) if error.kind() != NotFound => {
+            return Some("the store path cannot be inspected");
+        }
+        _ => {}
+    }
+    // Append to the entire filename, including any non-UTF-8 components.
+    // Never open a sidecar, follow its symlink, or replay it to classify it.
+    for (suffix, reason) in [
+        ("-wal", "a WAL sidecar remains"),
+        ("-shm", "a shared-memory sidecar remains"),
+        ("-journal", "a rollback journal remains"),
+        ("-wal-cert", "a WAL certificate remains"),
+        ("-wal-cert-head", "a WAL certificate head remains"),
+        (".fsqlite-migration-state", "a migration record remains"),
+    ] {
+        let mut sidecar = database_path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        match std::fs::symlink_metadata(sidecar) {
+            Ok(_) => return Some(reason),
+            Err(error) if error.kind() == NotFound => {}
+            Err(_) => return Some("database sidecars cannot be inspected"),
+        }
+    }
+    let Ok(index) = crate::core::config_surface::resolve_workspace_index_dir(
         workspace_path,
-        Some(&database_path),
+        Some(database_path),
         None,
-    )
-    .unwrap_or_else(|_| {
-        crate::config::workspace::resolve_store_index_dir(
-            workspace_path,
-            Some(&database_path),
-            None,
-        )
-    });
-    if has_entries(index_dir) {
-        evidence.push("search index");
+    ) else {
+        return Some("the configured search index path cannot be resolved");
+    };
+    for (path, reason) in [
+        (index, "the search index contains files"),
+        (
+            workspace_path.join(".ee/backups"),
+            "the backup directory contains files",
+        ),
+    ] {
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == NotFound => continue,
+            Ok(metadata) if metadata.is_dir() => {}
+            _ => return Some("the index or backup directory cannot be inspected safely"),
+        }
+        match std::fs::read_dir(path).and_then(|mut entries| entries.next().transpose()) {
+            Ok(Some(_)) => return Some(reason),
+            Ok(None) => {}
+            Err(_) => return Some("the index or backup directory cannot be read"),
+        }
     }
-    if has_entries(workspace_path.join(".ee").join("backups")) {
-        evidence.push("backups");
+    let workspace = crate::config::workspace::canonical_workspace_root_or_lexical(workspace_path);
+    if database_path != workspace.join(".ee/ee.db") {
+        return Some("the selected store is outside the default database path");
     }
-    evidence
+    None
+}
+
+fn missing_database_check(workspace_path: &Path, database_path: &Path) -> CheckResult {
+    let mut check = CheckResult::warning(
+        "database",
+        format!("Database file not found at {}.", database_path.display()),
+        error_codes::DATABASE_NOT_FOUND,
+    );
+    if let Some(reason) = store_recovery_reason(workspace_path, database_path) {
+        check.message = format!(
+            "Database unavailable at {}. Recovery review is needed because {reason}. Preserve the store and its sidecars together. Do not run ee init. Inspect backups with ee backup list --workspace .",
+            database_path.display()
+        );
+        check.repair = Some("ee backup list --workspace .");
+    }
+    check
 }
 
 fn empty_database_message(workspace_path: &Path, database_path: &Path) -> String {
-    let evidence = prior_data_evidence(workspace_path);
-    let history = if evidence.is_empty() {
-        "ee cannot tell from a 0-byte file whether it ever held data".to_owned()
-    } else {
-        format!(
-            "this workspace previously held data (its {} still exist)",
-            evidence.join(" and ")
-        )
-    };
+    let history = store_recovery_reason(workspace_path, database_path)
+        .unwrap_or("ee cannot tell from a 0-byte file whether it ever held data");
     format!(
-        "Database file {} is empty (0 bytes): {history}. Do not run ee init or a migration over it; recover from a backup (ee backup list --workspace .) or move it aside and re-initialize.",
+        "Database file {} is empty (0 bytes). Note that {history}. Preserve the file and its sidecars. Do not run ee init or a migration over it. Inspect backups with ee backup list --workspace .",
         database_path.display()
     )
 }
@@ -7100,6 +7134,181 @@ mod tests {
             )?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn doctor_missing_store_recovery_agrees_with_integrity_and_canary() -> TestResult {
+        // pop-ee_db-missing and pop-wal_shm-stale_sidecar. Include an empty
+        // directory and a failed inspection as separate controls.
+        for (entry, reason) in [
+            ("", None),
+            ("backups/", None),
+            ("backups", Some("cannot be inspected")),
+            ("backups/item", Some("backup directory")),
+            ("ee.db-wal", Some("WAL sidecar")),
+            ("ee.db-shm", Some("shared-memory")),
+            ("ee.db-journal", Some("rollback journal")),
+            ("ee.db-wal-cert", Some("WAL certificate")),
+            ("ee.db.fsqlite-migration-state", Some("migration record")),
+        ] {
+            let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let workspace = root.path();
+            let store = workspace.join(".ee");
+            std::fs::create_dir(&store).map_err(|error| error.to_string())?;
+            if entry.starts_with("backups/") {
+                std::fs::create_dir(store.join("backups")).map_err(|error| error.to_string())?;
+            }
+            let file = !entry.is_empty() && !entry.ends_with('/');
+            if file {
+                std::fs::write(store.join(entry), b"preserve")
+                    .map_err(|error| error.to_string())?;
+            }
+            let check = check_database(Some(workspace));
+            let repair = if let Some(reason) = reason {
+                assert!(check.message.contains(reason), "{entry}: {}", check.message);
+                Some("ee backup list --workspace .")
+            } else {
+                Some("ee init --workspace .")
+            };
+            assert_eq!(check.error_code, Some(error_codes::DATABASE_NOT_FOUND));
+            assert_eq!(check.severity, CheckSeverity::Warning);
+            assert_eq!(check.repair, repair, "{entry}");
+            for dry_run in [true, false] {
+                let report = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
+                    workspace_path: workspace.to_path_buf(),
+                    database_path: None,
+                    workspace_id: String::new(),
+                    sample_size: 1,
+                    create_canary: true,
+                    dry_run,
+                });
+                assert_eq!(report.status, IntegrityDiagnosticsStatus::Degraded);
+                assert_eq!(report.checks[0].repair, repair, "{entry}");
+                assert_eq!(report.degraded[0].repair, repair, "{entry}");
+                assert_eq!(report.canary.repair, repair, "{entry}");
+                assert_eq!(
+                    report.canary.status,
+                    if dry_run {
+                        IntegrityCanaryStatus::DryRun
+                    } else {
+                        IntegrityCanaryStatus::Skipped
+                    }
+                );
+            }
+            assert!(!store.join("ee.db").exists());
+            assert!(!store.join("ee.write.lock").exists());
+            if file {
+                let bytes = std::fs::read(store.join(entry)).map_err(|error| error.to_string())?;
+                assert_eq!(bytes, b"preserve", "{entry}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_orphan_wal_is_preserved_at_the_selected_store() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = root.path();
+        let seed = DbConnection::open_file(workspace.join("seed.db"))
+            .map_err(|error| error.to_string())?;
+        seed.migrate().map_err(|error| error.to_string())?;
+        let wal =
+            std::fs::read(workspace.join("seed.db-wal")).map_err(|error| error.to_string())?;
+        assert!(wal.len() >= 32, "expected a real WAL header");
+        let database = workspace.join("selected.db");
+        let sidecar = workspace.join("selected.db-wal");
+        std::fs::write(&sidecar, &wal).map_err(|error| error.to_string())?;
+        let report = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
+            workspace_path: workspace.to_path_buf(),
+            database_path: Some(database.clone()),
+            workspace_id: String::new(),
+            sample_size: 1,
+            create_canary: true,
+            dry_run: false,
+        });
+        assert!(report.checks[0].message.contains("WAL sidecar"));
+        assert_eq!(report.canary.repair, Some("ee backup list --workspace ."));
+        assert!(!database.exists());
+        assert!(!workspace.join("selected.db-shm").exists());
+        assert_eq!(
+            std::fs::read(sidecar).map_err(|error| error.to_string())?,
+            wal
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_bad_header_is_distinct_from_missing_store() -> TestResult {
+        // pop-ee_db-corrupt_header. A full page isolates the signature check.
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let store = root.path().join(".ee");
+        std::fs::create_dir(&store).map_err(|error| error.to_string())?;
+        let bytes = [0x5a_u8; 4096];
+        std::fs::write(store.join("ee.db"), bytes).map_err(|error| error.to_string())?;
+        let check = check_database(Some(root.path()));
+        assert_eq!(check.error_code, Some(error_codes::DATABASE_CORRUPTED));
+        assert_eq!(check.severity, CheckSeverity::Error);
+        assert!(check.message.contains("SQLite file header"));
+        assert_eq!(check.repair, Some("ee backup list --workspace ."));
+        assert!(!store.join("ee.db-wal").exists());
+        assert!(!store.join("ee.db-shm").exists());
+        assert_eq!(
+            std::fs::read(store.join("ee.db")).map_err(|error| error.to_string())?,
+            bytes
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_local_store_bound_to_another_workspace_reports_identity_mismatch() -> TestResult {
+        // pop-workspace-identity_mismatch. The store is readable and migrated,
+        // but its only workspace row belongs to a different local root.
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let other = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let store = root.path().join(".ee");
+        std::fs::create_dir(&store).map_err(|error| error.to_string())?;
+        let database = store.join("ee.db");
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        connection
+            .insert_workspace(
+                &stable_workspace_id(other.path()),
+                &crate::db::CreateWorkspaceInput {
+                    path: other.path().display().to_string(),
+                    name: None,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        drop(connection);
+        let check = check_database(Some(root.path()));
+        assert_eq!(check.severity, CheckSeverity::Warning);
+        assert_eq!(
+            check.error_code,
+            Some(error_codes::WORKSPACE_IDENTITY_MISMATCH)
+        );
+        let connection =
+            DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
+        let rows = connection
+            .list_workspaces()
+            .map_err(|error| error.to_string())?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].path, other.path().display().to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_runtime_failure_reports_core_error() {
+        // pop-runtime-unavailable. Exercise the error boundary without
+        // exhausting host resources or adding a production failure switch.
+        assert_eq!(check_runtime().severity, CheckSeverity::Ok);
+        let error = asupersync::Error::new(asupersync::error::ErrorKind::ConfigError)
+            .with_message("invalid runtime configuration");
+        let check = runtime_check_result(Err(Box::new(error)));
+        assert_eq!(check.name, "runtime");
+        assert_eq!(check.tier, CheckTier::Core);
+        assert_eq!(check.severity, CheckSeverity::Error);
+        assert_eq!(check.error_code, Some(error_codes::RUNTIME_UNAVAILABLE));
+        assert!(check.message.contains("invalid runtime configuration"));
     }
 
     #[cfg(unix)]
