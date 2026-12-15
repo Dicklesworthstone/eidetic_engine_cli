@@ -375,6 +375,12 @@ def safe_command_string_malformed(value):
     )
 
 
+def unresolved_agent_identity(value):
+    # A display template may mention this placeholder. An argv item must
+    # never pass it through as the literal snapshot or claim identity.
+    return isinstance(value, str) and "<AGENT_NAME>" in value
+
+
 def malformed_boolean_field_reasons(container, field_reasons):
     if not isinstance(container, dict):
         return []
@@ -1104,7 +1110,10 @@ def malformed_command_action_reasons(action, reason_prefix, reason_scope="claim_
         reasons.append(f"malformed_{reason_scope}_{reason_prefix}_argv")
     elif isinstance(argv, list) and (
         len(argv) > DECISION_ARGV_PART_LIMIT
-        or any(safe_command_string_malformed(part) for part in argv)
+        or any(
+            safe_command_string_malformed(part) or unresolved_agent_identity(part)
+            for part in argv
+        )
     ):
         reasons.append(f"malformed_{reason_scope}_{reason_prefix}_argv")
 
@@ -1549,7 +1558,7 @@ def classify_action(action, safe_to_claim, action_kind):
     if isinstance(argv_input, list):
         argv_too_long = len(argv_input) > DECISION_ARGV_PART_LIMIT
         for part in argv_input[:DECISION_ARGV_PART_LIMIT]:
-            if not isinstance(part, str):
+            if not isinstance(part, str) or unresolved_agent_identity(part):
                 argv_invalid = True
                 continue
             raw = part
@@ -1664,7 +1673,10 @@ def claim_action_is_safe_structured_argv(action):
         and isinstance(argv, list)
         and bool(argv)
         and len(argv) <= DECISION_ARGV_PART_LIMIT
-        and not any(safe_command_string_malformed(part) for part in argv)
+        and not any(
+            safe_command_string_malformed(part) or unresolved_agent_identity(part)
+            for part in argv
+        )
     )
 
 

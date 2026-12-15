@@ -35,12 +35,14 @@ def envelope(data, degraded=None):
     }
 
 
-def safe_action(command_id, argv, mutates=False, copy_safety="safe_structured_argv", shell=False):
+def safe_action(
+    command_id, argv, mutates=False, copy_safety="safe_structured_argv", shell_required=False
+):
     return {
         "commandId": command_id,
         "displayCommand": " ".join(str(part) for part in argv),
         "argv": argv,
-        "shellRequired": shell,
+        "shellRequired": shell_required,
         "copySafety": copy_safety,
         "mutatesState": mutates,
         "requiredSubstrate": "beads" if mutates else "static_local",
@@ -326,7 +328,10 @@ def install_check_report(verdict="stale", blocking_findings=None, findings=None)
 
 def load_fixture(relative_path):
     with (REPO_ROOT / relative_path).open(encoding="utf-8") as fh:
-        return json.load(fh)
+        try:
+            return json.load(fh)
+        except json.JSONDecodeError as exc:
+            raise AssertionError(f"Invalid fixture {relative_path} at line {exc.lineno}") from exc
 
 
 def load_text(relative_path):
@@ -334,18 +339,28 @@ def load_text(relative_path):
 
 
 def run_consumer_cli(payload, extra_args=None):
+    return run_consumer_text(json.dumps(payload), extra_args)
+
+
+def run_consumer_text(text, extra_args=None):
     result = subprocess.run(
         [
             sys.executable,
             str(SCRIPT_DIR / "agent_consume_work_packet_gate.py"),
             *(extra_args or []),
         ],
-        input=json.dumps(payload),
+        input=text,
         text=True,
         capture_output=True,
         check=False,
+        timeout=15,
     )
-    return result, json.loads(result.stdout)
+    try:
+        return result, json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise AssertionError(
+            f"Consumer exited {result.returncode} without a valid JSON decision"
+        ) from exc
 
 
 def normalize_whitespace(text):
@@ -1749,7 +1764,7 @@ class ClaimGateConsumer(unittest.TestCase):
                 "legacy_shell",
                 ["sh", "-c", "br show bd-safe.1 --json"],
                 copy_safety="shell_required_review",
-                shell=True,
+                shell_required=True,
             )
         )
         gate["nextCommandActions"].append(
@@ -1769,6 +1784,30 @@ class ClaimGateConsumer(unittest.TestCase):
         self.assertTrue(by_id["display_only"]["reviewRequired"])
         self.assertEqual(by_id["display_only"]["argv"], [])
         self.assertEqual(by_id["display_only"]["reason"], "copy_safety:display_only")
+
+    def test_unfilled_agent_identity_never_becomes_runnable_argv(self):
+        script = "scripts/agent_mail_snapshot.sh"
+        for parts in (["--agent", "<AGENT_NAME>"], ["--agent=<AGENT_NAME>"]):
+            with self.subTest(parts=parts):
+                gate = safe_gate()
+                gate["nextCommandActions"].append(
+                    safe_action("agent_mail_snapshot_generate", [script, *parts, "--json"])
+                )
+                decision = consumer.consume(envelope(gate))
+                action = next(
+                    item for item in decision["argvActions"]
+                    if item["commandId"] == "agent_mail_snapshot_generate"
+                )
+                self.assertFalse(action["runnable"])
+                self.assertTrue(action["reviewRequired"])
+                self.assertEqual(action["argv"], [])
+
+        gate = safe_gate()
+        gate["claimCommandAction"]["argv"].extend(["--assignee", "<AGENT_NAME>"])
+        self.assertFalse(consumer.consume(envelope(gate))["safeToClaim"])
+
+        complete = safe_action("snapshot", [script, "--agent", "BlueLake", "--json"])
+        self.assertTrue(consumer.classify_action(complete, False, "fallback")["runnable"])
 
     def test_mutating_next_command_action_fails_closed(self):
         gate = safe_gate()
@@ -3552,17 +3591,10 @@ class ErrorHandling(unittest.TestCase):
         self.assertEqual(claim["reason"], "mutating_action_requires_safe_gate")
 
     def test_cli_invalid_json_returns_machine_readable_fail_closed_decision(self):
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT_DIR / "agent_consume_work_packet_gate.py")],
-            input='{"schema": "ee.response.v2", "success": true,',
-            text=True,
-            capture_output=True,
-            check=False,
-        )
+        result, decision = run_consumer_text('{"schema": "ee.response.v2", "success": true,')
 
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, "")
-        decision = json.loads(result.stdout)
         self.assertFalse(decision["safeToClaim"])
         self.assertEqual(decision["decision"], "error")
         self.assertEqual(decision["action"], "blocked_no_action")
@@ -3589,17 +3621,12 @@ class ErrorHandling(unittest.TestCase):
                 "details": {},
             },
         }
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT_DIR / "agent_consume_work_packet_gate.py")],
-            input=json.dumps(noisy_log) + "\n" + json.dumps(error_envelope) + "\n",
-            text=True,
-            capture_output=True,
-            check=False,
+        result, decision = run_consumer_text(
+            json.dumps(noisy_log) + "\n" + json.dumps(error_envelope) + "\n"
         )
 
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, "")
-        decision = json.loads(result.stdout)
         self.assertFalse(decision["safeToClaim"])
         self.assertEqual(decision["decision"], "error")
         self.assertIn("error:stale_claim_gate_binary", decision["whyNotSafe"])
@@ -3616,23 +3643,18 @@ class ErrorHandling(unittest.TestCase):
             },
         }
 
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT_DIR / "agent_consume_work_packet_gate.py")],
-            input="\n".join(
+        result, decision = run_consumer_text(
+            "\n".join(
                 [
                     json.dumps(safe_envelope),
                     json.dumps(noisy_log),
                     json.dumps(stale_error),
                 ]
-            ),
-            text=True,
-            capture_output=True,
-            check=False,
+            )
         )
 
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stderr, "")
-        decision = json.loads(result.stdout)
         self.assertFalse(decision["safeToClaim"])
         self.assertEqual(decision["decision"], "error")
         self.assertEqual(decision["argvActions"], [])
@@ -3750,17 +3772,12 @@ class ErrorHandling(unittest.TestCase):
         noisy_log = {"schema": "log.event.v1", "message": "interleaved diagnostic"}
         report = install_check_report()
 
-        result = subprocess.run(
-            [sys.executable, str(SCRIPT_DIR / "agent_consume_work_packet_gate.py")],
-            input=json.dumps(noisy_log) + "\n" + json.dumps(report) + "\n",
-            text=True,
-            capture_output=True,
-            check=False,
+        result, decision = run_consumer_text(
+            json.dumps(noisy_log) + "\n" + json.dumps(report) + "\n"
         )
 
         self.assertEqual(result.returncode, 3)
         self.assertEqual(result.stderr, "")
-        decision = json.loads(result.stdout)
         self.assertFalse(decision["safeToClaim"])
         self.assertEqual(decision["sourceSchema"], "ee.install.check.v1")
         self.assertIn("install_freshness:stale", decision["whyNotSafe"])
