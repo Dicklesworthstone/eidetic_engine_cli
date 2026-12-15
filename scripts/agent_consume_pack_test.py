@@ -4,7 +4,8 @@
 Exercises the `consume()` function against representative ee response
 shapes - both the post-A4 `pack.text` happy path and the items[]
 fallback - plus error envelopes. The live round trip uses EE_BINARY
-from verify.sh, or ee on PATH for a standalone run. Uses stdlib unittest.
+from verify.sh, or ee on PATH for a standalone run. Pass --static-only
+to run just the binary-free contracts. Uses stdlib unittest.
 
 Run:
     python3 scripts/agent_consume_pack_test.py
@@ -410,5 +411,8 @@ class ConsumePromptFragmentDiscipline(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if "--static-only" in sys.argv:
+        sys.argv.remove("--static-only")
+        unittest.skip("live CLI round trip excluded by --static-only")(ConsumeInstalledPack)
     runner = unittest.main(exit=False, verbosity=2, module="__main__")
     sys.exit(0 if runner.result.wasSuccessful() else 1)

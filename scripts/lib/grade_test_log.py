@@ -239,7 +239,7 @@ def complete_summary(line: str) -> bool:
 
 
 def check_manifest_targets(
-    manifest: pathlib.Path, lines: list[str], summary_count: int
+    manifest: pathlib.Path, lines: list[str], summary_count: int, required: list[str] | None = None
 ) -> list[str]:
     """Reconcile the explicit harnesses selected by verify.sh's default command."""
     import tomllib
@@ -271,6 +271,12 @@ def check_manifest_targets(
                 return [f"{name} needs an explicit verification policy"]
             expected[path] = name
             names.add(name)
+        # A removed gate would disappear from both Cargo's output and the
+        # manifest. Pin these tests independently, using exact target names.
+        if kind == "test" and required:
+            absent = sorted(set(required) - names)
+            if absent:
+                return ["missing required [[test]] declarations: " + ", ".join(absent)]
 
     problems = []
     seen = set()
@@ -316,7 +322,7 @@ def grade(
     pairs, problems, announced_targets = parse(lines)
     if manifest is not None:
         try:
-            problems.extend(check_manifest_targets(manifest, lines, len(pairs)))
+            problems.extend(check_manifest_targets(manifest, lines, len(pairs), require_targets))
             for pair in pairs:
                 if not complete_summary(lines[pair["line"] - 1]):
                     problems.append(f"line {pair['line']}: incomplete or invalid selection counts")
@@ -387,7 +393,7 @@ def grade(
     # that is already expected and already triaged -- permanently, since it is
     # chronic. The per-pair lines above still print every verdict, so nothing is
     # lost by reporting the structural omission first.
-    if require_targets:
+    if require_targets and manifest is None:
         # Checked against the `Running` lines, NOT against pair["target"]. A
         # pair's label is attribution and can be wrong under parallel target
         # execution (see parse); a Running line is a direct statement by cargo
@@ -923,8 +929,29 @@ def self_test() -> int:
             1,
         ),
     ]
+    # Removing or renaming a gate in both the manifest and its output
+    # must still fail, even if another executable contains the old name.
+    manifest_cases = [("contracts", 0), ("pack_quality_contracts", 1)]
     failures = 0
     with tempfile.TemporaryDirectory() as directory:
+        for target, want in manifest_cases:
+            manifest = pathlib.Path(directory) / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nautotests = false\n[lib]\nname = "ee"\npath = "src/lib.rs"\n'
+                '[[bin]]\nname = "ee"\npath = "src/main.rs"\n'
+                f'[[test]]\nname = "{target}"\npath = "tests/{target}.rs"\n'
+            )
+            path = pathlib.Path(directory) / "log.txt"
+            path.write_text(
+                "Running unittests src/main.rs (target/debug/deps/ee-ccc)\n"
+                "running 0 tests\n"
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+                + SEQUENTIAL.replace("10 filtered", "0 filtered").replace("contracts", target)
+            )
+            got = grade(path, None, all_targets=True, manifest=manifest, require_targets=["contracts"])
+            if got != want:
+                failures += 1
+            print(f"  [self-test] manifest requires contracts, saw {target}: want exit {want}, got {got}\n")
         for name, body, expect_target, want in cases:
             path = pathlib.Path(directory) / "log.txt"
             path.write_text(body)
@@ -977,6 +1004,7 @@ def self_test() -> int:
         + len(require_cases)
         + len(total_cases)
         + len(parallel_cases)
+        + len(manifest_cases)
     )
     if failures:
         print(f"[grade-test-log] SELF-TEST FAILED: {failures} of {total} arms")

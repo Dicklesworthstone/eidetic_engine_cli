@@ -2322,7 +2322,13 @@ run_stage "RCH Remediation Guidance Contract" "python3 scripts/check-rch-remedia
 # Until this stage existed nothing ran them, so the instrument that grades every
 # outcome metric was itself ungraded.
 run_stage "Real-Shape Probe Fail-Closed Contract (1azkt.67)" "python3 scripts/real_shape_corpus/probe.py --self-test && python3 scripts/check-tri-state-verdict-contract.py --self-test && python3 scripts/check-tri-state-verdict-contract.py"
-run_stage "Agent Pack Consumer Contract" "python3 -B scripts/agent_consume_pack_test.py"
+agent_pack_consumer_contract() {
+    if [ "$STATIC_ONLY" = "true" ]; then
+        set -- --static-only
+    fi
+    python3 -B scripts/agent_consume_pack_test.py "$@"
+}
+run_stage "Agent Pack Consumer Contract" "agent_pack_consumer_contract"
 run_stage "Shard Coverage Contract" "python3 scripts/check-shard-coverage.py --self-test && python3 scripts/check-shard-coverage.py && ./scripts/check-migration-registry.sh && ./scripts/check-pinned-definitions.sh --self-test && ./scripts/check-pinned-definitions.sh && ./scripts/check-toolchain-pins.sh --self-test && ./scripts/check-toolchain-pins.sh && ./scripts/release_binary_probe.sh --self-test"
 run_stage "Step Assertion Isolation Contract" "python3 scripts/check-step-assertion-isolation.py"
 
@@ -2542,6 +2548,7 @@ unit_contract_golden_tests() {
     # matches pack_quality_contracts and cannot establish what ran.
     python3 "${REPO_ROOT}/scripts/lib/grade_test_log.py" --all-targets \
         --require-manifest "${REPO_ROOT}/Cargo.toml" \
+        --require-targets contracts,integration_a_d,verification_drift_guard \
         "$log" || grade=$?
     # Unconditional, and before any return: in the first version this sat on the
     # unreachable path, so every failing run leaked a temp file.

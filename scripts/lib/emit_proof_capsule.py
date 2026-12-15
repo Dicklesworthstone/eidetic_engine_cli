@@ -1486,6 +1486,12 @@ TRACKER_CASES = {
 # Plan §4. The promoted-rule loop spans two targets and the eighth
 # scenario requires real processes. A nonempty shard alone cannot prove it.
 REQUIRED_RUST_CASES = {
+    # The core shard must exercise both retrieval of the saved rule and
+    # the persisted effect of feedback on the selected rule alone.
+    "e2e_core_workflow": (
+        "core_workflow_init_remember_search_context_why",
+        "feedback_trace_recovers_the_saved_update_only_for_the_chosen_rule",
+    ),
     "integration_north_star": (
         "north_star_context_e2e::north_star_1_release_context_includes_verification_rules",
         "north_star_context_e2e::north_star_2_async_migration_context_is_json_and_mentions_cx",
