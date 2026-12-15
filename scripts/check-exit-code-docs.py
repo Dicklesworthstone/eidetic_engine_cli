@@ -45,15 +45,13 @@ report drift in a table that never promised anything about exit codes. The
 stage table has no `0`/`success` row and carries decimal stage numbers, so the
 predicate excludes it. --self-test arm 7 is that negative control.
 
-A MISSING TABLE IS NOT A PASS. If a documented file contains no exit-code table
-at all, that is exit 3 (cannot answer), never exit 0. A guard that silently
-succeeds when its subject disappears converts a deleted contract into a green
-run.
+Require the README table and both AGENTS.md tables. A missing table or an
+incomplete source parse yields exit 3.
 
 EXIT CODES
   0  the whole chain agrees: every ProcessExitCode variant is in the registry,
      and every registry code is a row in every documented exit-code table
-  1  a link in that chain is broken -- a table omits a registry code or
+  1  a link in that chain is broken -- a table omits or repeats a code or
      publishes one the registry does not; the registry and the enum disagree
      in either direction; or an enum variant declares no discriminant, so its
      numeric value cannot be checked at all
@@ -73,35 +71,29 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 REGISTRY = REPO_ROOT / "src" / "core" / "agent_docs.rs"
 ENUM_SOURCE = REPO_ROOT / "src" / "models" / "mod.rs"
 
-# Files that publish the exit-code contract in prose. Each must contain at
-# least one exit-code table; AGENTS.md deliberately contains two (the agent-UX
-# contract and the CLI Output Rules section), and both are checked.
-DOCUMENTED = ("README.md", "AGENTS.md")
+# AGENTS.md publishes the contract in both the agent UX and CLI output sections.
+DOCUMENTED = {"README.md": 1, "AGENTS.md": 2}
 
 REGISTRY_BLOCK = re.compile(
-    r"pub const EXIT_CODES:\s*&\[ExitCodeEntry\]\s*=\s*&\[(.*?)\n\];",
-    re.S,
+    r"^pub const EXIT_CODES:\s*&\[ExitCodeEntry\]\s*=\s*&\[(.*?)\n\];",
+    re.M | re.S,
 )
 REGISTRY_ENTRY = re.compile(
-    r"ExitCodeEntry\s*\{\s*code:\s*(\d+)\s*,\s*name:\s*\"([^\"]+)\"",
-    re.S,
+    r'ExitCodeEntry\s*\{\s*code:\s*([0-9]+)\s*,\s*name:\s*"([^"]+)"\s*,'
+    r'\s*description:\s*"(?:[^"\\]|\\.)*"\s*,?\s*\}',
 )
 
 ENUM_BLOCK = re.compile(
-    r"pub enum ProcessExitCode\s*\{(.*?)\n\}",
-    re.S,
+    r"^pub enum ProcessExitCode\s*\{(.*?)\n\}",
+    re.M | re.S,
 )
-# `Variant = 9,` — discriminants are explicit for every variant in this enum,
-# which is what makes a text parse honest here. A variant WITHOUT one would be
-# invisible to this regex, so `parse_enum` checks for that case separately
-# rather than silently reporting a short list.
-ENUM_VARIANT = re.compile(r"^\s*([A-Z][A-Za-z0-9]*)\s*=\s*(\d+)\s*,", re.M)
-ENUM_BARE_VARIANT = re.compile(r"^\s*([A-Z][A-Za-z0-9]*)\s*,\s*$", re.M)
+ENUM_VARIANT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:\s*=\s*([0-9]+))?")
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 # A markdown table row: | <cell> | <cell> ... |. The code cell may be
 # backticked (README) or bare (AGENTS.md).
 ROW = re.compile(r"^\|(?P<cells>.*)\|\s*$")
-CODE_CELL = re.compile(r"^`?(\d+)`?$")
+CODE_CELL = re.compile(r"^(`?)([0-9]+)\1$")
 
 PREDICATE = (
     "predicate, two links: (1) every ProcessExitCode variant in "
@@ -119,12 +111,22 @@ def say(msg: str) -> None:
 
 
 def parse_registry(text: str) -> dict[int, str]:
-    block = REGISTRY_BLOCK.search(text)
-    if block is None:
+    blocks = REGISTRY_BLOCK.findall(text)
+    if len(blocks) != 1:
         return {}
-    return {
-        int(code): name for code, name in REGISTRY_ENTRY.findall(block.group(1))
-    }
+    # Consume the whole declaration, including separators. Otherwise an
+    # unsupported new entry can disappear while all older entries still match.
+    body = re.sub(r'("(?:[^"\\]|\\.)*")|//[^\n]*', r"\1", blocks[0])
+    codes: dict[int, str] = {}
+    end = 0
+    for entry in REGISTRY_ENTRY.finditer(body):
+        gap = body[end : entry.start()].strip()
+        code = int(entry[1])
+        if gap != ("," if codes else "") or code in codes:
+            return {}
+        codes[code] = entry[2]
+        end = entry.end()
+    return codes if body[end:].strip() in ("", ",") else {}
 
 
 def parse_enum(text: str) -> tuple[dict[int, str], list[str]]:
@@ -134,12 +136,23 @@ def parse_enum(text: str) -> tuple[dict[int, str], list[str]]:
     `= N` still exists and is still returnable, so reporting only the first
     element would let such a variant pass unexamined.
     """
-    block = ENUM_BLOCK.search(text)
-    if block is None:
+    blocks = ENUM_BLOCK.findall(text)
+    if len(blocks) != 1:
         return {}, []
-    body = block.group(1)
-    codes = {int(value): name for name, value in ENUM_VARIANT.findall(body)}
-    bare = ENUM_BARE_VARIANT.findall(body)
+    body = re.sub(r"//[^\n]*", "", blocks[0]).strip().removesuffix(",")
+    codes: dict[int, str] = {}
+    bare: list[str] = []
+    for variant in body.split(","):
+        match = ENUM_VARIANT.fullmatch(variant.strip())
+        if match is None:
+            return {}, []
+        name, value = match.groups()
+        if value is None:
+            bare.append(name)
+        elif int(value) in codes:
+            return {}, []
+        else:
+            codes[int(value)] = name
     return codes, bare
 
 
@@ -150,15 +163,15 @@ def _cells(line: str) -> list[str] | None:
     return [cell.strip() for cell in match.group("cells").split("|")]
 
 
-def find_exit_code_tables(text: str) -> list[dict[int, str]]:
-    """Return one code->description map per exit-code table in `text`."""
-    tables: list[dict[int, str]] = []
+def find_exit_code_tables(text: str) -> list[dict[int, list[str]]]:
+    """Keep every occurrence so repeated rows cannot overwrite one another."""
+    tables: list[dict[int, list[str]]] = []
     block: list[list[str]] = []
 
     def flush() -> None:
         if not block:
             return
-        codes: dict[int, str] = {}
+        codes: dict[int, list[str]] = {}
         anchored = False
         for cells in block:
             if len(cells) < 2:
@@ -166,10 +179,10 @@ def find_exit_code_tables(text: str) -> list[dict[int, str]]:
             code_match = CODE_CELL.match(cells[0])
             if code_match is None:
                 continue
-            code = int(code_match.group(1))
+            code = int(code_match[2])
             description = cells[1]
-            codes[code] = description
-            if code == 0 and description.strip().lower().startswith("success"):
+            codes.setdefault(code, []).append(description)
+            if code == 0 and description.lower() == "success":
                 anchored = True
         if anchored:
             tables.append(codes)
@@ -180,15 +193,19 @@ def find_exit_code_tables(text: str) -> list[dict[int, str]]:
     # not listing all twelve codes. Nothing in the tree triggers that today;
     # the point is that a doc author adding an example must not be able to make
     # this gate red. Arm 10 is the control.
-    in_fence = False
+    fence = ""
     for line in text.splitlines():
-        stripped = line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
+        marker = FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+            fence = marker[1]
             flush()
             block = []
             continue
-        cells = None if in_fence else _cells(line)
+        cells = _cells(line)
         if cells is None:
             flush()
             block = []
@@ -231,7 +248,7 @@ def run_lint() -> int:
         say(f"CANNOT ANSWER: enum source not found at {ENUM_SOURCE}")
         return 3
     enum_codes, bare_variants = parse_enum(ENUM_SOURCE.read_text(encoding="utf-8"))
-    if not enum_codes:
+    if not enum_codes and not bare_variants:
         say(
             "CANNOT ANSWER: could not parse `pub enum ProcessExitCode` from "
             f"{ENUM_SOURCE.relative_to(REPO_ROOT)}; the declaration shape changed"
@@ -240,7 +257,7 @@ def run_lint() -> int:
     say(
         f"enum: {len(enum_codes)} variant(s) with explicit discriminants, "
         f"{len(bare_variants)} without; registry/enum agree: "
-        f"{set(enum_codes) == set(registry)}"
+        f"{not bare_variants and set(enum_codes) == set(registry)}"
     )
     for name in bare_variants:
         failures.append(
@@ -260,26 +277,29 @@ def run_lint() -> int:
         )
     table_count = 0
 
-    for name in DOCUMENTED:
+    for name, minimum in DOCUMENTED.items():
         path = REPO_ROOT / name
         if not path.is_file():
             say(f"CANNOT ANSWER: documented file missing: {name}")
             return 3
         tables = find_exit_code_tables(path.read_text(encoding="utf-8"))
-        if not tables:
+        if len(tables) < minimum:
             say(
-                f"CANNOT ANSWER: {name} contains no exit-code table; a missing "
-                "contract is not a pass"
+                f"CANNOT ANSWER: found {len(tables)} exit-code table(s) in "
+                f"{name}, expected at least {minimum}"
             )
             return 3
         for index, table in enumerate(tables, start=1):
             table_count += 1
             missing = sorted(set(registry) - set(table))
             extra = sorted(set(table) - set(registry))
+            repeated = sorted(code for code, rows in table.items() if len(rows) > 1)
             say(
-                f"{name} table {index}: {len(table)} row(s), "
-                f"{len(missing)} missing, {len(extra)} unknown"
+                f"{name} table {index}: {len(table)} distinct code(s), "
+                f"{len(missing)} missing, {len(extra)} unknown, {len(repeated)} repeated"
             )
+            for code in repeated:
+                failures.append(f"{name} table {index} repeats exit code {code}")
             for code in missing:
                 failures.append(
                     f"{name} table {index} omits exit code {code} "
@@ -288,7 +308,7 @@ def run_lint() -> int:
             for code in extra:
                 failures.append(
                     f"{name} table {index} publishes exit code {code} "
-                    f"({table[code]!r}), which the registry does not declare"
+                    f"({table[code][0]!r}), which the registry does not declare"
                 )
 
     say(f"tables examined: {table_count}")
@@ -297,9 +317,8 @@ def run_lint() -> int:
         for failure in failures:
             say(f"FAIL: {failure}")
         say(
-            "repair: add the missing row(s), copying the description from the "
-            "EXIT_CODES registry rather than paraphrasing, so the prose and the "
-            "machine surface say the same thing"
+            "repair: assign each variant an explicit code and publish it once "
+            "in EXIT_CODES and once in each documented table"
         )
         return 1
 
@@ -389,9 +408,11 @@ _STAGE_TABLE = """
 
 def self_test() -> int:
     failures = 0
+    total = 0
 
     def check(label: str, got: object, want: object) -> None:
-        nonlocal failures
+        nonlocal failures, total
+        total += 1
         if got == want:
             print(f"ok   {label}")
         else:
@@ -497,7 +518,63 @@ def self_test() -> int:
         ({}, []),
     )
 
-    print(f"check-exit-code-docs self-test: {17 - failures}/17 arms passed")
+    def with_variant(declaration: str) -> tuple[dict[int, str], list[str]]:
+        return parse_enum(_ENUM_FIXTURE.replace("Cancelled = 130,", declaration))
+
+    check(
+        "a final discriminant needs no trailing comma",
+        with_variant("Cancelled = 130 // last"),
+        (enum_codes, []),
+    )
+    check(
+        "a bare variant survives a comment",
+        with_variant("New, // implicit")[1],
+        ["New"],
+    )
+    check("a bare final variant is visible", with_variant("New")[1], ["New"])
+    for declaration in ("New = 9 + 1,", "New = 0,", "New = 130,,"):
+        check(
+            f"incomplete or ambiguous enum {declaration!r}",
+            with_variant(declaration),
+            ({}, []),
+        )
+    for declaration in ("code: 0,", "code: 0x09,", "code: new_code(),"):
+        check(
+            f"incomplete or ambiguous registry {declaration!r}",
+            parse_registry(_REGISTRY_FIXTURE.replace("code: 9,", declaration)),
+            {},
+        )
+    check(
+        "registry comments and literal slashes",
+        parse_registry(
+            _REGISTRY_FIXTURE.replace("code: 9,", "code: 9, // evaluation").replace(
+                "Operation was cancelled", "See https://example.test/cancel"
+            )
+        ),
+        registry,
+    )
+    check(
+        "preserve duplicate descriptions for the lint",
+        find_exit_code_tables(_COMPLETE_TABLE + "| 0 | failure |\n")[0][0],
+        ["success", "failure"],
+    )
+    for closer in ("```", "~~~~", "````text", "    ````"):
+        sample = f"````md\n{closer}\n{_MISSING_TABLE}\n`````  \n{_COMPLETE_TABLE}"
+        check(
+            f"fence ignores {closer!r} and accepts a longer closer",
+            find_exit_code_tables(sample),
+            find_exit_code_tables(_COMPLETE_TABLE),
+        )
+    check(
+        "tilde fence ignores backticks",
+        find_exit_code_tables(f"~~~md\n```\n{_MISSING_TABLE}\n~~~"),
+        [],
+    )
+    check("a partial backtick pair is not a code", CODE_CELL.fullmatch("`9"), None)
+    check(
+        "a prefix cannot anchor a table", find_exit_code_tables("| 0 | successor |"), []
+    )
+    print(f"check-exit-code-docs self-test: {total - failures}/{total} arms passed")
     return 0 if failures == 0 else 2
 
 
@@ -515,7 +592,11 @@ def main(argv: list[str]) -> int:
         # detector's own controls are broken".
         print(f"usage: {argv[0]} [--self-test]", file=sys.stderr)
         return 3
-    return run_lint()
+    try:
+        return run_lint()
+    except (OSError, ValueError) as error:
+        say(f"CANNOT ANSWER: {error}")
+        return 3
 
 
 if __name__ == "__main__":
