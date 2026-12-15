@@ -20691,10 +20691,6 @@ mod tests {
 
         impl Fixture {
             fn new() -> Self {
-                Self::with_message_count(3)
-            }
-
-            fn with_message_count(message_count: u32) -> Self {
                 let root = tempfile::tempdir().expect("fixture directory");
                 let workspace = root.path().canonicalize().expect("canonical workspace");
                 std::fs::create_dir(workspace.join(".ee")).expect("store directory");
@@ -22558,6 +22554,10 @@ mod tests {
 
         impl Fixture {
             fn new() -> Self {
+                Self::with_message_count(3)
+            }
+
+            fn with_message_count(message_count: u32) -> Self {
                 let root = tempfile::tempdir().expect("fixture directory");
                 let workspace = root.path().canonicalize().expect("canonical workspace");
                 std::fs::create_dir(workspace.join(".ee")).expect("store directory");
