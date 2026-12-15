@@ -21,7 +21,7 @@ use super::context::{
 use super::decide::{DecideItem, DecideRevisitOptions, decide_revisit_with_connection};
 use super::search::{
     SearchDedupMode, SearchDegradation, SearchHit, SearchOptions, SearchSourceMode, SearchStatus,
-    run_context_search_with_preloaded_memories,
+    run_orientation_memory_search,
 };
 use crate::db::{DbConnection, StoredMemory, StoredWorkspace};
 #[cfg(test)]
@@ -653,7 +653,7 @@ fn orient_fast_relevant_content(
         .max(ORIENT_FAST_CONTENT_LIMIT as u32)
         .min(ORIENT_FAST_CANDIDATE_POOL_LIMIT);
     let determinism = Deterministic::from_seed(0);
-    let context_search = run_context_search_with_preloaded_memories(
+    let context_search = run_orientation_memory_search(
         &SearchOptions {
             workspace_path: options.workspace_path.to_path_buf(),
             database_path: Some(database_path),
@@ -676,9 +676,7 @@ fn orient_fast_relevant_content(
             strict_scope: false,
         },
         connection,
-        None,
         &determinism,
-        None,
     )
     .map_err(|error| {
         orient_fast_relevant_unavailable(format!(
@@ -886,6 +884,7 @@ fn orient_fast_relevant_provider_issue(
             | "search_unavailable"
             | "lexical_unavailable"
             | "profile_search_limit_capped"
+            | "search_filter_candidate_budget_exhausted"
             | "scope_metadata_unavailable"
             | "tombstone_visibility_unavailable"
             | "evidence_live_admission_filtered"
@@ -2874,7 +2873,7 @@ mod tests {
         let provider = &source[provider_start..provider_end];
         for required in [
             "DbConnection::open_file_read_only",
-            "run_context_search_with_preloaded_memories",
+            "run_orientation_memory_search",
             "explain: true",
             "source_mode: SearchSourceMode::LexicalOnly",
             "strict_source_mode: true",
@@ -2897,17 +2896,22 @@ mod tests {
                 format!("direct lexical provider contains forbidden path {forbidden:?}"),
             )?;
         }
-        // `connection` is already a `&DbConnection` (shared or owned read-only
-        // handle), so the read connection is passed without a borrow.
+        let search = include_str!("search.rs");
+        let entry = search
+            .split_once("fn run_orientation_memory_search(")
+            .and_then(|(_, rest)| rest.split_once("async fn run_context_candidate_search("))
+            .map(|(body, _)| body)
+            .ok_or("missing read-only orientation search entry")?;
         ensure(
-            provider.contains(
-                "\n        connection,\n        None,\n        &determinism,\n        None,",
-            ),
+            provider.contains("\n        connection,\n        &determinism,")
+                && entry.split_whitespace().collect::<String>().contains(
+                    "read_connection,None,None,rerank_seed,None,None,SearchSelection::Orientation,",
+                ),
             "direct lexical provider must pass no audit connection and no embedder override"
                 .to_owned(),
         )?;
         let search_offset = provider
-            .find("let context_search = run_context_search_with_preloaded_memories")
+            .find("let context_search = run_orientation_memory_search")
             .ok_or_else(|| "context_search construction missing".to_owned())?;
         let degradation_offset = provider
             .find("context_search\n        .report\n        .degraded")

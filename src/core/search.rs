@@ -3073,6 +3073,7 @@ enum SearchCandidateFilter<'a> {
     Workspace {
         connection: &'a DbConnection,
         filters: SearchMemoryFilters<'a>,
+        memory_only: bool,
     },
     Global(&'a BTreeSet<String>),
 }
@@ -3100,8 +3101,11 @@ impl SearchCandidateFilter<'_> {
             Self::Workspace {
                 connection,
                 filters,
+                memory_only,
             } => {
-                if filters.is_empty() {
+                if *memory_only && !hit.doc_id.starts_with("mem_") {
+                    Ok(false)
+                } else if filters.is_empty() {
                     Ok(true)
                 } else {
                     typed_memory_hit_matches(connection, hit, filters.kind, filters.fields)
@@ -10370,6 +10374,55 @@ pub(crate) async fn run_context_search_with_prepared_generation(
     prepared_generation: Option<PreparedSearchGeneration>,
     pool_probe: Option<&mut CandidatePoolProbe>,
 ) -> Result<ContextSearchReport, SearchError> {
+    run_context_candidate_search(
+        cx,
+        options,
+        read_connection,
+        audit_connection,
+        workspace_state,
+        rerank_seed,
+        fast_embedder_override,
+        prepared_generation,
+        SearchSelection::Candidates(pool_probe),
+    )
+    .await
+}
+
+/// Fast orientation renders stored memories only. Apply that restriction in
+/// candidate collection so other document types cannot spend its result slots.
+pub(crate) fn run_orientation_memory_search(
+    options: &SearchOptions,
+    read_connection: &DbConnection,
+    determinism: &Deterministic<Seed>,
+) -> Result<ContextSearchReport, SearchError> {
+    let rerank_seed = determinism.shared_child("search.rerank");
+    with_search_root(|cx| async move {
+        run_context_candidate_search(
+            &cx,
+            options,
+            read_connection,
+            None,
+            None,
+            rerank_seed,
+            None,
+            None,
+            SearchSelection::Orientation,
+        )
+        .await
+    })
+}
+
+async fn run_context_candidate_search(
+    cx: &asupersync::Cx,
+    options: &SearchOptions,
+    read_connection: &DbConnection,
+    audit_connection: Option<&DbConnection>,
+    workspace_state: Option<&SearchWorkspaceProbeState>,
+    rerank_seed: Deterministic<Seed>,
+    fast_embedder_override: Option<Arc<dyn crate::search::Embedder>>,
+    prepared_generation: Option<PreparedSearchGeneration>,
+    selection: SearchSelection<'_>,
+) -> Result<ContextSearchReport, SearchError> {
     // Context candidate conversion batch-loads memories itself, so passthrough
     // swarm/workspace scopes do not need search-analysis metadata on every hit.
     let mut audit_ids = SearchAuditIdSource::Ambient;
@@ -10389,7 +10442,7 @@ pub(crate) async fn run_context_search_with_prepared_generation(
         prepared_generation,
         // Read-only, deferred and saved packs must consume the same ranked
         // candidates. Opening the audit writer only controls recording.
-        SearchSelection::Candidates(pool_probe),
+        selection,
     )
     .await?;
     Ok(ContextSearchReport {
@@ -11572,6 +11625,7 @@ pub(crate) struct CandidatePoolProbe {
 enum SearchSelection<'a> {
     Page,
     Candidates(Option<&'a mut CandidatePoolProbe>),
+    Orientation,
 }
 
 impl SearchSelection<'_> {
@@ -11944,7 +11998,8 @@ async fn run_search_inner_with_performance(
     prepared_generation: Option<PreparedSearchGeneration>,
     mut selection: SearchSelection<'_>,
 ) -> Result<SearchPerformanceRun, SearchError> {
-    let retrieval_only = matches!(selection, SearchSelection::Candidates(_));
+    let retrieval_only = !matches!(selection, SearchSelection::Page);
+    let memory_only = matches!(selection, SearchSelection::Orientation);
     let model_free_empty_generation = matches!(
         prepared_generation.as_ref(),
         Some(PreparedSearchGeneration::Empty(_))
@@ -12451,6 +12506,7 @@ async fn run_search_inner_with_performance(
             Some(connection) => SearchCandidateFilter::Workspace {
                 connection,
                 filters: memory_filters,
+                memory_only,
             },
             None if memory_filters.is_empty() => SearchCandidateFilter::Unfiltered,
             None => {
@@ -12503,6 +12559,9 @@ async fn run_search_inner_with_performance(
                 ..
             } = retrieval;
             degraded.extend(retrieval_degraded);
+            if !indexed_retrieval && memory_only {
+                raw_hits.retain(|hit| hit.doc_id.starts_with("mem_"));
+            }
             // Indexed retrieval already refilled and filtered its candidate
             // pool under the generation lease. Complete source snapshots have
             // no truncated index pool to widen; filter those rows here before
@@ -17896,7 +17955,14 @@ async fn search_filtered_sync_with_performance(
     // neither audits nor downstream scoring run until collection finishes.
     #[cfg(unix)]
     let _generation_lease = pin_search_generation(cx, index_dir).await?;
-    let ceiling = FILTERED_SEARCH_CANDIDATE_CEILING.max(matching_limit);
+    // A transcript-heavy workspace may have few matching memories. Bound
+    // SessionStart to two doublings, even when no memory matches at all.
+    let ceiling = match candidate_filter {
+        SearchCandidateFilter::Workspace {
+            memory_only: true, ..
+        } => matching_limit.saturating_mul(4).max(1),
+        _ => FILTERED_SEARCH_CANDIDATE_CEILING.max(matching_limit),
+    };
     let mut candidate_limit = matching_limit.max(1);
     let matching_limit = candidate_filter.matching_limit(matching_limit);
     let fast_embedder_override = if source_mode.uses_embeddings() {
@@ -20625,6 +20691,10 @@ mod tests {
 
         impl Fixture {
             fn new() -> Self {
+                Self::with_message_count(3)
+            }
+
+            fn with_message_count(message_count: u32) -> Self {
                 let root = tempfile::tempdir().expect("fixture directory");
                 let workspace = root.path().canonicalize().expect("canonical workspace");
                 std::fs::create_dir(workspace.join(".ee")).expect("store directory");
@@ -22525,7 +22595,7 @@ mod tests {
                         model: None,
                         started_at: None,
                         ended_at: None,
-                        message_count: 3,
+                        message_count,
                         token_count: None,
                         content_hash: format!("blake3:{}", blake3::hash(b"exclusion-session")),
                         metadata_json: None,
@@ -22654,6 +22724,87 @@ mod tests {
                 assert!(
                     !report.results.iter().any(|hit| hit.doc_id == id),
                     "leaked {id}"
+                );
+            }
+        }
+
+        #[test]
+        fn fast_orientation_finds_a_memory_behind_mixed_lexical_hits() {
+            use crate::core::orient::{
+                OrientFastContentOptions, orient_fast_content_with_connection,
+            };
+
+            const TARGET: &str = "mem_00000000000000000000000897";
+            let mut fixture = Fixture::with_message_count(10);
+            let content = format!(
+                "windlass maintenance {}",
+                "documented procedure ".repeat(30)
+            );
+            fixture
+                .db
+                .insert_memory(TARGET, &test_memory_input(&fixture.workspace_id, &content))
+                .expect("store the only matching memory");
+            for line in 3..=10 {
+                fixture
+                    .db
+                    .insert_evidence_span(
+                        &format!("ev_{:026}", 900 + line),
+                        &Fixture::evidence_input(
+                            &fixture.workspace_id,
+                            line,
+                            &format!("windlass windlass windlass {line}"),
+                            Vec::new(),
+                        ),
+                    )
+                    .expect("store a stronger lexical match");
+            }
+            fixture.rebuild();
+            let options = &mut fixture.options;
+            options.query = "windlass".to_owned();
+            options.limit = 5;
+            options.speed = SpeedMode::Instant;
+            options.source_mode = SearchSourceMode::LexicalOnly;
+            options.strict_source_mode = true;
+            options.explain = true;
+            let mixed = run_context_search_with_preloaded_memories(
+                options,
+                &fixture.db,
+                None,
+                &Deterministic::from_seed(0),
+                None,
+            )
+            .expect("mixed context search");
+            assert_eq!(mixed.report.results.len(), 5);
+            assert!(
+                mixed
+                    .report
+                    .results
+                    .iter()
+                    .all(|hit| hit.doc_id.starts_with("ev_"))
+            );
+
+            for (task, expected) in [("windlass", TARGET), ("copper kestrel -legacy", MEMORY)] {
+                let report = orient_fast_content_with_connection(
+                    &OrientFastContentOptions {
+                        workspace_path: &options.workspace_path,
+                        database_path: options.database_path.as_deref(),
+                        index_dir: options.index_dir.as_deref(),
+                        task,
+                        max_tokens: 1072,
+                        candidate_pool: options.limit,
+                    },
+                    Some(&fixture.db),
+                );
+                assert_eq!(report.relevant.len(), 1, "{report:?}");
+                let item = &report.relevant[0];
+                assert_eq!(item.id, expected);
+                assert!(!item.provenance.is_empty() && !item.why.is_empty());
+                assert!(
+                    report
+                        .issues
+                        .iter()
+                        .all(|issue| issue.status != "metadata_unavailable"),
+                    "{report:?}"
                 );
             }
         }
