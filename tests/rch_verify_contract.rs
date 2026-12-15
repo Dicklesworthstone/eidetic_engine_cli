@@ -6452,11 +6452,18 @@ fn remote_deadline_needs_a_terminal_marker_and_matching_exit() -> TestResult {
         "[RCH] remote worker-a exceeded its configured deadline (exit 137); not retrying";
     let killed = "[RCH] remote worker-a failed (exit 137)";
     let nested = format!("{deadline}\n{killed}");
+    let retry = "WARN: Prelaunch RCH-E330 disk refusal before build start\n\
+                 [RCH] retry on eligible worker worker-a (attempt 2/3)";
+    let retried_deadline = format!("{retry}\n{deadline}");
+    let retried_failure =
+        format!("{retry}\ntest sample ... FAILED\n[RCH] remote worker-a failed (exit 101)");
     for (output, exit, timed_out) in [
         (deadline, 137, true),
         (killed, 137, false),
         (nested.as_str(), 137, false),
         (deadline, 101, false),
+        (retried_deadline.as_str(), 137, true),
+        (retried_failure.as_str(), 101, false),
     ] {
         let (status, stdout, _) = run_script_with_env(
             &[
@@ -6475,11 +6482,22 @@ fn remote_deadline_needs_a_terminal_marker_and_matching_exit() -> TestResult {
         )?;
         let report: Value = serde_json::from_str(&stdout)
             .map_err(|error| format!("parse deadline receipt: {error}"))?;
+        let timeout_codes = report["degraded_codes"]
+            .as_array()
+            .ok_or("missing degraded codes")?
+            .iter()
+            .filter(|code| code.as_str() == Some("rch_verify_capacity_or_timeout"))
+            .count();
+        let expected = if timed_out {
+            "capacity_or_timeout"
+        } else {
+            "remote_failure"
+        };
         if status.code() != Some(exit)
             || report["exit_code"] != exit
             || report["timed_out"] != timed_out
-            || (report["status"] == "capacity_or_timeout") != timed_out
-            || degraded_contains(&report, "rch_verify_capacity_or_timeout")? != timed_out
+            || report["status"] != expected
+            || timeout_codes != usize::from(timed_out)
         {
             return Err(format!(
                 "wrong verdict for exit {exit} and {output}: {report}"

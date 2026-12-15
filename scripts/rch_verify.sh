@@ -2055,7 +2055,9 @@ is_explicit_capacity_admission_output() {
 # build reservations and protected floor". A capacity condition that clears as other
 # builds retire their reservations. No test runs.
 is_remote_disk_budget_refusal_output() {
-    grep -Eq 'RCH-E330|remote_build_disk_budget_exceeded'
+    # RCH may relocate the build after an admission refusal. An earlier
+    # worker's E330 must not hide a test failure on the worker that ran it.
+    tail -n 1 | grep -Eq '^\[RCH\] remote [A-Za-z0-9_.-]+ stopped \[RCH-E330\]: '
 }
 
 is_client_daemon_unknown_variant_output() {
