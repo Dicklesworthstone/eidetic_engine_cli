@@ -56,6 +56,8 @@ FUNCTION = re.compile(r"^(?:function\s+)?(\w+)\s*\(\s*\)\s*\{")
 CAPTURE = re.compile(
     r'^(?:(?:local|export|readonly|declare)\s+)?[A-Za-z_]\w*="?\$\(\s*(\w+)(?=[\s)])'
 )
+CONDITION_CALL = re.compile(r"^(?:if|elif|while|until)\s+(?:!\s+)?(\w+)(?=[\s;]|$)")
+CASE_CALL = re.compile(r"^[\w.*?|/-]+\)\s+(\w+)(?:\s+[^;&|]*)?\s*;;(?:\s*#.*)?$")
 SPAWN = re.compile(
     r"""(?:^|\$\(|[;&|]\s*|\b(?:if|then|exec|command|env|e2e_log_command)\s+)"""
     r"""(?:!\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"""
@@ -138,23 +140,33 @@ def check_commands(
             # invalidate setup that preceded it.
             branches[-1][0].intersection_update(loaded)
             branches[-1][1].intersection_update(exported)
-            loaded, exported = branches[-1]
-            if word in ("else", "elif"):
-                loaded, exported = loaded.copy(), exported.copy()
-            else:
+            # Keep the caller's sets alive across nested branch joins.
+            # Rebinding here would lose a later unset when the call returns.
+            loaded.intersection_update(branches[-1][0])
+            exported.intersection_update(branches[-1][1])
+            if word not in ("else", "elif"):
                 branches.pop()
         # In result="$(read_pack ...)" the function runs now, with a copy
         # of the current environment. Its exports cannot protect later calls
         # in the parent. A quoted literal such as '$(read_pack)' does not run.
         capture = CAPTURE.match(line)
-        if capture and capture[1] in functions and capture[1] not in callers:
-            name = capture[1]
+        # A condition can dispatch a scenario, and an inline case arm can
+        # call it in turn. Inspect possible calls without crediting setup
+        # from a skipped arm. Unlike a substitution, a branch can unset a
+        # root in the current shell.
+        call = capture or CONDITION_CALL.match(line) or CASE_CALL.match(line)
+        if call and call[1] in functions and call[1] not in callers:
+            name = call[1]
+            child_loaded, child_exported = loaded.copy(), exported.copy()
             child = check_commands(
-                functions[name], functions, loaded.copy(), exported.copy(), (*callers, name)
+                functions[name], functions, child_loaded, child_exported, (*callers, name)
             )
             if child == "unisolated":
                 return child
             dispatched |= child == "isolated"
+            if not capture:
+                loaded.intersection_update(child_loaded)
+                exported.intersection_update(child_exported)
         # Substitutions in a setup argument execute before the helper.
         if SPAWN.search(line) and "$(" in line and not ROOTS <= exported:
             return "unisolated"
@@ -384,6 +396,10 @@ def self_test() -> int:
     spawn = '"$EE_BIN" remember sample --json\n'
     reader = 'read_pack() { "$EE_BIN" pack query; }\n'
     capture = 'result="$(read_pack "$query")"\n'
+    scenario = (
+        'dispatch() {\ncase "$1" in\nread|show) read_pack ;;\nesac\n}\n'
+        'if ! dispatch "$mode"; then\nexit 1\nfi\n'
+    )
     exports = "".join(f'export {name}="$scratch/{name}"\n' for name in sorted(ROOTS))
     for label, script in (
         ("prefix", exports.replace("export HOME=", "export HOST_HOME=") + spawn),
@@ -418,11 +434,27 @@ def self_test() -> int:
             source + setup + "run() { ee status; }\nrun\nunset HOME\nrun\n",
         ),
         ("bare command", "ee init --workspace ."),
+        ("condition calls reader", reader + "if read_pack; then\ntrue\nfi\n"),
+        ("case dispatch before setup", reader + source + scenario + setup),
+        (
+            "skipped case cannot establish setup",
+            source + "prepare() { " + setup.strip() + '; }\ncase "$1" in\nx) prepare ;;\nesac\n' + spawn,
+        ),
+        (
+            "case can unset a root",
+            source + setup + 'clear_root() { unset HOME; }\ncase "$1" in\nx) clear_root ;;\nesac\n' + spawn,
+        ),
+        (
+            "nested branch preserves a later unset",
+            source + setup + 'clear_root() {\nif true; then\ntrue\nfi\nunset HOME\n}\n'
+            'case "$1" in\nx) clear_root ;;\nesac\n' + spawn,
+        ),
     ):
         arm(label, isolation_status(script) == "unisolated")
     for label, script in (
         ("five exported roots", exports + spawn),
         ("captured call after setup", reader + source + setup + capture),
+        ("condition and case dispatch after setup", reader + source + setup + scenario),
         ("literal capture", reader + "text='$(read_pack)'\n" + source + setup + spawn),
         (
             "subshell unset cannot change parent",
