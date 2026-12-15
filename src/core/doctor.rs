@@ -3860,6 +3860,29 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
             ),
         ));
     }
+    // Reject redirects and incomplete headers before an engine open can
+    // create or recover a sidecar. A short WAL may be transient, so leave
+    // the store intact and do not infer corruption or recommend a reset.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path = database_path.as_os_str().to_owned();
+        path.push(suffix);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => {
+                return unavailable(format!("the {suffix} sidecar is not a regular file"));
+            }
+            Ok(meta) if suffix == "-wal" && (1..32).contains(&meta.len()) => {
+                return unavailable(format!(
+                    "the WAL sidecar has an incomplete header ({} bytes). Preserve the store and retry after writers finish",
+                    meta.len()
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return unavailable(format!("cannot inspect the {suffix} sidecar: {error}"));
+            }
+        }
+    }
     None
 }
 
@@ -4571,13 +4594,35 @@ fn check_wal_pressure(workspace_path: Option<&Path>) -> CheckResult {
     };
     // bd-xa6ud / bd-wswg0: gathering WAL status opens the store; leave an
     // empty or damaged one untouched. The database check reports the damage.
-    if let Some((_, reason)) = database_unreadable(workspace_path) {
-        return CheckResult::ok(
-            "wal_pressure",
-            format!("WAL pressure not inspected: {reason}; see the database check."),
-        );
-    }
-    let wal = crate::core::status::WalStatusReport::gather(Some(workspace_path));
+    let path = match probe_database_path(workspace_path) {
+        Ok(path) => path,
+        Err((_, reason)) => {
+            return CheckResult::ok(
+                "wal_pressure",
+                format!("WAL pressure not inspected: {reason}; see the database check."),
+            );
+        }
+    };
+    // The general status collector resolves its own path and treats failed
+    // reads as zeros. Only a fresh workspace can use the empty inventory.
+    let wal = if matches!(path.try_exists(), Ok(false)) {
+        crate::core::status::WalStatusReport::default()
+    } else {
+        match DbConnection::open_file_read_only(&path).and_then(|db| db.wal_status()) {
+            Ok(status) => crate::core::status::WalStatusReport::from_wal_status_with_database(
+                status,
+                crate::core::status::wal_checkpoint_bytes_threshold(),
+                &path,
+            ),
+            Err(_) => {
+                return CheckResult::warning(
+                    "wal_pressure",
+                    "WAL pressure not inspected because the selected database could not be read.",
+                    error_codes::DATABASE_UNAVAILABLE,
+                );
+            }
+        }
+    };
     if !wal.exceeds_database_size() {
         return CheckResult::ok(
             "wal_pressure",
@@ -7529,6 +7574,47 @@ mod tests {
             std::fs::read(orphan).map_err(|error| error.to_string())?,
             wal
         );
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_leaves_a_partial_wal_and_its_main_database_untouched() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = root.path();
+        let seed_path = workspace.join("seed.db");
+        let seed = DbConnection::open_file(&seed_path).map_err(|error| error.to_string())?;
+        seed.migrate().map_err(|error| error.to_string())?;
+        seed.wal_checkpoint(crate::db::WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
+        let store = workspace.join(".ee");
+        std::fs::create_dir(&store).map_err(|error| error.to_string())?;
+        let database = store.join("ee.db");
+        let original = std::fs::read(seed_path).map_err(|error| error.to_string())?;
+        std::fs::write(&database, &original).map_err(|error| error.to_string())?;
+        assert_eq!(unreadable_database_file(&database), None);
+        let wal = store.join("ee.db-wal");
+        let fragment = [0x37_u8; 31];
+        std::fs::write(&wal, fragment).map_err(|error| error.to_string())?;
+        let check = check_database(Some(workspace));
+        assert_eq!(check.error_code, Some(error_codes::DATABASE_UNAVAILABLE));
+        assert!(check.message.contains("incomplete header"));
+        let pressure = check_wal_pressure(Some(workspace));
+        assert!(pressure.message.contains("not inspected"));
+        let report = IntegrityDiagnosticsReport::gather(&IntegrityDiagnosticsOptions {
+            workspace_path: workspace.to_owned(),
+            database_path: Some(database.clone()),
+            workspace_id: TEST_WORKSPACE_ID.to_owned(),
+            sample_size: 1,
+            create_canary: true,
+            dry_run: false,
+        });
+        assert_eq!(report.canary.status, IntegrityCanaryStatus::Skipped);
+        assert_eq!(std::fs::read(wal).map_err(|e| e.to_string())?, fragment);
+        assert_eq!(
+            std::fs::read(database).map_err(|e| e.to_string())?,
+            original
+        );
+        assert!(!store.join("ee.db-shm").exists());
         Ok(())
     }
 
