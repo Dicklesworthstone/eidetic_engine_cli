@@ -2629,6 +2629,22 @@ pub const fn agent_mail_snapshot_producer_command_template() -> &'static str {
     AGENT_MAIL_SNAPSHOT_PRODUCER_COMMAND
 }
 
+/// The display template needs a human-supplied identity. The producer also
+/// accepts AGENT_MAIL_AGENT or AGENT_NAME and refuses to run without one.
+/// Keep this form display-only until the caller reviews the session identity.
+pub(crate) fn agent_mail_snapshot_session_argv() -> Vec<String> {
+    [
+        "scripts/agent_mail_snapshot.sh",
+        "--project",
+        ".",
+        "--json",
+        "--output",
+        AGENT_MAIL_SNAPSHOT_TEMPLATE_PATH,
+    ]
+    .map(str::to_owned)
+    .into()
+}
+
 #[must_use]
 pub fn agent_mail_snapshot_brief_retry_command_template() -> String {
     format!(

@@ -444,7 +444,7 @@
         {
           "kind": "rerun_snapshot",
           "safetyClass": "read_only_probe",
-          "executionBoundary": "agent_may_run",
+          "executionBoundary": "agent_after_review",
           "description": "Regenerate redacted coordination evidence such as an Agent Mail snapshot.",
           "requiresFreshAuthority": false
         },
@@ -484,13 +484,13 @@
           "title": "Regenerate Agent Mail evidence",
           "safety": {
             "safetyClass": "read_only_probe",
-            "copySafety": "safe_structured_argv",
+            "copySafety": "display_only",
             "mutatesState": false,
             "mutatesTrackerState": false,
             "mutatesExternalState": false,
             "requiresHumanApproval": false,
             "preflightRequired": false,
-            "executionBoundary": "agent_may_run"
+            "executionBoundary": "agent_after_review"
           },
           "commandAction": {
             "commandId": "agent_mail_snapshot_refresh",
@@ -499,18 +499,16 @@
               "scripts/agent_mail_snapshot.sh",
               "--project",
               ".",
-              "--agent",
-              "<AGENT_NAME>",
               "--json",
               "--output",
               "/private/tmp/ee-agent-mail-snapshot.json"
             ],
             "shellRequired": false,
-            "copySafety": "safe_structured_argv",
+            "copySafety": "display_only",
             "mutatesState": false,
             "requiredSubstrate": "agent-mail",
             "when": "before_claim_gate_retry",
-            "rationale": "Refresh redacted Agent Mail evidence without sending, acknowledging, or reserving."
+            "rationale": "Supply your Agent Mail identity or verify AGENT_MAIL_AGENT or AGENT_NAME before generating a redacted snapshot."
           },
           "manualStep": null,
           "sourceRefs": ["source:agent_mail"],

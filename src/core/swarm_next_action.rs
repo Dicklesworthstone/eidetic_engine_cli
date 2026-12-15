@@ -29,12 +29,14 @@ use crate::core::install::{
 };
 use crate::core::preflight_guard::classify_repair_command_for_preflight;
 use crate::core::swarm_brief::{
-    DEFAULT_SWARM_SOURCE_COMMAND_TIMEOUT_MS, SwarmBriefBead, SwarmBriefCollectOptions,
-    SwarmBriefCommandError, SwarmBriefCommandOutput, SwarmBriefCommandRunner, SwarmBriefCommit,
-    SwarmBriefDegradation, SwarmBriefFileReservation, SwarmBriefFileSurfaceRisk,
-    SwarmBriefHostProfileSummary, SwarmBriefReport, SwarmBriefSourceKind, SwarmBriefSourceStatus,
-    SwarmBriefThreadSummary, agent_mail_snapshot_brief_retry_command_template,
-    agent_mail_snapshot_producer_command_template, collect_swarm_brief, parse_beads_json,
+    AGENT_MAIL_SNAPSHOT_TEMPLATE_PATH, DEFAULT_SWARM_SOURCE_COMMAND_TIMEOUT_MS, SwarmBriefBead,
+    SwarmBriefCollectOptions, SwarmBriefCommandError, SwarmBriefCommandOutput,
+    SwarmBriefCommandRunner, SwarmBriefCommit, SwarmBriefDegradation, SwarmBriefFileReservation,
+    SwarmBriefFileSurfaceRisk, SwarmBriefHostProfileSummary, SwarmBriefReport,
+    SwarmBriefSourceKind, SwarmBriefSourceStatus, SwarmBriefThreadSummary,
+    agent_mail_snapshot_brief_retry_command_template,
+    agent_mail_snapshot_producer_command_template, agent_mail_snapshot_session_argv,
+    collect_swarm_brief, parse_beads_json,
 };
 use crate::core::verify_ledger::{RchVerifyRunView, list_rch_verify_blockers};
 use crate::db::DbConnection;
@@ -63,8 +65,6 @@ const EXTERNAL_AGENT_SPACE_ROOT: &str = "/Volumes/USBNVME16TB/temp_agent_space";
 const AGENT_MAIL_UNAVAILABLE_CODE: &str = "agent_mail_unavailable";
 const BEADS_TRACKER_METADATA_DRIFT_CODE: &str = "beads_tracker_metadata_drift";
 const AGENT_MAIL_SEMANTIC_READINESS_FAILED_CODE: &str = "agent_mail_semantic_readiness_failed";
-const AGENT_MAIL_SNAPSHOT_TEMPLATE_AGENT: &str = "<AGENT_NAME>";
-const AGENT_MAIL_SNAPSHOT_TEMPLATE_PATH: &str = "/private/tmp/ee-agent-mail-snapshot.json";
 const CLAIM_GATE_INSTALL_FRESHNESS_REPAIR: &str = "Run ee install check --json --offline, adopt a current artifact, or request an operator exception.";
 
 // ---------------------------------------------------------------------------
@@ -4186,7 +4186,7 @@ fn swarm_repair_plan_action_vocabulary() -> Vec<SwarmRepairPlanActionVocabularyE
         SwarmRepairPlanActionVocabularyEntry {
             kind: "rerun_snapshot",
             safety_class: "read_only_probe",
-            execution_boundary: "agent_may_run",
+            execution_boundary: "agent_after_review",
             description: "Regenerate redacted coordination evidence such as an Agent Mail snapshot.",
             requires_fresh_authority: false,
         },
@@ -4381,7 +4381,11 @@ fn swarm_repair_plan_actions(
             20,
             "rerun_snapshot",
             "Regenerate Agent Mail evidence",
-            repair_plan_safety_read_only(),
+            SwarmRepairPlanActionSafety {
+                copy_safety: "display_only",
+                execution_boundary: "agent_after_review",
+                ..repair_plan_safety_read_only()
+            },
             Some(repair_plan_agent_mail_snapshot_action()),
             None,
             vec!["source:agent_mail".to_owned()],
@@ -4730,23 +4734,9 @@ const fn repair_plan_safety_human_only() -> SwarmRepairPlanActionSafety {
 fn repair_plan_agent_mail_snapshot_action() -> SwarmWorkPacketCommandAction {
     SwarmWorkPacketCommandAction {
         command_id: "agent_mail_snapshot_refresh",
-        display_command: "scripts/agent_mail_snapshot.sh --project . --agent <AGENT_NAME> --json --output /private/tmp/ee-agent-mail-snapshot.json".to_owned(),
-        argv: vec![
-            "scripts/agent_mail_snapshot.sh".to_owned(),
-            "--project".to_owned(),
-            ".".to_owned(),
-            "--agent".to_owned(),
-            "<AGENT_NAME>".to_owned(),
-            "--json".to_owned(),
-            "--output".to_owned(),
-            "/private/tmp/ee-agent-mail-snapshot.json".to_owned(),
-        ],
-        shell_required: false,
-        copy_safety: "safe_structured_argv",
-        mutates_state: false,
         required_substrate: "agent-mail",
         when: "before_claim_gate_retry",
-        rationale: "Refresh redacted Agent Mail evidence without sending, acknowledging, or reserving.",
+        ..agent_mail_snapshot_generate_command_action()
     }
 }
 
@@ -8051,24 +8041,17 @@ fn agent_mail_fallback_actions(
 }
 
 fn agent_mail_snapshot_generate_command_action() -> SwarmWorkPacketCommandAction {
-    work_packet_command_action(
-        "agent_mail_snapshot_generate",
-        agent_mail_snapshot_producer_command_template(),
-        &[
-            "scripts/agent_mail_snapshot.sh",
-            "--project",
-            ".",
-            "--agent",
-            AGENT_MAIL_SNAPSHOT_TEMPLATE_AGENT,
-            "--json",
-            "--output",
-            AGENT_MAIL_SNAPSHOT_TEMPLATE_PATH,
-        ],
-        false,
-        "agent_mail",
-        "before_claim",
-        "Generate read-only redacted Agent Mail evidence before treating coordination as empty.",
-    )
+    SwarmWorkPacketCommandAction {
+        command_id: "agent_mail_snapshot_generate",
+        display_command: agent_mail_snapshot_producer_command_template().to_owned(),
+        argv: agent_mail_snapshot_session_argv(),
+        shell_required: false,
+        copy_safety: "display_only",
+        mutates_state: false,
+        required_substrate: "agent_mail",
+        when: "before_claim",
+        rationale: "Supply your Agent Mail identity or verify AGENT_MAIL_AGENT or AGENT_NAME before generating a redacted snapshot.",
+    }
 }
 
 fn agent_mail_snapshot_retry_brief_command_action() -> SwarmWorkPacketCommandAction {
@@ -15102,13 +15085,32 @@ mod tests {
         assert_eq!(agent_mail.status, "unavailable");
         assert_eq!(agent_mail.reservation_authoritative, Some(false));
         assert_eq!(agent_mail.inbox_authoritative, Some(false));
-        assert!(agent_mail.fallback_actions.iter().any(|action| {
-            action.kind == "snapshot_missing"
-                && action
-                    .command_action
-                    .as_ref()
-                    .is_some_and(|command| command.command_id == "agent_mail_snapshot_generate")
-        }));
+        let generate = agent_mail
+            .fallback_actions
+            .iter()
+            .find(|action| action.kind == "snapshot_missing")
+            .and_then(|action| action.command_action.as_ref())
+            .expect("snapshot generation action");
+        assert_eq!(generate.command_id, "agent_mail_snapshot_generate");
+        assert_eq!(generate.copy_safety, "display_only");
+        assert!(!generate.shell_required);
+        assert_eq!(
+            generate.argv,
+            [
+                "scripts/agent_mail_snapshot.sh",
+                "--project",
+                ".",
+                "--json",
+                "--output",
+                AGENT_MAIL_SNAPSHOT_TEMPLATE_PATH,
+            ]
+        );
+        assert!(
+            packet
+                .recommended_action
+                .suggested_command_actions
+                .contains(generate)
+        );
         assert!(agent_mail.fallback_actions.iter().any(|action| {
             action.kind == "retry_brief_with_snapshot"
                 && action.command.as_deref().is_some_and(|command| {
@@ -15128,6 +15130,7 @@ mod tests {
         }));
 
         let gate = packet.claim_gate(Some("bd-mail"));
+        assert!(gate.next_command_actions.contains(generate));
         assert!(gate.next_command_actions.iter().any(|action| {
             action.command_id == "agent_mail_snapshot_generate"
                 && action
@@ -15138,6 +15141,8 @@ mod tests {
         }));
         assert!(gate.next_command_actions.iter().any(|action| {
             action.command_id == "swarm_work_packet_retry_with_agent_mail_snapshot"
+                && action.copy_safety == "safe_structured_argv"
+                && !action.argv.is_empty()
                 && action.display_command.contains("--candidate bd-mail")
                 && action.display_command.contains("--agent-mail-snapshot")
                 && !action.mutates_state
@@ -15235,6 +15240,20 @@ mod tests {
         assert!(action_kinds.contains("rerun_snapshot"));
         assert!(action_kinds.contains("repair_agent_mail_archive"));
         assert!(action_kinds.contains("rerun_claim_gate"));
+        let refresh = plan
+            .actions
+            .iter()
+            .find(|action| action.kind == "rerun_snapshot")
+            .expect("snapshot refresh action");
+        assert_eq!(refresh.safety.execution_boundary, "agent_after_review");
+        assert_eq!(refresh.safety.copy_safety, "display_only");
+        let command = refresh.command_action.as_ref().expect("snapshot command");
+        assert_eq!(command.copy_safety, refresh.safety.copy_safety);
+        assert_eq!(command.argv, agent_mail_snapshot_session_argv());
+        assert!(plan.action_vocabulary.iter().any(|entry| {
+            entry.kind == refresh.kind
+                && entry.execution_boundary == refresh.safety.execution_boundary
+        }));
         let archive_repair = plan
             .actions
             .iter()

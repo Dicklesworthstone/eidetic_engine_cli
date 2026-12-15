@@ -13,7 +13,8 @@ use serde_json::Value;
 use crate::core::swarm_brief::{
     SwarmBriefCollectOptions, SwarmBriefCommandRunner, SwarmBriefDegradation, SwarmBriefReport,
     SwarmBriefSourceKind, SwarmBriefSourceSnapshot, SwarmBriefSourceStatus,
-    agent_mail_snapshot_producer_command_template, collect_swarm_brief,
+    agent_mail_snapshot_producer_command_template, agent_mail_snapshot_session_argv,
+    collect_swarm_brief,
 };
 
 pub const ENVIRONMENT_ATTESTATION_SCHEMA_V1: &str = "ee.environment_attestation.v1";
@@ -1590,10 +1591,15 @@ fn recovery_action_for_degradation(
             EnvironmentAttestationRecoveryAction {
                 priority,
                 kind: EnvironmentAttestationRecoveryKind::Coordinate,
-                command: command_action(agent_mail_snapshot_producer_command_template()),
+                command: Some(EnvironmentAttestationCommandAction {
+                    display_command: agent_mail_snapshot_producer_command_template().to_owned(),
+                    argv: agent_mail_snapshot_session_argv(),
+                    shell_required: false,
+                    copy_safety: EnvironmentAttestationCommandCopySafety::DisplayOnly,
+                }),
                 mutates_state: false,
                 required_substrate: EnvironmentAttestationSubstrate::AgentMail,
-                rationale: "Generate a redacted Agent Mail snapshot before treating coordination as empty."
+                rationale: "Verify the session identity before generating a redacted Agent Mail snapshot."
                     .to_owned(),
             }
         }
@@ -2594,6 +2600,12 @@ mod tests {
         );
         assert!(mail_action.display_command.contains("--agent <AGENT_NAME>"));
         assert!(mail_action.display_command.contains("/private/tmp/"));
+        assert_eq!(
+            mail_action.copy_safety,
+            EnvironmentAttestationCommandCopySafety::DisplayOnly
+        );
+        assert_eq!(mail_action.argv, agent_mail_snapshot_session_argv());
+        assert!(!mail_action.shell_required);
         assert_eq!(
             attestation.verdict,
             EnvironmentAttestationVerdict::CoordinateBeforeClaim
