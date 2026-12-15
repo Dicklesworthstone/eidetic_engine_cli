@@ -8933,6 +8933,45 @@ fn synthetic_sync_closure_root_count_is_structured() -> TestResult {
 }
 
 #[test]
+fn checkout_diagnostic_reads_a_full_suite_log_beyond_the_process_argument_limit() -> TestResult {
+    // Construct the log inside bash so the test runner itself never passes
+    // two MiB in argv or the environment.
+    let output = Command::new("bash")
+        .arg("-c")
+        .arg(
+            r#"
+set -euo pipefail
+eval "$(awk '
+    /^(critical_checkout_manifest|remote_checkout_missing_tracked_paths)\(\) \{/ { copy = 1 }
+    copy { print }
+    previous == "PY" && $0 == "}" { copy = 0 }
+    { previous = $0 }
+' "$1")"
+printf -v listing '%2097152s' ''
+empty="$(remote_checkout_missing_tracked_paths "$listing")"
+[[ -z "$empty" ]]
+diagnostic='error[E0583]: create file "src/cache.rs" or "src/cache/mod.rs"'
+remote_checkout_missing_tracked_paths "$listing$diagnostic"
+"#,
+        )
+        .arg("checkout-diagnostic")
+        .arg(script_path())
+        .env("PROJECT_ROOT", repo_root())
+        .env("RCH_VERIFY_GIT_LS_FILES", "src/lib.rs\nsrc/cache/mod.rs")
+        .output()
+        .map_err(|error| format!("start checkout diagnostic: {error}"))?;
+    if !output.status.success() || output.stdout != b"src/cache/mod.rs\n" {
+        return Err(format!(
+            "large-log checkout diagnosis failed ({}) with {} bytes of output: {}",
+            output.status,
+            output.stdout.len(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn synthetic_e0583_for_tracked_module_is_remote_checkout_incomplete() -> TestResult {
     let (status, stdout, _stderr) = run_script_with_env(
         &["--", "cargo", "test", "--test", "context_stream"],

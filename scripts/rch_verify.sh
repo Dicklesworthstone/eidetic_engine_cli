@@ -3205,16 +3205,16 @@ resolve_committed_tree_export_base() {
         export_base="$RCH_VERIFY_COMMITTED_TREE_BASE"
     elif [ "$PINNED_FRANKEN_STACK" -eq 1 ]; then
         project_parent="$(
-            cd "$(dirname "$SOURCE_PROJECT_ROOT")"
+            cd "$(dirname "$SOURCE_PROJECT_ROOT")" || exit 1
             pwd -P
-        )"
+        )" || return 1
         export_base="$project_parent/.ee-rch-committed-tree"
     else
         export_base="${TMPDIR:-/tmp}/ee-rch-committed-tree"
     fi
-    mkdir -p "$export_base"
+    mkdir -p "$export_base" || return 1
     (
-        cd "$export_base"
+        cd "$export_base" || exit 1
         pwd -P
     )
 }
@@ -3253,7 +3253,7 @@ resolve_committed_tree_export_base() {
 # Indeterminate probes do NOT refuse; see the probe's own header for why.
 assert_committed_tree_base_stores_xattrs() {
     [ "$PINNED_FRANKEN_STACK" -eq 1 ] || return 0
-    [ "$(uname -s 2>/dev/null || printf unknown)" = "Darwin" ] || return 0
+    [[ "$(uname -s 2>/dev/null)" == Darwin ]] || return 0
 
     . "$SCRIPT_DIR/lib/appledouble_sidecar_probe.sh" 2>/dev/null || return 0
 
@@ -4337,7 +4337,7 @@ materialize_pinned_franken_stack() {
             marker="$cache_repository/ee-franken-stack-cache"
             if [ -e "$cache_repository" ]; then
                 if [ ! -d "$cache_repository" ] \
-                    || [ "$(git -C "$cache_repository" rev-parse --is-bare-repository 2>/dev/null || true)" != "true" ] \
+                    || [[ "$(git -C "$cache_repository" rev-parse --is-bare-repository 2>/dev/null)" != true ]] \
                     || [ ! -f "$marker" ] \
                     || [ "$(< "$marker")" != "$repository"$'\t'"$expected_origin" ]; then
                     FRANKEN_STACK_JSON="$(mark_franken_stack_materialization_failed "managed cache path has unexpected provenance: $repository")"
@@ -5138,14 +5138,17 @@ PY
 }
 
 remote_checkout_missing_tracked_paths() {
-    CHECKOUT_OUTPUT="${1:-}" \
+    # A full test listing exceeds execve's environment limit. Save the
+    # pipe on fd 3 before replacing stdin with the Python source.
+    printf '%s' "${1:-}" | \
     CRITICAL_MANIFEST="$(critical_checkout_manifest)" \
-    python3 - <<'PY'
+    python3 - 3<&0 <<'PY'
 import os
 import re
 
 ansi = re.compile(r"\x1b\[[0-9;]*m")
-text = ansi.sub("", os.environ.get("CHECKOUT_OUTPUT", ""))
+with os.fdopen(3, encoding="utf-8", errors="replace") as transcript:
+    text = ansi.sub("", transcript.read())
 manifest = {
     line.strip()
     for line in os.environ.get("CRITICAL_MANIFEST", "").splitlines()
@@ -5180,7 +5183,7 @@ rch_canonical_project_root() {
     fi
     if [ -d "$topology_root" ]; then
         (
-            cd "$topology_root"
+            cd "$topology_root" || exit 1
             pwd -P
         )
     else
