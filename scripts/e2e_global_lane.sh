@@ -74,19 +74,12 @@ RETENTION_MANIFEST="${ROOT}/e2e_retention_manifest.json"
 # EE_EMBED_DOWNLOAD=off so this harness never downloads a 512 MB copy of
 # potion-multilingual-128M/model.safetensors into TMPDIR.
 HOST_XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
-if [[ -z "${EE_EMBED_MODEL_DIR:-}" && -d "${HOST_XDG_DATA_HOME}/ee/models" ]]; then
+if [[ -z "${EE_EMBED_MODEL_DIR:-}" && -z "${EE_EMBED_MODEL_FIXTURE_DIR:-}" && -d "${HOST_XDG_DATA_HOME}/ee/models" ]]; then
     export EE_EMBED_MODEL_DIR="${HOST_XDG_DATA_HOME}/ee/models"
 fi
-export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
 
 # Hermetic user-global store: the global tier resolves under XDG_DATA_HOME.
-ee_clear_storage_overrides
-export HOME="${ROOT}/home"
-export XDG_DATA_HOME="${ROOT}/xdg"
-export XDG_CONFIG_HOME="${ROOT}/xdg-config"
-export XDG_CACHE_HOME="${ROOT}/xdg-cache"
-export XDG_STATE_HOME="${ROOT}/xdg-state"
-mkdir -p "${HOME}" "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}" "${XDG_CACHE_HOME}" "${XDG_STATE_HOME}" || exit 3
+ee_isolate_data_dirs "${ROOT}"
 
 EE_BIN="$(ee_resolve_fixture_binary e2e_global_lane "${EE_BIN:-${EE_BINARY:-}}")"
 if [[ "${EE_BIN}" == */* ]]; then

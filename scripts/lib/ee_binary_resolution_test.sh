@@ -51,7 +51,10 @@ mkdir -p "$FAKE_BIN"
     export EE_FLIGHT_RECORDER_DIR=parent EE_L2_PACK_CACHE_DIR=parent EE_AMBIENT_CONTEXT_STATE_DIR=parent
     export EE_ALLOW_TRACKED_STORE=1 EE_REFLECTION_HMAC_KEY_PATH=parent EE_REFLECTION_HMAC_KEY_ID=parent
     export EE_EMBED_MODEL_FIXTURE_DIR="$SCRATCH_ROOT/models"
-    unset EE_EMBED_MODEL_DIR EE_EMBED_DOWNLOAD
+    export EE_EMBED_BACKEND=remote EE_EMBED_REMOTE_URL=http://127.0.0.1:1
+    export EE_EMBED_REMOTE_MODEL=synthetic EE_EMBED_REMOTE_DIMENSION=128
+    export EE_EMBED_REMOTE_API_KEY=synthetic EE_EMBED_DOWNLOAD=auto
+    unset EE_EMBED_MODEL_DIR
     ee_isolate_data_dirs "$SCRATCH_ROOT/child"
     assert_eq "$USERPROFILE" "$HOME" "isolate the platform home"
     for dir in "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"; do
@@ -59,20 +62,33 @@ mkdir -p "$FAKE_BIN"
     done
     for var in EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
-        EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_DIR EE_AMBIENT_CONTEXT_STATE_DIR; do
+        EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_DIR EE_AMBIENT_CONTEXT_STATE_DIR \
+        EE_EMBED_BACKEND EE_EMBED_REMOTE_URL EE_EMBED_REMOTE_MODEL \
+        EE_EMBED_REMOTE_DIMENSION EE_EMBED_REMOTE_API_KEY; do
         if [[ -n "${!var+x}" ]]; then
             printf 'FAIL inherited storage override %s\n' "$var" >&2
             exit 1
         fi
     done
     assert_eq "$EE_EMBED_MODEL_DIR" "$EE_EMBED_MODEL_FIXTURE_DIR" "isolated model fixture"
-    assert_eq "$EE_EMBED_DOWNLOAD" off "isolated download default"
+    assert_eq "$EE_EMBED_DOWNLOAD" off "ignore host download policy"
+    export EE_EMBED_MODEL_DIR="$SCRATCH_ROOT/explicit"
     ee_isolate_data_dirs "$SCRATCH_ROOT/epic" --hidden
+    assert_eq "$EE_EMBED_MODEL_DIR" "$SCRATCH_ROOT/explicit" "preserve explicit local model"
     assert_eq "$HOME" "$SCRATCH_ROOT/epic/.home" "overhaul hidden home"
     assert_eq "$XDG_CONFIG_HOME" "$SCRATCH_ROOT/epic/.xdg/config" "overhaul hidden config"
 )
 
-for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR; do
+(
+    export HOME="$SCRATCH_ROOT/host" XDG_DATA_HOME="$SCRATCH_ROOT/host-data" EE_EMBED_DOWNLOAD=auto
+    HOME=prefix XDG_DATA_HOME=prefix EE_EMBED_DOWNLOAD=auto ee_isolate_data_dirs "$SCRATCH_ROOT/prefix"
+    assert_eq "$HOME" "$SCRATCH_ROOT/prefix/home" "function assignment cannot restore parent HOME"
+    assert_eq "$XDG_DATA_HOME" "$SCRATCH_ROOT/prefix/xdg/data" "function assignment cannot restore parent data"
+    assert_eq "$EE_EMBED_DOWNLOAD" off "function assignment cannot restore downloads"
+)
+
+for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR \
+    EE_EMBED_BACKEND EE_EMBED_REMOTE_API_KEY EE_EMBED_DOWNLOAD; do
     rc=0
     (
         set +e

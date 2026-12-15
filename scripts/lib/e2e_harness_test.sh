@@ -141,22 +141,34 @@ fi
     source scripts/lib/e2e_harness.sh >/dev/null 2>&1
     HARNESS_TEST_NAME="xdg_isolation"
     orig_home="${HOME:-/orig/home}"
-    export HOME="$orig_home"
+    export HOME="$orig_home" USERPROFILE="/orig/platform-home"
     export XDG_DATA_HOME="/orig/xdg-data"
-    unset EE_EMBED_DOWNLOAD
+    unset EE_EMBED_DOWNLOAD EE_EMBED_MODEL_DIR
+    export EE_EMBED_MODEL_FIXTURE_DIR="$WORK/models"
+    ws_isolated=
     with_temp_workspace ws_isolated
-    if [ "$HOME" != "$ws_isolated/home" ] || [ "$XDG_DATA_HOME" != "$ws_isolated/xdg/data" ] \
+    if [ -z "$ws_isolated" ] || [ "$HOME" != "$ws_isolated/home" ] || [ "$XDG_DATA_HOME" != "$ws_isolated/xdg/data" ] \
         || [ "$XDG_CONFIG_HOME" != "$ws_isolated/xdg/config" ] \
         || [ "$XDG_CACHE_HOME" != "$ws_isolated/xdg/cache" ] \
         || [ "$XDG_STATE_HOME" != "$ws_isolated/xdg/state" ] \
+        || [ "${USERPROFILE:-}" != "$HOME" ] \
+        || [ "${EE_EMBED_MODEL_DIR:-}" != "$EE_EMBED_MODEL_FIXTURE_DIR" ] \
         || [ "${EE_EMBED_DOWNLOAD:-}" != "off" ]; then
         exit 1
     fi
     end_temp_workspace
     if [ "$HOME" != "$orig_home" ] || [ "$XDG_DATA_HOME" != "/orig/xdg-data" ] \
-        || [ -n "${EE_EMBED_DOWNLOAD+set}" ]; then
+        || [ "${USERPROFILE:-}" != "/orig/platform-home" ] \
+        || [ -n "${EE_EMBED_MODEL_DIR+set}" ] || [ -n "${EE_EMBED_DOWNLOAD+set}" ]; then
         exit 2
     fi
+    unset USERPROFILE
+    export EE_EMBED_MODEL_DIR="$WORK/explicit"
+    ws_second=
+    with_temp_workspace ws_second
+    [ -n "$ws_second" ] && [ "${USERPROFILE:-}" = "$ws_second/home" ] || exit 3
+    end_temp_workspace
+    [ -z "${USERPROFILE+set}" ] && [ "${EE_EMBED_MODEL_DIR:-}" = "$WORK/explicit" ] || exit 4
 )
 if [ "$?" = "0" ]; then
     printf '  ok    %-30s with_temp_workspace isolates and restores HOME/XDG_*\n' "xdg_isolation"
