@@ -81,12 +81,12 @@ for var in HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_D
     assert_eq "$rc" 3 "refuse read-only $var before a child can inherit it"
 done
 
-for link in root home xdg xdg/config xdg/data/ee .home .xdg .xdg/state .xdg/cache/ee; do
+for link in root root-dot home xdg xdg/config xdg/data/ee .home .xdg .xdg/state .xdg/cache/ee; do
     case_dir="$(mktemp -d "$SCRATCH_ROOT/isolation.XXXXXX")"
     target="$case_dir/outside"
     workspace="$case_dir/ws"
     mkdir "$target"
-    if [ "$link" = root ]; then
+    if [[ "$link" = root || "$link" = root-dot ]]; then
         ln -s "$target" "$workspace"
     else
         mkdir -p "$(dirname "$workspace/$link")"
@@ -94,15 +94,24 @@ for link in root home xdg xdg/config xdg/data/ee .home .xdg .xdg/state .xdg/cach
     fi
     layout=""
     if [[ "$link" == .* ]]; then layout=--hidden; fi
+    suffix="//"
+    if [ "$link" = root-dot ]; then suffix="//.//./."; layout=--hidden; fi
     rc=0
     (
         set +e
-        ee_isolate_data_dirs "$workspace//" "$layout"
+        ee_isolate_data_dirs "$workspace$suffix" "$layout"
         exit 0
     ) 2>"$case_dir/isolation.err" || rc=$?
     assert_eq "$rc" 3 "reject linked $link before launch"
     assert_silent "$(find "$target" -mindepth 1 -print)" "linked $link destination unchanged"
 done
+
+(
+    clean_root="$(mktemp -d "$SCRATCH_ROOT/real.XXXXXX")"
+    ee_isolate_data_dirs "$clean_root//.//./."
+    assert_eq "$HOME" "$clean_root/home" "normalize a real directory with trailing dots"
+    assert_eq "$XDG_DATA_HOME" "$clean_root/xdg/data" "use normalized data path"
+)
 
 cat >"$FAKE_BIN/cargo" <<'SH'
 #!/usr/bin/env bash

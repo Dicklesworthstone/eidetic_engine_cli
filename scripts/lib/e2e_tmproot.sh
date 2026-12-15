@@ -72,7 +72,19 @@ ee_clear_storage_overrides() {
 # read or mutate the runner host's ~/.local/share/ee store or model cache (bd-xuznt).
 ee_isolate_data_dirs() {
     local root="${1:?ee_isolate_data_dirs: root directory required}"
-    while [[ "$root" != / && "$root" == */ ]]; do root="${root%/}"; done
+    # Both a trailing slash and a final /. force a directory lookup before
+    # -L sees the root. Strip only these no-op suffixes, never resolve links.
+    while [[ "$root" != / ]]; do
+        case "$root" in
+            */) root="${root%/}" ;;
+            */.) root="${root%.}" ;;
+            *) break ;;
+        esac
+    done
+    if [[ "$root" == / ]]; then
+        printf 'Cannot use the filesystem root for ee test storage.\n' >&2
+        exit 3
+    fi
     local home_dir="$root/home" xdg_dir="$root/xdg"
     if [ "${2:-}" = --hidden ]; then
         home_dir="$root/.home"
