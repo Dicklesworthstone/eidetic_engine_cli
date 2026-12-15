@@ -2012,7 +2012,7 @@ def verify_retention_samples(samples: list[dict[str, Any]], observed: dict[str, 
             not _is_strict_int(item.get("write")) or item["write"] != number
             or not _is_strict_int(generation) or not previous < generation < 2 ** 64
             or not _is_strict_int(retained) or not 0 <= retained <= 2
-            or not retention_inventory_ok(item, samples[number - 2] if number > 1 else None)
+            or not retention_inventory_ok(samples, number - 1)
             or type(elapsed) not in (float, int) or not 0 < elapsed < math.inf
         ):
             raise ValueError(f"invalid publication or retention at write {number}")
@@ -2550,8 +2550,8 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
         probe.verified_write_point(report, measure)
         if "real_corpus_retention" in observations:
             states = remaining.pop("retention.index")
-            if not isinstance(states, list) or len(states) != 201:
-                raise ValueError("retention requires a baseline and all 200 publications")
+            if not isinstance(states, list) or len(states) != 202:
+                raise ValueError("retention requires a baseline, 200 publications and a post-read inventory")
             same(metrics["retention"], probe.measure_retention(measure, iter(states).__next__),
                  "retained publications")
 
@@ -3394,13 +3394,29 @@ def self_test() -> int:
                 check(label, valid)
 
         check_series(qualified, "200 advancing publications within the retained limit pass", valid=True)
+        prefilled = copy.deepcopy(qualified)
+        prefilled["metrics"]["retention"][0].update(
+            retained=2, retained_generations=[1, 0], retained_logical_bytes=1536,
+        )
+        check_series(prefilled, "first write can displace an index with existing history", valid=True)
+        prefilled["metrics"]["retention"][1]["retained_logical_bytes"] = 1024 + 1536
+        check_series(prefilled, "second write cannot keep all bytes after dropping a generation")
+        forged = copy.deepcopy(qualified)
+        forged["metrics"]["retention"][1]["retained_logical_bytes"] += 1
+        check_series(forged, "second write must preserve the sole baseline copy's size")
+        for count in (0, 1):
+            forged = copy.deepcopy(qualified)
+            forged["metrics"]["retention"][-1].update(
+                retained=count, retained_generations=[200][:count], retained_logical_bytes=count * 1024,
+            )
+            check_series(forged, f"last publication cannot drop to {count} rollback points")
         corpus_refused("retention summary alone cannot qualify without retained writes", qualified)
         forged = copy.deepcopy(qualified)
         forged["enforced_checks"]["checks"][-1]["observed"]["writes"] = 200.0
         check_series(forged, "retention rejects a non-integer observation")
         for key, value in (("write", 1), ("generation", 3), ("retained", 3), ("seconds", False),
                            ("retained_generations", [200, 198]), ("index_logical_bytes", True),
-                           ("retained_logical_bytes", 0)):
+                           ("retained_logical_bytes", 0), ("retained_logical_bytes", 2049)):
             forged = copy.deepcopy(qualified)
             forged["metrics"]["retention"][-1][key] = value
             check_series(forged, f"retention rejects bad {key} despite a pass flag")

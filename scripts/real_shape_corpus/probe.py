@@ -12,8 +12,9 @@ malformed JSON).
     probe.py --self-test [--ee target/debug/ee]
 
 Add --qualify-retention to measure 200 publications after the retrieval and
-learning checks. Per-write logical bytes count each file path, including shared
-segments. They do not estimate reclaimable space. The isolated run holds no
+learning checks. The probe looks up writes 1, 100 and 200 by lexical search
+and checks the index inventory again. Per-write logical bytes count each file
+path, including shared segments. They do not estimate reclaimable space. The isolated run holds no
 reader lease across writes and grants no retention exemptions.
 A single run records three raw write timings at one scale.
 For write-cost scaling, retain real CASS runs with --keep --target-records
@@ -2365,14 +2366,14 @@ def measure_retention(measure, snapshot):
                     or type(row.get("logical_bytes")) is not int or row["logical_bytes"] <= 0):
                 raise Harness(f"invalid retention inventory at publication {number}")
         live = state["index"]
-        old = [row for name, row in state.items() if name != "index"]
-        retained = sorted((row["generation"] for row in old), reverse=True)
-        if len(retained) != len(set(retained)) or any(g >= live["generation"] for g in retained):
+        old = sorted(((row["generation"], row["logical_bytes"])
+                      for name, row in state.items() if name != "index"), reverse=True)
+        if len({g for g, _ in old}) != len(old) or any(g >= live["generation"] for g, _ in old):
             raise Harness(f"duplicate or future retained generation at publication {number}")
-        return live, retained, sum(row["logical_bytes"] for row in old)
+        return (live["generation"], live["logical_bytes"]), old
 
-    previous, history, _ = published(0)
-    samples, written = [], set()
+    previous, history = published(0)
+    samples, written, readbacks = [], set(), {}
     for number in range(1, 201):
         content = f"Generation retention sample {number}: verify the published index."
         _, payload, elapsed = measure(f"retention.{number}", [
@@ -2383,33 +2384,63 @@ def measure_retention(measure, snapshot):
                 or data.get("kind") != "fact" or memory in written):
             raise Harness(f"retention write {number} did not index a distinct memory")
         written.add(memory)
-        live, retained, retained_bytes = published(number)
-        if live["generation"] <= previous["generation"]:
+        if number in (1, 100, 200):
+            readbacks[number] = (memory, content)
+        live, retained = published(number)
+        if live[0] <= previous[0]:
             raise Harness(f"retention write {number} did not advance the index")
-        # Directory suffixes are recycled. Only generation metadata tells
-        # whether an older entry displaced a more recent rollback point.
-        if retained != [previous["generation"], *history][:len(retained)]:
-            raise Harness(f"retention write {number} did not keep the newest generations")
-        samples.append(dict(write=number, generation=live["generation"], retained=len(retained),
-                            retained_generations=retained, index_logical_bytes=live["logical_bytes"],
-                            retained_logical_bytes=retained_bytes, seconds=elapsed))
+        # Directory suffixes are recycled. Match each displaced generation
+        # and its size, even if two changes cancel out in the total. Keep
+        # excess copies visible to the separate upper-bound check.
+        expected = [previous, *history]
+        if len(retained) < min(2, len(expected)) or retained != expected[:len(retained)]:
+            raise Harness(f"retention write {number} lost or changed a rollback generation")
+        samples.append(dict(write=number, generation=live[0], retained=len(retained),
+                            retained_generations=[g for g, _ in retained], index_logical_bytes=live[1],
+                            retained_logical_bytes=sum(size for _, size in retained), seconds=elapsed))
         previous, history = live, retained
+
+    # A metadata advance alone does not prove that the live index can
+    # retrieve the earliest, middle and newest writes after reclamation.
+    for number, (memory, content) in readbacks.items():
+        code, payload, _ = measure(f"retention.read.{number}", [
+            "search", content, "--source-mode", "lexical_only", "--limit", "5"])
+        hits = measured_rows("search", code, payload, "")
+        if (payload["data"].get("query") != content or len(hits) > 5
+                or not any(hit["docId"] == memory and hit.get("memoryId") == memory
+                           and hit.get("content") == content and hit.get("source") == "lexical"
+                           for hit in hits)):
+            raise Harness(f"retention readback did not recover write {number}")
+    if published("after readback") != (previous, history):
+        raise Harness("retention readback changed the index inventory")
     return samples
 
 
-def retention_inventory_ok(row, previous):
-    """Validate the reported sizes and newest-first generation identities."""
+def retention_inventory_ok(samples, index):
+    """Reconcile a summary row with the preceding verified publications."""
+    row = samples[index]
     history = row.get("retained_generations")
     size = row.get("retained_logical_bytes")
-    if (not isinstance(history, list) or len(history) != row["retained"]
+    if (not isinstance(history, list) or not history or len(history) != row["retained"]
             or any(type(g) is not int or not 0 <= g < row["generation"] for g in history)
             or history != sorted(set(history), reverse=True)
             or type(row.get("index_logical_bytes")) is not int or row["index_logical_bytes"] <= 0
-            or type(size) is not int or size < 0 or bool(size) != bool(history)):
+            or type(size) is not int or size < len(history)):
         return False
-    if previous is None:
+    if index == 0:
+        # The baseline is available only during raw measurement replay.
         return True
-    return history == [previous["generation"], *previous["retained_generations"]][:len(history)]
+    previous = samples[index - 1]
+    if history != [previous["generation"], previous["retained_generations"][0]]:
+        return False
+    older_bytes = size - previous["index_logical_bytes"]
+    if index == 1:
+        # The baseline's live copy is now the fallback. Its individual
+        # size is known only if it was the sole copy at the first write.
+        if previous["retained"] == 1:
+            return older_bytes == previous["retained_logical_bytes"]
+        return 0 < older_bytes < previous["retained_logical_bytes"]
+    return older_bytes == samples[index - 2]["index_logical_bytes"]
 
 
 def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_latency=False):
@@ -2527,7 +2558,7 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
             isinstance(row, dict) and type(row.get("write")) is int and row["write"] == number
             and type(row.get("generation")) is int and 0 <= row["generation"] < 2 ** 64
             and type(row.get("retained")) is int and row["retained"] >= 0
-            and retention_inventory_ok(row, samples[number - 2] if number > 1 else None)
+            and retention_inventory_ok(samples, number - 1)
             and type(row.get("seconds")) in (int, float) and 0 < row["seconds"] < math.inf
             for number, row in enumerate(samples, 1)
         )
@@ -2535,7 +2566,7 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
         generations = [row["generation"] for row in samples] if valid else []
         peak = max((row["retained"] for row in samples), default=None) if valid else None
         record("real_corpus_retention", "enforce", {"writes": writes, "peak": peak},
-               "200 advancing publications, at most 2 retained generations",
+               "200 advancing publications keeping the newest two generations when available",
                valid and writes == 200 and peak <= 2
                and all(a < b for a, b in zip(generations, generations[1:])))
 
@@ -2572,7 +2603,7 @@ def main():
     parser.add_argument("--wcs-runs", nargs=2, metavar=("SMALL", "LARGE"),
                         help="retained 1k and 50k real-CASS summary.json paths for the 5k write slope")
     parser.add_argument("--qualify-retention", action="store_true",
-                        help="perform 200 additional writes on the isolated store after measuring quality")
+                        help="measure 200 indexed writes and verify lexical readback of writes 1, 100 and 200")
     parser.add_argument("--compare-recovery", action="store_true",
                         help="compare fixed-time packs and searches on the workstation profile (96 candidates, 1600 tokens), "
                              "then explain still-admitted evidence omissions with why-not")
@@ -4404,32 +4435,62 @@ def self_test(ee=None, keep=False):
                                 (".000", False), (".0001", False), (".backup", False)]:
             arm(f"retention directory index.previous{suffix}", retained_index_name("index.previous" + suffix) is allowed)
 
-        def retention_control(*, baseline=0, duplicate=False, indexed=True, altered=None):
+        def retention_control(*, baseline=0, duplicate=False, indexed=True, altered=None,
+                              missing=(), swap_bytes=False, wrong_read=None, republished=False):
             def states():
                 yield {"index": dict(generation=baseline, logical_bytes=20)}
                 for number in range(1, 201):
                     state = {"index": dict(generation=number, logical_bytes=20 + number),
                              "index.previous": dict(generation=number - 1, logical_bytes=19 + number)}
+                    if number >= 2:
+                        state["index.previous.001"] = dict(generation=number - 2, logical_bytes=18 + number)
                     if number == 200 and altered:
                         state["index.previous"].update(altered)
+                    if number == 200:
+                        for name in missing:
+                            state.pop(name)
+                        if swap_bytes:
+                            state["index.previous"]["logical_bytes"] += 1
+                            state["index.previous.001"]["logical_bytes"] -= 1
                     yield state
+                if republished:
+                    state["index"]["generation"] += 1
+                yield state
 
-            def write(name, command):
+            def measure(name, command):
+                if command[0] == "search":
+                    number = int(name.rsplit(".", 1)[1])
+                    memory = f"mem_{number:026d}"
+                    hit = dict(docId=memory, memoryId=memory, source="lexical", content=command[1],
+                               score=1.0, relevanceScore=1.0)
+                    if wrong_read == number:
+                        hit["memoryId"] = "mem_" + "0" * 26
+                    return 0, dict(success=True, data=dict(query=command[1], status="success",
+                                   resultCount=1, results=[hit])), 0.1
                 number = 1 if duplicate else int(name.split(".")[1])
                 return 0, dict(data=dict(memoryId=f"mem_{number:026d}", content=command[1],
                                          indexStatus="indexed" if indexed else "pending",
                                          level="semantic", kind="fact", persisted=True, dry_run=False)), 0.1
 
-            return measure_retention(write, states().__next__)
+            return measure_retention(measure, states().__next__)
 
         publications = retention_control()
         arm("200 distinct indexed memories advance the baseline",
-            len(publications) == 200 and publications[-1]["retained_generations"] == [199]
+            len(publications) == 200 and publications[0]["retained_generations"] == [0]
+            and publications[-1]["retained_generations"] == [199, 198]
             and publications[-1]["index_logical_bytes"] == 220
-            and publications[-1]["retained_logical_bytes"] == 219)
+            and publications[-1]["retained_logical_bytes"] == 437)
         for label, fields in (("stale first publication", {"baseline": 1}),
                               ("repeated memory", {"duplicate": True}),
-                              ("stale rollback point", {"altered": dict(generation=198)}),
+                              ("duplicate rollback point", {"altered": dict(generation=198)}),
+                              ("stale rollback point", {"altered": dict(generation=197)}),
+                              ("missing older rollback point", {"missing": ("index.previous.001",)}),
+                              ("lost rollback history", {"missing": ("index.previous", "index.previous.001")}),
+                              ("same total with changed generation sizes", {"swap_bytes": True}),
+                              ("lost first write", {"wrong_read": 1}),
+                              ("lost middle write", {"wrong_read": 100}),
+                              ("lost newest write", {"wrong_read": 200}),
+                              ("readback republished the index", {"republished": True}),
                               ("future rollback point", {"altered": dict(generation=201)}),
                               ("boolean logical size", {"altered": dict(logical_bytes=True)}),
                               ("pending index", {"indexed": False})):
@@ -4447,7 +4508,10 @@ def self_test(ee=None, keep=False):
             ("wrong ordinal", publications[:-1] + [dict(publications[-1], write=199)], False),
             ("boolean count", publications[:-1] + [dict(publications[-1], retained=True)], False),
             ("empty retained bytes", publications[:-1] + [dict(publications[-1], retained_logical_bytes=0)], False),
-            ("wrong retained identity", publications[:-1] + [dict(publications[-1], retained_generations=[197])], False),
+            ("wrong retained identity", publications[:-1] + [dict(publications[-1], retained_generations=[199, 197])], False),
+            ("wrong retained total", publications[:-1] + [dict(publications[-1], retained_logical_bytes=438)], False),
+            ("lost fallback", publications[:-1] + [dict(publications[-1], retained=1,
+                retained_generations=[199], retained_logical_bytes=219)], False),
             ("missing latency", publications[:-1] + [dict(publications[-1], seconds=None)], False),
         ):
             result = evaluate_enforced_metrics(dict(sample_metrics, retention=rows), 123, 40)
