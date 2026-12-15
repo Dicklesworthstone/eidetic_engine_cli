@@ -164,11 +164,16 @@ remembered_id() {
 }
 
 search_succeeded() {
-    succeeded search && jq -e '
-        .data | .errors == [] and (.results | type == "array")
-        and .resultCount == (.results | length)
-        and .status == (if .resultCount == 0 then "no_results" else "success" end)
-        and all(.results[]; .docId | type == "string" and length > 0)
+    # The optional global lane can be skipped in an otherwise successful
+    # response. Only the opted-out workspace should report a disabled lane.
+    succeeded search && jq -e --arg lane "${1:-enabled}" '
+        all(.degraded[]?, .data.degraded[]?;
+            .code != "global_lane_migration_required" and .code != "scope_metadata_unavailable"
+            and ($lane == "disabled" or .code != "global_lane_disabled"))
+        and (.data | .errors == [] and (.results | type == "array")
+            and .resultCount == (.results | length)
+            and .status == (if .resultCount == 0 then "no_results" else "success" end)
+            and all(.results[]; .docId | type == "string" and length > 0))
     ' "${LAST_STDOUT}" >/dev/null 2>&1
 }
 
@@ -357,7 +362,7 @@ succeeded "config set" && event participate_false_set pass \
     || event participate_false_set fail "config set exit ${LAST_EXIT}: $(head -c 200 "${LAST_STDOUT}")"
 
 run_ee search "never git reset hard shared trees" --workspace "${WS_C}" --json
-if ! search_succeeded; then
+if ! search_succeeded disabled; then
     event participate_false_isolated_and_honest fail "invalid search response (exit ${LAST_EXIT})"
 elif ! no_global_hits; then
     event participate_false_isolated_and_honest fail "global row in opted-out workspace"
