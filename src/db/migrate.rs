@@ -34,8 +34,8 @@ use crate::db::shard::{
     ShardFanoutPreservedSourceReport,
 };
 use crate::db::{
-    DatabaseConfig, DbConnection, DbError, DbOperation, MIGRATIONS, MigrationRecord,
-    StoredAuditEntry, WalCheckpointMode, compute_audit_row_hash,
+    DbConnection, DbError, DbOperation, MIGRATIONS, MigrationRecord, StoredAuditEntry,
+    WalCheckpointMode, compute_audit_row_hash,
 };
 use crate::models::DomainError;
 
@@ -192,7 +192,9 @@ pub fn plan_shard_fanout_migration_from_database(
     shards_dir_override: Option<PathBuf>,
 ) -> Result<ShardFanoutMigrationPlan, DomainError> {
     let mut workspaces = Vec::new();
-    let source_exists = source_database_path.exists();
+    let source_exists = source_database_path.try_exists().map_err(|error| {
+        storage_error(format!("Cannot inspect migration source: {error}"), None)
+    })?;
     // Keep the workspace inventory, row counts and physical digest on the
     // same side of any ee writer's commit.
     let plan_guard = if source_exists {
@@ -253,6 +255,13 @@ pub fn plan_shard_fanout_migration_from_database(
 
     if let Some(source) = source.as_ref() {
         annotate_workspace_row_counts(source, &mut plan)?;
+    } else {
+        plan.blockers.push(shard::ShardFanoutDegradation::new(
+            "shard_fanout_source_missing",
+            "high",
+            "The selected source database does not exist.",
+            "Check the workspace and database path before retrying the dry run.",
+        ));
     }
     drop(plan_guard);
     for (index, blocker) in destination_blockers(&plan)? {
@@ -377,16 +386,15 @@ pub fn apply_shard_fanout_migration(
         })?;
     let source_tables = source_user_tables(&source)?;
 
-    let catalog =
-        DbConnection::open(DatabaseConfig::file(catalog_path.clone())).map_err(|error| {
-            storage_error(
-                format!(
-                    "Failed to open shard fan-out catalog {}: {error}",
-                    catalog_path.display()
-                ),
-                Some("Inspect catalog directory permissions and rerun the migration.".to_owned()),
-            )
-        })?;
+    let catalog = DbConnection::open_file(catalog_path).map_err(|error| {
+        storage_error(
+            format!(
+                "Failed to open shard fan-out catalog {}: {error}",
+                catalog_path.display()
+            ),
+            Some("Inspect catalog directory permissions and rerun the migration.".to_owned()),
+        )
+    })?;
     ensure_catalog_schema(&catalog)?;
 
     let mut outcomes = Vec::with_capacity(plan.workspaces.len());
@@ -586,7 +594,7 @@ fn copy_workspace_to_shard(
         ));
     }
 
-    let target = DbConnection::open(DatabaseConfig::file(shard_path.clone())).map_err(|error| {
+    let target = DbConnection::open_file(shard_path).map_err(|error| {
         storage_error(
             format!(
                 "Failed to open shard database {}: {error}",
@@ -914,7 +922,7 @@ fn catalog_target_hash(
     shard_path: &Path,
 ) -> Result<Option<String>, DomainError> {
     let sql = format!(
-        "SELECT target_database_hash, migration_state, shard_path, source_database_path, source_database_hash FROM {} WHERE workspace_id = ?1",
+        "SELECT target_database_hash, migration_state, shard_path, source_database_path, source_database_hash, shard_id, catalog_schema_version, rollback_available, last_verified_hashes FROM {} WHERE workspace_id = ?1",
         sqlite_identifier(CATALOG_TABLE)
     );
     let rows = catalog
@@ -932,7 +940,16 @@ fn catalog_target_hash(
         && field(3) == Some(path_string(&workspace.source_database_path)?.as_str())
         && field(4).is_some()
         && field(4) == workspace.source_hash.as_deref()
+        && field(5) == workspace.shard_id.as_deref()
+        && row.get(6).and_then(sql_count_value_to_u64)
+            == Some(u64::from(SHARD_FANOUT_CATALOG_SCHEMA_VERSION))
+        && row.get(7).and_then(sql_count_value_to_u64) == Some(1)
         && let Some(hash) = field(0).filter(|hash| !hash.is_empty())
+        && let Some(hashes) =
+            field(8).and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        && hashes["targetDatabaseHash"].as_str() == Some(hash)
+        && hashes["sourceDatabaseHash"].as_str() == field(4)
+        && hashes["preservedSourceHash"].as_str() == field(4)
     {
         return Ok(Some(hash.to_owned()));
     }
@@ -1714,6 +1731,23 @@ mod tests {
     }
 
     #[test]
+    fn shard_fanout_missing_source_blocks_before_creating_destinations() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let source = temp.path().join("absent.db");
+        let destination = temp.path().join("data");
+        let plan = plan_shard_fanout_migration_from_database(
+            source.clone(),
+            Some(destination.join("shards")),
+        )
+        .map_err(|error| error.to_string())?;
+        let report = apply_shard_fanout_migration(&plan).map_err(|error| error.to_string())?;
+        assert_eq!(report.outcome, ShardFanoutMigrationOutcome::Blocked);
+        assert_eq!(report.degraded[0].code, "shard_fanout_source_missing");
+        assert!(!source.exists() && !destination.exists());
+        Ok(())
+    }
+
+    #[test]
     fn apply_refuses_to_advance_when_plan_blockers_present() {
         let plan = blocking_plan();
         let report =
@@ -1985,6 +2019,18 @@ mod tests {
             shard::SHARD_FANOUT_ROUTING_UNSUPPORTED_CODE
         );
         assert_eq!(first.catalog_rows_written, 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in plan.catalog_path.iter().chain(
+                plan.workspaces
+                    .iter()
+                    .filter_map(|row| row.shard_path.as_ref()),
+            ) {
+                let meta = fs::metadata(path).map_err(|error| error.to_string())?;
+                assert_eq!(meta.permissions().mode() & 0o077, 0, "{}", path.display());
+            }
+        }
         assert!(
             first
                 .preserved_source
@@ -2157,6 +2203,21 @@ mod tests {
             "apply report must surface SHARD_FANOUT_TARGET_HASH_MISMATCH_CODE in degraded[]"
         );
 
+        // A matching target file alone cannot override contradictory
+        // receipts. Break only the hash record for the untouched workspace.
+        let catalog = DbConnection::open_file(plan.catalog_path.as_ref().ok_or("no catalog")?)
+            .map_err(|error| error.to_string())?;
+        catalog
+            .execute_raw(&format!(
+                "UPDATE shard_fanout_catalog SET last_verified_hashes = '{{}}' WHERE workspace_id = '{WSP_B}'"
+            ))
+            .map_err(|error| error.to_string())?;
+        catalog
+            .wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|error| error.to_string())?;
+        drop(catalog);
+        let error = apply_shard_fanout_migration(&plan).expect_err("inconsistent receipt");
+        assert!(error.to_string().contains("mismatched shard receipt"));
         Ok(())
     }
 
@@ -2177,8 +2238,8 @@ mod tests {
                 .to_string()
                 .contains("Shard row-count verification failed")
         );
-        let shard = DbConnection::open(DatabaseConfig::read_only_file(shard_path))
-            .map_err(|error| error.to_string())?;
+        let shard =
+            DbConnection::open_file_read_only(shard_path).map_err(|error| error.to_string())?;
         for table in ["workspaces", "memories", "pack_items", "audit_log"] {
             assert_eq!(
                 scalar_count(&shard, &format!("SELECT COUNT(*) FROM {table}"))?,
