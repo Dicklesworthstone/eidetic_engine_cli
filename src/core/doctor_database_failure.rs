@@ -316,7 +316,7 @@ mod tests {
             "database_unavailable",
             "database_migration_drift",
         ] {
-            let dispatch = fix_dispatch_for_finding(Path::new("workspace"), finding)
+            let dispatch = fix_dispatch_for_finding(Path::new("workspace"), finding, None)
                 .expect("registered guidance dispatcher");
             assert_eq!(dispatch.finding_code, finding);
             assert_eq!(

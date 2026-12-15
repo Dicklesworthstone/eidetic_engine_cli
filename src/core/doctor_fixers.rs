@@ -24,9 +24,92 @@
 //! `Op::EmitDiagnostic { code, severity }` so the detector and fixer
 //! layers stay symmetric.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::doctor_runtime::Op;
+
+/// Authoritative side established for a Beads tracker workspace before any
+/// drift guidance is selected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BeadsTrackerAuthority {
+    /// SQLite database is established as authoritative and healthy; JSONL
+    /// export lags behind DB state with no unimported external JSONL changes.
+    DatabaseAuthoritative,
+    /// Workspace is configured as JSONL-authoritative (e.g. `no-db` /
+    /// `authority: jsonl`) or JSONL holds unimported changes; exporting DB
+    /// over JSONL is refused.
+    JsonlAuthoritative,
+    /// Authority cannot be safely established (e.g. merge conflict artifacts,
+    /// DB integrity failure, unreadable store, or two-way divergence).
+    Ambiguous,
+}
+
+/// Typed diagnostic evidence captured by a detector and carried into central
+/// doctor repair dispatch. No repair that depends on detector-derived inputs
+/// (row count, change summary, marker path, or backup label) may dispatch
+/// without verified evidence.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FixEvidence {
+    /// Evidence for `schema_migration_pending`.
+    #[serde(rename_all = "camelCase")]
+    SchemaMigration {
+        current_version: u32,
+        target_version: String,
+    },
+    /// Evidence for `beads_jsonl_drift`.
+    #[serde(rename_all = "camelCase")]
+    BeadsJsonlDrift {
+        authority: BeadsTrackerAuthority,
+        expected_row_count: usize,
+        jsonl_row_count: usize,
+        jsonl_blake3: String,
+        db_fingerprint: String,
+        drift_reason: String,
+    },
+    /// Evidence for `workspace_config_atomic_rewrite_needed`.
+    #[serde(rename_all = "camelCase")]
+    WorkspaceConfigAtomicRewrite {
+        config_path: PathBuf,
+        config_blake3: String,
+        retired_key: String,
+        summary: String,
+    },
+    /// Evidence for `agent_coordination_stale_lease`.
+    #[serde(rename_all = "camelCase")]
+    AgentCoordinationStaleLease {
+        reservation_marker: PathBuf,
+        marker_blake3: String,
+        holder_agent: String,
+        path_pattern: String,
+        expires_at: String,
+        externally_owned: bool,
+    },
+    /// Evidence for `snapshot_backup_owed`.
+    #[serde(rename_all = "camelCase")]
+    SnapshotBackupOwed {
+        label: String,
+        reason: String,
+        source_db_path: PathBuf,
+        source_db_blake3: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marker_path: Option<PathBuf>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        marker_blake3: Option<String>,
+    },
+}
+
+/// Static capability metadata for a dispatched doctor finding, used by
+/// `ee doctor --capabilities` and mode classification without fabricating
+/// diagnostic evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FixCapability {
+    pub finding: &'static str,
+    pub op_kind: &'static str,
+    pub fix_mode: FixMode,
+    pub requires_evidence: bool,
+}
 
 /// One auto-fix dispatch: the path the fix targets plus the [`Op`] the
 /// caller should hand to `mutate()`.
@@ -40,6 +123,8 @@ pub struct FixerDispatch {
     pub path: PathBuf,
     /// The `Op` to dispatch through the mutate chokepoint.
     pub op: Op,
+    /// Typed diagnostic evidence that authorized this dispatch, if any.
+    pub evidence: Option<FixEvidence>,
 }
 
 impl FixerDispatch {
@@ -56,7 +141,16 @@ impl FixerDispatch {
             op: Op::Manual {
                 steps: steps.iter().map(|step| (*step).to_string()).collect(),
             },
+            evidence: None,
         }
+    }
+
+    /// Attach typed diagnostic evidence carried from the detector into
+    /// pre-application revalidation and fix receipts.
+    #[must_use]
+    pub fn with_evidence(mut self, evidence: FixEvidence) -> Self {
+        self.evidence = Some(evidence);
+        self
     }
 }
 
@@ -72,6 +166,7 @@ pub fn fix_search_index_stale(workspace_root: &Path) -> FixerDispatch {
         op: Op::RunIndexRebuild {
             steps: search_index_repair_steps(workspace_root),
         },
+        evidence: None,
     }
 }
 
@@ -87,6 +182,7 @@ pub fn fix_search_index_missing(workspace_root: &Path) -> FixerDispatch {
         op: Op::RunIndexRebuild {
             steps: search_index_repair_steps(workspace_root),
         },
+        evidence: None,
     }
 }
 
@@ -244,6 +340,7 @@ pub fn fix_graph_snapshot_stale(workspace_root: &Path) -> FixerDispatch {
                 "Confirm the graph_snapshot check reports that the selected source links match the snapshot. Refresh publication archives the prior snapshot and invalidates its algorithm cache.".to_owned(),
             ],
         },
+        evidence: None,
     }
 }
 
@@ -262,6 +359,7 @@ pub fn fix_wal_checkpoint_pending(workspace_root: &Path) -> FixerDispatch {
                 "Verify `.ee/ee.db-wal` shrinks back to the truncation floor.".to_string(),
             ],
         },
+        evidence: None,
     }
 }
 
@@ -286,12 +384,13 @@ pub fn fix_schema_migration_pending(
                     .to_string(),
             ],
         },
+        evidence: None,
     }
 }
 
 /// FM-SF-02: `.beads/issues.jsonl` content has drifted from the canonical
 /// SQLite source of truth. Auto-fix dispatches a deterministic JSONL
-/// rewrite from the DB.
+/// rewrite guidance plan from the verified DB row count.
 #[must_use]
 pub fn fix_beads_jsonl_drift(workspace_root: &Path, expected_row_count: usize) -> FixerDispatch {
     FixerDispatch {
@@ -302,10 +401,12 @@ pub fn fix_beads_jsonl_drift(workspace_root: &Path, expected_row_count: usize) -
             row_count: expected_row_count,
             steps: vec![
                 "br sync --flush-only".to_string(),
-                "Confirm `br doctor` reports `counts.db_vs_jsonl: Both have N records`."
-                    .to_string(),
+                format!(
+                    "Confirm `br doctor` reports `counts.db_vs_jsonl: Both have {expected_row_count} records`."
+                ),
             ],
         },
+        evidence: None,
     }
 }
 
@@ -322,13 +423,14 @@ pub fn fix_workspace_config_malformed_toml(workspace_root: &Path) -> FixerDispat
         op: Op::QuarantineByRename {
             dest_under_quarantine: PathBuf::from("config.toml"),
         },
+        evidence: None,
     }
 }
 
 /// FM-WC-08: workspace config TOML is structurally valid but a doctor
 /// repair needs to add or update a key in a format-preserving way. Auto-fix
-/// dispatches the atomic rewrite plan; the toml_edit actor performs the
-/// mutation in a follow-up wiring bead.
+/// dispatches the atomic rewrite guidance plan carrying the actual change
+/// summary.
 #[must_use]
 pub fn fix_workspace_config_atomic_rewrite(workspace_root: &Path, summary: &str) -> FixerDispatch {
     FixerDispatch {
@@ -341,6 +443,7 @@ pub fn fix_workspace_config_atomic_rewrite(workspace_root: &Path, summary: &str)
                 "Verify the resulting file parses under ConfigFile::parse.".to_string(),
             ],
         },
+        evidence: None,
     }
 }
 
@@ -353,10 +456,14 @@ pub fn fix_agent_coordination_stale_lease(
     workspace_root: &Path,
     reservation_marker: &Path,
 ) -> FixerDispatch {
-    let rel = reservation_marker
-        .strip_prefix(workspace_root)
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|_| reservation_marker.to_path_buf());
+    let rel = reservation_marker_in_workspace_scope(workspace_root, reservation_marker)
+        .or_else(|| {
+            reservation_marker
+                .strip_prefix(workspace_root)
+                .ok()
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| reservation_marker.to_path_buf());
     FixerDispatch {
         finding_code: "agent_coordination_stale_lease",
         severity: "warning",
@@ -364,6 +471,7 @@ pub fn fix_agent_coordination_stale_lease(
         op: Op::QuarantineByRename {
             dest_under_quarantine: rel,
         },
+        evidence: None,
     }
 }
 
@@ -423,6 +531,7 @@ pub fn fix_snapshot_backup_owed(workspace_root: &Path, label: impl Into<String>)
                 "Verify the backup manifest hash matches the pre-mutation source.".to_string(),
             ],
         },
+        evidence: None,
     }
 }
 
@@ -449,6 +558,7 @@ pub fn fix_state_file_permission_drift(path: impl Into<PathBuf>) -> FixerDispatc
         severity: "warning",
         path: path.into(),
         op: Op::TightenPermissions { mode: 0o600 },
+        evidence: None,
     }
 }
 
@@ -461,6 +571,7 @@ pub fn fix_state_directory_permission_drift(workspace_root: &Path) -> FixerDispa
         severity: "warning",
         path: workspace_root.join(".ee"),
         op: Op::TightenPermissions { mode: 0o700 },
+        evidence: None,
     }
 }
 
@@ -481,6 +592,7 @@ pub fn fix_model_staging_dirs_abandoned(workspace_root: &Path) -> FixerDispatch 
                     .to_owned(),
             ],
         },
+        evidence: None,
     }
 }
 
@@ -541,6 +653,10 @@ pub const FIX_DISPATCHED_FINDINGS: &[&str] = &[
     "state_file_permission_drift",
     "state_directory_permission_drift",
     "policy_safety_inconsistent",
+    "beads_jsonl_drift",
+    "workspace_config_atomic_rewrite_needed",
+    "agent_coordination_stale_lease",
+    "snapshot_backup_owed",
 ];
 
 /// How `ee doctor --fix` treats one failing doctor check.
@@ -618,11 +734,13 @@ pub fn fix_finding_for_check(
         }
     }
     if store_unreadable
-        && (matches!(check_name, "search_index" | "graph_snapshot")
-            || matches!(
-                error_code,
-                Some("EE-E300" | "EE-E301" | "EE-E304" | "EE-E700" | "EE-E205")
-            ))
+        && (matches!(
+            check_name,
+            "search_index" | "graph_snapshot" | "snapshot_backup"
+        ) || matches!(
+            error_code,
+            Some("EE-E300" | "EE-E301" | "EE-E304" | "EE-E700" | "EE-E205" | "EE-E211")
+        ))
     {
         return None;
     }
@@ -699,8 +817,16 @@ pub fn fix_finding_for_check(
         // is the gap this bead exists to close.
         Some("EE-E101") if check_name == "workspace" => Some("workspace_config_malformed_toml"),
         Some("EE-E102") if check_name == "workspace" => Some("policy_safety_inconsistent"),
+        Some("EE-E105") if check_name == "workspace" => {
+            Some("workspace_config_atomic_rewrite_needed")
+        }
+        Some("EE-E210") if check_name == "beads_tracker" => Some("beads_jsonl_drift"),
+        Some("EE-E211") if check_name == "snapshot_backup" => Some("snapshot_backup_owed"),
         Some("EE-E305") if check_name == "model_staging_dirs" => {
             Some("model_staging_dirs_abandoned")
+        }
+        Some("EE-E509") if check_name == "agent_coordination" => {
+            Some("agent_coordination_stale_lease")
         }
         // These findings concern filesystem metadata, so an unreadable store
         // does not suppress them or turn them into a database repair. Guard
@@ -717,10 +843,220 @@ pub fn fix_finding_for_check(
     }
 }
 
-/// The dispatch for a finding [`fix_finding_for_check`] returns; `None` for
-/// any other finding.
+fn path_has_parent_traversal(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn path_matches_workspace_relative(
+    workspace_root: &Path,
+    candidate: &Path,
+    relative: &Path,
+) -> bool {
+    if !candidate.is_absolute() || path_has_parent_traversal(candidate) {
+        return false;
+    }
+    let expected = workspace_root.join(relative);
+    if candidate == expected {
+        return true;
+    }
+    workspace_root
+        .canonicalize()
+        .ok()
+        .is_some_and(|canonical| candidate == canonical.join(relative))
+}
+
+pub(crate) fn reservation_marker_in_workspace_scope(
+    workspace_root: &Path,
+    marker: &Path,
+) -> Option<PathBuf> {
+    if !marker.is_absolute() || path_has_parent_traversal(marker) {
+        return None;
+    }
+    let rel = marker
+        .strip_prefix(workspace_root)
+        .ok()
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            workspace_root
+                .canonicalize()
+                .ok()
+                .and_then(|canonical| marker.strip_prefix(&canonical).ok().map(Path::to_path_buf))
+        })?;
+    let mut components = rel.components();
+    let first = components.next()?.as_os_str();
+    let second = components.next()?.as_os_str();
+    let leaf = components.next()?.as_os_str();
+    if components.next().is_some() {
+        return None;
+    }
+    let in_allowed_dir = first == ".ee"
+        && second == "file_reservations"
+        && Path::new(leaf).extension().is_some_and(|ext| ext == "json");
+    in_allowed_dir.then_some(rel)
+}
+
+fn backup_label_is_valid(label: &str) -> bool {
+    let trimmed = label.trim();
+    !trimmed.is_empty() && trimmed.len() <= 128 && !trimmed.chars().any(char::is_control)
+}
+
+fn compiled_target_migration_version() -> String {
+    crate::db::MIGRATIONS
+        .last()
+        .map(|migration| format!("V{:03}", migration.version()))
+        .unwrap_or_else(|| "V000".to_owned())
+}
+
+/// Static capability metadata for each finding in [`FIX_DISPATCHED_FINDINGS`].
+/// Used by `ee doctor --capabilities` and static mode checks without inventing
+/// detector evidence.
 #[must_use]
-pub fn fix_dispatch_for_finding(workspace_root: &Path, finding: &str) -> Option<FixerDispatch> {
+pub const fn fix_capability_for_finding(finding: &str) -> Option<FixCapability> {
+    match finding.as_bytes() {
+        b"database_empty" => Some(FixCapability {
+            finding: "database_empty",
+            op_kind: "manual",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"database_corrupted" => Some(FixCapability {
+            finding: "database_corrupted",
+            op_kind: "manual",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"database_locked" => Some(FixCapability {
+            finding: "database_locked",
+            op_kind: "manual",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"database_unavailable" => Some(FixCapability {
+            finding: "database_unavailable",
+            op_kind: "manual",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"database_migration_drift" => Some(FixCapability {
+            finding: "database_migration_drift",
+            op_kind: "manual",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"database_missing" => Some(FixCapability {
+            finding: "database_missing",
+            op_kind: "manual",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"search_index_missing" => Some(FixCapability {
+            finding: "search_index_missing",
+            op_kind: "run_index_rebuild",
+            fix_mode: FixMode::AutoRepair,
+            requires_evidence: false,
+        }),
+        b"search_index_stale" => Some(FixCapability {
+            finding: "search_index_stale",
+            op_kind: "run_index_rebuild",
+            fix_mode: FixMode::AutoRepair,
+            requires_evidence: false,
+        }),
+        b"graph_snapshot_stale" => Some(FixCapability {
+            finding: "graph_snapshot_stale",
+            op_kind: "run_graph_refresh",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"schema_migration_pending" => Some(FixCapability {
+            finding: "schema_migration_pending",
+            op_kind: "run_migration",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"cass_integration_drift" => Some(FixCapability {
+            finding: "cass_integration_drift",
+            op_kind: "manual",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"policy_safety_inconsistent" => Some(FixCapability {
+            finding: "policy_safety_inconsistent",
+            op_kind: "manual",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"wal_checkpoint_pending" => Some(FixCapability {
+            finding: "wal_checkpoint_pending",
+            op_kind: "run_wal_checkpoint",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: false,
+        }),
+        b"workspace_config_malformed_toml" => Some(FixCapability {
+            finding: "workspace_config_malformed_toml",
+            op_kind: "quarantine_by_rename",
+            fix_mode: FixMode::AutoRepair,
+            requires_evidence: false,
+        }),
+        b"model_staging_dirs_abandoned" => Some(FixCapability {
+            finding: "model_staging_dirs_abandoned",
+            op_kind: "reclaim_model_staging_dirs",
+            fix_mode: FixMode::AutoRepair,
+            requires_evidence: false,
+        }),
+        b"state_directory_permission_drift" => Some(FixCapability {
+            finding: "state_directory_permission_drift",
+            op_kind: "chmod",
+            fix_mode: FixMode::AutoRepair,
+            requires_evidence: false,
+        }),
+        b"state_file_permission_drift" => Some(FixCapability {
+            finding: "state_file_permission_drift",
+            op_kind: "chmod",
+            fix_mode: FixMode::AutoRepair,
+            requires_evidence: false,
+        }),
+        b"beads_jsonl_drift" => Some(FixCapability {
+            finding: "beads_jsonl_drift",
+            op_kind: "rewrite_jsonl",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: true,
+        }),
+        b"workspace_config_atomic_rewrite_needed" => Some(FixCapability {
+            finding: "workspace_config_atomic_rewrite_needed",
+            op_kind: "atomic_rewrite_toml",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: true,
+        }),
+        b"agent_coordination_stale_lease" => Some(FixCapability {
+            finding: "agent_coordination_stale_lease",
+            op_kind: "quarantine_by_rename",
+            fix_mode: FixMode::AutoRepair,
+            requires_evidence: true,
+        }),
+        b"snapshot_backup_owed" => Some(FixCapability {
+            finding: "snapshot_backup_owed",
+            op_kind: "snapshot_backup",
+            fix_mode: FixMode::AutoGuidance,
+            requires_evidence: true,
+        }),
+        _ => None,
+    }
+}
+
+/// The dispatch for a finding [`fix_finding_for_check`] returns; `None` for
+/// any other finding or when required typed diagnostic evidence is missing,
+/// out of scope, or ineligible. No invented path, label, summary, or default
+/// row count may dispatch a repair or guidance action.
+#[must_use]
+pub fn fix_dispatch_for_finding(
+    workspace_root: &Path,
+    finding: &str,
+    evidence: Option<&FixEvidence>,
+) -> Option<FixerDispatch> {
+    // EDITING THIS BODY: never write a fixer name immediately followed by an
+    // open paren inside a comment here; `dispatched_fixers` in the unit tests
+    // scans this body for `fix_*(` calls.
     match finding {
         "database_empty" => Some(fix_database_empty(workspace_root)),
         "database_corrupted" => Some(fix_database_corrupted(workspace_root)),
@@ -732,24 +1068,23 @@ pub fn fix_dispatch_for_finding(workspace_root: &Path, finding: &str) -> Option<
         "search_index_stale" => Some(fix_search_index_stale(workspace_root)),
         "graph_snapshot_stale" => Some(fix_graph_snapshot_stale(workspace_root)),
         "schema_migration_pending" => {
-            Some(fix_schema_migration_pending(workspace_root, "V_LATEST"))
+            if let Some(ev @ FixEvidence::SchemaMigration { target_version, .. }) = evidence
+                && !target_version.trim().is_empty()
+            {
+                Some(
+                    fix_schema_migration_pending(workspace_root, target_version.clone())
+                        .with_evidence(ev.clone()),
+                )
+            } else {
+                Some(fix_schema_migration_pending(
+                    workspace_root,
+                    compiled_target_migration_version(),
+                ))
+            }
         }
         "cass_integration_drift" => Some(fix_cass_integration_drift(workspace_root)),
         "policy_safety_inconsistent" => Some(fix_policy_safety_inconsistent(workspace_root)),
-        // bd-223vl. Takes only `workspace_root`, which is why this one of the
-        // nine unwired fixers fits the table as it stands. FIVE of the others
-        // need check-derived arguments (a row count, a summary, a label, a
-        // path) that this signature cannot carry.
-        //
-        // EDITING THIS BODY: never write a fixer name immediately followed by
-        // an open paren inside a comment here. `dispatched_fixers` in the test
-        // module scans this body for any `fix_` token directly followed by one,
-        // and counts it as dispatched -- so a parenthesised mention of an
-        // unwired fixer would make the guard believe it is wired. That is why
-        // the two names above are written bare.
         "wal_checkpoint_pending" => Some(fix_wal_checkpoint_pending(workspace_root)),
-        // bd-bigu7. Also takes only `workspace_root`, so like the WAL fixer it
-        // fits this signature as it stands.
         "workspace_config_malformed_toml" => {
             Some(fix_workspace_config_malformed_toml(workspace_root))
         }
@@ -760,12 +1095,132 @@ pub fn fix_dispatch_for_finding(workspace_root: &Path, finding: &str) -> Option<
         "state_file_permission_drift" => Some(fix_state_file_permission_drift(
             workspace_root.join(".ee").join("ee.db"),
         )),
+        "beads_jsonl_drift" => {
+            let Some(
+                ev @ FixEvidence::BeadsJsonlDrift {
+                    authority: BeadsTrackerAuthority::DatabaseAuthoritative,
+                    expected_row_count,
+                    jsonl_blake3,
+                    db_fingerprint,
+                    drift_reason,
+                    ..
+                },
+            ) = evidence
+            else {
+                return None;
+            };
+            if jsonl_blake3.trim().is_empty()
+                || db_fingerprint.trim().is_empty()
+                || drift_reason.trim().is_empty()
+            {
+                return None;
+            }
+            Some(
+                fix_beads_jsonl_drift(workspace_root, *expected_row_count)
+                    .with_evidence(ev.clone()),
+            )
+        }
+        "workspace_config_atomic_rewrite_needed" => {
+            let Some(
+                ev @ FixEvidence::WorkspaceConfigAtomicRewrite {
+                    config_path,
+                    config_blake3,
+                    retired_key,
+                    summary,
+                },
+            ) = evidence
+            else {
+                return None;
+            };
+            if config_blake3.trim().is_empty()
+                || retired_key.trim().is_empty()
+                || summary.trim().is_empty()
+                || !path_matches_workspace_relative(
+                    workspace_root,
+                    config_path,
+                    Path::new(".ee/config.toml"),
+                )
+            {
+                return None;
+            }
+            Some(
+                fix_workspace_config_atomic_rewrite(workspace_root, summary.trim())
+                    .with_evidence(ev.clone()),
+            )
+        }
+        "agent_coordination_stale_lease" => {
+            let Some(
+                ev @ FixEvidence::AgentCoordinationStaleLease {
+                    reservation_marker,
+                    marker_blake3,
+                    holder_agent,
+                    path_pattern,
+                    expires_at,
+                    externally_owned: false,
+                },
+            ) = evidence
+            else {
+                return None;
+            };
+            if marker_blake3.trim().is_empty()
+                || holder_agent.trim().is_empty()
+                || path_pattern.trim().is_empty()
+                || expires_at.trim().is_empty()
+                || reservation_marker_in_workspace_scope(workspace_root, reservation_marker)
+                    .is_none()
+            {
+                return None;
+            }
+            Some(
+                fix_agent_coordination_stale_lease(workspace_root, reservation_marker)
+                    .with_evidence(ev.clone()),
+            )
+        }
+        "snapshot_backup_owed" => {
+            let Some(
+                ev @ FixEvidence::SnapshotBackupOwed {
+                    label,
+                    reason,
+                    source_db_path,
+                    source_db_blake3,
+                    marker_path,
+                    marker_blake3,
+                },
+            ) = evidence
+            else {
+                return None;
+            };
+            if !backup_label_is_valid(label)
+                || reason.trim().is_empty()
+                || source_db_blake3.trim().is_empty()
+                || !source_db_path.is_absolute()
+                || path_has_parent_traversal(source_db_path)
+            {
+                return None;
+            }
+            if let Some(marker) = marker_path {
+                if !path_matches_workspace_relative(
+                    workspace_root,
+                    marker,
+                    Path::new(".ee/backup-owed.json"),
+                ) || marker_blake3
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                {
+                    return None;
+                }
+            }
+            Some(fix_snapshot_backup_owed(workspace_root, label.trim()).with_evidence(ev.clone()))
+        }
         _ => None,
     }
 }
 
-/// What `ee doctor --fix` does for a failing check, and the finding it
-/// dispatches, if any. The Op kind does not depend on the workspace path.
+/// What `ee doctor --fix` does for a failing check based on its static check
+/// name and error code. Evidence-gated findings additionally require eligible
+/// [`FixEvidence`] on the [`super::doctor::CheckResult`] — see
+/// [`fix_mode_for_check_result`].
 #[must_use]
 pub fn fix_mode_for_check(
     error_code: Option<&str>,
@@ -775,15 +1230,38 @@ pub fn fix_mode_for_check(
     let Some(finding) = fix_finding_for_check(error_code, check_name, store_unreadable) else {
         return (FixMode::Manual, None);
     };
-    // Database guidance depends on the addressed store. Construct it only at
-    // dispatch, never by inspecting the caller's current directory for a plan.
-    if finding.starts_with("database_") {
-        return (FixMode::AutoGuidance, Some(finding));
-    }
-    match fix_dispatch_for_finding(Path::new("."), finding) {
-        Some(dispatch) if dispatch.op.is_advisory() => (FixMode::AutoGuidance, Some(finding)),
-        Some(_) => (FixMode::AutoRepair, Some(finding)),
+    match fix_capability_for_finding(finding) {
+        Some(capability) => (capability.fix_mode, Some(finding)),
         None => (FixMode::Manual, None),
+    }
+}
+
+/// What `ee doctor --fix` does for a concrete [`super::doctor::CheckResult`],
+/// accounting for whether required typed evidence is present and eligible.
+#[must_use]
+pub fn fix_mode_for_check_result(
+    workspace_root: Option<&Path>,
+    check: &super::doctor::CheckResult,
+    store_unreadable: bool,
+) -> (FixMode, Option<&'static str>) {
+    let error_code = check.error_code.map(|code| code.id);
+    let Some(finding) = fix_finding_for_check(error_code, check.name, store_unreadable) else {
+        return (FixMode::Manual, None);
+    };
+    let Some(capability) = fix_capability_for_finding(finding) else {
+        return (FixMode::Manual, None);
+    };
+    if capability.requires_evidence {
+        let Some(workspace) = workspace_root else {
+            return (FixMode::Manual, None);
+        };
+        match fix_dispatch_for_finding(workspace, finding, check.fix_evidence.as_ref()) {
+            Some(dispatch) if dispatch.op.is_advisory() => (FixMode::AutoGuidance, Some(finding)),
+            Some(_) => (FixMode::AutoRepair, Some(finding)),
+            None => (FixMode::Manual, None),
+        }
+    } else {
+        (capability.fix_mode, Some(finding))
     }
 }
 
@@ -808,6 +1286,16 @@ pub struct UnresolvedCoreCheck {
 /// while a damaged database or unavailable required capability remains pending.
 #[must_use]
 pub fn unresolved_core_checks(checks: &[super::doctor::CheckResult]) -> Vec<UnresolvedCoreCheck> {
+    unresolved_core_checks_for_workspace(None, checks)
+}
+
+/// Workspace-aware variant of [`unresolved_core_checks`] that respects typed
+/// diagnostic evidence when classifying whether a core check is dispatched.
+#[must_use]
+pub fn unresolved_core_checks_for_workspace(
+    workspace_root: Option<&Path>,
+    checks: &[super::doctor::CheckResult],
+) -> Vec<UnresolvedCoreCheck> {
     let unreadable = store_unreadable(
         checks
             .iter()
@@ -818,7 +1306,11 @@ pub fn unresolved_core_checks(checks: &[super::doctor::CheckResult]) -> Vec<Unre
         .filter(|check| !check.is_topline_healthy())
         .filter_map(|check| {
             let error_code = check.error_code.map(|code| code.id);
-            let (mode, finding) = fix_mode_for_check(error_code, check.name, unreadable);
+            let (mode, finding) = if workspace_root.is_some() {
+                fix_mode_for_check_result(workspace_root, check, unreadable)
+            } else {
+                fix_mode_for_check(error_code, check.name, unreadable)
+            };
             if mode == FixMode::AutoRepair {
                 return None;
             }
@@ -952,7 +1444,7 @@ mod tests {
         for (code, name, unreadable) in checks {
             let finding =
                 fix_finding_for_check(code, name, unreadable).expect("dispatched finding");
-            let dispatch = fix_dispatch_for_finding(&root(), finding).expect("dispatch");
+            let dispatch = fix_dispatch_for_finding(&root(), finding, None).expect("dispatch");
             assert_eq!(dispatch.finding_code, finding);
             let mode = if dispatch.op.is_advisory() {
                 FixMode::AutoGuidance
@@ -1036,6 +1528,9 @@ mod tests {
                 "model_staging_dirs",
                 "state_directory_permissions",
                 "state_file_permissions",
+                "beads_tracker",
+                "agent_coordination",
+                "snapshot_backup",
             ] {
                 for unreadable in [false, true] {
                     if let Some(finding) = fix_finding_for_check(code, name, unreadable) {
@@ -1054,10 +1549,71 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(reached, listed, "every listed finding must be reachable");
         for finding in FIX_DISPATCHED_FINDINGS {
-            assert!(
-                fix_dispatch_for_finding(&root(), finding).is_some(),
-                "{finding}"
-            );
+            let capability = fix_capability_for_finding(finding)
+                .unwrap_or_else(|| panic!("missing capability metadata for {finding}"));
+            if capability.requires_evidence {
+                assert!(
+                    fix_dispatch_for_finding(&root(), finding, None).is_none(),
+                    "{finding} must never dispatch without typed diagnostic evidence"
+                );
+                let sample = sample_evidence_for_finding(&root(), finding);
+                let dispatch = fix_dispatch_for_finding(&root(), finding, Some(&sample))
+                    .unwrap_or_else(|| panic!("{finding} must dispatch with valid evidence"));
+                assert_eq!(dispatch.finding_code, *finding);
+                assert_eq!(dispatch.op.kind_str(), capability.op_kind);
+                let expected_mode = if dispatch.op.is_advisory() {
+                    FixMode::AutoGuidance
+                } else {
+                    FixMode::AutoRepair
+                };
+                assert_eq!(expected_mode, capability.fix_mode, "{finding}");
+            } else {
+                let dispatch = fix_dispatch_for_finding(&root(), finding, None)
+                    .unwrap_or_else(|| panic!("{finding} must dispatch"));
+                assert_eq!(dispatch.op.kind_str(), capability.op_kind);
+                let expected_mode = if dispatch.op.is_advisory() {
+                    FixMode::AutoGuidance
+                } else {
+                    FixMode::AutoRepair
+                };
+                assert_eq!(expected_mode, capability.fix_mode, "{finding}");
+            }
+        }
+    }
+
+    fn sample_evidence_for_finding(workspace: &Path, finding: &str) -> FixEvidence {
+        match finding {
+            "beads_jsonl_drift" => FixEvidence::BeadsJsonlDrift {
+                authority: BeadsTrackerAuthority::DatabaseAuthoritative,
+                expected_row_count: 12,
+                jsonl_row_count: 10,
+                jsonl_blake3: "blake3:jsonl".to_owned(),
+                db_fingerprint: "blake3:db".to_owned(),
+                drift_reason: "db has 2 unexported rows".to_owned(),
+            },
+            "workspace_config_atomic_rewrite_needed" => FixEvidence::WorkspaceConfigAtomicRewrite {
+                config_path: workspace.join(".ee/config.toml"),
+                config_blake3: "blake3:cfg".to_owned(),
+                retired_key: "storage.jsonl_export".to_owned(),
+                summary: "remove retired key storage.jsonl_export".to_owned(),
+            },
+            "agent_coordination_stale_lease" => FixEvidence::AgentCoordinationStaleLease {
+                reservation_marker: workspace.join(".ee/file_reservations/stale.json"),
+                marker_blake3: "blake3:marker".to_owned(),
+                holder_agent: "StaleAgent".to_owned(),
+                path_pattern: "src/lib.rs".to_owned(),
+                expires_at: "2020-01-01T00:00:00Z".to_owned(),
+                externally_owned: false,
+            },
+            "snapshot_backup_owed" => FixEvidence::SnapshotBackupOwed {
+                label: "pre-rebuild-sqlite-master-v125".to_owned(),
+                reason: "sqlite_master row-order rebuild".to_owned(),
+                source_db_path: workspace.join(".ee/ee.db"),
+                source_db_blake3: "blake3:eedb".to_owned(),
+                marker_path: None,
+                marker_blake3: None,
+            },
+            other => panic!("unexpected evidence-requiring finding {other}"),
         }
     }
 
@@ -1183,8 +1739,9 @@ mod tests {
         // ANTI-WEAKENING: the dispatch must stay advisory. If it ever becomes a
         // real mutation, AutoRepair here would ship a fixer with no undo, so
         // this is the assertion that forces that change to be deliberate.
-        let dispatch = fix_dispatch_for_finding(Path::new("/tmp/ws"), "wal_checkpoint_pending")
-            .expect("wal_checkpoint_pending must dispatch");
+        let dispatch =
+            fix_dispatch_for_finding(Path::new("/tmp/ws"), "wal_checkpoint_pending", None)
+                .expect("wal_checkpoint_pending must dispatch");
         assert!(dispatch.op.is_advisory());
         assert_eq!(dispatch.finding_code, "wal_checkpoint_pending");
         assert_eq!(dispatch.severity, "warning");
@@ -1402,7 +1959,7 @@ mod tests {
             (FixMode::AutoRepair, Some("workspace_config_malformed_toml")),
             "QuarantineByRename is a writing op, so this is a repair and not guidance"
         );
-        let dispatch = fix_dispatch_for_finding(&root(), "workspace_config_malformed_toml")
+        let dispatch = fix_dispatch_for_finding(&root(), "workspace_config_malformed_toml", None)
             .expect("the finding must dispatch");
         assert!(matches!(dispatch.op, Op::QuarantineByRename { .. }));
         assert!(
@@ -1599,8 +2156,8 @@ mod tests {
                     None
                 );
             }
-            let dispatch =
-                fix_dispatch_for_finding(&root(), finding).expect("canonical permission dispatch");
+            let dispatch = fix_dispatch_for_finding(&root(), finding, None)
+                .expect("canonical permission dispatch");
             assert_eq!(dispatch.path, root().join(relative_path));
             assert_eq!(dispatch.op, Op::TightenPermissions { mode });
         }
@@ -1611,7 +2168,7 @@ mod tests {
             );
         }
         assert!(
-            fix_dispatch_for_finding(&root(), "state_file_permission_drift/../../outside")
+            fix_dispatch_for_finding(&root(), "state_file_permission_drift/../../outside", None)
                 .is_none()
         );
     }
@@ -1876,11 +2433,123 @@ pub fn fix_test_only() -> FixerDispatch { finding_code: "test_only" }
             fix_finding_for_check(Some("EE-E305"), "workspace", false),
             None
         );
-        let dispatch = fix_dispatch_for_finding(&root(), "model_staging_dirs_abandoned")
+        let dispatch = fix_dispatch_for_finding(&root(), "model_staging_dirs_abandoned", None)
             .expect("model_staging_dirs_abandoned dispatch");
         assert_eq!(dispatch.finding_code, "model_staging_dirs_abandoned");
         assert!(matches!(dispatch.op, Op::ReclaimModelStagingDirs { .. }));
         assert!(dispatch.op.is_writing());
         assert!(!dispatch.op.is_advisory());
+    }
+
+    #[test]
+    fn evidence_gated_fixers_refuse_missing_invented_or_out_of_scope_evidence() {
+        let ws = root();
+        let other_ws = PathBuf::from("/tmp/other-workspace");
+
+        // Beads drift: only DB-authoritative with verified hashes may dispatch.
+        assert!(fix_dispatch_for_finding(&ws, "beads_jsonl_drift", None).is_none());
+        for authority in [
+            BeadsTrackerAuthority::JsonlAuthoritative,
+            BeadsTrackerAuthority::Ambiguous,
+        ] {
+            let ev = FixEvidence::BeadsJsonlDrift {
+                authority,
+                expected_row_count: 5,
+                jsonl_row_count: 6,
+                jsonl_blake3: "blake3:a".to_owned(),
+                db_fingerprint: "blake3:b".to_owned(),
+                drift_reason: "jsonl newer".to_owned(),
+            };
+            assert!(
+                fix_dispatch_for_finding(&ws, "beads_jsonl_drift", Some(&ev)).is_none(),
+                "{authority:?} must never dispatch RewriteJsonl"
+            );
+        }
+
+        // Format-preserving config edit: must target this workspace's .ee/config.toml with real summary.
+        assert!(
+            fix_dispatch_for_finding(&ws, "workspace_config_atomic_rewrite_needed", None).is_none()
+        );
+        let wrong_ws_cfg = FixEvidence::WorkspaceConfigAtomicRewrite {
+            config_path: other_ws.join(".ee/config.toml"),
+            config_blake3: "blake3:cfg".to_owned(),
+            retired_key: "storage.jsonl_export".to_owned(),
+            summary: "remove retired key".to_owned(),
+        };
+        assert!(
+            fix_dispatch_for_finding(
+                &ws,
+                "workspace_config_atomic_rewrite_needed",
+                Some(&wrong_ws_cfg)
+            )
+            .is_none()
+        );
+        let empty_summary = FixEvidence::WorkspaceConfigAtomicRewrite {
+            config_path: ws.join(".ee/config.toml"),
+            config_blake3: "blake3:cfg".to_owned(),
+            retired_key: "storage.jsonl_export".to_owned(),
+            summary: "   ".to_owned(),
+        };
+        assert!(
+            fix_dispatch_for_finding(
+                &ws,
+                "workspace_config_atomic_rewrite_needed",
+                Some(&empty_summary)
+            )
+            .is_none()
+        );
+
+        // Stale reservation marker: refuses missing evidence, externally owned, traversal, or outside workspace.
+        assert!(fix_dispatch_for_finding(&ws, "agent_coordination_stale_lease", None).is_none());
+        let external_lease = FixEvidence::AgentCoordinationStaleLease {
+            reservation_marker: ws.join(".ee/file_reservations/ext.json"),
+            marker_blake3: "blake3:m".to_owned(),
+            holder_agent: "RemoteAgent".to_owned(),
+            path_pattern: "src/**".to_owned(),
+            expires_at: "2020-01-01T00:00:00Z".to_owned(),
+            externally_owned: true,
+        };
+        assert!(
+            fix_dispatch_for_finding(&ws, "agent_coordination_stale_lease", Some(&external_lease))
+                .is_none()
+        );
+        for bad_marker in [
+            other_ws.join(".ee/file_reservations/stale.json"),
+            ws.join(".ee/file_reservations/../../other/stale.json"),
+            ws.join(".ee/ee.db"),
+            PathBuf::from(".ee/file_reservations/relative.json"),
+        ] {
+            let ev = FixEvidence::AgentCoordinationStaleLease {
+                reservation_marker: bad_marker.clone(),
+                marker_blake3: "blake3:m".to_owned(),
+                holder_agent: "StaleAgent".to_owned(),
+                path_pattern: "src/**".to_owned(),
+                expires_at: "2020-01-01T00:00:00Z".to_owned(),
+                externally_owned: false,
+            };
+            assert!(
+                fix_dispatch_for_finding(&ws, "agent_coordination_stale_lease", Some(&ev))
+                    .is_none(),
+                "out-of-scope marker {} must be refused",
+                bad_marker.display()
+            );
+        }
+
+        // Snapshot backup owed: refuses missing evidence, blank/control labels, or traversal.
+        assert!(fix_dispatch_for_finding(&ws, "snapshot_backup_owed", None).is_none());
+        for bad_label in ["", "   ", "bad\nlabel"] {
+            let ev = FixEvidence::SnapshotBackupOwed {
+                label: bad_label.to_owned(),
+                reason: "migration".to_owned(),
+                source_db_path: ws.join(".ee/ee.db"),
+                source_db_blake3: "blake3:db".to_owned(),
+                marker_path: None,
+                marker_blake3: None,
+            };
+            assert!(
+                fix_dispatch_for_finding(&ws, "snapshot_backup_owed", Some(&ev)).is_none(),
+                "invalid backup label {bad_label:?} must be refused"
+            );
+        }
     }
 }

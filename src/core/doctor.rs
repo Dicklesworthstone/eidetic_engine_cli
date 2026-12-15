@@ -228,6 +228,7 @@ pub struct CheckResult {
     pub error_code: Option<ErrorCode>,
     pub repair: Option<&'static str>,
     pub tier: CheckTier,
+    pub fix_evidence: Option<super::doctor_fixers::FixEvidence>,
 }
 
 impl CheckResult {
@@ -244,6 +245,7 @@ impl CheckResult {
             error_code: None,
             repair: None,
             tier: CheckTier::Core,
+            fix_evidence: None,
         }
     }
 
@@ -256,6 +258,7 @@ impl CheckResult {
             error_code: Some(error_code),
             repair: error_code.default_repair,
             tier: CheckTier::Core,
+            fix_evidence: None,
         }
     }
 
@@ -268,12 +271,19 @@ impl CheckResult {
             error_code: Some(error_code),
             repair: error_code.default_repair,
             tier: CheckTier::Core,
+            fix_evidence: None,
         }
     }
 
     #[must_use]
     pub fn advisory(mut self) -> Self {
         self.tier = CheckTier::Advisory;
+        self
+    }
+
+    #[must_use]
+    pub fn with_fix_evidence(mut self, evidence: super::doctor_fixers::FixEvidence) -> Self {
+        self.fix_evidence = Some(evidence);
         self
     }
 
@@ -436,7 +446,7 @@ impl DoctorReport {
         //           check_graph_snapshot, check_graph_numa_pin, check_daemon_socket_reachable,
         //           check_rch_worker_pressure, check_rch_verify_ledger, check_cass,
         //           check_wal_pressure, check_model_staging_dirs
-        let checks = vec![
+        let mut checks = vec![
             check_runtime(),
             check_ee_install_path(),
             embedding_check,
@@ -459,6 +469,22 @@ impl DoctorReport {
             check_state_directory_permissions(workspace_path),
             check_state_file_permissions(workspace_path),
         ];
+        if let Some(beads_check) = evidence::maybe_check_beads_tracker(workspace_path) {
+            checks.push(beads_check);
+        }
+        if let Some(coordination_check) = evidence::maybe_check_agent_coordination(workspace_path) {
+            checks.push(coordination_check);
+        }
+        if binding_error.is_none()
+            && let Some(db_check) = checks
+                .iter()
+                .find(|check| check.name == "database")
+                .cloned()
+            && let Some(backup_check) =
+                evidence::maybe_check_snapshot_backup_owed(workspace_path, &db_check)
+        {
+            checks.push(backup_check);
+        }
 
         let overall_healthy = checks.iter().all(CheckResult::is_topline_healthy);
         // E1: aggregate into three-state posture. For now no transient
@@ -497,6 +523,21 @@ impl DoctorReport {
         &self,
         agent_inventory: &AgentInventoryReport,
     ) -> FixPlan {
+        self.to_fix_plan_for_workspace(None, agent_inventory)
+    }
+
+    /// Convert the doctor report into a structured fix plan bound to the
+    /// inspected workspace so evidence-gated findings expose their exact
+    /// planned operation, effective target path, and typed diagnostic evidence.
+    #[must_use]
+    pub fn to_fix_plan_for_workspace(
+        &self,
+        workspace_root: Option<&Path>,
+        agent_inventory: &AgentInventoryReport,
+    ) -> FixPlan {
+        let canonical_workspace =
+            workspace_root.map(crate::config::workspace::canonical_workspace_root_or_lexical);
+        let workspace_root = canonical_workspace.as_deref();
         let store_unreadable = super::doctor_fixers::store_unreadable(
             self.checks
                 .iter()
@@ -508,11 +549,26 @@ impl DoctorReport {
             .filter(|c| !c.severity.is_healthy() && c.repair.is_some())
             .enumerate()
             .map(|(idx, check)| {
-                let (fix_mode, fix_finding) = super::doctor_fixers::fix_mode_for_check(
-                    check.error_code.map(|code| code.id),
-                    check.name,
-                    store_unreadable,
-                );
+                let (fix_mode, fix_finding) = if workspace_root.is_some() {
+                    super::doctor_fixers::fix_mode_for_check_result(
+                        workspace_root,
+                        check,
+                        store_unreadable,
+                    )
+                } else {
+                    super::doctor_fixers::fix_mode_for_check(
+                        check.error_code.map(|code| code.id),
+                        check.name,
+                        store_unreadable,
+                    )
+                };
+                let dispatch = workspace_root.zip(fix_finding).and_then(|(ws, finding)| {
+                    super::doctor_fixers::fix_dispatch_for_finding(
+                        ws,
+                        finding,
+                        check.fix_evidence.as_ref(),
+                    )
+                });
                 FixStep {
                     order: idx + 1,
                     subsystem: check.name,
@@ -522,6 +578,9 @@ impl DoctorReport {
                     command: check.repair.unwrap_or_default(),
                     fix_mode,
                     fix_finding,
+                    planned_operation: dispatch.as_ref().map(|item| item.op.kind_str()),
+                    target_path: dispatch.as_ref().map(|item| item.path.clone()),
+                    fix_evidence: check.fix_evidence.clone(),
                 }
             })
             .collect();
@@ -1774,6 +1833,12 @@ pub struct FixStep {
     pub fix_mode: super::doctor_fixers::FixMode,
     /// The finding `ee doctor --fix` dispatches for this step, if any.
     pub fix_finding: Option<&'static str>,
+    /// The doctor_runtime operation kind planned for this step, if dispatched.
+    pub planned_operation: Option<&'static str>,
+    /// The effective filesystem target planned for this step, if dispatched.
+    pub target_path: Option<PathBuf>,
+    /// Typed diagnostic evidence carried from the detector, if any.
+    pub fix_evidence: Option<super::doctor_fixers::FixEvidence>,
 }
 
 /// CASS import guidance status derived from agent detection.
@@ -3057,6 +3122,7 @@ fn ee_install_path_check_from_report(report: &crate::models::InstallCheckReport)
             "Run `ee install check --json --offline` and fix PATH ordering or adopt a verified release artifact; do not use local Cargo.",
         ),
         tier: CheckTier::Advisory,
+        fix_evidence: None,
     }
 }
 
@@ -3189,10 +3255,37 @@ fn check_workspace(workspace_path: Option<&Path>) -> CheckResult {
                         error_codes::CONFIG_PARSE_ERROR,
                     );
                 }
+                Err(ConfigParseError::RetiredKey { key, migration }) => {
+                    if let Some(section) = crate::config::file::policy_section(&key) {
+                        return CheckResult::error(
+                            "workspace",
+                            format!(
+                                "Workspace config at {} has an invalid setting in [{section}]. Review this section and validate the corrected file with ee config show.",
+                                config_path.display()
+                            ),
+                            error_codes::CONFIG_INVALID_VALUE,
+                        );
+                    }
+                    let summary = evidence::retired_config_rewrite_summary(&key, migration);
+                    return CheckResult::error(
+                        "workspace",
+                        format!(
+                            "Workspace config at {} uses retired key `{key}` and requires a format-preserving update: {summary}",
+                            config_path.display()
+                        ),
+                        error_codes::CONFIG_ATOMIC_REWRITE_NEEDED,
+                    )
+                    .with_fix_evidence(evidence::config_atomic_rewrite_evidence(
+                        workspace_path,
+                        &config_path,
+                        &contents,
+                        &key,
+                        migration,
+                    ));
+                }
                 Err(
                     ConfigParseError::InvalidType { key, .. }
                     | ConfigParseError::InvalidValue { key, .. }
-                    | ConfigParseError::RetiredKey { key, .. }
                     | ConfigParseError::UnknownKey { key, .. },
                 ) => {
                     // An unknown key or rejected value may be private. Only the
@@ -3344,6 +3437,10 @@ fn check_private_state_permissions(
 
 #[path = "doctor_database_failure.rs"]
 mod database_failure;
+#[path = "doctor_evidence.rs"]
+mod evidence;
+
+pub(crate) use evidence::revalidate_fix_evidence;
 
 fn database_resolution_failure(
     error: &crate::core::config_surface::ConfigSurfaceError,
@@ -3440,11 +3537,24 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
                 return database_failure::check(&error);
             }
             match connection.needs_migration() {
-                Ok(true) => CheckResult::warning(
-                    "database",
-                    "Database opened but schema migrations are pending.",
-                    error_codes::MIGRATION_REQUIRED,
-                ),
+                Ok(true) => {
+                    let current_version = connection.schema_version().ok().flatten().unwrap_or(0);
+                    let target_version = crate::db::MIGRATIONS
+                        .last()
+                        .map(|migration| format!("V{:03}", migration.version()))
+                        .unwrap_or_else(|| "V000".to_owned());
+                    CheckResult::warning(
+                        "database",
+                        "Database opened but schema migrations are pending.",
+                        error_codes::MIGRATION_REQUIRED,
+                    )
+                    .with_fix_evidence(
+                        super::doctor_fixers::FixEvidence::SchemaMigration {
+                            current_version,
+                            target_version,
+                        },
+                    )
+                }
                 Ok(false) => match crate::core::workspace::addressed_workspace_row(
                     &connection,
                     workspace_path,
@@ -3958,6 +4068,7 @@ fn embedding_posture_check_result(
             error_code: None,
             repair: Some(degradation.repair),
             tier: CheckTier::Advisory,
+            fix_evidence: None,
         }
     } else if readiness == SemanticReadiness::Available {
         let determinism = if deterministic { ", deterministic" } else { "" };
@@ -3980,6 +4091,7 @@ fn embedding_posture_check_result(
                 "Run an embedding operation or pre-download the bundled model with `ee model fetch`; EE_EMBED_DOWNLOAD=off prohibits network downloads while retaining verified local models, with deterministic hash/lexical fallback only when none exists.",
             ),
             tier: CheckTier::Advisory,
+            fix_evidence: None,
         }
     } else if readiness == SemanticReadiness::Pending {
         CheckResult {
@@ -3993,6 +4105,7 @@ fn embedding_posture_check_result(
                 "Inspect the remote endpoint with `ee model status`, then run `ee index rebuild --workspace .` to probe dimensions and embed the corpus.",
             ),
             tier: CheckTier::Advisory,
+            fix_evidence: None,
         }
     } else {
         CheckResult::ok(
@@ -4201,6 +4314,7 @@ fn remote_embedding_endpoint_check_result(outcome: &RemoteEndpointProbe) -> Chec
             error_code: None,
             repair: Some(repair),
             tier: CheckTier::Advisory,
+            fix_evidence: None,
         },
         RemoteEndpointProbe::Unreachable { endpoint, reason } => CheckResult {
             name: "remote_embedding_endpoint",
@@ -4213,6 +4327,7 @@ fn remote_embedding_endpoint_check_result(outcome: &RemoteEndpointProbe) -> Chec
                 "Confirm the server is up and serving /v1/embeddings, e.g. `curl $EE_EMBED_REMOTE_URL/embeddings`; for Ollama, `ollama serve` plus `ollama pull <model>`.",
             ),
             tier: CheckTier::Advisory,
+            fix_evidence: None,
         },
         RemoteEndpointProbe::Ready {
             endpoint,
@@ -4312,6 +4427,7 @@ fn reranker_posture_check_result(available: Option<bool>, reason: Option<&str>) 
             error_code: None,
             repair: None,
             tier: CheckTier::Advisory,
+            fix_evidence: None,
         },
         None => CheckResult::ok(
             "reranker_posture",
@@ -4334,6 +4450,7 @@ fn reranker_transient_failure_check(reason: &'static str) -> CheckResult {
         error_code: None,
         repair: None,
         tier: CheckTier::Advisory,
+        fix_evidence: None,
     }
 }
 
@@ -4569,6 +4686,7 @@ fn check_search_index(workspace_path: Option<&Path>) -> CheckResult {
             error_code: None,
             repair: Some("ee index status --workspace . --json"),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
         Err(error) => CheckResult::warning(
             "search_index",
@@ -4729,6 +4847,7 @@ fn lexical_ram_tier_check_from_result(result: &LexicalRamTierResult) -> CheckRes
             "Inspect `ee status --json` search.lexicalRamTier and lexical RAM-tier env/config.",
         ),
         tier: CheckTier::Core,
+        fix_evidence: None,
     }
 }
 
@@ -4926,6 +5045,7 @@ fn graph_numa_pin_check_from_result(result: &NumaPinResult) -> CheckResult {
                 "Track the libc::mbind syscall slice under bd-1prrl.3 follow-ups; until that ships this not-applicable optimization has no effect on memory correctness.",
             ),
             tier: CheckTier::Core,
+            fix_evidence: None,
         };
     }
 
@@ -4941,6 +5061,7 @@ fn graph_numa_pin_check_from_result(result: &NumaPinResult) -> CheckResult {
             "No platform pins graph snapshots yet; run `EE_GRAPH_NUMA_PIN_DISABLE=1 ee doctor --json` to see this check as disabled.",
         ),
         tier: CheckTier::Core,
+        fix_evidence: None,
     }
 }
 
@@ -4993,6 +5114,7 @@ fn check_daemon_socket_reachable_at(socket_path: &Path) -> CheckResult {
                     error_code: None,
                     repair: Some("Inspect `ee daemon status --json` and restart the daemon."),
                     tier: CheckTier::Core,
+                    fix_evidence: None,
                 };
             }
 
@@ -5014,6 +5136,7 @@ fn check_daemon_socket_reachable_at(socket_path: &Path) -> CheckResult {
                     error_code: None,
                     repair: Some("Inspect `ee daemon status --json` and restart the daemon."),
                     tier: CheckTier::Core,
+                    fix_evidence: None,
                 },
             }
         }
@@ -5036,6 +5159,7 @@ fn check_daemon_socket_reachable_at(socket_path: &Path) -> CheckResult {
                 "Inspect `ee daemon status --json` and the daemon socket parent directory.",
             ),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
     }
 }
@@ -5083,6 +5207,7 @@ fn cass_check_from_capability(capability: crate::models::CapabilityStatus) -> Ch
             error_code: Some(error_codes::CASS_DEGRADED),
             repair: error_codes::CASS_DEGRADED.default_repair,
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
         CapabilityStatus::Pending => CheckResult::warning(
             "cass",
@@ -5120,6 +5245,7 @@ fn check_rch_worker_pressure(report: &RchWorkerPressureReport) -> CheckResult {
             error_code: None,
             repair: Some("rch status --workers --jobs --json"),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
         "pressure_policy_denied" => CheckResult {
             name: "rch_worker_pressure",
@@ -5130,6 +5256,7 @@ fn check_rch_worker_pressure(report: &RchWorkerPressureReport) -> CheckResult {
             error_code: None,
             repair: Some("rch status --workers --jobs --json"),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
         "telemetry_stale" => CheckResult {
             name: "rch_worker_pressure",
@@ -5141,6 +5268,7 @@ fn check_rch_worker_pressure(report: &RchWorkerPressureReport) -> CheckResult {
             error_code: None,
             repair: Some("rch status --workers --jobs --json"),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
         "pressure_degraded" => CheckResult {
             name: "rch_worker_pressure",
@@ -5152,6 +5280,7 @@ fn check_rch_worker_pressure(report: &RchWorkerPressureReport) -> CheckResult {
             error_code: None,
             repair: Some("rch status --workers --jobs --json"),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
         _ => CheckResult {
             name: "rch_worker_pressure",
@@ -5163,6 +5292,7 @@ fn check_rch_worker_pressure(report: &RchWorkerPressureReport) -> CheckResult {
             error_code: None,
             repair: Some("rch status --workers --jobs --json"),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
     }
 }
@@ -5179,6 +5309,7 @@ fn check_rch_verify_ledger(report: &RchVerifyLedgerStatusReport) -> CheckResult 
             error_code: None,
             repair: Some("ee verify rch blockers --workspace . --json"),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
         "clear" => CheckResult::ok(
             "verification_ledger",
@@ -5198,6 +5329,7 @@ fn check_rch_verify_ledger(report: &RchVerifyLedgerStatusReport) -> CheckResult 
             error_code: None,
             repair: Some("ee doctor --workspace . --json"),
             tier: CheckTier::Core,
+            fix_evidence: None,
         },
     }
 }

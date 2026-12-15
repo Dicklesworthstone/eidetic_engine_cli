@@ -15158,7 +15158,7 @@ where
                 .unwrap_or_else(|error| {
                     crate::core::agent_detect::AgentInventoryReport::unavailable(&error)
                 });
-                let plan = report.to_fix_plan_with_agent_inventory(&agent_inventory);
+                let plan = report.to_fix_plan_for_workspace(Some(&workspace), &agent_inventory);
                 match cli.renderer() {
                     output::Renderer::Human | output::Renderer::Markdown => {
                         write_stdout(stdout, &output::render_fix_plan_human(&plan))
@@ -24641,6 +24641,8 @@ struct DoctorFixerResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     action_sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<crate::core::doctor_fixers::FixEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -24685,18 +24687,19 @@ fn doctor_fix_checks(
     checks: &[crate::core::doctor::CheckResult],
 ) -> DoctorFixCommandResult {
     use crate::core::doctor_fixers::{
-        fix_dispatch_for_finding, fix_finding_for_check, store_unreadable, unresolved_core_checks,
+        fix_dispatch_for_finding, fix_finding_for_check, store_unreadable,
+        unresolved_core_checks_for_workspace,
     };
 
-    // bd-xa6ud / bd-wswg0: an empty or unreadable store gets guidance for the
-    // database, and the repairs that read it are skipped. The rule lives in
-    // the one dispatch table `--fix-plan` also reads (bd-223vl M3).
+    // An empty or unreadable store gets guidance for the database, and the
+    // repairs that read it are skipped. Both `--fix` and `--fix-plan` read
+    // this single dispatch table and carry typed diagnostic evidence.
     let unreadable = store_unreadable(
         checks
             .iter()
             .map(|check| (check.name, check.error_code.map(|error_code| error_code.id))),
     );
-    let unresolved = unresolved_core_checks(checks);
+    let unresolved = unresolved_core_checks_for_workspace(Some(workspace), checks);
     let mut dispatches = Vec::new();
     for check in checks {
         if check.severity.is_healthy() {
@@ -24707,7 +24710,9 @@ fn doctor_fix_checks(
             check.name,
             unreadable,
         )
-        .and_then(|finding| fix_dispatch_for_finding(workspace, finding));
+        .and_then(|finding| {
+            fix_dispatch_for_finding(workspace, finding, check.fix_evidence.as_ref())
+        });
         if let Some(dispatch) = dispatch {
             dispatches.push(dispatch);
         }
@@ -24763,14 +24768,71 @@ fn doctor_fix_dispatches(
                 let finding_code = dispatch.finding_code;
                 let operation = dispatch.op.kind_str();
                 let path = dispatch.path.display().to_string();
+                let evidence = dispatch.evidence.clone();
                 // An advisory Op only records its steps in actions.jsonl; nothing
                 // on disk changes. Reporting it as "applied" told agents a repair
-                // happened when the finding was still present (bd-pbyay).
+                // happened when the finding was still present.
                 let outcome = if dispatch.op.is_advisory() {
                     "guidance_recorded"
                 } else {
                     "applied"
                 };
+                // Revalidate workspace and actual precondition immediately
+                // before invoking the mutation chokepoint.
+                if let Some(ref ev) = dispatch.evidence
+                    && let Err(revalidation_error) =
+                        crate::core::doctor::revalidate_fix_evidence(workspace, ev)
+                {
+                    fixer_results.push(DoctorFixerResult {
+                        finding_code,
+                        operation,
+                        path,
+                        outcome: "failed",
+                        action_sequence: None,
+                        evidence,
+                        error: Some(revalidation_error.to_string()),
+                    });
+                    fixer_results.extend(pending.map(|skipped| DoctorFixerResult {
+                        finding_code: skipped.finding_code,
+                        operation: skipped.op.kind_str(),
+                        path: skipped.path.display().to_string(),
+                        outcome: "skipped_after_failure",
+                        action_sequence: None,
+                        evidence: skipped.evidence,
+                        error: None,
+                    }));
+
+                    let run_id = ctx.run_id().to_owned();
+                    let run_dir = ctx.run_dir().display().to_string();
+                    let action_count = doctor_fixer_action_count(&fixer_results);
+                    return match ctx.finish(RunStatus::CompletedPartial) {
+                        Ok(summary) => {
+                            let run = DoctorFixRunEvidence::from_summary(&summary);
+                            doctor_runtime_error_result(
+                                &revalidation_error,
+                                "revalidate",
+                                &fixer_results,
+                                Some(&run),
+                                None,
+                            )
+                        }
+                        Err(finish_error) => {
+                            let run = DoctorFixRunEvidence {
+                                run_id,
+                                run_dir,
+                                action_count,
+                                status: RunStatus::Failed,
+                            };
+                            doctor_runtime_error_result(
+                                &finish_error,
+                                "finish",
+                                &fixer_results,
+                                Some(&run),
+                                Some(("revalidate", &revalidation_error)),
+                            )
+                        }
+                    };
+                }
                 // Publication and its later freshness/journal checks have
                 // different outcomes. Only notices added by this dispatch
                 // can attest that its reversible replacement completed.
@@ -24787,6 +24849,7 @@ fn doctor_fix_dispatches(
                         path,
                         outcome,
                         action_sequence: Some(action.sequence),
+                        evidence,
                         error: publication_notice.map(|notice| notice.postcondition.message()),
                     }),
                     Err(DoctorRuntimeError::NoOpIdempotent) => {
@@ -24796,6 +24859,7 @@ fn doctor_fix_dispatches(
                             path,
                             outcome: "idempotent_noop",
                             action_sequence: None,
+                            evidence,
                             error: None,
                         });
                     }
@@ -24816,6 +24880,7 @@ fn doctor_fix_dispatches(
                             },
                             action_sequence: publication_notice
                                 .map(|notice| notice.action_sequence),
+                            evidence,
                             error: Some(publication_notice.map_or_else(
                                 || mutation_error.to_string(),
                                 |notice| {
@@ -24833,6 +24898,7 @@ fn doctor_fix_dispatches(
                             path: skipped.path.display().to_string(),
                             outcome: "skipped_after_failure",
                             action_sequence: None,
+                            evidence: skipped.evidence,
                             error: None,
                         }));
 
@@ -24910,6 +24976,7 @@ fn doctor_fix_dispatches(
                     path: dispatch.path.display().to_string(),
                     outcome: "not_started",
                     action_sequence: None,
+                    evidence: dispatch.evidence.clone(),
                     error: None,
                 })
                 .collect::<Vec<_>>();
@@ -25113,6 +25180,13 @@ fn doctor_runtime_error_result(
             "Preserve the run directory, restore safe write access to state.json, and inspect the nested finalization failures before retrying.",
             ProcessExitCode::Storage,
             None,
+        ),
+        DoctorRuntimeError::PreconditionFailed { path, .. } => (
+            "doctor_precondition_failed",
+            "high",
+            "Re-run ee doctor --fix-plan --workspace . --json to inspect the current workspace state before retrying.",
+            ProcessExitCode::Configuration,
+            Some(path.display().to_string()),
         ),
         DoctorRuntimeError::NoOpIdempotent => (
             "doctor_runtime_noop",
@@ -94963,6 +95037,7 @@ mod tests {
                 severity: "warning",
                 path: created.clone(),
                 op: Op::CreateDirAll { mode: 0o700 },
+                evidence: None,
             },
         ];
 
@@ -95079,6 +95154,7 @@ mod tests {
                     op: Op::WriteFile {
                         bytes: b"must not be written".to_vec(),
                     },
+                    evidence: None,
                 });
             }
             dispatches.push(FixerDispatch {
@@ -95086,6 +95162,7 @@ mod tests {
                 severity: "warning",
                 path: after_repair.clone(),
                 op: Op::CreateDirAll { mode: 0o700 },
+                evidence: None,
             });
 
             let hook_workspace = workspace.clone();
@@ -95308,6 +95385,212 @@ mod tests {
     }
 
     #[test]
+    fn doctor_fix_revalidates_changed_source_renewed_lease_and_out_of_scope_markers() -> TestResult
+    {
+        use crate::core::doctor::DoctorReport;
+        use crate::core::doctor_fixers::{FixEvidence, fix_agent_coordination_stale_lease};
+        use crate::core::doctor_runtime::replay_undo_for_workspace;
+
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = root
+            .path()
+            .join("workspace-a")
+            .canonicalize()
+            .unwrap_or_else(|_| root.path().join("workspace-a"));
+        let other_workspace = root.path().join("workspace-b");
+        fs::create_dir_all(workspace.join(".ee/file_reservations"))
+            .map_err(|error| error.to_string())?;
+        fs::create_dir_all(other_workspace.join(".ee/file_reservations"))
+            .map_err(|error| error.to_string())?;
+        let workspace = workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let other_workspace = other_workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+
+        // Initialize workspace DB so store_unreadable is false.
+        let db = crate::db::DbConnection::open_file(workspace.join(".ee/ee.db"))
+            .map_err(|error| error.to_string())?;
+        db.migrate().map_err(|error| error.to_string())?;
+        db.insert_workspace(
+            "wsp_00000000000000000000000107",
+            &crate::db::CreateWorkspaceInput {
+                path: workspace.display().to_string(),
+                name: Some("doctor evidence revalidation".to_owned()),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        drop(db);
+
+        // Case 1: Change .ee/config.toml after planning -> refusal without mutating.
+        let config_path = workspace.join(".ee/config.toml");
+        fs::write(&config_path, "[storage]\njsonl_export = true\n")
+            .map_err(|error| error.to_string())?;
+        let planned_config = DoctorReport::gather_for_workspace(&workspace);
+        let modified_config = "[storage]\njsonl_export = false\n# edited after plan\n";
+        fs::write(&config_path, modified_config).map_err(|error| error.to_string())?;
+        let config_only: Vec<_> = planned_config
+            .checks
+            .iter()
+            .filter(|check| check.name == "workspace")
+            .cloned()
+            .collect();
+        let changed_res = super::doctor_fix_checks(&workspace, &config_only);
+        ensure_equal(
+            &changed_res.exit_code,
+            &ProcessExitCode::Configuration,
+            "changed config source after planning must refuse",
+        )?;
+        let changed_json: serde_json::Value =
+            serde_json::from_str(&changed_res.json).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &changed_json["error"]["code"],
+            &serde_json::json!("doctor_precondition_failed"),
+            "changed config error code",
+        )?;
+        ensure_equal(
+            &fs::read_to_string(&config_path).map_err(|error| error.to_string())?,
+            &modified_config.to_owned(),
+            "changed config bytes preserved untouched",
+        )?;
+        // Clean config for subsequent cases (comment-only valid TOML).
+        fs::write(&config_path, "# valid workspace config\n").map_err(|error| error.to_string())?;
+
+        // Case 2: Renew a stale reservation after planning -> refusal without releasing live lease.
+        let marker_path = workspace.join(".ee/file_reservations/lease.json");
+        let stale_body = serde_json::json!({
+            "project_key": workspace.display().to_string(),
+            "holder_agent": "WorkerAlpha",
+            "path_pattern": "src/lib.rs",
+            "exclusive": true,
+            "expires_at": "2020-01-01T00:00:00Z"
+        })
+        .to_string();
+        fs::write(&marker_path, &stale_body).map_err(|error| error.to_string())?;
+        let planned_lease = DoctorReport::gather_for_workspace(&workspace);
+        let renewed_body = serde_json::json!({
+            "project_key": workspace.display().to_string(),
+            "holder_agent": "WorkerAlpha",
+            "path_pattern": "src/lib.rs",
+            "exclusive": true,
+            "expires_at": "2099-01-01T00:00:00Z"
+        })
+        .to_string();
+        fs::write(&marker_path, &renewed_body).map_err(|error| error.to_string())?;
+        let lease_only: Vec<_> = planned_lease
+            .checks
+            .iter()
+            .filter(|check| check.name == "agent_coordination")
+            .cloned()
+            .collect();
+        let renewed_res = super::doctor_fix_checks(&workspace, &lease_only);
+        ensure_equal(
+            &renewed_res.exit_code,
+            &ProcessExitCode::Configuration,
+            "renewed lease after planning must refuse",
+        )?;
+        let renewed_json: serde_json::Value =
+            serde_json::from_str(&renewed_res.json).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &renewed_json["error"]["code"],
+            &serde_json::json!("doctor_precondition_failed"),
+            "renewed lease error code",
+        )?;
+        ensure(
+            marker_path.is_file(),
+            "renewed live lease must remain on disk",
+        )?;
+        ensure_equal(
+            &fs::read_to_string(&marker_path).map_err(|error| error.to_string())?,
+            &renewed_body,
+            "renewed live lease bytes unchanged",
+        )?;
+
+        // Case 3: Out-of-scope marker targeting another workspace -> PolicyDenied, other workspace unchanged.
+        let other_marker = other_workspace.join(".ee/file_reservations/victim.json");
+        let other_body = serde_json::json!({
+            "project_key": other_workspace.display().to_string(),
+            "holder_agent": "OtherWorker",
+            "path_pattern": "src/main.rs",
+            "exclusive": true,
+            "expires_at": "2020-01-01T00:00:00Z"
+        })
+        .to_string();
+        fs::write(&other_marker, &other_body).map_err(|error| error.to_string())?;
+        let forced_dispatch = fix_agent_coordination_stale_lease(&workspace, &other_marker)
+            .with_evidence(FixEvidence::AgentCoordinationStaleLease {
+                reservation_marker: other_marker.clone(),
+                marker_blake3: blake3::hash(other_body.as_bytes()).to_hex().to_string(),
+                holder_agent: "OtherWorker".to_owned(),
+                path_pattern: "src/main.rs".to_owned(),
+                expires_at: "2020-01-01T00:00:00Z".to_owned(),
+                externally_owned: false,
+            });
+        let out_of_scope_res = doctor_fix_dispatches(&workspace, vec![forced_dispatch], &[]);
+        ensure_equal(
+            &out_of_scope_res.exit_code,
+            &ProcessExitCode::PolicyDenied,
+            "out-of-scope marker must fail with PolicyDenied",
+        )?;
+        ensure_equal(
+            &fs::read_to_string(&other_marker).map_err(|error| error.to_string())?,
+            &other_body,
+            "other workspace marker must remain completely untouched",
+        )?;
+
+        // Case 4: Authorized reversible quarantine survives interruption (fail-fast second dispatch)
+        // with a valid prior-state receipt and clean undo restoration.
+        fs::write(&marker_path, &stale_body).map_err(|error| error.to_string())?;
+        let planned_valid = DoctorReport::gather_for_workspace(&workspace);
+        let valid_check = planned_valid
+            .checks
+            .iter()
+            .find(|check| check.name == "agent_coordination")
+            .ok_or_else(|| "missing agent_coordination check".to_owned())?;
+        let authorized = crate::core::doctor_fixers::fix_dispatch_for_finding(
+            &workspace,
+            "agent_coordination_stale_lease",
+            valid_check.fix_evidence.as_ref(),
+        )
+        .ok_or_else(|| "expected authorized stale-lease dispatch".to_owned())?;
+        let interrupting = crate::core::doctor_fixers::FixerDispatch {
+            finding_code: "test_interrupt_after_quarantine",
+            severity: "warning",
+            path: other_workspace.join("outside.txt"),
+            op: crate::core::doctor_runtime::Op::WriteFile {
+                bytes: b"never written".to_vec(),
+            },
+            evidence: None,
+        };
+        let interrupted_res =
+            doctor_fix_dispatches(&workspace, vec![authorized, interrupting], &[]);
+        ensure_equal(
+            &interrupted_res.exit_code,
+            &ProcessExitCode::PolicyDenied,
+            "second out-of-scope dispatch interrupts run",
+        )?;
+        ensure(
+            !marker_path.exists(),
+            "authorized first quarantine completed before interruption",
+        )?;
+        let interrupted_json: serde_json::Value =
+            serde_json::from_str(&interrupted_res.json).map_err(|error| error.to_string())?;
+        let run_id = interrupted_json["error"]["details"]["run"]["runId"]
+            .as_str()
+            .ok_or_else(|| format!("missing runId in interrupted receipt: {interrupted_json}"))?;
+        let undone =
+            replay_undo_for_workspace(&workspace, run_id).map_err(|error| error.to_string())?;
+        ensure_equal(&undone.actions_undone, &1_u64, "undo restores 1 action")?;
+        ensure_equal(
+            &fs::read_to_string(&marker_path).map_err(|error| error.to_string())?,
+            &stale_body,
+            "undo restores exact original stale marker bytes",
+        )?;
+        ensure_persistent_doctor_lock_released(&workspace)
+    }
+
+    #[test]
     fn doctor_fix_mutation_failure_is_partial_audited_and_undoable() -> TestResult {
         use crate::core::doctor_fixers::FixerDispatch;
         use crate::core::doctor_runtime::Op;
@@ -95324,6 +95607,7 @@ mod tests {
                 op: Op::Manual {
                     steps: vec!["record deterministic pre-failure action".to_owned()],
                 },
+                evidence: None,
             },
             FixerDispatch {
                 finding_code: "test_forced_mutation_failure",
@@ -95332,6 +95616,7 @@ mod tests {
                 op: Op::WriteFile {
                     bytes: b"must never be written".to_vec(),
                 },
+                evidence: None,
             },
             FixerDispatch {
                 finding_code: "test_skipped_after_failure",
@@ -95340,6 +95625,7 @@ mod tests {
                 op: Op::Manual {
                     steps: vec!["must not run after fail-fast boundary".to_owned()],
                 },
+                evidence: None,
             },
         ];
 

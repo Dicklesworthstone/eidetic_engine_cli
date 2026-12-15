@@ -8249,6 +8249,17 @@ pub fn render_fix_plan_json(plan: &FixPlan) -> String {
             if let Some(finding) = step.fix_finding {
                 obj.field_str("fixFinding", finding);
             }
+            if let Some(operation) = step.planned_operation {
+                obj.field_str("plannedOperation", operation);
+            }
+            if let Some(target_path) = &step.target_path {
+                obj.field_str("targetPath", &target_path.display().to_string());
+            }
+            if let Some(evidence) = &step.fix_evidence
+                && let Ok(raw) = serde_json::to_string(evidence)
+            {
+                obj.field_raw("evidence", &raw);
+            }
         });
         d.field_object("cassImportGuidance", |guidance| {
             guidance.field_str("status", plan.cass_import_guidance.status.as_str());
@@ -27765,6 +27776,7 @@ mod tests {
                 error_code: None,
                 repair: Some("ee init --workspace . --json"),
                 tier: CheckTier::Core,
+                fix_evidence: None,
             },
             CheckResult {
                 name: "cass",
@@ -27773,6 +27785,7 @@ mod tests {
                 error_code: None,
                 repair: Some("ee import cass --dry-run --json"),
                 tier: CheckTier::Advisory,
+                fix_evidence: None,
             },
             CheckResult {
                 name: "reranker_posture",
@@ -27781,6 +27794,7 @@ mod tests {
                 error_code: None,
                 repair: None,
                 tier: CheckTier::Advisory,
+                fix_evidence: None,
             },
             CheckResult::ok("rch_worker_pressure", "worker pressure ok").advisory(),
         ];
@@ -28095,6 +28109,7 @@ mod tests {
                 error_code: None,
                 repair: Some("Inspect `ee import cass --dry-run --json`."),
                 tier: CheckTier::Advisory,
+                fix_evidence: None,
             },
         ];
 

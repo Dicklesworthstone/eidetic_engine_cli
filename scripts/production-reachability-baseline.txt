@@ -108,9 +108,5 @@
 #  14. hot_path                    STAGED (SRR4; consumer: tag-bitmap + counting-bloom search hot path)
 #  15. pack_compression            STAGED (zstd dictionary training for context-pack compression; covered by tests/contracts/pack_compression_manifest_schema.rs; previously hidden by a `'{'` char-literal in src/db/mod.rs test module unbalancing test_line_ranges)
 # ---------------------------------------------------------------------------
-fix_agent_coordination_stale_lease
-fix_beads_jsonl_drift
-fix_snapshot_backup_owed
-fix_workspace_config_atomic_rewrite
 module:remote_evidence
 module:tailscale_transport

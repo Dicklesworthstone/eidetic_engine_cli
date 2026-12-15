@@ -224,6 +224,7 @@ fn doctor_fixture() -> DoctorReport {
                 error_code: None,
                 repair: None,
                 tier: CheckTier::Core,
+                fix_evidence: None,
             },
             CheckResult {
                 name: "search_index",
@@ -232,6 +233,7 @@ fn doctor_fixture() -> DoctorReport {
                 error_code: None,
                 repair: Some("ee index rebuild --workspace ."),
                 tier: CheckTier::Core,
+                fix_evidence: None,
             },
             CheckResult {
                 name: "cass",
@@ -240,6 +242,7 @@ fn doctor_fixture() -> DoctorReport {
                 error_code: None,
                 repair: Some("install cass or disable cass.enabled"),
                 tier: CheckTier::Core,
+                fix_evidence: None,
             },
         ],
     }
