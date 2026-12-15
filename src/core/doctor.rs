@@ -3355,9 +3355,37 @@ fn database_resolution_failure(
     }
 }
 
-pub(super) fn doctor_database_path(workspace_path: &Path) -> Result<PathBuf, &'static str> {
-    crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
-        .map_err(|error| database_resolution_failure(&error))
+pub(super) fn doctor_database_path(
+    workspace_path: &Path,
+) -> Result<PathBuf, (ErrorCode, &'static str)> {
+    crate::core::config_surface::resolve_workspace_database_path(workspace_path, None).map_err(
+        |error| {
+            // Project config is refused before a database is selected when
+            // .ee is a link. Distinguish a dangling directory using metadata
+            // alone, without probing a guessed database under that link.
+            let store = workspace_path.join(".ee");
+            if let crate::core::config_surface::ConfigSurfaceError::Read { path, source } = &error
+                && source.kind() == std::io::ErrorKind::PermissionDenied
+                && *path == store.join("config.toml")
+                && store.is_symlink()
+            {
+                if matches!(store.try_exists(), Ok(false)) {
+                    return (
+                        error_codes::DATABASE_NOT_FOUND,
+                        "The workspace store directory is a dangling symbolic link. Preserve the link and review backups before recovery. Do not run ee init.",
+                    );
+                }
+                return (
+                    error_codes::DATABASE_UNAVAILABLE,
+                    "The workspace store directory is a symbolic link. The database was left unopened.",
+                );
+            }
+            (
+                error_codes::DATABASE_UNAVAILABLE,
+                database_resolution_failure(&error),
+            )
+        },
+    )
 }
 
 fn check_database(workspace_path: Option<&Path>) -> CheckResult {
@@ -3370,8 +3398,13 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
     };
     let database_path = match doctor_database_path(workspace_path) {
         Ok(path) => path,
-        Err(reason) => {
-            return CheckResult::error("database", reason, error_codes::DATABASE_UNAVAILABLE);
+        Err((code, reason)) => {
+            if code == error_codes::DATABASE_NOT_FOUND {
+                let mut check = CheckResult::warning("database", reason, code);
+                check.repair = Some("ee backup list --workspace .");
+                return check;
+            }
+            return CheckResult::error("database", reason, code);
         }
     };
     if matches!(database_path.try_exists(), Ok(false)) {
@@ -3397,7 +3430,7 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
         return CheckResult::error("database", message, code);
     }
 
-    if let Some(check) = check_database_write_lock(workspace_path) {
+    if let Some(check) = check_database_write_lock(workspace_path, &database_path) {
         return check;
     }
 
@@ -3481,8 +3514,8 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
 /// the operator why writes are blocked. The probe never creates a lock file,
 /// advances its epoch, reclaims a holder, or changes database state.
 #[cfg(unix)]
-fn check_database_write_lock(workspace_path: &Path) -> Option<CheckResult> {
-    match database_write_lock_held(workspace_path) {
+fn check_database_write_lock(workspace_path: &Path, database_path: &Path) -> Option<CheckResult> {
+    match database_write_lock_held(workspace_path, database_path) {
         Ok(false) => None,
         Ok(true) => {
             let mut check = CheckResult::error(
@@ -3504,14 +3537,14 @@ fn check_database_write_lock(workspace_path: &Path) -> Option<CheckResult> {
 }
 
 #[cfg(not(unix))]
-fn check_database_write_lock(_workspace_path: &Path) -> Option<CheckResult> {
+fn check_database_write_lock(_workspace_path: &Path, _database_path: &Path) -> Option<CheckResult> {
     // The Unix flock gate has no counterpart on this platform. The normal
     // read-only database inspection below retains its typed storage errors.
     None
 }
 
 #[cfg(unix)]
-fn database_write_lock_held(workspace_path: &Path) -> std::io::Result<bool> {
+fn database_write_lock_held(workspace_path: &Path, database_path: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     use rustix::fs::{FlockOperation, OFlags, flock};
@@ -3521,7 +3554,6 @@ fn database_write_lock_held(workspace_path: &Path) -> std::io::Result<bool> {
     // directory or lock leaf. NONBLOCK also prevents a substituted FIFO from
     // turning the inspection itself into a hang.
     let canonical_workspace = workspace_path.canonicalize()?;
-    let database_path = doctor_database_path(workspace_path).map_err(std::io::Error::other)?;
     let directory = match database_path.parent() {
         Some(parent) => {
             if let Ok(rel) = parent.strip_prefix(workspace_path) {
@@ -3736,8 +3768,8 @@ pub(crate) fn database_unreadable(workspace_path: &Path) -> Option<(ErrorCode, S
 // Return the exact path we checked so dependent probes never re-resolve it
 // through a best-effort default after a refusal or a configuration change.
 fn probe_database_path(workspace_path: &Path) -> Result<PathBuf, (ErrorCode, String)> {
-    let database_path = doctor_database_path(workspace_path)
-        .map_err(|reason| (error_codes::DATABASE_UNAVAILABLE, reason.to_owned()))?;
+    let database_path =
+        doctor_database_path(workspace_path).map_err(|(code, reason)| (code, reason.to_owned()))?;
     if matches!(database_path.try_exists(), Ok(false)) {
         if let Some(reason) = missing_store_recovery_reason(workspace_path, &database_path) {
             return Err((
@@ -7529,6 +7561,25 @@ mod tests {
     }
 
     #[test]
+    fn doctor_bad_config_never_classifies_the_default_database_as_missing() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = root.path();
+        let store = workspace.join(".ee");
+        std::fs::create_dir(&store).map_err(|error| error.to_string())?;
+        std::fs::write(store.join("config.toml"), "[storage\n")
+            .map_err(|error| error.to_string())?;
+        let check = check_database(Some(workspace));
+        assert_eq!(check.error_code, Some(error_codes::DATABASE_UNAVAILABLE));
+        assert!(check.message.contains("resolution failed"));
+        assert_eq!(
+            crate::core::doctor_fixers::fix_database_missing(workspace).finding_code,
+            "database_unavailable"
+        );
+        assert!(!store.join("ee.db").exists());
+        Ok(())
+    }
+
+    #[test]
     fn doctor_and_integrity_respect_tracked_store_refusals() -> TestResult {
         let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = temp
@@ -7820,7 +7871,8 @@ mod tests {
             "index inspection never falls back to creating a missing store",
         )?;
         ensure(
-            database_write_lock_held(workspace).map_err(|error| error.to_string())?,
+            database_write_lock_held(workspace, &workspace.join(".ee/ee.db"))
+                .map_err(|error| error.to_string())?,
             false,
             "absent writer lock is not contention",
         )?;
@@ -7846,8 +7898,13 @@ mod tests {
         std::fs::write(&target, b"keep this lock unchanged").map_err(|error| error.to_string())?;
         std::os::unix::fs::symlink(&target, workspace.join(".ee/ee.write.lock"))
             .map_err(|error| error.to_string())?;
-        let check = check_database_write_lock(workspace)
+        let check = check_database_write_lock(workspace, &workspace.join(".ee/ee.db"))
             .ok_or_else(|| "redirected lock was accepted".to_owned())?;
+        ensure(
+            check_database_write_lock(workspace, &workspace.join("custom.db")).is_none(),
+            true,
+            "a separately selected store must not use the default writer lock",
+        )?;
         ensure(
             check.error_code,
             Some(error_codes::DATABASE_UNAVAILABLE),
