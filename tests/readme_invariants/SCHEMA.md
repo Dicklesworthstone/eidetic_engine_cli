@@ -41,10 +41,14 @@ Required fields:
 
 - `id`: stable slug matching `^[a-z0-9][a-z0-9-]*$`.
 - `readme_section`: README heading text that owns the claim.
-- `readme_line_anchor`: 1-based README line number containing the canonical
-  anchor text.
-- `sentence_hash`: BLAKE3 hash of the canonical anchor text at
-  `readme_line_anchor`, formatted as `blake3:<64 lowercase hex chars>`.
+- `readme_line_anchor`: 1-based README line hint where the canonical anchor text
+  was pinned. Pure line shifts with an unchanged, uniquely matched
+  `sentence_hash` pass with an advisory note (`--resync-anchors` refreshes the
+  hint).
+- `sentence_hash`: BLAKE3 hash of the canonical anchor text, formatted as
+  `blake3:<64 lowercase hex chars>`. This hash is the claim identity: it must
+  match exactly one canonicalized line in `README.md` (0 matches fails as text
+  changed; 2+ matches fails as ambiguous).
 - `classification`: one of `quantitative`, `invariant`, `promise`, or
   `constraint`.
 - `verify`: inline table describing how the claim is covered.

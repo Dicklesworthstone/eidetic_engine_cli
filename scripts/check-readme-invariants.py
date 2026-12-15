@@ -21,9 +21,11 @@ same thing as absent.
 
 WHAT IT CHECKS, mirroring the Rust:
 
-    validate_anchor_hash          every entry's readme_line_anchor line,
-                                  whitespace-collapsed, BLAKE3-hashes to its
-                                  sentence_hash
+    validate_anchor_hash          every entry's sentence_hash uniquely matches
+                                  one canonicalized README line; a pure line
+                                  shift from readme_line_anchor passes with an
+                                  advisory note, while changed text (0 matches)
+                                  or duplicates (2+ matches) fail
     validate_id / _classification stable slug, unique id, known classification,
                                   non-empty readme_section
     validate_verify               a `test` path exists under tests/ or scripts/;
@@ -38,9 +40,10 @@ NOT MIRRORED: the Rust also requires `verify` to be an INLINE table. tomllib
 parses `verify = {...}` and a `[invariant.verify]` sub-table identically, so a
 sub-table passes here and fails there.
 
-When an anchor fails, the report names the line where that hash lives now, so
-a pure line shift is a one-number fix. A changed sentence has no such line: its
-claim needs re-reading against its verify test before the hash is updated.
+Content hash is the identity and `readme_line_anchor` is an informational hint.
+When an unchanged claim shifts to a different line, the gate passes with an
+advisory note pointing at `--resync-anchors`. Changed text (0 matches) and
+duplicated claims (2+ matches, ambiguous) remain hard failures.
 
 DRIFT IS THE RISK of a second implementation. The self-test pins BLAKE3 against
 reference digests, and gives each predicate a mutant arm that must fail. If this
@@ -185,9 +188,23 @@ def sentence_hash(text: str) -> str:
 
 
 # ---- the checks -----------------------------------------------------------------------------------------
-def schema_failures(manifest: dict, readme: str, bead_status, path_exists) -> list[str]:
-    """tests/readme_invariant_manifest_schema.rs, one message per failure."""
+_BLAKE3_HASH_RE = re.compile(r"blake3:[0-9a-f]{64}\Z")
+
+
+def build_readme_hash_index(lines: list[str]) -> dict[str, list[int]]:
+    """Map canonical non-empty README line hashes to 1-based line numbers."""
+    index: dict[str, list[int]] = {}
+    for number, line in enumerate(lines, 1):
+        text = canonical(line)
+        if text:
+            index.setdefault(sentence_hash(text), []).append(number)
+    return index
+
+
+def schema_checks(manifest: dict, readme: str, bead_status, path_exists) -> tuple[list[str], list[str]]:
+    """tests/readme_invariant_manifest_schema.rs: (hard failures, advisory shift notes)."""
     failures = []
+    advisories = []
     if manifest.get("schema") != "ee.readme_invariants.v1":
         failures.append(f"schema is {manifest.get('schema')!r}, expected 'ee.readme_invariants.v1'")
     if not manifest.get("scrubber", {}).get("denylist_regexes"):
@@ -196,7 +213,7 @@ def schema_failures(manifest: dict, readme: str, bead_status, path_exists) -> li
     if not entries:
         failures.append("manifest must seed at least one invariant")
     lines = rust_lines(readme)
-    where = None
+    hash_index = build_readme_hash_index(lines)
     seen = set()
     for entry in entries:
         entry_id = entry.get("id", "")
@@ -211,25 +228,36 @@ def schema_failures(manifest: dict, readme: str, bead_status, path_exists) -> li
             failures.append(f"{entry_id} has an empty README section")
         anchor = entry.get("readme_line_anchor")
         expected = entry.get("sentence_hash")
-        if not isinstance(anchor, int) or not 1 <= anchor <= len(lines):
-            failures.append(f"{entry_id} points at missing README line {anchor}")
+        if not isinstance(anchor, int) or isinstance(anchor, bool) or anchor < 1:
+            failures.append(f"{entry_id} has invalid 1-based readme_line_anchor {anchor}")
+        elif not isinstance(expected, str) or not _BLAKE3_HASH_RE.match(expected):
+            failures.append(f"{entry_id} has invalid sentence_hash format {expected!r}")
         else:
-            text = canonical(lines[anchor - 1])
-            if not text:
-                failures.append(f"{entry_id} points at an empty README line {anchor}")
-            if sentence_hash(text) != expected:
-                if where is None:
-                    where = {}
-                    for number, line in enumerate(lines, 1):
-                        if canonical(line):
-                            where.setdefault(sentence_hash(canonical(line)), []).append(number)
-                moved = where.get(expected)
-                hint = (
-                    f"the pinned text is now at line {', '.join(map(str, moved))}: set readme_line_anchor"
-                    if moved
-                    else "the pinned text is gone: re-read the claim against its verify test, then re-pin it"
+            matches = hash_index.get(expected, [])
+            if len(matches) == 1:
+                actual = matches[0]
+                if actual != anchor:
+                    advisories.append(
+                        f"{entry_id} shifted from anchor {anchor} to line {actual} "
+                        "(text unchanged; run scripts/check-readme-invariants.py --resync-anchors to refresh hint)"
+                    )
+            elif len(matches) == 0:
+                if 1 <= anchor <= len(lines):
+                    anchor_text = canonical(lines[anchor - 1])
+                    context = f"; anchor line {anchor} reads {anchor_text[:100]!r}"
+                else:
+                    context = f"; anchor line {anchor} is past README end ({len(lines)} lines)"
+                failures.append(
+                    f"{entry_id} anchor {anchor} hash mismatch "
+                    "(text changed — the pinned text is gone: re-read the claim against its verify test, then re-pin it)"
+                    f"{context}"
                 )
-                failures.append(f"{entry_id} anchor {anchor} hash mismatch ({hint}); line reads {text[:100]!r}")
+            else:
+                matched_lines = ", ".join(map(str, matches))
+                failures.append(
+                    f"{entry_id} sentence_hash {expected} is ambiguous: "
+                    f"matched {len(matches)} README lines ({matched_lines})"
+                )
         verify = entry.get("verify") or {}
         kind = verify.get("type")
         if kind == "test":
@@ -254,6 +282,12 @@ def schema_failures(manifest: dict, readme: str, bead_status, path_exists) -> li
                 failures.append(f"{entry_id} defer_bead verifier must set defer_until")
         else:
             failures.append(f"{entry_id} has unsupported verifier type {kind}")
+    return failures, advisories
+
+
+def schema_failures(manifest: dict, readme: str, bead_status, path_exists) -> list[str]:
+    """tests/readme_invariant_manifest_schema.rs, one message per failure."""
+    failures, _ = schema_checks(manifest, readme, bead_status, path_exists)
     return failures
 
 
@@ -305,8 +339,8 @@ def live_inputs(root: pathlib.Path):
     return manifest, readme, statuses.get, lambda path: (root / path).exists()
 
 
-def evaluate(root: pathlib.Path) -> tuple[int, list[str]]:
-    """(manifest entry count, failures) for the tree at `root`; raises CannotAnswer."""
+def evaluate(root: pathlib.Path) -> tuple[int, list[str], list[str]]:
+    """(manifest entry count, failures, advisories) for the tree at `root`; raises CannotAnswer."""
     manifest, readme, bead_status, path_exists = live_inputs(root)
     try:
         unaccounted = harness_failures(manifest, readme)
@@ -315,7 +349,8 @@ def evaluate(root: pathlib.Path) -> tuple[int, list[str]]:
             f"a scrubber pattern does not compile under Python's re, so this mirror cannot tell what "
             f"regex_lite makes of it: {exc}"
         ) from exc
-    return len(manifest.get("invariant") or []), schema_failures(manifest, readme, bead_status, path_exists) + unaccounted
+    failures, advisories = schema_checks(manifest, readme, bead_status, path_exists)
+    return len(manifest.get("invariant") or []), failures + unaccounted, advisories
 
 
 # ---- self-test --------------------------------------------------------------------------------------------
@@ -367,25 +402,40 @@ def self_test() -> int:
 
     status = {"bd-open": "open", "bd-shut": "closed"}.get
     exists = lambda path: path == "tests/pack.rs"
-    arm("clean fixture passes the schema", schema_failures(manifest_for(), readme, status, exists) == [])
+    clean_failures, clean_advisories = schema_checks(manifest_for(), readme, status, exists)
+    arm("clean fixture passes the schema with no shift advisories", clean_failures == [] and clean_advisories == [])
     arm("clean fixture passes the harness", harness_failures(manifest_for(), readme) == [])
 
-    # Two lines of drift so the stale anchor lands on prose rather than a blank: a blank adds the Rust's
-    # separate "empty README line" failure, which is the next arm's subject.
+    # Pure line shifts (unchanged text uniquely located at a moved line) pass cleanly with an advisory note,
+    # whether the stale hint lands on prose, a blank line, or past EOF after lines above were deleted.
+    blank_top = "\n" + readme
+    blank_failures, blank_advisories = schema_checks(manifest_for(), blank_top, status, exists)
+    arm("pure shift (blank line at README.md:1) passes cleanly with an advisory naming the moved line",
+        blank_failures == [] and len(blank_advisories) == 1 and "anchor 3 to line 4" in blank_advisories[0])
     shifted = "intro line\nsecond intro line\n" + readme
-    drift = schema_failures(manifest_for(), shifted, status, exists)
-    arm("MUTANT anchor drift is red and names the new line",
-        len(drift) == 1 and "now at line 5" in drift[0])
-    blank = schema_failures(manifest_for(), "intro line\n" + readme, status, exists)
-    arm("MUTANT anchor drifted onto a blank line reports both failures, as the Rust does",
-        len(blank) == 2 and "empty README line 3" in blank[0] and "now at line 4" in blank[1])
+    drift_failures, drift_advisories = schema_checks(manifest_for(), shifted, status, exists)
+    arm("pure shift (two lines inserted above anchor) passes cleanly with an advisory naming line 5",
+        drift_failures == [] and len(drift_advisories) == 1 and "anchor 3 to line 5" in drift_advisories[0])
+    past_eof_failures, past_eof_advisories = schema_checks(manifest_for(anchor=99), readme, status, exists)
+    arm("pure shift (stale anchor hint past EOF with unique hash match) passes cleanly with advisory",
+        past_eof_failures == [] and len(past_eof_advisories) == 1 and "anchor 99 to line 3" in past_eof_advisories[0])
     edited = readme.replace(claim, "Every pack names most of its sources.")
     changed = schema_failures(manifest_for(), edited, status, exists)
-    arm("MUTANT edited sentence is red with no line to move to",
-        len(changed) == 1 and "the pinned text is gone" in changed[0])
+    arm("MUTANT edited sentence is red with 'text changed' and no line to move to",
+        len(changed) == 1 and "text changed" in changed[0] and "the pinned text is gone" in changed[0])
     arm("MUTANT edited sentence leaves the harness red too", len(harness_failures(manifest_for(), edited)) == 1)
-    arm("MUTANT anchor past the end is red",
-        any("missing README line" in f for f in schema_failures(manifest_for(anchor=99), readme, status, exists)))
+    duplicated_same_anchor = readme + claim + "\n"
+    dup_same = schema_failures(manifest_for(), duplicated_same_anchor, status, exists)
+    arm("MUTANT duplicated claim is red as ambiguous even when original anchor matches one copy",
+        len(dup_same) == 1 and "ambiguous" in dup_same[0])
+    duplicated_shifted = "\n" + readme + claim + "\n"
+    dup_shifted = schema_failures(manifest_for(), duplicated_shifted, status, exists)
+    arm("MUTANT shifted duplicated claim is red as ambiguous",
+        len(dup_shifted) == 1 and "ambiguous" in dup_shifted[0])
+    arm("MUTANT zero anchor hint is red",
+        any("invalid 1-based readme_line_anchor" in f for f in schema_failures(manifest_for(anchor=0), readme, status, exists)))
+    arm("MUTANT malformed sentence_hash is red",
+        any("invalid sentence_hash format" in f for f in schema_failures(manifest_for(digest="not-a-hash"), readme, status, exists)))
     uncovered = readme + "Imports never block the pack.\n"
     arm("MUTANT uncovered claim line is red", len(harness_failures(manifest_for(), uncovered)) == 1)
     arm("MUTANT missing verifier file is red",
@@ -422,6 +472,10 @@ def self_test() -> int:
 
     with tempfile.TemporaryDirectory() as directory:
         arm("fixture tree is green end to end", run(tree(directory), quiet=True) == EXIT_OK)
+    with tempfile.TemporaryDirectory() as directory:
+        root = tree(directory)
+        (root / "README.md").write_text("\n" + readme, encoding="utf-8")
+        arm("fixture tree with blank line at README.md:1 stays green end to end", run(root, quiet=True) == EXIT_OK)
     with tempfile.TemporaryDirectory() as directory:
         arm("MUTANT missing issues.jsonl cannot answer (3), not red",
             run(tree(directory, beads=False), quiet=True) == EXIT_CANNOT)
@@ -460,6 +514,14 @@ def self_test() -> int:
             rc == EXIT_RED and before == after)
     with tempfile.TemporaryDirectory() as directory:
         root = tree(directory)
+        before = (root / MANIFEST_PATH).read_text(encoding="utf-8")
+        (root / "README.md").write_text(readme + claim + "\n", encoding="utf-8")
+        rc = resync_anchors(root, quiet=True)
+        after = (root / MANIFEST_PATH).read_text(encoding="utf-8")
+        arm("MUTANT resync-anchors refuses ambiguous duplicate even when old anchor still matches one copy",
+            rc == EXIT_RED and before == after)
+    with tempfile.TemporaryDirectory() as directory:
+        root = tree(directory)
         broken = (root / MANIFEST_PATH).read_text(encoding="utf-8") + "\n[[invariant]]\nid = \"broken-entry\"\n"
         (root / MANIFEST_PATH).write_text(broken, encoding="utf-8")
         rc = resync_anchors(root, quiet=True)
@@ -484,12 +546,7 @@ def resync_anchors(root: pathlib.Path, quiet: bool = False) -> int:
         return EXIT_CANNOT
 
     lines = rust_lines(readme_text)
-    hash_to_lines: dict[str, list[int]] = {}
-    for lineno, line in enumerate(lines, 1):
-        text = canonical(line)
-        if not text:
-            continue
-        hash_to_lines.setdefault(sentence_hash(text), []).append(lineno)
+    hash_to_lines = build_readme_hash_index(lines)
 
     # Split manifest into [[invariant]] blocks while preserving comments, formatting, and inline verify tables.
     parts = re.split(r"(?m)(?=^\[\[invariant\]\](?:\s*(?:#.*)?)?$)", manifest_text)
@@ -512,14 +569,12 @@ def resync_anchors(root: pathlib.Path, quiet: bool = False) -> int:
         inv_id = id_m.group(1)
         old_anchor = int(anchor_m.group(2))
         digest = hash_m.group(1)
-        current_text = canonical(lines[old_anchor - 1]) if 1 <= old_anchor <= len(lines) else ""
-        current_ok = bool(current_text) and sentence_hash(current_text) == digest
-        if current_ok:
-            updated_parts.append(part)
-            continue
         matches = hash_to_lines.get(digest, [])
         if len(matches) == 1:
             new_anchor = matches[0]
+            if new_anchor == old_anchor:
+                updated_parts.append(part)
+                continue
             new_part = (
                 part[: anchor_m.start()]
                 + f"{anchor_m.group(1)}{new_anchor}{anchor_m.group(3)}"
@@ -552,7 +607,7 @@ def resync_anchors(root: pathlib.Path, quiet: bool = False) -> int:
 def run(root: pathlib.Path, quiet: bool = False) -> int:
     say = (lambda *_: None) if quiet else print
     try:
-        entries, failures = evaluate(root)
+        entries, failures, advisories = evaluate(root)
     except CannotAnswer as exc:
         say(f"check-readme-invariants: CANNOT ANSWER, no verdict either way: {exc}")
         return EXIT_CANNOT
@@ -561,6 +616,10 @@ def run(root: pathlib.Path, quiet: bool = False) -> int:
         for failure in failures:
             say(f"  {failure}")
         return EXIT_RED
+    if advisories:
+        say(f"check-readme-invariants: advisory: {len(advisories)} anchor hint(s) shifted with unchanged text:")
+        for note in advisories:
+            say(f"  {note}")
     say(f"check-readme-invariants: {entries} manifest entries pin README.md, and no claim line is unaccounted")
     return EXIT_OK
 
