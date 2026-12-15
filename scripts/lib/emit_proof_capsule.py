@@ -1404,7 +1404,9 @@ def verify_release_artifact(
     ]
 
 
-def passed_libtest_cases(lines: list[str], result: dict[str, Any]) -> set[str]:
+def verify_libtest_cases(
+    lines: list[str], result: dict[str, Any], stage: str, *, selective: bool,
+) -> None:
     """Reconcile one libtest run without crediting echoed or adjacent output."""
     from grade_test_log import complete_summary, strip_ansi
 
@@ -1423,21 +1425,42 @@ def passed_libtest_cases(lines: list[str], result: dict[str, Any]) -> set[str]:
     passed = set(names)
     if not passed or len(passed) != len(names) or len(passed) != result["passed"]:
         raise ValueError("distinct named executions do not match the libtest pass count")
-    return passed
+    required_cases = set(REQUIRED_RUST_CASES.get(stage, ()))
+    if stage in TRACKER_CASES:
+        required_cases.add(TRACKER_CASES[stage])
+    missing = required_cases - passed
+    if missing:
+        reason = " (check tracker access under GH #94)" if TRACKER_CASES.get(stage) in missing else ""
+        raise ValueError(f"missing executed Rust cases {sorted(missing)}{reason}")
+    # The MCP module filter and the helper exercised by its parent in a
+    # private workspace are the only allowed reductions on either path.
+    if selective:
+        if not all(case.startswith("mcp::") for case in passed):
+            raise ValueError("MCP receipt includes cases outside the declared module filter")
+        selection_ok = result["filtered"] > 0
+    else:
+        selection_ok = result["filtered"] == int(stage == "e2e_graceful_degradation")
+    if not selection_ok:
+        raise ValueError("libtest filtered count differs from the selection policy")
 
 
 def verify_retained_test_counts(
     capsule: dict[str, Any], repo_root: pathlib.Path,
 ) -> list[str]:
-    from grade_test_log import RUNNING_TARGET, parse, strip_ansi
+    from grade_test_log import RUNNING_TARGET, cargo_binary_matches, parse, strip_ansi
 
     problems = []
+    unit_sources = {"lib": "src/lib.rs", "mcp-lib": "src/lib.rs", "bin-ee": "src/main.rs"}
     commit = capsule["source"]["commit"]
     for row in capsule["results"]:
         stage = row["stage"]
         if row.get("commit") != commit:
             problems.append(f"stage {stage} did not name the full candidate commit")
+        target = row.get("target")
         if row.get("announced") is None and row.get("executed") is None:
+            if (stage in unit_sources or stage in REQUIRED_RUST_CASES or stage in TRACKER_CASES
+                    or (isinstance(target, str) and target.endswith(".rs"))):
+                problems.append(f"stage {stage} lacks required test counts")
             continue
         log_path = repo_root / row["logPath"]
         try:
@@ -1450,14 +1473,24 @@ def verify_retained_test_counts(
             problems.append(f"stage {stage} needs one complete, attributable libtest result")
             continue
         running = [match for line in lines if (match := RUNNING_TARGET.match(strip_ansi(line)))]
-        target = row.get("target")
-        if len(running) != 1 or target not in (running[0]["what"], running[0]["bin"]):
+        # Use the same explicit Cargo names as the pinned invocations. A
+        # matching source label alone cannot identify the test executable.
+        unit_source = unit_sources.get(stage)
+        if (
+            len(running) != 1 or running[0]["what"].replace("\\", "/") != target
+            or (unit_source is not None and target != unit_source)
+            or not cargo_binary_matches(targets[0], "ee" if unit_source else stage)
+        ):
             problems.append(f"stage {stage} did not execute its declared test target")
         actual = pairs[0]
         try:
-            passed_libtest_cases(lines, actual)
+            verify_libtest_cases(lines, actual, stage, selective=stage == "mcp-lib")
         except ValueError as exc:
             problems.append(f"stage {stage}: {exc}")
+        # A missing optional field never authorizes a reduction in coverage.
+        reported_filter = row.get("filteredOut")
+        if reported_filter is None:
+            reported_filter = 0
         if (
             actual["verdict"] != "ok"
             or not all(_is_strict_int(row.get(key)) for key in ("announced", "executed"))
@@ -1466,9 +1499,8 @@ def verify_retained_test_counts(
             or actual["announced"] != actual["passed"]
             or actual["failed"] != 0
             or actual["ignored"] != 0
-            or (row.get("filteredOut") is not None and (
-                not _is_strict_int(row["filteredOut"]) or row["filteredOut"] != actual["filtered"]
-            ))
+            or not _is_strict_int(reported_filter)
+            or reported_filter != actual["filtered"]
         ):
             problems.append(f"stage {stage} reported counts differ from its retained libtest result")
     return problems
@@ -1696,21 +1728,7 @@ def verify_rch_stage(
         raise ValueError(f"RCH test executable does not match {binary}")
     stage = row["stage"]
     actual = pairs[0]
-    passed = passed_libtest_cases(lines, actual)
-    if selective and not all(case.startswith("mcp::") for case in passed):
-        raise ValueError("MCP receipt includes cases outside the declared module filter")
-    required_cases = set(REQUIRED_RUST_CASES.get(stage, ()))
-    if stage in TRACKER_CASES:
-        required_cases.add(TRACKER_CASES[stage])
-    if required_cases:
-        missing = required_cases - passed
-        if missing:
-            reason = " (check tracker access under GH #94)" if TRACKER_CASES.get(stage) in missing else ""
-            raise ValueError(f"missing executed Rust cases {sorted(missing)}{reason}")
-    # Only the MCP module filter and the single child-process helper may
-    # reduce a test population. Do not let other ignored tests disappear.
-    filtered = actual["filtered"]
-    selection_ok = filtered > 0 if selective else filtered == int(stage == "e2e_graceful_degradation")
+    verify_libtest_cases(lines, actual, stage, selective=selective)
     if (
         actual["announced"] <= 0
         or actual["verdict"] != "ok"
@@ -1721,7 +1739,6 @@ def verify_rch_stage(
         or actual["passed"] != row.get("executed")
         or actual["announced"] != row.get("announced")
         or actual["filtered"] != row.get("filteredOut")
-        or not selection_ok
     ):
         raise ValueError("RCH test coverage differs from the declared counts or selection policy")
 
@@ -2873,7 +2890,7 @@ test sample::first ... ok
 test sample::second ... ok
 test sample::third ... ok
 test sample::fourth - should panic ... ok
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 """
 ZERO_LOG = """     Running unittests src/lib.rs (target/debug/deps/ee-aaa)
 running 0 tests
@@ -3138,8 +3155,27 @@ def self_test() -> int:
             not verify_capsule(populated, sha_a, expected_binary=bin_path, verify_logs=True, repo_root=cand_repo),
         )
         check("native verification parses retained libtest", not verify_retained_test_counts(populated, cand_repo))
+        for label, launch, valid in (
+            ("different executable", "src/lib.rs (target/debug/deps/other-aaa)", False),
+            ("trailing text", "src/lib.rs (target/debug/deps/ee-aaa) incomplete", False),
+            ("path suffix", "src/lib.rs (target/ee-aaa)/other-bbb)", False),
+            ("Windows paths", r"src\lib.rs (C:\Build (test)\deps\ee-aaa.exe)", True),
+        ):
+            log_path.write_text(GREEN_LOG.replace("src/lib.rs (target/debug/deps/ee-aaa)", launch), encoding="utf-8")
+            check(f"native launch checks {label}", (not verify_retained_test_counts(populated, cand_repo)) == valid)
+        log_path.write_text(GREEN_LOG.replace("0 filtered out", "8 filtered out"), encoding="utf-8")
+        for count in (None, 8):
+            partial = copy.deepcopy(populated)
+            partial["results"][0]["filteredOut"] = count
+            check(f"native full suite refuses filtered tests with reported count {count}",
+                  bool(verify_retained_test_counts(partial, cand_repo)))
+        log_path.write_text(GREEN_LOG, encoding="utf-8")
+        no_counts = copy.deepcopy(populated)
+        no_counts["results"][0].update(announced=None, executed=None)
+        check("native test cannot opt out by omitting both counts",
+              bool(verify_retained_test_counts(no_counts, cand_repo)))
         for field, value in (("commit", sha_b), ("announced", 12), ("announced", None),
-                             ("filteredOut", 10.0), ("target", "tests/contracts.rs")):
+                             ("filteredOut", 0.0), ("target", "tests/contracts.rs")):
             forged = copy.deepcopy(populated)
             forged["results"][0][field] = value
             check(f"native verification rejects stage {field} mismatch",
@@ -3714,7 +3750,7 @@ def self_test() -> int:
             else:
                 check("RCH refuses " + label, False)
         command, test_target, selective = commands["lib"]
-        split_log = GREEN_LOG.replace("10 filtered out", "0 filtered out").splitlines(keepends=True)
+        split_log = GREEN_LOG.splitlines(keepends=True)
         streams = []
         for kind, content in (("stderr", split_log[0]), ("stdout", "".join(split_log[1:]))):
             path = root / f"stage-{kind}.log"
@@ -3810,11 +3846,19 @@ def self_test() -> int:
         check("RCH refuses a library launch for the CLI", "libtest target" in (rch_problem(receipt) or ""))
         replace_stream(0, split_log[0].replace("src/lib.rs", "src/main.rs"))
         check("RCH refuses relabelled library tests for the CLI", "missing executed" in (rch_problem(receipt) or ""))
+        cli_capsule = dict(populated, results=[row])
+        cli_launch = split_log[0].replace("src/lib.rs", "src/main.rs")
         transcript = "".join(split_log[1:])
+        log_path.write_text(cli_launch + transcript, encoding="utf-8")
+        check("native log refuses relabelled library tests for the CLI",
+              bool(verify_retained_test_counts(cli_capsule, cand_repo)))
         cli_log = transcript.replace("sample::first", "tests::explicit_machine_output_flag_detection_stops_at_separator")
         cli_log = cli_log.replace("sample::second", "tests::env_output_injection_preserves_explicit_renderer_precedence")
         replace_stdout(cli_log)
         check("RCH accepts distinct named CLI tests", rch_problem(receipt) is None)
+        log_path.write_text(cli_launch + cli_log, encoding="utf-8")
+        check("native log accepts distinct named CLI tests", not verify_retained_test_counts(cli_capsule, cand_repo))
+        log_path.write_text(GREEN_LOG, encoding="utf-8")
         replace_stdout(transcript)
 
         command, test_target, selective = commands["contracts"]
@@ -3859,8 +3903,18 @@ def self_test() -> int:
         mcp_log = transcript.replace("0 filtered out", "10 filtered out").replace("sample::", "mcp::")
         replace_stdout(mcp_log)
         check("RCH accepts named MCP executions", rch_problem(receipt) is None)
+        mcp_capsule = dict(populated, results=[row])
+        log_path.write_text(split_log[0] + mcp_log, encoding="utf-8")
+        check("native log accepts declared MCP filter", not verify_retained_test_counts(mcp_capsule, cand_repo))
+        del row["filteredOut"]
+        check("native log requires the MCP reduction to be recorded",
+              bool(verify_retained_test_counts(mcp_capsule, cand_repo)))
+        row["filteredOut"] = 10
         replace_stdout(mcp_log.replace("mcp::first", "other_mcp::first"))
         check("RCH refuses unrelated MCP names", "module filter" in (rch_problem(receipt) or ""))
+        log_path.write_text(split_log[0] + mcp_log.replace("mcp::first", "other_mcp::first"), encoding="utf-8")
+        check("native log refuses unrelated MCP names", bool(verify_retained_test_counts(mcp_capsule, cand_repo)))
+        log_path.write_text(GREEN_LOG, encoding="utf-8")
         command, test_target, selective = commands["lib"]
         receipt.update(invocation(command))
         replace_stdout(transcript)

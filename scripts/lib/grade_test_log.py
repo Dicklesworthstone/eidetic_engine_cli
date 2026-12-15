@@ -80,7 +80,9 @@ SUMMARY = re.compile(
     r"(?:;\s*(?P<measured>\d+) measured)?"
     r"(?:;\s*(?P<filtered>\d+) filtered out)?"
 )
-RUNNING_TARGET = re.compile(r"^\s*Running (?:unittests )?(?P<what>\S+)\s*\((?P<bin>[^)]+)\)")
+# Target directories can contain spaces and parentheses. The closing
+# delimiter must end the launch line, even when a prefix looks executable.
+RUNNING_TARGET = re.compile(r"^\s*Running (?:unittests )?(?P<what>\S+)\s+\((?P<bin>.+)\)\s*$")
 DOCTEST_TARGET = re.compile(r"^\s*Doc-tests\s+(?P<what>\S+)")
 
 
