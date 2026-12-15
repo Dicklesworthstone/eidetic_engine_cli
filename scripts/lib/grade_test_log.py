@@ -50,6 +50,8 @@ USAGE
   grade_test_log.py --expect-target lib <logfile>   # pick one target by substring
   grade_test_log.py --all-targets <logfile>         # grade EVERY target together
   grade_test_log.py --require-targets a,b <logfile> # fail if a or b never reported
+  grade_test_log.py --all-targets --require-manifest Cargo.toml <logfile>
+                                                    # check library, binaries and tests
   grade_test_log.py --expect-total contracts=1510 <logfile>
                                                     # fail unless that target
                                                     # HOLDS 1510 tests; the only
@@ -220,12 +222,90 @@ def parse(lines: list[str]) -> tuple[list[dict], list[str], list[str]]:
     return pairs, problems, announced_targets
 
 
+def cargo_binary_matches(binary: str, name: str) -> bool:
+    """Match the complete Cargo test executable name, independent of target dir."""
+    basename = binary.replace("\\", "/").rsplit("/", 1)[-1]
+    return re.fullmatch(re.escape(name) + r"-[0-9a-f]+(?:\.exe)?", basename) is not None
+
+
+def complete_summary(line: str) -> bool:
+    """Require explicit selection counts when proving an unfiltered run."""
+    line = strip_ansi(line).strip()
+    summary = SUMMARY.match(line)
+    return bool(
+        summary and summary["filtered"] is not None and summary["measured"] == "0"
+        and re.fullmatch(r"(?:; finished in [0-9]+(?:\.[0-9]+)?s)?", line[summary.end():])
+    )
+
+
+def check_manifest_targets(
+    manifest: pathlib.Path, lines: list[str], summary_count: int
+) -> list[str]:
+    """Reconcile the explicit harnesses selected by verify.sh's default command."""
+    import tomllib
+
+    with manifest.open("rb") as source:
+        config = tomllib.load(source)
+    package = config.get("package")
+    if not isinstance(package, dict) or package.get("autotests") is not False:
+        return ["a complete [[test]] inventory requires package.autotests = false"]
+    tests = config.get("test")
+    if not isinstance(tests, list) or not tests:
+        return ["manifest has no explicit [[test]] inventory"]
+    bins = config.get("bin")
+    if not isinstance(bins, list) or not bins:
+        return ["manifest has no explicit [[bin]] inventory"]
+    expected: dict[str, str] = {}
+    for kind, entries in (("test", tests), ("bin", bins), ("lib", [config.get("lib")])):
+        names = set()
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return [f"malformed {kind} entry"]
+            name, path = entry.get("name"), entry.get("path")
+            if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", name)
+                    or not isinstance(path, str) or not path.strip()):
+                return [f"each {kind} must declare a name and path"]
+            if name in names or path in expected:
+                return [f"duplicate {kind} declaration for {name} at {path}"]
+            if entry.get("required-features") or entry.get("harness", True) is not True:
+                return [f"{name} needs an explicit verification policy"]
+            expected[path] = name
+            names.add(name)
+
+    problems = []
+    seen = set()
+    launched = 0
+    for line in lines:
+        match = RUNNING_TARGET.match(strip_ansi(line))
+        if not match:
+            continue
+        launched += 1
+        path = match["what"].replace("\\", "/")
+        name = expected.get(path)
+        if name is None:
+            if not path.startswith("examples/"):
+                problems.append(f"unexpected Cargo target {path}")
+            continue
+        if not cargo_binary_matches(match["bin"], name):
+            problems.append(f"wrong binary for {path}: expected {name}, saw {match['bin']}")
+        if path in seen:
+            problems.append(f"duplicate invocation of {name}")
+        seen.add(path)
+    missing = sorted(expected.keys() - seen)
+    if missing:
+        problems.append("missing Cargo targets: " + ", ".join(missing))
+    if launched != summary_count:
+        problems.append(f"{launched} Cargo launches but {summary_count} libtest summaries")
+    return problems
+
+
 def grade(
     path: pathlib.Path,
     expect_target: str | None,
     all_targets: bool = False,
     require_targets: list[str] | None = None,
     expect_totals: dict[str, int] | None = None,
+    manifest: pathlib.Path | None = None,
 ) -> int:
     try:
         lines = path.read_text(errors="replace").splitlines()
@@ -234,6 +314,20 @@ def grade(
         return 2
 
     pairs, problems, announced_targets = parse(lines)
+    if manifest is not None:
+        try:
+            problems.extend(check_manifest_targets(manifest, lines, len(pairs)))
+            for pair in pairs:
+                if not complete_summary(lines[pair["line"] - 1]):
+                    problems.append(f"line {pair['line']}: incomplete or invalid selection counts")
+                if pair["filtered"]:
+                    problems.append(
+                        f"line {pair['line']}: unfiltered suite required, "
+                        f"but libtest filtered out {pair['filtered']} test(s)"
+                    )
+        except (OSError, ValueError, ImportError) as error:
+            print(f"[grade-test-log] cannot check {manifest}: {error}", file=sys.stderr)
+            return 2
 
     # Always print every pair. A grade whose denominator is invisible is the
     # failure this tool exists to remove.
@@ -898,6 +992,14 @@ def main(argv: list[str]) -> int:
     all_targets = "--all-targets" in args
     if all_targets:
         args.remove("--all-targets")
+    manifest = None
+    if "--require-manifest" in args:
+        index = args.index("--require-manifest")
+        if not all_targets or index + 1 >= len(args) or "--expect-target" in args:
+            print("[grade-test-log] --require-manifest needs --all-targets and a manifest path", file=sys.stderr)
+            return 2
+        manifest = pathlib.Path(args[index + 1])
+        del args[index : index + 2]
     expect_target = None
     if "--expect-target" in args:
         index = args.index("--expect-target")
@@ -957,6 +1059,7 @@ def main(argv: list[str]) -> int:
         all_targets,
         require_targets,
         expect_totals,
+        manifest,
     )
 
 

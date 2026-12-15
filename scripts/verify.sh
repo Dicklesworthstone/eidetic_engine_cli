@@ -273,7 +273,7 @@ else
 fi
 echo ""
 
-if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ -d "${DEFAULT_AGENT_BUILD_ROOT}" ]; then
+if [[ "$(uname -s 2>/dev/null)" == Darwin && -d "${DEFAULT_AGENT_BUILD_ROOT}" ]]; then
     mkdir -p "${DEFAULT_AGENT_BUILD_ROOT}/cargo-target" "${DEFAULT_AGENT_BUILD_ROOT}/tmp" 2>/dev/null || true
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${DEFAULT_AGENT_BUILD_ROOT}/cargo-target}"
     export TMPDIR="${EE_AGENT_TMPDIR:-${DEFAULT_AGENT_BUILD_ROOT}/tmp}"
@@ -1172,7 +1172,7 @@ fuzz_smoke() {
     fi
 
     (
-        cd "$REPO_ROOT"
+        cd "$REPO_ROOT" || exit 1
         cargo +nightly fuzz run search_query_parser -- -max_total_time=30 -print_final_stats=1
     )
 }
@@ -1505,7 +1505,9 @@ run_stage() {
     # The group is not a subshell; the PIPE provides the subshell, so `set +e`
     # is scoped to it. Verified: errexit reads ON in the parent immediately after
     # a stage runs.
-    if { set +e; eval "$cmd"; } 2>&1 | tee "$output_file"; then
+    # Stage programs are literals defined below. Expand paths only inside
+    # their quoted assignments, never while assembling shell source.
+    if { set +e; builtin eval -- "$cmd"; } 2>&1 | tee "$output_file"; then
         local end_time
         end_time=$(date +%s)
         local duration=$((end_time - start_time))
@@ -1983,7 +1985,7 @@ run_stage "Repo Hygiene E2E (bd-udjrq)" "./scripts/e2e_repo_hygiene.sh"
 if [ "$STATIC_ONLY" = "true" ]; then
     record_gated_off "Read Coalescing E2E (bd-udjrq)" "static-only"
 else
-    run_stage "Read Coalescing E2E (bd-udjrq)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_read_coalescing.sh"
+    run_stage "Read Coalescing E2E (bd-udjrq)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_read_coalescing.sh'
 fi
 
 # Gate 0.85: ee binary resolution + staleness contract (bd-smxdr). This
@@ -2507,14 +2509,11 @@ fi
 # a guard that would be right to red. p50 stays 120: grading parses a log that
 # was captured anyway.
 #
-# BOTH EXITS ARE READ -- see the capture comment inside the function for why
-# that needs `||` rather than a bare statement, and what happened when it did
-# not. `${PIPESTATUS[0]}` is cargo's; the grader's is its own. A green grade over
-# a failing cargo run, or a green cargo run over an unreadable log, must not
-# become a pass -- one value cannot express two states.
+# Require Cargo, tee and the grader to succeed independently. Read both
+# PIPESTATUS entries in one assignment command before the shell resets them.
 unit_contract_golden_tests() {
-    local log rc=0 grade=0
-    log="$(mktemp "${TMPDIR:-/tmp}/ee-unit-contract-golden.XXXXXX")"
+    local log rc=0 capture=0 grade=0
+    log="$(mktemp "${TMPDIR:-/tmp}/ee-unit-contract-golden.XXXXXX")" || return 1
     # CAPTURE THROUGH `||`, NEVER AS A BARE STATEMENT FOLLOWED BY $?.
     #
     # verify.sh:2 is `set -euo pipefail`. A bare `cargo ... | tee` that fails
@@ -2536,25 +2535,13 @@ unit_contract_golden_tests() {
     # family today (4c3678daf was the first). It is not decidable by reading a
     # diff; only by running both arms.
     cargo test --workspace --lib --bins --tests --examples -- --test-threads=1 2>&1 \
-        | tee "$log" || rc=${PIPESTATUS[0]}
-    # --require-targets (bd-mbupe). The cargo line above has no --no-fail-fast,
-    # so it STOPS at the first failing target and no `--tests` target is reached
-    # while the lib target is red. Every other rule in the grader judges the
-    # announcement/summary pairs that are PRESENT, so a target that never ran
-    # contributes no pair and cannot fail any check -- which is why the diagnostic
-    # below could claim the grader catches "a target that never reported" while it
-    # could not. Measured cost: docs/degraded_codes.md drifted for three days
-    # (607 of 609 codes) behind K3, a correct six-arm gate living in
-    # integration_a_d that simply never executed.
-    #
-    # These three are named because they are the gates that guard the gates:
-    # integration_a_d carries K3, contracts carries the contract fixtures, and
-    # verification_drift_guard guards this verification system itself. All 46
-    # declared [[test]] targets are unconditional (zero carry required-features,
-    # per cargo metadata), so this list can be widened without risking a false
-    # red on a feature-gated target; it is kept short to stay maintainable.
+        | tee "$log" || { rc=${PIPESTATUS[0]} capture=${PIPESTATUS[1]}; }
+    # Cargo can stop before running an integration harness. Require every
+    # explicit Cargo.toml target, including integration_a_d (K3), contracts
+    # and verification_drift_guard. A substring such as "contracts" also
+    # matches pack_quality_contracts and cannot establish what ran.
     python3 "${REPO_ROOT}/scripts/lib/grade_test_log.py" --all-targets \
-        --require-targets contracts,integration_a_d,verification_drift_guard \
+        --require-manifest "${REPO_ROOT}/Cargo.toml" \
         "$log" || grade=$?
     # Unconditional, and before any return: in the first version this sat on the
     # unreachable path, so every failing run leaked a temp file.
@@ -2562,6 +2549,10 @@ unit_contract_golden_tests() {
     if [ "$rc" -ne 0 ]; then
         printf 'verify: cargo test exited %s.\n' "$rc" >&2
         return "$rc"
+    fi
+    if [ "$capture" -ne 0 ]; then
+        printf 'verify: could not capture the complete Cargo log (tee exited %s).\n' "$capture" >&2
+        return "$capture"
     fi
     if [ "$grade" -ne 0 ]; then
         printf 'verify: cargo test exited 0 but the log does NOT grade green.\n' >&2
@@ -2614,7 +2605,7 @@ run_stage "Peer Cache Expiry E2E" 'EE_TEST_LOG_PATH= EE_BINARY="$EE_BINARY" EE_E
 # Gate 6.05: Agent-facing output budget guard for status and swarm brief.
 run_stage "Output Budget E2E (bd-kua65)" "./scripts/e2e_output_budget.sh"
 
-run_stage "Prompt Budget E2E (bd-1zb7k.19.3)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/prompt_budget.sh"
+run_stage "Prompt Budget E2E (bd-1zb7k.19.3)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_overhaul/prompt_budget.sh'
 
 # Gate 6.055: Output-token governor contract — deterministic corpus,
 # ceiling sweep across the wired surfaces, exact-count cursor drains,
@@ -2641,7 +2632,7 @@ run_stage "Install Freshness Claim-Gate E2E (bd-3utv2.7)" "./scripts/e2e_install
 # Gate 6.057: code-anchored recall plus harness hooks — real scratch git
 # workspace, anchored memories, recall path/diff selectors, Claude Code hook
 # install, PreToolUse context injection, and Bash failure journal capture.
-run_stage "Recall Hooks E2E (bd-u875s.5)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_recall_hooks.sh"
+run_stage "Recall Hooks E2E (bd-u875s.5)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_recall_hooks.sh'
 
 # Gate 6.06: Replay lab smoke. This is intentionally no-Cargo and exercises
 # the public `ee lab swarm replay --dry-run` path plus ee.test_event.v1 logging
@@ -2701,7 +2692,7 @@ run_stage "Journal Capture E2E (bd-1pi9m.6)" "./scripts/e2e_journal_capture.sh"
 # against one workspace DB. Journal appends must never drop (the bd-d67os.26
 # flock-classification fix class, proven end-to-end), and progress-aware
 # advisory-lock waiting must keep every remember write lossless (bd-rs4cm).
-run_stage "Write Contention E2E (bd-d67os.27)" "cargo build --locked --bin ee && EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_single_shot_write_contention.sh"
+run_stage "Write Contention E2E (bd-d67os.27)" 'cargo build --locked --bin ee && EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_single_shot_write_contention.sh'
 
 # Gate 6.1265: Capture-track real-binary E2E (bd-2vq2z.20). No-Cargo:
 # proves ambient capture suggestions are read-only and workspace-stable,
@@ -2716,21 +2707,21 @@ run_stage "Write Contention E2E (bd-d67os.27)" "cargo build --locked --bin ee &&
 # Re-measured 2026-11-16 on worker-01 against current ee 0.18.0 after updating
 # step 4's expected CASS span content to the R-project dialogue projection
 # ("assistant: Lesson: ..."): 94 pass / 0 fail / 1 drop over 8 steps (bd-kusni).
-run_stage "Capture Track E2E (bd-2vq2z.20)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" EE_E2E_KEEP=1 ./scripts/e2e_capture.sh"
+run_stage "Capture Track E2E (bd-2vq2z.20)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" EE_E2E_KEEP=1 ./scripts/e2e_capture.sh'
 
 # Gate 6.1266: Shadow retrieval-tuning E2E (bd-2tehh.4 / ADR 0070). Real
 # binary: sparse corpus abstains with the fixture-backed degraded code and
 # persists the report; promote refuses abstained reports with exit 7;
 # a promotable report dry-runs without writing, applies the [search]
 # overlay, and demote restores the prior config bytes exactly.
-run_stage "Shadow Retrieval Tuning E2E (bd-2tehh.4)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_shadow_retrieval_tuning.sh"
+run_stage "Shadow Retrieval Tuning E2E (bd-2tehh.4)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_shadow_retrieval_tuning.sh'
 
 # Gate 6.1267: Global knowledge lane E2E (bd-1bfwa.4). Three real
 # workspaces + a hermetic XDG user-global store: evidence-gated promote
 # (branch asserted from the actual trust class), cross-workspace
 # storeLane=global surfacing, participate=false isolation with the
 # honest global_lane_disabled code, and demote-global tombstoning.
-run_stage "Global Lane E2E (bd-1bfwa.4)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_global_lane.sh"
+run_stage "Global Lane E2E (bd-1bfwa.4)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_global_lane.sh'
 
 # Gate 6.1268: Beads export-integrity classifier self-test (bd-2p297.1/.2).
 # Fixture-driven: safe-repair candidacy, destructive-export refusal, merge
@@ -2742,18 +2733,18 @@ run_stage "Beads Export Fixture Suite (bd-2p297.3)" "./scripts/beads_export_repa
 # empty-graph honesty, hub-pattern suggestion with opposed-polarity
 # contradiction typing, --propose emission + re-propose dedup, and the
 # curate validate/apply lifecycle creating the typed link.
-run_stage "Graph Intel E2E (bd-3a1op.6)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_graph_intel.sh"
+run_stage "Graph Intel E2E (bd-3a1op.6)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_graph_intel.sh'
 
 # Gate 6.12695: Session-resume E2E (bd-resume-verb-v0f57). Real binary:
 # empty-store no-session-evidence honesty, tagged-session grouping, revisit
 # decisions + next-tagged open loops, and the superseded-note stale marker.
-run_stage "Resume E2E (bd-resume-verb-v0f57)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_resume.sh"
+run_stage "Resume E2E (bd-resume-verb-v0f57)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_resume.sh'
 
 # Gate 6.12696: Memory-debt E2E slice 1 (bd-3ap2m.4). Real binary: planted
 # orphan detected with an Actionable suggested command (healthy linked
 # control stays clean), resolving the debt strictly shrinks the class count,
 # and repeated missed searches form a learn-gaps cluster.
-run_stage "Memory Debt E2E (bd-3ap2m.4)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_memory_debt.sh"
+run_stage "Memory Debt E2E (bd-3ap2m.4)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_memory_debt.sh'
 
 # Gate 6.12697a-d: four e2e suites that were referenced by NOTHING (bd-smxdr).
 # (Numbered after 6.12696 memory-debt; 6.1269 is graph-intel.)
@@ -2778,10 +2769,10 @@ run_stage "Memory Debt E2E (bd-3ap2m.4)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\"
 # stays permanently red is the appearance-of-coverage pattern this session has
 # been removing; blocking forces the real decision, which is fix or retire.
 # Each pins EE_BIN/EE_BINARY: they carried a PATH default until 48b20809f.
-run_stage "Agent Docs Env E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_agent_docs_env.sh"
-run_stage "Coverage Gap E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_coverage_gap.sh"
-run_stage "Timeline E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_timeline.sh"
-run_stage "Trust Freshness E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_trust_freshness.sh"
+run_stage "Agent Docs Env E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_agent_docs_env.sh'
+run_stage "Coverage Gap E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_coverage_gap.sh'
+run_stage "Timeline E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_timeline.sh'
+run_stage "Trust Freshness E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_trust_freshness.sh'
 
 # Gate 6.12698a-j: bd-udjrq triage — ten e2e suites that were invoked by
 # nothing, now executed. 3,047 lines of assertions across twelve orphans were
@@ -2809,63 +2800,63 @@ run_stage "Trust Freshness E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_
 #                             emit false assert_fails against a stale binary;
 #                             wiring it now would create exactly the
 #                             permanently-red stage this triage exists to avoid.
-run_stage "Anchors E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_anchors.sh"
-run_stage "Bridge Exemption E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_bridge_exemption.sh"
-run_stage "Command Inventory E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_command_inventory.sh"
-run_stage "Delivery E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_delivery.sh"
-run_stage "Provenance Reverify E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_provenance_reverify.sh"
+run_stage "Anchors E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_anchors.sh'
+run_stage "Bridge Exemption E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_bridge_exemption.sh'
+run_stage "Command Inventory E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_command_inventory.sh'
+run_stage "Delivery E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_delivery.sh'
+run_stage "Provenance Reverify E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_provenance_reverify.sh'
 if [ "$INCLUDE_REACH_E2E" = "true" ]; then
-    run_stage "Reach E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_reach.sh"
+    run_stage "Reach E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_reach.sh'
 else
     record_gated_off "Reach E2E (first execution)" "--include-reach-e2e not set"
 fi
-run_stage "Rerank Precision Gain E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_rerank_precision_gain.sh"
-run_stage "Reservation Pressure E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_reservation_pressure.sh"
-run_stage "Search Weight Config E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_search_weight_config.sh"
-run_stage "Similar Scope E2E (first execution)" "EE_BIN=\"${CURRENT_SOURCE_EE_BINARY}\" EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_similar_scope.sh"
+run_stage "Rerank Precision Gain E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_rerank_precision_gain.sh'
+run_stage "Reservation Pressure E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_reservation_pressure.sh'
+run_stage "Search Weight Config E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_search_weight_config.sh'
+run_stage "Similar Scope E2E (first execution)" 'EE_BIN="${CURRENT_SOURCE_EE_BINARY}" EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_similar_scope.sh'
 
 # Gate 6.127: Ergonomics real-binary E2E (bd-1et0v.22). No-Cargo:
 # proves `ee context` remains an alias for canonical `ee pack` while carrying
 # the deprecated_alias info row, and proves PATH-shadow doctor findings are
 # advisory-only and offline/no-network.
-run_stage "Ergonomics E2E (bd-1et0v.22)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_ergonomics.sh"
+run_stage "Ergonomics E2E (bd-1et0v.22)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_ergonomics.sh'
 
 # Gate 6.128: concise default doctor real-binary E2E (bd-1et0v.15). No-Cargo:
 # proves default `ee doctor --json` exposes only the compact core verdict,
 # actionable core repairs, and advisory summary while `ee doctor --full --json`
 # retains the exhaustive mesh/RCH/verification diagnostic blocks.
-run_stage "Doctor Concise E2E (bd-1et0v.15)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_doctor_concise.sh"
+run_stage "Doctor Concise E2E (bd-1et0v.15)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_doctor_concise.sh'
 
 # Gate 6.129: doctor-health real-binary E2E (bd-1et0v.21). No-Cargo:
 # proves initialized workspaces are green by default, concise output stays
 # compact, --full retains exhaustive advisory/host-calibration diagnostics, and
 # synthetic CASS/RCH advisory failures do not flip the top-line posture.
-run_stage "Doctor Health E2E (bd-1et0v.21)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_doctor_health.sh"
+run_stage "Doctor Health E2E (bd-1et0v.21)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_doctor_health.sh'
 
 # Gate 6.1292: memory-health scorecard real-binary E2E (bd-2vq2z.14).
 # No-Cargo: proves scorecard schema, debt snapshot trend reads, duplicate/
 # provenance debt scoring, top repair actions, and read-only determinism.
-run_stage "Health Scorecard E2E (bd-2vq2z.14)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_health_scorecard.sh"
+run_stage "Health Scorecard E2E (bd-2vq2z.14)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_health_scorecard.sh'
 
 # Gate 6.1293: consolidation Maintain-loop real-binary E2E (bd-1oep7).
 # No-Cargo: proves steward consolidation_pass dry-run non-mutation, budget
 # cancellation, deterministic dedupe, consolidate-absorb apply (lineage,
 # tombstone, audit chain), workflow-emitted index refresh truthfulness,
 # deduplicated search, and idempotent re-runs.
-run_stage "Consolidation E2E (bd-1oep7)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_consolidation.sh"
+run_stage "Consolidation E2E (bd-1oep7)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_consolidation.sh'
 
 # Gate 6.1295: embedding-native retrieval real-binary E2E (bd-2vq2z.19).
 # No-Cargo and no-download: uses EE_EMBED_MODEL_FIXTURE_DIR when a
 # pre-provisioned model cache is available, otherwise asserts the explicit
 # hash/lexical degradation path. Covers similar, remember-time dedupe,
 # curation dedupe proposals, rerank posture, and eval precision metrics.
-run_stage "Embedding Native E2E (bd-2vq2z.19)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_embedding_native.sh"
+run_stage "Embedding Native E2E (bd-2vq2z.19)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_embedding_native.sh'
 
 # Gate 6.1296: bundled embeddings regression E2E (bd-1et0v.19). No-Cargo:
 # proves the analyst paraphrase regression, fresh semantic-ready posture,
 # honest hash fallback degradation, eval semantic-recall gain, and the
 # opt-in real-download lifecycle without downloading by default.
-run_stage "Bundled Embeddings E2E (bd-1et0v.19)" "EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_bundled_embeddings.sh"
+run_stage "Bundled Embeddings E2E (bd-1et0v.19)" 'EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_bundled_embeddings.sh'
 
 # Gate 6.1297: pure-Rust native reranker real-binary E2E (bd-1nl13.14).
 # Every profile proves dynamic ORT-free linkage plus honest missing/rejected-
@@ -2978,8 +2969,8 @@ if [ "$CI_SMOKE" != "true" ]; then
 
     # Exercise the public mmap reader on standard and compact packs. Compact
     # frames must also be byte-identical on repeated reads at one instant.
-    run_stage "Binary Pack Roundtrip E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/pack_binary.sh"
-    run_stage "Context Stream Parity E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/sx1_stream.sh"
+    run_stage "Binary Pack Roundtrip E2E" 'EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_overhaul/pack_binary.sh'
+    run_stage "Context Stream Parity E2E" 'EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_overhaul/sx1_stream.sh'
 
     # Gate 6.6: Graph determinism harness (F4.a). This is separate from the J4
     # epic registry because it tracks the GraphAccretion surfaces while they are
@@ -3027,7 +3018,7 @@ if [ "$CI_SMOKE" != "true" ]; then
     # (and included in --swarm-heavy) because all five sub-harnesses run ~420s
     # end-to-end against release ee.
     if [ "$INCLUDE_SAFETY_HARNESS" = "true" ]; then
-        run_stage "ee doctor Safety Harness (bd-21joy)" "EE_DOCTOR_FIXTURE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_SAFETY_HARNESS_STRICT=1 ./scripts/run-safety-harness.sh"
+        run_stage "ee doctor Safety Harness (bd-21joy)" 'EE_DOCTOR_FIXTURE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_SAFETY_HARNESS_STRICT=1 ./scripts/run-safety-harness.sh'
     else
         record_gated_off "ee doctor Safety Harness (bd-21joy)" "--include-safety-harness not set"
     fi
@@ -3066,7 +3057,7 @@ run_stage "Eval Regression Contract (bd-bife.18)" "./scripts/eval_regression.sh 
 # rather than the tree under verification. This stage invokes the binary
 # directly instead of through a harness script, so the path is the pin;
 # EE_BIN/EE_BINARY are not consulted on this call path.
-run_stage "Ask Eval Quality Gate (bd-169v0.4)" "\"${CURRENT_SOURCE_EE_BINARY}\" eval run ask_v1 --json"
+run_stage "Ask Eval Quality Gate (bd-169v0.4)" '"${CURRENT_SOURCE_EE_BINARY}" eval run ask_v1 --json'
 
 # CANDIDATE BINARY IDENTITY (bd-reality-core-convergence-1azkt.5, bullet 5,
 # "hash"). EE_BINARY_SHA256 is computed once at :348 and, until this stage,
@@ -3133,8 +3124,8 @@ run_extended_e2e_orphan_suite() {
 }
 
 if [ "$INCLUDE_E2E_ORPHANS" = "true" ]; then
-    run_stage "Agent Pack Consumer E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/agent_consumer.sh"
-    run_stage "Adaptive Pack Budget E2E" "EE_BINARY=\"${CURRENT_SOURCE_EE_BINARY}\" EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\" ./scripts/e2e_overhaul/sx7_adaptive_budget.sh"
+    run_stage "Agent Pack Consumer E2E" 'EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_overhaul/agent_consumer.sh'
+    run_stage "Adaptive Pack Budget E2E" 'EE_BINARY="${CURRENT_SOURCE_EE_BINARY}" EE_E2E_TMPDIR="${E2E_TMPDIR_BASE}" ./scripts/e2e_overhaul/sx7_adaptive_budget.sh'
     run_stage "Extended Non-Mesh E2E Suite (bd-udjrq)" "run_extended_e2e_orphan_suite"
 else
     record_gated_off "Agent Pack Consumer E2E" "--include-e2e-orphans not set"

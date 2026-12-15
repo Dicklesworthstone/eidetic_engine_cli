@@ -934,12 +934,16 @@ fn the_run_stage_harness_extracts_real_functions() {
 /// only test stage: the function is extracted with awk, `cargo` is replaced by a
 /// shell function that prints `log` and exits `cargo_rc`, and the stage's real
 /// body -- its capture-through-`||`, its real grader invocation and its real
-/// `--require-targets` list -- runs unchanged. Nothing is compiled, which is
+/// `--require-manifest` inventory -- runs unchanged. Nothing is compiled, which is
 /// what makes this arm possible at all: `cargo test` is the one thing this
 /// stage does and the one thing a local run cannot do.
 ///
 /// Returns (merged output, exit status).
 fn unit_contract_stage_with_stubbed_cargo(log: &str, cargo_rc: i32) -> (String, i32) {
+    unit_contract_stage_with_exits(log, cargo_rc, 0)
+}
+
+fn unit_contract_stage_with_exits(log: &str, cargo_rc: i32, tee_rc: i32) -> (String, i32) {
     let output = Command::new("bash")
         .arg("-c")
         .arg(
@@ -952,6 +956,10 @@ eval "$(awk '/^unit_contract_golden_tests\(\) /,/^}/' "$VERIFY_SCRIPT")"
 cargo() {
     cat "$EE_FAKE_LOG"
     return "$EE_FAKE_CARGO_RC"
+}
+tee() {
+    command tee "$@" || return $?
+    return "$EE_FAKE_TEE_RC"
 }
 status=0
 unit_contract_golden_tests || status=$?
@@ -966,6 +974,7 @@ exit "$status"
         .env("REPO_ROOT", project_root())
         .env("EE_FAKE_LOG_TEXT", log)
         .env("EE_FAKE_CARGO_RC", cargo_rc.to_string())
+        .env("EE_FAKE_TEE_RC", tee_rc.to_string())
         .current_dir(project_root())
         .output()
         .expect("run unit_contract_golden_tests with a stubbed cargo");
@@ -975,43 +984,102 @@ exit "$status"
     (merged, output.status.code().unwrap_or(-1))
 }
 
-/// A log shaped exactly like cargo's, for the three targets the stage requires.
+/// A log shaped like Cargo's, covering the explicit library, bin and test inventory.
 ///
 /// THE `(binary path)` SUFFIX IS LOAD-BEARING AND IS WHY THIS HELPER EXISTS.
 /// `grade_test_log.py`'s `RUNNING_TARGET` is
 /// `^\s*Running (?:unittests )?(\S+)\s*\(([^)]+)\)` -- it takes the target NAME
 /// from the binary in parentheses, so a `Running tests/contracts.rs` line with
 /// no parenthesised binary names no target at all. Measured while writing these
-/// arms: a fixture missing it made the grader report all three required targets
+/// arms: a fixture missing it made the grader report the required targets
 /// absent, on a log that visibly contained three `Running` lines and three
 /// reconciling summaries. The two failure arms below PASSED against that broken
 /// fixture, because they only require the stage to fail; only the success arm
 /// caught it. That is the whole argument for keeping a positive arm beside the
 /// negative ones.
 fn cargo_shaped_log(include_integration_a_d: bool) -> String {
-    let mut log = String::from("   Compiling eidetic-engine v0.18.0\n");
-    log.push_str(
-        "     Running tests/contracts.rs (/build/target/debug/deps/contracts-1a2b3c4d5e6f7890)\n\
-         running 2 tests\n\
-         test failure_mode_fixtures::alpha ... ok\n\
-         test failure_mode_fixtures::beta ... ok\n\
-         test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1508 filtered out; finished in 0.31s\n",
-    );
-    if include_integration_a_d {
-        log.push_str(
-            "     Running tests/suites/integration_a_d.rs (/build/target/debug/deps/integration_a_d-0f1e2d3c4b5a6978)\n\
-             running 8 tests\n\
-             test degraded_codes_doc_coverage::every_fixture_has_a_doc_section ... ok\n\
-             test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 540 filtered out; finished in 1.02s\n",
-        );
+    use std::fmt::Write as _;
+
+    let manifest = include_str!("../Cargo.toml")
+        .parse::<toml_edit::DocumentMut>()
+        .expect("parse the project's Cargo.toml");
+    let mut log = String::new();
+    let library = manifest["lib"].as_table().expect("[lib]");
+    let bins = manifest["bin"].as_array_of_tables().expect("[[bin]]");
+    let tests = manifest["test"].as_array_of_tables().expect("[[test]]");
+    for target in std::iter::once(library).chain(bins).chain(tests) {
+        let name = target["name"].as_str().expect("target name");
+        let path = target["path"].as_str().expect("target path");
+        let prefix = if path.starts_with("src/") {
+            "unittests "
+        } else {
+            ""
+        };
+        if !include_integration_a_d && name == "integration_a_d" {
+            continue;
+        }
+        writeln!(
+            log,
+            "     Running {prefix}{path} (/build/target/debug/deps/{name}-1a2b3c4d5e6f7890)\n\
+             running 1 test\n\
+             test {name}::workflow ... ok\n\
+             test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s"
+        )
+        .expect("write Cargo log");
     }
-    log.push_str(
-        "     Running tests/verification_drift_guard.rs (/build/target/debug/deps/verification_drift_guard-9988776655443322)\n\
-         running 3 tests\n\
-         test verify_budget_manifest_declares_every_verify_stage ... ok\n\
-         test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 97 filtered out; finished in 0.10s\n",
-    );
     log
+}
+
+#[test]
+fn unit_contract_stage_rejects_missing_substituted_and_incomplete_targets() {
+    let log = cargo_shaped_log(true);
+    assert!(log.contains("pack_quality_contracts-"));
+    let mut blocks: Vec<_> = log.split_inclusive("0.31s\n").collect();
+    let contracts = blocks
+        .iter()
+        .position(|block| block.contains("Running tests/contracts.rs "))
+        .expect("contracts target");
+    let removed = blocks.remove(contracts);
+    let last = log.rfind("running 1 test").expect("last announcement");
+    for (bad_log, reason) in [
+        (blocks.concat(), "missing Cargo targets: tests/contracts.rs"),
+        (
+            log.replace("unittests src/lib.rs", "unittests src/main.rs"),
+            "missing Cargo targets: src/lib.rs",
+        ),
+        (
+            format!("{log}{removed}"),
+            "duplicate invocation of contracts",
+        ),
+        (
+            log.replace("/deps/contracts-", "/deps/pack_quality_contracts-"),
+            "wrong binary for tests/contracts.rs",
+        ),
+        (
+            log.replace(
+                "Running tests/e2e_core_workflow.rs ",
+                "Running tests/other.rs ",
+            ),
+            "missing Cargo targets: tests/e2e_core_workflow.rs",
+        ),
+        (log[..last].to_owned(), "libtest summaries"),
+        (
+            log.replacen("0 filtered out", "1 filtered out", 1),
+            "unfiltered suite required",
+        ),
+        (
+            log.replacen("; 0 filtered out", "", 1),
+            "incomplete or invalid selection counts",
+        ),
+        (
+            log.replacen("0 filtered out", "0 filtered out; 2 failed", 1),
+            "incomplete or invalid selection counts",
+        ),
+    ] {
+        let (output, code) = unit_contract_stage_with_stubbed_cargo(&bad_log, 0);
+        assert_ne!(code, 0, "accepted {reason}");
+        assert!(output.contains(reason), "expected {reason} in {output}");
+    }
 }
 
 /// THE ARM bd-mbupe WAS FILED FOR, and it is not hypothetical.
@@ -1045,6 +1113,17 @@ fn unit_contract_stage_fails_when_a_required_target_never_reported() {
         "the stage must attribute the failure to the grade rather than to \
          cargo, which exited 0:\n{output}"
     );
+}
+
+#[test]
+fn unit_contract_stage_rejects_failed_capture_even_with_a_complete_log() {
+    let log = cargo_shaped_log(true);
+    let (output, code) = unit_contract_stage_with_exits(&log, 0, 73);
+    assert_eq!(code, 73, "{output}");
+    assert!(output.contains("tee exited 73"), "{output}");
+    let (output, code) = unit_contract_stage_with_exits(&log, 101, 73);
+    assert_eq!(code, 101, "{output}");
+    assert!(output.contains("cargo test exited 101"), "{output}");
 }
 
 /// The positive control. Without it the arm above is satisfied by a stage that
@@ -1110,13 +1189,12 @@ fn the_unit_contract_stage_harness_extracts_a_real_function() {
         "exit 127 means the extracted function was never defined"
     );
 
-    // And the stage must still be the one that names these three targets, or
-    // the arms above are about a list that has moved on without them.
+    assert!(body.iter().any(|line| line.contains("--require-manifest")));
+    let log = cargo_shaped_log(true);
     for target in ["contracts", "integration_a_d", "verification_drift_guard"] {
         assert!(
-            script.contains(target),
-            "verify.sh no longer mentions {target}; --require-targets has \
-             changed and these arms need re-grounding"
+            log.contains(&format!("/deps/{target}-")),
+            "missing required Cargo fixture {target}"
         );
     }
 }
@@ -3707,9 +3785,23 @@ fn verify_e2e_temp_root_is_derived_and_not_hardcoded() {
     // EMPTY-WORLD GUARD. Both assertions below are satisfied by an empty or
     // truncated file, so the population is asserted first: a zero here would
     // mean the test read nothing, not that the script is clean.
-    let stage_uses = script
-        .matches("EE_E2E_TMPDIR=\\\"${E2E_TMPDIR_BASE}\\\"")
-        .count();
+    let mut stage_uses = 0;
+    for stage in script
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("run_stage ") && line.contains('$'))
+    {
+        // run_stage evaluates its second argument. Expanding paths when
+        // forming that argument would parse their contents as shell code.
+        let (_, program) = stage.split_once("\" ").expect("quoted stage name");
+        assert!(
+            program.starts_with('\'') && program.ends_with('\''),
+            "defer variable expansion until the stage executes: {stage}"
+        );
+        if program.contains("EE_E2E_TMPDIR=\"${E2E_TMPDIR_BASE}\"") {
+            stage_uses += 1;
+        }
+    }
     assert!(
         stage_uses >= 20,
         "expected the e2e stages to take the derived root; found {stage_uses} \

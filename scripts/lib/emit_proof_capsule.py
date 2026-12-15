@@ -1406,15 +1406,12 @@ def verify_release_artifact(
 
 def passed_libtest_cases(lines: list[str], result: dict[str, Any]) -> set[str]:
     """Reconcile one libtest run without crediting echoed or adjacent output."""
-    from grade_test_log import SUMMARY, strip_ansi
+    from grade_test_log import complete_summary, strip_ansi
 
     # parse() uses one-based line numbers and tolerates old summaries without
     # selection counts. Release evidence must establish that nothing vanished.
     end = result["line"] - 1
-    line = strip_ansi(lines[end]).strip()
-    summary = SUMMARY.match(line)
-    if (not summary or summary["filtered"] is None or summary["measured"] != "0"
-            or not re.fullmatch(r"(?:; finished in [0-9]+(?:\.[0-9]+)?s)?", line[summary.end():])):
+    if not complete_summary(lines[end]):
         raise ValueError("libtest summary lacks explicit selection counts or includes benchmarks")
     names = []
     for raw in lines[result["announce_line"]:end]:
@@ -1591,7 +1588,7 @@ def verify_rch_stage(
     row: dict[str, Any], command: list[str], test_target: str | None, selective: bool,
     source: dict[str, str], repo_root: pathlib.Path,
 ) -> None:
-    from grade_test_log import RUNNING_TARGET, parse, strip_ansi
+    from grade_test_log import RUNNING_TARGET, cargo_binary_matches, parse, strip_ansi
 
     def checked_bytes(path: str, digest: str) -> bytes:
         content = (repo_root / path).read_bytes()
@@ -1664,10 +1661,15 @@ def verify_rch_stage(
 
     lines = b"\n".join((outputs["stderr"], outputs["stdout"])).decode("utf-8", "replace").splitlines()
     pairs, problems, targets = parse(lines)
-    running = [match["what"] for line in lines if (match := RUNNING_TARGET.match(strip_ansi(line)))]
+    running = [match["what"].replace("\\", "/") for line in lines if (match := RUNNING_TARGET.match(strip_ansi(line)))]
     if (problems or len(pairs) != 1 or len(targets) != 1 or running != [test_target]
             or row.get("target") != test_target):
         raise ValueError("RCH receipt lacks one complete result for the required libtest target")
+    # A correct source label can accompany the wrong executable. Use the
+    # pinned invocation, not the receipt's self-reported stage name.
+    binary = command[command.index("--test") + 1] if "--test" in command else "ee"
+    if not cargo_binary_matches(targets[0], binary):
+        raise ValueError(f"RCH test executable does not match {binary}")
     stage = row["stage"]
     actual = pairs[0]
     passed = passed_libtest_cases(lines, actual)
@@ -3753,11 +3755,30 @@ def self_test() -> int:
                 rch_problem(dict(both, artifacts=partial)) or ""))
         # Keep lengths and digests valid so each refusal tests the transcript,
         # rather than a stale checksum on the synthetic fixture.
-        def replace_stdout(text):
+        def replace_stream(index, text):
             data = text.encode()
-            pathlib.Path(streams[1]["path"]).write_bytes(data)
-            streams[1].update(sha256=_sha256_bytes(data), bytes=len(data))
-            receipt["stdout_bytes"] = len(data)
+            stream = streams[index]
+            pathlib.Path(stream["path"]).write_bytes(data)
+            stream.update(sha256=_sha256_bytes(data), bytes=len(data))
+            receipt[stream["kind"] + "_bytes"] = len(data)
+
+        def replace_stdout(text):
+            replace_stream(1, text)
+
+        command, test_target, selective = commands["contracts"]
+        receipt.update(invocation(command))
+        row.update(stage="contracts", target=test_target)
+        launch = "     Running tests/contracts.rs (target/debug/deps/contracts-bbb)\n"
+        replace_stream(0, launch)
+        check("RCH accepts a matching contracts executable", rch_problem(receipt) is None)
+        replace_stream(0, launch.replace("/contracts-bbb", "/pack_quality_contracts-bbb"))
+        check("RCH rejects a substituted contracts executable", "test executable" in (rch_problem(receipt) or ""))
+        command, test_target, selective = commands["lib"]
+        receipt.update(invocation(command))
+        row.update(stage="lib", target=test_target)
+        replace_stream(0, split_log[0].replace("ee-aaa", "contracts-bbb"))
+        check("RCH rejects a substituted library executable", "test executable" in (rch_problem(receipt) or ""))
+        replace_stream(0, split_log[0])
 
         transcript = "".join(split_log[1:])
         first = "test sample::first ... ok\n"
