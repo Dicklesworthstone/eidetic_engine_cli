@@ -766,6 +766,11 @@ pub fn fix_mode_for_check(
     let Some(finding) = fix_finding_for_check(error_code, check_name, store_unreadable) else {
         return (FixMode::Manual, None);
     };
+    // Database guidance depends on the addressed store. Construct it only at
+    // dispatch, never by inspecting the caller's current directory for a plan.
+    if finding.starts_with("database_") {
+        return (FixMode::AutoGuidance, Some(finding));
+    }
     match fix_dispatch_for_finding(Path::new("."), finding) {
         Some(dispatch) if dispatch.op.is_advisory() => (FixMode::AutoGuidance, Some(finding)),
         Some(_) => (FixMode::AutoRepair, Some(finding)),
@@ -940,6 +945,15 @@ mod tests {
                 fix_finding_for_check(code, name, unreadable).expect("dispatched finding");
             let dispatch = fix_dispatch_for_finding(&root(), finding).expect("dispatch");
             assert_eq!(dispatch.finding_code, finding);
+            let mode = if dispatch.op.is_advisory() {
+                FixMode::AutoGuidance
+            } else {
+                FixMode::AutoRepair
+            };
+            assert_eq!(
+                fix_mode_for_check(code, name, unreadable),
+                (mode, Some(finding))
+            );
         }
         assert_eq!(
             fix_finding_for_check(Some("EE-E102"), "shard_fanout", false),
@@ -1224,6 +1238,7 @@ mod tests {
             "ee.db-shm",
             "ee.db-journal",
             "ee.db-fsqlite-ns-use",
+            "index.previous.002",
             "backups",
         ] {
             let root = tempfile::tempdir().expect("tempdir");

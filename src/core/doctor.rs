@@ -3588,15 +3588,14 @@ fn store_recovery_reason(workspace_path: &Path, database_path: &Path) -> Option<
     ) else {
         return Some("the configured search index path cannot be resolved");
     };
+    let retained = index.with_added_extension("previous");
+    let backups = store.join("backups");
     for (path, reason) in [
-        (
-            index.with_added_extension("previous"),
-            "a retained search index contains files",
-        ),
-        (index, "the search index contains files"),
-        (store.join("backups"), "the backup directory contains files"),
+        (&retained, "a retained search index contains files"),
+        (&index, "the search index contains files"),
+        (&backups, "the backup directory contains files"),
     ] {
-        match std::fs::symlink_metadata(&path) {
+        match std::fs::symlink_metadata(path) {
             Err(error) if error.kind() == NotFound => continue,
             Ok(metadata) if metadata.is_dir() => {}
             _ => return Some("the index or backup directory cannot be inspected safely"),
@@ -3610,6 +3609,39 @@ fn store_recovery_reason(workspace_path: &Path, database_path: &Path) -> Option<
     let workspace = crate::config::workspace::canonical_workspace_root_or_lexical(workspace_path);
     if database_path != workspace.join(".ee/ee.db") {
         return Some("the selected store is outside the default database path");
+    }
+    numbered_index_recovery_reason(&retained)
+}
+
+/// Retention can leave gaps, including a missing unnumbered generation.
+/// A numbered name warrants review even if its contents are unreadable.
+/// Never open it or infer that it can be restored.
+fn numbered_index_recovery_reason(retained: &Path) -> Option<&'static str> {
+    let Some(parent) = retained.parent() else {
+        return Some("the index location cannot be determined");
+    };
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some("retained search indexes cannot be inspected"),
+    };
+    // Use the same directory scan budget as bounded index publication.
+    for (position, entry) in entries.enumerate() {
+        if position >= 512 {
+            return Some("the retained search index scan was incomplete");
+        }
+        let Ok(entry) = entry else {
+            return Some("retained search indexes cannot be inspected");
+        };
+        let path = entry.path();
+        if path.file_stem() == retained.file_name()
+            && path.extension().is_some_and(|suffix| {
+                let bytes = suffix.as_encoded_bytes();
+                bytes.len() >= 3 && bytes.iter().all(u8::is_ascii_digit)
+            })
+        {
+            return Some("a numbered retained search index may remain");
+        }
     }
     None
 }
@@ -7196,6 +7228,10 @@ mod tests {
             ("backups", Some("cannot be inspected")),
             ("backups/item", Some("backup directory")),
             ("index.previous/item", Some("retained search index")),
+            ("index.previous.001/item", Some("numbered retained")),
+            ("index.previous.1000/item", Some("numbered retained")),
+            ("index.previous.notes/item", None),
+            ("other.previous.001/item", None),
             ("ee.db-wal", Some("WAL sidecar")),
             ("ee.db-shm", Some("shared-memory")),
             ("ee.db-journal", Some("rollback journal")),
