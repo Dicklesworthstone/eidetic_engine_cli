@@ -11,20 +11,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_ID="neural_default_docs_contract"
 RUN_ID="$(date -u +"%Y%m%dT%H%M%SZ").${BASHPID:-$$}"
 ROOT_BASE="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
-ARTIFACT_ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-neural-default-docs.XXXXXX")"
+ARTIFACT_ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-neural-default-docs.XXXXXX")" || exit 3
 EVENT_LOG="${ARTIFACT_ROOT}/events.jsonl"
 STDOUT_DIR="${ARTIFACT_ROOT}/stdout"
 STDERR_DIR="${ARTIFACT_ROOT}/stderr"
 FAILURES=0
 BINARY_MATCHES_SOURCE=0
 
-mkdir -p "$STDOUT_DIR" "$STDERR_DIR" "${ARTIFACT_ROOT}/home" "${ARTIFACT_ROOT}/xdg/data" "${ARTIFACT_ROOT}/xdg/config" "${ARTIFACT_ROOT}/xdg/cache" "${ARTIFACT_ROOT}/xdg/state"
-export HOME="${ARTIFACT_ROOT}/home"
-export XDG_DATA_HOME="${ARTIFACT_ROOT}/xdg/data"
-export XDG_CONFIG_HOME="${ARTIFACT_ROOT}/xdg/config"
-export XDG_CACHE_HOME="${ARTIFACT_ROOT}/xdg/cache"
-export XDG_STATE_HOME="${ARTIFACT_ROOT}/xdg/state"
-export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+source "$ROOT/scripts/lib/e2e_tmproot.sh" || exit 3
+ee_isolate_data_dirs "$ARTIFACT_ROOT"
+mkdir -p "$STDOUT_DIR" "$STDERR_DIR" || exit 3
 
 if ! command -v jq >/dev/null 2>&1; then
     printf '%s\n' '{"schema":"ee.test_event.v1","test_id":"neural_default_docs_contract","kind":"assert_result","fields":{"label":"jq_available","status":"fail","first_failure_diagnosis":"jq executable missing","stdout_artifact_path":"","stderr_artifact_path":"stderr","schema_validation_status":"not_run","redaction_status":"not_run"}}' >&2
@@ -159,7 +156,7 @@ else
 fi
 
 step "readme_contract" "assert neural-local default is agent-visible"
-assert_file_contains "readme_quick_example_neural_local" "README.md" "semantic backend: ready (neural_local, potion-multilingual-128M)"
+assert_file_contains "readme_default_model" "README.md" 'default builds use the pinned `potion-multilingual-128M` Model2Vec embedder'
 assert_file_contains "readme_hybrid_row_neural_local" "README.md" "BM25 + neural-local vector search"
 assert_file_contains "readme_agent_loop_default_hybrid" "README.md" 'ee pack "<task>" --workspace . --read-only --max-tokens 4000 --format markdown'
 assert_file_not_contains "readme_agent_loop_no_lexical_only_default" "README.md" 'Starting substantive work | `ee pack "<task>" --workspace . --read-only --source-mode lexical_only'

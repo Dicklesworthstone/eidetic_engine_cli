@@ -13,7 +13,6 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/shared.sh"
 require_jq
-require_ee_binary
 
 FIXTURE_DIR="$REPO_ROOT/tests/fixtures/swarm_incidents"
 RUNS_PER_FIXTURE="${SWARM_INCIDENT_DRILL_RUNS:-3}"
@@ -24,6 +23,9 @@ SUMMARY_JSON="$EVENT_DIR/swarm_incident_drill_summary.json"
 LATENCIES_TSV="$EVENT_DIR/swarm_incident_drill_latencies.tsv"
 
 mkdir -p "$ARTIFACT_DIR"
+DRILL_ROOT="$(mktemp -d "$ARTIFACT_DIR/isolated.XXXXXX")" || exit 3
+ee_isolate_data_dirs "$DRILL_ROOT"
+require_ee_binary
 : > "$DRILL_LOG"
 : > "$LATENCIES_TSV"
 
@@ -99,7 +101,7 @@ while IFS= read -r fixture; do
         start_ns="$(now_ns)"
         set +e
         (
-            cd "$REPO_ROOT"
+            cd "$REPO_ROOT" || exit 3
             "$EE_BINARY" diag incident --fixture "$fixture_rel" --json
         ) >"$stdout_path" 2>"$stderr_path"
         exit_code=$?

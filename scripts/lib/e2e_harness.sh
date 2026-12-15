@@ -106,6 +106,11 @@ harness_init() {
     if ! EE_BIN="$(_harness_resolve_ee_bin)"; then
         exit 2
     fi
+    # Some suites run commands directly after harness_init. Keep those and
+    # commands between temporary workspaces away from the operator's store.
+    local harness_home
+    harness_home="$(mktemp -d "$(e2e_temp_root)/ee-harness.XXXXXX")" || exit 3
+    ee_isolate_data_dirs "$harness_home"
     # Resolving a path and testing `-x` proves the executable BIT, not the
     # executable FORMAT. Measured 2026-09-18: the shared Cargo target
     # directory held Linux x86-64 ELF `debug/ee` written by an RCH run, and
@@ -482,9 +487,8 @@ source "$E2E_HARNESS_DIR/e2e_tmproot.sh"
 with_temp_workspace() {
     local __var="${1:?with_temp_workspace: variable name required}"
     local __root; __root="$(e2e_temp_root)"
-    local __ws; __ws="$(mktemp -d "${__root%/}/ee-wiz-${HARNESS_TEST_NAME}-XXXXXX")"
-    mkdir -p "$__ws/db" "$__ws/index" "$__ws/home" \
-        "$__ws/xdg/data" "$__ws/xdg/config" "$__ws/xdg/cache" "$__ws/xdg/state"
+    local __ws; __ws="$(mktemp -d "${__root%/}/ee-wiz-${HARNESS_TEST_NAME}-XXXXXX")" || exit 3
+    mkdir -p "$__ws/db" "$__ws/index" || exit 3
     if [ "${_HARNESS_TMP_WORKSPACES_ENV_SAVED:-0}" -eq 0 ]; then
         _HARNESS_TMP_WORKSPACES_ENV_SAVED=1
         _HARNESS_SAVED_HOME="${HOME-}"
@@ -500,15 +504,7 @@ with_temp_workspace() {
         _HARNESS_SAVED_EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD-}"
         _HARNESS_SAVED_EE_EMBED_DOWNLOAD_SET="${EE_EMBED_DOWNLOAD+1}"
     fi
-    if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -n "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
-        export EE_EMBED_MODEL_DIR="$EE_EMBED_MODEL_FIXTURE_DIR"
-    fi
-    export HOME="$__ws/home"
-    export XDG_DATA_HOME="$__ws/xdg/data"
-    export XDG_CONFIG_HOME="$__ws/xdg/config"
-    export XDG_CACHE_HOME="$__ws/xdg/cache"
-    export XDG_STATE_HOME="$__ws/xdg/state"
-    export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
+    ee_isolate_data_dirs "$__ws"
     export EE_DATABASE_PATH="$__ws/db/ee.db"
     export EE_INDEX_DIR="$__ws/index"
     HARNESS_TMP_WORKSPACES+=("$__ws")

@@ -10,20 +10,17 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_ID="doctor_concise_e2e"
 RUN_ID="$(date -u +"%Y%m%dT%H%M%SZ").${BASHPID:-$$}"
 ROOT_BASE="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
-ARTIFACT_ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-doctor-concise-e2e.XXXXXX")"
+ARTIFACT_ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-doctor-concise-e2e.XXXXXX")" || exit 3
 WORKSPACE="${ARTIFACT_ROOT}/workspace"
 EVENT_LOG="${ARTIFACT_ROOT}/events.jsonl"
 STDOUT_DIR="${ARTIFACT_ROOT}/stdout"
 STDERR_DIR="${ARTIFACT_ROOT}/stderr"
 FAILURES=0
 
-mkdir -p "${WORKSPACE}" "${STDOUT_DIR}" "${STDERR_DIR}" "${ARTIFACT_ROOT}/home" "${ARTIFACT_ROOT}/xdg/data" "${ARTIFACT_ROOT}/xdg/config" "${ARTIFACT_ROOT}/xdg/cache" "${ARTIFACT_ROOT}/xdg/state"
-export HOME="${ARTIFACT_ROOT}/home"
-export XDG_DATA_HOME="${ARTIFACT_ROOT}/xdg/data"
-export XDG_CONFIG_HOME="${ARTIFACT_ROOT}/xdg/config"
-export XDG_CACHE_HOME="${ARTIFACT_ROOT}/xdg/cache"
-export XDG_STATE_HOME="${ARTIFACT_ROOT}/xdg/state"
-export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+source "$ROOT/scripts/lib/e2e_tmproot.sh" || exit 3
+ee_isolate_data_dirs "$ARTIFACT_ROOT"
+mkdir -p "${WORKSPACE}" "${STDOUT_DIR}" "${STDERR_DIR}" || exit 3
 
 if ! command -v jq >/dev/null 2>&1; then
     printf '%s\n' '{"schema":"ee.test_event.v1","test_id":"doctor_concise_e2e","kind":"assert_result","fields":{"label":"jq_available","status":"fail","first_failure_diagnosis":"jq executable missing before harness init","stdout_artifact_path":"","stderr_artifact_path":"stderr","schema_validation_status":"not_run","redaction_status":"not_run"}}' >&2
@@ -139,8 +136,6 @@ run_ee_json() {
         emit_assert_result "${label}_exit_zero" "fail" "command exited ${rc}" "${stdout_file}" "${stderr_file}" "${schema_status}"
     fi
     LAST_STDOUT="${stdout_file}"
-    LAST_STDERR="${stderr_file}"
-    LAST_RC="${rc}"
 }
 
 assert_jq_file() {

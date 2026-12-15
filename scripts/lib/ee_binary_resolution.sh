@@ -122,18 +122,18 @@ ee_source_version() {
 # reads as fifteen product defects rather than one environment fault.
 _ee_run_with_timeout() {
     local timeout_sec="${EE_BINARY_EXEC_TIMEOUT_SEC:-5}"
-    local status=0
+    local rc=0
     if command -v timeout >/dev/null 2>&1; then
-        timeout "$timeout_sec" "$@" || status=$?
-        return "$status"
+        timeout "$timeout_sec" "$@" || rc=$?
+        return "$rc"
     elif command -v gtimeout >/dev/null 2>&1; then
-        gtimeout "$timeout_sec" "$@" || status=$?
-        return "$status"
+        gtimeout "$timeout_sec" "$@" || rc=$?
+        return "$rc"
     elif [ -x /opt/homebrew/bin/timeout ]; then
-        /opt/homebrew/bin/timeout "$timeout_sec" "$@" || status=$?
-        return "$status"
+        /opt/homebrew/bin/timeout "$timeout_sec" "$@" || rc=$?
+        return "$rc"
     elif command -v python3 >/dev/null 2>&1; then
-        python3 - "$timeout_sec" "$@" <<'PY' || status=$?
+        python3 - "$timeout_sec" "$@" <<'PY' || rc=$?
 import subprocess, sys
 t = float(sys.argv[1])
 cmd = sys.argv[2:]
@@ -147,23 +147,23 @@ except FileNotFoundError:
 except OSError:
     sys.exit(126)
 PY
-        return "$status"
+        return "$rc"
     else
-        "$@" || status=$?
-        return "$status"
+        "$@" || rc=$?
+        return "$rc"
     fi
 }
 
 ee_binary_executes_here() {
     local binary="${1:?ee_binary_executes_here: binary path required}"
-    local status=0
-    _ee_run_with_timeout "$binary" --version >/dev/null 2>&1 || status=$?
+    local rc=0
+    _ee_run_with_timeout "$binary" --version >/dev/null 2>&1 || rc=$?
     # 124 = timed out (e.g. stalled volume), 126 = found but not executable here
     # (foreign architecture or format, missing interpreter), 127 = not found.
     # Every other status means the binary RAN, and a non-zero exit from an
     # unsupported flag is not this helper's concern -- widening the case list
     # would turn a product failure into an environment excuse.
-    case "$status" in
+    case "$rc" in
         124 | 126 | 127) return 1 ;;
         *) return 0 ;;
     esac
@@ -340,7 +340,15 @@ except (OSError, ValueError, TypeError, AttributeError) as error:
 PY
 }
 
-ee_require_current_binary() {
+# Both provenance checks can launch ee before the caller sets up a workspace.
+# Keep the probe environment in the calling function's subshell.
+_ee_isolate_version_probe() {
+    local probe_root
+    probe_root="$(mktemp -d "$(e2e_temp_root)/ee-version.XXXXXX")" || exit 3
+    ee_isolate_data_dirs "$probe_root"
+}
+
+ee_require_current_binary() (
     local binary="${1:?ee_require_current_binary: binary path required}"
     local label="${2:-ee}"
     local source_version binary_version
@@ -351,6 +359,7 @@ ee_require_current_binary() {
         return 1
     fi
 
+    _ee_isolate_version_probe
     if ! ee_binary_executes_here "$binary"; then
         printf '%s: ee_binary=%s (executable bit set, format foreign to %s/%s)\n' \
             "$label" "$binary" "$(uname -s)" "$(uname -m)" >&2
@@ -385,7 +394,7 @@ ee_require_current_binary() {
     fi
 
     ee_require_binary_source_identity "$binary" "$label"
-}
+)
 
 # Hash the candidate binary. Prints the sha256 on stdout, or nothing and a
 # non-zero status when neither hashing tool is available or the file is gone.
@@ -522,7 +531,6 @@ ee_assert_target_os_supported() {
     local actual="${1-}"
     local supported="${2-}"
     local label="${3:-verify}"
-    local entry
 
     if [ -z "$actual" ] || [ -z "$supported" ]; then
         printf '%s: target OS NOT CHECKED: actual=%s supported=%s\n' \
@@ -640,7 +648,7 @@ ee_assert_feature_set_matches_manifest() {
 # `[ -x ]` and `command -v`, so a resolver that stopped there would hand every
 # harness a binary that dies with `exec format error` -- strictly worse than
 # the PATH binary it replaced, which at least runs. See `ee_binary_executes_here`.
-ee_resolve_fixture_binary() {
+ee_resolve_fixture_binary() (
     local label="${1:?ee_resolve_fixture_binary: label required}"
     local candidate="${2:-${EE_DOCTOR_FIXTURE_BINARY:-${EE_BINARY:-}}}"
     local origin=caller
@@ -648,6 +656,11 @@ ee_resolve_fixture_binary() {
     if [ -z "$candidate" ]; then
         candidate="$(ee_resolve_binary debug 2>/dev/null || true)"
         origin=built
+    fi
+    # Cargo resolution needs the caller's settings. Only probe the resolved
+    # executable after switching to disposable storage.
+    _ee_isolate_version_probe
+    if [ "$origin" = built ]; then
         if [ -z "$candidate" ] || [ ! -x "$candidate" ] \
             || ! ee_binary_executes_here "$candidate"; then
             candidate="ee"
@@ -698,21 +711,8 @@ ee_resolve_fixture_binary() {
         return 0
     fi
     printf '%s\n' "$candidate"
-}
+)
 
-# ee_isolate_data_dirs <root_dir> — Redirect HOME and XDG_{DATA,CONFIG,CACHE,STATE}_HOME
-# to <root_dir> and default EE_EMBED_DOWNLOAD=off so shell e2e scripts never
-# read or mutate the runner host's ~/.local/share/ee store or model cache (bd-xuznt).
-ee_isolate_data_dirs() {
-    local root="${1:?ee_isolate_data_dirs: root directory required}"
-    mkdir -p "$root/home" "$root/xdg/data" "$root/xdg/config" "$root/xdg/cache" "$root/xdg/state"
-    if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -n "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
-        export EE_EMBED_MODEL_DIR="$EE_EMBED_MODEL_FIXTURE_DIR"
-    fi
-    export HOME="$root/home"
-    export XDG_DATA_HOME="$root/xdg/data"
-    export XDG_CONFIG_HOME="$root/xdg/config"
-    export XDG_CACHE_HOME="$root/xdg/cache"
-    export XDG_STATE_HOME="$root/xdg/state"
-    export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
-}
+# Standalone harnesses source either library. Keep one isolation implementation.
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+source "$(dirname "${BASH_SOURCE[0]:-$0}")/e2e_tmproot.sh" || return 3

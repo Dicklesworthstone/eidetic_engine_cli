@@ -42,6 +42,29 @@ SCRATCH_ROOT="${TMPDIR:-/tmp}/ee-binary-resolution-test.$$"
 FAKE_BIN="$SCRATCH_ROOT/bin"
 mkdir -p "$FAKE_BIN"
 
+# Every storage override wins over HOME and XDG in the CLI. Keep model
+# fixtures accessible while discarding paths into the parent environment.
+(
+    export EE_DATABASE_PATH="$SCRATCH_ROOT/parent.db" EE_INDEX_DIR="$SCRATCH_ROOT/parent-index"
+    export EE_WORKSPACE_REGISTRY="$SCRATCH_ROOT/parent-registry" EE_SHARDS_DIR="$SCRATCH_ROOT/parent-shards"
+    export EE_FLIGHT_RECORDER_DIR=parent EE_L2_PACK_CACHE_DIR=parent EE_AMBIENT_CONTEXT_STATE_DIR=parent
+    export EE_EMBED_MODEL_FIXTURE_DIR="$SCRATCH_ROOT/models"
+    unset EE_EMBED_MODEL_DIR EE_EMBED_DOWNLOAD
+    ee_isolate_data_dirs "$SCRATCH_ROOT/child"
+    for dir in "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"; do
+        [[ "$dir" == "$SCRATCH_ROOT/child/"* && -d "$dir" ]] || exit 1
+    done
+    for var in EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+        EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_DIR EE_AMBIENT_CONTEXT_STATE_DIR; do
+        if [[ -n "${!var+x}" ]]; then
+            printf 'FAIL inherited storage override %s\n' "$var" >&2
+            exit 1
+        fi
+    done
+    assert_eq "$EE_EMBED_MODEL_DIR" "$EE_EMBED_MODEL_FIXTURE_DIR" "isolated model fixture"
+    assert_eq "$EE_EMBED_DOWNLOAD" off "isolated download default"
+)
+
 cat >"$FAKE_BIN/cargo" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -509,10 +532,10 @@ case "$identity_changed_log" in
     *) printf 'FAIL changed message must say so in words\n%s\n' "$identity_changed_log" >&2; exit 1 ;;
 esac
 
-# 9. CANNOT HASH -> 2, NOT 1. A vanished binary is not evidence that it changed.
-rm -f "$identity_bin"
+# 9. An absent file cannot be hashed. Keep both the baseline and the changed
+# fixture and address a missing sibling to exercise the same read failure.
 set +e
-ee_assert_binary_identity_unchanged "$identity_bin" "$identity_baseline" "selftest" >/dev/null 2>&1
+ee_assert_binary_identity_unchanged "$identity_dir/absent" "$identity_baseline" "selftest" >/dev/null 2>&1
 identity_gone_rc=$?
 set -e
 assert_eq "$identity_gone_rc" "2" "unhashable binary is distinct from changed"
@@ -679,10 +702,25 @@ assert_eq "$feat_subset_rc" "1" "a subset of the declared features is not a matc
 #    against superseded code with no signal in its own log.
 fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/ee-fixture-resolve.XXXXXX")"
 fixture_bin="$fixture_dir/ee"
-printf '#!/bin/sh\necho "ee 9.9.9"\n' >"$fixture_bin"
+cat >"$fixture_bin" <<'SH'
+#!/bin/sh
+set -eu
+[ -z "${EE_DATABASE_PATH+x}" ] && [ -z "${EE_INDEX_DIR+x}" ] || exit 1
+for dir in "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"; do
+    case "$dir" in
+        "$EE_E2E_TMPDIR"/ee-version.*/*) [ -d "$dir" ] || exit 1 ;;
+        *) exit 1 ;;
+    esac
+done
+echo "ee 9.9.9"
+SH
 chmod +x "$fixture_bin"
 
-fixture_prov="$(ee_resolve_fixture_binary selftest "$fixture_bin" 2>&1 >/dev/null)"
+export EE_E2E_TMPDIR="$fixture_dir"
+fixture_prov="$(
+    export EE_DATABASE_PATH=parent EE_INDEX_DIR=parent
+    EE_DATABASE_PATH=inner EE_INDEX_DIR=inner ee_resolve_fixture_binary selftest "$fixture_bin" 2>&1 >/dev/null
+)"
 case "$fixture_prov" in
     *"version=9.9.9"*) printf 'ok %s\n' "provenance line names the resolved VERSION" ;;
     *) printf 'FAIL provenance must carry version=\n%s\n' "$fixture_prov" >&2; exit 1 ;;
@@ -694,6 +732,15 @@ esac
 # and breaks the harness rather than the message.
 fixture_out="$(ee_resolve_fixture_binary selftest "$fixture_bin" 2>/dev/null)"
 assert_eq "$fixture_out" "$fixture_bin" "resolver returns ONLY the path on stdout"
+(
+    export EE_DATABASE_PATH=parent EE_INDEX_DIR=parent
+    if ee_require_current_binary "$fixture_bin" selftest 2>"$fixture_dir/probe.log"; then
+        printf 'FAIL stale probe accepted\n' >&2
+        exit 1
+    fi
+    grep -Fq 'binary_version=9.9.9' "$fixture_dir/probe.log"
+    assert_eq "$EE_DATABASE_PATH" parent "provenance probe leaves caller storage intact"
+)
 
 # 25-27. bd-r6t36: PATH fallback currency enforcement.
 #    When no built binary can execute here and no caller override is set,

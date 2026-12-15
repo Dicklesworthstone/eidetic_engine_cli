@@ -44,6 +44,50 @@ REPO_ROOT="${REPO_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 # shellcheck source=scripts/lib/ee_binary_resolution.sh
 # shellcheck disable=SC1091
 source "$REPO_ROOT/scripts/lib/ee_binary_resolution.sh"
+
+# bd-mfqa2: the macOS temp path is a PLATFORM preference, not a default for
+# every host. Resolved centrally so this script does not re-implement it.
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
+ROOT_BASE="$(e2e_temp_root)"
+# bd-5lh8i: Reuse a deterministic slot directory by default instead of leaking
+# a new ee-global-lane-e2e.XXXXXX directory on every invocation, consistent
+# with the repository no-delete policy. Set EE_GLOBAL_LANE_UNIQUE=1 when an
+# isolated per-invocation directory is explicitly desired.
+if [[ "${EE_GLOBAL_LANE_UNIQUE:-0}" == "1" ]]; then
+    ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-global-lane-e2e.XXXXXX")" || exit 3
+else
+    ROOT="${EE_GLOBAL_LANE_ROOT:-${ROOT_BASE%/}/ee-global-lane-e2e}"
+    mkdir -p "${ROOT}" || exit 3
+fi
+RUN_TAG="gl-${BASHPID:-$$}-$(date +%s)"
+WS_A="${ROOT}/ws_a"
+WS_B="${ROOT}/ws_b"
+WS_C="${ROOT}/ws_c"
+LOG_DIR="${ROOT}/logs"
+EVENT_LOG="${LOG_DIR}/events.jsonl"
+RETENTION_MANIFEST="${ROOT}/e2e_retention_manifest.json"
+
+# bd-5lh8i: Preserve the host's shared model cache before redirecting
+# XDG_DATA_HOME to the hermetic global memory store, and default
+# EE_EMBED_DOWNLOAD=off so this harness never downloads a 512 MB copy of
+# potion-multilingual-128M/model.safetensors into TMPDIR.
+HOST_XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
+if [[ -z "${EE_EMBED_MODEL_DIR:-}" && -d "${HOST_XDG_DATA_HOME}/ee/models" ]]; then
+    export EE_EMBED_MODEL_DIR="${HOST_XDG_DATA_HOME}/ee/models"
+fi
+export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
+
+# Hermetic user-global store: the global tier resolves under XDG_DATA_HOME.
+ee_clear_storage_overrides
+export HOME="${ROOT}/home"
+export XDG_DATA_HOME="${ROOT}/xdg"
+export XDG_CONFIG_HOME="${ROOT}/xdg-config"
+export XDG_CACHE_HOME="${ROOT}/xdg-cache"
+export XDG_STATE_HOME="${ROOT}/xdg-state"
+mkdir -p "${HOME}" "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}" "${XDG_CACHE_HOME}" "${XDG_STATE_HOME}" || exit 3
+
 EE_BIN="$(ee_resolve_fixture_binary e2e_global_lane "${EE_BIN:-${EE_BINARY:-}}")"
 if [[ "${EE_BIN}" == */* ]]; then
     REAL_EE="${EE_BIN}"
@@ -57,50 +101,8 @@ fi
 if ! ee_require_current_binary "${REAL_EE}" "e2e_global_lane"; then
     exit 3
 fi
-
-# bd-mfqa2: the macOS temp path is a PLATFORM preference, not a default for
-# every host. Resolved centrally so this script does not re-implement it.
-# shellcheck source=scripts/lib/e2e_tmproot.sh
-# shellcheck disable=SC1091
-source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
-ROOT_BASE="$(e2e_temp_root)"
-# bd-5lh8i: Reuse a deterministic slot directory by default instead of leaking
-# a new ee-global-lane-e2e.XXXXXX directory on every invocation, consistent
-# with the repository no-delete policy. Set EE_GLOBAL_LANE_UNIQUE=1 when an
-# isolated per-invocation directory is explicitly desired.
-if [[ "${EE_GLOBAL_LANE_UNIQUE:-0}" == "1" ]]; then
-    ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-global-lane-e2e.XXXXXX")"
-else
-    ROOT="${EE_GLOBAL_LANE_ROOT:-${ROOT_BASE%/}/ee-global-lane-e2e}"
-    mkdir -p "${ROOT}"
-fi
-RUN_TAG="gl-${BASHPID:-$$}-$(date +%s)"
-WS_A="${ROOT}/ws_a"
-WS_B="${ROOT}/ws_b"
-WS_C="${ROOT}/ws_c"
-LOG_DIR="${ROOT}/logs"
-EVENT_LOG="${LOG_DIR}/events.jsonl"
-RETENTION_MANIFEST="${ROOT}/e2e_retention_manifest.json"
-mkdir -p "${WS_A}" "${WS_B}" "${WS_C}" "${LOG_DIR}"
+mkdir -p "${WS_A}" "${WS_B}" "${WS_C}" "${LOG_DIR}" || exit 3
 : >"${EVENT_LOG}"
-
-# bd-5lh8i: Preserve the host's shared model cache before redirecting
-# XDG_DATA_HOME to the hermetic global memory store, and default
-# EE_EMBED_DOWNLOAD=off so this harness never downloads a 512 MB copy of
-# potion-multilingual-128M/model.safetensors into TMPDIR.
-HOST_XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME:-}/.local/share}"
-if [[ -z "${EE_EMBED_MODEL_DIR:-}" && -d "${HOST_XDG_DATA_HOME}/ee/models" ]]; then
-    export EE_EMBED_MODEL_DIR="${HOST_XDG_DATA_HOME}/ee/models"
-fi
-export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
-
-# Hermetic user-global store: the global tier resolves under XDG_DATA_HOME.
-export HOME="${ROOT}/home"
-export XDG_DATA_HOME="${ROOT}/xdg"
-export XDG_CONFIG_HOME="${ROOT}/xdg-config"
-export XDG_CACHE_HOME="${ROOT}/xdg-cache"
-export XDG_STATE_HOME="${ROOT}/xdg-state"
-mkdir -p "${HOME}" "${XDG_DATA_HOME}" "${XDG_CONFIG_HOME}" "${XDG_CACHE_HOME}" "${XDG_STATE_HOME}"
 
 write_retention_manifest() {
     local exit_code=$?

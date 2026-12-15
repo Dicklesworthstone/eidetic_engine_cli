@@ -9,7 +9,7 @@
 # logic" or "adopt a whole harness", and twelve scripts picked duplication.
 #
 # This file is the third option and it is deliberately TINY: no state, no traps,
-# no output, one function. e2e_harness.sh sources it too, so there is exactly
+# no output on source. e2e_harness.sh sources it too, so there is exactly
 # one implementation with two entry points rather than a rival helper beside the
 # one it was written to replace.
 #
@@ -36,7 +36,7 @@ _EE_TMPROOT_SOURCED=1
 e2e_temp_root() {
     local root="${EE_E2E_TMPDIR:-}"
     if [ -z "$root" ]; then
-        if [ "$(uname -s 2>/dev/null || printf 'unknown')" = "Darwin" ] && [ -d /private/tmp ]; then
+        if [[ "$(uname -s 2>/dev/null || printf 'unknown')" == Darwin && -d /private/tmp ]]; then
             root="/private/tmp"
         else
             root="${TMPDIR:-/tmp}"
@@ -47,12 +47,32 @@ e2e_temp_root() {
     printf '%s' "$root"
 }
 
+# Explicit ee storage paths take precedence over HOME and XDG. A test that
+# needs one must set its own path after isolation. Model fixtures are inputs.
+ee_clear_storage_overrides() {
+    local key
+    for key in EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+        EE_FLIGHT_RECORDER_DIR EE_AMBIENT_CONTEXT_STATE_DIR EE_L2_PACK_CACHE_DIR; do
+        # On Bash 3.2, unsetting a command-prefix assignment to a function
+        # can expose a second, inherited value with the same name.
+        unset "$key" || exit 3
+        if typeset -p "$key" >/dev/null 2>&1; then
+            unset "$key" || exit 3
+            if typeset -p "$key" >/dev/null 2>&1; then
+                printf 'Cannot isolate storage override %s\n' "$key" >&2
+                exit 3
+            fi
+        fi
+    done
+}
+
 # ee_isolate_data_dirs <root_dir> — Redirect HOME and XDG_{DATA,CONFIG,CACHE,STATE}_HOME
 # to <root_dir> and default EE_EMBED_DOWNLOAD=off so shell e2e scripts never
 # read or mutate the runner host's ~/.local/share/ee store or model cache (bd-xuznt).
 ee_isolate_data_dirs() {
     local root="${1:?ee_isolate_data_dirs: root directory required}"
-    mkdir -p "$root/home" "$root/xdg/data" "$root/xdg/config" "$root/xdg/cache" "$root/xdg/state"
+    mkdir -p "$root/home" "$root/xdg/data" "$root/xdg/config" "$root/xdg/cache" "$root/xdg/state" || exit 3
+    ee_clear_storage_overrides
     if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -n "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
         export EE_EMBED_MODEL_DIR="$EE_EMBED_MODEL_FIXTURE_DIR"
     fi

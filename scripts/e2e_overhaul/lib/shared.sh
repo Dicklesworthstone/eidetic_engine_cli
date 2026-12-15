@@ -22,7 +22,7 @@ export REPO_ROOT
 
 DEFAULT_AGENT_BUILD_ROOT="${EE_AGENT_BUILD_ROOT:-/Volumes/USBNVME16TB/temp_agent_space}"
 
-if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [ -d "${DEFAULT_AGENT_BUILD_ROOT}" ]; then
+if [[ "$(uname -s 2>/dev/null || true)" == Darwin && -d "$DEFAULT_AGENT_BUILD_ROOT" ]]; then
     mkdir -p "${DEFAULT_AGENT_BUILD_ROOT}/cargo-target" "${DEFAULT_AGENT_BUILD_ROOT}/tmp" 2>/dev/null || true
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${DEFAULT_AGENT_BUILD_ROOT}/cargo-target}"
     export TMPDIR="${EE_AGENT_TMPDIR:-${DEFAULT_AGENT_BUILD_ROOT}/tmp}"
@@ -548,8 +548,6 @@ epic_setup() {
 
     e2e_log_start "$EPIC_NAME"
     e2e_log_note "epic_setup_begin binary=$EE_BINARY"
-    require_ee_binary
-    record_binary_witness
 
     EPIC_TMP_ROOT="${EE_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
     e2e_log_note "epic_setup_tmp_root tmp_root=$EPIC_TMP_ROOT"
@@ -583,7 +581,8 @@ epic_setup() {
         "$EPIC_WORKSPACE/.xdg/data" \
         "$EPIC_WORKSPACE/.xdg/config" \
         "$EPIC_WORKSPACE/.xdg/cache" \
-        "$EPIC_WORKSPACE/.xdg/state"
+        "$EPIC_WORKSPACE/.xdg/state" || exit 3
+    ee_clear_storage_overrides
     if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -n "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
         export EE_EMBED_MODEL_DIR="$EE_EMBED_MODEL_FIXTURE_DIR"
     fi
@@ -594,6 +593,8 @@ epic_setup() {
     export XDG_STATE_HOME="$EPIC_WORKSPACE/.xdg/state"
     export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
 
+    require_ee_binary
+    record_binary_witness
     e2e_log_note "epic_setup workspace=$EPIC_WORKSPACE binary=$EE_BINARY"
     e2e_log_note "epic_retention_manifest path=$EPIC_RETENTION_MANIFEST"
 

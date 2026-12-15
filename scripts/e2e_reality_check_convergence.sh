@@ -281,7 +281,8 @@ def isolated_env(sandbox_root, extra=None):
     xdg_cfg = sandbox_root / "xdg-config"
     xdg_data = sandbox_root / "xdg-data"
     xdg_cache = sandbox_root / "xdg-cache"
-    for d in (home, xdg_cfg, xdg_data, xdg_cache):
+    xdg_state = sandbox_root / "xdg-state"
+    for d in (home, xdg_cfg, xdg_data, xdg_cache, xdg_state):
         d.mkdir(parents=True, exist_ok=True)
     env = dict(
         PATH=os.environ.get("PATH", "/usr/bin:/bin"),
@@ -289,6 +290,7 @@ def isolated_env(sandbox_root, extra=None):
         XDG_CONFIG_HOME=str(xdg_cfg),
         XDG_DATA_HOME=str(xdg_data),
         XDG_CACHE_HOME=str(xdg_cache),
+        XDG_STATE_HOME=str(xdg_state),
         EE_EMBED_DOWNLOAD="off",
         EE_FS_BOUNDARY=str(sandbox_root),
     )

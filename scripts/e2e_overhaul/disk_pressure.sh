@@ -22,6 +22,7 @@ trap e2e_log_end EXIT
 SCRATCH_ROOT="${TMPDIR:-/tmp}/ee-disk-pressure-e2e"
 RUN_ID="run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
 WORKSPACE="$SCRATCH_ROOT/$RUN_ID/workspace"
+ee_isolate_data_dirs "$WORKSPACE"
 DESTINATION="$SCRATCH_ROOT/$RUN_ID/external-artifacts"
 MANIFEST_DIR="$SCRATCH_ROOT/$RUN_ID/manifests"
 PLAN_MANIFEST="$MANIFEST_DIR/plan.json"

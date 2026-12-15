@@ -167,6 +167,9 @@ PY
 ft_init() {
     local scenario_dir="${1:?scenario dir required}"
     local scenario_name="${2:-custom}"
+    # shellcheck source=scripts/lib/e2e_tmproot.sh
+    source "$(_ft_script_dir)/../../lib/e2e_tmproot.sh" || exit 3
+    ee_clear_storage_overrides
     FT_SCENARIO_DIR="$scenario_dir"
     export FT_SCENARIO_DIR
     export FAKE_TAILSCALE_SCENARIO_DIR="$FT_SCENARIO_DIR"
@@ -175,7 +178,7 @@ ft_init() {
         "$FT_SCENARIO_DIR/.isolated-xdg/data" \
         "$FT_SCENARIO_DIR/.isolated-xdg/config" \
         "$FT_SCENARIO_DIR/.isolated-xdg/cache" \
-        "$FT_SCENARIO_DIR/.isolated-xdg/state"
+        "$FT_SCENARIO_DIR/.isolated-xdg/state" || exit 3
     export HOME="$FT_SCENARIO_DIR/.isolated-xdg/home"
     export XDG_DATA_HOME="$FT_SCENARIO_DIR/.isolated-xdg/data"
     export XDG_CONFIG_HOME="$FT_SCENARIO_DIR/.isolated-xdg/config"

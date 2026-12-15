@@ -59,12 +59,14 @@ fail() {
 run_status() {
     local label="${1:?label required}"
     local output_path="$WORK_DIR/${label}.json"
+    # The LocalAPI socket takes priority over the CLI, even with a fake binary.
     if ! env \
         EE_MESH_ENABLED=1 \
         EE_TAILSCALE_BINARY_OVERRIDE="$TAILSCALE_SHIM" \
+        EE_TAILSCALE_PROBE_SOCKET_OVERRIDE="$WORK_DIR/no-such-tailscale.sock" \
         EE_TAILSCALE_PROBE_TIMEOUT_MS=1500 \
         FAKE_TAILSCALE_VERSION_MODE="${FAKE_TAILSCALE_VERSION_MODE:-valid}" \
-        "$EE_BINARY" status --workspace "$WORKSPACE" --json > "$output_path"
+        "$EE_BINARY" status --fields full --workspace "$WORKSPACE" --json > "$output_path"
     then
         fail "$label" "ee status failed for $label"
     fi
@@ -108,14 +110,6 @@ if [ ! -x "$EE_BINARY" ]; then
     echo "tailscale_local_probe: resolved EE_BINARY is not executable: $EE_BINARY" >&2
     exit "$STAGE_ENV_UNRUNNABLE_EXIT"
 fi
-version_output="$("$EE_BINARY" --version 2>&1)" || {
-    echo "tailscale_local_probe: resolved EE_BINARY is not runnable: $EE_BINARY" >&2
-    exit "$STAGE_ENV_UNRUNNABLE_EXIT"
-}
-if [ -z "$version_output" ]; then
-    echo "tailscale_local_probe: resolved EE_BINARY returned empty --version output: $EE_BINARY" >&2
-    exit "$STAGE_ENV_UNRUNNABLE_EXIT"
-fi
 
 TMP_ROOT="${TMPDIR:-/tmp}"
 WORK_DIR="$(mktemp -d "${TMP_ROOT%/}/ee-tailscale-local-probe.XXXXXX")"
@@ -132,6 +126,14 @@ export FT_SURFACE="tailscale_local_probe"
 trap 'ft_teardown' EXIT
 
 ft_init "$WORK_DIR/scenario" "tailscale_local_probe"
+version_output="$("$EE_BINARY" --version 2>&1)" || {
+    echo "tailscale_local_probe: resolved EE_BINARY is not runnable: $EE_BINARY" >&2
+    exit "$STAGE_ENV_UNRUNNABLE_EXIT"
+}
+if [ -z "$version_output" ]; then
+    echo "tailscale_local_probe: resolved EE_BINARY returned empty --version output: $EE_BINARY" >&2
+    exit "$STAGE_ENV_UNRUNNABLE_EXIT"
+fi
 ft_set_self "nodekey:localprobe" "100.64.0.10" "tailnet-alpha" "ee-local" --platform=linux --authenticated=true
 shim_dir="$(ft_shim_path)"
 TAILSCALE_SHIM="$shim_dir/tailscale"

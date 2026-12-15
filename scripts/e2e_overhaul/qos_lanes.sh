@@ -168,7 +168,8 @@ setup_workspace() {
     EPIC_NAME="qos_lanes"
     EPIC_SETUP_BASHPID="${BASHPID:-$$}"
     EPIC_TMP_ROOT="${TMPDIR_OVERRIDE:-${EE_E2E_TMPDIR:-/tmp}}"
-    WORKSPACE="$(mktemp -d "$EPIC_TMP_ROOT/ee-e2e-${EPIC_NAME}.XXXXXX")"
+    WORKSPACE="$(mktemp -d "$EPIC_TMP_ROOT/ee-e2e-${EPIC_NAME}.XXXXXX")" || exit 3
+    ee_isolate_data_dirs "$WORKSPACE"
     EPIC_WORKSPACE="$WORKSPACE"
     EPIC_RETENTION_MANIFEST="${EE_E2E_RETENTION_MANIFEST:-$WORKSPACE/e2e_retention_manifest.json}"
     EVENT_ROOT="$WORKSPACE/events"

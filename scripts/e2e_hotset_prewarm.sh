@@ -11,12 +11,13 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=scripts/e2e_overhaul/lib/shared.sh
 source "$REPO_ROOT/scripts/e2e_overhaul/lib/shared.sh"
 require_jq
-require_ee_binary
 
 RUN_TMP_ROOT="${EE_HOTSET_PREWARM_TMPDIR:-${TMPDIR:-/tmp}}"
 mkdir -p "$RUN_TMP_ROOT"
 RUN_TMP_ROOT="$(cd "$RUN_TMP_ROOT" && pwd -P)"
-RUN_ROOT="$(mktemp -d "$RUN_TMP_ROOT/ee-hotset-prewarm.XXXXXX")"
+RUN_ROOT="$(mktemp -d "$RUN_TMP_ROOT/ee-hotset-prewarm.XXXXXX")" || exit 3
+ee_isolate_data_dirs "$RUN_ROOT"
+require_ee_binary
 WORKSPACE="$RUN_ROOT/workspace"
 ARTIFACT_DIR="$RUN_ROOT/artifacts"
 EVENT_LOG="$RUN_ROOT/hotset-prewarm-events.jsonl"

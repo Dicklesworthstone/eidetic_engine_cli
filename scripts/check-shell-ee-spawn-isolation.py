@@ -7,13 +7,9 @@ directories (plus `EE_EMBED_DOWNLOAD=off` by default) so running a shell E2E
 never reads or mutates the operator's live `~/.local/share/ee` store, global
 event log, or embedding cache.
 
-A script is classified as isolated if it either:
-  1. Sources a shared harness library whose setup/init function isolates
-     `HOME` + `XDG_*` (`lib/e2e_harness.sh`, `e2e_overhaul/lib/shared.sh`,
-     `lib/fake_tailscale.sh`, `e2e_lib/agent_ergonomics_lib.sh`),
-  2. Calls `ee_isolate_data_dirs` (from `scripts/lib/ee_binary_resolution.sh`
-     or `scripts/lib/e2e_tmproot.sh`), or
-  3. Explicitly sets `XDG_DATA_HOME=` and (`HOME=` or `XDG_CONFIG_HOME=`).
+Check the order of recognizable shell commands. A setup helper must be
+loaded and called before use. Direct exports must cover all five roots.
+Report indirect dispatch separately when shell text cannot establish order.
 
 Usage:
     scripts/check-shell-ee-spawn-isolation.py              # gate
@@ -32,7 +28,7 @@ from pathlib import Path
 BASELINE = "tests/fixtures/ee_shell_spawn_isolation_baseline.tsv"
 
 SPAWN_PATTERNS = (
-    re.compile(r"\$\{?EE_BIN(?:ARY)?\b"),
+    re.compile(r"\$\{?EE_BIN(?:ARY|_RESOLVED)?\b"),
     re.compile(r"\bharness_(?:init|ee(?:_with_env|_expect_error|_timed)?)\b"),
     re.compile(r"\bepic_setup\b"),
     re.compile(r"\brun_capture\b"),
@@ -44,17 +40,27 @@ SPAWN_PATTERNS = (
     re.compile(r"\bee_resolve_(?:fixture_)?binary\b"),
 )
 
-ISOLATED_SHARED_LIBS = (
-    "lib/e2e_harness.sh",
-    "e2e_lib.sh",
-    "lib/shared.sh",
-    "lib/fake_tailscale.sh",
-    "e2e_lib/agent_ergonomics_lib.sh",
+SETUP = {
+    "lib/e2e_harness.sh": ("harness_init", "with_temp_workspace"),
+    "e2e_lib.sh": ("harness_init", "with_temp_workspace"),
+    "lib/shared.sh": ("epic_setup", "ee_isolate_data_dirs"),
+    "lib/fake_tailscale.sh": ("ft_init",),
+    "lib/ee_binary_resolution.sh": ("ee_isolate_data_dirs",),
+    "lib/e2e_tmproot.sh": ("ee_isolate_data_dirs",),
+}
+ROOTS = {"HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"}
+SOURCE = re.compile(
+    r"""^(?:source|\.)\s+(.+?\.sh)["']?(?:\s+\|\|\s+exit\s+\d+)?(?:\s+#.*)?$"""
 )
-
-XDG_DATA_HOME_ASSIGN_RE = re.compile(r"(?<![A-Za-z0-9_])XDG_DATA_HOME=")
-HOME_OR_XDG_CONFIG_ASSIGN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])(?:HOME|XDG_CONFIG_HOME)="
+FUNCTION = re.compile(r"^(?:function\s+)?(\w+)\s*\(\s*\)\s*\{")
+SPAWN = re.compile(
+    r"""(?:^|\$\(|[;&|]\s*|\b(?:if|then|exec|command|env|e2e_log_command)\s+)"""
+    r"""(?:!\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"""
+    r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
+    r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED)?)\}?|ee|"""
+    r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
+    r"""run_capture|capture_ee|ee_capture|invoke_ee|ee_assert_(?:ok|fail|json|exit))"""
+    r"""["']?(?=[\s;&|)]|$)"""
 )
 
 
@@ -70,24 +76,111 @@ def strip_comments(text: str) -> str:
 
 def spawns_ee(text: str) -> bool:
     code = strip_comments(text)
-    return any(pattern.search(code) for pattern in SPAWN_PATTERNS)
+    return any(pattern.search(code) for pattern in SPAWN_PATTERNS) or any(
+        SPAWN.search(line.strip()) for line in code.splitlines()
+    )
 
 
-def is_isolated_shell_script(text: str) -> bool:
-    code = strip_comments(text)
-    if any(lib in code for lib in ISOLATED_SHARED_LIBS):
-        return True
-    if "ee_isolate_data_dirs" in code:
-        return True
-    has_xdg_data = bool(XDG_DATA_HOME_ASSIGN_RE.search(code))
-    has_home_or_config = bool(HOME_OR_XDG_CONFIG_ASSIGN_RE.search(code))
-    return has_xdg_data and has_home_or_config
+def isolation_status(text: str) -> str:
+    """Follow straight-line setup, including the common main -> setup idiom."""
+    functions: dict[str, list[str]] = {}
+    commands: list[str] = []
+    body = commands
+    heredoc = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if heredoc:
+            if line == heredoc:
+                heredoc = ""
+            continue
+        if not line or line.startswith("#"):
+            continue
+        if marker := re.search(r"""(?<!<)<<-?\s*['"]?(\w+)['"]?\s*$""", line):
+            heredoc = marker[1]
+        if header := FUNCTION.match(line):
+            body = functions[header[1]] = []
+            line = line[header.end() :].strip()
+            if line.endswith("}"):
+                body.append(line[:-1].rstrip(" ;"))
+                body = commands
+            continue
+        if line == "}":
+            body = commands
+            continue
+        body.append(line)
+
+    loaded: set[str] = set()
+    exported: set[str] = set()
+    branches: list[tuple[set[str], set[str]]] = []
+    dispatched = False
+    # An earlier call cannot establish safety after an unset or a branch.
+    # Track the current call chain only, so recursion still terminates.
+    pending: list[tuple[str, tuple[str, ...]]] = [
+        (line, ()) for line in reversed(commands)
+    ]
+    while pending:
+        line, callers = pending.pop()
+        if not line:
+            continue
+        word = line.split()[0]
+        if word in ("if", "case", "for", "while", "until"):
+            branches.append((loaded.copy(), exported.copy()))
+        if word in ("else", "elif", "fi", "esac", "done") and branches:
+            # A skipped branch cannot contribute setup. A taken branch can
+            # invalidate setup that preceded it.
+            branches[-1][0].intersection_update(loaded)
+            branches[-1][1].intersection_update(exported)
+            loaded, exported = branches[-1]
+            if word in ("else", "elif"):
+                loaded, exported = loaded.copy(), exported.copy()
+            else:
+                branches.pop()
+        # Substitutions in a setup argument execute before the helper.
+        if SPAWN.search(line) and "$(" in line and not ROOTS <= exported:
+            return "unisolated"
+        if source := SOURCE.fullmatch(line):
+            path = source[1]
+            for library, helpers in SETUP.items():
+                if path.endswith("/" + library):
+                    loaded.update(helpers)
+            if path.endswith("/e2e_lib/agent_ergonomics_lib.sh"):
+                exported.update(ROOTS)
+            continue
+        if (
+            word in loaded
+            and word not in functions
+            and re.fullmatch(r"\w+\s+[^#;&|\s]+(?:\s+[^#;&|\s]+)*(?:\s+#.*)?", line)
+        ):
+            exported.update(ROOTS)
+            continue
+        if word in functions and word not in callers:
+            pending.extend(
+                (command, (*callers, word)) for command in reversed(functions[word])
+            )
+            continue
+        if match := re.fullmatch(r"(export\s+)?(\w+)=(\S+)", line):
+            export, name, value = match.groups()
+            if name in ROOTS:
+                exported.discard(name)
+                if (
+                    export
+                    and value.strip("\"'")
+                    and not re.search(r"\$\{?(?:HOME|XDG_\w+_HOME)\b", value)
+                ):
+                    exported.add(name)
+        if word == "unset":
+            exported.difference_update(line.split()[1:])
+        if SPAWN.search(line):
+            dispatched = True
+            if not ROOTS <= exported:
+                return "unisolated"
+    return "isolated" if dispatched else "unresolved"
 
 
 def unisolated_shell_spawn(text: str) -> int:
     if not spawns_ee(text):
         return 0
-    return 0 if is_isolated_shell_script(text) else 1
+    return int(isolation_status(text) == "unisolated")
 
 
 def candidate_scripts(root: Path) -> list[Path]:
@@ -101,22 +194,22 @@ def candidate_scripts(root: Path) -> list[Path]:
     return found
 
 
-def census(root: Path) -> tuple[dict[str, int], int]:
+def census(root: Path) -> tuple[dict[str, int], int, list[str]]:
     counts: dict[str, int] = {}
     spawn_files = 0
+    unresolved: list[str] = []
     for path in candidate_scripts(root):
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
+        text = path.read_text(encoding="utf-8")
         if not spawns_ee(text):
             continue
         spawn_files += 1
-        found = unisolated_shell_spawn(text)
-        if found > 0:
-            rel = str(path.relative_to(root)).replace("\\", "/")
-            counts[rel] = found
-    return counts, spawn_files
+        status = isolation_status(text)
+        rel = path.relative_to(root).as_posix()
+        if status == "unisolated":
+            counts[rel] = 1
+        elif status == "unresolved":
+            unresolved.append(rel)
+    return counts, spawn_files, unresolved
 
 
 def parse_baseline(text: str) -> dict[str, int]:
@@ -139,8 +232,7 @@ def ratchet_findings(actual: dict[str, int], baseline: dict[str, int]) -> list[s
             findings.append(
                 f"{file}: {now} un-isolated shell ee script(s), baseline allows {allowed}. "
                 "Call `ee_isolate_data_dirs <root>` (from scripts/lib/ee_binary_resolution.sh "
-                "or scripts/lib/e2e_tmproot.sh), source scripts/lib/e2e_harness.sh, or export "
-                "isolated HOME and XDG_DATA_HOME."
+                "or scripts/lib/e2e_tmproot.sh) before data access."
             )
         elif now < allowed:
             findings.append(
@@ -151,7 +243,14 @@ def ratchet_findings(actual: dict[str, int], baseline: dict[str, int]) -> list[s
 
 
 def run_gate(root: Path, as_json: bool) -> int:
-    actual, spawn_files = census(root)
+    try:
+        actual, spawn_files, unresolved = census(root)
+    except (OSError, UnicodeError) as error:
+        if as_json:
+            print(json.dumps({"status": "error", "reason": str(error)}))
+        else:
+            print(f"Cannot inspect shell scripts: {error}", file=sys.stderr)
+        return 1
     total = sum(actual.values())
     baseline_path = root / BASELINE
     baseline = (
@@ -167,6 +266,7 @@ def run_gate(root: Path, as_json: bool) -> int:
         "censusTotal": total,
         "censusFiles": len(actual),
         "spawnFiles": spawn_files,
+        "unresolved": unresolved,
         "baselineTotal": baseline_total,
         "baselineFiles": len(baseline),
         "findings": findings,
@@ -185,14 +285,18 @@ def run_gate(root: Path, as_json: bool) -> int:
     if as_json:
         print(json.dumps(report, indent=2))
     else:
-        print(f"  census {total} un-isolated shell script(s) across {spawn_files} spawning script(s)")
+        print(
+            f"  census {total} un-isolated shell script(s) across {spawn_files} spawning script(s)"
+        )
         print(f"  baseline {baseline_total} across {len(baseline)} file(s)")
         if findings:
             print("\nFAIL: shell spawn-isolation ratchet:", file=sys.stderr)
             for finding in findings:
                 print(f"  {finding}", file=sys.stderr)
         else:
-            print("PASS: all shell e2e scripts isolate HOME/XDG data dirs, and baseline matches reality.")
+            print(
+                f"Static shell ratchet passed. Indirect or unresolved scripts: {len(unresolved)}"
+            )
     return 1 if findings else 0
 
 
@@ -211,14 +315,14 @@ def self_test() -> int:
             1,
         ),
         (
-            "sourcing scripts/lib/e2e_harness.sh isolates",
+            "sourcing the harness without initialization is insufficient",
             '#!/usr/bin/env bash\nsource "$SCRIPT_DIR/lib/e2e_harness.sh"\nharness_ee status --json\n',
-            0,
+            1,
         ),
         (
-            "sourcing scripts/e2e_overhaul/lib/shared.sh isolates",
+            "sourcing the overhaul library without epic_setup is insufficient",
             '#!/usr/bin/env bash\nsource "$SCRIPT_DIR/e2e_overhaul/lib/shared.sh"\n"$EE_BINARY" status --json\n',
-            0,
+            1,
         ),
         (
             "calling ee_isolate_data_dirs isolates",
@@ -226,14 +330,14 @@ def self_test() -> int:
             0,
         ),
         (
-            "explicit HOME + XDG_DATA_HOME isolates",
+            "HOME and data leave config, cache and state exposed",
             '#!/usr/bin/env bash\nexport HOME="$TMP/home"\nexport XDG_DATA_HOME="$TMP/data"\n"$EE_BIN" status --json\n',
-            0,
+            1,
         ),
         (
-            "explicit XDG_DATA_HOME + XDG_CONFIG_HOME isolates",
+            "data and config leave HOME, cache and state exposed",
             '#!/usr/bin/env bash\nexport XDG_DATA_HOME="$TMP/data"\nexport XDG_CONFIG_HOME="$TMP/config"\n"$EE_BIN" status --json\n',
-            0,
+            1,
         ),
         (
             "XDG_DATA_HOME alone is NOT isolation",
@@ -254,6 +358,53 @@ def self_test() -> int:
     for label, text, want in cases:
         got = unisolated_shell_spawn(text)
         arm(f"{label} (expected {want}, got {got})", got == want)
+
+    source = 'source "$DIR/lib/e2e_tmproot.sh"\n'
+    setup = 'ee_isolate_data_dirs "$scratch"\n'
+    spawn = '"$EE_BIN" remember sample --json\n'
+    exports = "".join(f'export {name}="$scratch/{name}"\n' for name in sorted(ROOTS))
+    for label, script in (
+        ("prefix", exports.replace("export HOME=", "export HOST_HOME=") + spawn),
+        ("inherited home", exports.replace("$scratch/HOME", "$HOME") + spawn),
+        ("comment", source + "true # " + setup + spawn),
+        ("literal", source + "echo " + setup + spawn),
+        ("late export", spawn + exports),
+        ("late initialization", source + spawn + setup),
+        ("unsourced helper", setup + spawn),
+        ("uncalled function", source + "prepare() {\n" + setup + "}\n" + spawn),
+        ("conditional setup", source + "if test -n x; then\n" + setup + "fi\n" + spawn),
+        ("lost state root", source + setup + "unset XDG_STATE_HOME\n" + spawn),
+        (
+            "root lost on one path",
+            source + setup + "if test -n x; then\nunset HOME\nfi\n" + spawn,
+        ),
+        ("resolved binary", '"$EE_BIN_RESOLVED" version --json'),
+        ("empty env args", 'env ${env_args[@]+"${env_args[@]}"} "$EE_BIN" status'),
+        ("early substitution", source + 'result="$("$EE_BIN" status)"\n' + setup),
+        ("setup argument", source + 'ee_isolate_data_dirs "$(ee status)"\n'),
+        ("no argument", source + "ee_isolate_data_dirs # scratch\n" + spawn),
+        ("background setup", source + "ee_isolate_data_dirs tmp &\n" + spawn),
+        (
+            "second call after lost root",
+            source + setup + "run() { ee status; }\nrun\nunset HOME\nrun\n",
+        ),
+        ("bare command", "ee init --workspace ."),
+    ):
+        arm(label, isolation_status(script) == "unisolated")
+    for label, script in (
+        ("five exported roots", exports + spawn),
+        ("called function", source + "prepare() {\n" + setup + "}\nprepare\n" + spawn),
+        (
+            "initialized harness",
+            'source "$DIR/e2e_lib.sh"\nharness_init case\n' + spawn,
+        ),
+        ("overhaul setup", 'source "$DIR/lib/shared.sh"\nepic_setup case\n' + spawn),
+    ):
+        arm(label, isolation_status(script) == "isolated")
+    arm(
+        "indirect invocation stays unresolved",
+        isolation_status('runner "$EE_BIN"') == "unresolved",
+    )
 
     arm(
         "a file ABOVE its baseline row fails",

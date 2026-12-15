@@ -50,25 +50,21 @@ if [[ -z "${REAL_EE}" || ! -x "${REAL_EE}" ]]; then
     printf '%s\n' '{"schema":"ee.test_event.v1","test_id":"bundled_embeddings_e2e","kind":"assert_result","fields":{"label":"ee_binary_available","status":"fail","first_failure_diagnosis":"prebuilt ee binary missing before harness init","stdout_artifact_path":"","stderr_artifact_path":"stderr","schema_validation_status":"not_run","redaction_status":"not_run"}}' >&2
     exit 3
 fi
-# Resolving a path is not enough: a resolved binary can be stale, or foreign to
-# this host (an RCH run can leave a Linux ELF in a shared target dir, which
-# satisfies -x and dies with exec format error). Refuse rather than report
-# assertion failures with one environmental cause.
-if ! ee_require_current_binary "${REAL_EE}" "e2e_bundled_embeddings"; then
-    exit 3
-fi
-
 # bd-mfqa2: the macOS temp path is a PLATFORM preference, not a default for
 # every host. Resolved centrally so this script does not re-implement it.
 # shellcheck source=scripts/lib/e2e_tmproot.sh
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e_tmproot.sh"
 ROOT_BASE="$(e2e_temp_root)"
-ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-bundled-embeddings-e2e.XXXXXX")"
-HOME_DIR="${ROOT}/home"
+ROOT="$(mktemp -d "${ROOT_BASE%/}/ee-bundled-embeddings-e2e.XXXXXX")" || exit 3
+ee_isolate_data_dirs "$ROOT"
+# Check provenance inside the sandbox before exercising the binary.
+if ! ee_require_current_binary "${REAL_EE}" "e2e_bundled_embeddings"; then
+    exit 3
+fi
 LOG_DIR="${ROOT}/logs"
 EVENT_LOG="${LOG_DIR}/events.jsonl"
-mkdir -p "${HOME_DIR}" "${LOG_DIR}"
+mkdir -p "${LOG_DIR}" || exit 3
 : >"${EVENT_LOG}"
 
 now_iso() {
@@ -190,7 +186,7 @@ run_ee_json_env() {
     stdout_file="${LOG_DIR}/step_$(printf '%02d' "$((STEP + 1))")_${label//[^A-Za-z0-9_]/_}.stdout.json"
     stderr_file="${LOG_DIR}/step_$(printf '%02d' "$((STEP + 1))")_${label//[^A-Za-z0-9_]/_}.stderr.txt"
     args="$(args_json "$@")"
-    env_json="$(args_json "${env_overrides[@]}")"
+    env_json="$(args_json ${env_overrides[@]+"${env_overrides[@]}"})"
 
     log_step "${label}"
     emit_event "command_start" "$(jq -cn \
@@ -204,7 +200,7 @@ run_ee_json_env() {
     local start_ms end_ms elapsed_ms exit_code
     start_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"
     env -u EE_EMBED_MODEL_DIR -u EE_EMBED_MODEL_PATH \
-        HOME="${HOME_DIR}" NO_COLOR=1 "${env_overrides[@]}" \
+        NO_COLOR=1 ${env_overrides[@]+"${env_overrides[@]}"} \
         "${REAL_EE}" "$@" >"${stdout_file}" 2>"${stderr_file}"
     exit_code=$?
     end_ms="$(python3 -c 'import time; print(int(time.time() * 1000))')"

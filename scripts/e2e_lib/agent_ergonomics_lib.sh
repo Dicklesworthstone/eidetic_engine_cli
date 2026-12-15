@@ -17,6 +17,8 @@ export REPO_ROOT
 
 # shellcheck source=/dev/null
 source "$REPO_ROOT/scripts/lib/e2e_logger.sh"
+# shellcheck source=scripts/lib/e2e_tmproot.sh
+source "$REPO_ROOT/scripts/lib/e2e_tmproot.sh" || exit 3
 
 # bd-overhaul-false-binary-attestation-2rmdw: honour the pinned binary.
 # EE_BIN wins if the caller set it, then EE_BINARY (exported by
@@ -32,7 +34,8 @@ FAILURES=()
 LOG_DIR="${LOG_DIR:-${WORKSPACE%/}/agent_ergonomics_logs/${TEST_NAME}.${BASHPID:-$$}}"
 export EE_BIN TEST_NAME STEP PASS FAIL LOG_DIR
 
-mkdir -p "$LOG_DIR" "${WORKSPACE%/}/.home" "${WORKSPACE%/}/.xdg/data" "${WORKSPACE%/}/.xdg/config" "${WORKSPACE%/}/.xdg/cache" "${WORKSPACE%/}/.xdg/state"
+mkdir -p "$LOG_DIR" "${WORKSPACE%/}/.home" "${WORKSPACE%/}/.xdg/data" "${WORKSPACE%/}/.xdg/config" "${WORKSPACE%/}/.xdg/cache" "${WORKSPACE%/}/.xdg/state" || exit 3
+ee_clear_storage_overrides
 export HOME="${WORKSPACE%/}/.home"
 export XDG_DATA_HOME="${WORKSPACE%/}/.xdg/data"
 export XDG_CONFIG_HOME="${WORKSPACE%/}/.xdg/config"
