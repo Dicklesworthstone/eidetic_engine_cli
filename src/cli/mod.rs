@@ -3822,6 +3822,11 @@ mod clap_derived_pack_args {
         #[arg(long, short = 'p')]
         pub profile: Option<String>,
 
+        /// Approved named context profile definition file for query-file `output.profileRef`.
+        /// When set, only this exact file is permitted and workspace `.ee/` discovery is disabled.
+        #[arg(long = "profile-source", value_name = "PATH")]
+        pub profile_source: Option<PathBuf>,
+
         /// Boost memories linked to this changed symbol; repeat for multiple selectors.
         /// Needs a QUERY: the --query-file path has no changed-symbol input.
         #[arg(long = "changed-symbol", value_name = "SYMBOL", action = ArgAction::Append, requires = "query")]
@@ -4095,6 +4100,11 @@ pub struct PackBuildArgs {
     #[arg(long, short = 'p')]
     pub profile: Option<String>,
 
+    /// Approved named context profile definition file for query-file `output.profileRef`.
+    /// When set, only this exact file is permitted and workspace `.ee/` discovery is disabled.
+    #[arg(long = "profile-source", value_name = "PATH")]
+    pub profile_source: Option<PathBuf>,
+
     /// Pack output profile: lean, standard, or verbose.
     #[arg(long = "pack-profile", value_enum)]
     pub pack_profile: Option<PackOutputProfileArg>,
@@ -4122,6 +4132,25 @@ pub struct PackBuildArgs {
     /// Assemble context without writing pack_records, audit rows, or L2 cache entries.
     #[arg(long = "read-only", alias = "no-persist", action = ArgAction::SetTrue)]
     pub read_only: bool,
+
+    /// Prior pack hash to delta against, or `last` to resolve this agent's
+    /// most recent recorded baseline (requires EE_AGENT_NAME). JSON responses
+    /// only; other formats emit the full pack with a degraded notice.
+    #[arg(long, value_name = "PACK_HASH")]
+    pub since: Option<String>,
+
+    /// Maximum serialized delta bytes before falling back to the full pack.
+    /// Includes the trailing line ending; does not limit full-pack responses.
+    #[arg(long = "max-delta-bytes", value_name = "BYTES")]
+    pub max_delta_bytes: Option<u64>,
+
+    /// Task scope for baseline recording and `--since last` resolution.
+    #[arg(long = "task-key", value_name = "KEY")]
+    pub task_key: Option<String>,
+
+    /// Skip recording this pack as the agent's `--since last` baseline.
+    #[arg(long = "no-baseline-write", action = ArgAction::SetTrue)]
+    pub no_baseline_write: bool,
 
     /// Exclude sentinel-backed memories unless their latest sentinel checks are fresh and passing.
     #[arg(long = "require-fresh-sentinels", action = ArgAction::SetTrue)]
@@ -4244,6 +4273,7 @@ impl PackArgs {
             read_fence: self.read_fence,
             strict_read_fence: self.strict_read_fence,
             profile: self.profile.clone(),
+            profile_source: self.profile_source.clone(),
             pack_profile: self.pack_profile,
             resource_profile: self.resource_profile,
             cursor: self.cursor.clone(),
@@ -4252,6 +4282,10 @@ impl PackArgs {
             no_skipped: self.no_skipped,
             no_meta: self.no_meta,
             read_only: self.read_only,
+            since: self.since.clone(),
+            max_delta_bytes: self.max_delta_bytes,
+            task_key: self.task_key.clone(),
+            no_baseline_write: self.no_baseline_write,
             require_fresh_sentinels: self.require_fresh_sentinels,
             no_lod: self.no_lod,
             include_non_affecting_degradations: self.include_non_affecting_degradations,
@@ -18396,6 +18430,7 @@ fn pack_quality_actuals_for_cases(
             baseline_write: None,
             no_lod: false,
         };
+        let mut named_profile_input = None;
         if case.query_surface.kind == "query_file" {
             let query_path = resolve_pack_quality_input(
                 fixture_path,
@@ -18411,10 +18446,14 @@ fn pack_quality_actuals_for_cases(
             options.max_results = request.max_results;
             options.speed = request.speed;
             options.filters = request.filters;
+            named_profile_input = request.profile_ref.map(|reference| {
+                crate::core::named_context_profile::NamedContextProfileInput::new(reference, None)
+            });
         }
-        let response = crate::core::context::run_fixture_context_pack(
+        let response = crate::core::context::run_fixture_context_pack_with_named_profile(
             &options,
             eval_embedder_stack().fast_arc(),
+            named_profile_input.as_ref(),
         )
         .map_err(|error| match error {
             crate::core::context::ContextPackError::Cancelled(reason) => {
@@ -44190,6 +44229,10 @@ fn context_stream_error_from_context_pack_error(
             "context_stream_pack_error",
             output::streaming::StreamSeverity::Medium,
         ),
+        ContextPackError::NamedProfile(profile_error) => (
+            profile_error.code(),
+            output::streaming::StreamSeverity::High,
+        ),
         ContextPackError::PolicyDenied(_) => (
             "context_stream_policy_denied",
             output::streaming::StreamSeverity::High,
@@ -44262,6 +44305,10 @@ fn context_error_to_domain(error: &ContextPackError) -> DomainError {
         ContextPackError::Pack(message) => DomainError::Usage {
             message: message.clone(),
             repair: error.repair_hint().map(str::to_string),
+        },
+        ContextPackError::NamedProfile(profile_error) => DomainError::Configuration {
+            message: profile_error.message.clone(),
+            repair: Some(profile_error.repair.clone()),
         },
         ContextPackError::PolicyDenied(message) => DomainError::PolicyDenied {
             message: message.clone(),
@@ -45820,7 +45867,11 @@ where
         let _ = maybe_write_context_delta(
             context_renderer,
             context_format,
-            args,
+            ContextDeltaCallOptions {
+                stream: args.stream,
+                max_delta_bytes: args.max_delta_bytes,
+                output: args.output.as_deref(),
+            },
             delta_prior,
             &mut response,
             render_options,
@@ -45890,7 +45941,11 @@ where
             if let Some(exit) = maybe_write_context_delta(
                 context_renderer,
                 context_format,
-                args,
+                ContextDeltaCallOptions {
+                    stream: args.stream,
+                    max_delta_bytes: args.max_delta_bytes,
+                    output: args.output.as_deref(),
+                },
                 delta_prior,
                 &mut response,
                 render_options,
@@ -45929,10 +45984,16 @@ struct ContextDeltaPrior<'a> {
     baseline: Result<LastBaselineResolution, String>,
 }
 
+struct ContextDeltaCallOptions<'a> {
+    stream: bool,
+    max_delta_bytes: Option<u64>,
+    output: Option<&'a Path>,
+}
+
 fn maybe_write_context_delta<W, E>(
     renderer: output::Renderer,
     requested_format: OutputFormat,
-    args: &ContextArgs,
+    args: ContextDeltaCallOptions<'_>,
     prior: Option<ContextDeltaPrior<'_>>,
     response: &mut ContextResponse,
     render_options: output::ContextJsonRenderOptions,
@@ -46004,7 +46065,7 @@ where
     let markdown_delta = !args.stream
         && renderer == output::Renderer::Markdown
         && requested_format != OutputFormat::Binary;
-    if !context_delta_json_supported(renderer, requested_format, args) && !markdown_delta {
+    if !context_delta_json_supported(renderer, requested_format, args.stream) && !markdown_delta {
         let format = if args.stream {
             "stream"
         } else {
@@ -46169,7 +46230,7 @@ where
         renderer,
         stdout,
         stderr,
-        args.output.as_deref(),
+        args.output,
         &(rendered + "\n"),
     ))
 }
@@ -46177,9 +46238,9 @@ where
 fn context_delta_json_supported(
     renderer: output::Renderer,
     requested_format: OutputFormat,
-    args: &ContextArgs,
+    stream: bool,
 ) -> bool {
-    !args.stream && renderer == output::Renderer::Json && requested_format != OutputFormat::Binary
+    !stream && renderer == output::Renderer::Json && requested_format != OutputFormat::Binary
 }
 
 /// Outcome of resolving `--since last` against the per-agent baseline
@@ -46259,12 +46320,18 @@ fn load_context_delta_prior_snapshot(
         .iter()
         .map(context_delta_item_snapshot_from_pack_ledger)
         .collect::<Result<Vec<_>, _>>()?;
+    let prior_policy_digest = crate::db::pack_ledger_core_value(ledger, "contextProfile")
+        .and_then(|profile| profile.get("policyDigest"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("builtin:{}", record.profile));
     let full_bytes = conn
         .get_pack_ledger_stored_byte_len(&pack_id)
         .map_err(|error| format!("failed to query prior pack ledger size: {error}"))?
         .unwrap_or(0);
     Ok(Some(
         ContextDeltaPackSnapshot::new(record.pack_hash, 0, full_bytes, record.used_tokens, items)
+            .with_policy_digest(prior_policy_digest)
             .with_server_verified_pack_record(),
     ))
 }
@@ -46309,6 +46376,7 @@ fn context_delta_snapshot_from_response(
         response.data.pack.used_tokens,
         items,
     )
+    .with_policy_digest(response.data.request.profile_policy_digest())
 }
 
 fn context_delta_item_snapshot_from_pack_item(
@@ -46497,11 +46565,20 @@ enum QueryFileErrorCode {
     MissingFile,
     InvalidFile,
     InvalidCursor,
+    UnknownContextProfileVersion,
+    UnknownContextProfile,
+    ContextProfileSourceNotFound,
+    ContextProfileSourceUnapproved,
+    MalformedContextProfile,
+    ContextProfileCycle,
+    InvalidContextProfile,
+    ContextProfileBudgetIncrease,
 }
 
 impl QueryFileErrorCode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
+        use crate::core::named_context_profile::NamedContextProfileErrorKind as ProfileKind;
         match self {
             Self::MalformedJson => "ERR_MALFORMED_JSON",
             Self::UnknownVersion => "ERR_UNKNOWN_VERSION",
@@ -46515,8 +46592,33 @@ impl QueryFileErrorCode {
             Self::MissingFile => "ERR_QUERY_FILE_NOT_FOUND",
             Self::InvalidFile => "ERR_INVALID_QUERY_FILE",
             Self::InvalidCursor => "ERR_INVALID_CURSOR",
+            Self::UnknownContextProfileVersion => ProfileKind::UnknownVersion.code(),
+            Self::UnknownContextProfile => ProfileKind::UnknownProfile.code(),
+            Self::ContextProfileSourceNotFound => ProfileKind::SourceNotFound.code(),
+            Self::ContextProfileSourceUnapproved => ProfileKind::SourceUnapproved.code(),
+            Self::MalformedContextProfile => ProfileKind::MalformedSource.code(),
+            Self::ContextProfileCycle => ProfileKind::ProfileCycle.code(),
+            Self::InvalidContextProfile => ProfileKind::InvalidProfile.code(),
+            Self::ContextProfileBudgetIncrease => ProfileKind::BudgetIncrease.code(),
         }
     }
+}
+
+fn query_file_error_from_named_profile(
+    error: crate::core::named_context_profile::NamedContextProfileError,
+) -> QueryFileError {
+    use crate::core::named_context_profile::NamedContextProfileErrorKind as ProfileKind;
+    let code = match error.kind {
+        ProfileKind::UnknownVersion => QueryFileErrorCode::UnknownContextProfileVersion,
+        ProfileKind::UnknownProfile => QueryFileErrorCode::UnknownContextProfile,
+        ProfileKind::SourceNotFound => QueryFileErrorCode::ContextProfileSourceNotFound,
+        ProfileKind::SourceUnapproved => QueryFileErrorCode::ContextProfileSourceUnapproved,
+        ProfileKind::MalformedSource => QueryFileErrorCode::MalformedContextProfile,
+        ProfileKind::ProfileCycle => QueryFileErrorCode::ContextProfileCycle,
+        ProfileKind::InvalidProfile => QueryFileErrorCode::InvalidContextProfile,
+        ProfileKind::BudgetIncrease => QueryFileErrorCode::ContextProfileBudgetIncrease,
+    };
+    QueryFileError::new(code, error.message, Some(error.repair))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46541,6 +46643,7 @@ struct QueryFileRequest {
     workspace_path: Option<PathBuf>,
     query: String,
     profile: Option<ContextPackProfile>,
+    profile_ref: Option<crate::core::named_context_profile::NamedContextProfileRef>,
     max_tokens: Option<u32>,
     candidate_pool: Option<u32>,
     max_results: Option<u32>,
@@ -46560,6 +46663,7 @@ struct QueryFileBudget {
 
 type QueryOutputControls = (
     Option<ContextPackProfile>,
+    Option<crate::core::named_context_profile::NamedContextProfileRef>,
     Option<output::Renderer>,
     Vec<ContextResponseDegradation>,
 );
@@ -49124,6 +49228,13 @@ where
             };
             return write_domain_error(&error, cli.renderer(), stdout, stderr);
         }
+        if args.profile_source.is_some() {
+            let error = DomainError::Usage {
+                message: "`--profile-source` is only supported with `--query-file` documents that declare `output.profileRef`.".to_string(),
+                repair: Some("Use `ee pack build --query-file task.eeq.json --profile-source <path>` or omit `--profile-source`.".to_string()),
+            };
+            return write_domain_error(&error, cli.renderer(), stdout, stderr);
+        }
         let workspace_path = cli.resolve_workspace();
         let resolved_lens =
             match resolve_pack_task_lens(&workspace_path, args.lens.as_deref(), args.no_lens) {
@@ -49298,9 +49409,9 @@ where
         Err(error) => return write_query_file_error(&error, cli.renderer(), stdout, stderr),
     };
 
-    let profile = match args.profile.as_deref() {
+    let (profile, named_profile_input) = match args.profile.as_deref() {
         Some(profile) => match parse_context_profile(profile) {
-            Ok(profile) => Some(profile),
+            Ok(profile) => (Some(profile), None),
             Err(message) => {
                 let error = QueryFileError::new(
                     QueryFileErrorCode::UnsupportedFeature,
@@ -49310,8 +49421,29 @@ where
                 return write_query_file_error(&error, cli.renderer(), stdout, stderr);
             }
         },
-        None => request.profile,
+        None => match request.profile_ref.clone() {
+            Some(profile_ref) => (
+                None,
+                Some(
+                    crate::core::named_context_profile::NamedContextProfileInput::new(
+                        profile_ref,
+                        args.profile_source.clone(),
+                    ),
+                ),
+            ),
+            None => (request.profile, None),
+        },
     };
+    if args.profile_source.is_some() && named_profile_input.is_none() {
+        let error = QueryFileError::new(
+            QueryFileErrorCode::InvalidContextProfile,
+            "`--profile-source` requires a query document with `output.profileRef` (and without a CLI `--profile` override).",
+            Some(
+                "Add `output.profileRef` to the query file or omit `--profile-source`.".to_string(),
+            ),
+        );
+        return write_query_file_error(&error, cli.renderer(), stdout, stderr);
+    }
 
     let workspace_path = cli
         .workspace
@@ -49328,6 +49460,65 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let cli = &configured_cli;
+    let renderer = effective_pack_renderer(cli, request.renderer);
+    let resolved_lens =
+        match resolve_pack_task_lens(&workspace_root, args.lens.as_deref(), args.no_lens) {
+            Ok(resolved_lens) => resolved_lens,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+    let lens_overlay = resolved_lens.as_ref().map(|resolved| &resolved.overlay);
+    let configured_pool = match configured_pack_candidate_pool(&workspace_root) {
+        Ok(pool) => pool,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let configured_max_tokens =
+        match crate::core::config_surface::resolve_pack_max_tokens(&workspace_root, None)
+            .map_err(config_surface_error_to_domain)
+        {
+            Ok(tokens) => tokens,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+    let requested_max_tokens = args
+        .max_tokens
+        .or(request.max_tokens)
+        .or_else(|| lens_overlay.and_then(|overlay| overlay.max_tokens));
+    let requested_candidate_pool = args
+        .candidate_pool
+        .or(request.candidate_pool)
+        .or_else(|| lens_overlay.and_then(|overlay| overlay.candidate_pool))
+        .or(Some(configured_pool));
+
+    // Validate and resolve named context profiles BEFORE read-fence preflight,
+    // database open, or search execution so missing/invalid/cyclic/over-budget
+    // profiles fail closed with typed actionable errors prior to any retrieval.
+    if let Some(named_input) = named_profile_input.as_ref() {
+        let ceiling = crate::core::named_context_profile::ContextProfileBudgetCeiling {
+            max_tokens: requested_max_tokens
+                .or(configured_max_tokens)
+                .unwrap_or(crate::pack::DEFAULT_CONTEXT_MAX_TOKENS),
+            candidate_pool: requested_candidate_pool.unwrap_or(configured_pool),
+        };
+        if let Err(error) = crate::core::named_context_profile::resolve_named_context_profile(
+            &workspace_root,
+            named_input,
+            ceiling,
+        ) {
+            let query_error = query_file_error_from_named_profile(error);
+            let error_mode = if args.explain_performance {
+                ErrorRenderMode::Json
+            } else {
+                ErrorRenderMode::from(renderer)
+            };
+            return write_query_file_error(&query_error, error_mode, stdout, stderr);
+        }
+    }
+
+    let resolved_database_path =
+        match resolve_cli_database_path(&workspace_root, args.database.as_deref()) {
+            Ok(path) => path,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+
     if let Some(exit) = read_fence_preflight(
         || IndexStatusOptions {
             workspace_path: workspace_root.clone(),
@@ -49354,11 +49545,6 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     }
 
-    let resolved_lens =
-        match resolve_pack_task_lens(&workspace_root, args.lens.as_deref(), args.no_lens) {
-            Ok(resolved_lens) => resolved_lens,
-            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-        };
     let lens_profile = match task_lens_context_profile(resolved_lens.as_ref()) {
         Ok(profile) => profile,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
@@ -49377,11 +49563,6 @@ where
     };
     let lens_memory_scope = match task_lens_memory_scope(resolved_lens.as_ref()) {
         Ok(memory_scope) => memory_scope,
-        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-    };
-    let lens_overlay = resolved_lens.as_ref().map(|resolved| &resolved.overlay);
-    let configured_pool = match configured_pack_candidate_pool(&workspace_root) {
-        Ok(pool) => pool,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let output_options = resolve_context_output_options(
@@ -49479,15 +49660,8 @@ where
                 .unwrap_or(false),
         filters,
         profile: profile.or(lens_profile),
-        max_tokens: args
-            .max_tokens
-            .or(request.max_tokens)
-            .or_else(|| lens_overlay.and_then(|overlay| overlay.max_tokens)),
-        candidate_pool: args
-            .candidate_pool
-            .or(request.candidate_pool)
-            .or_else(|| lens_overlay.and_then(|overlay| overlay.candidate_pool))
-            .or(Some(configured_pool)),
+        max_tokens: requested_max_tokens,
+        candidate_pool: requested_candidate_pool,
         max_results: request
             .max_results
             .or_else(|| lens_overlay.and_then(|overlay| overlay.max_results)),
@@ -49518,15 +49692,24 @@ where
         require_fresh_sentinels: args.require_fresh_sentinels,
         output_options,
         persist_pack: !args.read_only && !args.explain_gaps,
-        baseline_write: None,
+        baseline_write: if args.read_only || args.explain_gaps || args.no_baseline_write {
+            None
+        } else {
+            crate::core::memory_scope::current_agent_name().map(|agent_name| {
+                crate::core::context::PackBaselineWrite {
+                    agent_name,
+                    task_key: args.task_key.clone(),
+                }
+            })
+        },
         no_lod: args.no_lod,
     };
-    let renderer = effective_pack_renderer(cli, request.renderer);
 
     let run_pack = || {
-        run_context_pack_with_daemon_retrieval(
+        run_context_pack_with_daemon_retrieval_and_profile(
             &options,
             PACK_COMMAND,
+            named_profile_input.as_ref(),
             args.use_daemon,
             args.daemon_socket.as_deref(),
             args.mesh_mode,
@@ -49545,6 +49728,27 @@ where
         };
     }
 
+    let delta_prior = args
+        .since
+        .as_deref()
+        .filter(|_| !args.explain_gaps)
+        .map(|since| {
+            let since = since.trim();
+            ContextDeltaPrior {
+                database_path: &resolved_database_path,
+                workspace_path: &workspace_root,
+                baseline: if since.eq_ignore_ascii_case("last") {
+                    resolve_last_baseline_hash(
+                        &resolved_database_path,
+                        &workspace_root,
+                        args.task_key.as_deref(),
+                    )
+                } else {
+                    Ok(LastBaselineResolution::Resolved(since.to_owned()))
+                },
+            }
+        });
+
     match run_pack() {
         Ok(run) => {
             let mut response = run.response;
@@ -49562,6 +49766,23 @@ where
                 );
             }
             attach_revisable_pack_metadata(&mut response, args.mesh_mode, "pack");
+            let render_options = output::ContextJsonRenderOptions::from(output_options);
+            if let Some(exit) = maybe_write_context_delta(
+                renderer,
+                cli.format,
+                ContextDeltaCallOptions {
+                    stream: false,
+                    max_delta_bytes: args.max_delta_bytes,
+                    output: args.output.as_deref(),
+                },
+                delta_prior,
+                &mut response,
+                render_options,
+                stdout,
+                stderr,
+            ) {
+                return exit;
+            }
             let advisory_workspace_path = resolve_cli_workspace_path(&options.workspace_path);
             let advisory_workspace_id =
                 crate::core::workspace::bound_workspace_id_from_path(&advisory_workspace_path);
@@ -49570,7 +49791,7 @@ where
                 cli.format,
                 &response,
                 None,
-                output::ContextJsonRenderOptions::from(output_options),
+                render_options,
                 args.explain.then_some("data.pack.items"),
                 args.output.as_deref(),
                 ContextPackDelivery {
@@ -50680,7 +50901,7 @@ fn parse_query_document(content: &str) -> Result<QueryFileRequest, QueryFileErro
     let workspace_path = optional_path_field(object, "workspace")?;
     let budget = budget_from_document(object)?;
     let speed = speed_from_document(object)?;
-    let (profile, renderer, mut output_degraded) = output_from_document(object)?;
+    let (profile, profile_ref, renderer, mut output_degraded) = output_from_document(object)?;
     degraded.append(&mut output_degraded);
     let filters = extract_query_filters(object)?;
     let pagination = pagination_from_document(object);
@@ -50689,6 +50910,7 @@ fn parse_query_document(content: &str) -> Result<QueryFileRequest, QueryFileErro
         workspace_path,
         query,
         profile,
+        profile_ref,
         max_tokens: budget.max_tokens,
         candidate_pool: budget.candidate_pool,
         max_results: budget.max_results,
@@ -51589,7 +51811,7 @@ fn output_from_document(
     object: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<QueryOutputControls, QueryFileError> {
     let Some(output) = object.get("output") else {
-        return Ok((None, None, Vec::new()));
+        return Ok((None, None, None, Vec::new()));
     };
     let output = output.as_object().ok_or_else(|| {
         QueryFileError::new(
@@ -51601,32 +51823,130 @@ fn output_from_document(
         )
     })?;
 
-    let profile = match output.get("profile").and_then(serde_json::Value::as_str) {
-        Some("compact") => Some(ContextPackProfile::Compact),
-        Some("balanced") => Some(ContextPackProfile::Balanced),
-        Some("grounding") => Some(ContextPackProfile::Grounding),
-        Some("orientation") => Some(ContextPackProfile::Orientation),
-        Some("thorough" | "wide") => Some(ContextPackProfile::Thorough),
-        Some("submodular") => Some(ContextPackProfile::Submodular),
-        Some("custom") => {
-            return Err(QueryFileError::new(
-                QueryFileErrorCode::UnsupportedFeature,
-                "output.profile 'custom' requires named custom profile support, which is not wired yet.",
-                Some(
-                    "Use compact, balanced, grounding, orientation, wide, thorough, or submodular."
-                        .to_string(),
-                ),
-            ));
-        }
-        Some(profile) => {
-            return Err(QueryFileError::new(
-                QueryFileErrorCode::UnsupportedFeature,
-                format!("Unsupported output.profile '{profile}'."),
-                Some(
-                    "Use compact, balanced, grounding, orientation, wide, thorough, or submodular."
-                        .to_string(),
-                ),
-            ));
+    let profile_ref = output
+        .get("profileRef")
+        .map(crate::core::named_context_profile::parse_named_context_profile_ref)
+        .transpose()
+        .map_err(query_file_error_from_named_profile)?;
+
+    let profile = match output.get("profile") {
+        Some(raw_profile) => {
+            let Some(profile_str) = raw_profile.as_str() else {
+                return Err(QueryFileError::new(
+                    QueryFileErrorCode::InvalidContextProfile,
+                    "output.profile must be a string.",
+                    Some(
+                        "Use compact, balanced, grounding, orientation, wide, thorough, submodular, or custom with output.profileRef."
+                            .to_string(),
+                    ),
+                ));
+            };
+            match profile_str {
+                "compact" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'compact' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Compact)
+                }
+                "balanced" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'balanced' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Balanced)
+                }
+                "grounding" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'grounding' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Grounding)
+                }
+                "orientation" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'orientation' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Orientation)
+                }
+                "thorough" | "wide" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            format!(
+                                "output.profile '{profile_str}' cannot be combined with output.profileRef."
+                            ),
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Thorough)
+                }
+                "submodular" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'submodular' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Submodular)
+                }
+                "custom" => {
+                    if profile_ref.is_some() {
+                        None
+                    } else {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::UnsupportedFeature,
+                            "output.profile 'custom' requires output.profileRef (ee.context.profile_ref.v1) naming a profile in an approved source.",
+                            Some(
+                                "Add output.profileRef: {\"version\": \"ee.context.profile_ref.v1\", \"name\": \"<profile>\", \"source\": \".ee/context-profiles.json\"} or use compact, balanced, grounding, orientation, wide, thorough, or submodular."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                }
+                profile => {
+                    return Err(QueryFileError::new(
+                        QueryFileErrorCode::UnsupportedFeature,
+                        format!("Unsupported output.profile '{profile}'."),
+                        Some(
+                            "Use compact, balanced, grounding, orientation, wide, thorough, submodular, or custom with output.profileRef."
+                                .to_string(),
+                        ),
+                    ));
+                }
+            }
         }
         None => None,
     };
@@ -51696,7 +52016,7 @@ fn output_from_document(
         }
     }
 
-    Ok((profile, renderer, degraded))
+    Ok((profile, profile_ref, renderer, degraded))
 }
 
 fn validate_output_fields(
@@ -52737,6 +53057,37 @@ fn run_context_pack_with_daemon_retrieval(
     socket: Option<&Path>,
     mesh_mode: MeshCommandMode,
 ) -> Result<crate::core::context::ContextPackPerformanceRun, ContextPackError> {
+    run_context_pack_with_daemon_retrieval_and_profile(
+        options, command, None, use_daemon, socket, mesh_mode,
+    )
+}
+
+fn run_context_pack_with_daemon_retrieval_and_profile(
+    options: &ContextPackOptions,
+    command: &'static str,
+    named_profile: Option<&crate::core::named_context_profile::NamedContextProfileInput>,
+    use_daemon: bool,
+    socket: Option<&Path>,
+    mesh_mode: MeshCommandMode,
+) -> Result<crate::core::context::ContextPackPerformanceRun, ContextPackError> {
+    if named_profile.is_some() {
+        let mut run =
+            crate::core::context::run_context_pack_with_performance_and_named_profile_controlled(
+                options,
+                command,
+                named_profile,
+                None,
+                None,
+            )?;
+        let serving = if use_daemon {
+            crate::models::RequestServingMetadata::fallback("unsupported_cli_option")
+        } else {
+            crate::models::RequestServingMetadata::in_process()
+        };
+        serving.apply_to_envelope(&mut run.performance);
+        run.response.serving = Some(serving);
+        return Ok(run);
+    }
     if !use_daemon {
         let mut run = run_context_pack_with_performance(options, command)?;
         let serving = crate::models::RequestServingMetadata::in_process();
@@ -60144,6 +60495,7 @@ fn context_cancellation_reason(error: &ContextPackError) -> Option<&CancelReason
         | ContextPackError::WorkspaceStoreMissing(_)
         | ContextPackError::Search(_)
         | ContextPackError::Pack(_)
+        | ContextPackError::NamedProfile(_)
         | ContextPackError::PolicyDenied(_) => None,
     }
 }
@@ -60161,6 +60513,10 @@ where
     let mode = mode.into();
     if let Some(reason) = context_cancellation_reason(error) {
         return write_cancelled_error(reason, mode, stdout, stderr);
+    }
+    if let ContextPackError::NamedProfile(profile_error) = error {
+        let query_error = query_file_error_from_named_profile(profile_error.clone());
+        return write_query_file_error(&query_error, mode, stdout, stderr);
     }
     let domain_error = context_error_to_domain(error);
     write_domain_error(&domain_error, mode, stdout, stderr)
@@ -110680,13 +111036,14 @@ demos:
         let object = doc
             .as_object()
             .ok_or_else(|| "test fixture must be an object".to_string())?;
-        let (profile, renderer, degraded) =
+        let (profile, profile_ref, renderer, degraded) =
             super::output_from_document(object).map_err(|e| e.message)?;
         ensure_equal(
             &profile,
             &Some(super::ContextPackProfile::Balanced),
             "profile",
         )?;
+        ensure_equal(&profile_ref, &None, "profile_ref")?;
         ensure_equal(&renderer, &Some(output::Renderer::Json), "renderer")?;
         ensure(
             degraded
@@ -110716,7 +111073,7 @@ demos:
         let object = doc
             .as_object()
             .ok_or_else(|| "test fixture must be an object".to_string())?;
-        let (_, _, degraded) = super::output_from_document(object).map_err(|e| e.message)?;
+        let (_, _, _, degraded) = super::output_from_document(object).map_err(|e| e.message)?;
         ensure(
             !degraded
                 .iter()
@@ -110740,6 +111097,118 @@ demos:
         ensure(result.is_err(), "explain='yes' should fail")?;
         let error = result.err().ok_or_else(|| "expected error".to_string())?;
         ensure_contains(&error.message, "must be a boolean", "error message")
+    }
+
+    #[test]
+    fn query_file_document_parses_named_profile_ref_and_refuses_conflicts() -> TestResult {
+        let valid = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": {
+                "profile": "custom",
+                "profileRef": {
+                    "version": "ee.context.profile_ref.v1",
+                    "name": "team_grounding",
+                    "source": ".ee/context-profiles.json"
+                }
+            }
+        }"#;
+        let parsed = super::parse_query_document(valid).map_err(|e| e.message)?;
+        ensure_equal(&parsed.profile, &None, "custom defers to profile_ref")?;
+        let profile_ref = parsed
+            .profile_ref
+            .ok_or_else(|| "expected parsed profile_ref".to_string())?;
+        ensure_equal(
+            &profile_ref.name,
+            &"team_grounding".to_string(),
+            "profile name",
+        )?;
+        ensure_equal(
+            &profile_ref.source,
+            &".ee/context-profiles.json".to_string(),
+            "profile source",
+        )?;
+
+        let bare_custom = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": { "profile": "custom" }
+        }"#;
+        let bare_err = super::parse_query_document(bare_custom)
+            .err()
+            .ok_or_else(|| "bare custom must fail".to_string())?;
+        ensure_equal(
+            &bare_err.code,
+            &super::QueryFileErrorCode::UnsupportedFeature,
+            "bare custom preserves ERR_UNSUPPORTED_FEATURE",
+        )?;
+        ensure_contains(
+            &bare_err.message,
+            "output.profile 'custom'",
+            "bare custom message",
+        )?;
+
+        let conflicting = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": {
+                "profile": "balanced",
+                "profileRef": {
+                    "version": "ee.context.profile_ref.v1",
+                    "name": "team_grounding",
+                    "source": ".ee/context-profiles.json"
+                }
+            }
+        }"#;
+        let conflict_err = super::parse_query_document(conflicting)
+            .err()
+            .ok_or_else(|| "built-in + profileRef must fail".to_string())?;
+        ensure_equal(
+            &conflict_err.code,
+            &super::QueryFileErrorCode::InvalidContextProfile,
+            "built-in + profileRef returns ERR_INVALID_CONTEXT_PROFILE",
+        )?;
+
+        let missing_source = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": {
+                "profile": "custom",
+                "profileRef": {
+                    "version": "ee.context.profile_ref.v1",
+                    "name": "team_grounding"
+                }
+            }
+        }"#;
+        let missing_source_err = super::parse_query_document(missing_source)
+            .err()
+            .ok_or_else(|| "omitted profileRef.source must fail".to_string())?;
+        ensure_equal(
+            &missing_source_err.code,
+            &super::QueryFileErrorCode::ContextProfileSourceUnapproved,
+            "omitted source refuses implicit discovery",
+        )?;
+
+        let bad_version = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": {
+                "profile": "custom",
+                "profileRef": {
+                    "version": "ee.context.profile_ref.v99",
+                    "name": "team_grounding",
+                    "source": ".ee/context-profiles.json"
+                }
+            }
+        }"#;
+        let bad_version_err = super::parse_query_document(bad_version)
+            .err()
+            .ok_or_else(|| "unknown profileRef.version must fail".to_string())?;
+        ensure_equal(
+            &bad_version_err.code,
+            &super::QueryFileErrorCode::UnknownContextProfileVersion,
+            "unknown profileRef version returns ERR_UNKNOWN_CONTEXT_PROFILE_VERSION",
+        )
     }
 
     // ========================================================================

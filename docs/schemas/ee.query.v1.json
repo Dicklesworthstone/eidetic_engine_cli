@@ -123,6 +123,16 @@
           ],
           "default": "balanced"
         },
+        "profileRef": {
+          "type": "object",
+          "required": ["version", "name", "source"],
+          "additionalProperties": false,
+          "properties": {
+            "version": { "type": "string", "const": "ee.context.profile_ref.v1" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "source": { "type": "string", "minLength": 1 }
+          }
+        },
         "format": {
           "type": "string",
           "enum": ["human", "json", "jsonl", "compact", "hook", "markdown", "toon"],

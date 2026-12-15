@@ -100,6 +100,7 @@ pub mod memory_drift;
 pub mod memory_lifecycle;
 pub mod memory_scope;
 pub mod model;
+pub mod named_context_profile;
 pub mod orient;
 pub mod outcome;
 pub mod outcome_harvest;

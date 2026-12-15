@@ -3,6 +3,8 @@
 #[path = "../support/isolated_ee.rs"]
 mod isolated_ee;
 
+#[path = "../named_context_profile_e2e.rs"]
+mod named_context_profile_e2e;
 #[path = "../neural_default_docs_contract.rs"]
 mod neural_default_docs_contract;
 #[path = "../no_forbidden_suffixes.rs"]

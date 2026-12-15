@@ -12,11 +12,12 @@ use crate::core::contradiction_guard::{GuardedMemory, decide_contradiction_suppr
 use crate::core::degraded_aggregation::{
     AggregatedDegradation, DegradationAggregationInput, aggregate_degraded_entries,
 };
+use crate::core::named_context_profile::{ResolvedContextProfile, ResolvedContextProfilePolicy};
 use crate::models::{
-    COVERAGE_GAP_SCHEMA_V1, ContextProfile, ContextProfileName, ContextProfileSection,
-    ContextProfileSectionMix, ERROR_SCHEMA_V2, EmbedBackend, EvidenceId, MemoryId,
-    MemoryScopeStats, ProvenanceUri, RESPONSE_SCHEMA_V1, RESPONSE_SCHEMA_V2, RedactionLevel,
-    RuleId, TrustClass, UnitScore,
+    COVERAGE_GAP_SCHEMA_V1, ContextProfileHitsBoostWeights, ContextProfileName,
+    ContextProfileObjective, ContextProfileSection, ContextProfileSectionMix, ERROR_SCHEMA_V2,
+    EmbedBackend, EvidenceId, MemoryId, MemoryScopeStats, ProvenanceUri, RESPONSE_SCHEMA_V1,
+    RESPONSE_SCHEMA_V2, RedactionLevel, RuleId, TrustClass, UnitScore,
 };
 use crate::runtime::determinism::{Deterministic, Seed};
 use crate::util::radix_ulid_sort::sort_by_ulid_payload_or_lexical;
@@ -1611,8 +1612,13 @@ impl SectionQuotas {
     /// Get quotas based on profile and budget.
     #[must_use]
     pub fn for_profile(profile: ContextPackProfile, total_budget: u32) -> Self {
-        let profile = ContextProfile::builtin(profile);
-        Self::from_section_mix(profile.section_mix, total_budget)
+        Self::for_resolved_policy(ResolvedContextProfilePolicy::builtin(profile), total_budget)
+    }
+
+    /// Get quotas from a resolved built-in or named context profile policy.
+    #[must_use]
+    pub fn for_resolved_policy(policy: ResolvedContextProfilePolicy, total_budget: u32) -> Self {
+        Self::from_section_mix(policy.section_mix, total_budget)
     }
 
     /// Get the quota for a specific section.
@@ -1725,6 +1731,9 @@ pub struct ContextRequest {
     pub unicode_tokenizer_policy_identity: Option<String>,
     pub query: String,
     pub profile: ContextPackProfile,
+    /// Optional resolved named context profile policy. Absent for built-in profiles
+    /// so built-in pack hashes and JSON envelopes stay byte-identical.
+    pub resolved_profile: Option<ResolvedContextProfile>,
     pub budget: TokenBudget,
     pub candidate_pool: u32,
     pub max_results: Option<u32>,
@@ -1773,6 +1782,7 @@ impl ContextRequest {
             unicode_tokenizer_policy_identity: None,
             query,
             profile: input.profile.unwrap_or(ContextPackProfile::Balanced),
+            resolved_profile: None,
             budget,
             candidate_pool,
             max_results: input.max_results,
@@ -1782,6 +1792,48 @@ impl ContextRequest {
 
     pub fn from_query(query: impl Into<String>) -> Result<Self, PackValidationError> {
         Self::new(ContextRequestInput::for_query(query))
+    }
+
+    /// Return the resolved named profile when this request uses a file-defined profile.
+    #[must_use]
+    pub fn named_profile(&self) -> Option<&ResolvedContextProfile> {
+        self.resolved_profile
+            .as_ref()
+            .filter(|resolved| resolved.is_named())
+    }
+
+    /// Effective profile name exposed to callers (named profile name or built-in name).
+    #[must_use]
+    pub fn effective_profile_name(&self) -> &str {
+        self.named_profile()
+            .map_or(self.profile.as_str(), |resolved| resolved.name.as_str())
+    }
+
+    /// Effective selection objective and section mix consumed by the shared pack selector.
+    #[must_use]
+    pub fn effective_selection_policy(&self) -> ResolvedContextProfilePolicy {
+        self.named_profile().map_or_else(
+            || ResolvedContextProfilePolicy::builtin(self.profile),
+            ResolvedContextProfile::selection_policy,
+        )
+    }
+
+    /// Effective HITS boost weights for graph-profile ranking.
+    #[must_use]
+    pub fn effective_hits_boost_weights(&self) -> ContextProfileHitsBoostWeights {
+        self.named_profile().map_or_else(
+            || self.profile.hits_boost_weights(),
+            |resolved| resolved.hits_boost_weights,
+        )
+    }
+
+    /// Stable policy compatibility token for cache and delta comparisons.
+    #[must_use]
+    pub fn profile_policy_digest(&self) -> String {
+        self.named_profile().map_or_else(
+            || format!("builtin:{}", self.profile.as_str()),
+            |resolved| resolved.policy_digest.clone(),
+        )
     }
 }
 
@@ -5306,7 +5358,7 @@ pub fn render_context_markdown_with_analysis(
 
     output.push_str(&format!(
         "**Profile:** {} | **Budget:** {}/{} tokens\n\n",
-        request.profile.as_str(),
+        request.effective_profile_name(),
         pack.used_tokens,
         pack.budget.max_tokens()
     ));
@@ -6683,7 +6735,7 @@ fn compare_omissions_for_output(left: &PackOmission, right: &PackOmission) -> Or
 }
 
 fn minimal_budget_for_candidate(
-    profile: ContextPackProfile,
+    profile: ResolvedContextProfilePolicy,
     used_tokens: u32,
     section_used: u32,
     section: PackSection,
@@ -6699,14 +6751,14 @@ fn minimal_budget_for_candidate(
 }
 
 fn minimal_budget_for_section(
-    profile: ContextPackProfile,
+    profile: ResolvedContextProfilePolicy,
     section: PackSection,
     required_tokens: u32,
 ) -> u32 {
     if required_tokens == 0 {
         return 0;
     }
-    let section_mix = ContextProfile::builtin(profile).section_mix;
+    let section_mix = profile.section_mix;
     let basis_points = section_mix.weight_bps(context_profile_section(section));
     if basis_points == 0 {
         return u32::MAX;
@@ -6717,7 +6769,7 @@ fn minimal_budget_for_section(
         .min(u64::from(u32::MAX)) as u32;
     while low < high {
         let mid = low + ((high - low) / 2);
-        let quota = SectionQuotas::for_profile(profile, mid).get(section);
+        let quota = SectionQuotas::for_resolved_policy(profile, mid).get(section);
         if quota.max_tokens >= required_tokens {
             high = mid;
         } else {
@@ -6947,8 +6999,47 @@ pub fn assemble_draft_with_profile_and_options_seeded(
     options: PackAssemblyOptions,
     determinism: &Deterministic<Seed>,
 ) -> Result<PackDraft, PackValidationError> {
+    assemble_draft_with_resolved_profile_and_options_seeded(
+        ResolvedContextProfilePolicy::builtin(profile),
+        query,
+        budget,
+        candidates,
+        options,
+        determinism,
+    )
+}
+
+/// Assemble a pack draft using a resolved built-in or named context profile policy
+/// through the exact same MMR / facility-location selection and budgeting engine.
+pub fn assemble_draft_with_resolved_profile_and_options(
+    policy: ResolvedContextProfilePolicy,
+    query: impl Into<String>,
+    budget: TokenBudget,
+    candidates: impl IntoIterator<Item = PackCandidate>,
+    options: PackAssemblyOptions,
+) -> Result<PackDraft, PackValidationError> {
+    let determinism = Deterministic::from_seed(0);
+    assemble_draft_with_resolved_profile_and_options_seeded(
+        policy,
+        query,
+        budget,
+        candidates,
+        options,
+        &determinism,
+    )
+}
+
+#[determinism::required]
+pub fn assemble_draft_with_resolved_profile_and_options_seeded(
+    policy: ResolvedContextProfilePolicy,
+    query: impl Into<String>,
+    budget: TokenBudget,
+    candidates: impl IntoIterator<Item = PackCandidate>,
+    options: PackAssemblyOptions,
+    determinism: &Deterministic<Seed>,
+) -> Result<PackDraft, PackValidationError> {
     assemble_draft_with_profile_and_options_seeded_inner(
-        profile,
+        policy,
         query,
         budget,
         candidates,
@@ -6972,7 +7063,7 @@ pub fn assemble_draft_with_profile_and_options_seeded_in_workspace(
     let candidates = candidates.into_iter().collect::<Vec<_>>();
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         assemble_draft_with_profile_and_options_seeded_inner(
-            profile,
+            ResolvedContextProfilePolicy::builtin(profile),
             query,
             budget,
             candidates,
@@ -6992,7 +7083,7 @@ pub fn assemble_draft_with_profile_and_options_seeded_in_workspace(
 
 #[determinism::required]
 fn assemble_draft_with_profile_and_options_seeded_inner(
-    profile: ContextPackProfile,
+    profile: ResolvedContextProfilePolicy,
     query: impl Into<String>,
     budget: TokenBudget,
     candidates: impl IntoIterator<Item = PackCandidate>,
@@ -7032,8 +7123,8 @@ fn assemble_draft_with_profile_and_options_seeded_inner(
             Some(candidate)
         }
     });
-    let mut draft = match profile {
-        ContextPackProfile::Submodular => {
+    let mut draft = match profile.objective {
+        ContextProfileObjective::FacilityLocation => {
             tracing::info!(
                 target: "ee::pack::submodular",
                 algorithm_id = "deterministic_greedy_facility_location_gain_per_token",
@@ -7052,11 +7143,7 @@ fn assemble_draft_with_profile_and_options_seeded_inner(
                 _ => assemble_facility_location_draft(profile, query, budget, candidates, options),
             }
         }
-        ContextPackProfile::Compact
-        | ContextPackProfile::Balanced
-        | ContextPackProfile::Grounding
-        | ContextPackProfile::Orientation
-        | ContextPackProfile::Thorough => {
+        ContextProfileObjective::MmrRedundancy => {
             tracing::info!(
                 target: "ee::pack::submodular",
                 algorithm_id = "mmr_with_coverage_fill_v1",
@@ -7161,7 +7248,7 @@ fn ensure_vec_capacity<T>(values: &mut Vec<T>, candidate_count: usize) {
 
 #[determinism::required]
 fn assemble_mmr_draft(
-    profile: ContextPackProfile,
+    profile: ResolvedContextProfilePolicy,
     query: impl Into<String>,
     budget: TokenBudget,
     candidates: impl IntoIterator<Item = PackCandidate>,
@@ -7184,7 +7271,7 @@ fn assemble_mmr_draft(
     let candidate_count = candidates.len();
     candidates.sort_by(|left, right| compare_candidates(&left.candidate, &right.candidate));
 
-    let quotas = SectionQuotas::for_profile(profile, budget.max_tokens());
+    let quotas = SectionQuotas::for_resolved_policy(profile, budget.max_tokens());
 
     let mut used_tokens = 0_u32;
     let mut section_usage = SectionTokenUsage::default();
@@ -7563,7 +7650,7 @@ fn assemble_mmr_draft(
         evidence_items: Vec::new(),
         rule_items: Vec::new(),
         selection_audit: PackSelectionAudit {
-            profile,
+            profile: profile.base_profile,
             objective: PackSelectionObjective::MmrRedundancy,
             algorithm_id: "mmr_with_coverage_fill_v1",
             algorithm_description: "Deterministic MMR ranking with coverage-fill for relevant candidates that still fit the token budget.",
@@ -7586,7 +7673,7 @@ fn assemble_mmr_draft(
 
 #[determinism::required]
 fn assemble_mmr_draft_reusing_workspace(
-    profile: ContextPackProfile,
+    profile: ResolvedContextProfilePolicy,
     query: impl Into<String>,
     budget: TokenBudget,
     candidates: impl IntoIterator<Item = PackCandidate>,
@@ -7624,7 +7711,7 @@ fn assemble_mmr_draft_reusing_workspace(
         .collect();
     candidates.sort_by(|left, right| compare_candidates(&left.candidate, &right.candidate));
 
-    let quotas = SectionQuotas::for_profile(profile, budget.max_tokens());
+    let quotas = SectionQuotas::for_resolved_policy(profile, budget.max_tokens());
 
     let mut used_tokens = 0_u32;
     let mut section_usage = SectionTokenUsage::default();
@@ -7983,7 +8070,7 @@ fn assemble_mmr_draft_reusing_workspace(
         evidence_items: Vec::new(),
         rule_items: Vec::new(),
         selection_audit: PackSelectionAudit {
-            profile,
+            profile: profile.base_profile,
             objective: PackSelectionObjective::MmrRedundancy,
             algorithm_id: "mmr_with_coverage_fill_v1",
             algorithm_description: "Deterministic MMR ranking with coverage-fill for relevant candidates that still fit the token budget.",
@@ -8007,7 +8094,7 @@ fn assemble_mmr_draft_reusing_workspace(
 }
 
 fn assemble_facility_location_draft(
-    profile: ContextPackProfile,
+    profile: ResolvedContextProfilePolicy,
     query: impl Into<String>,
     budget: TokenBudget,
     candidates: impl IntoIterator<Item = PackCandidate>,
@@ -8039,7 +8126,7 @@ fn assemble_facility_location_draft(
         FacilitySelectionQueue::new(&candidates, &current_coverages, &similarity_cache);
     let candidate_count = candidates.len();
 
-    let quotas = SectionQuotas::for_profile(profile, budget.max_tokens());
+    let quotas = SectionQuotas::for_resolved_policy(profile, budget.max_tokens());
 
     let mut used_tokens = 0_u32;
     let mut section_usage = SectionTokenUsage::default();
@@ -8282,7 +8369,7 @@ fn assemble_facility_location_draft(
         evidence_items: Vec::new(),
         rule_items: Vec::new(),
         selection_audit: PackSelectionAudit {
-            profile,
+            profile: profile.base_profile,
             objective: PackSelectionObjective::FacilityLocation,
             algorithm_id: "deterministic_greedy_facility_location_gain_per_token",
             algorithm_description: "Deterministic budgeted greedy selection over the facility-location objective.",
@@ -8304,7 +8391,7 @@ fn assemble_facility_location_draft(
 }
 
 fn assemble_facility_location_draft_reusing_workspace(
-    profile: ContextPackProfile,
+    profile: ResolvedContextProfilePolicy,
     query: impl Into<String>,
     budget: TokenBudget,
     candidates: impl IntoIterator<Item = PackCandidate>,
@@ -8341,7 +8428,7 @@ fn assemble_facility_location_draft_reusing_workspace(
     let mut selector =
         FacilitySelectionQueue::new(&candidates, &current_coverages, &similarity_cache);
 
-    let quotas = SectionQuotas::for_profile(profile, budget.max_tokens());
+    let quotas = SectionQuotas::for_resolved_policy(profile, budget.max_tokens());
 
     let mut used_tokens = 0_u32;
     let mut section_usage = SectionTokenUsage::default();
@@ -8572,7 +8659,7 @@ fn assemble_facility_location_draft_reusing_workspace(
         evidence_items: Vec::new(),
         rule_items: Vec::new(),
         selection_audit: PackSelectionAudit {
-            profile,
+            profile: profile.base_profile,
             objective: PackSelectionObjective::FacilityLocation,
             algorithm_id: "deterministic_greedy_facility_location_gain_per_token",
             algorithm_description: "Deterministic budgeted greedy selection over the facility-location objective.",

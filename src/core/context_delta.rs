@@ -15,6 +15,7 @@ pub const CONTEXT_DELTA_FORMAT_UNSUPPORTED_CODE: &str = "context_delta_format_un
 /// (bd-7lvbg.6): no `EE_AGENT_NAME` identity, an empty ledger, or a
 /// ledger read failure. Honest full-pack fallback, severity info.
 pub const CONTEXT_DELTA_NO_BASELINE_CODE: &str = "context_delta_no_baseline";
+pub const CONTEXT_DELTA_PROFILE_POLICY_DRIFT_CODE: &str = "context_delta_profile_policy_drift";
 
 /// bd-n0vkg: pinned repair string for `context_delta_prior_unknown`.
 /// MUST stay byte-identical to
@@ -37,6 +38,8 @@ pub struct ContextDeltaPackSnapshot {
     pub full_bytes: u64,
     pub net_pack_tokens: u32,
     pub items: Vec<ContextDeltaItemSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_digest: Option<String>,
     #[serde(default, skip)]
     server_verified_pack_record: bool,
 }
@@ -56,8 +59,17 @@ impl ContextDeltaPackSnapshot {
             full_bytes,
             net_pack_tokens,
             items,
+            policy_digest: None,
             server_verified_pack_record: false,
         }
+    }
+
+    /// Bind an effective context profile policy digest to this snapshot so
+    /// deltas refuse to bridge packs built under different effective policies.
+    #[must_use]
+    pub fn with_policy_digest(mut self, policy_digest: impl Into<String>) -> Self {
+        self.policy_digest = Some(policy_digest.into());
+        self
     }
 
     /// Mark a snapshot as derived from a centrally validated persisted ledger.
@@ -480,6 +492,17 @@ pub fn compute_context_delta(
     new: &ContextDeltaPackSnapshot,
     options: ContextDeltaOptions,
 ) -> Result<ContextDeltaEnvelope, ContextDeltaError> {
+    let policy_drift = (prior.policy_digest.is_some() || new.policy_digest.is_some())
+        && prior.policy_digest != new.policy_digest;
+    let emit_policy_digests = policy_drift
+        || prior
+            .policy_digest
+            .as_deref()
+            .is_some_and(|digest| digest.starts_with("blake3:"))
+        || new
+            .policy_digest
+            .as_deref()
+            .is_some_and(|digest| digest.starts_with("blake3:"));
     let items = ordered_items::diff_items(&prior.items, &new.items)?;
     let mut envelope = ContextDeltaEnvelope {
         schema: CONTEXT_DELTA_SCHEMA_V2,
@@ -490,26 +513,42 @@ pub fn compute_context_delta(
             workspace_id: None,
             base_db_generation: Some(prior.db_generation),
             new_db_generation: Some(new.db_generation),
-            prior_feature_flag_set_hash: None,
-            new_feature_flag_set_hash: None,
+            prior_feature_flag_set_hash: emit_policy_digests
+                .then(|| prior.policy_digest.clone())
+                .flatten(),
+            new_feature_flag_set_hash: emit_policy_digests
+                .then(|| new.policy_digest.clone())
+                .flatten(),
             items,
             token_savings: token_savings(new.full_bytes, 0, new.net_pack_tokens),
             server_decision: ContextDeltaServerDecision {
                 computed_from_server_verified_pack_record: prior.server_verified_pack_record,
                 delta_chained: false,
                 format: CONTEXT_DELTA_FORMAT_JSON,
-                fallback_reason: None,
+                fallback_reason: policy_drift
+                    .then_some(ContextDeltaFallbackReason::FeatureFlagDrift),
             },
             trace: None,
         },
         degraded: Vec::new(),
     };
 
+    if policy_drift {
+        envelope.degraded.push(ContextDeltaDegradation {
+            code: CONTEXT_DELTA_PROFILE_POLICY_DRIFT_CODE.to_string(),
+            severity: "info".to_string(),
+            message: "Effective context profile policy changed since the prior pack; refusing cross-policy delta and emitting the full pack instead.".to_string(),
+            repair: Some("Retry without --since to receive a full context pack under the updated profile policy.".to_string()),
+            details: None,
+        });
+    }
+
     let candidate_delta_bytes = stable_serialized_len(&mut envelope)?;
     envelope.data.token_savings =
         token_savings(new.full_bytes, candidate_delta_bytes, new.net_pack_tokens);
 
-    if let Some(max_delta_bytes) = options.max_delta_bytes
+    if !policy_drift
+        && let Some(max_delta_bytes) = options.max_delta_bytes
         && candidate_delta_bytes > max_delta_bytes
     {
         envelope.data.server_decision.fallback_reason =
@@ -1306,6 +1345,54 @@ mod tests {
                  serializes to {remeasured} bytes"
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn profile_policy_digest_change_forces_full_pack_fallback() -> TestResult {
+        let prior = snapshot("h1", 1, 5_000, vec![item("mem_a", "a", 10)])
+            .with_policy_digest("blake3:policy_v1");
+        let same_policy = snapshot("h2", 2, 5_000, vec![item("mem_a", "a", 10)])
+            .with_policy_digest("blake3:policy_v1");
+        let changed_policy = snapshot("h3", 2, 5_000, vec![item("mem_a", "a", 10)])
+            .with_policy_digest("blake3:policy_v2");
+
+        let ok_delta = compute_context_delta(&prior, &same_policy, ContextDeltaOptions::new(None))
+            .map_err(|error| error.to_string())?;
+        assert!(
+            ok_delta.emits_delta(),
+            "matching policy digest allows delta"
+        );
+        assert_eq!(
+            ok_delta.data.prior_feature_flag_set_hash.as_deref(),
+            Some("blake3:policy_v1")
+        );
+        assert_eq!(
+            ok_delta.data.new_feature_flag_set_hash.as_deref(),
+            Some("blake3:policy_v1")
+        );
+
+        let drifted =
+            compute_context_delta(&prior, &changed_policy, ContextDeltaOptions::new(None))
+                .map_err(|error| error.to_string())?;
+        assert!(
+            !drifted.emits_delta(),
+            "changed policy digest must refuse cross-policy delta"
+        );
+        assert_eq!(
+            drifted.data.server_decision.fallback_reason,
+            Some(ContextDeltaFallbackReason::FeatureFlagDrift)
+        );
+        assert!(
+            drifted
+                .degraded
+                .iter()
+                .any(|entry| entry.code == super::CONTEXT_DELTA_PROFILE_POLICY_DRIFT_CODE)
+        );
+        assert!(
+            drifted.apply_to_snapshot(&prior).is_err(),
+            "client apply must also reject policy-drifted delta"
+        );
         Ok(())
     }
 }

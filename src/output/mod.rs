@@ -3727,7 +3727,10 @@ pub fn render_context_response_json_with_options(
             if !response.data.request.task_paths.is_empty() {
                 request.field_raw("taskPaths", &string_array_json(response.data.request.task_paths.iter().map(String::as_str)));
             }
-            request.field_str("profile", response.data.request.profile.as_str());
+            request.field_str("profile", response.data.request.effective_profile_name());
+            if let Some(named) = response.data.request.named_profile() {
+                request.field_raw("profileOrigin", &named.metadata_json().to_string());
+            }
             request.field_u32("maxTokens", response.data.request.budget.max_tokens());
             request.field_u32("candidatePool", response.data.request.candidate_pool);
             if let Some(minute) = response.data.recency_reference_unix_minute {
@@ -3797,8 +3800,12 @@ pub fn render_context_response_json_with_options(
                         build_pack_algorithm_metadata(
                             algorithm,
                             &response.data.pack.selection_audit,
+                            response.data.request.effective_profile_name(),
                         );
                     });
+                    if let Some(named) = response.data.request.named_profile() {
+                        meta.field_raw("profile", &named.metadata_json().to_string());
+                    }
                     if options.include_verbose_meta {
                         meta.field_object("selectionFormula", |formula| {
                             formula.field_str(
@@ -3887,7 +3894,11 @@ pub fn render_context_response_json_with_options(
             }
             if options.include_selection_audit {
                 pack.field_object("selectionAudit", |audit| {
-                    build_pack_selection_audit(audit, &response.data.pack.selection_audit);
+                    build_pack_selection_audit(
+                        audit,
+                        &response.data.pack.selection_audit,
+                        response.data.request.effective_profile_name(),
+                    );
                 });
             }
             if let Some(coordination) = &response.data.coordination {
@@ -3920,7 +3931,11 @@ pub fn render_context_response_json_with_options(
                     );
                 });
                 pack.field_object("selectionCertificate", |legacy| {
-                    build_pack_selection_audit(legacy, &response.data.pack.selection_audit);
+                    build_pack_selection_audit(
+                        legacy,
+                        &response.data.pack.selection_audit,
+                        response.data.request.effective_profile_name(),
+                    );
                 });
             }
             // Bead bd-17c65.1.1 (A1 phase 1): consolidate per-item data from the
@@ -4356,9 +4371,16 @@ fn build_conflict_entry(obj: &mut JsonBuilder, entry: &ConflictEntry) {
 pub fn render_context_response_human(response: &ContextResponse) -> String {
     let mut output = String::new();
     output.push_str(&format!("ee pack \"{}\"\n\n", response.data.request.query));
+    let profile_display = match response.data.request.named_profile() {
+        Some(named) => match named.origin.source.as_deref() {
+            Some(source) => format!("{} (origin: {source})", named.name),
+            None => named.name.clone(),
+        },
+        None => response.data.request.profile.as_str().to_owned(),
+    };
     output.push_str(&format!(
         "Profile: {} | Budget: {}/{} tokens | Pack hash: {}\nembed_backend: {}\n\n",
-        response.data.request.profile.as_str(),
+        profile_display,
         response.data.pack.used_tokens,
         response.data.pack.budget.max_tokens(),
         context_pack_hash(response),
@@ -5273,8 +5295,12 @@ fn build_pack_admission_posture(obj: &mut JsonBuilder, posture: &PackAdmissionPo
     obj.field_raw("waitedMs", &posture.waited_ms.to_string());
 }
 
-fn build_pack_algorithm_metadata(obj: &mut JsonBuilder, audit: &PackSelectionAudit) {
-    obj.field_str("profile", audit.profile.as_str());
+fn build_pack_algorithm_metadata(
+    obj: &mut JsonBuilder,
+    audit: &PackSelectionAudit,
+    effective_profile: &str,
+) {
+    obj.field_str("profile", effective_profile);
     obj.field_str("objective", audit.objective.as_str());
     obj.field_str("algorithmId", audit.algorithm_id);
     obj.field_str("algorithmDescription", audit.algorithm_description);
@@ -5288,8 +5314,12 @@ fn build_pack_algorithm_metadata(obj: &mut JsonBuilder, audit: &PackSelectionAud
     });
 }
 
-fn build_pack_selection_audit(obj: &mut JsonBuilder, audit: &PackSelectionAudit) {
-    obj.field_str("profile", audit.profile.as_str());
+fn build_pack_selection_audit(
+    obj: &mut JsonBuilder,
+    audit: &PackSelectionAudit,
+    effective_profile: &str,
+) {
+    obj.field_str("profile", effective_profile);
     obj.field_str("objective", audit.objective.as_str());
     obj.field_str("algorithmId", audit.algorithm_id);
     obj.field_str("algorithmDescription", audit.algorithm_description);
