@@ -1793,8 +1793,9 @@ name = "Reality-Check Companion Twin Sweep (1azkt.85)"
 expected_seconds_p50 = 11
 regression_factor = 2.0
 
-# The candidate's Cargo.toml is the full test inventory. Each [[test]]
-# requires its own pinned execution, even when a suite also mounts its code.
+# The candidate's Cargo.toml supplies the test inventory. The library,
+# the CLI and each [[test]] require separate pinned executions. Run the
+# bin-ee stage with cargo test --locked --bin ee -- --include-ignored.
 # These two targets need features beyond the default build. The portable
 # e2e_windows_smoke cases do not constitute native Windows execution.
 [release_rch]

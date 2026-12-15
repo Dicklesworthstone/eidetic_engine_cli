@@ -1486,6 +1486,12 @@ TRACKER_CASES = {
 # Plan §4. The promoted-rule loop spans two targets and the eighth
 # scenario requires real processes. A nonempty shard alone cannot prove it.
 REQUIRED_RUST_CASES = {
+    # Both src/lib.rs and src/main.rs produce ee-<hash> test executables.
+    # Require behavior unique to the CLI as well as the Cargo source label.
+    "bin-ee": (
+        "tests::explicit_machine_output_flag_detection_stops_at_separator",
+        "tests::env_output_injection_preserves_explicit_renderer_precedence",
+    ),
     # The core shard must exercise both retrieval of the saved rule and
     # the persisted effect of feedback on the selected rule alone.
     "e2e_core_workflow": (
@@ -1528,11 +1534,22 @@ def required_rch_commands(
     defaults = available.get("default", [])
     if not isinstance(defaults, list) or "graph" not in defaults:
         raise ValueError("differential graph execution requires the graph feature")
+    # The release ships a single ee executable. A changed entry point or
+    # another binary needs its own reviewed invocation and evidence.
+    bins = cargo_manifest.get("bin")
+    if not isinstance(bins, list) or len(bins) != 1:
+        raise ValueError("RCH qualification requires the single declared ee binary")
+    for entry, path in ((cargo_manifest.get("lib"), "src/lib.rs"), (bins[0], "src/main.rs")):
+        if (not isinstance(entry, dict) or entry.get("name") != "ee" or entry.get("path") != path
+                or entry.get("harness", True) is not True or entry.get("test", True) is not True
+                or entry.get("required-features")):
+            raise ValueError(f"RCH qualification requires the default ee test harness at {path}")
     test_cmd = ["cargo", "test", "--locked"]
     commands = {
         "all-targets-check": (["cargo", "check", "--locked", "--all-targets"], None, False),
         "clippy": (["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"], None, False),
         "lib": ([*test_cmd, "--lib", "--", "--include-ignored"], "src/lib.rs", False),
+        "bin-ee": ([*test_cmd, "--bin", "ee", "--", "--include-ignored"], "src/main.rs", False),
         "mcp-lib": ([*test_cmd, "--features", "mcp", "--lib", "mcp::", "--", "--include-ignored"], "src/lib.rs", True),
     }
     paths = set()
@@ -1566,7 +1583,8 @@ def required_rch_commands(
             command += ["--skip", "multiprocess_snapshot_writer_helper"]
         commands[target] = (command, path, False)
     names = {test["name"] for test in tests}
-    missing = (set(features) | set(TRACKER_CASES) | set(REQUIRED_RUST_CASES)) - names
+    missing = (set(features) | set(TRACKER_CASES)) - names
+    missing.update(REQUIRED_RUST_CASES.keys() - commands.keys())
     if missing:
         raise ValueError(f"required RCH targets absent from Cargo manifest: {sorted(missing)}")
     return commands
@@ -3649,15 +3667,20 @@ def self_test() -> int:
             "target_features": {"mcp_parity": "mcp", "networkx_differential": "differential-networkx"},
         }
         names = ["contracts", "mcp_parity", "networkx_differential", "newly_declared_test",
-                 *sorted(TRACKER_CASES.keys() | REQUIRED_RUST_CASES.keys())]
+                 *sorted((TRACKER_CASES.keys() | REQUIRED_RUST_CASES.keys()) - {"bin-ee"})]
         config = {
             "package": {"autotests": False},
+            "lib": {"name": "ee", "path": "src/lib.rs"},
+            "bin": [{"name": "ee", "path": "src/main.rs"}],
             "features": {"default": ["graph"], "graph": [], "mcp": [], "differential-networkx": []},
             "test": [{"name": target, "path": f"tests/{target}.rs"} for target in names],
         }
         commands = required_rch_commands(policy, config)
         check("RCH inventory automatically requires every new test target",
-              set(commands) == {"all-targets-check", "clippy", "lib", "mcp-lib", *names})
+              set(commands) == {"all-targets-check", "clippy", "lib", "bin-ee", "mcp-lib", *names})
+        check("RCH requires a separate unfiltered CLI harness",
+              commands["bin-ee"] == (["cargo", "test", "--locked", "--bin", "ee", "--", "--include-ignored"],
+                                     "src/main.rs", False))
         check("RCH runs the ignored cases and the required feature profiles",
               all("--include-ignored" in argv for argv, target, _ in commands.values() if target)
               and commands["networkx_differential"][0][3:5] == ["--features", "differential-networkx"]
@@ -3665,6 +3688,16 @@ def self_test() -> int:
               and commands["e2e_graceful_degradation"][0][-2:] == ["--skip", "multiprocess_snapshot_writer_helper"])
         for label, altered_policy, altered_config in (
             ("auto-discovered targets", policy, dict(config, package={"autotests": True})),
+            ("missing CLI", policy, dict(config, bin=[])),
+            ("unreviewed second CLI", policy, dict(config, bin=[
+                *config["bin"], {"name": "extra", "path": "src/bin/extra.rs"},
+            ])),
+            ("library in place of CLI", policy, dict(config, bin=[config["lib"]])),
+            ("disabled CLI tests", policy, dict(config, bin=[dict(config["bin"][0], test=False)])),
+            ("disabled library harness", policy, dict(config, lib=dict(config["lib"], harness=False))),
+            ("test using CLI stage name", policy, dict(config, test=[
+                *config["test"], {"name": "bin-ee", "path": "tests/collision.rs"},
+            ])),
             ("duplicate name", policy, dict(config, test=config["test"] + [config["test"][0]])),
             ("orphan feature mapping", policy, dict(config, test=config["test"][2:])),
             ("disabled graph feature", policy, dict(config, features={"default": []})),
@@ -3771,6 +3804,19 @@ def self_test() -> int:
         def replace_stdout(text):
             replace_stream(1, text)
 
+        command, test_target, selective = commands["bin-ee"]
+        receipt.update(invocation(command))
+        row.update(stage="bin-ee", target=test_target)
+        check("RCH refuses a library launch for the CLI", "libtest target" in (rch_problem(receipt) or ""))
+        replace_stream(0, split_log[0].replace("src/lib.rs", "src/main.rs"))
+        check("RCH refuses relabelled library tests for the CLI", "missing executed" in (rch_problem(receipt) or ""))
+        transcript = "".join(split_log[1:])
+        cli_log = transcript.replace("sample::first", "tests::explicit_machine_output_flag_detection_stops_at_separator")
+        cli_log = cli_log.replace("sample::second", "tests::env_output_injection_preserves_explicit_renderer_precedence")
+        replace_stdout(cli_log)
+        check("RCH accepts distinct named CLI tests", rch_problem(receipt) is None)
+        replace_stdout(transcript)
+
         command, test_target, selective = commands["contracts"]
         receipt.update(invocation(command))
         row.update(stage="contracts", target=test_target)
@@ -3786,7 +3832,6 @@ def self_test() -> int:
         check("RCH rejects a substituted library executable", "test executable" in (rch_problem(receipt) or ""))
         replace_stream(0, split_log[0])
 
-        transcript = "".join(split_log[1:])
         first = "test sample::first ... ok\n"
         for label, changed, expected in (
             ("summary only", split_log[1] + split_log[-1], "named executions"),
