@@ -10,8 +10,6 @@ set -euo pipefail
 
 FT_SCENARIO_DIR="${FT_SCENARIO_DIR:-}"
 FT_OLD_PATH="${PATH:-}"
-FT_RESPONDER_PIDS="${FT_RESPONDER_PIDS:-}"
-FT_RESPONDER_SOCKETS="${FT_RESPONDER_SOCKETS:-}"
 FT_EVENT_FILE="${FT_EVENT_FILE:-}"
 FT_FIXED_NOW="${EE_TEST_NOW:-2026-05-16T00:00:00Z}"
 
@@ -442,7 +440,7 @@ ft_run_responder() {
     local pid_path="$FT_SCENARIO_DIR/responders/r-${node_id}.${run_id}.pid"
     local responder_stdout="$FT_SCENARIO_DIR/logs/responder-${node_id}.${run_id}.stdout.log"
     local responder_stderr="$FT_SCENARIO_DIR/logs/responder-${node_id}.${run_id}.stderr.log"
-    NODE_KEY="$node_key" SOCKET_PATH="$socket_path" STATE_PATH="$(_ft_state_path)" \
+    NODE_KEY="$node_key" SOCKET_PATH="$socket_path" STATE_PATH="$(_ft_state_path)" PID_PATH="$pid_path" \
     python3 - <<'PY' > "$responder_stdout" 2> "$responder_stderr" &
 import json
 import os
@@ -452,14 +450,27 @@ from pathlib import Path
 node_key = os.environ["NODE_KEY"]
 socket_path = os.environ["SOCKET_PATH"]
 state_path = Path(os.environ["STATE_PATH"])
+pid_path = Path(os.environ["PID_PATH"])
+stop = pid_path.with_suffix(".stop")
 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 server.bind(socket_path)
 server.listen(1)
-print("listening", flush=True)
-while True:
-    conn, _ = server.accept()
+server.settimeout(0.1)
+with pid_path.open("x", encoding="ascii") as pid_file:
+    print(os.getpid(), file=pid_file)
+while not stop.exists():
+    try:
+        conn, _ = server.accept()
+    except socket.timeout:
+        continue
     with conn:
-        request = conn.recv(65536)
+        conn.settimeout(2)
+        try:
+            request = conn.recv(65536)
+        except (socket.timeout, ConnectionResetError):
+            continue
+        if not request:
+            continue
         state = json.loads(state_path.read_text(encoding="utf-8"))
         peer = next((item for item in state["peers"] if item["node_key"] == node_key), None)
         if peer is None:
@@ -474,55 +485,50 @@ while True:
                 "workspaceIds": peer.get("workspace_ids", []),
                 "requestHash": "sha256:" + __import__("hashlib").sha256(request).hexdigest(),
             }
-        conn.sendall(json.dumps(response, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n")
+        try:
+            conn.sendall(json.dumps(response, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n")
+        except (socket.timeout, BrokenPipeError, ConnectionResetError):
+            continue
+server.close()
+pid_path.with_suffix(".stopped").touch(exist_ok=False)
 PY
-    local pid=$!
     # A socket file appears at bind time, before connect can succeed. Never
     # hand a caller an endpoint when the responder failed during startup.
     local attempt
     for ((attempt = 0; attempt < 100; attempt++)); do
-        [ -s "$responder_stdout" ] && break
-        kill -0 "$pid" 2>/dev/null || break
+        [ -s "$pid_path" ] && break
         sleep 0.05
     done
-    if [ ! -s "$responder_stdout" ] || [ ! -S "$socket_path" ] ||
-        ! printf '%s\n' "$pid" > "$pid_path"; then
-        kill "$pid" 2>/dev/null || true
-        wait "$pid" 2>/dev/null || true
+    if [ ! -s "$pid_path" ] || [ ! -S "$socket_path" ]; then
+        (set -C; : > "${pid_path%.pid}.stop") || true
         printf 'fake_tailscale: responder startup failed, see %s\n' "$responder_stderr" >&2
         return 1
     fi
-    FT_RESPONDER_PIDS="${FT_RESPONDER_PIDS}${FT_RESPONDER_PIDS:+ }$pid"
-    FT_RESPONDER_SOCKETS="${FT_RESPONDER_SOCKETS}${FT_RESPONDER_SOCKETS:+ }$node_key=$socket_path"
-    export FT_RESPONDER_PIDS
-    export FT_RESPONDER_SOCKETS
     printf '%s\n' "$socket_path"
 }
 
 ft_stop_responder() {
-    local node_key="${1:-}"
-    if [ -n "$node_key" ] && [ -n "${FT_SCENARIO_DIR:-}" ]; then
-        local node_id
-        node_id="$(_ft_short_id "$node_key")"
-        local pid_file
-        for pid_file in "$FT_SCENARIO_DIR/responders/r-${node_id}".*.pid "$FT_SCENARIO_DIR/responders/r-${node_id}.pid"; do
-            [ -f "$pid_file" ] || continue
-            local pid
-            pid="$(cat "$pid_file")"
-            case "$pid" in
-                ''|*[!0-9]*) continue ;;
-                *) kill "$pid" >/dev/null 2>&1 || true ;;
-            esac
+    # Callers capture the endpoint in a subshell, so an in-memory PID list
+    # cannot track these children. Never signal PIDs from retained fixtures.
+    [ -n "${FT_SCENARIO_DIR:-}" ] || return 0
+    local prefix="$FT_SCENARIO_DIR/responders/r-" pid_file stem attempt
+    if [ -n "${1:-}" ]; then
+        prefix="$prefix$(_ft_short_id "$1")."
+    fi
+    for pid_file in "$prefix"*."$$".pid; do
+        [ -f "$pid_file" ] || continue
+        stem="${pid_file%.pid}"
+        [ ! -f "$stem.stopped" ] || continue
+        [ -f "$stem.stop" ] || (set -C; : > "$stem.stop") || return 1
+        for ((attempt = 0; attempt < 100; attempt++)); do
+            [ ! -f "$stem.stopped" ] || break
+            sleep 0.05
         done
-    fi
-    if [ -n "${FT_RESPONDER_PIDS:-}" ]; then
-        # shellcheck disable=SC2086
-        kill $FT_RESPONDER_PIDS >/dev/null 2>&1 || true
-        FT_RESPONDER_PIDS=""
-        FT_RESPONDER_SOCKETS=""
-        export FT_RESPONDER_PIDS
-        export FT_RESPONDER_SOCKETS
-    fi
+        if [ ! -f "$stem.stopped" ]; then
+            printf 'fake_tailscale: responder did not confirm shutdown: %s\n' "$pid_file" >&2
+            return 1
+        fi
+    done
 }
 
 ft_assert_no_invalid_events() {
@@ -546,9 +552,7 @@ PY
 }
 
 ft_teardown() {
-    if [ -n "${FT_RESPONDER_PIDS:-}" ]; then
-        ft_stop_responder || true
-    fi
+    ft_stop_responder "" || return 1
     PATH="$FT_OLD_PATH"
     export PATH
     if [ -n "${FT_SCENARIO_DIR:-}" ] && [ -d "$FT_SCENARIO_DIR" ]; then

@@ -137,6 +137,21 @@ print(json.dumps(response))
 PY
     [ "$(json_get "$hello_path" schema)" = "ee.mesh.hello.v1" ] || fail "hello response schema mismatch"
     [ "$(json_get "$hello_path" accepted)" = "True" ] || fail "hello responder did not accept configured peer"
+    ft_stop_responder "nodekey:peer0001"
+    trap - EXIT
+    python3 - "$socket_path" <<'PY'
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    sock.settimeout(2)
+    try:
+        sock.connect(sys.argv[1])
+    except (ConnectionRefusedError, FileNotFoundError):
+        pass
+    else:
+        raise SystemExit("responder still accepting connections after shutdown")
+PY
     ft_emit_event "hello" "true" "fake responder returned hello response" "$(_ft_hash "$(cat "$hello_path")")"
 )
 
