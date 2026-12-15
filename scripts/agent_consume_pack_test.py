@@ -3,18 +3,23 @@
 
 Exercises the `consume()` function against representative ee response
 shapes - both the post-A4 `pack.text` happy path and the items[]
-fallback - plus error envelopes. Pure Python 3.8+ stdlib (unittest);
-zero third-party deps so it runs on any CI worker without pip install.
+fallback - plus error envelopes. The live round trip uses EE_BINARY
+from verify.sh, or ee on PATH for a standalone run. Uses stdlib unittest.
 
 Run:
     python3 scripts/agent_consume_pack_test.py
 or via the standard unittest runner:
     python3 -m unittest scripts/agent_consume_pack_test.py
 """
+import hashlib
 import importlib.util
 import io
+import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +33,71 @@ assert _SPEC is not None and _SPEC.loader is not None
 agent_consume_pack = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(agent_consume_pack)
 consume = agent_consume_pack.consume
+
+
+class ConsumeInstalledPack(unittest.TestCase):
+    def selected_binary(self):
+        # verify.sh supplies the digest of the exact binary it admitted.
+        # Resolve once before changing directory or narrowing PATH.
+        binary = shutil.which(os.environ.get("EE_BINARY") or "ee")
+        self.assertIsNotNone(binary, "set EE_BINARY to the built CLI")
+        path = Path(binary).resolve(strict=True)
+        expected = os.environ.get("EE_BINARY_SHA256")
+        if expected:
+            digest = hashlib.sha256()
+            with path.open("rb") as source:
+                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            self.assertEqual(digest.hexdigest(), expected, "EE_BINARY changed after verification")
+        return str(path)
+
+    def test_literal_task_delivers_the_saved_release_instruction(self):
+        binary = self.selected_binary()
+        consumer = str(Path(__file__).resolve().with_name("agent_consume_pack.py"))
+        task = "--release"
+        instruction = "Verify the signed DSR release manifest before publishing the CLI archive."
+        with tempfile.TemporaryDirectory(prefix="ee-consumer-") as folder:
+            root = Path(folder)
+            workspace = root / "project"
+            workspace.mkdir()
+            env = {"PATH": os.defpath, "EE_EMBED_DOWNLOAD": "off", "NO_COLOR": "1"}
+            for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                        "XDG_STATE_HOME", "XDG_CACHE_HOME", "TMPDIR"):
+                (root / key).mkdir()
+                env[key] = str(root / key)
+            for key in ("SYSTEMROOT", "WINDIR"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+
+            def run(step, *argv):
+                result = subprocess.run(argv, cwd=workspace, env=env, text=True,
+                                        capture_output=True, timeout=60)
+                self.assertEqual(result.returncode, 0, f"{step}: {result.stderr or result.stdout}")
+                return result.stdout
+
+            def ee(step, *args):
+                output = run(step, binary, "--workspace", str(workspace), "--json", *args)
+                try:
+                    response = json.loads(output)
+                except json.JSONDecodeError as error:
+                    self.fail(f"{step} returned invalid JSON at offset {error.pos}")
+                self.assertIs(response["success"], True, step)
+                return response["data"]
+
+            ee("initialize", "init")
+            saved = ee("save release rule", "remember", instruction,
+                       "--level", "procedural", "--kind", "rule")
+            identity = saved["memory_id"]
+            self.assertTrue(identity)
+            receipt = ee("pack", "pack", "--max-tokens", "1000", "--", task)["pack"]
+            self.assertIn(identity, [item.get("memoryId") for item in receipt["items"]])
+            self.assertIn(instruction, receipt["text"])
+            delivered = run("consume live pack", sys.executable, "-B", consumer, "--ee", binary,
+                            "--workspace", str(workspace), f"--query={task}")
+            self.assertIn(task, delivered)
+            self.assertIn(identity, delivered)
+            self.assertIn(instruction, delivered)
+            self.assertNotIn(str(root), delivered)
 
 
 class ConsumeHappyPath(unittest.TestCase):

@@ -1,6 +1,6 @@
 //! EE-3ofv: Core memory workflow end-to-end integration test
 //!
-//! Validates the primary user flow: init → remember → search → context → why
+//! Validates the primary user flow: init → remember → search → pack → why
 //! using real FrankenSQLite database in a tempdir workspace.
 //!
 //! NO MOCKS. Real ee binary, real DB, real search indexes.
@@ -868,7 +868,10 @@ fn remember_three_memories_keeps_search_index_fresh_without_manual_rebuild() -> 
 #[test]
 fn core_workflow_init_remember_search_context_why() -> TestResult {
     let tempdir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let workspace = tempdir.path().to_string_lossy().to_string();
+    // Keep the sibling HOME/XDG directories created by run_ee inside the fixture.
+    let project = tempdir.path().join("workspace");
+    fs::create_dir(&project).map_err(|error| error.to_string())?;
+    let workspace = project.to_string_lossy().to_string();
     let trace = test_tracing::init_test_tracing(
         "bd-3usjw.55",
         "core_workflow_init_remember_search_context_why",
@@ -886,16 +889,28 @@ fn core_workflow_init_remember_search_context_why() -> TestResult {
     let init_json = stdout_json(&init_output)?;
     assert_schema(&init_json, "ee.response.v2", "init")?;
 
-    // Step 2: ee remember (add 3 memories)
+    // Keep a second relevant fact so that returning any hit cannot pass.
     let memories = [
-        ("Run cargo fmt before release", "rule"),
-        ("Check all tests pass before merge", "rule"),
-        ("The release workflow uses GitHub Actions", "fact"),
+        (
+            "Run cargo fmt before cutting a release and launch the DSR verification suite.",
+            "rule",
+        ),
+        (
+            "Run the complete contract suite before merging dependency updates.",
+            "rule",
+        ),
+        (
+            "The DSR release pipeline signs the distribution manifest after verification.",
+            "fact",
+        ),
     ];
 
     let mut memory_ids = Vec::new();
 
-    for (content, kind) in &memories {
+    for (step, (content, kind)) in memories.iter().enumerate() {
+        let source = project.join(format!("release-step-{}.md", step + 1));
+        fs::write(&source, format!("{content}\n")).map_err(|error| error.to_string())?;
+        let source_uri = format!("file://{}", source.display());
         let remember_output = run_ee(&[
             "--workspace",
             &workspace,
@@ -905,6 +920,8 @@ fn core_workflow_init_remember_search_context_why() -> TestResult {
             "procedural",
             "--kind",
             kind,
+            "--source",
+            &source_uri,
             "--json",
         ])?;
         ensure_equal(
@@ -919,28 +936,22 @@ fn core_workflow_init_remember_search_context_why() -> TestResult {
             &format!("remember '{content}'"),
         )?;
 
-        // Extract memory_id from response
-        if let Some(id) = remember_json
-            .pointer("/data/memory_id")
-            .and_then(|v| v.as_str())
-        {
-            memory_ids.push(id.to_string());
-        }
+        let id = json_str(&remember_json, "/data/memory_id", "remember")?;
+        ensure(!id.is_empty(), format!("remember step {step}: empty ID"))?;
+        memory_ids.push(id.to_owned());
     }
 
-    ensure(
-        !memory_ids.is_empty(),
-        "at least one memory_id should be captured",
+    ensure_equal(
+        &memory_ids.iter().collect::<BTreeSet<_>>().len(),
+        &memories.len(),
+        "each distinct rule or fact needs a distinct ID",
     )?;
+    let rule_id = memory_ids[0].as_str();
+    let rule = memories[0].0;
+    let task = "cargo fmt release";
 
-    // Step 3: ee search
-    let search_output = run_ee(&[
-        "--workspace",
-        &workspace,
-        "search",
-        "cargo fmt release",
-        "--json",
-    ])?;
+    let search_args = ["--workspace", &workspace, "search", task, "--json"];
+    let search_output = run_ee(&search_args)?;
     ensure_equal(
         &search_output.status.code(),
         &Some(EXIT_SUCCESS),
@@ -955,67 +966,257 @@ fn core_workflow_init_remember_search_context_why() -> TestResult {
         "search schema matched",
     );
 
-    // Verify search returns results
-    let results = search_json
-        .pointer("/data/results")
-        .or_else(|| search_json.pointer("/data/hits"))
-        .and_then(|r| r.as_array());
+    let matches_rule =
+        |item: &serde_json::Value| item["memoryId"] == rule_id && item["content"] == rule;
     ensure(
-        results.map(|r| !r.is_empty()).unwrap_or(false),
-        "search should return at least one result",
+        json_array(&search_json, "/data/results", "search")?
+            .iter()
+            .any(matches_rule),
+        "search omitted the saved formatting rule or changed its content",
     )?;
 
-    // Step 4: ee context
-    let context_output = run_ee(&[
+    let pack_args = [
         "--workspace",
         &workspace,
         "pack",
-        "release preparation",
+        task,
         "--max-tokens",
         "2000",
         "--json",
-    ])?;
-    ensure_equal(
-        &context_output.status.code(),
-        &Some(EXIT_SUCCESS),
-        "context exit code",
-    )?;
-    let context_json = stdout_json(&context_output)?;
-    assert_schema(&context_json, "ee.response.v2", "context")?;
-
-    // Verify context pack has items
-    let pack_items = context_json
-        .pointer("/data/pack/items")
-        .or_else(|| context_json.pointer("/data/items"))
-        .and_then(|p| p.as_array());
+    ];
+    let pack_output = run_ee(&pack_args)?;
+    ensure_success(&pack_output, "pack")?;
+    let packed = stdout_json(&pack_output)?;
+    assert_schema(&packed, "ee.response.v2", "pack")?;
+    let items = json_array(&packed, "/data/pack/items", "pack")?;
+    let selected = items
+        .iter()
+        .find(|item| matches_rule(item))
+        .ok_or("pack omitted the saved formatting rule")?;
+    let prompt = json_str(&packed, "/data/pack/text", "pack")?;
     ensure(
-        pack_items.map(|p| !p.is_empty()).unwrap_or(false),
-        "context pack should include at least one item",
+        prompt.contains(rule_id) && prompt.contains(rule),
+        "pack omitted the rule ID or instruction from prompt text",
+    )?;
+    ensure(
+        json_array(selected, "/provenance", "packed rule")?
+            .iter()
+            .any(|source| source["uri"] == "file://[REDACTED_PATH]")
+            && prompt.contains("file://[REDACTED_PATH]")
+            && !prompt.contains(&workspace),
+        "pack must cite the source without exposing its local path",
+    )?;
+    let budget = &packed["data"]["pack"]["budget"];
+    let charged = items
+        .iter()
+        .try_fold(0_u64, |sum, item| {
+            sum.checked_add(item["tokenCost"].as_u64()?)
+        })
+        .ok_or("pack item token cost missing or too large")?;
+    ensure(
+        budget["maxTokens"] == 2000
+            && (1..=2000).contains(&charged)
+            && budget["usedTokens"] == charged,
+        format!("pack reported an invalid budget: {budget}"),
     )?;
 
-    // Step 5: ee why (if we have a memory_id)
-    if let Some(memory_id) = memory_ids.first() {
-        let why_output = run_ee(&["--workspace", &workspace, "why", memory_id, "--json"])?;
-        ensure_equal(
-            &why_output.status.code(),
-            &Some(EXIT_SUCCESS),
-            "why exit code",
-        )?;
-        let why_json = stdout_json(&why_output)?;
-        assert_schema(&why_json, "ee.response.v2", "why")?;
+    let why_output = run_ee(&["--workspace", &workspace, "why", rule_id, "--json"])?;
+    ensure_success(&why_output, "why")?;
+    let why = stdout_json(&why_output)?;
+    assert_schema(&why, "ee.response.v2", "why")?;
+    ensure(
+        why["data"]["found"] == true && matches_rule(&why["data"]),
+        "why did not resolve the same rule",
+    )?;
+    let selection = &why["data"]["selection"]["latestPackSelection"];
+    let hash = json_str(&packed, "/data/pack/hash", "pack")?;
+    ensure(
+        !hash.is_empty() && selection["packHash"] == hash,
+        "why returned a different pack selection",
+    )?;
+    ensure(
+        selection["query"] == task
+            && selected["rank"].as_u64().is_some_and(|rank| rank > 0)
+            && selection["rank"] == selected["rank"]
+            && !json_str(selected, "/why", "packed rule")?.trim().is_empty()
+            && selection["why"] == selected["why"],
+        "why must explain the same query, rank and rationale as the selected rule",
+    )?;
 
-        // Verify why has explanation data
-        let has_storage = why_json.pointer("/data/storage").is_some();
-        let has_report = why_json.pointer("/data/report").is_some();
-        let has_data = why_json.get("data").is_some();
+    // Reusing the previous pack for a much smaller budget would leak the full
+    // instruction even if the counters were changed to match the new limit.
+    let tight = run_ee(&[
+        "--workspace",
+        &workspace,
+        "pack",
+        task,
+        "--max-tokens",
+        "1",
+        "--json",
+    ])?;
+    ensure_success(&tight, "one-token pack")?;
+    let tight = stdout_json(&tight)?;
+    ensure(
+        tight["data"]["pack"]["budget"]["maxTokens"] == 1
+            && tight["data"]["pack"]["budget"]["usedTokens"] == 0
+            && json_array(&tight, "/data/pack/items", "one-token pack")?.is_empty()
+            && !json_str(&tight, "/data/pack/text", "one-token pack")?.contains(rule)
+            && degraded_codes(&tight).contains(&"pack_budget_too_small"),
+        "a one-token budget must withhold the prior selection and explain why",
+    )?;
+
+    // A malformed source must be refused without changing existing memories.
+    let invalid = run_ee(&[
+        "--workspace",
+        &workspace,
+        "remember",
+        "Keep a signed copy of the staging manifest before promotion.",
+        "--source",
+        "docs/unsigned.md",
+        "--json",
+    ])?;
+    ensure_equal(&invalid.status.code(), &Some(1), "invalid source exit")?;
+    let error = stdout_json(&invalid)?;
+    ensure_equal(
+        &json_str(&error, "/error/code", "remember")?,
+        &"usage",
+        "invalid source",
+    )?;
+    let listed = run_ee(&["--workspace", &workspace, "memory", "list", "--json"])?;
+    ensure_success(&listed, "list after rejected remember")?;
+    let listing = stdout_json(&listed)?;
+    let saved = json_array(&listing, "/data/memories", "memory list")?
+        .iter()
+        .map(|row| json_str(row, "/id", "memory list"))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    ensure_equal(
+        &saved,
+        &memory_ids.iter().map(String::as_str).collect(),
+        "a rejected remember must preserve the exact set of IDs",
+    )?;
+
+    let expired = run_ee(&[
+        "--workspace",
+        &workspace,
+        "memory",
+        "expire",
+        rule_id,
+        "--reason",
+        "Superseded by the reviewed release procedure",
+        "--json",
+    ])?;
+    ensure_success(&expired, "expire")?;
+    ensure(
+        stdout_json(&expired)?["data"]["status"] == "expired",
+        "missing expiry receipt",
+    )?;
+    for (label, args, path) in [
+        ("search", search_args.as_slice(), "/data/results"),
+        ("pack", pack_args.as_slice(), "/data/pack/items"),
+    ] {
+        let output = run_ee(args)?;
+        ensure_success(&output, label)?;
+        let response = stdout_json(&output)?;
+        let remaining = json_array(&response, path, label)?;
         ensure(
-            has_storage || has_report || has_data,
-            "why should return explanation data",
+            remaining
+                .iter()
+                .any(|row| row["memoryId"] == memory_ids[2] && row["content"] == memories[2].0)
+                && remaining
+                    .iter()
+                    .all(|row| row["memoryId"] != rule_id && row["content"] != rule),
+            format!("{label} must retain the signing fact and omit the expired formatting rule"),
         )?;
+        if label == "pack" {
+            ensure(
+                !json_str(&response, "/data/pack/text", label)?.contains(rule),
+                "expired rule survived in prompt text",
+            )?;
+        }
     }
-    trace.teardown("core_workflow", "temporary workspace dropped");
+    trace.teardown("core_workflow", "verified expiry and retained signing fact");
 
     Ok(())
+}
+
+#[test]
+fn feedback_trace_recovers_the_saved_update_only_for_the_chosen_rule() -> TestResult {
+    let fixture = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let project = fixture.path().join("workspace");
+    fs::create_dir(&project).map_err(|error| error.to_string())?;
+    let workspace = project.to_string_lossy();
+    let invoke = |label: &str, args: &[&str]| -> Result<serde_json::Value, String> {
+        let mut command = vec!["--workspace", workspace.as_ref(), "--json"];
+        command.extend_from_slice(args);
+        let output = run_ee(&command)?;
+        ensure_success(&output, label)?;
+        stdout_json(&output)
+    };
+    invoke("initialize feedback store", &["init"])?;
+    let remember = |content: &str| -> Result<String, String> {
+        let result = invoke(
+            "save rule",
+            &[
+                "remember",
+                content,
+                "--level",
+                "procedural",
+                "--kind",
+                "rule",
+            ],
+        )?;
+        Ok(json_str(&result, "/data/memory_id", "remember")?.to_owned())
+    };
+    let chosen = remember("Run the formatter before publishing the release archive.")?;
+    let other = remember("Verify the release archive signature before publishing.")?;
+    ensure(chosen != other, "two release rules resolved to one ID")?;
+    let trace = |id: &str| invoke("read feedback", &["outcome", "trace", id]);
+    let check_empty = |id: &str| -> TestResult {
+        let result = trace(id)?;
+        ensure(
+            result["data"]["memoryId"] == id
+                && result["data"]["bayesUpdatesApplied"] == 0
+                && json_array(&result, "/data/events", "outcome trace")?.is_empty(),
+            format!("unexpected feedback for {id}"),
+        )
+    };
+    check_empty(&chosen)?;
+    let receipt = invoke(
+        "record outcome",
+        &[
+            "outcome",
+            &chosen,
+            "--signal",
+            "helpful",
+            "--reason",
+            "The formatting check caught a generated file before the release.",
+        ],
+    )?;
+    let event_id = json_str(&receipt, "/data/event/id", "outcome")?;
+    ensure(
+        receipt["data"]["status"] == "recorded" && !event_id.is_empty(),
+        "helpful outcome did not produce a recorded event",
+    )?;
+    let saved = trace(&chosen)?;
+    let [event] = json_array(&saved, "/data/events", "outcome trace")? else {
+        return Err("expected exactly one persisted feedback event".into());
+    };
+    ensure(
+        saved["data"]["memoryId"] == chosen
+            && saved["data"]["bayesUpdatesApplied"] == 1
+            && event["eventId"] == event_id
+            && event["signal"] == "helpful"
+            && event["quarantined"] == false,
+        "the stored event did not match the accepted outcome",
+    )?;
+    ensure(
+        matches!(
+            (event["priorMean"].as_f64(), event["posteriorMean"].as_f64()),
+            (Some(before), Some(after)) if after > before
+        ),
+        "helpful feedback did not raise the persisted confidence",
+    )?;
+    check_empty(&other)
 }
 
 #[test]
