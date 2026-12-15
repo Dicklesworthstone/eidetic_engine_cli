@@ -367,6 +367,9 @@ fn question_only_evidence_abstains_even_with_a_zero_confidence_floor() {
             candidate("question-a", "Which backend?"),
             candidate("question-b", "**Which backend?**"),
             candidate("question-c", "Which backend？"),
+            candidate("question-d", "“Which backend?”."),
+            candidate("question-e", "Which backend?…"),
+            candidate("question-f", "**Which backend?**."),
         ];
         let report = evaluate_ask(&request, &rows);
         assert!(report.abstained && !report.extractiveness_violated);
@@ -401,6 +404,10 @@ fn mixed_question_and_answer_cites_only_the_original_answer_bytes() {
         (
             "  Quel serveur mysql？\r\nCafé deployments use mysql.  ",
             "Café deployments use mysql.",
+        ),
+        (
+            "«Which backend?»... mysql is the backend.",
+            "mysql is the backend.",
         ),
     ] {
         let rows = [candidate("answer", body)];

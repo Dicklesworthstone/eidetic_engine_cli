@@ -298,19 +298,20 @@ fn preserve_inferred_opposition<'a>(
     }
     // Match all_spans' raw-score anchor, including its earliest-byte tie
     // break. The candidate's first sentence need not be its best answer.
-    let Some((start, end)) = answer_spans(&anchor.candidate.content)
-        .into_iter()
-        .find(|&(start, end)| {
-            score_candidate_span(
-                request,
-                anchor.candidate,
-                question_terms,
-                &anchor.candidate.content[start..end],
-                scorer,
-            )
-            .total_cmp(&anchor.score)
-                == Ordering::Equal
-        })
+    let Some((start, end)) =
+        answer_spans(&anchor.candidate.content)
+            .into_iter()
+            .find(|&(start, end)| {
+                score_candidate_span(
+                    request,
+                    anchor.candidate,
+                    question_terms,
+                    &anchor.candidate.content[start..end],
+                    scorer,
+                )
+                .total_cmp(&anchor.score)
+                    == Ordering::Equal
+            })
     else {
         return;
     };

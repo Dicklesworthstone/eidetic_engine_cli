@@ -645,8 +645,16 @@ mod runtime_tests {
         let empty_model = RuntimeProbe::new(false);
         let empty = evaluate_with_prepared_model(&request, &rows, &empty_model, None).unwrap();
         assert!(empty.abstained && !empty.extractiveness_violated);
-        assert!(!empty.semantic_degraded, "no evidence is not a model failure");
+        assert!(
+            !empty.semantic_degraded,
+            "no evidence is not a model failure"
+        );
         assert_eq!(empty.confidence, 0.0);
+        assert_eq!(empty_model.calls.load(Ordering::SeqCst), 0);
+
+        rows[0].content = format!("“{question}”.");
+        let quoted = evaluate_with_prepared_model(&request, &rows, &empty_model, None).unwrap();
+        assert!(quoted.abstained && quoted.citations.is_empty());
         assert_eq!(empty_model.calls.load(Ordering::SeqCst), 0);
 
         rows[0].content = format!("{question} {answer}");

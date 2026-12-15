@@ -486,13 +486,8 @@ fn unanswered_questions_do_not_consume_the_bounded_answer_slots() {
         .collect();
     rows.push(candidate("answer", "Run cargo fmt before release."));
     for _ in 0..2 {
-        let selected = select_candidates(
-            &request,
-            &tokenize_for_ask(&request.question),
-            &rows,
-            2,
-        )
-        .unwrap();
+        let selected =
+            select_candidates(&request, &tokenize_for_ask(&request.question), &rows, 2).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].memory_id, "answer");
         let report = evaluate_ask(&request, &rows);

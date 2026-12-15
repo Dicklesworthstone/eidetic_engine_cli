@@ -371,7 +371,13 @@ fn segment_spans_inner(content: &str, omit_questions: bool) -> Vec<(usize, usize
         // sentence or the first accidental triple-backtick inside its body.
         push_span(&mut spans, content, block_start, bytes.len());
     } else {
-        segment_ask_prose(&mut spans, content, prose_start, bytes.len(), omit_questions);
+        segment_ask_prose(
+            &mut spans,
+            content,
+            prose_start,
+            bytes.len(),
+            omit_questions,
+        );
     }
     spans
 }
@@ -516,14 +522,19 @@ fn segment_ask_sentences(
             continue;
         }
         if omit_questions
-            && let Some(question_end) = ask_question_end(content, i, end)
+            && let Some(tail) = content[i..end].strip_prefix(['?', '？', '؟'])
             && !ask_byte_is_escaped(bytes, start, i)
         {
-            // The following answer may start lowercase. Preserve its original
-            // byte range while omitting the question and its closing delimiters.
-            let following = content[question_end..end].trim_start();
-            i = end - following.len();
-            span_start = i;
+            // A closing quote, ellipsis or outer sentence period does not
+            // turn a question into an assertion. Skip the run once even for
+            // an embedded operator or URL, where the span stays intact.
+            let rest = tail.trim_start_matches(ask_question_punctuation);
+            i = end - rest.len();
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                // Keep the original byte offsets of a following answer.
+                i = end - rest.trim_start().len();
+                span_start = i;
+            }
             continue;
         }
         if matches!(bytes[i], b'.' | b'!' | b'?')
@@ -546,27 +557,10 @@ fn segment_ask_sentences(
     push_span(spans, content, span_start, end);
 }
 
-fn ask_question_end(content: &str, position: usize, end: usize) -> Option<usize> {
-    let mut chars = content[position..end].char_indices();
-    let (_, first) = chars.next()?;
-    if !matches!(first, '?' | '？' | '؟') {
-        return None;
-    }
-    // Code has already been protected by the segmenter. Closing quotation or
-    // Markdown punctuation does not make a prose question an assertion.
-    // An embedded question mark in a URL or operator is not a boundary.
-    for (offset, ch) in chars {
-        if ch.is_whitespace() {
-            return Some(position + offset);
-        }
-        if !matches!(
-            ch,
-            '?' | '？' | '؟' | '!' | '！' | '"' | '\'' | '”' | '’' | ')' | ']' | '}' | '*' | '_'
-        ) {
-            return None;
-        }
-    }
-    Some(end)
+fn ask_question_punctuation(ch: char) -> bool {
+    matches!(ch, '?' | '？' | '؟' | '!' | '！' | '.' | '…' | '。')
+        || matches!(ch, '"' | '\'' | '”' | '’' | '»' | '」' | '』')
+        || matches!(ch, ')' | ']' | '}' | '*' | '_')
 }
 
 fn push_span(spans: &mut Vec<(usize, usize)>, content: &str, start: usize, end: usize) {
@@ -786,9 +780,21 @@ mod code_evidence_segmentation_tests {
         assert_eq!(slices(text), ["Which backend?", "The backend is mysql."]);
         for (text, answer) in [
             (text, "The backend is mysql."),
-            ("Which backend? mysql is the backend.", "mysql is the backend."),
-            ("The backend is mysql. which backend?", "The backend is mysql."),
-            ("The backend is mysql. \"Which backend?\"", "The backend is mysql."),
+            (
+                "Which backend? mysql is the backend.",
+                "mysql is the backend.",
+            ),
+            (
+                "The backend is mysql. which backend?",
+                "The backend is mysql.",
+            ),
+            (
+                "The backend is mysql. \"Which backend?\"",
+                "The backend is mysql.",
+            ),
+            ("“Which backend?”. mysql.", "mysql."),
+            ("Which backend?... mysql.", "mysql."),
+            ("「どれ？」。 mysql.", "mysql."),
             ("**Which backend?**\u{2003}Use mysql.", "Use mysql."),
             ("“Which backend?” Use mysql.", "Use mysql."),
             ("Quel serveur？\r\nUtiliser mysql.", "Utiliser mysql."),
@@ -798,7 +804,10 @@ mod code_evidence_segmentation_tests {
             assert_eq!(ranges.len(), 1, "{text:?}");
             let (start, end) = ranges[0];
             assert_eq!(text.get(start..end), Some(answer));
-            assert_eq!(start, text.find(answer).expect("answer remains in the source"));
+            assert_eq!(
+                start,
+                text.find(answer).expect("answer remains in the source")
+            );
         }
     }
 
@@ -808,6 +817,8 @@ mod code_evidence_segmentation_tests {
             "Use `read()?` before parsing.",
             "Use ``value ` key? next`` for the literal.",
             "Use https://example.test/search?q=mysql for lookup.",
+            "Use https://example.test/search?mode=sql&v=2 for lookup.",
+            "The query parameter is ?_debug=1.",
             "The literal suffix is \\?",
             "```rust\nlet value = read()?;\n```",
             "~~~text\nA literal question?\n~~~",
@@ -818,6 +829,8 @@ mod code_evidence_segmentation_tests {
         assert!(answer_spans("Should we use `read()?`?").is_empty());
         assert!(answer_spans("- Which backend?").is_empty());
         assert!(answer_spans("postgres? mysql?").is_empty());
+        let embedded = format!("Use {}value here.", "?".repeat(16_384));
+        assert_eq!(answer_spans(&embedded), [(0, embedded.len())]);
     }
 }
 
