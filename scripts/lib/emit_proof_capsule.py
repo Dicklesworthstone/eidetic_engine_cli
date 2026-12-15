@@ -1979,7 +1979,8 @@ def verify_hook_and_recovery(observations: dict[str, Any], imported: dict[str, A
     """Check the additional release observations independently of pass flags."""
     hooks = observations.get("real_corpus_hook_budget")
     if hooks is not None:
-        if not isinstance(hooks, dict) or not _is_strict_int(hooks.get("spans")) or hooks["spans"] < 5000:
+        if (not isinstance(hooks, dict) or not _is_strict_int(hooks.get("spans"))
+                or not 5000 <= hooks["spans"] < 5100 or hooks["spans"] != imported["spans"]):
             raise ValueError("hook timings require the 5k-span workload")
         for surface in ("session_start_orient", "pre_edit_recall"):
             for state, limit in (("cold_seconds", 1), ("warm_seconds", 0.3)):
@@ -2373,6 +2374,114 @@ def _verify_concept_floors(totals: dict, checks: list) -> None:
             raise ValueError(f"insufficient or inconsistent {stage} concept coverage")
 
 
+def verify_measurements(report: dict, observations: dict) -> None:
+    """Replay private CLI observations. The summary is a claim, never the input to scoring."""
+    from real_shape_corpus import probe
+
+    def same(actual, expected, name):
+        if _judgment_digest(actual) != _judgment_digest(expected):
+            raise ValueError(f"{name} differs from retained measurements")
+
+    try:
+        root = pathlib.Path(report["root"])
+        manifest, _ = probe.read_observations(root / "corpus" / "manifest.json")
+        judgments = probe.generate.build_judgments(manifest["labels"])
+        recorded, _ = probe.read_observations(root / "corpus" / "judgments.json")
+        same(recorded, judgments, "authored judgments")
+        queries = judgments["retrieval"]
+        rows = report["per_query"]
+        same([q["id"] for q in rows], [q["id"] for q in queries], "query order")
+        metrics = report["metrics"]
+        measure, remaining = probe.retained_measurements(report)
+        sources = report["grading"]["session_sources"]
+        counts = {row["path"]: row["message_count"] for row in manifest["sessions"]}
+        labels = probe.label_index(manifest["label_instances"])
+        maximum = report["grading"]["pack_tokens"]
+        if not _is_strict_int(maximum) or maximum <= 0:
+            raise ValueError("invalid pack budget")
+
+        def pack(name, query):
+            code, payload, seconds = measure(name, ["pack", query, "--max-tokens", str(maximum)])
+            items = probe.measured_rows("pack", code, payload, "")
+            data = payload["data"]
+            same(data["request"]["query"], query, "pack task")
+            same(data["request"]["maxTokens"], maximum, "requested token budget")
+            useful, used = probe.pack_token_counts(data, items, maximum)
+            return items, seconds, useful, used
+
+        scenarios = {row["path"]: row["scenario"] for row in manifest["sessions"]}
+        credited = packed = scenario_hits = 0
+        for row, query in zip(rows, queries, strict=True):
+            items, seconds, useful, used = pack("pack." + query["id"], query["query"])
+            same(row["pack_seconds"], seconds, "pack time")
+            same([item["estimatedTokens"] for item in items],
+                 [item["tokens"] for item in row["pack_items"]], "item token costs")
+            same([probe.locate(item, sources, counts) for item in items],
+                 [item["locator"] for item in row["pack_items"]], "item locations")
+            if "pack_evidence_ids" in row:
+                same([item.get("evidenceSpanId") for item in items], row["pack_evidence_ids"], "evidence")
+            relevant = {manifest["labels"][k]["slug"] for k in query["relevant"]}
+            scenario_hits += any(loc is not None and scenarios[loc[0]] in relevant
+                                 for loc in row["search_top_locators"])
+            credited += useful
+            packed += used
+        same(metrics["scenario_hit_at_5"]["value"], round(scenario_hits / len(queries), 4), "scenario hits")
+        if not packed or 20 * credited < 19 * packed:
+            raise ValueError("insufficient useful pack tokens")
+        same(metrics["UTR"], probe.token_ratio(credited, packed), "useful-token ratio")
+        learning = probe.learn_metrics(measure, manifest, sources, judgments)
+        if not learning["PAP"].get("proposals") or any("status" in row for row in learning["detail"]):
+            raise ValueError("incomplete judged proposal population")
+        same(report["learn"], learning, "judged arcs")
+        same(metrics["PAP"], learning["PAP"], "proposal quality")
+        probe.verified_write_point(report, measure)
+
+        if "real_corpus_latency" in observations:
+            first = queries[0]
+            latency = metrics["TTFUC"]
+            for state in ("cold_seconds", "warm_seconds"):
+                items, seconds, _, _ = pack("first_pack." + state, first["query"])
+                same(latency[state], seconds, "first-use wall time")
+                if not any(probe.labels_hit(probe.locate(item, sources, counts), labels)
+                           & set(first["relevant"]) for item in items):
+                    raise ValueError("first-use pack lacks relevant evidence")
+            if latency.get("useful") is not True:
+                raise ValueError("missing first-use evidence")
+        if "real_corpus_hook_budget" in observations:
+            task = queries[0]["query"]
+            hooks = metrics["hooks"]
+            same(hooks, observations["real_corpus_hook_budget"], "hook observation")
+            for surface, command in probe.timing_commands(task).items():
+                for state in ("cold_seconds", "warm_seconds"):
+                    _, payload, seconds = measure(surface + "." + state, command)
+                    probe.check_hook_result(payload["data"], surface, report["workspace"], task)
+                    same(hooks[surface][state], seconds, "hook wall time")
+        if remaining:
+            raise ValueError("unexpected retained measurement")
+    except (probe.Harness, OSError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        raise ValueError("missing or inconsistent corpus measurement") from exc
+
+
+def verify_write_cost(report: dict, policy: dict, repo_root: pathlib.Path) -> None:
+    from real_shape_corpus import probe
+
+    wcs = report["metrics"]["WCS"]
+    try:
+        paths = [ref["path"] for ref in wcs["runs"]]
+        verified = probe.cross_scale_cost(report, paths)
+        if (_judgment_digest(verified) != _judgment_digest(dict(slope=wcs["slope"], runs=wcs["runs"]))
+                or verified["slope"] > 0.15):
+            raise ValueError("write-cost slope or run bindings differ from retained measurements")
+        for ref in verified["runs"]:
+            other, digest = probe.read_observations(pathlib.Path(ref["path"]))
+            if digest != ref["sha256"]:
+                raise ValueError("write-cost report changed during verification")
+            verify_real_cass_import(other, policy, repo_root)
+            verify_concept_coverage(other)
+    except (probe.Harness, OSError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("missing or inconsistent write-cost measurements") from exc
+
+
 def verify_corpus_receipt(
     report: dict[str, Any], capsule: dict[str, Any], policy: dict[str, Any], repo_root: pathlib.Path,
 ) -> None:
@@ -2427,6 +2536,17 @@ def verify_corpus_receipt(
         raise ValueError("corpus receipt did not pass every required enforce check")
     observations = {row["check"]: row["observed"] for row in checks}
     verify_hook_and_recovery(observations, import_summary)
+    if ({"real_corpus_pack_usefulness_utr", "real_corpus_hook_budget", "real_corpus_wcs_slope"} & ids
+            or {"real_corpus_learn_quality", "real_corpus_latency"} & set(required)):
+        verify_measurements(report, observations)
+        if "real_corpus_latency" in observations:
+            from real_shape_corpus.probe import timing_pair_ok
+
+            if (not 5000 <= spans < 5100
+                    or not timing_pair_ok(report["metrics"]["TTFUC"], 2, 0.4)):
+                raise ValueError("missing or over-budget first or repeated context")
+    if "real_corpus_wcs_slope" in observations:
+        verify_write_cost(report, policy, repo_root)
     if "recovery" in report:
         verify_recovery_comparisons(report["recovery"], query_ids, spans)
         requirements = {row["id"]: row["relevant_label_count"] for row in report["per_query"]}
@@ -2465,7 +2585,7 @@ def verify_corpus_receipt(
         times.sort()
         median = times[len(times) // 2]
         latency = metrics["TTFUC"]
-        if (median > 2 or latency["pack_p50_seconds"] not in (median, round(median, 3))
+        if (median > 2 or latency["pack_p50_seconds"] != median
                 or type(latency.get("pack_max_seconds")) not in (int, float)
                 or latency["pack_max_seconds"] != round(times[-1], 3)):
             raise ValueError("pack latency differs from query timings or exceeds the median budget")
@@ -3077,6 +3197,20 @@ def self_test() -> int:
             else:
                 check(name, False)
 
+        unsupported_quality = copy.deepcopy(corpus)
+        unsupported_quality["metrics"]["UTR"] = {"value": 1.0, "packed_chars": 5000}
+        unsupported_quality["enforced_checks"]["checks"].append(
+            dict(check="real_corpus_pack_usefulness_utr", state="enforce", passed=True, observed=1.0))
+        unsupported_quality["enforced_checks"]["enforced_count"] += 1
+        corpus_refused("a perfect character ratio is insufficient without retained pack observations",
+                       unsupported_quality)
+        unsupported_slope = copy.deepcopy(corpus)
+        unsupported_slope["metrics"]["WCS"] = {"slope": 0.0}
+        unsupported_slope["enforced_checks"]["checks"].append(
+            dict(check="real_corpus_wcs_slope", state="enforce", passed=True, observed=0.0))
+        unsupported_slope["enforced_checks"]["enforced_count"] += 1
+        corpus_refused("a supplied zero slope cannot replace three measured scales", unsupported_slope)
+
         corpus_refused("corpus qualification rejects original-only v1 receipts",
                        dict(corpus, schema="ee.real_corpus_probe.v1"))
         corpus_refused("corpus qualification rejects missing grading identity",
@@ -3302,8 +3436,15 @@ def self_test() -> int:
         state.update(corpus["import"]["admission"])
         extra = {"real_corpus_hook_budget": hooks,
                  "real_corpus_recovered_state": {"authenticated": True, "before": state, "restored": dict(state)}}
-        verify_hook_and_recovery(extra, corpus["import"])
+        hook_import = dict(corpus["import"], spans=5000)
+        verify_hook_and_recovery(extra, hook_import)
         check("both hook budgets and all five restored job digests agree", True)
+        try:
+            verify_hook_and_recovery(extra, corpus["import"])
+        except ValueError:
+            check("hook population matches the measured store", True)
+        else:
+            check("hook population matches the measured store", False)
         for label, path, value in (
             ("slow cold orient", ("real_corpus_hook_budget", "session_start_orient", "cold_seconds"), 1.01),
             ("slow warm recall", ("real_corpus_hook_budget", "pre_edit_recall", "warm_seconds"), 0.31),
@@ -3313,7 +3454,7 @@ def self_test() -> int:
             altered = copy.deepcopy(extra)
             altered[path[0]][path[1]][path[2]] = value
             try:
-                verify_hook_and_recovery(altered, corpus["import"])
+                verify_hook_and_recovery(altered, hook_import)
             except ValueError:
                 check(f"release refuses {label}", True)
             else:

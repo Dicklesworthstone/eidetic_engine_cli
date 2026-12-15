@@ -13,8 +13,11 @@ malformed JSON).
 
 Add --qualify-retention to measure 200 publications after the retrieval and
 learning checks. A single run records three raw write timings at one scale.
-Release qualification additionally needs the cross-scale slope, hook timings
-and recovered-state comparison. Those outcomes cannot be inferred here.
+For write-cost scaling, retain real CASS runs with --keep --target-records
+1000 and 50000. Supply both summary.json paths to --wcs-runs on the matching
+5000 run. Use --enforce-latency for the first and repeated pack, orient and
+recall calls. Cold means first invocation on this imported store, with no
+attempt to evict the operating system's filesystem cache.
 
 For model comparisons, use --queries evaluation --expect-fast-model-id ID.
 The index must identify that local neural model before and after the queries.
@@ -65,6 +68,7 @@ import importlib
 import json
 import math
 import os
+import pathlib
 import random
 import re
 import shutil
@@ -824,6 +828,204 @@ def scaffold_ratio(text):
     return min(1.0, scaffold / len(text))
 
 
+def pack_token_counts(data, items, maximum):
+    """Conservative useful-token bound using the actual pack budget currency.
+
+    A mixed item gets no credit. A character fraction cannot tell us which
+    tokens contain scaffolding, and the CLI does not expose token offsets.
+    """
+    pack = data["pack"]
+    budget = pack.get("budget") or {}
+    costs = [item.get("estimatedTokens") for item in items]
+    used = budget.get("usedTokens")
+    if (any(type(cost) is not int or cost <= 0 for cost in costs)
+            or type(used) is not int or not 0 <= used <= maximum or sum(costs) != used
+            or type(budget.get("maxTokens")) is not int or budget["maxTokens"] != maximum
+            or type(pack["selectionAudit"].get("budgetUsed")) is not int
+            or pack["selectionAudit"]["budgetUsed"] != used):
+        raise Harness("pack item token costs disagree with the observed budget")
+    useful = sum(cost for item, cost in zip(items, costs, strict=True) if not scaffold_ratio(item["content"]))
+    return useful, used
+
+
+def token_ratio(useful, total):
+    return {"value": useful / total if total else None, "useful_tokens": useful,
+            "packed_tokens": total, "encoding": "tiktoken_cl100k_base_or_char4_v1",
+            "credit": "scaffold_free_items_lower_bound", "target": ">= 0.95"}
+
+
+def proposal_texts(data, sid):
+    rows = data.get("candidates")
+    if (data.get("sessionId") != sid or data.get("proposeMode") is not True
+            or not isinstance(rows, list) or type(data.get("candidateCount")) is not int
+            or len(rows) != data["candidateCount"]):
+        raise Harness("incomplete review session candidate inventory")
+    seen, texts = set(), []
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("candidateId"), str)
+                or not row["candidateId"].strip() or row["candidateId"] in seen
+                or not isinstance(row.get("proposedContent"), str) or not row["proposedContent"].strip()):
+            raise Harness("duplicate or malformed review proposal")
+        seen.add(row["candidateId"])
+        texts.append(row["proposedContent"])
+    return texts
+
+
+def write_cost_slope(points):
+    """Least-squares slope of log median write latency on log actual records."""
+    if len(points) != 3:
+        raise Harness("write cost requires three scales")
+    xs, ys = [], []
+    for target, (size, seconds) in zip((1000, 5000, 50000), points, strict=True):
+        if (type(size) is not int or not target <= size < target + 100
+                or not isinstance(seconds, list) or len(seconds) != 3
+                or any(type(t) not in (int, float) or not 0 < t < math.inf for t in seconds)):
+            raise Harness("invalid write-cost scale or timing sample")
+        xs.append(math.log(size))
+        ys.append(math.log(sorted(seconds)[1]))
+    x_mean, y_mean = sum(xs) / 3, sum(ys) / 3
+    return (sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, ys, strict=True))
+            / sum((x - x_mean) ** 2 for x in xs))
+
+
+def write_workload(index):
+    return f"Probe write-cost sample {index}: rotate the staging bucket credentials monthly."
+
+
+def checked_write(data, index):
+    if (data.get("persisted") is not True or data.get("dry_run") is not False
+            or data.get("content") != write_workload(index)
+            or not isinstance(data.get("memoryId"), str) or not data["memoryId"].strip()):
+        raise Harness("write-cost observation did not persist the requested memory")
+    return data["memoryId"]
+
+
+def timing_commands(task):
+    return {"session_start_orient": ["orient", task, "--fast"],
+            "pre_edit_recall": ["recall", "--path", "src/lib.rs", "--budget-tokens", "400"]}
+
+
+def timing_pair_ok(pair, cold, warm):
+    return isinstance(pair, dict) and all(
+        type(pair.get(key)) in (int, float) and 0 < pair[key] <= limit
+        for key, limit in (("cold_seconds", cold), ("warm_seconds", warm)))
+
+
+def check_hook_result(data, surface, workspace, task):
+    if surface == "session_start_orient":
+        if (data.get("schema") != "ee.orient.v1" or data.get("mode") != "fast"
+                or data.get("task") != task or data.get("workspace") != workspace
+                or data.get("sideEffectFree") is not True):
+            raise Harness("unexpected orient observation")
+    else:
+        recall = data.get("recall") or {}
+        query = recall.get("query") or {}
+        if (recall.get("schema") != "ee.recall.v1" or query.get("paths") != ["src/lib.rs"]
+                or query.get("budgetTokens") != 400 or not isinstance(recall.get("items"), list)):
+            raise Harness("unexpected recall observation")
+
+
+def read_observations(path):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise Harness("duplicate observation field")
+        return obj
+
+    assert_no_symlink_component(path, "measurement")
+    if not path.is_file():
+        raise Harness("missing measurement")
+    try:
+        raw = path.read_bytes()
+        value = json.loads(raw, object_pairs_hook=unique)
+        json.dumps(value, allow_nan=False)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Harness("unreadable or invalid measurement JSON") from exc
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def retained_measurements(report):
+    root = pathlib.Path(report["root"])
+    samples, digest = read_observations(root / "measurements.json")
+    if (not root.is_absolute() or str(root / "ws") != report["workspace"]
+            or not isinstance(samples, dict) or report["grading"]["measurement_sha256"] != digest):
+        raise Harness("changed measurement file or workspace")
+
+    def measure(name, command):
+        sample = samples.pop(name)
+        seconds = sample["seconds"]
+        if (sample["argv"] != [*command, "--workspace", report["workspace"], "--json"]
+                or type(sample["exit"]) is not int or sample["exit"] != 0
+                or type(seconds) not in (int, float) or not 0 < seconds < math.inf):
+            raise Harness("invalid command or wall time in retained observation")
+        measured_data(command[0], sample["exit"], sample["payload"], "")
+        return sample["exit"], sample["payload"], seconds
+
+    return measure, samples
+
+
+def verified_write_point(report, measure):
+    seconds, ids = [], set()
+    for index in range(3):
+        _, payload, elapsed = measure(f"remember.{index}", ["remember", write_workload(index)])
+        ids.add(checked_write(payload["data"], index))
+        seconds.append(elapsed)
+    metrics = report["metrics"]["WCS"]
+    records = report["corpus"]["total_records"]
+    if (len(ids) != 3 or type(records) is not int or report["import"]["spans"] != records
+            or type(metrics["corpus_records"]) is not int or metrics["corpus_records"] != records
+            or not hmac.compare_digest(recovery_digest(metrics["remember_seconds"]), recovery_digest(seconds))
+            or not hmac.compare_digest(recovery_digest(metrics["remember_p50_seconds"]),
+                                       recovery_digest(sorted(seconds)[1]))):
+        raise Harness("write cost differs from retained writes")
+    return records, seconds
+
+
+def cross_scale_cost(report, paths):
+    """Bind the two other scales to the same measured candidate and workload."""
+    try:
+        if (len(paths) != 2
+                or not re.fullmatch("[0-9a-f]{40}", report["candidate_identity"]["source"]["gitCommit"] or "")
+                or not re.fullmatch("[0-9a-f]{64}", report["candidate_identity"]["binary_sha256"])
+                or not re.fullmatch("[0-9a-f]{64}", report["real_index"]["binary_sha256"])):
+            raise Harness("write cost requires three source-bound runs")
+        refs, points, roots = [], {}, set()
+        for target, path in ((1000, paths[0]), (5000, None), (50000, paths[1])):
+            if target == 5000:
+                other = report
+            else:
+                path = pathlib.Path(path).absolute()
+                other, digest = read_observations(path)
+                refs.append(dict(path=str(path), sha256=digest))
+            root = pathlib.Path(other["root"]).resolve()
+            manifest, _ = read_observations(root / "corpus" / "manifest.json")
+            if (root in roots or other.get("harness_error") or other.get("harness_error_code")
+                    or other.get("plausible_irrelevant_control")
+                    or other["schema"] != report["schema"] or other["cass_mode"] != "real"
+                    or other["candidate_identity"]["source"]["gitDirty"] is not False
+                    or not hmac.compare_digest(recovery_digest(other["candidate_identity"]),
+                                               recovery_digest(report["candidate_identity"]))
+                    or other["real_index"]["version_drift"] is not False
+                    or other["real_index"]["binary_sha256"] != report["real_index"]["binary_sha256"]
+                    or other["real_index"]["data_dir"] != str(root)
+                    or other["grading"]["probe_sha256"] != report["grading"]["probe_sha256"]
+                    or other["grading"]["pack_tokens"] != report["grading"]["pack_tokens"]
+                    or other["grading"]["supply"]["judgments_sha256"] != RETRIEVAL_DIGEST
+                    or other["embedding"].get("configured") != report["embedding"].get("configured")
+                    or other["corpus"]["seed"] != report["corpus"]["seed"] or "selection_replay" in other
+                    or manifest["workspace"] != other["workspace"] or manifest["seed"] != report["corpus"]["seed"]
+                    or manifest["target_records"] != target or other["corpus"]["target_records"] != target
+                    or manifest["total_records"] != other["corpus"]["total_records"]
+                    or manifest["total_records"] - manifest["sessions"][-1]["message_count"] >= target
+                    or [row["id"] for row in other["per_query"]] != [row["id"] for row in report["per_query"]]):
+                raise Harness("write-cost candidate, workload or scale mismatch")
+            roots.add(root)
+            points[target] = verified_write_point(other, retained_measurements(other)[0])
+        return dict(slope=write_cost_slope([points[k] for k in sorted(points)]), runs=refs)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
+        raise Harness("incomplete write-cost observation") from exc
+
+
 def measured_data(command, code, payload, err):
     """A failed observation cannot stand in for zero hits or an abstention."""
     data = payload.get("data") if isinstance(payload, dict) else None
@@ -945,7 +1147,8 @@ def recovery_source_digest(payload, count):
 
 
 def check_private_export(rows, source_digest):
-    if not rows or recovery_digest(rows) != source_digest:
+    if (not rows or not isinstance(source_digest, str) or not source_digest.isascii()
+            or not hmac.compare_digest(recovery_digest(rows), source_digest)):
         raise Harness("private export disagrees with inspected evidence", "recovery_source_mismatch")
 
 
@@ -1961,10 +2164,19 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
         and type(pap_polluted) is int and pap_polluted == 0,
     )
 
-    ttfuc_p50 = (metrics.get("TTFUC") or {}).get("pack_p50_seconds")
+    latency = metrics.get("TTFUC") or {}
+    ttfuc_p50 = latency.get("pack_p50_seconds")
     latency_state = "enforce" if enforce_latency else "report"
-    record("real_corpus_latency", latency_state, ttfuc_p50, "<= 2.0",
-           type(ttfuc_p50) in (int, float) and 0 < ttfuc_p50 <= 2.0)
+    record("real_corpus_latency", latency_state, ttfuc_p50, "p50 and first <= 2 s, repeat <= 0.4 s at 5k",
+           type(ttfuc_p50) in (int, float) and 0 < ttfuc_p50 <= 2.0
+           and 5000 <= total_records < 5100 and latency.get("useful") is True
+           and timing_pair_ok(latency, 2, 0.4))
+    if "hooks" in metrics or enforce_latency:
+        hooks = metrics.get("hooks") or {}
+        record("real_corpus_hook_budget", latency_state, hooks, "first <= 1 s, repeat <= 0.3 s at 5k",
+               type(hooks.get("spans")) is int and hooks["spans"] == total_records
+               and 5000 <= total_records < 5100 and all(timing_pair_ok(hooks.get(k), 1, 0.3)
+                                                          for k in timing_commands("")))
 
     wcs_slope = (metrics.get("WCS") or {}).get("slope")
     wcs_state = "enforce" if wcs_slope is not None else "report"
@@ -2016,7 +2228,9 @@ def main():
     parser.add_argument("--enforce", action="store_true",
                         help="shorthand for --mode enforce")
     parser.add_argument("--enforce-latency", action="store_true",
-                        help="enforce TTFUC <= 2.0s cold latency check (for release binaries)")
+                        help="time first and repeated pack, orient and recall calls on the 5k workload")
+    parser.add_argument("--wcs-runs", nargs=2, metavar=("SMALL", "LARGE"),
+                        help="retained 1k and 50k real-CASS summary.json paths for the 5k write slope")
     parser.add_argument("--qualify-retention", action="store_true",
                         help="perform 200 additional writes on the isolated store after measuring quality")
     parser.add_argument("--compare-recovery", action="store_true",
@@ -2038,6 +2252,10 @@ def main():
                              "fail-closed guard must then fire (exit 2), never publish 0.0")
     args = parser.parse_args()
 
+    if args.wcs_runs and (not args.real_cass or not args.keep or args.target_records != 5000
+                          or args.queries != "all" or args.selection_replay or args.negative_control
+                          or args.plausible_irrelevant_control):
+        parser.error("--wcs-runs requires --real-cass --keep --target-records 5000 and all queries")
     if args.selection_replay and (not args.real_cass or args.negative_control or args.self_test
                                   or args.enforce or args.mode != "report"):
         parser.error("--selection-replay requires a real CASS measurement in report mode")
@@ -2086,7 +2304,7 @@ def main():
         record_counts = {s["path"]: s["message_count"] for s in manifest["sessions"]}
         summary["corpus"] = {
             "manifest_schema": manifest["schema"], "judgments_schema": judgments["schema"],
-            "seed": args.seed, "total_records": manifest["total_records"],
+            "seed": args.seed, "total_records": manifest["total_records"], "target_records": args.target_records,
             "digest": generate.tree_digest(corpus), "digest_algorithm": "blake2b-256",
         }
         summary["grading"] = {
@@ -2240,10 +2458,43 @@ def main():
         equivalent_recall5, equivalent_hit5, equivalent_distractors = [], [], 0
         scenario_hit5, on_scenario_items = [], 0
         scenario_of = {sess["path"]: sess["scenario"] for sess in manifest["sessions"]}
-        pack_times, useful_chars, total_chars = [], 0, 0
+        pack_times, useful_tokens, total_tokens = [], 0, 0
         packed_items, packed_distractors, packed_relevant, on_topic_items = 0, 0, 0, 0
         pack_relevant_queries = 0
         per_query = []
+        samples = {}
+
+        def measure(name, command):
+            argv = [*command, "--workspace", workspace, "--json"]
+            code, payload, seconds, err = run_ee(ee, argv, env, workspace)
+            measured_data(command[0], code, payload, err)
+            if args.keep:
+                samples[name] = dict(argv=argv, exit=code, seconds=seconds, payload=payload)
+            return code, payload, seconds
+
+        summary["grading"]["pack_tokens"] = args.pack_tokens
+        first_use = {}
+        if args.enforce_latency and not args.negative_control:
+            first = queries[0]
+            task = first["query"]
+            useful = []
+            for state in ("cold_seconds", "warm_seconds"):
+                rc, pk, elapsed = measure("first_pack." + state, ["pack", task, "--max-tokens", str(args.pack_tokens)])
+                items = measured_rows("pack", rc, pk, "")
+                pack_token_counts(pk["data"], items, args.pack_tokens)
+                useful.append(any(labels_hit(locate(item, path_by_session, record_counts), equivalents)
+                                  & set(first["relevant"]) for item in items))
+                first_use[state] = elapsed
+            first_use["useful"] = all(useful)
+            hooks = {"spans": summary["import"]["spans"]}
+            for surface, command in timing_commands(task).items():
+                hooks[surface] = {}
+                for state in ("cold_seconds", "warm_seconds"):
+                    _, result, elapsed = measure(surface + "." + state, command)
+                    check_hook_result(result["data"], surface, workspace, task)
+                    hooks[surface][state] = elapsed
+            summary["metrics"]["hooks"] = hooks
+            event("first_use", pack=first_use, hooks=hooks)
         for q in queries:
             search_code, sp, elapsed, err = run_ee(ee, ["search", q["query"], "--workspace", workspace, "--limit", "10", "--json"], env, workspace)
             search_times.append(elapsed)
@@ -2269,10 +2520,12 @@ def main():
             distractor_hits += len(original_top5 & set(q["distractors"]))
             equivalent_distractors += len(top5 & distractors)
 
-            code, pk, elapsed, err = run_ee(ee, ["pack", q["query"], "--workspace", workspace,
-                                                 "--max-tokens", str(args.pack_tokens), "--json"], env, workspace)
+            pack_code, pk, elapsed = measure("pack." + q["id"], ["pack", q["query"], "--max-tokens", str(args.pack_tokens)])
             pack_times.append(elapsed)
-            items = measured_rows("pack", code, pk, err)
+            items = measured_rows("pack", pack_code, pk, "")
+            useful, used = pack_token_counts(pk["data"], items, args.pack_tokens)
+            useful_tokens += useful
+            total_tokens += used
             if inventory is not None:
                 check_recovered_evidence(inventory, "pack", items)
             if args.expect_fast_model_id is not None and "embed_model_unavailable" in degraded_codes(
@@ -2285,8 +2538,6 @@ def main():
             for item in items:
                 content = item.get("content") or ""
                 ratio = scaffold_ratio(content)
-                total_chars += len(content)
-                useful_chars += len(content) * (1 - ratio)
                 loc = locate(item, path_by_session, record_counts)
                 if loc is not None:
                     if loc in seen_locations:
@@ -2309,7 +2560,7 @@ def main():
                                 "relevant_labels": sorted(relevant_labels), "locator": loc,
                                 "classification": "distractor" if distractor_labels else "relevant" if relevant_labels
                                                   else "other_labeled" if lab else "unlabeled",
-                                "scaffold": round(ratio, 3), "chars": len(content),
+                                "scaffold": round(ratio, 3), "chars": len(content), "tokens": item["estimatedTokens"],
                                 "preview": content[:120]})
             pack_relevant_queries += bool(q_relevant)
             per_query.append({"id": q["id"], "query": q["query"], "recall_at_5": recall5[-1],
@@ -2342,7 +2593,7 @@ def main():
                         ee, workspace, env, q, inventory, path_by_session, record_counts, equivalents,
                         relevant, distractors, items, root if args.keep else None)
             event("query", id=q["id"], search_seconds=search_times[-1], pack_seconds=pack_times[-1],
-                  search_exit=search_code, pack_exit=code, original_recall_at_5=recall5[-1],
+                  search_exit=search_code, pack_exit=pack_code, original_recall_at_5=recall5[-1],
                   equivalent_recall_at_5=equivalent_recall5[-1],
                   retrieved_relevant_labels=len(top5 & relevant), relevant_labels=len(relevant),
                   pack_relevant=bool(q_relevant), pack_items=len(items))
@@ -2386,16 +2637,23 @@ def main():
             if codes & {"weak_query_recall", "no_relevant_results", "weak_semantic_evidence", "low_recall_after_floor"} or not hits:
                 neg_flagged += 1
 
-        write_times = []
+        write_times, written = [], set()
         for index in range(3):
-            code, wp, elapsed, err = run_ee(ee, ["remember", f"Probe write-cost sample {index}: rotate the staging bucket credentials monthly.",
-                                                 "--workspace", workspace, "--json"], env, workspace)
-            measured_data("remember", code, wp, err)
+            _, wp, elapsed = measure(f"remember.{index}", ["remember", write_workload(index)])
+            written.add(checked_write(wp["data"], index))
             write_times.append(elapsed)
+        if len(written) != 3:
+            raise Harness("write-cost samples did not create three distinct memories")
         event("write_cost", seconds=[round(t, 3) for t in write_times])
 
-        learn = learn_metrics(ee, env, workspace, manifest, path_by_session, judgments, corpus)
+        learn = learn_metrics(measure, manifest, path_by_session, judgments)
         summary["learn"] = learn
+        if args.keep:
+            path = os.path.join(root, "measurements.json")
+            with open(path, "x", encoding="utf-8") as stream:
+                json.dump(samples, stream, allow_nan=False)
+            summary["grading"]["measurement_sha256"] = file_sha256(path)
+            samples.clear()
 
         def med(xs):
             xs = sorted(xs)
@@ -2415,11 +2673,10 @@ def main():
                 raise Harness("no eligible controls for a required stratum", SUPPLY_UNKNOWN)
         # Keep threshold inputs at full precision. Display rounding must not turn
         # an over-budget query or an insufficient useful fraction into a pass.
-        m["UTR"] = {"value": useful_chars / total_chars if total_chars else None,
-                    "packed_chars": total_chars, "target": ">= 0.95"}
+        m["UTR"] = token_ratio(useful_tokens, total_tokens)
         m["TTFUC"] = {"pack_p50_seconds": sorted(pack_times)[len(pack_times) // 2] if pack_times else None,
                       "pack_max_seconds": round(max(pack_times), 3) if pack_times else None,
-                      "target": "<= 2 s cold"}
+                      "target": "<= 2 s first and <= 0.4 s repeat", **first_use}
         m["search_latency"] = {"p50_seconds": med(search_times)}
         for metric, field in (("mrr_at_10", "reciprocal_rank_at_10"), ("ndcg_at_10", "ndcg_at_10")):
             m[metric] = {
@@ -2461,10 +2718,11 @@ def main():
                     "cited_relevant_rate": round(ask_cited_relevant / len(queries), 4) if queries else None,
                     "negative_abstain_rate": round(ask_negative_abstained / len(judgments["negative_queries"]), 4)}
         m["PAP"] = learn.get("PAP", {"status": "unavailable", "reason": "no proposals"})
-        m["WCS"] = {"remember_p50_seconds": med(write_times), "remember_seconds": write_times,
-                    "corpus_records": manifest["total_records"],
-                    "note": "slope = d log(remember_p50) / d log(corpus_records) across runs at several --target-records"}
+        m["WCS"] = {"remember_p50_seconds": sorted(write_times)[1], "remember_seconds": write_times,
+                    "corpus_records": manifest["total_records"]}
         summary["per_query"] = per_query
+        if args.wcs_runs:
+            m["WCS"].update(cross_scale_cost(summary, args.wcs_runs))
         problem = zero_guard(m, per_query, manifest["total_records"], len(queries))
         if problem:
             raise Harness(problem)
@@ -2529,7 +2787,7 @@ def main():
     return 0
 
 
-def learn_metrics(ee, env, workspace, manifest, path_by_session, judgments, corpus):
+def learn_metrics(measure, manifest, path_by_session, judgments):
     session_by_slug = {}
     for sid, path in path_by_session.items():
         for s in manifest["sessions"]:
@@ -2542,10 +2800,8 @@ def learn_metrics(ee, env, workspace, manifest, path_by_session, judgments, corp
         if not sid:
             detail.append({"arc": judgment["arc"], "status": "session_not_imported"})
             continue
-        code, payload, elapsed, err = run_ee(ee, ["review", "session", sid, "--propose", "--workspace", workspace, "--json"], env, workspace)
-        measured_data("review session", code, payload, err)
-        texts = [c.get("proposedContent") or c.get("content") or ""
-                 for c in (find_key(payload, "candidates") or []) if isinstance(c, dict)]
+        _, payload, _ = measure("review." + judgment["arc"], ["review", "session", sid, "--propose"])
+        texts = proposal_texts(payload["data"], sid)
         arc_accept = False
         for text in texts:
             total += 1
@@ -2560,8 +2816,9 @@ def learn_metrics(ee, env, workspace, manifest, path_by_session, judgments, corp
                        "samples": [t[:200] for t in texts[:4]]})
     result = {"detail": detail}
     if total:
-        result["PAP"] = {"precision": round(accepted / total, 4), "recall": round(arcs_with_accept / len(judgments["learn"]), 4),
-                         "proposals": total, "polluted": polluted, "target": "precision >= 0.7, recall >= 0.7"}
+        result["PAP"] = {"precision": accepted / total, "recall": arcs_with_accept / len(judgments["learn"]),
+                         "proposals": total, "polluted": polluted, "accepted": accepted,
+                         "accepted_arcs": arcs_with_accept, "judged_arcs": len(judgments["learn"])}
     else:
         result["PAP"] = {"status": "unavailable", "reason": "review session --propose produced no candidates"}
     return result
@@ -3515,9 +3772,45 @@ def self_test(ee=None, keep=False):
             mutated_contract != golden_contract)
 
         print("ENFORCE-GATE arms -- .50 per-metric enforce checks and plausible-irrelevant control:")
+        plain = dict(content="意味のある説明", estimatedTokens=19)
+        noisy = dict(content='{"msg_id":"scaffolding"}', estimatedTokens=1)
+        budget = dict(pack=dict(budget=dict(maxTokens=40, usedTokens=20), selectionAudit=dict(budgetUsed=20)))
+        arm("token costs, not character lengths, set the useful-content lower bound",
+            pack_token_counts(budget, [plain, noisy], 40) == (19, 20))
+        review = dict(sessionId="s", proposeMode=True, candidateCount=1,
+                      candidates=[dict(candidateId="c", proposedContent="Try the local clock")])
+        arm("a complete proposal inventory contributes its full text",
+            proposal_texts(review, "s") == ["Try the local clock"])
+        scales = [(n, [0.1, 0.2, 9.0]) for n in (1000, 5006, 50003)]
+        arm("constant medians yield zero write slope despite outliers", write_cost_slope(scales) == 0)
+        arm("linear write cost yields unit slope",
+            math.isclose(write_cost_slope([(n, [n / 1000] * 3) for n, _ in scales]), 1.0))
+        for label, invalid in (
+            ("missing token costs", lambda: pack_token_counts(budget, [plain, {}], 40)),
+            ("boolean token costs", lambda: pack_token_counts(budget, [plain, dict(noisy, estimatedTokens=True)], 40)),
+            ("inflated token budget", lambda: pack_token_counts(budget, [plain], 40)),
+            ("foreign review", lambda: proposal_texts(review, "other")),
+            ("truncated proposal population", lambda: proposal_texts(dict(review, candidateCount=2), "s")),
+            ("duplicated proposals", lambda: proposal_texts(dict(
+                review, candidateCount=2, candidates=review["candidates"] * 2), "s")),
+            ("missing scale", lambda: write_cost_slope(scales[:2])),
+            ("duplicate scale", lambda: write_cost_slope([scales[0], scales[0], scales[2]])),
+            ("nonfinite sample", lambda: write_cost_slope([*scales[:2], (50001, [1, 1, math.inf])])),
+            ("zero sample", lambda: write_cost_slope([*scales[:2], (50001, [1, 0, 1])])),
+            ("missing write", lambda: checked_write(dict(persisted=False), 0)),
+        ):
+            try:
+                invalid()
+            except Harness:
+                arm("reject " + label, True)
+            else:
+                arm("reject " + label, False)
         sample_metrics = {
-            "UTR": {"value": 0.9997, "packed_chars": 222753, "target": ">= 0.95"},
-            "TTFUC": {"pack_p50_seconds": 1.637, "pack_max_seconds": 2.469, "target": "<= 2 s cold"},
+            "UTR": token_ratio(19, 20),
+            "TTFUC": {"pack_p50_seconds": 1.637, "pack_max_seconds": 2.469,
+                      "cold_seconds": 2.0, "warm_seconds": 0.4, "useful": True},
+            "hooks": {"spans": 5000, "session_start_orient": {"cold_seconds": 1, "warm_seconds": 0.3},
+                      "pre_edit_recall": {"cold_seconds": 1, "warm_seconds": 0.3}},
             "recall_at_5": {"mean": 0.7583, "queries": 40, "distractors_in_top5": 0},
             "equivalent_recall_at_5": {"mean": 0.7583, "queries": 40, "distractors_in_top5": 0},
             "FAR": {"value": 0.0431, "packed_items": 1670, "distractor_items": 72, "relevant_items": 102, "target": "<= 0.05"},
@@ -3528,12 +3821,17 @@ def self_test(ee=None, keep=False):
             "PAP": {"precision": 1.0, "recall": 0.8333, "proposals": 5, "polluted": 0},
             "WCS": {"remember_p50_seconds": 1.503, "corpus_records": 123},
         }
-        enforced_ok = evaluate_enforced_metrics(sample_metrics, 123, 40, enforce_latency=True)
+        enforced_ok = evaluate_enforced_metrics(sample_metrics, 5000, 40, enforce_latency=True)
         arm("TWIN THAT MUST NOT FIRE: healthy release metrics pass all enforced checks",
             enforced_ok["failed_count"] == 0 and enforced_ok["enforced_count"] >= 7)
         for metric, key, value, check in (
             ("TTFUC", "pack_p50_seconds", 2.00001, "latency"),
             ("TTFUC", "pack_p50_seconds", 0, "latency"),
+            ("TTFUC", "cold_seconds", 2.00001, "latency"),
+            ("TTFUC", "warm_seconds", 0.40001, "latency"),
+            ("TTFUC", "useful", False, "latency"),
+            ("hooks", "spans", 4999, "hook_budget"),
+            ("hooks", "pre_edit_recall", {"cold_seconds": 0.1, "warm_seconds": 0.301}, "hook_budget"),
             ("UTR", "value", True, "pack_usefulness_utr"),
             ("equivalent_recall_at_5", "distractors_in_top5", False, "top5_no_distractors"),
             ("PAP", "polluted", False, "learn_quality"),
@@ -3542,7 +3840,7 @@ def self_test(ee=None, keep=False):
         ):
             altered = dict(sample_metrics)
             altered[metric] = dict(altered[metric], **{key: value})
-            rejected = evaluate_enforced_metrics(altered, 123, 40, enforce_latency=True)["failures"]
+            rejected = evaluate_enforced_metrics(altered, 5000, 40, enforce_latency=True)["failures"]
             arm(f"reject {metric}.{key}={value}", [f["check"] for f in rejected] == ["real_corpus_" + check])
         for count, failed in ((1999, "admission_far"), (2000, None), (2001, "pack_relevance_survival")):
             altered = dict(sample_metrics, pack_exact_precision={"value": 0.05},
@@ -3595,7 +3893,8 @@ def self_test(ee=None, keep=False):
         arm("TWIN: v0.16.0-class PAP (0/10 proposals) is rejected by enforce gate",
             any(f["check"] == "real_corpus_learn_quality" for f in bad_pap["failures"]))
         bad_lat = evaluate_enforced_metrics(
-            dict(sample_metrics, TTFUC={"pack_p50_seconds": 8.7}), 123, 40, enforce_latency=True
+            dict(sample_metrics, TTFUC=dict(sample_metrics["TTFUC"], pack_p50_seconds=8.7)),
+            5000, 40, enforce_latency=True
         )
         arm("TWIN: v0.16.0-class cold latency (8.7s > 2.0s) is rejected when latency enforced",
             any(f["check"] == "real_corpus_latency" for f in bad_lat["failures"]))
