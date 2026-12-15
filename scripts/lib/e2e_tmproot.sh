@@ -52,6 +52,7 @@ e2e_temp_root() {
 ee_clear_storage_overrides() {
     local key
     for key in EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+        EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
         EE_FLIGHT_RECORDER_DIR EE_AMBIENT_CONTEXT_STATE_DIR EE_L2_PACK_CACHE_DIR; do
         # On Bash 3.2, unsetting a command-prefix assignment to a function
         # can expose a second, inherited value with the same name.
@@ -66,22 +67,29 @@ ee_clear_storage_overrides() {
     done
 }
 
-# ee_isolate_data_dirs <root_dir> — Redirect HOME and XDG_{DATA,CONFIG,CACHE,STATE}_HOME
+# ee_isolate_data_dirs <root_dir> [--hidden] — Redirect HOME and XDG_{DATA,CONFIG,CACHE,STATE}_HOME
 # to <root_dir> and default EE_EMBED_DOWNLOAD=off so shell e2e scripts never
 # read or mutate the runner host's ~/.local/share/ee store or model cache (bd-xuznt).
 ee_isolate_data_dirs() {
     local root="${1:?ee_isolate_data_dirs: root directory required}"
-    mkdir -p "$root/home" "$root/xdg/data" "$root/xdg/config" "$root/xdg/cache" "$root/xdg/state" || exit 3
+    local home_dir="$root/home" xdg_dir="$root/xdg"
+    if [ "${2:-}" = --hidden ]; then
+        home_dir="$root/.home"
+        xdg_dir="$root/.xdg"
+    fi
+    mkdir -p "$home_dir" "$xdg_dir/data" "$xdg_dir/config" "$xdg_dir/cache" "$xdg_dir/state" || exit 3
     ee_clear_storage_overrides
     if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -n "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
-        export EE_EMBED_MODEL_DIR="$EE_EMBED_MODEL_FIXTURE_DIR"
+        export EE_EMBED_MODEL_DIR="$EE_EMBED_MODEL_FIXTURE_DIR" || exit 3
     fi
-    export HOME="$root/home"
-    export XDG_DATA_HOME="$root/xdg/data"
-    export XDG_CONFIG_HOME="$root/xdg/config"
-    export XDG_CACHE_HOME="$root/xdg/cache"
-    export XDG_STATE_HOME="$root/xdg/state"
-    export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
+    # Callers may disable errexit or invoke setup in an if condition.
+    # A read-only inherited root must stop the test before the first ee.
+    export HOME="$home_dir" || exit 3
+    export XDG_DATA_HOME="$xdg_dir/data" || exit 3
+    export XDG_CONFIG_HOME="$xdg_dir/config" || exit 3
+    export XDG_CACHE_HOME="$xdg_dir/cache" || exit 3
+    export XDG_STATE_HOME="$xdg_dir/state" || exit 3
+    export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}" || exit 3
 }
 
 fi

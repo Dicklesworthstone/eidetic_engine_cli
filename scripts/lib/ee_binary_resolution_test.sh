@@ -48,6 +48,7 @@ mkdir -p "$FAKE_BIN"
     export EE_DATABASE_PATH="$SCRATCH_ROOT/parent.db" EE_INDEX_DIR="$SCRATCH_ROOT/parent-index"
     export EE_WORKSPACE_REGISTRY="$SCRATCH_ROOT/parent-registry" EE_SHARDS_DIR="$SCRATCH_ROOT/parent-shards"
     export EE_FLIGHT_RECORDER_DIR=parent EE_L2_PACK_CACHE_DIR=parent EE_AMBIENT_CONTEXT_STATE_DIR=parent
+    export EE_ALLOW_TRACKED_STORE=1 EE_REFLECTION_HMAC_KEY_PATH=parent EE_REFLECTION_HMAC_KEY_ID=parent
     export EE_EMBED_MODEL_FIXTURE_DIR="$SCRATCH_ROOT/models"
     unset EE_EMBED_MODEL_DIR EE_EMBED_DOWNLOAD
     ee_isolate_data_dirs "$SCRATCH_ROOT/child"
@@ -55,6 +56,7 @@ mkdir -p "$FAKE_BIN"
         [[ "$dir" == "$SCRATCH_ROOT/child/"* && -d "$dir" ]] || exit 1
     done
     for var in EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+        EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
         EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_DIR EE_AMBIENT_CONTEXT_STATE_DIR; do
         if [[ -n "${!var+x}" ]]; then
             printf 'FAIL inherited storage override %s\n' "$var" >&2
@@ -63,7 +65,21 @@ mkdir -p "$FAKE_BIN"
     done
     assert_eq "$EE_EMBED_MODEL_DIR" "$EE_EMBED_MODEL_FIXTURE_DIR" "isolated model fixture"
     assert_eq "$EE_EMBED_DOWNLOAD" off "isolated download default"
+    ee_isolate_data_dirs "$SCRATCH_ROOT/epic" --hidden
+    assert_eq "$HOME" "$SCRATCH_ROOT/epic/.home" "overhaul hidden home"
+    assert_eq "$XDG_CONFIG_HOME" "$SCRATCH_ROOT/epic/.xdg/config" "overhaul hidden config"
 )
+
+for var in HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME; do
+    rc=0
+    (
+        set +e
+        readonly "$var"
+        ee_isolate_data_dirs "$SCRATCH_ROOT/readonly-$var"
+        exit 0
+    ) 2>"$SCRATCH_ROOT/readonly-$var.err" || rc=$?
+    assert_eq "$rc" 3 "refuse read-only $var before a child can inherit it"
+done
 
 cat >"$FAKE_BIN/cargo" <<'SH'
 #!/usr/bin/env bash

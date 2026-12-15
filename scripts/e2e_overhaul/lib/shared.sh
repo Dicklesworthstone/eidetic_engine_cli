@@ -576,22 +576,7 @@ epic_setup() {
     # invocation (including _epic_init_workspace_with_timeout) so no overhaul
     # epic reads or mutates the runner host's ~/.local/share/ee store or model
     # cache.
-    mkdir -p \
-        "$EPIC_WORKSPACE/.home" \
-        "$EPIC_WORKSPACE/.xdg/data" \
-        "$EPIC_WORKSPACE/.xdg/config" \
-        "$EPIC_WORKSPACE/.xdg/cache" \
-        "$EPIC_WORKSPACE/.xdg/state" || exit 3
-    ee_clear_storage_overrides
-    if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -n "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
-        export EE_EMBED_MODEL_DIR="$EE_EMBED_MODEL_FIXTURE_DIR"
-    fi
-    export HOME="$EPIC_WORKSPACE/.home"
-    export XDG_DATA_HOME="$EPIC_WORKSPACE/.xdg/data"
-    export XDG_CONFIG_HOME="$EPIC_WORKSPACE/.xdg/config"
-    export XDG_CACHE_HOME="$EPIC_WORKSPACE/.xdg/cache"
-    export XDG_STATE_HOME="$EPIC_WORKSPACE/.xdg/state"
-    export EE_EMBED_DOWNLOAD="${EE_EMBED_DOWNLOAD:-off}"
+    ee_isolate_data_dirs "$EPIC_WORKSPACE" --hidden || exit 3
 
     require_ee_binary
     record_binary_witness
