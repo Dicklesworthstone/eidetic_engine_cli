@@ -28,7 +28,7 @@ from pathlib import Path
 BASELINE = "tests/fixtures/ee_shell_spawn_isolation_baseline.tsv"
 
 SPAWN_PATTERNS = (
-    re.compile(r"\$\{?EE_BIN(?:ARY|_RESOLVED)?\b"),
+    re.compile(r"\$\{?EE_BIN(?:ARY|_RESOLVED|_ABS)?\b"),
     re.compile(r"\bharness_(?:init|ee(?:_with_env|_expect_error|_timed)?)\b"),
     re.compile(r"\bepic_setup\b"),
     re.compile(r"\brun_capture\b"),
@@ -53,11 +53,14 @@ SOURCE = re.compile(
     r"""^(?:source|\.)\s+(.+?\.sh)["']?(?:\s+\|\|\s+exit\s+\d+)?(?:\s+#.*)?$"""
 )
 FUNCTION = re.compile(r"^(?:function\s+)?(\w+)\s*\(\s*\)\s*\{")
+CAPTURE = re.compile(
+    r'^(?:(?:local|export|readonly|declare)\s+)?[A-Za-z_]\w*="?\$\(\s*(\w+)(?=[\s)])'
+)
 SPAWN = re.compile(
     r"""(?:^|\$\(|[;&|]\s*|\b(?:if|then|exec|command|env|e2e_log_command)\s+)"""
     r"""(?:!\s+)?(?:[A-Za-z_]\w*=\S+\s+)*"""
     r"""(?:\$\{env_(?:args|overrides)\[@\]\+\S+\s+)?"""
-    r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED)?)\}?|ee|"""
+    r"""["']?(?:\$\{?(?:REAL_EE|LIVE_EE_BIN|EE_BIN(?:ARY|_RESOLVED|_ABS)?)\}?|ee|"""
     r"""harness_ee(?:_with_env|_expect_error|_timed)?|run_ee(?:_json)?(?:_env)?|ee_json|ee_workspace|"""
     r"""run_capture|capture_ee|ee_capture|invoke_ee|ee_assert_(?:ok|fail|json|exit))"""
     r"""["']?(?=[\s;&|)]|$)"""
@@ -109,14 +112,19 @@ def isolation_status(text: str) -> str:
             continue
         body.append(line)
 
-    loaded: set[str] = set()
-    exported: set[str] = set()
+    return check_commands(commands, functions, set(), set(), ())
+
+
+def check_commands(
+    commands: list[str], functions: dict[str, list[str]], loaded: set[str],
+    exported: set[str], ancestors: tuple[str, ...],
+) -> str:
     branches: list[tuple[set[str], set[str]]] = []
     dispatched = False
     # An earlier call cannot establish safety after an unset or a branch.
     # Track the current call chain only, so recursion still terminates.
     pending: list[tuple[str, tuple[str, ...]]] = [
-        (line, ()) for line in reversed(commands)
+        (line, ancestors) for line in reversed(commands)
     ]
     while pending:
         line, callers = pending.pop()
@@ -135,6 +143,18 @@ def isolation_status(text: str) -> str:
                 loaded, exported = loaded.copy(), exported.copy()
             else:
                 branches.pop()
+        # In result="$(read_pack ...)" the function runs now, with a copy
+        # of the current environment. Its exports cannot protect later calls
+        # in the parent. A quoted literal such as '$(read_pack)' does not run.
+        capture = CAPTURE.match(line)
+        if capture and capture[1] in functions and capture[1] not in callers:
+            name = capture[1]
+            child = check_commands(
+                functions[name], functions, loaded.copy(), exported.copy(), (*callers, name)
+            )
+            if child == "unisolated":
+                return child
+            dispatched |= child == "isolated"
         # Substitutions in a setup argument execute before the helper.
         if SPAWN.search(line) and "$(" in line and not ROOTS <= exported:
             return "unisolated"
@@ -362,6 +382,8 @@ def self_test() -> int:
     source = 'source "$DIR/lib/e2e_tmproot.sh"\n'
     setup = 'ee_isolate_data_dirs "$scratch"\n'
     spawn = '"$EE_BIN" remember sample --json\n'
+    reader = 'read_pack() { "$EE_BIN" pack query; }\n'
+    capture = 'result="$(read_pack "$query")"\n'
     exports = "".join(f'export {name}="$scratch/{name}"\n' for name in sorted(ROOTS))
     for label, script in (
         ("prefix", exports.replace("export HOME=", "export HOST_HOME=") + spawn),
@@ -379,6 +401,13 @@ def self_test() -> int:
             source + setup + "if test -n x; then\nunset HOME\nfi\n" + spawn,
         ),
         ("resolved binary", '"$EE_BIN_RESOLVED" version --json'),
+        ("absolute binary", '"${EE_BIN_ABS}" version --json'),
+        ("early captured call before safe call", reader + capture + source + setup + spawn),
+        ("nested capture", reader + "ask() { local answer=$(read_pack); }\nask\n"),
+        (
+            "subshell setup cannot isolate the parent",
+            source + "prepare() {\n" + setup + "}\nresult=$(prepare)\n" + spawn,
+        ),
         ("empty env args", 'env ${env_args[@]+"${env_args[@]}"} "$EE_BIN" status'),
         ("early substitution", source + 'result="$("$EE_BIN" status)"\n' + setup),
         ("setup argument", source + 'ee_isolate_data_dirs "$(ee status)"\n'),
@@ -393,6 +422,12 @@ def self_test() -> int:
         arm(label, isolation_status(script) == "unisolated")
     for label, script in (
         ("five exported roots", exports + spawn),
+        ("captured call after setup", reader + source + setup + capture),
+        ("literal capture", reader + "text='$(read_pack)'\n" + source + setup + spawn),
+        (
+            "subshell unset cannot change parent",
+            source + setup + "clear_root() { unset HOME; }\nresult=$(clear_root)\n" + spawn,
+        ),
         ("called function", source + "prepare() {\n" + setup + "}\nprepare\n" + spawn),
         (
             "initialized harness",
