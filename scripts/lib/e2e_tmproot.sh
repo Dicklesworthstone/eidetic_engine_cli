@@ -72,6 +72,21 @@ ee_clear_storage_overrides() {
 # read or mutate the runner host's ~/.local/share/ee store or model cache (bd-xuznt).
 ee_isolate_data_dirs() {
     local root="${1:?ee_isolate_data_dirs: root directory required}"
+    # HOME and the XDG paths must keep naming this workspace after a child
+    # changes directory. Refuse a stale or manually overridden PWD.
+    if [[ "$root" != /* ]]; then
+        if [[ "${PWD:-}" != /* || ! "$PWD" -ef . ]]; then
+            printf 'Cannot resolve relative ee test storage from this directory.\n' >&2
+            exit 3
+        fi
+        root="${PWD%/}/$root"
+    fi
+    # A link followed by /.. selects the parent of its target. Collapsing
+    # components lexically or testing the final path with -L misses that hop.
+    if [[ "$root/" == */../* ]]; then
+        printf 'Cannot isolate ee test storage through a parent component.\n' >&2
+        exit 3
+    fi
     # Both a trailing slash and a final /. force a directory lookup before
     # -L sees the root. Strip only these no-op suffixes, never resolve links.
     while [[ "$root" != / ]]; do

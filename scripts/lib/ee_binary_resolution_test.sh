@@ -113,6 +113,28 @@ done
     assert_eq "$XDG_DATA_HOME" "$clean_root/xdg/data" "use normalized data path"
 )
 
+(
+    base="$(mktemp -d "$SCRATCH_ROOT/parent.XXXXXX")"
+    mkdir -p "$base/other/child" "$base/work"
+    ln -s "$base/other/child" "$base/work/linked"
+    rc=0
+    (ee_isolate_data_dirs "$base/work/linked/../.") 2>"$base/parent.err" || rc=$?
+    assert_eq "$rc" 3 "reject parent traversal through a linked workspace"
+    assert_silent "$(find "$base/other" -mindepth 1 ! -name child -print)" "linked parent untouched"
+
+    cd "$base/work" || exit 1
+    here="$PWD"
+    rc=0
+    (PWD="$base/other"; ee_isolate_data_dirs relative) 2>"$base/stale.err" || rc=$?
+    assert_eq "$rc" 3 "refuse relative storage with a stale PWD"
+    assert_silent "$(find "$base/other" -mindepth 1 ! -name child -print)" "stale PWD untouched"
+    ee_isolate_data_dirs relative
+    cd "$base/other" || exit 1
+    assert_eq "$HOME" "$here/relative/home" "relative home survives a directory change"
+    assert_eq "$XDG_CONFIG_HOME" "$here/relative/xdg/config" "relative config survives a directory change"
+    [[ -d "$HOME" && -d "$XDG_CONFIG_HOME" ]] || exit 1
+)
+
 cat >"$FAKE_BIN/cargo" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
