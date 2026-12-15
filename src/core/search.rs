@@ -22553,6 +22553,13 @@ mod tests {
                 Self::with_message_count(3)
             }
 
+            fn memory_input(workspace: &str, id: &str, content: &str) -> CreateMemoryInput {
+                CreateMemoryInput {
+                    provenance_uri: Some(format!("manual://exclusion/{id}")),
+                    ..test_memory_input(workspace, content)
+                }
+            }
+
             fn with_message_count(message_count: u32) -> Self {
                 let root = tempfile::tempdir().expect("fixture directory");
                 let workspace = root.path().canonicalize().expect("canonical workspace");
@@ -22618,7 +22625,7 @@ mod tests {
                         2,
                     ),
                 ] {
-                    db.insert_memory(memory, &test_memory_input(&workspace_id, content))
+                    db.insert_memory(memory, &Self::memory_input(&workspace_id, memory, content))
                         .expect("source memory");
                     db.insert_procedural_rule(
                         rule,
@@ -22738,7 +22745,10 @@ mod tests {
             );
             fixture
                 .db
-                .insert_memory(TARGET, &test_memory_input(&fixture.workspace_id, &content))
+                .insert_memory(
+                    TARGET,
+                    &Fixture::memory_input(&fixture.workspace_id, TARGET, &content),
+                )
                 .expect("store the only matching memory");
             for line in 3..=10 {
                 fixture
@@ -22794,7 +22804,11 @@ mod tests {
                 assert_eq!(report.relevant.len(), 1, "{report:?}");
                 let item = &report.relevant[0];
                 assert_eq!(item.id, expected);
-                assert!(!item.provenance.is_empty() && !item.why.is_empty());
+                assert_eq!(
+                    item.provenance.first().expect("memory provenance").uri,
+                    format!("manual://exclusion/{expected}")
+                );
+                assert!(!item.why.is_empty());
                 assert!(
                     report
                         .issues
