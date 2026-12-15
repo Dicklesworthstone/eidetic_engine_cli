@@ -148,6 +148,14 @@ done
     base="$(mktemp -d "$SCRATCH_ROOT/parent.XXXXXX")"
     mkdir -p "$base/other/child" "$base/work"
     ln -s "$base/other/child" "$base/work/linked"
+    for layout in normal --hidden; do
+        rc=0
+        (ee_isolate_data_dirs "$base/work/linked//./missing/nested" "$layout") \
+            2>"$base/ancestor-$layout.err" || rc=$?
+        assert_eq "$rc" 3 "reject linked workspace ancestor ($layout)"
+        entries="$(find "$base/other/child" -mindepth 1 -print)" || exit 1
+        assert_silent "$entries" "no directories created below linked ancestor ($layout)"
+    done
     rc=0
     (ee_isolate_data_dirs "$base/work/linked/../.") 2>"$base/parent.err" || rc=$?
     assert_eq "$rc" 3 "reject parent traversal through a linked workspace"
@@ -156,9 +164,17 @@ done
     cd "$base/work" || exit 1
     here="$PWD"
     rc=0
+    (ee_isolate_data_dirs linked/missing) 2>"$base/relative-link.err" || rc=$?
+    assert_eq "$rc" 3 "refuse relative workspace through a linked ancestor"
+    entries="$(find "$base/other/child" -mindepth 1 -print)" || exit 1
+    assert_silent "$entries" "relative link target untouched"
+    rc=0
     (PWD="$base/other"; ee_isolate_data_dirs relative) 2>"$base/stale.err" || rc=$?
     assert_eq "$rc" 3 "refuse relative storage with a stale PWD"
     assert_silent "$(find "$base/other" -mindepth 1 ! -name child -print)" "stale PWD untouched"
+    ee_isolate_data_dirs "real parent//./missing/nested" --hidden
+    [[ "$HOME" -ef "$here/real parent/missing/nested/.home" ]] || exit 1
+    [[ "$XDG_CONFIG_HOME" -ef "$here/real parent/missing/nested/.xdg/config" ]] || exit 1
     ee_isolate_data_dirs relative
     cd "$base/other" || exit 1
     assert_eq "$HOME" "$here/relative/home" "relative home survives a directory change"

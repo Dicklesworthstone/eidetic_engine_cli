@@ -111,6 +111,16 @@ ee_isolate_data_dirs() {
         || [[ "$root" == /var/* && -L /var && /var -ef /private/var ]]; then
         root="/private$root"
     fi
+    # The leaf may not exist yet. Check each prefix before mkdir -p can
+    # follow a link above it, including links before a /./ or repeated slash.
+    local dir="$root"
+    while [[ -n "$dir" ]]; do
+        if [ -L "$dir" ]; then
+            printf 'Cannot isolate ee storage through a symbolic link: %s\n' "$dir" >&2
+            exit 3
+        fi
+        dir="${dir%/*}"
+    done
     local home_dir="$root/home" xdg_dir="$root/xdg"
     if [ "${2:-}" = --hidden ]; then
         home_dir="$root/.home"
@@ -118,9 +128,7 @@ ee_isolate_data_dirs() {
     fi
     # A reused workspace may already contain directory links. Check the
     # entire layout before mkdir can follow one and create files elsewhere.
-    # Ancestors of the caller's root may be platform aliases such as /tmp.
-    local dir
-    for dir in "$root" "$home_dir" "$xdg_dir" "$xdg_dir/data" "$xdg_dir/config" \
+    for dir in "$home_dir" "$xdg_dir" "$xdg_dir/data" "$xdg_dir/config" \
         "$xdg_dir/cache" "$xdg_dir/state" "$xdg_dir/data/ee" "$xdg_dir/config/ee" \
         "$xdg_dir/cache/ee" "$xdg_dir/state/ee" "$xdg_dir/run" "$xdg_dir/run/ee"; do
         if [ -L "$dir" ]; then
