@@ -262,13 +262,14 @@ fn load_corpus_with_path_boundary(
         &mut candidates,
         &mut native_sources,
     )?;
-    let evidence_ids: Vec<_> = native_sources
+    // append_evidence obtained these exact keys from owned, admitted rows.
+    // Keep its snapshot pinned through the accepted feedback read.
+    let evidence_ids = native_sources
         .iter()
         .filter(|(_, source)| matches!(source.entity, crate::pack::PackEntityRef::EvidenceSpan(_)))
-        .map(|(id, _)| id.as_str())
-        .collect();
+        .map(|(id, _)| id.as_str());
     let evidence_harmful_counts = connection
-        .evidence_harmful_feedback_counts_at(workspace_id, &evidence_ids, reference_time)
+        .admitted_evidence_harmful_counts_at(workspace_id, evidence_ids, reference_time)
         .map_err(|_| DomainError::Storage {
             message: "Failed to read accepted ask evidence feedback; answer withheld".to_owned(),
             repair: Some("ee doctor --json".to_owned()),

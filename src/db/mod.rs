@@ -25427,6 +25427,43 @@ impl DbConnection {
         )
     }
 
+    /// Count harm for a full corpus already admitted from this workspace in
+    /// the caller's pinned read snapshot. The caller supplies the observed
+    /// source set. Indexed or otherwise unverified IDs must go through
+    /// `evidence_harmful_feedback_counts_at` to establish ownership first.
+    pub(crate) fn admitted_evidence_harmful_counts_at<'a>(
+        &self,
+        workspace_id: &str,
+        admitted_ids: impl Iterator<Item = &'a str>,
+        reference_time: DateTime<Utc>,
+    ) -> Result<BTreeMap<String, u32>> {
+        let mut counts = admitted_ids
+            .map(|id| (id.to_owned(), 0_u32))
+            .collect::<BTreeMap<_, _>>();
+        if counts.is_empty() {
+            return Ok(counts);
+        }
+        // Read the accepted ledger once. Joining every batch of IDs back to
+        // evidence_spans repeatedly scans the same large transcript corpus.
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT target_id, created_at, COUNT(id) FROM feedback_events \
+             WHERE workspace_id = ?1 AND target_type = 'evidence' \
+               AND signal IN ('negative', 'harmful', 'contradiction', 'inaccurate') \
+             GROUP BY target_id, created_at",
+            &[Value::Text(workspace_id.to_owned())],
+        )?;
+        for row in rows {
+            let id = required_text(&row, 0, DbOperation::Query, "target_id")?;
+            // A withheld source cannot affect an answer, even through an
+            // invalid event timestamp.
+            if let Some(total) = counts.get_mut(id) {
+                add_harmful_feedback_group(total, &row, reference_time)?;
+            }
+        }
+        Ok(counts)
+    }
+
     /// Bind request-local accepted-event rows to their actual evidence owner
     /// without loading transcript bodies again. Missing and foreign identities
     /// are absent, never inferred from indexed metadata or a colliding memory.
@@ -25495,27 +25532,8 @@ impl DbConnection {
             let rows = self.query_for(DbOperation::Query, &sql, &params)?;
             for row in rows {
                 let id = required_text(&row, 0, DbOperation::Query, "target_id")?;
-                let count = required_u32(&row, 2, DbOperation::Query, "harmful_count")?;
                 let total = counts.entry(id.to_owned()).or_insert(0_u32);
-                if count == 0 {
-                    continue;
-                }
-                let created_at = required_text(&row, 1, DbOperation::Query, "created_at")?;
-                let created_at = DateTime::parse_from_rfc3339(created_at).map_err(|_| {
-                    DbError::MalformedRow {
-                        operation: DbOperation::Query,
-                        message: "harmful feedback has an invalid event timestamp".to_owned(),
-                    }
-                })?;
-                if created_at.with_timezone(&Utc) <= reference_time {
-                    *total = total
-                        .checked_add(count)
-                        .ok_or_else(|| DbError::MalformedRow {
-                            operation: DbOperation::Query,
-                            message: "harmful feedback count exceeds the supported range"
-                                .to_owned(),
-                        })?;
-                }
+                add_harmful_feedback_group(total, &row, reference_time)?;
             }
         }
         if counts.len() != source_ids.len() {
@@ -26329,6 +26347,30 @@ impl FeedbackSinceBoundary {
         })?;
         Ok(observed.with_timezone(&Utc) >= self.instant)
     }
+}
+
+fn add_harmful_feedback_group(
+    total: &mut u32,
+    row: &Row,
+    reference_time: DateTime<Utc>,
+) -> Result<()> {
+    let count = required_u32(row, 2, DbOperation::Query, "harmful_count")?;
+    if count == 0 {
+        // The ownership reader's left join also returns sources with no events.
+        return Ok(());
+    }
+    let created_at = required_text(row, 1, DbOperation::Query, "created_at")?;
+    let created_at =
+        DateTime::parse_from_rfc3339(created_at).map_err(|_| DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "harmful feedback has an invalid event timestamp".to_owned(),
+        })?;
+    if created_at.with_timezone(&Utc) <= reference_time {
+        *total = total
+            .checked_add(count)
+            .ok_or_else(harmful_feedback_count_overflow)?;
+    }
+    Ok(())
 }
 
 fn harmful_feedback_count_overflow() -> DbError {
@@ -67285,6 +67327,15 @@ UPDATE memories
             &Some(&0),
             "pending evidence quarantine is not accepted harm",
         )?;
+        ensure_equal(
+            &connection.admitted_evidence_harmful_counts_at(
+                WORKSPACE,
+                [ZERO, EVIDENCE, EVIDENCE].into_iter(),
+                reference,
+            )?,
+            &counts,
+            "admitted corpus uses the same signal, workspace, native type and exact cutoff",
+        )?;
         let memory =
             connection.memory_harmful_feedback_counts_at(WORKSPACE, &[MEMORY], reference)?;
         ensure_equal(
@@ -67343,6 +67394,81 @@ UPDATE memories
                 .is_err(),
             "malformed accepted harmful timestamps cannot disappear from evidence scores",
         )?;
+        ensure(
+            connection
+                .admitted_evidence_harmful_counts_at(WORKSPACE, [EVIDENCE].into_iter(), reference)
+                .is_err(),
+            "invalid time on admitted evidence fails closed",
+        )?;
+        ensure_equal(
+            &connection
+                .admitted_evidence_harmful_counts_at(WORKSPACE, [ZERO].into_iter(), reference)?
+                .get(ZERO),
+            &Some(&0),
+            "an unselected event cannot poison the admitted set",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn admitted_evidence_harmful_counts_read_one_ledger_across_batches() -> TestResult {
+        const WORKSPACE: &str = "wsp_01234567890123456789012345";
+        const SESSION: &str = "sess_01J04CTK4MDPAZAM9V47SNMMDX";
+        let connection = DbConnection::open_memory()?;
+        connection.migrate()?;
+        setup_workspace(&connection)?;
+        let mut session = session_input("admitted-feedback-session");
+        session.message_count = 803;
+        connection.insert_session(SESSION, &session)?;
+        let session = connection
+            .get_session(SESSION)?
+            .ok_or_else(|| TestFailure::new("feedback session missing"))?;
+        let inputs = (1..=801_u32)
+            .map(|line| {
+                let id = crate::models::EvidenceId::from_uuid(uuid::Uuid::from_u128(line.into()))
+                    .to_string();
+                let input = evidence_span_input(SESSION, &id, line);
+                (id, input)
+            })
+            .collect::<Vec<_>>();
+        let tally = connection
+            .with_transaction(|| connection.insert_evidence_spans_in_session(&inputs, &session))?;
+        ensure_equal(&tally.admitted, &801_u32, "all feedback sources admitted")?;
+        let last = &inputs[800].0;
+        connection.insert_feedback_event_for_recovery(&harmful_feedback_test_event(
+            0,
+            WORKSPACE,
+            "evidence",
+            last,
+            "harmful",
+            "2026-09-28T12:00:00Z",
+        ))?;
+        let reference = chrono::DateTime::parse_from_rfc3339("2026-09-28T12:00:00Z")
+            .map_err(|error| TestFailure::new(error.to_string()))?
+            .with_timezone(&chrono::Utc);
+        connection.begin_read_snapshot()?;
+        for size in [0, 1, 800, 801] {
+            let (counts, statements) = super::capture_query_sql_for_test(|| {
+                connection.admitted_evidence_harmful_counts_at(
+                    WORKSPACE,
+                    inputs[..size].iter().map(|(id, _)| id.as_str()),
+                    reference,
+                )
+            });
+            let counts = counts?;
+            ensure_equal(
+                &statements.len(),
+                &usize::from(size > 0),
+                "one ledger query for any nonempty native set",
+            )?;
+            ensure_equal(&counts.len(), &size, "only admitted sources have counts")?;
+            ensure_equal(
+                &counts.get(last).copied(),
+                &(size == 801).then_some(1),
+                "feedback past the former batch boundary stays visible only when admitted",
+            )?;
+        }
+        connection.rollback_read_snapshot()?;
         Ok(())
     }
 
@@ -67407,6 +67533,15 @@ UPDATE memories
             &reader.evidence_harmful_feedback_counts_at(WORKSPACE, &[EVIDENCE, ZERO], reference)?,
             &initial,
             "late accepted events stay outside the borrowed snapshot",
+        )?;
+        ensure_equal(
+            &reader.admitted_evidence_harmful_counts_at(
+                WORKSPACE,
+                [EVIDENCE, ZERO].into_iter(),
+                reference,
+            )?,
+            &initial,
+            "the full corpus reader also uses the pinned view",
         )?;
         let pinned = reader.evidence_feedback_target_ids(WORKSPACE, &[EVIDENCE, LATE])?;
         ensure_equal(
