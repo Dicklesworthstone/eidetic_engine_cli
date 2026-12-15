@@ -51,7 +51,7 @@ e2e_temp_root() {
 # needs one must set its own path after isolation. Model fixtures are inputs.
 ee_clear_storage_overrides() {
     local key
-    for key in EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
+    for key in EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
         EE_FLIGHT_RECORDER_DIR EE_AMBIENT_CONTEXT_STATE_DIR EE_L2_PACK_CACHE_DIR; do
         # On Bash 3.2, unsetting a command-prefix assignment to a function
@@ -125,6 +125,7 @@ ee_isolate_data_dirs() {
     # Callers may disable errexit or invoke setup in an if condition.
     # A read-only inherited root must stop the test before the first ee.
     export HOME="$home_dir" || exit 3
+    export USERPROFILE="$home_dir" || exit 3
     export XDG_DATA_HOME="$xdg_dir/data" || exit 3
     export XDG_CONFIG_HOME="$xdg_dir/config" || exit 3
     export XDG_CACHE_HOME="$xdg_dir/cache" || exit 3

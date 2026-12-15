@@ -662,7 +662,12 @@ fn pack_query_file_persists_selection_ledger() -> TestResult {
 #[cfg(unix)]
 fn task_scoped_rules_stream_and_replay_by_receipt() -> TestResult {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pack_task_paths_cli.py");
+    let home = tempfile::tempdir().map_err(|error| error.to_string())?;
     let run = std::process::Command::new("python3")
+        .env_clear()
+        .envs(crate::isolated_ee::driver_environment())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
         .args(["-B", "-I"])
         .arg(script)
         .arg(env!("CARGO_BIN_EXE_ee"))

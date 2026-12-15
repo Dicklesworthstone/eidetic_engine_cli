@@ -123,10 +123,13 @@ exit 7
     let output = Command::new("bash")
         .arg(probe)
         .arg(repo_file("scripts/e2e_overhaul/lib/shared.sh"))
+        // Isolate Bash itself before it can load BASH_ENV or the shared helper.
+        .env_clear()
+        .envs(crate::isolated_ee::driver_environment())
+        .env("HOME", &run_dir)
+        .env("USERPROFILE", &run_dir)
+        .env("TMPDIR", &run_dir)
         .env("EE_BINARY", binary)
-        .env_remove("EE_BINARY_WITNESS")
-        .env_remove("EE_E2E_RETENTION_MANIFEST")
-        .env_remove("EE_E2E_SETUP_META_DIR")
         .env("EE_EMBED_DOWNLOAD", "off")
         // Debug init can exceed the shared helper's 60-second release budget.
         .env("EE_E2E_INIT_TIMEOUT_SECONDS", "180")

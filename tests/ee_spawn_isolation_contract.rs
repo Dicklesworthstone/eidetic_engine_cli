@@ -357,6 +357,7 @@ fn isolated_helper_points_every_data_dir_under_its_root() {
     let envs = envs_of(&command);
     for key in [
         "HOME",
+        "USERPROFILE",
         "XDG_DATA_HOME",
         "XDG_CONFIG_HOME",
         "XDG_CACHE_HOME",
@@ -373,9 +374,21 @@ fn isolated_helper_points_every_data_dir_under_its_root() {
         );
     }
     assert_eq!(envs.get("EE_EMBED_DOWNLOAD"), Some(&Some("off".to_owned())));
-    for key in ["EE_WORKSPACE", "EE_WORKSPACE_REGISTRY"]
-        .into_iter()
-        .chain(isolated_ee::MODEL_SELECTION_ENV)
+    for key in [
+        "EE_WORKSPACE",
+        "EE_WORKSPACE_REGISTRY",
+        "EE_DATABASE_PATH",
+        "EE_INDEX_DIR",
+        "EE_SHARDS_DIR",
+        "EE_ALLOW_TRACKED_STORE",
+        "EE_REFLECTION_HMAC_KEY_ID",
+        "EE_REFLECTION_HMAC_KEY_PATH",
+        "EE_AMBIENT_CONTEXT_STATE_DIR",
+        "EE_FLIGHT_RECORDER_DIR",
+        "EE_L2_PACK_CACHE_DIR",
+    ]
+    .into_iter()
+    .chain(isolated_ee::MODEL_SELECTION_ENV)
     {
         assert_eq!(envs.get(key), Some(&None), "{key} must be removed");
     }

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 type TestResult = Result<(), String>;
 
@@ -67,14 +67,12 @@ fn run_ee_as_agent(args: &[&str]) -> Result<Output, String> {
 }
 
 fn run_ee_with_home(args: &[&str], home: &Path) -> Result<Output, String> {
-    Command::new(env!("CARGO_BIN_EXE_ee"))
+    isolated_ee::isolated_ee_command(home)?
         .args(args)
-        .env_remove("EE_WORKSPACE")
-        .env_remove("EE_WORKSPACE_REGISTRY")
         .env_remove("EE_AGENT_NAME")
-        .env("EE_EMBED_DOWNLOAD", "off")
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
         .output()
         .map_err(|error| format!("failed to run ee {}: {error}", args.join(" ")))
 }
@@ -4061,14 +4059,9 @@ fn context_pack_l2_hit_is_byte_identical_to_fresh_after_registered_volatile_fiel
     // A private HOME keeps a global store on this host from bypassing L2, so
     // whether the request hits cannot depend on the worker.
     let run = |args: &[&str], cache_disabled: bool| -> Result<Output, String> {
-        Command::new(env!("CARGO_BIN_EXE_ee"))
+        isolated_ee::isolated_ee_command(&home)?
             .args(args)
-            .env_remove("EE_WORKSPACE")
-            .env_remove("EE_WORKSPACE_REGISTRY")
             .env_remove("EE_AGENT_NAME")
-            .env("EE_EMBED_DOWNLOAD", "off")
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env("EE_L2_PACK_CACHE_DIR", &pack_cache_dir)
             .env(
                 "EE_L2_PACK_CACHE_DISABLE",

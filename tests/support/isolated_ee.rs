@@ -9,7 +9,7 @@
 //!
 //! `isolated_ee_command` gives every spawn its own HOME and XDG dirs under a
 //! caller-owned root, turns model downloads off, and drops the workspace
-//! selectors, so the verdict depends only on what the test itself set up.
+//! and storage selectors, so the verdict depends only on what the test itself set up.
 //! It also drops every inherited variable that selects an embedding model or
 //! backend, so without an opt-in the verdict is the same whether or not the
 //! host holds a model.
@@ -26,7 +26,7 @@
 
 #![allow(dead_code)]
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -58,6 +58,23 @@ pub const MODEL_SELECTION_ENV: [&str; 9] = [
     "EE_RERANK_MODEL_FIXTURE_DIR",
 ];
 
+/// Inputs needed by a Bash or Python test driver before it sets up its own
+/// isolated workspace. Preserve the independent source stamp for RCH exports.
+pub fn driver_environment() -> impl Iterator<Item = (&'static str, OsString)> {
+    [
+        "PATH",
+        "SystemRoot",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "LD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "EE_VERIFICATION_SOURCE_COMMIT",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
+}
+
 /// Build a `Command` for the `ee` binary whose data, config, cache and state
 /// dirs live under `root` (created if absent). Callers add `--workspace` and
 /// arguments as usual.
@@ -74,14 +91,31 @@ pub fn isolated_ee_command(root: &Path) -> Result<Command, String> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ee"));
     command
         .env("HOME", &home)
+        .env("USERPROFILE", &home)
         .env("XDG_DATA_HOME", &data)
         .env("XDG_CONFIG_HOME", &config)
         .env("XDG_CACHE_HOME", &cache)
         .env("XDG_STATE_HOME", &state)
         .env("EE_EMBED_DOWNLOAD", "off")
-        .env("NO_COLOR", "1")
-        .env_remove("EE_WORKSPACE")
-        .env_remove("EE_WORKSPACE_REGISTRY");
+        .env("NO_COLOR", "1");
+    // Explicit storage paths outrank the isolated defaults. Keep this in
+    // sync with ee_clear_storage_overrides in scripts/lib/e2e_tmproot.sh.
+    // A fixture can still opt in by setting its own paths on the command.
+    for key in [
+        "EE_WORKSPACE",
+        "EE_DATABASE_PATH",
+        "EE_INDEX_DIR",
+        "EE_WORKSPACE_REGISTRY",
+        "EE_SHARDS_DIR",
+        "EE_ALLOW_TRACKED_STORE",
+        "EE_REFLECTION_HMAC_KEY_PATH",
+        "EE_REFLECTION_HMAC_KEY_ID",
+        "EE_FLIGHT_RECORDER_DIR",
+        "EE_AMBIENT_CONTEXT_STATE_DIR",
+        "EE_L2_PACK_CACHE_DIR",
+    ] {
+        command.env_remove(key);
+    }
     for key in MODEL_SELECTION_ENV {
         command.env_remove(key);
     }
