@@ -70,7 +70,7 @@ mkdir -p "$FAKE_BIN"
     assert_eq "$XDG_CONFIG_HOME" "$SCRATCH_ROOT/epic/.xdg/config" "overhaul hidden config"
 )
 
-for var in HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME; do
+for var in HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_DATABASE_PATH EE_INDEX_DIR; do
     rc=0
     (
         set +e
@@ -79,6 +79,29 @@ for var in HOME XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME; do
         exit 0
     ) 2>"$SCRATCH_ROOT/readonly-$var.err" || rc=$?
     assert_eq "$rc" 3 "refuse read-only $var before a child can inherit it"
+done
+
+for link in root home xdg xdg/config xdg/data/ee .home .xdg .xdg/state .xdg/cache/ee; do
+    case_dir="$(mktemp -d "$SCRATCH_ROOT/isolation.XXXXXX")"
+    target="$case_dir/outside"
+    workspace="$case_dir/ws"
+    mkdir "$target"
+    if [ "$link" = root ]; then
+        ln -s "$target" "$workspace"
+    else
+        mkdir -p "$(dirname "$workspace/$link")"
+        ln -s "$target" "$workspace/$link"
+    fi
+    layout=""
+    if [[ "$link" == .* ]]; then layout=--hidden; fi
+    rc=0
+    (
+        set +e
+        ee_isolate_data_dirs "$workspace//" "$layout"
+        exit 0
+    ) 2>"$case_dir/isolation.err" || rc=$?
+    assert_eq "$rc" 3 "reject linked $link before launch"
+    assert_silent "$(find "$target" -mindepth 1 -print)" "linked $link destination unchanged"
 done
 
 cat >"$FAKE_BIN/cargo" <<'SH'

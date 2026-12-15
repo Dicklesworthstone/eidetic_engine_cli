@@ -72,11 +72,24 @@ ee_clear_storage_overrides() {
 # read or mutate the runner host's ~/.local/share/ee store or model cache (bd-xuznt).
 ee_isolate_data_dirs() {
     local root="${1:?ee_isolate_data_dirs: root directory required}"
+    while [[ "$root" != / && "$root" == */ ]]; do root="${root%/}"; done
     local home_dir="$root/home" xdg_dir="$root/xdg"
     if [ "${2:-}" = --hidden ]; then
         home_dir="$root/.home"
         xdg_dir="$root/.xdg"
     fi
+    # A reused workspace may already contain directory links. Check the
+    # entire layout before mkdir can follow one and create files elsewhere.
+    # Ancestors of the caller's root may be platform aliases such as /tmp.
+    local dir
+    for dir in "$root" "$home_dir" "$xdg_dir" "$xdg_dir/data" "$xdg_dir/config" \
+        "$xdg_dir/cache" "$xdg_dir/state" "$xdg_dir/data/ee" "$xdg_dir/config/ee" \
+        "$xdg_dir/cache/ee" "$xdg_dir/state/ee"; do
+        if [ -L "$dir" ]; then
+            printf 'Cannot isolate ee storage through a symbolic link: %s\n' "$dir" >&2
+            exit 3
+        fi
+    done
     mkdir -p "$home_dir" "$xdg_dir/data" "$xdg_dir/config" "$xdg_dir/cache" "$xdg_dir/state" || exit 3
     ee_clear_storage_overrides
     if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -n "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
