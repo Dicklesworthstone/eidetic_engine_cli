@@ -900,10 +900,25 @@ def write_workload(index):
 def indexed_memory_id(data):
     memory = data.get("memoryId")
     if (data.get("persisted") is not True or data.get("dry_run") is not False
-            or data.get("indexStatus") != "indexed" or not isinstance(memory, str)
+            or data.get("indexStatus") != "indexed" or data.get("index_status") != "indexed"
+            or not isinstance(memory, str) or data.get("memory_id") != memory
             or not re.fullmatch(r"mem_[0-7][0-9A-HJKMNP-TV-Z]{25}", memory)):
         raise Harness("write did not persist and index a memory")
     return memory
+
+
+def check_write_receipt(payload, workspace, workspace_id, seen):
+    """Bind all write-cost, hook and retention samples to one store and distinct jobs."""
+    data = payload["data"]
+    memory = indexed_memory_id(data)
+    job = data.get("indexJobId")
+    if (payload.get("schema") != "ee.response.v2" or data.get("command") != "remember"
+            or data.get("database_path") != str(pathlib.Path(workspace) / ".ee" / "ee.db")
+            or (workspace_id is not None and data.get("workspace_id") != workspace_id)
+            or not isinstance(job, str) or not re.fullmatch(r"sidx_[0-7][0-9A-HJKMNP-TV-Z]{25}", job)
+            or data.get("index_job_id") != job or job in seen or memory in seen):
+        raise Harness("inconsistent or repeated write receipt for the corpus workspace")
+    seen.update((memory, job))
 
 
 def checked_write(data, index):
@@ -1056,6 +1071,18 @@ def retained_measurements(report):
             or not isinstance(samples, dict) or report["grading"]["measurement_sha256"] != digest):
         raise Harness("changed measurement file or workspace")
 
+    # The argv records the requested workspace. Check where the CLI actually
+    # wrote against the imported sessions, including at the two sibling scales.
+    inspected, digest = read_observations(root / "sessions.json")
+    sessions = inspection_rows(inspected, "sessions", report["import"]["sessions"])
+    workspace_id = sessions[0].get("workspace_id") if sessions else None
+    if (digest != report["grading"]["supply"]["sessions_sha256"]
+            or inspected["data"]["report"].get("databasePath") != str(root / "ws" / ".ee" / "ee.db")
+            or not isinstance(workspace_id, str) or not workspace_id
+            or any(row.get("workspace_id") != workspace_id for row in sessions)):
+        raise Harness("missing or inconsistent imported workspace")
+    seen_writes = set()
+
     def measure(name, command):
         sample = samples.pop(name)
         seconds = sample["seconds"]
@@ -1064,6 +1091,8 @@ def retained_measurements(report):
                 or type(seconds) not in (int, float) or not 0 < seconds < math.inf):
             raise Harness("invalid command or wall time in retained observation")
         measured_data(command[0], sample["exit"], sample["payload"], "")
+        if command[0] == "remember":
+            check_write_receipt(sample["payload"], report["workspace"], workspace_id, seen_writes)
         return sample["exit"], sample["payload"], seconds
 
     return measure, samples
@@ -2370,9 +2399,10 @@ def measure_retention(measure, snapshot):
                       for name, row in state.items() if name != "index"), reverse=True)
         if len({g for g, _ in old}) != len(old) or any(g >= live["generation"] for g, _ in old):
             raise Harness(f"duplicate or future retained generation at publication {number}")
-        return (live["generation"], live["logical_bytes"]), old
+        return (live["generation"], live["logical_bytes"]), old, {
+            name: row["generation"] for name, row in state.items()}
 
-    previous, history = published(0)
+    previous, history, directories = published(0)
     samples, written, readbacks = [], set(), {}
     for number in range(1, 201):
         content = f"Generation retention sample {number}: verify the published index."
@@ -2386,7 +2416,7 @@ def measure_retention(measure, snapshot):
         written.add(memory)
         if number in (1, 100, 200):
             readbacks[number] = (memory, content)
-        live, retained = published(number)
+        live, retained, directories = published(number)
         if live[0] <= previous[0]:
             raise Harness(f"retention write {number} did not advance the index")
         # Directory suffixes are recycled. Match each displaced generation
@@ -2406,12 +2436,24 @@ def measure_retention(measure, snapshot):
         code, payload, _ = measure(f"retention.read.{number}", [
             "search", content, "--source-mode", "lexical_only", "--limit", "5"])
         hits = measured_rows("search", code, payload, "")
-        if (payload["data"].get("query") != content or len(hits) > 5
-                or not any(hit["docId"] == memory and hit.get("memoryId") == memory
-                           and hit.get("content") == content and hit.get("source") == "lexical"
-                           for hit in hits)):
+        data = payload["data"]
+        request = data.get("request")
+        hit = next((row for row in hits if row["docId"] == memory), {})
+        metadata = hit.get("metadata")
+        sources = hit.get("provenance")
+        if (payload.get("schema") != "ee.response.v2" or data.get("command") != "search"
+                or data.get("query") != content or len(hits) > 5
+                or not isinstance(request, dict) or request.get("sourceMode") != "lexical_only"
+                or hit.get("memoryId") != memory or hit.get("source") != "lexical"
+                or hit.get("content") != content or not isinstance(metadata, dict)
+                or metadata.get("content") != content or metadata.get("content_truncated") is not False
+                or metadata.get("level") != "semantic" or metadata.get("kind") != "fact"
+                or not isinstance(sources, list) or not all(isinstance(s, dict) for s in sources)
+                or [s.get("docId") for s in sources if s.get("kind") == "search_document"] != [memory]):
             raise Harness(f"retention readback did not recover write {number}")
-    if published("after readback") != (previous, history):
+    # A publication may recycle directory suffixes. Read-only searches must
+    # preserve the exact mapping even when generations and byte counts match.
+    if published("after readback") != (previous, history, directories):
         raise Harness("retention readback changed the index inventory")
     return samples
 
@@ -2759,6 +2801,7 @@ def main():
             raise Harness(f"ee init failed ({code}): {describe_envelope(payload, err)}")
 
         inventory = source_digest = None
+        workspace_id = None  # The empty-store negative control skips the import.
         if args.negative_control:
             # Deliberately leave the store empty while the corpus on disk stays
             # non-empty. Every downstream metric is then a legitimate zero, which
@@ -2787,10 +2830,14 @@ def main():
                                   code=IDENTITY_ERROR)
             stored_workspace = inspection_rows(inspected["workspaces"], "workspaces", 1)[0]
             if (stored_workspace.get("path") != workspace
-                    or not isinstance(stored_workspace.get("id"), str)):
+                    or not isinstance(stored_workspace.get("id"), str) or not stored_workspace["id"]):
                 identity_error("stored workspace identity does not match the isolated corpus workspace")
+            workspace_id = stored_workspace["id"]
             path_by_session = join_imported_sessions(
-                manifest, indexed_root, payload, inspected["sessions"], stored_workspace["id"], indexed_counts)
+                manifest, indexed_root, payload, inspected["sessions"], workspace_id, indexed_counts)
+            if inspected["sessions"]["data"]["report"].get("databasePath") != str(
+                    pathlib.Path(workspace) / ".ee" / "ee.db"):
+                identity_error("session inspection used a different database")
             summary["grading"]["session_sources"] = path_by_session
             spans = surface_or_unavailable(payload, "spans_imported", "spansImported",
                                            surface="imported-span count")
@@ -2806,7 +2853,7 @@ def main():
                 event("evidence_inventory", exit=code, seconds=seconds, expected=spans)
                 if code:
                     raise Harness("evidence inspection failed", SUPPLY_UNKNOWN)
-                inventory, supply = inspect_supply(evidence, stored_workspace["id"], path_by_session,
+                inventory, supply = inspect_supply(evidence, workspace_id, path_by_session,
                                                    record_counts, equivalents, spans)
                 if args.compare_recovery:
                     source_digest = recovery_source_digest(evidence, spans)
@@ -2849,10 +2896,14 @@ def main():
         pack_relevant_queries = 0
         per_query = []
 
+        seen_writes = set()
+
         def measure(name, command):
             argv = measurement_argv(command, workspace)
             code, payload, seconds, err = run_ee(ee, argv, env, workspace)
             measured_data(command[0], code, payload, err)
+            if command[0] == "remember":
+                check_write_receipt(payload, workspace, workspace_id, seen_writes)
             if args.keep:
                 samples[name] = dict(argv=argv, exit=code, seconds=seconds, payload=payload)
             return code, payload, seconds
@@ -4232,9 +4283,35 @@ def self_test(ee=None, keep=False):
         arm("constant medians yield zero write slope despite outliers", write_cost_slope(scales) == 0)
         arm("linear write cost yields unit slope",
             math.isclose(write_cost_slope([(n, [n / 1000] * 3) for n, _ in scales]), 1.0))
-        written = dict(persisted=True, dry_run=False, indexStatus="indexed",
-                       content=write_workload(0), memoryId="mem_" + "0" * 26)
+        memory, job = "mem_" + "0" * 26, "sidx_" + "1" * 26
+        written = dict(command="remember", workspace_id="corpus", database_path="ws/.ee/ee.db",
+                       persisted=True, dry_run=False, indexStatus="indexed", index_status="indexed",
+                       content=write_workload(0), memoryId=memory, memory_id=memory,
+                       indexJobId=job, index_job_id=job)
         arm("completed indexed write", checked_write(written, 0) == written["memoryId"])
+        seen_writes = set()
+
+        def write_receipt(schema="ee.response.v2", **changes):
+            check_write_receipt(dict(schema=schema, data=dict(written, **changes)), "ws", "corpus", seen_writes)
+
+        for label, changes in (
+            ("wrong write schema", dict(schema="other")),
+            ("wrong write command", dict(command="search")),
+            ("different write workspace", dict(workspace_id="other")),
+            ("different write database", dict(database_path="other/.ee/ee.db")),
+            ("inconsistent memory aliases", dict(memory_id="mem_" + "1" * 26)),
+            ("inconsistent job aliases", dict(index_job_id="sidx_" + "0" * 26)),
+            ("inconsistent index status", dict(index_status="pending")),
+            ("missing job", dict(indexJobId=None, index_job_id=None)),
+        ):
+            try:
+                write_receipt(**changes)
+            except Harness:
+                arm("reject " + label, not seen_writes)
+            else:
+                arm("reject " + label, False)
+        write_receipt()
+        arm("bind write to both identities", seen_writes == {memory, job})
         for label, invalid in (
             ("missing token costs", lambda: pack_token_counts(budget, [plain, {}], 40)),
             ("boolean token costs", lambda: pack_token_counts(budget, [plain, dict(noisy, estimatedTokens=True)], 40)),
@@ -4250,6 +4327,10 @@ def self_test(ee=None, keep=False):
             ("missing write", lambda: checked_write(dict(persisted=False), 0)),
             ("deferred write cost", lambda: checked_write(dict(written, indexStatus="pending"), 0)),
             ("wrong write identity", lambda: checked_write(dict(written, memoryId="other"), 0)),
+            ("same job for different writes", lambda: write_receipt(memory_id="mem_" + "1" * 26,
+                                                                    memoryId="mem_" + "1" * 26)),
+            ("same memory with another job", lambda: write_receipt(index_job_id="sidx_" + "2" * 26,
+                                                                    indexJobId="sidx_" + "2" * 26)),
         ):
             try:
                 invalid()
@@ -4257,7 +4338,6 @@ def self_test(ee=None, keep=False):
                 arm("reject " + label, True)
             else:
                 arm("reject " + label, False)
-        memory = "mem_" + "0" * 26
         why = f"  Source: ee-mem://{memory}. Why: "
         lexical = why + "Relevance 1.0000 via lexical match (8.06)."
         lesson = f"Workspace: /work\n- {HOOK_LESSON}\n"
@@ -4436,7 +4516,8 @@ def self_test(ee=None, keep=False):
             arm(f"retention directory index.previous{suffix}", retained_index_name("index.previous" + suffix) is allowed)
 
         def retention_control(*, baseline=0, duplicate=False, indexed=True, altered=None,
-                              missing=(), swap_bytes=False, wrong_read=None, republished=False):
+                              missing=(), swap_bytes=False, wrong_read=None, republished=False,
+                              renamed=False, read_mode="lexical_only", altered_hit=None):
             def states():
                 yield {"index": dict(generation=baseline, logical_bytes=20)}
                 for number in range(1, 201):
@@ -4455,6 +4536,8 @@ def self_test(ee=None, keep=False):
                     yield state
                 if republished:
                     state["index"]["generation"] += 1
+                if renamed:
+                    state["index.previous.002"] = state.pop("index.previous")
                 yield state
 
             def measure(name, command):
@@ -4462,14 +4545,21 @@ def self_test(ee=None, keep=False):
                     number = int(name.rsplit(".", 1)[1])
                     memory = f"mem_{number:026d}"
                     hit = dict(docId=memory, memoryId=memory, source="lexical", content=command[1],
+                               provenance=[dict(kind="search_document", docId=memory)],
+                               metadata=dict(content=command[1], content_truncated=False,
+                                             level="semantic", kind="fact"),
                                score=1.0, relevanceScore=1.0)
                     if wrong_read == number:
                         hit["memoryId"] = "mem_" + "0" * 26
-                    return 0, dict(success=True, data=dict(query=command[1], status="success",
-                                   resultCount=1, results=[hit])), 0.1
+                    if altered_hit:
+                        hit.update(altered_hit)
+                    data = dict(command="search", query=command[1], status="success",
+                                request=dict(sourceMode=read_mode), resultCount=1, results=[hit])
+                    return 0, dict(schema="ee.response.v2", success=True, data=data), 0.1
                 number = 1 if duplicate else int(name.split(".")[1])
-                return 0, dict(data=dict(memoryId=f"mem_{number:026d}", content=command[1],
-                                         indexStatus="indexed" if indexed else "pending",
+                status = "indexed" if indexed else "pending"
+                return 0, dict(data=dict(memoryId=f"mem_{number:026d}", memory_id=f"mem_{number:026d}",
+                                         content=command[1], indexStatus=status, index_status=status,
                                          level="semantic", kind="fact", persisted=True, dry_run=False)), 0.1
 
             return measure_retention(measure, states().__next__)
@@ -4491,6 +4581,14 @@ def self_test(ee=None, keep=False):
                               ("lost middle write", {"wrong_read": 100}),
                               ("lost newest write", {"wrong_read": 200}),
                               ("readback republished the index", {"republished": True}),
+                              ("readback moved a rollback directory", {"renamed": True}),
+                              ("wrong readback mode", {"read_mode": "hybrid"}),
+                              ("readback without provenance", {"altered_hit": dict(provenance=[])}),
+                              ("unrelated readback source", {"altered_hit": dict(
+                                  provenance=[dict(kind="search_document", docId="other")])}),
+                              ("unrelated readback metadata", {"altered_hit": dict(
+                                  metadata=dict(content="other", content_truncated=False,
+                                                level="semantic", kind="fact"))}),
                               ("future rollback point", {"altered": dict(generation=201)}),
                               ("boolean logical size", {"altered": dict(logical_bytes=True)}),
                               ("pending index", {"indexed": False})):
