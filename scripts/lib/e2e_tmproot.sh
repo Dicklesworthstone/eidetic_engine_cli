@@ -54,7 +54,8 @@ e2e_temp_root() {
 ee_clear_storage_overrides() {
     local key
     for key in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME \
-        EE_EMBED_BACKEND EE_EMBED_DOWNLOAD EE_EMBED_REMOTE_API_KEY EE_EMBED_REMOTE_URL \
+        XDG_RUNTIME_DIR EE_EMBED_MODEL_PATH EE_EMBED_BACKEND EE_EMBED_DOWNLOAD \
+        EE_EMBED_REMOTE_API_KEY EE_EMBED_REMOTE_URL \
         EE_EMBED_REMOTE_MODEL EE_EMBED_REMOTE_DIMENSION \
         EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
@@ -72,9 +73,8 @@ ee_clear_storage_overrides() {
     done
 }
 
-# ee_isolate_data_dirs <root_dir> [--hidden] — Redirect HOME and XDG_{DATA,CONFIG,CACHE,STATE}_HOME
-# to <root_dir> and default EE_EMBED_DOWNLOAD=off so shell e2e scripts never
-# read or mutate the runner host's ~/.local/share/ee store or model cache (bd-xuznt).
+# ee_isolate_data_dirs <root_dir> [--hidden] — Redirect home, XDG storage and
+# runtime paths. Turn off downloads and remove inherited model fault injection.
 ee_isolate_data_dirs() {
     local root="${1:?ee_isolate_data_dirs: root directory required}"
     # HOME and the XDG paths must keep naming this workspace after a child
@@ -105,6 +105,12 @@ ee_isolate_data_dirs() {
         printf 'Cannot use the filesystem root for ee test storage.\n' >&2
         exit 3
     fi
+    # The CLI refuses even a missing config file below a symlink. Expand
+    # only verified macOS system aliases, never a link in the test layout.
+    if [[ "$root" == /tmp/* && -L /tmp && /tmp -ef /private/tmp ]] \
+        || [[ "$root" == /var/* && -L /var && /var -ef /private/var ]]; then
+        root="/private$root"
+    fi
     local home_dir="$root/home" xdg_dir="$root/xdg"
     if [ "${2:-}" = --hidden ]; then
         home_dir="$root/.home"
@@ -116,13 +122,14 @@ ee_isolate_data_dirs() {
     local dir
     for dir in "$root" "$home_dir" "$xdg_dir" "$xdg_dir/data" "$xdg_dir/config" \
         "$xdg_dir/cache" "$xdg_dir/state" "$xdg_dir/data/ee" "$xdg_dir/config/ee" \
-        "$xdg_dir/cache/ee" "$xdg_dir/state/ee"; do
+        "$xdg_dir/cache/ee" "$xdg_dir/state/ee" "$xdg_dir/run" "$xdg_dir/run/ee"; do
         if [ -L "$dir" ]; then
             printf 'Cannot isolate ee storage through a symbolic link: %s\n' "$dir" >&2
             exit 3
         fi
     done
     mkdir -p "$home_dir" "$xdg_dir/data" "$xdg_dir/config" "$xdg_dir/cache" "$xdg_dir/state" || exit 3
+    (umask 077 && mkdir -p "$xdg_dir/run") || exit 3
     ee_clear_storage_overrides
     if [ -z "${EE_EMBED_MODEL_DIR:-}" ] && [ -n "${EE_EMBED_MODEL_FIXTURE_DIR:-}" ]; then
         export EE_EMBED_MODEL_DIR="$EE_EMBED_MODEL_FIXTURE_DIR" || exit 3
@@ -135,6 +142,7 @@ ee_isolate_data_dirs() {
     export XDG_CONFIG_HOME="$xdg_dir/config" || exit 3
     export XDG_CACHE_HOME="$xdg_dir/cache" || exit 3
     export XDG_STATE_HOME="$xdg_dir/state" || exit 3
+    export XDG_RUNTIME_DIR="$xdg_dir/run" || exit 3
     export EE_EMBED_DOWNLOAD=off || exit 3
 }
 

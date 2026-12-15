@@ -142,15 +142,17 @@ fi
     HARNESS_TEST_NAME="xdg_isolation"
     orig_home="${HOME:-/orig/home}"
     export HOME="$orig_home" USERPROFILE="/orig/platform-home"
-    export XDG_DATA_HOME="/orig/xdg-data"
+    export XDG_DATA_HOME="/orig/xdg-data" XDG_RUNTIME_DIR="/orig/xdg-runtime"
     unset EE_EMBED_DOWNLOAD EE_EMBED_MODEL_DIR
     export EE_EMBED_MODEL_FIXTURE_DIR="$WORK/models"
     ws_isolated=
     with_temp_workspace ws_isolated
-    if [ -z "$ws_isolated" ] || [ "$HOME" != "$ws_isolated/home" ] || [ "$XDG_DATA_HOME" != "$ws_isolated/xdg/data" ] \
-        || [ "$XDG_CONFIG_HOME" != "$ws_isolated/xdg/config" ] \
-        || [ "$XDG_CACHE_HOME" != "$ws_isolated/xdg/cache" ] \
-        || [ "$XDG_STATE_HOME" != "$ws_isolated/xdg/state" ] \
+    physical_ws="$(cd "$ws_isolated" && pwd -P)" || exit 1
+    if [ -z "$ws_isolated" ] || [ "$HOME" != "$physical_ws/home" ] || [ "$XDG_DATA_HOME" != "$physical_ws/xdg/data" ] \
+        || [ "$XDG_CONFIG_HOME" != "$physical_ws/xdg/config" ] \
+        || [ "$XDG_CACHE_HOME" != "$physical_ws/xdg/cache" ] \
+        || [ "$XDG_STATE_HOME" != "$physical_ws/xdg/state" ] \
+        || [ "${XDG_RUNTIME_DIR:-}" != "$physical_ws/xdg/run" ] \
         || [ "${USERPROFILE:-}" != "$HOME" ] \
         || [ "${EE_EMBED_MODEL_DIR:-}" != "$EE_EMBED_MODEL_FIXTURE_DIR" ] \
         || [ "${EE_EMBED_DOWNLOAD:-}" != "off" ]; then
@@ -159,16 +161,17 @@ fi
     end_temp_workspace
     if [ "$HOME" != "$orig_home" ] || [ "$XDG_DATA_HOME" != "/orig/xdg-data" ] \
         || [ "${USERPROFILE:-}" != "/orig/platform-home" ] \
+        || [ "${XDG_RUNTIME_DIR:-}" != "/orig/xdg-runtime" ] \
         || [ -n "${EE_EMBED_MODEL_DIR+set}" ] || [ -n "${EE_EMBED_DOWNLOAD+set}" ]; then
         exit 2
     fi
-    unset USERPROFILE
+    unset USERPROFILE XDG_RUNTIME_DIR
     export EE_EMBED_MODEL_DIR="$WORK/explicit"
     ws_second=
     with_temp_workspace ws_second
-    [ -n "$ws_second" ] && [ "${USERPROFILE:-}" = "$ws_second/home" ] || exit 3
+    [ -n "$ws_second" ] && [ "${USERPROFILE:-}" -ef "$ws_second/home" ] || exit 3
     end_temp_workspace
-    [ -z "${USERPROFILE+set}" ] && [ "${EE_EMBED_MODEL_DIR:-}" = "$WORK/explicit" ] || exit 4
+    [ -z "${USERPROFILE+set}${XDG_RUNTIME_DIR+set}" ] && [ "${EE_EMBED_MODEL_DIR:-}" = "$WORK/explicit" ] || exit 4
 )
 if [ "$?" = "0" ]; then
     printf '  ok    %-30s with_temp_workspace isolates and restores HOME/XDG_*\n' "xdg_isolation"

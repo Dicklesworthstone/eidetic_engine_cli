@@ -38,7 +38,7 @@ assert_silent() {
     printf 'ok %s\n' "$label"
 }
 
-SCRATCH_ROOT="${TMPDIR:-/tmp}/ee-binary-resolution-test.$$"
+SCRATCH_ROOT="$(cd "${TMPDIR:-/tmp}" && pwd -P)/ee-binary-resolution-test.$$"
 FAKE_BIN="$SCRATCH_ROOT/bin"
 mkdir -p "$FAKE_BIN"
 
@@ -54,17 +54,19 @@ mkdir -p "$FAKE_BIN"
     export EE_EMBED_BACKEND=remote EE_EMBED_REMOTE_URL=http://127.0.0.1:1
     export EE_EMBED_REMOTE_MODEL=synthetic EE_EMBED_REMOTE_DIMENSION=128
     export EE_EMBED_REMOTE_API_KEY=synthetic EE_EMBED_DOWNLOAD=auto
+    export EE_EMBED_MODEL_PATH="$SCRATCH_ROOT/host-fault" XDG_RUNTIME_DIR="$SCRATCH_ROOT/host-runtime"
     unset EE_EMBED_MODEL_DIR
     ee_isolate_data_dirs "$SCRATCH_ROOT/child"
     assert_eq "$USERPROFILE" "$HOME" "isolate the platform home"
-    for dir in "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME"; do
+    assert_eq "$XDG_RUNTIME_DIR" "$SCRATCH_ROOT/child/xdg/run" "private runtime root"
+    for dir in "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"; do
         [[ "$dir" == "$SCRATCH_ROOT/child/"* && -d "$dir" ]] || exit 1
     done
     for var in EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR EE_WORKSPACE_REGISTRY EE_SHARDS_DIR \
         EE_ALLOW_TRACKED_STORE EE_REFLECTION_HMAC_KEY_PATH EE_REFLECTION_HMAC_KEY_ID \
         EE_FLIGHT_RECORDER_DIR EE_L2_PACK_CACHE_DIR EE_AMBIENT_CONTEXT_STATE_DIR \
         EE_EMBED_BACKEND EE_EMBED_REMOTE_URL EE_EMBED_REMOTE_MODEL \
-        EE_EMBED_REMOTE_DIMENSION EE_EMBED_REMOTE_API_KEY; do
+        EE_EMBED_REMOTE_DIMENSION EE_EMBED_REMOTE_API_KEY EE_EMBED_MODEL_PATH; do
         if [[ -n "${!var+x}" ]]; then
             printf 'FAIL inherited storage override %s\n' "$var" >&2
             exit 1
@@ -72,12 +74,23 @@ mkdir -p "$FAKE_BIN"
     done
     assert_eq "$EE_EMBED_MODEL_DIR" "$EE_EMBED_MODEL_FIXTURE_DIR" "isolated model fixture"
     assert_eq "$EE_EMBED_DOWNLOAD" off "ignore host download policy"
+    EE_EMBED_MODEL_PATH="$SCRATCH_ROOT/child/missing" \
+        bash -c '[[ "$EE_EMBED_MODEL_PATH" == "$1" ]]' _ "$SCRATCH_ROOT/child/missing"
     export EE_EMBED_MODEL_DIR="$SCRATCH_ROOT/explicit"
     ee_isolate_data_dirs "$SCRATCH_ROOT/epic" --hidden
     assert_eq "$EE_EMBED_MODEL_DIR" "$SCRATCH_ROOT/explicit" "preserve explicit local model"
     assert_eq "$HOME" "$SCRATCH_ROOT/epic/.home" "overhaul hidden home"
     assert_eq "$XDG_CONFIG_HOME" "$SCRATCH_ROOT/epic/.xdg/config" "overhaul hidden config"
+    assert_eq "$XDG_RUNTIME_DIR" "$SCRATCH_ROOT/epic/.xdg/run" "overhaul hidden runtime"
 )
+
+if [[ -L /tmp && /tmp -ef /private/tmp ]]; then
+    (
+        mac_root="$(mktemp -d /tmp/ee-runtime.XXXXXX)"
+        ee_isolate_data_dirs "$mac_root"
+        assert_eq "$XDG_CONFIG_HOME" "/private$mac_root/xdg/config" "avoid a symlink in the macOS config path"
+    )
+fi
 
 (
     export HOME="$SCRATCH_ROOT/host" XDG_DATA_HOME="$SCRATCH_ROOT/host-data" EE_EMBED_DOWNLOAD=auto
@@ -88,7 +101,7 @@ mkdir -p "$FAKE_BIN"
 )
 
 for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR \
-    EE_EMBED_BACKEND EE_EMBED_REMOTE_API_KEY EE_EMBED_DOWNLOAD; do
+    XDG_RUNTIME_DIR EE_EMBED_BACKEND EE_EMBED_REMOTE_API_KEY EE_EMBED_MODEL_PATH EE_EMBED_DOWNLOAD; do
     rc=0
     (
         set +e
@@ -99,7 +112,7 @@ for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STA
     assert_eq "$rc" 3 "refuse read-only $var before a child can inherit it"
 done
 
-for link in root root-dot home xdg xdg/config xdg/data/ee .home .xdg .xdg/state .xdg/cache/ee; do
+for link in root root-dot home xdg xdg/config xdg/data/ee xdg/run xdg/run/ee .home .xdg .xdg/state .xdg/cache/ee .xdg/run; do
     case_dir="$(mktemp -d "$SCRATCH_ROOT/isolation.XXXXXX")"
     target="$case_dir/outside"
     workspace="$case_dir/ws"
