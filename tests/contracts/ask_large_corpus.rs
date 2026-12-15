@@ -159,6 +159,13 @@ fn ask_discloses_late_counterevidence_and_keeps_the_confidence_gate() -> Result<
     );
     let strict: Value =
         serde_json::from_slice(&strict.stdout).map_err(|error| error.to_string())?;
-    assert_eq!(strict["success"], false);
+    assert_eq!(strict["schema"], ee::models::ERROR_SCHEMA_V2);
+    assert_eq!(strict["error"]["code"], "unsatisfied_degraded_mode");
+    assert!(strict["error"]["message"].as_str().is_some_and(|message| {
+        message.starts_with("ask confidence ")
+            && message.ends_with(" below required threshold 0.900")
+    }));
+    assert!(strict.get("success").is_none());
+    assert!(strict.get("data").is_none());
     Ok(())
 }

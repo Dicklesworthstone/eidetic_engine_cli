@@ -88339,8 +88339,7 @@ mod tests {
     fn initialized_graph_prune_workspace() -> Result<tempfile::TempDir, String> {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let workspace = directory.path().to_string_lossy().into_owned();
-        let (exit, stdout, stderr) =
-            invoke(&["ee", "--workspace", &workspace, "--json", "init"]);
+        let (exit, stdout, stderr) = invoke(&["ee", "--workspace", &workspace, "--json", "init"]);
         ensure_equal(
             &exit,
             &ProcessExitCode::Success,
@@ -88544,7 +88543,7 @@ mod tests {
             directory.path(),
             "cli-graph-prune-lock-regression",
         )
-        .map_err(|error| error.message)?;
+        .map_err(|error| error.message().to_owned())?;
         for command in graph_snapshot_prune_cli_forms() {
             let mut arguments = vec!["ee", "--workspace", &workspace, "--json"];
             arguments.extend(command);
