@@ -151,8 +151,9 @@ def git_tracked(root: pathlib.Path) -> list[str]:
             capture_output=True,
             text=True,
             check=True,
+            timeout=30,
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         raise CannotAnswer(f"git ls-files failed in {root}: {exc}") from exc
     return [p for p in done.stdout.split("\0") if p]
 
@@ -448,6 +449,16 @@ def strip_shell_comment(line: str) -> str:
     return line
 
 
+def command_text(raw: str) -> str:
+    """Exclude standalone literal assignments, including recovery instructions."""
+    line = strip_shell_comment(raw).strip()
+    # A later use must establish execution. Keep substitutions and compound
+    # commands so e.g. result="$(./script.sh)" remains visible to the scan.
+    if re.fullmatch(r"""(?:(?:export|readonly)\s+)?[A-Za-z_]\w*=(?:'[^']*'|"[^"$`]*")""", line):
+        return ""
+    return line
+
+
 def is_message_context(line: str, position: int) -> bool:
     """True when the reference at `position` is an argument to a command that
     cannot execute anything.
@@ -480,10 +491,11 @@ def classify_shell(text: str, needles: dict[str, re.Pattern[str]]) -> dict[str, 
     for lineno, raw in enumerate(text.splitlines(), start=1):
         if ".sh" not in raw:
             continue
-        line = strip_shell_comment(raw)
-        if not line.strip():
+        line = command_text(raw)
+        if not line:
             continue
         for script, needle in needles.items():
+            # A single line can both announce and run the same script.
             for match in needle.finditer(line):
                 if is_message_context(line, match.start()):
                     verdict, why = "NAMED_SHELL", "argument to a message command"
@@ -492,7 +504,8 @@ def classify_shell(text: str, needles: dict[str, re.Pattern[str]]) -> dict[str, 
                 out.setdefault(script, []).append(
                     {"line": lineno, "verdict": verdict, "why": why}
                 )
-                break
+                if verdict == "EXEC_SHELL":
+                    break
     return out
 
 
@@ -681,8 +694,8 @@ def check_python_gate_wiring(root: pathlib.Path, tracked: list[str]) -> list[str
     for raw in verify_text.splitlines():
         if ".py" not in raw:
             continue
-        line = strip_shell_comment(raw)
-        if not line.strip():
+        line = command_text(raw)
+        if not line:
             continue
         for gate, needle in needles.items():
             for match in needle.finditer(line):
@@ -888,8 +901,8 @@ def _fixture(tmp: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
     _write(root, "Cargo.toml", "[package]\nname = \"fixture\"\n")
     for rel, body in files.items():
         _write(root, rel, body)
-    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
-    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True, timeout=30)
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True, timeout=30)
     return root
 
 
@@ -1099,6 +1112,24 @@ def self_test() -> int:
             root,
             EXIT_OK,
         )
+
+        for label, driver, status in (
+            ("recovery instructions are data", """NEXT='["run e2e_sample.sh"]' # help""", EXIT_OK),
+            ("exported instructions are data", 'export NOTE="try e2e_sample.sh"', EXIT_OK),
+            ("a second command executes", "NOTE='help'; ./scripts/e2e_sample.sh", EXIT_RED),
+            ("the invocation after echo counts", "echo e2e_sample.sh && ./scripts/e2e_sample.sh", EXIT_RED),
+            ("a substitution executes", 'result="$(./scripts/e2e_sample.sh)"', EXIT_RED),
+        ):
+            root = case(
+                {
+                    "scripts/e2e_sample.sh": SCRIPT,
+                    "tests/reader.rs": READER,
+                    REGISTRY_REL: DECL,
+                    "scripts/driver.sh": f"#!/usr/bin/env bash\n{driver}\n",
+                }
+            )
+            # The declaration of text-only coverage must go red on execution.
+            failed += not _arm(label, root, status)
 
         root = case(
             {
@@ -1499,11 +1530,12 @@ def self_test() -> int:
                     'run_stage "Control" "./scripts/e2e_control_shell.sh"\n'
                     "# python3 scripts/check-unwired.py is commented out\n"
                     'echo "skipping scripts/check-unwired.py"\n'
+                    "NEXT='python3 scripts/check-unwired.py'\n"
                 ),
             }
         )
         failed += not _arm(
-            "a scripts/check-*.py gate named only in a comment or echo in verify.sh is RED",
+            "a Python gate named only in comments, messages or assignments is RED",
             root,
             EXIT_RED,
         )
