@@ -1474,6 +1474,65 @@ def observed_locations(surface, items, inventory, path_by_session, record_counts
     return locations
 
 
+def cited_reader_bytes(corpus, location, digest):
+    """Reconstruct the reader view of one authored record from generate.py."""
+    relative, start, end = location
+    relative = pathlib.Path(relative)
+    if relative.is_absolute() or ".." in relative.parts or start != end:
+        identity_error("invalid citation record path or range")
+    path = pathlib.Path(corpus) / relative
+    assert_no_symlink_component(path, "citation record")
+    try:
+        with path.open("rb") as stream:
+            raw = next((line for n, line in enumerate(stream, 1) if n == start), b"")
+        text = raw.removesuffix(b"\n").decode()
+        if not text or excerpt_hash(text) != digest:
+            identity_error("cited record differs from admitted evidence")
+        record = json.loads(text)
+    except (OSError, ValueError, RecursionError):
+        identity_error("unreadable citation record")
+
+    # Ask byte offsets address TranscriptProjection::reader_text, including
+    # the role prefix. The generated Claude and Codex fixtures each put one
+    # message or summary on a line. Tool and reasoning records cannot qualify.
+    if not isinstance(record, dict):
+        identity_error("invalid citation record")
+    kind = record.get("type")
+    if kind == "summary":
+        role, body = "summary", record.get("summary")
+    else:
+        codex = kind == "response_item"
+        message = record.get("payload" if codex else "message")
+        role = message.get("role") if isinstance(message, dict) else None
+        if (role not in ("assistant", "user")
+                or (codex and message.get("type") != "message")
+                or (not codex and kind != role)):
+            identity_error("citation is not a reader message")
+        body = message.get("content")
+        if codex or role == "assistant":
+            block = body[0] if isinstance(body, list) and len(body) == 1 else None
+            expected = {"user": "input_text", "assistant": "output_text"}[role] if codex else "text"
+            if not isinstance(block, dict) or block.get("type") != expected:
+                identity_error("citation is not a reader text block")
+            body = block.get("text")
+    if not isinstance(body, str) or not body.strip():
+        identity_error("empty or invalid citation body")
+    return f"{role}: {body}".encode()
+
+
+def observed_ask(payload, question, inventory, sources, counts, corpus):
+    citations = checked_ask_citations(payload, question)
+    locations = observed_locations("citation", citations, inventory, sources, counts)
+    if inventory is not None:
+        for citation, loc in zip(citations, locations, strict=True):
+            digest = inventory[citation["evidenceId"]]["contentHash"]
+            reader = cited_reader_bytes(corpus, loc, digest)
+            span = citation["span"]
+            if reader[span["byteStart"]:span["byteEnd"]] != citation["text"].encode():
+                identity_error("Ask quote differs from its cited reader bytes")
+    return citations, locations
+
+
 def recovery_versions(content):
     # The generated corpus varies package versions between otherwise similar
     # incidents. Never fold digits when deciding equivalence.
@@ -2841,8 +2900,8 @@ def main():
         for q, result in zip(queries, per_query, strict=True):
             _, ap, elapsed = measure("ask." + q["id"], ["ask", q["query"]])
             data = ap["data"]
-            citations = checked_ask_citations(ap, q["query"])
-            citation_locs = observed_locations("citation", citations, inventory, path_by_session, record_counts)
+            citations, citation_locs = observed_ask(
+                ap, q["query"], inventory, path_by_session, record_counts, corpus)
             cited = [labels_hit(loc, equivalents) for loc in citation_locs]
             result["ask_seconds"] = elapsed
             if inventory is not None:
@@ -2856,8 +2915,7 @@ def main():
                 ask_cited_relevant += any(labels & set(q["relevant"]) for labels in cited)
         for index, query in enumerate(judgments["negative_queries"]):
             _, ap, _ = measure(f"negative.ask.{index}", ["ask", query])
-            citations = checked_ask_citations(ap, query)
-            observed_locations("citation", citations, inventory, path_by_session, record_counts)
+            observed_ask(ap, query, inventory, path_by_session, record_counts, corpus)
             if ap["data"]["abstained"]:
                 ask_negative_abstained += 1
         event("ask", answered=ask_answered, cited_relevant=ask_cited_relevant,
@@ -4211,6 +4269,45 @@ def self_test(ee=None, keep=False):
             checked_ask_citations(ask_record(sides=conflict), "which") == [quote, other])
         arm("abstention hints cannot become citations",
             checked_ask_citations(ask_record(abstained=True, nearestEvidence=[quote]), "which") == [])
+        sid = "sess_00000000000000000000000001"
+        filename = "ask-reader.jsonl"
+        records = [
+            dict(type="user", message=dict(role="user", content="é café")),
+            dict(type="response_item", payload=dict(type="message", role="assistant",
+                                                    content=[dict(type="output_text", text="tea")])),
+            dict(type="summary", summary="two drinks"),
+            dict(type="response_item", payload=dict(type="reasoning", summary="private")),
+        ]
+        path = pathlib.Path(scratch) / filename
+        generate.write_jsonl(path, records)
+        digests = [excerpt_hash(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+        def replay_quote(line, offset, text, source_digest=None):
+            key = f"ev_{line:026d}"
+            content = source_digest or digests[line - 1]
+            source = dict(original, sessionId=sid, startLine=line, endLine=line,
+                          contentHash=content, canonicalExcerptHash=content)
+            row = dict(cited, index=1, evidenceId=key, entityId=key, text=text,
+                       entityRevision=evidence_revision(key, content, 3, 7),
+                       provenanceUri=f"cass-session://{sid}#L{line}-{line}",
+                       span=dict(byteStart=offset, byteEnd=offset + len(text.encode())))
+            reply = ask_record(answerText="[1] " + text, citations=[row])
+            return observed_ask(reply, "which", {key: source}, {sid: filename},
+                                {filename: len(records)}, scratch)[1]
+
+        for line, offset, text in [(1, 9, "café"), (2, 0, "assistant: tea"), (3, 9, "two drinks")]:
+            arm(f"Ask reader bytes from authored record {line}",
+                replay_quote(line, offset, text) == [(filename, line, line)])
+        for label, args in [("same-length substitution", (1, 9, "latte")),
+                            ("shifted range", (1, 8, "café")),
+                            ("changed source digest", (1, 9, "café", digests[1])),
+                            ("reasoning record", (4, 0, "private"))]:
+            try:
+                replay_quote(*args)
+            except Harness:
+                arm("reject Ask " + label, True)
+            else:
+                arm("reject Ask " + label, False)
         for label, record in (
             ("wrong question", ask_record(**answer, question="other")),
             ("uncited answer", ask_record()),

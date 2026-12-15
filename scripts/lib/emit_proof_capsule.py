@@ -2458,8 +2458,8 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
             credited += useful
             packed += used
             _, response, seconds = measure("ask." + query["id"], ["ask", query["query"]])
-            citations = probe.checked_ask_citations(response, query["query"])
-            cited = probe.observed_locations("citation", citations, bindings, sources, counts)
+            citations, cited = probe.observed_ask(
+                response, query["query"], bindings, sources, counts, root / "corpus")
             abstained = response["data"]["abstained"]
             same(row["ask_seconds"], seconds, "Ask wall time")
             if bindings is not None:
@@ -2475,8 +2475,7 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
         abstentions = flagged = 0
         for index, question in enumerate(negatives):
             _, response, _ = measure(f"negative.ask.{index}", ["ask", question])
-            citations = probe.checked_ask_citations(response, question)
-            probe.observed_locations("citation", citations, bindings, sources, counts)
+            probe.observed_ask(response, question, bindings, sources, counts, root / "corpus")
             abstentions += response["data"]["abstained"]
             code, response, _ = measure(f"negative.search.{index}", ["search", question])
             hits = probe.measured_rows("search", code, response, "")
