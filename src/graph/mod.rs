@@ -7201,6 +7201,9 @@ fn compare_neighborhood_edges(
 }
 
 #[cfg(test)]
+pub(crate) use tests::snapshot_storage_fixture;
+
+#[cfg(test)]
 mod tests {
     use crate::core::graph_audit::{
         RESULT_EVICTED_ACTION, SNAPSHOT_ARCHIVED_ACTION, SNAPSHOT_REFRESHED_ACTION,
@@ -10548,6 +10551,134 @@ mod tests {
         }
     }
 
+    // Measure the production serializers and stored topology independently
+    // of algorithm runtime. The memory-link scores are deterministic inputs.
+    pub(crate) fn snapshot_storage_fixture(
+        workspace_id: &str,
+        graph_type: GraphSnapshotType,
+        version: u32,
+    ) -> TestResult<CreateGraphSnapshotInput> {
+        const N: usize = 5_000;
+        let memory = |i: usize| format!("mem_{:026}", i % N);
+        let topology = match graph_type {
+            GraphSnapshotType::MemoryLinks => {
+                let links = (0..3 * N)
+                    .map(|i| {
+                        stored_memory_link(
+                            &format!("link_{i:026}"),
+                            &memory(i),
+                            &memory(i + 1 + i / N),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let scores = (0..N)
+                    .map(|i| centrality_score(&memory(i), 0.0002, 0.125))
+                    .collect();
+                let mut report =
+                    centrality_report(super::CentralityRefreshStatus::Refreshed, scores);
+                (report.node_count, report.edge_count) = super::memory_link_snapshot_shape(&links);
+                let input = graph_result(super::graph_snapshot_persistence_input(
+                    &report,
+                    &links,
+                    &super::CentralityRefreshOptions::default(),
+                ))?;
+                super::TypedGraphSnapshotTopology {
+                    node_count: report.node_count,
+                    edge_count: report.edge_count,
+                    source_generation: input.source_generation,
+                    metrics_json: input.metrics_json,
+                }
+            }
+            GraphSnapshotType::CausalEvidence => {
+                let rows = (0..2 * N)
+                    .map(|i| super::CausalEvidenceGraphRow {
+                        edge_id: format!("cause_{i:026}"),
+                        failure_id: memory(i),
+                        candidate_cause_id: memory(i + 1 + i / N),
+                        contribution_score: 0.75,
+                        evidence_count: 2,
+                        computed_at: "2026-01-01T00:00:00Z".to_owned(),
+                        method: "direct".to_owned(),
+                    })
+                    .collect::<Vec<_>>();
+                let graph = graph_result(super::build_causal_evidence_graph_from_rows(&rows))?;
+                graph_result(super::typed_directed_graph_snapshot_topology(
+                    graph_type,
+                    &graph,
+                    rows.len(),
+                ))?
+            }
+            GraphSnapshotType::RevisionDag => {
+                let rows = (0..N)
+                    .map(|i| super::RevisionDagMemoryRow {
+                        memory_id: memory(i),
+                        logical_id: memory(0),
+                        valid_from: chrono::DateTime::UNIX_EPOCH,
+                        created_at: chrono::DateTime::UNIX_EPOCH,
+                    })
+                    .collect::<Vec<_>>();
+                let graph = graph_result(super::build_revision_dag_from_rows(&rows, &[]))?;
+                graph_result(super::typed_directed_graph_snapshot_topology(
+                    graph_type,
+                    &graph,
+                    rows.len(),
+                ))?
+            }
+            GraphSnapshotType::RuleProvenance => {
+                let rows = (0..2 * N)
+                    .map(|i| super::RuleProvenanceRow {
+                        rule_id: format!("rule_{:026}", (i + i / N) % 500),
+                        memory_id: memory(i),
+                        role: "support".to_owned(),
+                    })
+                    .collect::<Vec<_>>();
+                let graph = graph_result(super::build_rule_provenance_bipartite_from_rows(&rows))?;
+                graph_result(super::typed_undirected_graph_snapshot_topology(
+                    graph_type,
+                    &graph,
+                    rows.len(),
+                ))?
+            }
+            GraphSnapshotType::ContradictionSubgraph => {
+                let rows = (0..N)
+                    .map(|i| super::ContradictionSubgraphRow {
+                        link_id: format!("link_{i:026}"),
+                        src_memory_id: memory(i),
+                        dst_memory_id: memory(i + 1),
+                        relation: "contradicts".to_owned(),
+                        weight: 1.0,
+                        confidence: 0.75,
+                        directed: true,
+                        evidence_count: 1,
+                        source: "manual".to_owned(),
+                        typed_field: None,
+                        typed_value_hash: None,
+                        contribution_score: None,
+                    })
+                    .collect::<Vec<_>>();
+                let graph = graph_result(super::build_contradiction_subgraph_from_rows(&rows))?;
+                graph_result(super::typed_directed_graph_snapshot_topology(
+                    graph_type,
+                    &graph,
+                    rows.len(),
+                ))?
+            }
+            other => return Err(format!("no storage fixture for {other}")),
+        };
+        Ok(CreateGraphSnapshotInput {
+            workspace_id: workspace_id.to_owned(),
+            snapshot_version: version,
+            schema_version: super::GRAPH_EXPORT_SCHEMA_V1.to_owned(),
+            graph_type,
+            node_count: u32::try_from(topology.node_count).map_err(|error| error.to_string())?,
+            edge_count: u32::try_from(topology.edge_count).map_err(|error| error.to_string())?,
+            content_hash: super::graph_snapshot_content_hash(graph_type, &topology.metrics_json),
+            source_generation: topology.source_generation,
+            metrics_json: topology.metrics_json,
+            expires_at: None,
+        })
+    }
+
     #[test]
     fn memory_link_snapshot_shape_counts_unique_nodes_and_directed_edges() {
         let directed = stored_memory_link("link_directed", MEMORY_A, MEMORY_B);
@@ -12813,7 +12944,10 @@ mod tests {
                     ..Default::default()
                 },
             ))?;
-            assert_eq!(preview.centrality.status, super::CentralityRefreshStatus::DryRun);
+            assert_eq!(
+                preview.centrality.status,
+                super::CentralityRefreshStatus::DryRun
+            );
             assert!(preview.snapshot.is_none());
             assert_eq!(
                 connection
@@ -12838,7 +12972,10 @@ mod tests {
                 graph_type,
                 &options,
             ))?;
-            assert_eq!(report.centrality.status, super::CentralityRefreshStatus::EmptyGraph);
+            assert_eq!(
+                report.centrality.status,
+                super::CentralityRefreshStatus::EmptyGraph
+            );
             let replacement = report
                 .snapshot
                 .ok_or_else(|| format!("{graph_type} empty replacement missing"))?;
@@ -12850,7 +12987,11 @@ mod tests {
             assert_eq!(stored.id, replacement.id);
             assert_eq!(stored.status, GraphSnapshotStatus::Valid);
             assert_eq!(
-                (stored.node_count, stored.edge_count, stored.source_generation),
+                (
+                    stored.node_count,
+                    stored.edge_count,
+                    stored.source_generation
+                ),
                 (0, 0, 0)
             );
             assert_eq!(
@@ -12927,7 +13068,10 @@ mod tests {
         );
         assert!(
             connection
-                .is_lock_held(&super::graph_snapshot_write_lock_id(WORKSPACE_ID, graph_type))
+                .is_lock_held(&super::graph_snapshot_write_lock_id(
+                    WORKSPACE_ID,
+                    graph_type
+                ))
                 .map_err(|error| error.to_string())?
                 .is_none(),
             "source failure must release the refresh lock"

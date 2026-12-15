@@ -6832,11 +6832,11 @@ impl ManualRunner {
             .iter()
             .map(|candidate| {
                 json!({
-                    "snapshotId": candidate.snapshot.id.as_str(),
-                    "snapshotVersion": candidate.snapshot.snapshot_version,
-                    "createdAt": candidate.snapshot.created_at.as_str(),
+                    "snapshotId": candidate.id.as_str(),
+                    "snapshotVersion": candidate.snapshot_version,
+                    "createdAt": candidate.created_at.as_str(),
                     "metricsBytes": candidate.metrics_bytes,
-                    "contentHash": candidate.snapshot.content_hash.as_str(),
+                    "contentHash": candidate.content_hash.as_str(),
                 })
             })
             .collect::<Vec<_>>();
@@ -8780,13 +8780,13 @@ fn graph_algorithm_result_counts_for_prune_candidates(
     candidates
         .iter()
         .map(|candidate| {
-            match conn.list_graph_algorithm_results(workspace_id, &candidate.snapshot.id, None) {
-                Ok(rows) => usize_to_u64(rows.len()),
+            match conn.count_graph_algorithm_results(workspace_id, &candidate.id) {
+                Ok(count) => count,
                 Err(error) => {
                     tracing::warn!(
                         target: "ee::steward",
                         workspace_id,
-                        snapshot_id = candidate.snapshot.id.as_str(),
+                        snapshot_id = candidate.id.as_str(),
                         error = %error,
                         "graph snapshot prune could not count graph algorithm result cache rows before deletion"
                     );
@@ -17308,7 +17308,7 @@ mod tests {
                     .map_err(|error| error.to_string())?;
                 ensure(before_cutoff.len(), 1, "cutoff equality is retained")?;
                 ensure(
-                    before_cutoff[0].snapshot.id.as_str(),
+                    before_cutoff[0].id.as_str(),
                     ids[0],
                     "only the strictly older same-family row is eligible",
                 )?;

@@ -45076,12 +45076,27 @@ pub struct StoredGraphSnapshot {
     pub status: GraphSnapshotStatus,
 }
 
-/// A graph snapshot row eligible for archived-row pruning.
+/// Prune previews need metadata only. A batch may contain thousands of
+/// snapshots, each with a multi-megabyte metrics payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphSnapshotPruneCandidate {
-    pub snapshot: StoredGraphSnapshot,
+    pub id: String,
+    pub snapshot_version: u32,
+    pub created_at: String,
+    pub content_hash: String,
     pub metrics_bytes: u64,
 }
+
+// The steward emits whole-second Z cutoffs. Stored UTC timestamps can
+// have fractions and numeric offsets, so text order can expire a newer
+// snapshot. Keep the preview and deletion on the same chronological window.
+// Reject bare numbers (also valid Julian days) and leave parse failures alone.
+const GRAPH_SNAPSHOT_PRUNE_WINDOW: &str = "
+    FROM graph_snapshots
+    WHERE workspace_id = ?1 AND graph_type = ?2 AND status = 'archived'
+      AND created_at LIKE '____-__-__T__:__:__%'
+      AND julianday(created_at) < julianday(?3)
+    ORDER BY julianday(created_at) ASC, snapshot_version ASC, id ASC LIMIT ?4";
 
 /// Input for creating a new graph snapshot.
 #[derive(Debug, Clone)]
@@ -45425,7 +45440,9 @@ impl DbConnection {
     ) -> Result<Vec<GraphSnapshotPruneCandidate>> {
         let rows = self.query_for(
             DbOperation::Query,
-            "SELECT id, workspace_id, snapshot_version, schema_version, graph_type, node_count, edge_count, metrics_json, content_hash, source_generation, created_at, expires_at, status FROM graph_snapshots WHERE workspace_id = ?1 AND graph_type = ?2 AND status = 'archived' AND created_at < ?3 ORDER BY created_at ASC, snapshot_version ASC, id ASC LIMIT ?4",
+            &format!(
+                "SELECT id, snapshot_version, created_at, content_hash, length(CAST(metrics_json AS BLOB)) {GRAPH_SNAPSHOT_PRUNE_WINDOW}"
+            ),
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(graph_type.as_str().to_string()),
@@ -45439,6 +45456,27 @@ impl DbConnection {
             .collect()
     }
 
+    /// Count cache rows subject to cascade without loading algorithm output.
+    pub(crate) fn count_graph_algorithm_results(
+        &self,
+        workspace_id: &str,
+        snapshot_id: &str,
+    ) -> Result<u64> {
+        let rows = self.query_for(
+            DbOperation::Query,
+            "SELECT COUNT(*) FROM graph_algorithm_results WHERE workspace_id = ?1 AND snapshot_id = ?2",
+            &[
+                Value::Text(workspace_id.to_owned()),
+                Value::Text(snapshot_id.to_owned()),
+            ],
+        )?;
+        let row = rows.first().ok_or_else(|| DbError::MalformedRow {
+            operation: DbOperation::Query,
+            message: "graph algorithm result count returned no row".to_owned(),
+        })?;
+        required_u64(row, 0, DbOperation::Query, "graph_algorithm_result_count")
+    }
+
     /// Delete archived graph snapshots that are older than the retention cutoff.
     pub fn prune_archived_graph_snapshots(
         &self,
@@ -45449,7 +45487,9 @@ impl DbConnection {
     ) -> Result<u64> {
         self.execute_for(
             DbOperation::Execute,
-            "DELETE FROM graph_snapshots WHERE id IN (SELECT id FROM graph_snapshots WHERE workspace_id = ?1 AND graph_type = ?2 AND status = 'archived' AND created_at < ?3 ORDER BY created_at ASC, snapshot_version ASC, id ASC LIMIT ?4)",
+            &format!(
+                "DELETE FROM graph_snapshots WHERE id IN (SELECT id {GRAPH_SNAPSHOT_PRUNE_WINDOW})"
+            ),
             &[
                 Value::Text(workspace_id.to_string()),
                 Value::Text(graph_type.as_str().to_string()),
@@ -45714,15 +45754,12 @@ fn stored_graph_snapshot_from_row(row: &Row) -> Result<StoredGraphSnapshot> {
 fn stored_graph_snapshot_prune_candidate_from_row(
     row: &Row,
 ) -> Result<GraphSnapshotPruneCandidate> {
-    let snapshot = stored_graph_snapshot_from_row(row)?;
-    let metrics_bytes =
-        u64::try_from(snapshot.metrics_json.len()).map_err(|_| DbError::MalformedRow {
-            operation: DbOperation::Query,
-            message: "graph snapshot metrics_json length exceeds u64".to_string(),
-        })?;
     Ok(GraphSnapshotPruneCandidate {
-        snapshot,
-        metrics_bytes,
+        id: required_text(row, 0, DbOperation::Query, "id")?.to_owned(),
+        snapshot_version: required_u32(row, 1, DbOperation::Query, "snapshot_version")?,
+        created_at: required_text(row, 2, DbOperation::Query, "created_at")?.to_owned(),
+        content_hash: required_text(row, 3, DbOperation::Query, "content_hash")?.to_owned(),
+        metrics_bytes: required_u64(row, 4, DbOperation::Query, "metrics_bytes")?,
     })
 }
 
@@ -56407,7 +56444,9 @@ mod tests {
                         graph_type,
                         node_count: snapshot_version,
                         edge_count: snapshot_version.saturating_sub(1),
-                        metrics_json: format!(r#"{{"snapshotVersion":{snapshot_version}}}"#),
+                        metrics_json: format!(
+                            r#"{{"snapshotVersion":{snapshot_version},"label":"雪"}}"#
+                        ),
                         content_hash: format!("blake3:graph-snapshot-prune-{snapshot_version}"),
                         source_generation: snapshot_version,
                         expires_at: None,
@@ -56458,7 +56497,19 @@ mod tests {
 
         let old_created_at = "2026-05-01T00:00:00+00:00";
         let fresh_created_at = "2026-05-10T00:00:00+00:00";
-        let cutoff = "2026-05-08T00:00:00+00:00";
+        let cutoff = "2026-05-08T00:00:00Z";
+        let protected = [
+            (7, "2026-05-08T00:00:00+00:00"),
+            (8, "2026-05-08T00:00:00.500+00:00"),
+            (9, "2026-05-07T23:45:00-01:00"),
+            (10, "0"),
+            (11, "0000-xx-xxT00:00:00Z"),
+        ];
+        for (version, timestamp) in protected {
+            let id = graph_snapshot_fixture_id(&format!("retain_{version}"));
+            insert_snapshot(&id, version, GraphSnapshotType::MemoryLinks)?;
+            set_status_and_created_at(&id, GraphSnapshotStatus::Archived, timestamp)?;
+        }
         set_status_and_created_at(
             &old_archived_id,
             GraphSnapshotStatus::Archived,
@@ -56490,13 +56541,13 @@ mod tests {
         )?;
         ensure_equal(&candidates.len(), &1, "candidate count")?;
         ensure_equal(
-            &candidates[0].snapshot.id.as_str(),
+            &candidates[0].id.as_str(),
             &old_archived_id.as_str(),
             "only old archived same-type snapshot is eligible",
         )?;
         ensure_equal(
             &candidates[0].metrics_bytes,
-            &u64::try_from(candidates[0].snapshot.metrics_json.len())
+            &u64::try_from(r#"{"snapshotVersion":1,"label":"雪"}"#.len())
                 .map_err(|_| TestFailure::new("metrics_json length overflow"))?,
             "candidate metrics byte count",
         )?;
@@ -56534,13 +56585,20 @@ mod tests {
         )?;
         ensure_equal(&second_prune, &0, "second prune is idempotent")?;
 
+        for (version, timestamp) in protected {
+            let id = graph_snapshot_fixture_id(&format!("retain_{version}"));
+            ensure(
+                connection.get_graph_snapshot(&id)?.is_some(),
+                format!("pruning must retain snapshot at {timestamp}"),
+            )?;
+        }
+
         connection.close()?;
         Ok(())
     }
 
     #[test]
     fn graph_snapshot_storage_footprint_5k_fixture_stays_under_budget() -> TestResult {
-        const MEMORY_COUNT: u32 = 5_000;
         const PER_FAMILY_BUDGET_BYTES: u64 = 50 * 1024 * 1024;
         const TOTAL_BUDGET_BYTES: u64 = 250 * 1024 * 1024;
 
@@ -56556,51 +56614,39 @@ mod tests {
             },
         )?;
 
-        for (version, graph_type, edge_factor) in [
-            (1, GraphSnapshotType::MemoryLinks, 3),
-            (2, GraphSnapshotType::CausalEvidence, 2),
-            (3, GraphSnapshotType::RevisionDag, 1),
-            (4, GraphSnapshotType::RuleProvenance, 2),
-            (5, GraphSnapshotType::ContradictionSubgraph, 1),
-        ] {
-            let edge_count = MEMORY_COUNT.saturating_mul(edge_factor);
-            let metrics_json = format!(
-                r#"{{"fixtureMemoryCount":{MEMORY_COUNT},"graphType":"{}","nodeCount":{MEMORY_COUNT},"edgeCount":{edge_count},"encoding":"summary_only","contract":"bd-bife.7.storage_footprint"}}"#,
-                graph_type.as_str()
-            );
-            ensure(
-                u64::try_from(metrics_json.len())
-                    .map_err(|_| TestFailure::new("metrics_json length overflow"))?
-                    <= PER_FAMILY_BUDGET_BYTES,
-                format!(
-                    "{} metrics_json exceeds per-family budget",
-                    graph_type.as_str()
-                ),
-            )?;
-            let snapshot_id = graph_snapshot_fixture_id(&format!("footprint_family_{version}"));
-            connection.insert_graph_snapshot(
-                &snapshot_id,
-                &CreateGraphSnapshotInput {
-                    workspace_id: workspace_id.to_string(),
-                    snapshot_version: version,
-                    schema_version: "ee.graph.snapshot.v1".to_string(),
-                    graph_type,
-                    node_count: MEMORY_COUNT,
-                    edge_count,
-                    metrics_json,
-                    content_hash: format!("blake3:graph-snapshot-footprint-{version}"),
-                    source_generation: version,
-                    expires_at: None,
-                },
-            )?;
-        }
-
-        let snapshots = connection.list_graph_snapshots(workspace_id, None, 10)?;
-        ensure_equal(&snapshots.len(), &5, "snapshot family count")?;
         let mut total_bytes = 0_u64;
-        for snapshot in &snapshots {
+        for (version, graph_type, nodes, edges) in [
+            (1, GraphSnapshotType::MemoryLinks, 5_000, 15_000),
+            (2, GraphSnapshotType::CausalEvidence, 5_000, 10_000),
+            (3, GraphSnapshotType::RevisionDag, 5_000, 4_999),
+            (4, GraphSnapshotType::RuleProvenance, 5_500, 10_000),
+            (5, GraphSnapshotType::ContradictionSubgraph, 5_000, 5_000),
+        ] {
+            let input = crate::graph::snapshot_storage_fixture(workspace_id, graph_type, version)
+                .map_err(TestFailure::new)?;
+            ensure_equal(&input.node_count, &nodes, "5k fixture node count")?;
+            ensure_equal(&input.edge_count, &edges, "5k fixture edge count")?;
+            let snapshot_id = graph_snapshot_fixture_id(&format!("footprint_family_{version}"));
+            connection.insert_graph_snapshot(&snapshot_id, &input)?;
+            let snapshot = connection
+                .get_latest_graph_snapshot(workspace_id, graph_type)?
+                .ok_or_else(|| TestFailure::new("missing stored graph snapshot"))?;
+            ensure(
+                snapshot.metrics_json == input.metrics_json,
+                "metrics round trip",
+            )?;
             let metrics_bytes = u64::try_from(snapshot.metrics_json.len())
                 .map_err(|_| TestFailure::new("metrics_json length overflow"))?;
+            eprintln!("graph_snapshot_5k family={graph_type} bytes={metrics_bytes}");
+            let value: serde_json::Value = serde_json::from_str(&snapshot.metrics_json)
+                .map_err(|error| TestFailure::new(error.to_string()))?;
+            for (name, count) in [("nodes", nodes), ("edges", edges)] {
+                let actual = value["graph"][name].as_array().map(Vec::len);
+                ensure(
+                    actual == usize::try_from(count).ok(),
+                    format!("expected {count} {name} in {graph_type} payload, got {actual:?}"),
+                )?;
+            }
             ensure(
                 metrics_bytes <= PER_FAMILY_BUDGET_BYTES,
                 format!(
@@ -56608,7 +56654,7 @@ mod tests {
                     snapshot.graph_type.as_str()
                 ),
             )?;
-            total_bytes = total_bytes.saturating_add(metrics_bytes);
+            total_bytes += metrics_bytes;
         }
         ensure(
             total_bytes <= TOTAL_BUDGET_BYTES,
