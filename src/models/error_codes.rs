@@ -147,6 +147,15 @@ pub const CONFIG_UNAVAILABLE: ErrorCode = ErrorCode {
     ),
 };
 
+/// Structurally valid workspace TOML contains a retired key requiring a
+/// format-preserving update.
+pub const CONFIG_ATOMIC_REWRITE_NEEDED: ErrorCode = ErrorCode {
+    id: "EE-E105",
+    category: ErrorCategory::Configuration,
+    description: "Workspace configuration contains a retired key that requires a format-preserving update",
+    default_repair: Some("ee config show --workspace . --json"),
+};
+
 // Storage errors (EE-E200 - EE-E299)
 pub const DATABASE_NOT_FOUND: ErrorCode = ErrorCode {
     id: "EE-E200",
@@ -222,6 +231,20 @@ pub const STATE_PERMISSIONS_UNAVAILABLE: ErrorCode = ErrorCode {
     default_repair: Some(
         "Inspect the reported state path and access failure; resolve symlinks or unexpected file types explicitly before rerunning doctor",
     ),
+};
+
+pub const BEADS_JSONL_DRIFT: ErrorCode = ErrorCode {
+    id: "EE-E210",
+    category: ErrorCategory::Storage,
+    description: "Beads JSONL export has drifted from the authoritative tracker database",
+    default_repair: Some("br sync --flush-only"),
+};
+
+pub const SNAPSHOT_BACKUP_OWED: ErrorCode = ErrorCode {
+    id: "EE-E211",
+    category: ErrorCategory::Storage,
+    description: "A pre-mutation snapshot backup is owed before applying pending store changes",
+    default_repair: Some("ee backup create --workspace . --json"),
 };
 
 // Search index errors (EE-E300 - EE-E399)
@@ -403,6 +426,13 @@ pub const CASS_UNAVAILABLE: ErrorCode = ErrorCode {
     default_repair: Some("Check cass installation"),
 };
 
+pub const AGENT_COORDINATION_STALE_LEASE: ErrorCode = ErrorCode {
+    id: "EE-E509",
+    category: ErrorCategory::UnsatisfiedDegradedMode,
+    description: "An expired workspace reservation marker remains on disk",
+    default_repair: Some("ee doctor --fix --workspace . --json"),
+};
+
 /// All registered error codes for enumeration.
 pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     // Usage
@@ -416,6 +446,7 @@ pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     CONFIG_INVALID_VALUE,
     WORKSPACE_IDENTITY_MISMATCH,
     CONFIG_UNAVAILABLE,
+    CONFIG_ATOMIC_REWRITE_NEEDED,
     // Storage
     DATABASE_NOT_FOUND,
     DATABASE_LOCKED,
@@ -427,6 +458,8 @@ pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     DATABASE_UNAVAILABLE,
     STATE_PERMISSIONS_TOO_PERMISSIVE,
     STATE_PERMISSIONS_UNAVAILABLE,
+    BEADS_JSONL_DRIFT,
+    SNAPSHOT_BACKUP_OWED,
     // Search index
     INDEX_NOT_FOUND,
     INDEX_STALE,
@@ -457,6 +490,7 @@ pub const ALL_ERROR_CODES: &[ErrorCode] = &[
     CASS_NOT_FOUND,
     CASS_DEGRADED,
     CASS_UNAVAILABLE,
+    AGENT_COORDINATION_STALE_LEASE,
 ];
 
 /// Look up an error code by its stable ID (e.g., "EE-E001").

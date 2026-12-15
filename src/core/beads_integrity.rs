@@ -873,7 +873,7 @@ fn safe_repair_candidate_for_report(
         && merge_artifact_paths.is_empty()
 }
 
-fn is_benign_beads_merge_base_artifact(path: &str) -> bool {
+pub(crate) fn is_benign_beads_merge_base_artifact(path: &str) -> bool {
     matches!(path, "beads.base.jsonl" | ".beads/beads.base.jsonl")
 }
 

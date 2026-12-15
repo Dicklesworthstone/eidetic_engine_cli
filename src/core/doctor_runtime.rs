@@ -165,6 +165,15 @@ pub enum DoctorRuntimeError {
         finish_error: Box<DoctorRuntimeError>,
         state_error: Box<DoctorRuntimeError>,
     },
+    /// Pre-application workspace or evidence revalidation failed because the
+    /// underlying state changed after planning or no longer authorizes the
+    /// planned action (e.g., renewed lease, altered source file, changed
+    /// tracker authority).
+    PreconditionFailed {
+        finding: &'static str,
+        path: PathBuf,
+        reason: String,
+    },
     /// The fixer planned a write but the target's current bytes already match
     /// the desired bytes. Not an error — the caller can treat this as
     /// "idempotent no-op".
@@ -292,6 +301,15 @@ impl std::fmt::Display for DoctorRuntimeError {
                 f,
                 "doctor finalization failed ({finish_error}); additionally failed to persist terminal run state ({state_error})"
             ),
+            Self::PreconditionFailed {
+                finding,
+                path,
+                reason,
+            } => write!(
+                f,
+                "doctor refused {finding} for {}: precondition no longer holds ({reason})",
+                path.display()
+            ),
             Self::NoOpIdempotent => {
                 write!(f, "idempotent no-op: target already in desired state")
             }
@@ -328,6 +346,7 @@ impl DoctorRuntimeError {
             Self::UndoStateDrifted { .. } => "doctor_undo_state_drifted",
             Self::UndoBackupCorrupt { .. } => "doctor_undo_backup_corrupt",
             Self::FinishStateUpdateFailed { .. } => "doctor_finish_state_update_failed",
+            Self::PreconditionFailed { .. } => "doctor_precondition_failed",
             Self::NoOpIdempotent => "doctor_runtime_noop",
         }
     }
@@ -342,6 +361,7 @@ impl DoctorRuntimeError {
             Self::ConcurrencyLost { .. }
             | Self::InvalidBlastRadius { .. }
             | Self::DryRunNotUndoable { .. }
+            | Self::PreconditionFailed { .. }
             | Self::NoOpIdempotent => DoctorRuntimeFailureClass::Configuration,
             Self::BackupDirUnwritable { .. }
             | Self::Io { .. }
@@ -2458,16 +2478,14 @@ impl CapabilitiesReport {
             ],
             fix_dispatch: super::doctor_fixers::FIX_DISPATCHED_FINDINGS
                 .iter()
-                .filter_map(|finding| {
-                    super::doctor_fixers::fix_dispatch_for_finding(workspace, finding)
-                })
-                .map(|dispatch| FixDispatchEntry {
-                    finding: dispatch.finding_code,
-                    op_kind: dispatch.op.kind_str(),
-                    effect: if dispatch.op.is_advisory() {
-                        "guidance"
-                    } else {
+                .filter_map(|finding| super::doctor_fixers::fix_capability_for_finding(finding))
+                .map(|capability| FixDispatchEntry {
+                    finding: capability.finding,
+                    op_kind: capability.op_kind,
+                    effect: if capability.fix_mode == super::doctor_fixers::FixMode::AutoRepair {
                         "repair"
+                    } else {
+                        "guidance"
                     },
                 })
                 .collect(),

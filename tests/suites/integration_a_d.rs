@@ -201,6 +201,8 @@ mod docs_bootstrap_guards;
 mod docs_schemas_match_responses;
 #[path = "../doctor_capabilities_golden_e2e.rs"]
 mod doctor_capabilities_golden_e2e;
+#[path = "../doctor_evidence_dispatch_e2e.rs"]
+mod doctor_evidence_dispatch_e2e;
 #[path = "../doctor_fixtures_contract.rs"]
 mod doctor_fixtures_contract;
 #[path = "../doctor_runtime_e2e.rs"]

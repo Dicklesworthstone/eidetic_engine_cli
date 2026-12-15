@@ -281,10 +281,33 @@ linked neighbors outside the active workspace scope are ignored and reported via
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `output.profile` | enum | `"balanced"` | `"compact"`, `"balanced"`, `"grounding"`, `"orientation"`, `"wide"`, `"thorough"`, `"submodular"` (`"custom"` recognized but not implemented) |
+| `output.profile` | enum | `"balanced"` | `"compact"`, `"balanced"`, `"grounding"`, `"orientation"`, `"wide"`, `"thorough"`, `"submodular"`, or `"custom"` (requires `output.profileRef`) |
+| `output.profileRef` | object | - | Versioned named context profile reference (`version`: `"ee.context.profile_ref.v1"`, `name`, `source`) resolved before retrieval from `.ee/` or an explicit `--profile-source` file |
 | `output.format` | enum | `"json"` | Hint for renderer selection |
 | `output.fields` | enum | `"standard"` | `"minimal"`, `"summary"`, `"standard"`, `"full"` (validated; projection controlled by `--fields` CLI flag) |
 | `output.explain` | bool | false | Include scoring/selection explanations (JSON packs include `selectionAudit` and per-item `why` by default; setting `true` emits an informational degradation confirming this) |
+
+#### Named Context Profiles (`output.profile: "custom"` + `output.profileRef`)
+
+```json
+{
+  "output": {
+    "profile": "custom",
+    "profileRef": {
+      "version": "ee.context.profile_ref.v1",
+      "name": "team_grounding",
+      "source": ".ee/context-profiles.json"
+    }
+  }
+}
+```
+
+Named profiles load from a bounded (`<= 64 KiB`, `<= 64` entries) `ee.context.profile_set.v1` JSON file inside `<workspace>/.ee/` (no symlinks, no `..`) or from an explicit file approved by the caller via `--profile-source <PATH>`. When `--profile-source` is supplied, only that exact file is permitted and workspace `.ee/` discovery is disabled.
+
+- Named profiles may extend built-ins or sibling profiles in the same approved file (bounded depth `<= 8`, cycles refused).
+- Named profiles may tighten `maxTokens` or `candidatePool`/`maxCandidatePool` relative to the effective request ceiling, but any attempted budget increase is refused with `ERR_CONTEXT_PROFILE_BUDGET_INCREASE`.
+- Bare `output.profile: "custom"` without `output.profileRef` returns `ERR_UNSUPPORTED_FEATURE` and never silently falls back to a built-in profile.
+- Every resolved named profile computes a canonical `policyDigest` included in L2 cache keys, pack hashes, selection ledgers, and `--since` delta compatibility checks (`context_delta_profile_policy_drift` triggers a full-pack fallback whenever a profile's definition changes).
 
 ### Retrieval Speed
 
@@ -401,8 +424,16 @@ expected availability. In `ee.query.v1`, this currently applies to non-hybrid
 | `ERR_INVALID_OPERATOR` | Unknown filter operator |
 | `ERR_UNSAFE_PATH` | Path traversal or injection attempt |
 | `ERR_INCOMPATIBLE_FIELDS` | Conflicting field combination |
-| `ERR_UNSUPPORTED_FEATURE` | Recognized but unimplemented feature |
+| `ERR_UNSUPPORTED_FEATURE` | Recognized but unimplemented feature (including bare `output.profile: "custom"` without `output.profileRef`) |
 | `ERR_ZERO_BUDGET` | Token budget or candidate pool is zero |
+| `ERR_UNKNOWN_CONTEXT_PROFILE_VERSION` | Unrecognized `output.profileRef.version` or profile set schema |
+| `ERR_UNKNOWN_CONTEXT_PROFILE` | Requested named context profile or `extends` target not found in approved source |
+| `ERR_CONTEXT_PROFILE_SOURCE_NOT_FOUND` | Approved named context profile source file does not exist |
+| `ERR_CONTEXT_PROFILE_SOURCE_UNAPPROVED` | Profile source omitted, outside `.ee/`, symlinked, or mismatched with `--profile-source` |
+| `ERR_MALFORMED_CONTEXT_PROFILE` | Profile set JSON malformed, oversized, or contains unknown fields |
+| `ERR_CONTEXT_PROFILE_CYCLE` | Cyclic or over-deep `extends` inheritance chain in named context profiles |
+| `ERR_INVALID_CONTEXT_PROFILE` | Invalid profile values (`sectionMix`, `objective`, `hitsBoostWeights`, or built-in + `profileRef` conflict) |
+| `ERR_CONTEXT_PROFILE_BUDGET_INCREASE` | Named context profile attempted to raise `maxTokens` or `candidatePool` above effective ceiling |
 
 ---
 
@@ -592,7 +623,8 @@ This schema **does not**:
 | `budget.maxTokens` | **Implemented** | Token budget for context pack |
 | `budget.candidatePool` | **Implemented** | Candidate pool size |
 | `budget.maxResults` | **Implemented** | Caps candidates admitted to pack assembly |
-| `output.profile` | **Implemented** | compact, balanced, grounding, orientation, thorough, submodular |
+| `output.profile` | **Implemented** | compact, balanced, grounding, orientation, wide, thorough, submodular, and custom (with `output.profileRef`) |
+| `output.profileRef` | **Implemented** | Versioned named profile reference (`ee.context.profile_ref.v1`) resolved before retrieval from `.ee/` or `--profile-source` |
 | `output.format` | **Implemented** | json, markdown, toon, human, jsonl, compact, hook |
 | `output.fields` | Validated | Projection controlled by `--fields` CLI flag |
 | `output.explain` | **Implemented** | Accepted; JSON packs already include selection audits and per-item `why` |

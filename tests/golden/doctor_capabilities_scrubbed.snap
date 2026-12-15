@@ -110,6 +110,26 @@
       "finding": "policy_safety_inconsistent",
       "op_kind": "manual",
       "effect": "guidance"
+    },
+    {
+      "finding": "beads_jsonl_drift",
+      "op_kind": "rewrite_jsonl",
+      "effect": "guidance"
+    },
+    {
+      "finding": "workspace_config_atomic_rewrite_needed",
+      "op_kind": "atomic_rewrite_toml",
+      "effect": "guidance"
+    },
+    {
+      "finding": "agent_coordination_stale_lease",
+      "op_kind": "quarantine_by_rename",
+      "effect": "repair"
+    },
+    {
+      "finding": "snapshot_backup_owed",
+      "op_kind": "snapshot_backup",
+      "effect": "guidance"
     }
   ],
   "exit_codes": [

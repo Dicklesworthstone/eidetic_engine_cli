@@ -3822,6 +3822,11 @@ mod clap_derived_pack_args {
         #[arg(long, short = 'p')]
         pub profile: Option<String>,
 
+        /// Approved named context profile definition file for query-file `output.profileRef`.
+        /// When set, only this exact file is permitted and workspace `.ee/` discovery is disabled.
+        #[arg(long = "profile-source", value_name = "PATH")]
+        pub profile_source: Option<PathBuf>,
+
         /// Boost memories linked to this changed symbol; repeat for multiple selectors.
         /// Needs a QUERY: the --query-file path has no changed-symbol input.
         #[arg(long = "changed-symbol", value_name = "SYMBOL", action = ArgAction::Append, requires = "query")]
@@ -4095,6 +4100,11 @@ pub struct PackBuildArgs {
     #[arg(long, short = 'p')]
     pub profile: Option<String>,
 
+    /// Approved named context profile definition file for query-file `output.profileRef`.
+    /// When set, only this exact file is permitted and workspace `.ee/` discovery is disabled.
+    #[arg(long = "profile-source", value_name = "PATH")]
+    pub profile_source: Option<PathBuf>,
+
     /// Pack output profile: lean, standard, or verbose.
     #[arg(long = "pack-profile", value_enum)]
     pub pack_profile: Option<PackOutputProfileArg>,
@@ -4122,6 +4132,25 @@ pub struct PackBuildArgs {
     /// Assemble context without writing pack_records, audit rows, or L2 cache entries.
     #[arg(long = "read-only", alias = "no-persist", action = ArgAction::SetTrue)]
     pub read_only: bool,
+
+    /// Prior pack hash to delta against, or `last` to resolve this agent's
+    /// most recent recorded baseline (requires EE_AGENT_NAME). JSON responses
+    /// only; other formats emit the full pack with a degraded notice.
+    #[arg(long, value_name = "PACK_HASH")]
+    pub since: Option<String>,
+
+    /// Maximum serialized delta bytes before falling back to the full pack.
+    /// Includes the trailing line ending; does not limit full-pack responses.
+    #[arg(long = "max-delta-bytes", value_name = "BYTES")]
+    pub max_delta_bytes: Option<u64>,
+
+    /// Task scope for baseline recording and `--since last` resolution.
+    #[arg(long = "task-key", value_name = "KEY")]
+    pub task_key: Option<String>,
+
+    /// Skip recording this pack as the agent's `--since last` baseline.
+    #[arg(long = "no-baseline-write", action = ArgAction::SetTrue)]
+    pub no_baseline_write: bool,
 
     /// Exclude sentinel-backed memories unless their latest sentinel checks are fresh and passing.
     #[arg(long = "require-fresh-sentinels", action = ArgAction::SetTrue)]
@@ -4244,6 +4273,7 @@ impl PackArgs {
             read_fence: self.read_fence,
             strict_read_fence: self.strict_read_fence,
             profile: self.profile.clone(),
+            profile_source: self.profile_source.clone(),
             pack_profile: self.pack_profile,
             resource_profile: self.resource_profile,
             cursor: self.cursor.clone(),
@@ -4252,6 +4282,10 @@ impl PackArgs {
             no_skipped: self.no_skipped,
             no_meta: self.no_meta,
             read_only: self.read_only,
+            since: self.since.clone(),
+            max_delta_bytes: self.max_delta_bytes,
+            task_key: self.task_key.clone(),
+            no_baseline_write: self.no_baseline_write,
             require_fresh_sentinels: self.require_fresh_sentinels,
             no_lod: self.no_lod,
             include_non_affecting_degradations: self.include_non_affecting_degradations,
@@ -15158,7 +15192,7 @@ where
                 .unwrap_or_else(|error| {
                     crate::core::agent_detect::AgentInventoryReport::unavailable(&error)
                 });
-                let plan = report.to_fix_plan_with_agent_inventory(&agent_inventory);
+                let plan = report.to_fix_plan_for_workspace(Some(&workspace), &agent_inventory);
                 match cli.renderer() {
                     output::Renderer::Human | output::Renderer::Markdown => {
                         write_stdout(stdout, &output::render_fix_plan_human(&plan))
@@ -18396,6 +18430,7 @@ fn pack_quality_actuals_for_cases(
             baseline_write: None,
             no_lod: false,
         };
+        let mut named_profile_input = None;
         if case.query_surface.kind == "query_file" {
             let query_path = resolve_pack_quality_input(
                 fixture_path,
@@ -18411,10 +18446,14 @@ fn pack_quality_actuals_for_cases(
             options.max_results = request.max_results;
             options.speed = request.speed;
             options.filters = request.filters;
+            named_profile_input = request.profile_ref.map(|reference| {
+                crate::core::named_context_profile::NamedContextProfileInput::new(reference, None)
+            });
         }
-        let response = crate::core::context::run_fixture_context_pack(
+        let response = crate::core::context::run_fixture_context_pack_with_named_profile(
             &options,
             eval_embedder_stack().fast_arc(),
+            named_profile_input.as_ref(),
         )
         .map_err(|error| match error {
             crate::core::context::ContextPackError::Cancelled(reason) => {
@@ -24641,6 +24680,8 @@ struct DoctorFixerResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     action_sequence: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<crate::core::doctor_fixers::FixEvidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
 
@@ -24685,18 +24726,19 @@ fn doctor_fix_checks(
     checks: &[crate::core::doctor::CheckResult],
 ) -> DoctorFixCommandResult {
     use crate::core::doctor_fixers::{
-        fix_dispatch_for_finding, fix_finding_for_check, store_unreadable, unresolved_core_checks,
+        fix_dispatch_for_finding, fix_finding_for_check, store_unreadable,
+        unresolved_core_checks_for_workspace,
     };
 
-    // bd-xa6ud / bd-wswg0: an empty or unreadable store gets guidance for the
-    // database, and the repairs that read it are skipped. The rule lives in
-    // the one dispatch table `--fix-plan` also reads (bd-223vl M3).
+    // An empty or unreadable store gets guidance for the database, and the
+    // repairs that read it are skipped. Both `--fix` and `--fix-plan` read
+    // this single dispatch table and carry typed diagnostic evidence.
     let unreadable = store_unreadable(
         checks
             .iter()
             .map(|check| (check.name, check.error_code.map(|error_code| error_code.id))),
     );
-    let unresolved = unresolved_core_checks(checks);
+    let unresolved = unresolved_core_checks_for_workspace(Some(workspace), checks);
     let mut dispatches = Vec::new();
     for check in checks {
         if check.severity.is_healthy() {
@@ -24707,7 +24749,9 @@ fn doctor_fix_checks(
             check.name,
             unreadable,
         )
-        .and_then(|finding| fix_dispatch_for_finding(workspace, finding));
+        .and_then(|finding| {
+            fix_dispatch_for_finding(workspace, finding, check.fix_evidence.as_ref())
+        });
         if let Some(dispatch) = dispatch {
             dispatches.push(dispatch);
         }
@@ -24763,14 +24807,71 @@ fn doctor_fix_dispatches(
                 let finding_code = dispatch.finding_code;
                 let operation = dispatch.op.kind_str();
                 let path = dispatch.path.display().to_string();
+                let evidence = dispatch.evidence.clone();
                 // An advisory Op only records its steps in actions.jsonl; nothing
                 // on disk changes. Reporting it as "applied" told agents a repair
-                // happened when the finding was still present (bd-pbyay).
+                // happened when the finding was still present.
                 let outcome = if dispatch.op.is_advisory() {
                     "guidance_recorded"
                 } else {
                     "applied"
                 };
+                // Revalidate workspace and actual precondition immediately
+                // before invoking the mutation chokepoint.
+                if let Some(ref ev) = dispatch.evidence
+                    && let Err(revalidation_error) =
+                        crate::core::doctor::revalidate_fix_evidence(workspace, ev)
+                {
+                    fixer_results.push(DoctorFixerResult {
+                        finding_code,
+                        operation,
+                        path,
+                        outcome: "failed",
+                        action_sequence: None,
+                        evidence,
+                        error: Some(revalidation_error.to_string()),
+                    });
+                    fixer_results.extend(pending.map(|skipped| DoctorFixerResult {
+                        finding_code: skipped.finding_code,
+                        operation: skipped.op.kind_str(),
+                        path: skipped.path.display().to_string(),
+                        outcome: "skipped_after_failure",
+                        action_sequence: None,
+                        evidence: skipped.evidence,
+                        error: None,
+                    }));
+
+                    let run_id = ctx.run_id().to_owned();
+                    let run_dir = ctx.run_dir().display().to_string();
+                    let action_count = doctor_fixer_action_count(&fixer_results);
+                    return match ctx.finish(RunStatus::CompletedPartial) {
+                        Ok(summary) => {
+                            let run = DoctorFixRunEvidence::from_summary(&summary);
+                            doctor_runtime_error_result(
+                                &revalidation_error,
+                                "revalidate",
+                                &fixer_results,
+                                Some(&run),
+                                None,
+                            )
+                        }
+                        Err(finish_error) => {
+                            let run = DoctorFixRunEvidence {
+                                run_id,
+                                run_dir,
+                                action_count,
+                                status: RunStatus::Failed,
+                            };
+                            doctor_runtime_error_result(
+                                &finish_error,
+                                "finish",
+                                &fixer_results,
+                                Some(&run),
+                                Some(("revalidate", &revalidation_error)),
+                            )
+                        }
+                    };
+                }
                 // Publication and its later freshness/journal checks have
                 // different outcomes. Only notices added by this dispatch
                 // can attest that its reversible replacement completed.
@@ -24787,6 +24888,7 @@ fn doctor_fix_dispatches(
                         path,
                         outcome,
                         action_sequence: Some(action.sequence),
+                        evidence,
                         error: publication_notice.map(|notice| notice.postcondition.message()),
                     }),
                     Err(DoctorRuntimeError::NoOpIdempotent) => {
@@ -24796,6 +24898,7 @@ fn doctor_fix_dispatches(
                             path,
                             outcome: "idempotent_noop",
                             action_sequence: None,
+                            evidence,
                             error: None,
                         });
                     }
@@ -24816,6 +24919,7 @@ fn doctor_fix_dispatches(
                             },
                             action_sequence: publication_notice
                                 .map(|notice| notice.action_sequence),
+                            evidence,
                             error: Some(publication_notice.map_or_else(
                                 || mutation_error.to_string(),
                                 |notice| {
@@ -24833,6 +24937,7 @@ fn doctor_fix_dispatches(
                             path: skipped.path.display().to_string(),
                             outcome: "skipped_after_failure",
                             action_sequence: None,
+                            evidence: skipped.evidence,
                             error: None,
                         }));
 
@@ -24910,6 +25015,7 @@ fn doctor_fix_dispatches(
                     path: dispatch.path.display().to_string(),
                     outcome: "not_started",
                     action_sequence: None,
+                    evidence: dispatch.evidence.clone(),
                     error: None,
                 })
                 .collect::<Vec<_>>();
@@ -25113,6 +25219,13 @@ fn doctor_runtime_error_result(
             "Preserve the run directory, restore safe write access to state.json, and inspect the nested finalization failures before retrying.",
             ProcessExitCode::Storage,
             None,
+        ),
+        DoctorRuntimeError::PreconditionFailed { path, .. } => (
+            "doctor_precondition_failed",
+            "high",
+            "Re-run ee doctor --fix-plan --workspace . --json to inspect the current workspace state before retrying.",
+            ProcessExitCode::Configuration,
+            Some(path.display().to_string()),
         ),
         DoctorRuntimeError::NoOpIdempotent => (
             "doctor_runtime_noop",
@@ -44116,6 +44229,10 @@ fn context_stream_error_from_context_pack_error(
             "context_stream_pack_error",
             output::streaming::StreamSeverity::Medium,
         ),
+        ContextPackError::NamedProfile(profile_error) => (
+            profile_error.code(),
+            output::streaming::StreamSeverity::High,
+        ),
         ContextPackError::PolicyDenied(_) => (
             "context_stream_policy_denied",
             output::streaming::StreamSeverity::High,
@@ -44188,6 +44305,10 @@ fn context_error_to_domain(error: &ContextPackError) -> DomainError {
         ContextPackError::Pack(message) => DomainError::Usage {
             message: message.clone(),
             repair: error.repair_hint().map(str::to_string),
+        },
+        ContextPackError::NamedProfile(profile_error) => DomainError::Configuration {
+            message: profile_error.message.clone(),
+            repair: Some(profile_error.repair.clone()),
         },
         ContextPackError::PolicyDenied(message) => DomainError::PolicyDenied {
             message: message.clone(),
@@ -45746,7 +45867,11 @@ where
         let _ = maybe_write_context_delta(
             context_renderer,
             context_format,
-            args,
+            ContextDeltaCallOptions {
+                stream: args.stream,
+                max_delta_bytes: args.max_delta_bytes,
+                output: args.output.as_deref(),
+            },
             delta_prior,
             &mut response,
             render_options,
@@ -45816,7 +45941,11 @@ where
             if let Some(exit) = maybe_write_context_delta(
                 context_renderer,
                 context_format,
-                args,
+                ContextDeltaCallOptions {
+                    stream: args.stream,
+                    max_delta_bytes: args.max_delta_bytes,
+                    output: args.output.as_deref(),
+                },
                 delta_prior,
                 &mut response,
                 render_options,
@@ -45855,10 +45984,16 @@ struct ContextDeltaPrior<'a> {
     baseline: Result<LastBaselineResolution, String>,
 }
 
+struct ContextDeltaCallOptions<'a> {
+    stream: bool,
+    max_delta_bytes: Option<u64>,
+    output: Option<&'a Path>,
+}
+
 fn maybe_write_context_delta<W, E>(
     renderer: output::Renderer,
     requested_format: OutputFormat,
-    args: &ContextArgs,
+    args: ContextDeltaCallOptions<'_>,
     prior: Option<ContextDeltaPrior<'_>>,
     response: &mut ContextResponse,
     render_options: output::ContextJsonRenderOptions,
@@ -45930,7 +46065,7 @@ where
     let markdown_delta = !args.stream
         && renderer == output::Renderer::Markdown
         && requested_format != OutputFormat::Binary;
-    if !context_delta_json_supported(renderer, requested_format, args) && !markdown_delta {
+    if !context_delta_json_supported(renderer, requested_format, args.stream) && !markdown_delta {
         let format = if args.stream {
             "stream"
         } else {
@@ -46095,7 +46230,7 @@ where
         renderer,
         stdout,
         stderr,
-        args.output.as_deref(),
+        args.output,
         &(rendered + "\n"),
     ))
 }
@@ -46103,9 +46238,9 @@ where
 fn context_delta_json_supported(
     renderer: output::Renderer,
     requested_format: OutputFormat,
-    args: &ContextArgs,
+    stream: bool,
 ) -> bool {
-    !args.stream && renderer == output::Renderer::Json && requested_format != OutputFormat::Binary
+    !stream && renderer == output::Renderer::Json && requested_format != OutputFormat::Binary
 }
 
 /// Outcome of resolving `--since last` against the per-agent baseline
@@ -46185,12 +46320,18 @@ fn load_context_delta_prior_snapshot(
         .iter()
         .map(context_delta_item_snapshot_from_pack_ledger)
         .collect::<Result<Vec<_>, _>>()?;
+    let prior_policy_digest = crate::db::pack_ledger_core_value(ledger, "contextProfile")
+        .and_then(|profile| profile.get("policyDigest"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("builtin:{}", record.profile));
     let full_bytes = conn
         .get_pack_ledger_stored_byte_len(&pack_id)
         .map_err(|error| format!("failed to query prior pack ledger size: {error}"))?
         .unwrap_or(0);
     Ok(Some(
         ContextDeltaPackSnapshot::new(record.pack_hash, 0, full_bytes, record.used_tokens, items)
+            .with_policy_digest(prior_policy_digest)
             .with_server_verified_pack_record(),
     ))
 }
@@ -46235,6 +46376,7 @@ fn context_delta_snapshot_from_response(
         response.data.pack.used_tokens,
         items,
     )
+    .with_policy_digest(response.data.request.profile_policy_digest())
 }
 
 fn context_delta_item_snapshot_from_pack_item(
@@ -46423,11 +46565,20 @@ enum QueryFileErrorCode {
     MissingFile,
     InvalidFile,
     InvalidCursor,
+    UnknownContextProfileVersion,
+    UnknownContextProfile,
+    ContextProfileSourceNotFound,
+    ContextProfileSourceUnapproved,
+    MalformedContextProfile,
+    ContextProfileCycle,
+    InvalidContextProfile,
+    ContextProfileBudgetIncrease,
 }
 
 impl QueryFileErrorCode {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
+        use crate::core::named_context_profile::NamedContextProfileErrorKind as ProfileKind;
         match self {
             Self::MalformedJson => "ERR_MALFORMED_JSON",
             Self::UnknownVersion => "ERR_UNKNOWN_VERSION",
@@ -46441,8 +46592,33 @@ impl QueryFileErrorCode {
             Self::MissingFile => "ERR_QUERY_FILE_NOT_FOUND",
             Self::InvalidFile => "ERR_INVALID_QUERY_FILE",
             Self::InvalidCursor => "ERR_INVALID_CURSOR",
+            Self::UnknownContextProfileVersion => ProfileKind::UnknownVersion.code(),
+            Self::UnknownContextProfile => ProfileKind::UnknownProfile.code(),
+            Self::ContextProfileSourceNotFound => ProfileKind::SourceNotFound.code(),
+            Self::ContextProfileSourceUnapproved => ProfileKind::SourceUnapproved.code(),
+            Self::MalformedContextProfile => ProfileKind::MalformedSource.code(),
+            Self::ContextProfileCycle => ProfileKind::ProfileCycle.code(),
+            Self::InvalidContextProfile => ProfileKind::InvalidProfile.code(),
+            Self::ContextProfileBudgetIncrease => ProfileKind::BudgetIncrease.code(),
         }
     }
+}
+
+fn query_file_error_from_named_profile(
+    error: crate::core::named_context_profile::NamedContextProfileError,
+) -> QueryFileError {
+    use crate::core::named_context_profile::NamedContextProfileErrorKind as ProfileKind;
+    let code = match error.kind {
+        ProfileKind::UnknownVersion => QueryFileErrorCode::UnknownContextProfileVersion,
+        ProfileKind::UnknownProfile => QueryFileErrorCode::UnknownContextProfile,
+        ProfileKind::SourceNotFound => QueryFileErrorCode::ContextProfileSourceNotFound,
+        ProfileKind::SourceUnapproved => QueryFileErrorCode::ContextProfileSourceUnapproved,
+        ProfileKind::MalformedSource => QueryFileErrorCode::MalformedContextProfile,
+        ProfileKind::ProfileCycle => QueryFileErrorCode::ContextProfileCycle,
+        ProfileKind::InvalidProfile => QueryFileErrorCode::InvalidContextProfile,
+        ProfileKind::BudgetIncrease => QueryFileErrorCode::ContextProfileBudgetIncrease,
+    };
+    QueryFileError::new(code, error.message, Some(error.repair))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -46467,6 +46643,7 @@ struct QueryFileRequest {
     workspace_path: Option<PathBuf>,
     query: String,
     profile: Option<ContextPackProfile>,
+    profile_ref: Option<crate::core::named_context_profile::NamedContextProfileRef>,
     max_tokens: Option<u32>,
     candidate_pool: Option<u32>,
     max_results: Option<u32>,
@@ -46486,6 +46663,7 @@ struct QueryFileBudget {
 
 type QueryOutputControls = (
     Option<ContextPackProfile>,
+    Option<crate::core::named_context_profile::NamedContextProfileRef>,
     Option<output::Renderer>,
     Vec<ContextResponseDegradation>,
 );
@@ -49050,6 +49228,13 @@ where
             };
             return write_domain_error(&error, cli.renderer(), stdout, stderr);
         }
+        if args.profile_source.is_some() {
+            let error = DomainError::Usage {
+                message: "`--profile-source` is only supported with `--query-file` documents that declare `output.profileRef`.".to_string(),
+                repair: Some("Use `ee pack build --query-file task.eeq.json --profile-source <path>` or omit `--profile-source`.".to_string()),
+            };
+            return write_domain_error(&error, cli.renderer(), stdout, stderr);
+        }
         let workspace_path = cli.resolve_workspace();
         let resolved_lens =
             match resolve_pack_task_lens(&workspace_path, args.lens.as_deref(), args.no_lens) {
@@ -49224,9 +49409,9 @@ where
         Err(error) => return write_query_file_error(&error, cli.renderer(), stdout, stderr),
     };
 
-    let profile = match args.profile.as_deref() {
+    let (profile, named_profile_input) = match args.profile.as_deref() {
         Some(profile) => match parse_context_profile(profile) {
-            Ok(profile) => Some(profile),
+            Ok(profile) => (Some(profile), None),
             Err(message) => {
                 let error = QueryFileError::new(
                     QueryFileErrorCode::UnsupportedFeature,
@@ -49236,8 +49421,29 @@ where
                 return write_query_file_error(&error, cli.renderer(), stdout, stderr);
             }
         },
-        None => request.profile,
+        None => match request.profile_ref.clone() {
+            Some(profile_ref) => (
+                None,
+                Some(
+                    crate::core::named_context_profile::NamedContextProfileInput::new(
+                        profile_ref,
+                        args.profile_source.clone(),
+                    ),
+                ),
+            ),
+            None => (request.profile, None),
+        },
     };
+    if args.profile_source.is_some() && named_profile_input.is_none() {
+        let error = QueryFileError::new(
+            QueryFileErrorCode::InvalidContextProfile,
+            "`--profile-source` requires a query document with `output.profileRef` (and without a CLI `--profile` override).",
+            Some(
+                "Add `output.profileRef` to the query file or omit `--profile-source`.".to_string(),
+            ),
+        );
+        return write_query_file_error(&error, cli.renderer(), stdout, stderr);
+    }
 
     let workspace_path = cli
         .workspace
@@ -49254,6 +49460,65 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let cli = &configured_cli;
+    let renderer = effective_pack_renderer(cli, request.renderer);
+    let resolved_lens =
+        match resolve_pack_task_lens(&workspace_root, args.lens.as_deref(), args.no_lens) {
+            Ok(resolved_lens) => resolved_lens,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+    let lens_overlay = resolved_lens.as_ref().map(|resolved| &resolved.overlay);
+    let configured_pool = match configured_pack_candidate_pool(&workspace_root) {
+        Ok(pool) => pool,
+        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+    };
+    let configured_max_tokens =
+        match crate::core::config_surface::resolve_pack_max_tokens(&workspace_root, None)
+            .map_err(config_surface_error_to_domain)
+        {
+            Ok(tokens) => tokens,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+    let requested_max_tokens = args
+        .max_tokens
+        .or(request.max_tokens)
+        .or_else(|| lens_overlay.and_then(|overlay| overlay.max_tokens));
+    let requested_candidate_pool = args
+        .candidate_pool
+        .or(request.candidate_pool)
+        .or_else(|| lens_overlay.and_then(|overlay| overlay.candidate_pool))
+        .or(Some(configured_pool));
+
+    // Validate and resolve named context profiles BEFORE read-fence preflight,
+    // database open, or search execution so missing/invalid/cyclic/over-budget
+    // profiles fail closed with typed actionable errors prior to any retrieval.
+    if let Some(named_input) = named_profile_input.as_ref() {
+        let ceiling = crate::core::named_context_profile::ContextProfileBudgetCeiling {
+            max_tokens: requested_max_tokens
+                .or(configured_max_tokens)
+                .unwrap_or(crate::pack::DEFAULT_CONTEXT_MAX_TOKENS),
+            candidate_pool: requested_candidate_pool.unwrap_or(configured_pool),
+        };
+        if let Err(error) = crate::core::named_context_profile::resolve_named_context_profile(
+            &workspace_root,
+            named_input,
+            ceiling,
+        ) {
+            let query_error = query_file_error_from_named_profile(error);
+            let error_mode = if args.explain_performance {
+                ErrorRenderMode::Json
+            } else {
+                ErrorRenderMode::from(renderer)
+            };
+            return write_query_file_error(&query_error, error_mode, stdout, stderr);
+        }
+    }
+
+    let resolved_database_path =
+        match resolve_cli_database_path(&workspace_root, args.database.as_deref()) {
+            Ok(path) => path,
+            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
+        };
+
     if let Some(exit) = read_fence_preflight(
         || IndexStatusOptions {
             workspace_path: workspace_root.clone(),
@@ -49280,11 +49545,6 @@ where
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     }
 
-    let resolved_lens =
-        match resolve_pack_task_lens(&workspace_root, args.lens.as_deref(), args.no_lens) {
-            Ok(resolved_lens) => resolved_lens,
-            Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-        };
     let lens_profile = match task_lens_context_profile(resolved_lens.as_ref()) {
         Ok(profile) => profile,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
@@ -49303,11 +49563,6 @@ where
     };
     let lens_memory_scope = match task_lens_memory_scope(resolved_lens.as_ref()) {
         Ok(memory_scope) => memory_scope,
-        Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
-    };
-    let lens_overlay = resolved_lens.as_ref().map(|resolved| &resolved.overlay);
-    let configured_pool = match configured_pack_candidate_pool(&workspace_root) {
-        Ok(pool) => pool,
         Err(error) => return write_domain_error(&error, cli.renderer(), stdout, stderr),
     };
     let output_options = resolve_context_output_options(
@@ -49405,15 +49660,8 @@ where
                 .unwrap_or(false),
         filters,
         profile: profile.or(lens_profile),
-        max_tokens: args
-            .max_tokens
-            .or(request.max_tokens)
-            .or_else(|| lens_overlay.and_then(|overlay| overlay.max_tokens)),
-        candidate_pool: args
-            .candidate_pool
-            .or(request.candidate_pool)
-            .or_else(|| lens_overlay.and_then(|overlay| overlay.candidate_pool))
-            .or(Some(configured_pool)),
+        max_tokens: requested_max_tokens,
+        candidate_pool: requested_candidate_pool,
         max_results: request
             .max_results
             .or_else(|| lens_overlay.and_then(|overlay| overlay.max_results)),
@@ -49444,15 +49692,24 @@ where
         require_fresh_sentinels: args.require_fresh_sentinels,
         output_options,
         persist_pack: !args.read_only && !args.explain_gaps,
-        baseline_write: None,
+        baseline_write: if args.read_only || args.explain_gaps || args.no_baseline_write {
+            None
+        } else {
+            crate::core::memory_scope::current_agent_name().map(|agent_name| {
+                crate::core::context::PackBaselineWrite {
+                    agent_name,
+                    task_key: args.task_key.clone(),
+                }
+            })
+        },
         no_lod: args.no_lod,
     };
-    let renderer = effective_pack_renderer(cli, request.renderer);
 
     let run_pack = || {
-        run_context_pack_with_daemon_retrieval(
+        run_context_pack_with_daemon_retrieval_and_profile(
             &options,
             PACK_COMMAND,
+            named_profile_input.as_ref(),
             args.use_daemon,
             args.daemon_socket.as_deref(),
             args.mesh_mode,
@@ -49471,6 +49728,27 @@ where
         };
     }
 
+    let delta_prior = args
+        .since
+        .as_deref()
+        .filter(|_| !args.explain_gaps)
+        .map(|since| {
+            let since = since.trim();
+            ContextDeltaPrior {
+                database_path: &resolved_database_path,
+                workspace_path: &workspace_root,
+                baseline: if since.eq_ignore_ascii_case("last") {
+                    resolve_last_baseline_hash(
+                        &resolved_database_path,
+                        &workspace_root,
+                        args.task_key.as_deref(),
+                    )
+                } else {
+                    Ok(LastBaselineResolution::Resolved(since.to_owned()))
+                },
+            }
+        });
+
     match run_pack() {
         Ok(run) => {
             let mut response = run.response;
@@ -49488,6 +49766,23 @@ where
                 );
             }
             attach_revisable_pack_metadata(&mut response, args.mesh_mode, "pack");
+            let render_options = output::ContextJsonRenderOptions::from(output_options);
+            if let Some(exit) = maybe_write_context_delta(
+                renderer,
+                cli.format,
+                ContextDeltaCallOptions {
+                    stream: false,
+                    max_delta_bytes: args.max_delta_bytes,
+                    output: args.output.as_deref(),
+                },
+                delta_prior,
+                &mut response,
+                render_options,
+                stdout,
+                stderr,
+            ) {
+                return exit;
+            }
             let advisory_workspace_path = resolve_cli_workspace_path(&options.workspace_path);
             let advisory_workspace_id =
                 crate::core::workspace::bound_workspace_id_from_path(&advisory_workspace_path);
@@ -49496,7 +49791,7 @@ where
                 cli.format,
                 &response,
                 None,
-                output::ContextJsonRenderOptions::from(output_options),
+                render_options,
                 args.explain.then_some("data.pack.items"),
                 args.output.as_deref(),
                 ContextPackDelivery {
@@ -50606,7 +50901,7 @@ fn parse_query_document(content: &str) -> Result<QueryFileRequest, QueryFileErro
     let workspace_path = optional_path_field(object, "workspace")?;
     let budget = budget_from_document(object)?;
     let speed = speed_from_document(object)?;
-    let (profile, renderer, mut output_degraded) = output_from_document(object)?;
+    let (profile, profile_ref, renderer, mut output_degraded) = output_from_document(object)?;
     degraded.append(&mut output_degraded);
     let filters = extract_query_filters(object)?;
     let pagination = pagination_from_document(object);
@@ -50615,6 +50910,7 @@ fn parse_query_document(content: &str) -> Result<QueryFileRequest, QueryFileErro
         workspace_path,
         query,
         profile,
+        profile_ref,
         max_tokens: budget.max_tokens,
         candidate_pool: budget.candidate_pool,
         max_results: budget.max_results,
@@ -51515,7 +51811,7 @@ fn output_from_document(
     object: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<QueryOutputControls, QueryFileError> {
     let Some(output) = object.get("output") else {
-        return Ok((None, None, Vec::new()));
+        return Ok((None, None, None, Vec::new()));
     };
     let output = output.as_object().ok_or_else(|| {
         QueryFileError::new(
@@ -51527,32 +51823,130 @@ fn output_from_document(
         )
     })?;
 
-    let profile = match output.get("profile").and_then(serde_json::Value::as_str) {
-        Some("compact") => Some(ContextPackProfile::Compact),
-        Some("balanced") => Some(ContextPackProfile::Balanced),
-        Some("grounding") => Some(ContextPackProfile::Grounding),
-        Some("orientation") => Some(ContextPackProfile::Orientation),
-        Some("thorough" | "wide") => Some(ContextPackProfile::Thorough),
-        Some("submodular") => Some(ContextPackProfile::Submodular),
-        Some("custom") => {
-            return Err(QueryFileError::new(
-                QueryFileErrorCode::UnsupportedFeature,
-                "output.profile 'custom' requires named custom profile support, which is not wired yet.",
-                Some(
-                    "Use compact, balanced, grounding, orientation, wide, thorough, or submodular."
-                        .to_string(),
-                ),
-            ));
-        }
-        Some(profile) => {
-            return Err(QueryFileError::new(
-                QueryFileErrorCode::UnsupportedFeature,
-                format!("Unsupported output.profile '{profile}'."),
-                Some(
-                    "Use compact, balanced, grounding, orientation, wide, thorough, or submodular."
-                        .to_string(),
-                ),
-            ));
+    let profile_ref = output
+        .get("profileRef")
+        .map(crate::core::named_context_profile::parse_named_context_profile_ref)
+        .transpose()
+        .map_err(query_file_error_from_named_profile)?;
+
+    let profile = match output.get("profile") {
+        Some(raw_profile) => {
+            let Some(profile_str) = raw_profile.as_str() else {
+                return Err(QueryFileError::new(
+                    QueryFileErrorCode::InvalidContextProfile,
+                    "output.profile must be a string.",
+                    Some(
+                        "Use compact, balanced, grounding, orientation, wide, thorough, submodular, or custom with output.profileRef."
+                            .to_string(),
+                    ),
+                ));
+            };
+            match profile_str {
+                "compact" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'compact' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Compact)
+                }
+                "balanced" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'balanced' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Balanced)
+                }
+                "grounding" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'grounding' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Grounding)
+                }
+                "orientation" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'orientation' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Orientation)
+                }
+                "thorough" | "wide" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            format!(
+                                "output.profile '{profile_str}' cannot be combined with output.profileRef."
+                            ),
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Thorough)
+                }
+                "submodular" => {
+                    if profile_ref.is_some() {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::InvalidContextProfile,
+                            "output.profile 'submodular' cannot be combined with output.profileRef.",
+                            Some(
+                                "Set output.profile to \"custom\" (or omit output.profile) when using output.profileRef, or remove output.profileRef."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    Some(ContextPackProfile::Submodular)
+                }
+                "custom" => {
+                    if profile_ref.is_some() {
+                        None
+                    } else {
+                        return Err(QueryFileError::new(
+                            QueryFileErrorCode::UnsupportedFeature,
+                            "output.profile 'custom' requires output.profileRef (ee.context.profile_ref.v1) naming a profile in an approved source.",
+                            Some(
+                                "Add output.profileRef: {\"version\": \"ee.context.profile_ref.v1\", \"name\": \"<profile>\", \"source\": \".ee/context-profiles.json\"} or use compact, balanced, grounding, orientation, wide, thorough, or submodular."
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                }
+                profile => {
+                    return Err(QueryFileError::new(
+                        QueryFileErrorCode::UnsupportedFeature,
+                        format!("Unsupported output.profile '{profile}'."),
+                        Some(
+                            "Use compact, balanced, grounding, orientation, wide, thorough, submodular, or custom with output.profileRef."
+                                .to_string(),
+                        ),
+                    ));
+                }
+            }
         }
         None => None,
     };
@@ -51622,7 +52016,7 @@ fn output_from_document(
         }
     }
 
-    Ok((profile, renderer, degraded))
+    Ok((profile, profile_ref, renderer, degraded))
 }
 
 fn validate_output_fields(
@@ -52663,6 +53057,37 @@ fn run_context_pack_with_daemon_retrieval(
     socket: Option<&Path>,
     mesh_mode: MeshCommandMode,
 ) -> Result<crate::core::context::ContextPackPerformanceRun, ContextPackError> {
+    run_context_pack_with_daemon_retrieval_and_profile(
+        options, command, None, use_daemon, socket, mesh_mode,
+    )
+}
+
+fn run_context_pack_with_daemon_retrieval_and_profile(
+    options: &ContextPackOptions,
+    command: &'static str,
+    named_profile: Option<&crate::core::named_context_profile::NamedContextProfileInput>,
+    use_daemon: bool,
+    socket: Option<&Path>,
+    mesh_mode: MeshCommandMode,
+) -> Result<crate::core::context::ContextPackPerformanceRun, ContextPackError> {
+    if named_profile.is_some() {
+        let mut run =
+            crate::core::context::run_context_pack_with_performance_and_named_profile_controlled(
+                options,
+                command,
+                named_profile,
+                None,
+                None,
+            )?;
+        let serving = if use_daemon {
+            crate::models::RequestServingMetadata::fallback("unsupported_cli_option")
+        } else {
+            crate::models::RequestServingMetadata::in_process()
+        };
+        serving.apply_to_envelope(&mut run.performance);
+        run.response.serving = Some(serving);
+        return Ok(run);
+    }
     if !use_daemon {
         let mut run = run_context_pack_with_performance(options, command)?;
         let serving = crate::models::RequestServingMetadata::in_process();
@@ -60070,6 +60495,7 @@ fn context_cancellation_reason(error: &ContextPackError) -> Option<&CancelReason
         | ContextPackError::WorkspaceStoreMissing(_)
         | ContextPackError::Search(_)
         | ContextPackError::Pack(_)
+        | ContextPackError::NamedProfile(_)
         | ContextPackError::PolicyDenied(_) => None,
     }
 }
@@ -60087,6 +60513,10 @@ where
     let mode = mode.into();
     if let Some(reason) = context_cancellation_reason(error) {
         return write_cancelled_error(reason, mode, stdout, stderr);
+    }
+    if let ContextPackError::NamedProfile(profile_error) = error {
+        let query_error = query_file_error_from_named_profile(profile_error.clone());
+        return write_query_file_error(&query_error, mode, stdout, stderr);
     }
     let domain_error = context_error_to_domain(error);
     write_domain_error(&domain_error, mode, stdout, stderr)
@@ -94963,6 +95393,7 @@ mod tests {
                 severity: "warning",
                 path: created.clone(),
                 op: Op::CreateDirAll { mode: 0o700 },
+                evidence: None,
             },
         ];
 
@@ -95079,6 +95510,7 @@ mod tests {
                     op: Op::WriteFile {
                         bytes: b"must not be written".to_vec(),
                     },
+                    evidence: None,
                 });
             }
             dispatches.push(FixerDispatch {
@@ -95086,6 +95518,7 @@ mod tests {
                 severity: "warning",
                 path: after_repair.clone(),
                 op: Op::CreateDirAll { mode: 0o700 },
+                evidence: None,
             });
 
             let hook_workspace = workspace.clone();
@@ -95308,6 +95741,212 @@ mod tests {
     }
 
     #[test]
+    fn doctor_fix_revalidates_changed_source_renewed_lease_and_out_of_scope_markers() -> TestResult
+    {
+        use crate::core::doctor::DoctorReport;
+        use crate::core::doctor_fixers::{FixEvidence, fix_agent_coordination_stale_lease};
+        use crate::core::doctor_runtime::replay_undo_for_workspace;
+
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = root
+            .path()
+            .join("workspace-a")
+            .canonicalize()
+            .unwrap_or_else(|_| root.path().join("workspace-a"));
+        let other_workspace = root.path().join("workspace-b");
+        fs::create_dir_all(workspace.join(".ee/file_reservations"))
+            .map_err(|error| error.to_string())?;
+        fs::create_dir_all(other_workspace.join(".ee/file_reservations"))
+            .map_err(|error| error.to_string())?;
+        let workspace = workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let other_workspace = other_workspace
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+
+        // Initialize workspace DB so store_unreadable is false.
+        let db = crate::db::DbConnection::open_file(workspace.join(".ee/ee.db"))
+            .map_err(|error| error.to_string())?;
+        db.migrate().map_err(|error| error.to_string())?;
+        db.insert_workspace(
+            "wsp_00000000000000000000000107",
+            &crate::db::CreateWorkspaceInput {
+                path: workspace.display().to_string(),
+                name: Some("doctor evidence revalidation".to_owned()),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        drop(db);
+
+        // Case 1: Change .ee/config.toml after planning -> refusal without mutating.
+        let config_path = workspace.join(".ee/config.toml");
+        fs::write(&config_path, "[storage]\njsonl_export = true\n")
+            .map_err(|error| error.to_string())?;
+        let planned_config = DoctorReport::gather_for_workspace(&workspace);
+        let modified_config = "[storage]\njsonl_export = false\n# edited after plan\n";
+        fs::write(&config_path, modified_config).map_err(|error| error.to_string())?;
+        let config_only: Vec<_> = planned_config
+            .checks
+            .iter()
+            .filter(|check| check.name == "workspace")
+            .cloned()
+            .collect();
+        let changed_res = super::doctor_fix_checks(&workspace, &config_only);
+        ensure_equal(
+            &changed_res.exit_code,
+            &ProcessExitCode::Configuration,
+            "changed config source after planning must refuse",
+        )?;
+        let changed_json: serde_json::Value =
+            serde_json::from_str(&changed_res.json).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &changed_json["error"]["code"],
+            &serde_json::json!("doctor_precondition_failed"),
+            "changed config error code",
+        )?;
+        ensure_equal(
+            &fs::read_to_string(&config_path).map_err(|error| error.to_string())?,
+            &modified_config.to_owned(),
+            "changed config bytes preserved untouched",
+        )?;
+        // Clean config for subsequent cases (comment-only valid TOML).
+        fs::write(&config_path, "# valid workspace config\n").map_err(|error| error.to_string())?;
+
+        // Case 2: Renew a stale reservation after planning -> refusal without releasing live lease.
+        let marker_path = workspace.join(".ee/file_reservations/lease.json");
+        let stale_body = serde_json::json!({
+            "project_key": workspace.display().to_string(),
+            "holder_agent": "WorkerAlpha",
+            "path_pattern": "src/lib.rs",
+            "exclusive": true,
+            "expires_at": "2020-01-01T00:00:00Z"
+        })
+        .to_string();
+        fs::write(&marker_path, &stale_body).map_err(|error| error.to_string())?;
+        let planned_lease = DoctorReport::gather_for_workspace(&workspace);
+        let renewed_body = serde_json::json!({
+            "project_key": workspace.display().to_string(),
+            "holder_agent": "WorkerAlpha",
+            "path_pattern": "src/lib.rs",
+            "exclusive": true,
+            "expires_at": "2099-01-01T00:00:00Z"
+        })
+        .to_string();
+        fs::write(&marker_path, &renewed_body).map_err(|error| error.to_string())?;
+        let lease_only: Vec<_> = planned_lease
+            .checks
+            .iter()
+            .filter(|check| check.name == "agent_coordination")
+            .cloned()
+            .collect();
+        let renewed_res = super::doctor_fix_checks(&workspace, &lease_only);
+        ensure_equal(
+            &renewed_res.exit_code,
+            &ProcessExitCode::Configuration,
+            "renewed lease after planning must refuse",
+        )?;
+        let renewed_json: serde_json::Value =
+            serde_json::from_str(&renewed_res.json).map_err(|error| error.to_string())?;
+        ensure_equal(
+            &renewed_json["error"]["code"],
+            &serde_json::json!("doctor_precondition_failed"),
+            "renewed lease error code",
+        )?;
+        ensure(
+            marker_path.is_file(),
+            "renewed live lease must remain on disk",
+        )?;
+        ensure_equal(
+            &fs::read_to_string(&marker_path).map_err(|error| error.to_string())?,
+            &renewed_body,
+            "renewed live lease bytes unchanged",
+        )?;
+
+        // Case 3: Out-of-scope marker targeting another workspace -> PolicyDenied, other workspace unchanged.
+        let other_marker = other_workspace.join(".ee/file_reservations/victim.json");
+        let other_body = serde_json::json!({
+            "project_key": other_workspace.display().to_string(),
+            "holder_agent": "OtherWorker",
+            "path_pattern": "src/main.rs",
+            "exclusive": true,
+            "expires_at": "2020-01-01T00:00:00Z"
+        })
+        .to_string();
+        fs::write(&other_marker, &other_body).map_err(|error| error.to_string())?;
+        let forced_dispatch = fix_agent_coordination_stale_lease(&workspace, &other_marker)
+            .with_evidence(FixEvidence::AgentCoordinationStaleLease {
+                reservation_marker: other_marker.clone(),
+                marker_blake3: blake3::hash(other_body.as_bytes()).to_hex().to_string(),
+                holder_agent: "OtherWorker".to_owned(),
+                path_pattern: "src/main.rs".to_owned(),
+                expires_at: "2020-01-01T00:00:00Z".to_owned(),
+                externally_owned: false,
+            });
+        let out_of_scope_res = doctor_fix_dispatches(&workspace, vec![forced_dispatch], &[]);
+        ensure_equal(
+            &out_of_scope_res.exit_code,
+            &ProcessExitCode::PolicyDenied,
+            "out-of-scope marker must fail with PolicyDenied",
+        )?;
+        ensure_equal(
+            &fs::read_to_string(&other_marker).map_err(|error| error.to_string())?,
+            &other_body,
+            "other workspace marker must remain completely untouched",
+        )?;
+
+        // Case 4: Authorized reversible quarantine survives interruption (fail-fast second dispatch)
+        // with a valid prior-state receipt and clean undo restoration.
+        fs::write(&marker_path, &stale_body).map_err(|error| error.to_string())?;
+        let planned_valid = DoctorReport::gather_for_workspace(&workspace);
+        let valid_check = planned_valid
+            .checks
+            .iter()
+            .find(|check| check.name == "agent_coordination")
+            .ok_or_else(|| "missing agent_coordination check".to_owned())?;
+        let authorized = crate::core::doctor_fixers::fix_dispatch_for_finding(
+            &workspace,
+            "agent_coordination_stale_lease",
+            valid_check.fix_evidence.as_ref(),
+        )
+        .ok_or_else(|| "expected authorized stale-lease dispatch".to_owned())?;
+        let interrupting = crate::core::doctor_fixers::FixerDispatch {
+            finding_code: "test_interrupt_after_quarantine",
+            severity: "warning",
+            path: other_workspace.join("outside.txt"),
+            op: crate::core::doctor_runtime::Op::WriteFile {
+                bytes: b"never written".to_vec(),
+            },
+            evidence: None,
+        };
+        let interrupted_res =
+            doctor_fix_dispatches(&workspace, vec![authorized, interrupting], &[]);
+        ensure_equal(
+            &interrupted_res.exit_code,
+            &ProcessExitCode::PolicyDenied,
+            "second out-of-scope dispatch interrupts run",
+        )?;
+        ensure(
+            !marker_path.exists(),
+            "authorized first quarantine completed before interruption",
+        )?;
+        let interrupted_json: serde_json::Value =
+            serde_json::from_str(&interrupted_res.json).map_err(|error| error.to_string())?;
+        let run_id = interrupted_json["error"]["details"]["run"]["runId"]
+            .as_str()
+            .ok_or_else(|| format!("missing runId in interrupted receipt: {interrupted_json}"))?;
+        let undone =
+            replay_undo_for_workspace(&workspace, run_id).map_err(|error| error.to_string())?;
+        ensure_equal(&undone.actions_undone, &1_u64, "undo restores 1 action")?;
+        ensure_equal(
+            &fs::read_to_string(&marker_path).map_err(|error| error.to_string())?,
+            &stale_body,
+            "undo restores exact original stale marker bytes",
+        )?;
+        ensure_persistent_doctor_lock_released(&workspace)
+    }
+
+    #[test]
     fn doctor_fix_mutation_failure_is_partial_audited_and_undoable() -> TestResult {
         use crate::core::doctor_fixers::FixerDispatch;
         use crate::core::doctor_runtime::Op;
@@ -95324,6 +95963,7 @@ mod tests {
                 op: Op::Manual {
                     steps: vec!["record deterministic pre-failure action".to_owned()],
                 },
+                evidence: None,
             },
             FixerDispatch {
                 finding_code: "test_forced_mutation_failure",
@@ -95332,6 +95972,7 @@ mod tests {
                 op: Op::WriteFile {
                     bytes: b"must never be written".to_vec(),
                 },
+                evidence: None,
             },
             FixerDispatch {
                 finding_code: "test_skipped_after_failure",
@@ -95340,6 +95981,7 @@ mod tests {
                 op: Op::Manual {
                     steps: vec!["must not run after fail-fast boundary".to_owned()],
                 },
+                evidence: None,
             },
         ];
 
@@ -110394,13 +111036,14 @@ demos:
         let object = doc
             .as_object()
             .ok_or_else(|| "test fixture must be an object".to_string())?;
-        let (profile, renderer, degraded) =
+        let (profile, profile_ref, renderer, degraded) =
             super::output_from_document(object).map_err(|e| e.message)?;
         ensure_equal(
             &profile,
             &Some(super::ContextPackProfile::Balanced),
             "profile",
         )?;
+        ensure_equal(&profile_ref, &None, "profile_ref")?;
         ensure_equal(&renderer, &Some(output::Renderer::Json), "renderer")?;
         ensure(
             degraded
@@ -110430,7 +111073,7 @@ demos:
         let object = doc
             .as_object()
             .ok_or_else(|| "test fixture must be an object".to_string())?;
-        let (_, _, degraded) = super::output_from_document(object).map_err(|e| e.message)?;
+        let (_, _, _, degraded) = super::output_from_document(object).map_err(|e| e.message)?;
         ensure(
             !degraded
                 .iter()
@@ -110454,6 +111097,118 @@ demos:
         ensure(result.is_err(), "explain='yes' should fail")?;
         let error = result.err().ok_or_else(|| "expected error".to_string())?;
         ensure_contains(&error.message, "must be a boolean", "error message")
+    }
+
+    #[test]
+    fn query_file_document_parses_named_profile_ref_and_refuses_conflicts() -> TestResult {
+        let valid = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": {
+                "profile": "custom",
+                "profileRef": {
+                    "version": "ee.context.profile_ref.v1",
+                    "name": "team_grounding",
+                    "source": ".ee/context-profiles.json"
+                }
+            }
+        }"#;
+        let parsed = super::parse_query_document(valid).map_err(|e| e.message)?;
+        ensure_equal(&parsed.profile, &None, "custom defers to profile_ref")?;
+        let profile_ref = parsed
+            .profile_ref
+            .ok_or_else(|| "expected parsed profile_ref".to_string())?;
+        ensure_equal(
+            &profile_ref.name,
+            &"team_grounding".to_string(),
+            "profile name",
+        )?;
+        ensure_equal(
+            &profile_ref.source,
+            &".ee/context-profiles.json".to_string(),
+            "profile source",
+        )?;
+
+        let bare_custom = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": { "profile": "custom" }
+        }"#;
+        let bare_err = super::parse_query_document(bare_custom)
+            .err()
+            .ok_or_else(|| "bare custom must fail".to_string())?;
+        ensure_equal(
+            &bare_err.code,
+            &super::QueryFileErrorCode::UnsupportedFeature,
+            "bare custom preserves ERR_UNSUPPORTED_FEATURE",
+        )?;
+        ensure_contains(
+            &bare_err.message,
+            "output.profile 'custom'",
+            "bare custom message",
+        )?;
+
+        let conflicting = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": {
+                "profile": "balanced",
+                "profileRef": {
+                    "version": "ee.context.profile_ref.v1",
+                    "name": "team_grounding",
+                    "source": ".ee/context-profiles.json"
+                }
+            }
+        }"#;
+        let conflict_err = super::parse_query_document(conflicting)
+            .err()
+            .ok_or_else(|| "built-in + profileRef must fail".to_string())?;
+        ensure_equal(
+            &conflict_err.code,
+            &super::QueryFileErrorCode::InvalidContextProfile,
+            "built-in + profileRef returns ERR_INVALID_CONTEXT_PROFILE",
+        )?;
+
+        let missing_source = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": {
+                "profile": "custom",
+                "profileRef": {
+                    "version": "ee.context.profile_ref.v1",
+                    "name": "team_grounding"
+                }
+            }
+        }"#;
+        let missing_source_err = super::parse_query_document(missing_source)
+            .err()
+            .ok_or_else(|| "omitted profileRef.source must fail".to_string())?;
+        ensure_equal(
+            &missing_source_err.code,
+            &super::QueryFileErrorCode::ContextProfileSourceUnapproved,
+            "omitted source refuses implicit discovery",
+        )?;
+
+        let bad_version = r#"{
+            "version": "ee.query.v1",
+            "query": { "text": "release checklist" },
+            "output": {
+                "profile": "custom",
+                "profileRef": {
+                    "version": "ee.context.profile_ref.v99",
+                    "name": "team_grounding",
+                    "source": ".ee/context-profiles.json"
+                }
+            }
+        }"#;
+        let bad_version_err = super::parse_query_document(bad_version)
+            .err()
+            .ok_or_else(|| "unknown profileRef.version must fail".to_string())?;
+        ensure_equal(
+            &bad_version_err.code,
+            &super::QueryFileErrorCode::UnknownContextProfileVersion,
+            "unknown profileRef version returns ERR_UNKNOWN_CONTEXT_PROFILE_VERSION",
+        )
     }
 
     // ========================================================================

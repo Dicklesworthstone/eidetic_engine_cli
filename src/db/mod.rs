@@ -38804,6 +38804,15 @@ pub struct CreatePackTaskLensInput {
     pub lens_hash: String,
 }
 
+/// Named context profile policy identity bound to a persisted pack record.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct CreatePackContextProfileInput {
+    pub name: String,
+    pub origin_kind: String,
+    pub origin_source: Option<String>,
+    pub policy_digest: String,
+}
+
 /// Input for one per-agent pack-baseline ledger row (bd-7lvbg.6).
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct CreatePackBaselineInput {
@@ -39674,6 +39683,8 @@ struct PackSelectionLedgerCore {
     command_surface: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     task_lens: Option<PackLedgerTaskLens>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context_profile: Option<PackLedgerContextProfile>,
     request: PackLedgerRequest,
     database: PackLedgerDatabase,
     derived_assets: PackLedgerDerivedAssets,
@@ -39751,6 +39762,16 @@ struct PackLedgerTaskLens {
     id: String,
     version: u32,
     lens_hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PackLedgerContextProfile {
+    name: String,
+    origin_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin_source: Option<String>,
+    policy_digest: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -40371,6 +40392,7 @@ impl DbConnection {
             omissions,
             created_at,
             None,
+            None,
         )
         .map(|_| ())
     }
@@ -40441,6 +40463,31 @@ impl DbConnection {
         omissions: &[CreatePackOmissionInput],
         task_lens: Option<&CreatePackTaskLensInput>,
     ) -> Result<PackRecordInsertTimings> {
+        self.insert_pack_record_with_native_items_and_profile(
+            id,
+            input,
+            items,
+            rule_items,
+            evidence_items,
+            omissions,
+            task_lens,
+            None,
+        )
+    }
+
+    /// Insert a pack record with native items and optional named context profile policy binding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_pack_record_with_native_items_and_profile(
+        &self,
+        id: &str,
+        input: &CreatePackRecordInput,
+        items: &[CreatePackItemInput],
+        rule_items: &[CreatePackRuleItemInput],
+        evidence_items: &[CreatePackEvidenceItemInput],
+        omissions: &[CreatePackOmissionInput],
+        task_lens: Option<&CreatePackTaskLensInput>,
+        context_profile: Option<&CreatePackContextProfileInput>,
+    ) -> Result<PackRecordInsertTimings> {
         let now = Utc::now().to_rfc3339();
         self.insert_pack_record_with_timings_at(
             id,
@@ -40451,6 +40498,7 @@ impl DbConnection {
             omissions,
             &now,
             task_lens,
+            context_profile,
         )
     }
 
@@ -40465,6 +40513,7 @@ impl DbConnection {
         omissions: &[CreatePackOmissionInput],
         created_at: &str,
         task_lens: Option<&CreatePackTaskLensInput>,
+        context_profile: Option<&CreatePackContextProfileInput>,
     ) -> Result<PackRecordInsertTimings> {
         validate_pack_record_input(
             id,
@@ -40487,6 +40536,18 @@ impl DbConnection {
                         .to_owned(),
             });
         }
+        if context_profile.is_some_and(|profile| {
+            profile.name.trim().is_empty()
+                || profile.origin_kind.trim().is_empty()
+                || !is_canonical_blake3_hash(&profile.policy_digest)
+        }) {
+            return Err(DbError::MalformedRow {
+                operation: DbOperation::Execute,
+                message:
+                    "pack context profile requires a non-empty name, origin kind, and canonical blake3 policy digest"
+                        .to_owned(),
+            });
+        }
         let mut timings = PackRecordInsertTimings::default();
         let ledger_start = Instant::now();
         let (ledger_json, ledger_hash) = build_pack_selection_ledger_with_native_items(
@@ -40498,6 +40559,7 @@ impl DbConnection {
             omissions,
             created_at,
             task_lens,
+            context_profile,
         )?;
         timings.ledger_serialization = ledger_start.elapsed();
         timings.item_write_batches =
@@ -41730,6 +41792,7 @@ fn build_pack_selection_ledger(
         omissions,
         created_at,
         task_lens,
+        None,
     )
 }
 
@@ -41743,6 +41806,7 @@ fn build_pack_selection_ledger_with_native_items(
     omissions: &[CreatePackOmissionInput],
     created_at: &str,
     task_lens: Option<&CreatePackTaskLensInput>,
+    context_profile: Option<&CreatePackContextProfileInput>,
 ) -> Result<(String, String)> {
     let (ledger_json, ledger_hash) = build_uncompressed_pack_selection_ledger_with_native_items(
         id,
@@ -41753,6 +41817,7 @@ fn build_pack_selection_ledger_with_native_items(
         omissions,
         created_at,
         task_lens,
+        context_profile,
     )?;
     let stored_ledger_json = store_pack_selection_ledger_json(&ledger_json, &ledger_hash)?;
 
@@ -41778,6 +41843,7 @@ fn build_uncompressed_pack_selection_ledger(
         omissions,
         created_at,
         task_lens,
+        None,
     )
 }
 
@@ -41791,6 +41857,7 @@ fn build_uncompressed_pack_selection_ledger_with_native_items(
     omissions: &[CreatePackOmissionInput],
     created_at: &str,
     task_lens: Option<&CreatePackTaskLensInput>,
+    context_profile: Option<&CreatePackContextProfileInput>,
 ) -> Result<(String, String)> {
     let mut selected_items = items
         .iter()
@@ -41844,6 +41911,12 @@ fn build_uncompressed_pack_selection_ledger_with_native_items(
             id: task_lens.id.clone(),
             version: task_lens.version,
             lens_hash: task_lens.lens_hash.clone(),
+        }),
+        context_profile: context_profile.map(|profile| PackLedgerContextProfile {
+            name: profile.name.clone(),
+            origin_kind: profile.origin_kind.clone(),
+            origin_source: profile.origin_source.clone(),
+            policy_digest: profile.policy_digest.clone(),
         }),
         request: PackLedgerRequest {
             task_paths: input

@@ -33,10 +33,11 @@ use crate::config::env_registry::{EmbeddingTrapEnvVar, EnvVar, read_os};
 
 use crate::config::merge::{
     CURATION_HARMFUL_WEIGHT_KEY, ConfigValueSource, MESH_ENABLED_KEY, PACK_DEFAULT_FORMAT_KEY,
-    PACK_DEFAULT_MAX_TOKENS_KEY, PACK_MMR_LAMBDA_KEY, RETRIEVAL_STALE_ANCHOR_PENALTY_KEY,
-    RUNTIME_IMPORT_BATCH_SIZE_KEY, RUNTIME_JOB_BUDGET_MS_KEY, SEARCH_DEFAULT_SPEED_KEY,
-    SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY, SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY,
-    SEARCH_SEMANTIC_WEIGHT_KEY, STORAGE_DATABASE_PATH_KEY, STORAGE_INDEX_DIR_KEY,
+    PACK_DEFAULT_MAX_TOKENS_KEY, PACK_DEFAULT_PROFILE_KEY, PACK_MMR_LAMBDA_KEY,
+    RETRIEVAL_STALE_ANCHOR_PENALTY_KEY, RUNTIME_IMPORT_BATCH_SIZE_KEY, RUNTIME_JOB_BUDGET_MS_KEY,
+    SEARCH_DEFAULT_SPEED_KEY, SEARCH_GRAPH_WEIGHT_KEY, SEARCH_LEXICAL_WEIGHT_KEY,
+    SEARCH_RERANK_KEY, SEARCH_RERANK_TOP_K_KEY, SEARCH_SEMANTIC_WEIGHT_KEY,
+    STORAGE_DATABASE_PATH_KEY, STORAGE_INDEX_DIR_KEY,
 };
 
 /// Schema identifier for the config-explain block.
@@ -133,6 +134,16 @@ pub fn config_knobs() -> &'static [ConfigKnob] {
             valid_range: "positive integer (tokens)",
             status: ConfigRuntimeStatus::Active,
             caveat: None,
+        },
+        ConfigKnob {
+            key: PACK_DEFAULT_PROFILE_KEY,
+            category: "pack",
+            effect: "Default built-in context packing profile used when neither --profile nor a query document specifies one. The default is balanced.",
+            valid_range: "compact | balanced | grounding | orientation | thorough | submodular",
+            status: ConfigRuntimeStatus::Active,
+            caveat: Some(
+                "Query documents accept built-in profiles (including the `wide` alias for `thorough`) and named custom profiles via `output.profile = \"custom\"` plus versioned `output.profileRef` (`ee.context.profile_ref.v1`) pointing to a bounded, caller-approved source. Invalid or unavailable named profiles fail closed before retrieval instead of falling back to this default.",
+            ),
         },
         ConfigKnob {
             key: PACK_MMR_LAMBDA_KEY,
@@ -689,6 +700,7 @@ mod tests {
         assert_eq!(idx.status, ConfigRuntimeStatus::Active);
         for key in [
             PACK_DEFAULT_FORMAT_KEY,
+            PACK_DEFAULT_PROFILE_KEY,
             RUNTIME_JOB_BUDGET_MS_KEY,
             RUNTIME_IMPORT_BATCH_SIZE_KEY,
             CURATION_HARMFUL_WEIGHT_KEY,

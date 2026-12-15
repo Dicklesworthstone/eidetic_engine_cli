@@ -69,6 +69,10 @@ use crate::core::memory_drift::{
 use crate::core::memory_scope::{
     MemoryScopeContext, MeshDisplayProvenance, MeshQueryVisibility, mesh_query_visibility,
 };
+use crate::core::named_context_profile::{
+    ContextProfileBudgetCeiling, NamedContextProfileError, NamedContextProfileInput,
+    ResolvedContextProfile, resolve_named_context_profile,
+};
 use crate::core::profile::{RuntimeProfileReport, runtime_profile_for_workspace};
 use crate::core::search::{
     PERFORMANCE_EXPLAIN_SCHEMA_V1, ScoreSource, SearchAdvisoryDeliveryReservation,
@@ -98,9 +102,10 @@ use crate::models::degradation::{
 };
 use crate::models::{
     AGENT_CONTEXT_PROFILE_SCHEMA_V1, AGENT_PROFILE_BIAS_CAP, AGENT_PROFILE_COLD_START_OUTCOMES,
-    AgentContextProfileCounts, EmbedBackend, EvidenceId, GLOBAL_MEMORY_SCOPE_TAG, MemoryId,
-    MemoryScope, MemoryScopeStats, MemorySentinelResultStatus, PACK_SCHEMA_V2, PackId,
-    ProvenanceUri, RedactionLevel, RuleId, TrustClass, UnitScore, posture_for_trust_class,
+    AgentContextProfileCounts, ContextProfileHitsBoostWeights, ContextProfileObjective,
+    EmbedBackend, EvidenceId, GLOBAL_MEMORY_SCOPE_TAG, MemoryId, MemoryScope, MemoryScopeStats,
+    MemorySentinelResultStatus, PACK_SCHEMA_V2, PackId, ProvenanceUri, RedactionLevel, RuleId,
+    TrustClass, UnitScore, posture_for_trust_class,
 };
 use crate::pack::PackScoreBreakdown;
 use crate::pack::{
@@ -114,6 +119,7 @@ use crate::pack::{
     PackOmissionReason, PackProvenance, PackRejectionStage, PackResourceProfile, PackSection,
     PackTrustPosture, PackTrustSignal, TokenBudget, WhyNotSelectedInput, WhyNotSelectedReport,
     assemble_draft_with_profile_and_options_seeded,
+    assemble_draft_with_resolved_profile_and_options_seeded,
     budget_classifier::{AdaptiveBudgetDecision, AdaptiveBudgetInput, classify_adaptive_budget},
     estimate_tokens_default, pack_item_provenance_json, redact_pack_provenance_text,
 };
@@ -1535,6 +1541,7 @@ pub enum ContextPackError {
     WorkspaceStoreMissing(std::path::PathBuf),
     Search(SearchError),
     Pack(String),
+    NamedProfile(NamedContextProfileError),
     PolicyDenied(String),
     DeadlineExceeded(asupersync::CancelReason),
     Cancelled(asupersync::CancelReason),
@@ -1560,6 +1567,7 @@ impl ContextPackError {
             }
             Self::Search(error) => error.repair_hint(),
             Self::Pack(_) => Some("ee context --help"),
+            Self::NamedProfile(error) => Some(error.repair.as_str()),
             Self::PolicyDenied(_) | Self::DeadlineExceeded(_) | Self::Cancelled(_) => None,
         }
     }
@@ -1609,6 +1617,7 @@ impl std::fmt::Display for ContextPackError {
                 formatter.write_str(&crate::core::outcome::cancel_message(reason))
             }
             Self::Search(error) => std::fmt::Display::fmt(error, formatter),
+            Self::NamedProfile(error) => std::fmt::Display::fmt(error, formatter),
         }
     }
 }
@@ -1653,11 +1662,29 @@ pub fn run_context_pack(options: &ContextPackOptions) -> Result<ContextResponse,
     run_context_pack_with_performance(options, PACK_COMMAND).map(|run| run.response)
 }
 
-/// Run a fixture through production packing with its own corpus and embedder.
+/// Run a context pack resolving a versioned named context profile from a bounded,
+/// caller-approved source before retrieval executes.
+pub fn run_context_pack_with_named_profile(
+    options: &ContextPackOptions,
+    named_profile: &NamedContextProfileInput,
+) -> Result<ContextResponse, ContextPackError> {
+    run_context_pack_with_performance_and_named_profile_controlled(
+        options,
+        PACK_COMMAND,
+        Some(named_profile),
+        None,
+        None,
+    )
+    .map(|run| run.response)
+}
+
+/// Run a fixture through production packing with its own corpus, embedder,
+/// and optional named context profile input.
 /// Even checking whether a user store exists can change the degradation list.
-pub(crate) fn run_fixture_context_pack(
+pub(crate) fn run_fixture_context_pack_with_named_profile(
     options: &ContextPackOptions,
     embedder: Arc<dyn crate::search::Embedder>,
+    named_profile: Option<&NamedContextProfileInput>,
 ) -> Result<ContextResponse, ContextPackError> {
     crate::core::run_cli_with_cx(PACK_COMMAND_TIMEOUT, |cx| async move {
         run_context_pack_with_performance_inner(
@@ -1667,6 +1694,7 @@ pub(crate) fn run_fixture_context_pack(
             PackRecordPersistence::Seeded,
             ContextPackControl {
                 isolated_workspace: true,
+                named_profile,
                 ..ContextPackControl::new(&cx, None, None)
             },
             Some(embedder),
@@ -2173,7 +2201,9 @@ fn pack_explanation_replay_command(
         "candidate-pool",
         &response.data.request.candidate_pool.to_string(),
     );
-    replay.option("profile", response.data.request.profile.as_str());
+    if response.data.request.named_profile().is_none() {
+        replay.option("profile", response.data.request.profile.as_str());
+    }
     replay.option("speed", options.speed.as_str());
     replay.option("source-mode", options.source_mode.as_str());
     replay.option("memory-scope", options.memory_scope.as_str());
@@ -2643,21 +2673,59 @@ fn context_request_from_options_with_runtime_profile(
     options: &ContextPackOptions,
     runtime_profile: &RuntimeProfileReport,
 ) -> Result<RuntimeProfileCappedRequest, ContextPackError> {
+    context_request_from_options_with_runtime_profile_and_named(options, runtime_profile, None)
+}
+
+fn context_request_from_options_with_runtime_profile_and_named(
+    options: &ContextPackOptions,
+    runtime_profile: &RuntimeProfileReport,
+    named_profile_input: Option<&NamedContextProfileInput>,
+) -> Result<RuntimeProfileCappedRequest, ContextPackError> {
     bead_affinity::validate_request(options)?;
+    let configured_max_tokens = resolved_max_tokens(options)?;
+    let configured_candidate_pool = resolved_candidate_pool(options)?;
+    let resolved_named = if let Some(named_input) = named_profile_input {
+        let ceiling = ContextProfileBudgetCeiling {
+            max_tokens: configured_max_tokens.unwrap_or(crate::pack::DEFAULT_CONTEXT_MAX_TOKENS),
+            candidate_pool: configured_candidate_pool
+                .unwrap_or(crate::pack::DEFAULT_CANDIDATE_POOL),
+        };
+        Some(
+            resolve_named_context_profile(&options.workspace_path, named_input, ceiling)
+                .map_err(ContextPackError::NamedProfile)?,
+        )
+    } else {
+        None
+    };
+    let effective_profile_opt = match &resolved_named {
+        Some(named) => Some(named.base_profile),
+        None => resolved_profile(options)?,
+    };
+    let effective_max_tokens_input = resolved_named
+        .as_ref()
+        .and_then(|named| named.max_tokens_cap)
+        .or(configured_max_tokens);
+    let effective_candidate_pool_input = resolved_named
+        .as_ref()
+        .and_then(|named| named.candidate_pool_cap)
+        .or(configured_candidate_pool);
+
     let mut request = ContextRequest::new(ContextRequestInput {
         query: options.query.clone(),
-        profile: resolved_profile(options)?,
-        max_tokens: resolved_max_tokens(options)?,
-        candidate_pool: resolved_candidate_pool(options)?,
+        profile: effective_profile_opt,
+        max_tokens: effective_max_tokens_input,
+        candidate_pool: effective_candidate_pool_input,
         max_results: options.max_results,
         sections: Vec::new(),
     })
     .map_err(|error| ContextPackError::Pack(error.to_string()))?;
+    request.resolved_profile = resolved_named;
     let (effective_max_tokens, tokens_capped) =
         runtime_profile.cap_pack_max_tokens(request.budget.max_tokens());
     let (effective_candidate_pool, candidate_pool_capped) =
         runtime_profile.cap_pack_candidate_pool(request.candidate_pool);
     if tokens_capped || candidate_pool_capped {
+        let preserved_resolved_profile = request.resolved_profile.take();
         request = ContextRequest::new(ContextRequestInput {
             query: request.query.clone(),
             profile: Some(request.profile),
@@ -2667,6 +2735,7 @@ fn context_request_from_options_with_runtime_profile(
             sections: Vec::new(),
         })
         .map_err(|error| ContextPackError::Pack(error.to_string()))?;
+        request.resolved_profile = preserved_resolved_profile;
     }
     request.task_paths = task_paths::normalize(&options.workspace_path, &options.task_paths)?;
     request.reference_time = context_validity_reference_time(options, &options.filters);
@@ -2685,9 +2754,26 @@ pub fn run_context_pack_with_performance_controlled(
     deadline: Option<Duration>,
     cancellation_flag: Option<&AtomicBool>,
 ) -> Result<ContextPackPerformanceRun, ContextPackError> {
-    run_context_pack_with_runtime_and_performance_controlled(
+    run_context_pack_with_performance_and_named_profile_controlled(
         options,
         command,
+        None,
+        deadline,
+        cancellation_flag,
+    )
+}
+
+pub fn run_context_pack_with_performance_and_named_profile_controlled(
+    options: &ContextPackOptions,
+    command: &'static str,
+    named_profile: Option<&NamedContextProfileInput>,
+    deadline: Option<Duration>,
+    cancellation_flag: Option<&AtomicBool>,
+) -> Result<ContextPackPerformanceRun, ContextPackError> {
+    run_context_pack_with_runtime_and_named_profile_controlled(
+        options,
+        command,
+        named_profile,
         deadline,
         cancellation_flag,
         None,
@@ -2697,6 +2783,24 @@ pub fn run_context_pack_with_performance_controlled(
 pub(crate) fn run_context_pack_with_runtime_and_performance_controlled(
     options: &ContextPackOptions,
     command: &'static str,
+    deadline: Option<Duration>,
+    cancellation_flag: Option<&AtomicBool>,
+    runtime: Option<&asupersync::runtime::Runtime>,
+) -> Result<ContextPackPerformanceRun, ContextPackError> {
+    run_context_pack_with_runtime_and_named_profile_controlled(
+        options,
+        command,
+        None,
+        deadline,
+        cancellation_flag,
+        runtime,
+    )
+}
+
+pub(crate) fn run_context_pack_with_runtime_and_named_profile_controlled(
+    options: &ContextPackOptions,
+    command: &'static str,
+    named_profile: Option<&NamedContextProfileInput>,
     deadline: Option<Duration>,
     cancellation_flag: Option<&AtomicBool>,
     runtime: Option<&asupersync::runtime::Runtime>,
@@ -2713,7 +2817,10 @@ pub(crate) fn run_context_pack_with_runtime_and_performance_controlled(
                     command,
                     &mut determinism,
                     PackRecordPersistence::Ambient,
-                    ContextPackControl::new(&cx, deadline, cancellation_flag),
+                    ContextPackControl {
+                        named_profile,
+                        ..ContextPackControl::new(&cx, deadline, cancellation_flag)
+                    },
                     None,
                     None,
                 )
@@ -2727,7 +2834,10 @@ pub(crate) fn run_context_pack_with_runtime_and_performance_controlled(
                 command,
                 &mut determinism,
                 PackRecordPersistence::Ambient,
-                ContextPackControl::new(&cx, deadline, cancellation_flag),
+                ContextPackControl {
+                    named_profile,
+                    ..ContextPackControl::new(&cx, deadline, cancellation_flag)
+                },
                 None,
                 None,
             )
@@ -3216,6 +3326,7 @@ struct ContextPackControl<'a> {
     deadline: Option<Instant>,
     cancellation_flag: Option<&'a AtomicBool>,
     why_not: Option<&'a why_not::WhyNotSelectionProbe>,
+    named_profile: Option<&'a NamedContextProfileInput>,
 }
 
 impl<'a> ContextPackControl<'a> {
@@ -3231,6 +3342,7 @@ impl<'a> ContextPackControl<'a> {
             deadline: deadline.and_then(|duration| now.checked_add(duration)),
             cancellation_flag,
             why_not: None,
+            named_profile: None,
         }
     }
 
@@ -3451,7 +3563,11 @@ async fn run_context_pack_attempt(
         tokens_capped,
         effective_candidate_pool,
         candidate_pool_capped,
-    } = context_request_from_options_with_runtime_profile(options, &runtime_profile)?;
+    } = context_request_from_options_with_runtime_profile_and_named(
+        options,
+        &runtime_profile,
+        control.named_profile,
+    )?;
     control.check()?;
     trace.record_elapsed("requestValidate", request_start);
     let query_exclusions = QueryExclusions::from_query(&request.query);
@@ -4141,9 +4257,14 @@ async fn run_context_pack_attempt(
     }
 
     let mut adaptive_budget_decision = None;
+    let explicit_or_profile_max_tokens = options.max_tokens.or_else(|| {
+        request
+            .named_profile()
+            .and_then(|profile| profile.max_tokens_cap)
+    });
     match adaptive_budget_decision_for_context(
         &options.workspace_path,
-        options.max_tokens,
+        explicit_or_profile_max_tokens,
         &request,
         &search_report,
         &runtime_profile,
@@ -4190,9 +4311,10 @@ async fn run_context_pack_attempt(
     if let Some(probe) = control.why_not {
         probe.observe_mmr_relevance_weight(selection_settings.mmr_relevance_weight);
     }
-    request.effective_config_policy = Some(context_effective_config_policy(
+    request.effective_config_policy = Some(context_effective_config_policy_for_request(
         options,
         request.profile,
+        request.named_profile(),
         &effective_filters,
         &selection_settings,
         &search_report,
@@ -4213,7 +4335,7 @@ async fn run_context_pack_attempt(
     // Link edits need not publish a new graph snapshot. The snapshot generation
     // in the L2 key therefore cannot attest live HITS inputs; validate them on
     // every request that asks graph scores to influence selection.
-    let hits_weights = request.profile.hits_boost_weights();
+    let hits_weights = request.effective_hits_boost_weights();
     let live_hits_ranking = selection_settings.hits_profiles.as_ref() == Ok(&true)
         && hits_weights.authority + hits_weights.hub > 0.0;
     let l2_cache_context = if l2_cache_eligible && selection_config_available && !live_hits_ranking
@@ -4658,10 +4780,11 @@ async fn run_context_pack_attempt(
         .graph_boosted_candidates
         .saturating_add(ppr_metrics.reranked_candidates);
     let read_connection = checked_context_read_snapshot(&read_pool, &read_snapshot)?;
-    let hits_boost_metrics = apply_context_profile_hits_boost(
+    let hits_boost_metrics = apply_context_profile_hits_boost_weights(
         read_connection,
         &options.workspace_path,
-        request.profile,
+        request.effective_profile_name(),
+        request.effective_hits_boost_weights(),
         &mut candidates,
         &selection_settings.hits_profiles,
         &mut degraded,
@@ -4885,8 +5008,8 @@ async fn run_context_pack_attempt(
     } else {
         candidates
     };
-    let mut draft = assemble_draft_with_profile_and_options_seeded(
-        request.profile,
+    let mut draft = assemble_draft_with_resolved_profile_and_options_seeded(
+        request.effective_selection_policy(),
         request.query.clone(),
         request.budget,
         pack_candidates,
@@ -5646,7 +5769,7 @@ fn context_performance_json(
                 "maxResults": request.max_results,
                 "effectiveCandidatePool": search_report.requested_limit,
                 "maxTokens": draft.budget.max_tokens(),
-                "profile": request.profile.as_str(),
+                "profile": request.effective_profile_name(),
                 "filtersApplied": !options.filters.is_empty()
                     || options.as_of.is_some()
                     || options.include_expired
@@ -7065,8 +7188,11 @@ fn native_warning_candidate_for_page(
         ..crate::pack::PackAssemblyOptions::default()
     }
     .effective_relevance_floor();
-    let quotas =
-        crate::pack::SectionQuotas::for_profile(request.profile, request.budget.max_tokens());
+    let selection_policy = request.effective_selection_policy();
+    let quotas = crate::pack::SectionQuotas::for_resolved_policy(
+        selection_policy,
+        request.budget.max_tokens(),
+    );
     let native = rules
         .iter()
         .filter(|item| {
@@ -7089,7 +7215,7 @@ fn native_warning_candidate_for_page(
                 // MMR needs positive relevance on its first step; facility
                 // coverage can also gain from a candidate's positive utility.
                 && (item.relevance.into_inner() > 0.0
-                    || (request.profile == ContextPackProfile::Submodular
+                    || (selection_policy.objective == ContextProfileObjective::FacilityLocation
                         && item.utility.into_inner() > 0.0))
                 && quotas.has_room(PackSection::Failures, 0, item.estimated_tokens)
                 && item.estimated_tokens <= request.budget.max_tokens()
@@ -8797,9 +8923,18 @@ fn persist_pack_record_with_pack_id(
         version: task_lens.version,
         lens_hash: task_lens.lens_hash.clone(),
     });
+    let db_context_profile =
+        request
+            .named_profile()
+            .map(|profile| crate::db::CreatePackContextProfileInput {
+                name: profile.name.clone(),
+                origin_kind: profile.origin.kind.as_str().to_owned(),
+                origin_source: profile.origin.source.clone(),
+                policy_digest: profile.policy_digest.clone(),
+            });
 
     connection
-        .insert_pack_record_with_native_items(
+        .insert_pack_record_with_native_items_and_profile(
             &pack_id.to_string(),
             &input,
             &items,
@@ -8807,6 +8942,7 @@ fn persist_pack_record_with_pack_id(
             &evidence_items,
             &omissions,
             db_task_lens.as_ref(),
+            db_context_profile.as_ref(),
         )
         .map(|timings| subspans.apply_insert_timings(&timings))
         .map_err(|e| format!("insert failed: {e}"))?;
@@ -9626,6 +9762,12 @@ fn record_spec_pack_ring_from_foreground(
     response: &ContextResponse,
     stored_key: &str,
 ) {
+    // Named context profiles come from caller-approved external/workspace
+    // definitions; never enqueue them for background speculative replay under
+    // a built-in profile name.
+    if response.data.request.named_profile().is_some() {
+        return;
+    }
     let ring_path =
         crate::steward::spec_pack::spec_pack_ring_path_for_cache_root(l2_context.cache.root());
     let observed_at_ms = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0);
@@ -10586,7 +10728,7 @@ fn context_pack_l2_hit_performance_json(
                 "maxResults": request.max_results,
                 "effectiveCandidatePool": request.candidate_pool,
                 "maxTokens": request.budget.max_tokens(),
-                "profile": request.profile.as_str(),
+                "profile": request.effective_profile_name(),
                 "filtersApplied": !options.filters.is_empty()
                     || options.as_of.is_some()
                     || options.include_expired
@@ -10818,6 +10960,18 @@ pub(crate) fn compute_pack_l2_cache_key(input: &PackL2CacheKeyInput) -> String {
         "context_profile",
         input.request.profile.as_str().as_bytes(),
     );
+    if let Some(named) = input.request.named_profile() {
+        hash_labeled_bytes(
+            &mut hasher,
+            "named_context_profile.name",
+            named.name.as_bytes(),
+        );
+        hash_labeled_bytes(
+            &mut hasher,
+            "named_context_profile.policy_digest",
+            named.policy_digest.as_bytes(),
+        );
+    }
     hash_labeled_u64(
         &mut hasher,
         "max_tokens",
@@ -11164,6 +11318,18 @@ fn compute_context_pack_hash_components(
         "profile",
         request.profile.as_str().as_bytes(),
     );
+    if let Some(named) = request.named_profile() {
+        hash_labeled_bytes(
+            &mut request_hasher,
+            "named_context_profile.name",
+            named.name.as_bytes(),
+        );
+        hash_labeled_bytes(
+            &mut request_hasher,
+            "named_context_profile.policy_digest",
+            named.policy_digest.as_bytes(),
+        );
+    }
     hash_labeled_u64(
         &mut request_hasher,
         "budget.max_tokens",
@@ -11747,9 +11913,33 @@ impl ContextSelectionSettings {
 /// The runtime slice contains selection policy, never persistence paths,
 /// elapsed time, cache-hit state, diagnostics, or random audit/record IDs.
 /// Changing an input that selected no different items still changes S6.
+#[cfg(test)]
 fn context_effective_config_policy(
     options: &ContextPackOptions,
     profile: ContextPackProfile,
+    filters: &crate::models::QueryFilters,
+    settings: &ContextSelectionSettings,
+    search: &SearchReport,
+    fusion_weights: Option<crate::core::search::SearchFusionWeights>,
+    output_redaction_enabled: bool,
+) -> String {
+    context_effective_config_policy_for_request(
+        options,
+        profile,
+        None,
+        filters,
+        settings,
+        search,
+        fusion_weights,
+        output_redaction_enabled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn context_effective_config_policy_for_request(
+    options: &ContextPackOptions,
+    profile: ContextPackProfile,
+    named_profile: Option<&ResolvedContextProfile>,
     filters: &crate::models::QueryFilters,
     settings: &ContextSelectionSettings,
     search: &SearchReport,
@@ -11850,13 +12040,39 @@ fn context_effective_config_policy(
     // S6 and the L2 key even if it happens to select the same items. Facility
     // location has its own objective and does not consume the MMR weight.
     // `profile` is the resolved one: a configured default can be submodular.
-    if profile != ContextPackProfile::Submodular
+    let uses_facility_location = named_profile
+        .map_or(profile == ContextPackProfile::Submodular, |resolved| {
+            resolved.objective == ContextProfileObjective::FacilityLocation
+        });
+    if !uses_facility_location
         && settings.mmr_relevance_weight != crate::pack::DEFAULT_MMR_RELEVANCE_WEIGHT
     {
         hash_policy_f32(
             &mut hasher,
             "pack.mmr_lambda",
             settings.mmr_relevance_weight,
+        );
+    }
+    if let Some(named) = named_profile {
+        hash_labeled_bytes(
+            &mut hasher,
+            "named_context_profile.name",
+            named.name.as_bytes(),
+        );
+        hash_labeled_bytes(
+            &mut hasher,
+            "named_context_profile.origin.kind",
+            named.origin.kind.as_str().as_bytes(),
+        );
+        hash_labeled_optional_bytes(
+            &mut hasher,
+            "named_context_profile.origin.source",
+            named.origin.source.as_deref().map(str::as_bytes),
+        );
+        hash_labeled_bytes(
+            &mut hasher,
+            "named_context_profile.policy_digest",
+            named.policy_digest.as_bytes(),
         );
     }
     if search.rerank_configured_mode == crate::config::SearchRerankMode::Auto {
@@ -14017,6 +14233,7 @@ fn push_hits_profiles_feature_disabled_degradation(degraded: &mut Vec<ContextRes
 /// `authority` and `hub` are the snapshot's max-normalized HITS scores — the
 /// same two numbers `ee why` reports for the memory under `graph.hits`, so a
 /// reranked item and its explanation cite one set of values.
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_context_profile_hits_boost(
     connection: &DbConnection,
     workspace_path: &Path,
@@ -14025,7 +14242,26 @@ fn apply_context_profile_hits_boost(
     feature_enabled: &Result<bool, String>,
     degraded: &mut Vec<ContextResponseDegradation>,
 ) -> ContextProfileHitsBoostMetrics {
-    let weights = profile.hits_boost_weights();
+    apply_context_profile_hits_boost_weights(
+        connection,
+        workspace_path,
+        profile.as_str(),
+        profile.hits_boost_weights(),
+        candidates,
+        feature_enabled,
+        degraded,
+    )
+}
+
+fn apply_context_profile_hits_boost_weights(
+    connection: &DbConnection,
+    workspace_path: &Path,
+    profile_name: &str,
+    weights: ContextProfileHitsBoostWeights,
+    candidates: &mut [PackCandidate],
+    feature_enabled: &Result<bool, String>,
+    degraded: &mut Vec<ContextResponseDegradation>,
+) -> ContextProfileHitsBoostMetrics {
     let total_weight = weights.authority + weights.hub;
     if candidates.is_empty() || !total_weight.is_finite() || total_weight <= 0.0 {
         return ContextProfileHitsBoostMetrics::default();
@@ -14194,7 +14430,7 @@ fn apply_context_profile_hits_boost(
         candidate.why = format!(
             "{} Context profile `{}` HITS boost blended base={:.4}, authority={:.4} (weight {:.2}), hub={:.4} (weight {:.2}), snapshot={}.",
             candidate.why,
-            profile.as_str(),
+            profile_name,
             canonical_pack_explanation_score(base),
             canonical_pack_explanation_score(authority),
             weights.authority,
@@ -17890,8 +18126,10 @@ fn append_ranked_native_pack_items_with_probe(
         ..crate::pack::PackAssemblyOptions::default()
     }
     .effective_relevance_floor();
-    let quotas =
-        crate::pack::SectionQuotas::for_profile(request.profile, draft.budget.max_tokens());
+    let quotas = crate::pack::SectionQuotas::for_resolved_policy(
+        request.effective_selection_policy(),
+        draft.budget.max_tokens(),
+    );
     let failure_tokens = draft
         .items
         .iter()
