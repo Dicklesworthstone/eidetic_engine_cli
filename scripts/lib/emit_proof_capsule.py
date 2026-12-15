@@ -2429,17 +2429,14 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
             return items, seconds, useful, used, data
 
         scenarios = {row["path"]: row["scenario"] for row in manifest["sessions"]}
-        credited = packed = scenario_hits = 0
+        credited = packed = scenario_hits = answered = relevant_answers = 0
         search_times = []
         for row, query in zip(rows, queries, strict=True):
             code, payload, elapsed = measure("search." + query["id"], ["search", query["query"], "--limit", "10"])
             hits = probe.measured_rows("search", code, payload, "")
             if len(hits) > 10:
                 raise ValueError("search exceeded the measured window")
-            locations = [probe.locate(hit, sources, counts) for hit in hits]
-            if bindings is not None and probe.check_recovered_evidence(bindings, "search", hits) != sum(
-                    loc is not None for loc in locations):
-                raise ValueError("unbound search result")
+            locations = probe.observed_locations("search", hits, bindings, sources, counts)
             same(payload["data"]["query"], query["query"], "search task")
             same(row["search_seconds"], elapsed, "search time")
             search_times.append(elapsed)
@@ -2460,6 +2457,38 @@ def verify_measurements(report: dict, observations: dict, bindings: dict | None 
             scenario_hits += any(loc is not None and scenarios[loc[0]] in relevant for loc in locations[:5])
             credited += useful
             packed += used
+            _, response, seconds = measure("ask." + query["id"], ["ask", query["query"]])
+            citations = probe.checked_ask_citations(response, query["query"])
+            cited = probe.observed_locations("citation", citations, bindings, sources, counts)
+            abstained = response["data"]["abstained"]
+            same(row["ask_seconds"], seconds, "Ask wall time")
+            if bindings is not None:
+                same(row["concepts"]["abstained"], abstained, "Ask decision")
+                same(row["citation_ids"], [c.get("evidenceId") for c in citations], "Ask evidence")
+                same(row["citation_locators"], cited, "Ask locations")
+            if not abstained:
+                answered += 1
+                relevant_answers += any(probe.labels_hit(loc, labels) & set(query["relevant"]) for loc in cited)
+        negatives = judgments["negative_queries"]
+        if not queries or not negatives:
+            raise ValueError("missing positive or negative queries")
+        abstentions = flagged = 0
+        for index, question in enumerate(negatives):
+            _, response, _ = measure(f"negative.ask.{index}", ["ask", question])
+            citations = probe.checked_ask_citations(response, question)
+            probe.observed_locations("citation", citations, bindings, sources, counts)
+            abstentions += response["data"]["abstained"]
+            code, response, _ = measure(f"negative.search.{index}", ["search", question])
+            hits = probe.measured_rows("search", code, response, "")
+            same(response["data"]["query"], question, "negative search task")
+            probe.observed_locations("search", hits, bindings, sources, counts)
+            codes = probe.degraded_codes([response.get("degraded"), response["data"].get("degraded")])
+            flagged += not hits or bool(codes & {"weak_query_recall", "no_relevant_results",
+                                                 "weak_semantic_evidence", "low_recall_after_floor"})
+        same(metrics["ask"], dict(answered_rate=round(answered / len(queries), 4),
+                                  cited_relevant_rate=round(relevant_answers / len(queries), 4),
+                                  negative_abstain_rate=round(abstentions / len(negatives), 4)), "Ask rates")
+        same(metrics["negative_query_flag_rate"], {"value": flagged / len(negatives)}, "negative search flags")
         same(metrics["search_latency"]["p50_seconds"], round(sorted(search_times)[len(queries) // 2], 3),
              "median search time")
         same(metrics["scenario_hit_at_5"]["value"], round(scenario_hits / len(queries), 4), "scenario hits")

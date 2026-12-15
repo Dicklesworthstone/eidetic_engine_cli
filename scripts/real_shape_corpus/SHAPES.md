@@ -127,6 +127,12 @@ pack admission. An abstention earns no citation credit. A repeated hit
 consumes a slot without covering another concept. Tasks without eligible
 evidence have a null completeness verdict and their own count.
 
+For a conflicting answer the probe checks the text and citation numbering
+of each side separately, then counts both sets of citations in display order.
+Nearest-evidence hints earn no credit. With `--keep`, the private
+`measurements.json` includes the Ask responses and negative search controls
+used to recompute the reported rates.
+
 `metrics.eligible_concepts` separates tasks with zero, one and multiple
 eligible concepts. Real connector enforcement requires complete answers for
 at least half the single-concept tasks and at least one multi-concept task
@@ -145,8 +151,8 @@ ranking needs a separate, unseen sample.
 
 Run the real connector command above with `--selection-replay` in place of
 `--enforce`. This diagnostic leaves CLI ranking and pack selection unchanged.
-It measures separate requests for 5, 40 and 50 results. Within each query,
-all choices use the same 50-result response at depths 5, 20, 25, 40 and 50.
+It measures separate requests for 5, 40 and 50 results. The `depths` control
+uses the same 50-result response at depths 5, 20, 25, 40 and 50.
 Compare `prefix_equal` before assuming that changing the limit returns the
 same leading hits. The `--keep` option preserves the actual responses privately.
 
@@ -176,6 +182,16 @@ and rustfmt share one block because a question spans both. The interval stays
 null with fewer than two independent blocks. Review `new_off_incident` and
 `changed_version_mentions` alongside `lost_required`. A larger count can
 coexist with unrelated advice entering the five slots.
+
+To estimate the effect of changing the actual request, use
+`selection_replay.native_40`. Its baseline is the independent five-result
+response. Each arm selects from the independent 40-result response, so
+even the raw arm can gain or lose concepts. `baseline.different_prefix`
+lists queries where the first five IDs differ. Inspect the corresponding
+`replay.native_40` on each query for both sets of IDs and source locators.
+`native_content_at_40` reports paired changes for these requests and flags
+new off-incident documents by identity, including those entering at ranks
+one through five. A session summary still earns no line-level credit.
 
 ## Record shapes (mirrors Claude Code 2.0.x, Codex CLI 0.46)
 

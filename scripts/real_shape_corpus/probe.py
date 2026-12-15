@@ -1130,6 +1130,44 @@ def measured_data(command, code, payload, err):
     return data
 
 
+def checked_ask_citations(payload, question):
+    """Read just the delivered answer, including both sides of a conflict."""
+    data = payload["data"]
+    if (payload.get("schema") != "ee.response.v2" or data.get("schema") != "ee.ask.v1"
+            or data.get("question") != question or type(data.get("abstained")) is not bool
+            or not isinstance(data.get("citations"), list)
+            or "ask_extractiveness_violated" in degraded_codes(payload.get("degraded"))):
+        raise Harness("inconsistent or unavailable Ask answer")
+    sides = data.get("sides")
+    if data["abstained"]:
+        if data["citations"] or data.get("answerText") is not None or sides is not None:
+            raise Harness("abstention also supplied an answer")
+        return []
+    if sides is not None:
+        if (data.get("answerText") is not None or data["citations"]
+                or not isinstance(sides, list) or len(sides) != 2):
+            raise Harness("inconsistent Ask conflict sides")
+    citations = []
+    for answer in [data] if sides is None else sides:
+        rows = answer.get("citations") if isinstance(answer, dict) else None
+        if not isinstance(rows, list) or not rows:
+            raise Harness("answer lacks citations")
+        parts = []
+        for index, row in enumerate(rows, 1):
+            span = row.get("span") if isinstance(row, dict) else None
+            if (not isinstance(span, dict) or type(row.get("index")) is not int or row["index"] != index
+                    or not isinstance(row.get("text"), str) or not row["text"].strip()
+                    or type(span.get("byteStart")) is not int or span["byteStart"] < 0
+                    or type(span.get("byteEnd")) is not int
+                    or span["byteEnd"] - span["byteStart"] != len(row["text"].encode())):
+                raise Harness("invalid Ask citation index, text or byte range")
+            parts.append(f"[{index}] {row['text']}")
+        if answer.get("answerText") != " ".join(parts):
+            raise Harness("Ask answer differs from its citations")
+        citations.extend(rows)
+    return citations
+
+
 def search_outcome_ok(payload):
     # Filtering every match is a legitimate negative. No usable retrieval
     # lane can produce the same empty list, so also inspect the diagnostics.
@@ -1424,6 +1462,18 @@ def check_recovered_evidence(inventory, surface, items):
     return count
 
 
+def observed_locations(surface, items, inventory, path_by_session, record_counts):
+    """Bind every returned source, including negative controls and unscored ranks."""
+    locations = [locate(item, path_by_session, record_counts) for item in items]
+    if inventory is not None:
+        if check_recovered_evidence(inventory, surface, items) != sum(loc is not None for loc in locations):
+            identity_error(f"unbound {surface} evidence")
+        for item, loc in zip(items, locations, strict=True):
+            if loc is None and (surface != "search" or item.get("docId") not in path_by_session):
+                identity_error(f"{surface} item without a CASS source")
+    return locations
+
+
 def recovery_versions(content):
     # The generated corpus varies package versions between otherwise similar
     # incidents. Never fold digits when deciding equivalence.
@@ -1471,13 +1521,14 @@ def replay_ranks(hits, mode):
     return {"ranks": ranks, "groups": list(groups.values())}
 
 
-def replay_selection(hits, labels, required, distractors, pack_costs):
+def replay_selection(hits, labels, required, distractors, pack_costs, *,
+                     baseline_request=None, depths=REPLAY_DEPTHS):
     """Grade after selection. Prefix supply and retrieval admission are distinct."""
-    def score(ranks):
+    def score(pool, judgments, ranks):
         covered, versions, costs = set(), set(), []
         lexical = noise = 0
         for rank in ranks:
-            hit, concepts = hits[rank - 1], labels[rank - 1]
+            hit, concepts = pool[rank - 1], judgments[rank - 1]
             noise += bool(concepts & distractors)
             body = hit.get("metadata", {}).get("content") or ""
             versions.update(recovery_versions(body))
@@ -1490,20 +1541,25 @@ def replay_selection(hits, labels, required, distractors, pack_costs):
         return covered, versions, dict(distractors=noise, useful_lexical_tokens=lexical,
                                        useful_pack_tokens=sum(costs) if None not in costs else None)
 
-    baseline, base_versions, _ = score(range(1, min(5, len(hits)) + 1))
+    original, original_labels = (hits[:5], labels[:5]) if baseline_request is None else baseline_request
+    baseline, base_versions, base_counts = score(
+        original, original_labels, replay_ranks(original, "raw")["ranks"])
     results = {}
-    for depth in REPLAY_DEPTHS:
+    for depth in depths:
         available = set().union(*labels[:depth]) & required
         arms = {}
         for mode in REPLAY_ARMS:
             picked = replay_ranks(hits[:depth], mode)
-            reached, versions, counts = score(picked["ranks"])
+            reached, versions, counts = score(hits, labels, picked["ranks"])
             arms[mode] = dict(picked, **counts, covered=sorted(reached),
                               gained=sorted(reached - baseline), lost=sorted(baseline - reached),
                               displaced=sorted(available - reached),
                               version_mentions_gained=len(versions - base_versions),
                               version_mentions_lost=len(base_versions - versions))
         results[str(depth)] = dict(available=sorted(available), arms=arms)
+        if baseline_request is not None:
+            results[str(depth)]["baseline"] = dict(
+                base_counts, covered=sorted(baseline), ranked_ids=[hit["docId"] for hit in original])
     return results
 
 
@@ -1518,14 +1574,9 @@ def measure_replay(ee, workspace, env, query, inventory, path_by_session, record
             ee, ["search", query["query"], "--workspace", workspace, "--limit", str(limit), "--json"],
             env, workspace, capture=capture, capture_path=path)
         hits = measured_rows("search", code, payload, err)
-        # Check every URI witness, even for ranks that are never selected.
-        locs = [locate(hit, path_by_session, record_counts) for hit in hits]
-        if (len(hits) > limit or check_recovered_evidence(inventory, "search", hits)
-                != sum(loc is not None for loc in locs)):
-            raise Harness("invalid or unbound replay candidates")
-        for hit, loc in zip(hits, locs, strict=True):
-            if loc is None and hit["docId"] not in path_by_session:
-                identity_error("replay hit without a CASS source")
+        if payload["data"].get("query") != query["query"] or len(hits) > limit:
+            raise Harness("replay returned a different task or exceeded the requested limit")
+        locs = observed_locations("search", hits, inventory, path_by_session, record_counts)
         capture.update(count=len(hits), fallback=payload["data"].get("fallbackReason"),
                        degraded=sorted(degraded_codes(payload.get("degraded"))))
         costs[str(limit)] = capture
@@ -1538,12 +1589,20 @@ def measure_replay(ee, workspace, env, query, inventory, path_by_session, record
     ids = [row["docId"] for row in hits]
     # Selection never sees the label set, grade or query. Keep all citations
     # addressable by 1-based rank, even for a non-representative group member.
-    labels = [labels_hit(loc, equivalents) for loc in locations[50]]
+    labels = {k: [labels_hit(loc, equivalents) for loc in locs] for k, locs in locations.items()}
     pack_costs = {row["evidenceSpanId"]: row.get("estimatedTokens")
                   for row in items if "evidenceSpanId" in row}
+    # A different limit can change which documents enter the ranking. Keep
+    # the frozen-list control separate from the costed five-to-forty change.
+    native = replay_selection(rankings[40], labels[40], required, distractors, pack_costs,
+                              baseline_request=(rankings[5], labels[5]), depths=(40,))["40"]
+    native["baseline"]["locators"] = locations[5]
+    native["ranked_ids"] = [row["docId"] for row in rankings[40]]
+    native["locators"] = locations[40]
     return {"costs": costs, "ranked_ids": ids, "locators": locations[50],
+            "native_40": native,
             "prefix_equal": {str(k): [r["docId"] for r in rankings[k]] == ids[:k] for k in (5, 40)},
-            "depths": replay_selection(hits, labels, required, distractors, pack_costs)}
+            "depths": replay_selection(hits, labels[50], required, distractors, pack_costs)}
 
 
 def incident_deltas(blocks):
@@ -1559,32 +1618,50 @@ def incident_deltas(blocks):
     return result
 
 
-def replay_summary(rows, scenario_of, locators):
+def replay_summary(rows, scenario_of, locators, path_by_session):
     observations = [q["replay"] for q in rows]
-    totals = {}
-    for d in map(str, REPLAY_DEPTHS):
-        depth = [item["depths"][d] for item in observations]
-        totals[d] = {"available": sum(len(item["available"]) for item in depth)}
+
+    def aggregate(depth):
+        result = {"available": sum(len(item["available"]) for item in depth)}
         for mode in REPLAY_ARMS:
             arms = [item["arms"][mode] for item in depth]
-            totals[d][mode] = {key: sum(len(arm[key]) for arm in arms)
-                               for key in ("covered", "gained", "lost", "displaced")}
+            result[mode] = {key: sum(len(arm[key]) for arm in arms)
+                            for key in ("covered", "gained", "lost", "displaced")}
             for key in ("distractors", "useful_lexical_tokens", "version_mentions_gained",
                         "version_mentions_lost"):
-                totals[d][mode][key] = sum(arm[key] for arm in arms)
+                result[mode][key] = sum(arm[key] for arm in arms)
+        return result
+
+    totals = {d: aggregate([item["depths"][d] for item in observations])
+              for d in map(str, REPLAY_DEPTHS)}
+    native = [item["native_40"] for item in observations]
+    direct = aggregate(native)
+    direct["baseline"] = {
+        "covered": sum(len(item["baseline"]["covered"]) for item in native),
+        "distractors": sum(item["baseline"]["distractors"] for item in native),
+        "different_prefix": [q["id"] for q, item in zip(rows, native, strict=True)
+                             if item["baseline"]["ranked_ids"] != item["ranked_ids"][:5]]}
     costs = {}
     for limit in ("5", "40", "50"):
         samples = [item["costs"][limit] for item in observations]
         costs[limit] = dict(p95_seconds=sorted(s["seconds"] for s in samples)[math.ceil(.95 * len(samples)) - 1],
                             bytes=sum(s["bytes"] for s in samples),
                             fallbacks=sum(bool(s["fallback"]) for s in samples))
+    return {"queries": len(rows), "costs": costs, "depths": totals, "native_40": direct,
+            "content_at_40": paired_content(rows, scenario_of, locators, path_by_session, native=False),
+            "native_content_at_40": paired_content(rows, scenario_of, locators, path_by_session, native=True)}
+
+
+def paired_content(rows, scenario_of, locators, path_by_session, *, native):
     # Only grade the frozen selection after rankings are final. A gain in
     # mean coverage cannot justify surfacing unrelated or obsolete advice.
     blocks = collections.defaultdict(dict)
     unrelated, lost, changed_versions = [], [], []
     for q in rows:
         replay = q["replay"]
-        arm = replay["depths"]["40"]["arms"]["content"]
+        pool = replay["native_40"] if native else replay
+        original = pool["baseline"]["ranked_ids"] if native else pool["ranked_ids"][:5]
+        arm = (pool if native else replay["depths"]["40"])["arms"]["content"]
         incidents = {locators[label]["slug"] for label in q["relevant_labels"]}
         # One question spans Clippy and rustfmt. Keep both source families in
         # one resampling block for all questions, including the singletons.
@@ -1594,17 +1671,22 @@ def replay_summary(rows, scenario_of, locators):
             raise Harness("unreviewed cross-incident query", SUPPLY_UNKNOWN)
         split = q["concepts"]["incident_split"]
         blocks[split].setdefault(block.pop(), []).append(len(arm["gained"]) - len(arm["lost"]))
-        if any(r > 5 and scenario_of[replay["locators"][r - 1][0]] not in incidents
-               for r in arm["ranks"]):
-            unrelated.append(q["id"])
+        for rank in arm["ranks"]:
+            doc_id = pool["ranked_ids"][rank - 1]
+            if doc_id in original:
+                continue
+            loc = pool["locators"][rank - 1]
+            path = path_by_session[doc_id] if loc is None else loc[0]
+            if scenario_of[path] not in incidents:
+                unrelated.append(q["id"])
+                break
         if arm["lost"]:
             lost.append(q["id"])
         if arm["version_mentions_lost"] or arm["version_mentions_gained"]:
             changed_versions.append(q["id"])
     paired = {name: incident_deltas(block) for name, block in blocks.items()}
-    return {"queries": len(rows), "costs": costs, "depths": totals,
-            "content_at_40": {"paired": paired, "new_off_incident": unrelated,
-                              "lost_required": lost, "changed_version_mentions": changed_versions}}
+    return {"paired": paired, "new_off_incident": unrelated,
+            "lost_required": lost, "changed_version_mentions": changed_versions}
 
 
 def recovery_selection(pack):
@@ -2657,10 +2739,7 @@ def main():
             hits = measured_rows("search", search_code, sp, "")
             if len(hits) > 10 or sp["data"].get("query") != q["query"]:
                 raise Harness("search returned a different task or exceeded the measured window")
-            hit_locs = [locate(h, path_by_session, record_counts) for h in hits]
-            if inventory is not None and check_recovered_evidence(inventory, "search", hits) != sum(
-                    loc is not None for loc in hit_locs):
-                identity_error("unbound search hit")
+            hit_locs = observed_locations("search", hits, inventory, path_by_session, record_counts)
             original_hit_labels = [labels_hit(loc, originals) for loc in hit_locs]
             hit_labels = [labels_hit(loc, equivalents) for loc in hit_locs]
             original_top5 = set().union(*original_hit_labels[:5]) if original_hit_labels else set()
@@ -2749,7 +2828,7 @@ def main():
                 if args.selection_replay:
                     per_query[-1]["replay"] = measure_replay(
                         ee, workspace, env, q, inventory, path_by_session, record_counts, equivalents,
-                        relevant, distractors, items, root if args.keep else None)
+                        relevant & supply["search"], distractors, items, root if args.keep else None)
             event("query", id=q["id"], search_seconds=search_times[-1], pack_seconds=pack_times[-1],
                   search_exit=search_code, pack_exit=pack_code, original_recall_at_5=recall5[-1],
                   equivalent_recall_at_5=equivalent_recall5[-1],
@@ -2760,38 +2839,38 @@ def main():
         # ask: answered with a citation from a judged scenario, or abstained.
         ask_answered, ask_cited_relevant, ask_negative_abstained = 0, 0, 0
         for q, result in zip(queries, per_query, strict=True):
-            code, ap, elapsed, err = run_ee(ee, ["ask", q["query"], "--workspace", workspace, "--json"], env, workspace)
-            data = measured_data("ask", code, ap, err)
-            citations = data.get("citations")
-            if not isinstance(citations, list) or not all(isinstance(c, dict) for c in citations):
-                raise Harness("ask lacks a citation list")
-            citation_locs = [locate(c, path_by_session, record_counts) for c in citations]
+            _, ap, elapsed = measure("ask." + q["id"], ["ask", q["query"]])
+            data = ap["data"]
+            citations = checked_ask_citations(ap, q["query"])
+            citation_locs = observed_locations("citation", citations, inventory, path_by_session, record_counts)
             cited = [labels_hit(loc, equivalents) for loc in citation_locs]
+            result["ask_seconds"] = elapsed
             if inventory is not None:
-                if check_recovered_evidence(inventory, "citation", citations) != sum(
-                        loc is not None for loc in citation_locs):
-                    identity_error("unbound citation")
                 result["concepts"]["citation"] = concept_outcome(
                     set(q["relevant"]), supply["pack"], [] if data["abstained"] else cited)
                 result["concepts"]["abstained"] = data["abstained"]
                 result["citation_locators"] = citation_locs
                 result["citation_ids"] = [c.get("evidenceId") for c in citations]
-                result["ask_seconds"] = elapsed
             if not data["abstained"]:
                 ask_answered += 1
                 ask_cited_relevant += any(labels & set(q["relevant"]) for labels in cited)
-        for query in judgments["negative_queries"]:
-            code, ap, elapsed, err = run_ee(ee, ["ask", query, "--workspace", workspace, "--json"], env, workspace)
-            if measured_data("ask", code, ap, err)["abstained"]:
+        for index, query in enumerate(judgments["negative_queries"]):
+            _, ap, _ = measure(f"negative.ask.{index}", ["ask", query])
+            citations = checked_ask_citations(ap, query)
+            observed_locations("citation", citations, inventory, path_by_session, record_counts)
+            if ap["data"]["abstained"]:
                 ask_negative_abstained += 1
         event("ask", answered=ask_answered, cited_relevant=ask_cited_relevant,
               negative_abstained=ask_negative_abstained)
 
         neg_flagged = 0
-        for query in judgments["negative_queries"]:
-            code, sp, elapsed, err = run_ee(ee, ["search", query, "--workspace", workspace, "--json"], env, workspace)
-            hits = measured_rows("search", code, sp, err)
-            codes = degraded_codes(sp)
+        for index, query in enumerate(judgments["negative_queries"]):
+            code, sp, _ = measure(f"negative.search.{index}", ["search", query])
+            hits = measured_rows("search", code, sp, "")
+            if sp["data"].get("query") != query:
+                raise Harness("negative search returned a different query")
+            observed_locations("search", hits, inventory, path_by_session, record_counts)
+            codes = degraded_codes([sp.get("degraded"), sp["data"].get("degraded")])
             if codes & {"weak_query_recall", "no_relevant_results", "weak_semantic_evidence", "low_recall_after_floor"} or not hits:
                 neg_flagged += 1
 
@@ -2816,7 +2895,7 @@ def main():
             m["eligible_concepts"] = concept_totals(per_query)
             summary["per_query"] = per_query
             if args.selection_replay:
-                summary["selection_replay"] = replay_summary(per_query, scenario_of, locators)
+                summary["selection_replay"] = replay_summary(per_query, scenario_of, locators, path_by_session)
             event("concepts", queries=len(per_query), spans=len(inventory),
                   inventory_sha256=summary["grading"]["supply"]["inventory_sha256"],
                   totals=m["eligible_concepts"])
@@ -3139,6 +3218,15 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     arm("short and empty candidate sets keep their actual size",
         replay_ranks([], "content")["ranks"] == [] and replay_ranks(hits[:2], "content")["ranks"] == [1, 2])
     summary_hit = {"docId": sid, "metadata": {}}
+    arm("known session summary gets no line credit",
+        observed_locations("search", [summary_hit], {}, session_paths, counts) == [None])
+    for surface, item in (("search", {"docId": "sess_unknown"}), ("citation", summary_hit)):
+        try:
+            observed_locations(surface, [item], {}, session_paths, counts)
+        except Harness:
+            arm(f"reject unbound {surface} source even without labels", True)
+        else:
+            arm(f"reject unbound {surface} source even without labels", False)
     mixed = hits[:2] + [summary_hit] + hits[2:]
     arm("session summaries cannot gain evidence slots",
         replay_ranks(mixed, "content")["ranks"] == [1, 7, 3, 2, 4]
@@ -3167,6 +3255,40 @@ def exact_record_self_test(scratch, arm, healthy_metrics):
     arm("judgments cannot change chosen ranks",
         replay_selection(hits, [set()] * 6, admitted, set(), {})["20"]["arms"]["content"]["ranks"]
         == selected["ranks"])
+    # Three genuinely different rankings. The native five has a versioned
+    # lesson, the native forty has an off-incident session at rank one, and
+    # the frozen fifty can recover the diagnosis without losing the lesson.
+    direct = replay_selection(
+        [summary_hit, hits[-1]], [set(), {"diagnosis", "noise"}], admitted, {"noise"}, {},
+        baseline_request=(hits[:5], [{"lesson"}] * 5), depths=(40,))["40"]
+    direct.update(ranked_ids=[sid, hits[-1]["docId"]], locators=[None, ("a", 2, 2)])
+    native_arm = direct["arms"]["content"]
+    arm("a direct request can lose coverage, add noise and drop a version",
+        direct["baseline"]["covered"] == ["lesson"] and native_arm["gained"] == ["diagnosis"]
+        and native_arm["lost"] == ["lesson"] and native_arm["distractors"] == 1
+        and native_arm["version_mentions_lost"] == 1)
+    request = {"id": "drift", "relevant_labels": ["lesson"],
+               "concepts": {"incident_split": "development"},
+               "replay": {"depths": replay, "native_40": direct,
+                          "ranked_ids": [hit["docId"] for hit in hits],
+                          "locators": [("a", 1, 1)] * len(hits),
+                          "costs": {str(k): dict(seconds=1, bytes=10, fallback=None)
+                                    for k in (5, 40, 50)}}}
+    paired_report = replay_summary([request], {"a": "incident", "b": "other"},
+                                   {"lesson": {"slug": "incident"}}, {sid: "b"})
+    arm("native request drift cannot borrow ranks or citations from the frozen list",
+        paired_report["native_40"]["baseline"]["different_prefix"] == ["drift"]
+        and paired_report["native_40"]["content"]["lost"] == 1
+        and paired_report["native_content_at_40"]["lost_required"] == ["drift"]
+        and paired_report["native_content_at_40"]["new_off_incident"] == ["drift"]
+        and paired_report["native_content_at_40"]["paired"]["development"]["mean"] == 0
+        and not paired_report["content_at_40"]["lost_required"]
+        and not paired_report["content_at_40"]["new_off_incident"]
+        and paired_report["content_at_40"]["paired"]["development"]["mean"] == 1)
+    arm("an empty native baseline is a real miss",
+        replay_selection(hits[:1], [{"lesson"}], admitted, set(), {},
+                         baseline_request=([], []), depths=(40,))["40"]["arms"]["content"]["gained"]
+        == ["lesson"])
     arm("one incident cannot yield a confidence interval",
         incident_deltas({"a": [1] * 20})["interval95"] is None)
     comparison = incident_deltas({"a": [1] * 20, "b": [-1], "c": [0]})
@@ -4073,6 +4195,39 @@ def self_test(ee=None, keep=False):
                 [f["check"] for f in rejected] == (["real_corpus_" + failed] if failed else []))
         empty = {"success": True, "data": {"status": "no_results", "results": [], "resultCount": 0}}
         arm("an explicit empty search is valid", measured_rows("search", 0, empty, "") == [])
+        quote = dict(index=1, span=dict(byteStart=2, byteEnd=7), text="café")
+        other = dict(index=1, span=dict(byteStart=0, byteEnd=3), text="tea")
+        answer = dict(answerText="[1] café", citations=[quote])
+        conflict = [answer, dict(answerText="[1] tea", citations=[other])]
+
+        def ask_record(**fields):
+            return {"schema": "ee.response.v2", "success": True,
+                    "data": {"schema": "ee.ask.v1", "question": "which", "abstained": False,
+                             "answerText": None, "citations": [], "sides": None, **fields}}
+
+        arm("ordinary Ask binds UTF-8 citation bytes to the delivered answer",
+            checked_ask_citations(ask_record(**answer), "which") == [quote])
+        arm("both conflict sides contribute citations in display order",
+            checked_ask_citations(ask_record(sides=conflict), "which") == [quote, other])
+        arm("abstention hints cannot become citations",
+            checked_ask_citations(ask_record(abstained=True, nearestEvidence=[quote]), "which") == [])
+        for label, record in (
+            ("wrong question", ask_record(**answer, question="other")),
+            ("uncited answer", ask_record()),
+            ("answer changed", ask_record(answerText="[1] tea", citations=[quote])),
+            ("character offsets", ask_record(answerText="[1] café", citations=[
+                dict(quote, span=dict(byteStart=2, byteEnd=6))])),
+            ("one conflict side", ask_record(sides=conflict[:1])),
+            ("two answer shapes", ask_record(**answer, sides=conflict)),
+            ("abstention with answer", ask_record(**answer, abstained=True)),
+            ("extraction failed", dict(ask_record(abstained=True),
+                                       degraded=[dict(code="ask_extractiveness_violated")]))):
+            try:
+                checked_ask_citations(record, "which")
+            except Harness:
+                arm("reject Ask " + label, True)
+            else:
+                arm("reject Ask " + label, False)
         for label, command, code, payload in (
             ("failed search", "search", 1, empty),
             ("boolean count", "search", 0, dict(empty, data=dict(empty["data"], resultCount=False))),
