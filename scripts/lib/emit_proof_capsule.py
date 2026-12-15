@@ -2435,6 +2435,12 @@ def verify_measurements(report: dict, observations: dict) -> None:
         same(report["learn"], learning, "judged arcs")
         same(metrics["PAP"], learning["PAP"], "proposal quality")
         probe.verified_write_point(report, measure)
+        if "real_corpus_retention" in observations:
+            states = remaining.pop("retention.index")
+            if not isinstance(states, list) or len(states) != 201:
+                raise ValueError("retention requires a baseline and all 200 publications")
+            same(metrics["retention"], probe.measure_retention(measure, iter(states).__next__),
+                 "retained publications")
 
         if "real_corpus_latency" in observations:
             first = queries[0]
@@ -2536,7 +2542,8 @@ def verify_corpus_receipt(
         raise ValueError("corpus receipt did not pass every required enforce check")
     observations = {row["check"]: row["observed"] for row in checks}
     verify_hook_and_recovery(observations, import_summary)
-    if ({"real_corpus_pack_usefulness_utr", "real_corpus_hook_budget", "real_corpus_wcs_slope"} & ids
+    if ({"real_corpus_pack_usefulness_utr", "real_corpus_hook_budget", "real_corpus_wcs_slope",
+         "real_corpus_retention"} & ids
             or {"real_corpus_learn_quality", "real_corpus_latency"} & set(required)):
         verify_measurements(report, observations)
         if "real_corpus_latency" in observations:
@@ -3243,17 +3250,26 @@ def self_test() -> int:
             "observed": {"writes": 200, "peak": 2},
         })
         qualified["enforced_checks"]["enforced_count"] += 1
-        verify_corpus_receipt(qualified, populated, auxiliary, cand_repo)
-        check("200 advancing publications within the retained limit pass", True)
+        def check_series(receipt, label, *, valid=False):
+            try:
+                verify_retention_samples(receipt["metrics"]["retention"],
+                                         receipt["enforced_checks"]["checks"][-1]["observed"])
+            except ValueError:
+                check(label, not valid)
+            else:
+                check(label, valid)
+
+        check_series(qualified, "200 advancing publications within the retained limit pass", valid=True)
+        corpus_refused("retention summary alone cannot qualify without retained writes", qualified)
         forged = copy.deepcopy(qualified)
         forged["enforced_checks"]["checks"][-1]["observed"]["writes"] = 200.0
-        corpus_refused("retention rejects a non-integer observation", forged)
+        check_series(forged, "retention rejects a non-integer observation")
         for key, value in (("write", 1), ("generation", 3), ("retained", 3), ("seconds", False)):
             forged = copy.deepcopy(qualified)
             forged["metrics"]["retention"][-1][key] = value
-            corpus_refused(f"retention rejects bad {key} despite a pass flag", forged)
+            check_series(forged, f"retention rejects bad {key} despite a pass flag")
         qualified["metrics"]["retention"].pop()
-        corpus_refused("retention refuses a truncated progression", qualified)
+        check_series(qualified, "retention refuses a truncated progression")
         measured = copy.deepcopy(corpus)
         for row, elapsed in zip(measured["per_query"], (0.1, 2.0)):
             row.update(pack_seconds=elapsed, search_top_10_labels=copy.deepcopy(row["search_top_labels"]))

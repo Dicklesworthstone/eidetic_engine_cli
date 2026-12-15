@@ -2045,33 +2045,67 @@ def apply_plausible_irrelevant_control(metrics):
     return mutated
 
 
-def measure_retention(ee, env, workspace):
-    """Check the live publication and retained directories after each real write."""
-    store = os.path.join(workspace, ".ee")
-    samples = []
+def retention_snapshot(workspace):
+    store = pathlib.Path(workspace) / ".ee"
+    metadata, _ = read_observations(store / "index" / "meta.json")
+    names = []
+    try:
+        with os.scandir(store) as entries:
+            for entry in entries:
+                if entry.name == "index.previous" or entry.name.startswith("index.previous."):
+                    if not entry.is_dir(follow_symlinks=False):
+                        raise Harness("unexpected retained index entry")
+                    names.append(entry.name)
+    except OSError as exc:
+        raise Harness("retained index inventory unreadable") from exc
+    if not isinstance(metadata, dict) or metadata.get("schema") != "ee.index_metadata.v2":
+        raise Harness("missing published index metadata")
+    return dict(generation=metadata.get("generation"), directories=sorted(names))
+
+
+def retained_index_name(name):
+    # Keep the same canonical sequence as src/core/index_retention_names.rs.
+    if name == "index.previous":
+        return True
+    if not isinstance(name, str) or not re.fullmatch(r"index\.previous\.[0-9]{3,10}", name):
+        return False
+    number = int(name.rsplit(".", 1)[1])
+    return 0 < number <= 4294967295 and name == f"index.previous.{number:03}"
+
+
+def measure_retention(measure, snapshot):
+    """Replay the same baseline and per-write observations in the capsule verifier."""
+    def published(number):
+        state = snapshot()
+        if not isinstance(state, dict):
+            raise Harness(f"missing retention inventory at publication {number}")
+        generation = state.get("generation")
+        names = state.get("directories")
+        if (type(generation) is not int or not 0 <= generation < 2 ** 64
+                or not isinstance(names, list) or not all(map(retained_index_name, names))
+                or names != sorted(set(names))):
+            raise Harness(f"invalid retention inventory at publication {number}")
+        return generation, len(names)
+
+    previous, _ = published(0)
+    samples, written = [], set()
     for number in range(1, 201):
-        code, payload, elapsed, err = run_ee(
-            ee, ["remember", f"Generation retention sample {number}: verify the published index.",
-                 "--level", "semantic", "--kind", "fact", "--workspace", workspace, "--json"],
-            env, workspace,
-        )
-        if code or not isinstance(payload, dict) or payload.get("success") is not True:
-            raise Harness(f"retention write {number} failed ({code}): {describe_envelope(payload, err)}")
-        try:
-            with open(os.path.join(store, "index", "meta.json"), encoding="utf-8") as source:
-                generation = json.load(source)["generation"]
-            with os.scandir(store) as entries:
-                retained = sum(
-                    1 for entry in entries
-                    if (entry.name == "index.previous" or entry.name.startswith("index.previous."))
-                    and entry.is_dir(follow_symlinks=False)
-                )
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            raise Harness(f"retention publication {number} unreadable: {error}") from error
-        if type(generation) is not int or generation < 0:
-            raise Harness(f"retention publication {number} lacks an integer generation")
-        samples.append({"write": number, "generation": generation, "retained": retained,
-                        "seconds": elapsed})
+        content = f"Generation retention sample {number}: verify the published index."
+        _, payload, elapsed = measure(f"retention.{number}", [
+            "remember", content, "--level", "semantic", "--kind", "fact"])
+        data = payload["data"]
+        memory = data.get("memoryId")
+        if (data.get("persisted") is not True or data.get("dry_run") is not False
+                or data.get("indexStatus") != "indexed" or data.get("content") != content
+                or data.get("level") != "semantic" or data.get("kind") != "fact"
+                or not isinstance(memory, str) or not memory.strip() or memory in written):
+            raise Harness(f"retention write {number} did not index a distinct memory")
+        written.add(memory)
+        generation, retained = published(number)
+        if generation <= previous:
+            raise Harness(f"retention write {number} did not advance the index")
+        samples.append(dict(write=number, generation=generation, retained=retained, seconds=elapsed))
+        previous = generation
     return samples
 
 
@@ -2289,6 +2323,21 @@ def main():
                # root survives, and the workspace under it is the store whose
                # readiness surfaces can then be queried by hand.
                "root": root, "workspace": workspace, "metrics": {}}
+    samples = {}
+
+    def retain_measurements():
+        if not args.keep or not samples:
+            return
+        path = os.path.join(root, "measurements.json")
+        try:
+            with open(path, "x", encoding="utf-8") as stream:
+                json.dump(samples, stream, allow_nan=False)
+            summary["grading"]["measurement_sha256"] = file_sha256(path)
+        except (OSError, ValueError) as exc:
+            raise Harness("could not retain the private CLI measurements") from exc
+        finally:
+            samples.clear()
+
     try:
         manifest = generate.generate(corpus, workspace, args.seed, args.target_records)
         problems = generate.validate(corpus)
@@ -2462,7 +2511,6 @@ def main():
         packed_items, packed_distractors, packed_relevant, on_topic_items = 0, 0, 0, 0
         pack_relevant_queries = 0
         per_query = []
-        samples = {}
 
         def measure(name, command):
             argv = [*command, "--workspace", workspace, "--json"]
@@ -2648,12 +2696,6 @@ def main():
 
         learn = learn_metrics(measure, manifest, path_by_session, judgments)
         summary["learn"] = learn
-        if args.keep:
-            path = os.path.join(root, "measurements.json")
-            with open(path, "x", encoding="utf-8") as stream:
-                json.dump(samples, stream, allow_nan=False)
-            summary["grading"]["measurement_sha256"] = file_sha256(path)
-            samples.clear()
 
         def med(xs):
             xs = sorted(xs)
@@ -2721,8 +2763,6 @@ def main():
         m["WCS"] = {"remember_p50_seconds": sorted(write_times)[1], "remember_seconds": write_times,
                     "corpus_records": manifest["total_records"]}
         summary["per_query"] = per_query
-        if args.wcs_runs:
-            m["WCS"].update(cross_scale_cost(summary, args.wcs_runs))
         problem = zero_guard(m, per_query, manifest["total_records"], len(queries))
         if problem:
             raise Harness(problem)
@@ -2737,9 +2777,18 @@ def main():
             if mode == "enforce" and summary["recovery"]["search_divergent"]:
                 raise Harness("recovered search differs from source", "recovery_search_drift")
         if args.qualify_retention:
-            m["retention"] = measure_retention(ee, env, workspace)
+            def snapshot():
+                state = retention_snapshot(workspace)
+                if args.keep:
+                    samples.setdefault("retention.index", []).append(state)
+                return state
+
+            m["retention"] = measure_retention(measure, snapshot)
             event("retention", writes=len(m["retention"]),
                   peak=max(row["retained"] for row in m["retention"]))
+        retain_measurements()
+        if args.wcs_runs:
+            m["WCS"].update(cross_scale_cost(summary, args.wcs_runs))
         if args.plausible_irrelevant_control:
             summary["metrics"] = apply_plausible_irrelevant_control(m)
             m = summary["metrics"]
@@ -2761,6 +2810,12 @@ def main():
                 raise Harness("cannot recheck measured executables", SUPPLY_UNKNOWN) from None
     except Harness as error:
         summary["harness_error"] = str(error)
+        # A late recovery or publication failure must leave earlier evidence
+        # inspectable without turning the failed run into a usable receipt.
+        try:
+            retain_measurements()
+        except Harness as retention_error:
+            summary["measurement_error"] = str(retention_error)
         if error.code:
             summary["harness_error_code"] = error.code
         event("harness_error", error=str(error), code=error.code)
@@ -3863,6 +3918,31 @@ def self_test(ee=None, keep=False):
             try:
                 operation = measured_data if command == "ask" else measured_rows
                 operation(command, code, payload, "")
+            except Harness:
+                arm("reject " + label, True)
+            else:
+                arm("reject " + label, False)
+        for suffix, allowed in [("", True), (".001", True), (".999", True), (".1000", True),
+                                (".4294967295", True), (".4294967296", False), (".00", False),
+                                (".000", False), (".0001", False), (".backup", False)]:
+            arm(f"retention directory index.previous{suffix}", retained_index_name("index.previous" + suffix) is allowed)
+
+        def retention_control(*, baseline=0, duplicate=False, indexed=True):
+            snapshots = iter(dict(generation=n, directories=[]) for n in [baseline, *range(1, 201)])
+
+            def write(name, command):
+                return 0, dict(data=dict(memoryId="same" if duplicate else name, content=command[1],
+                                         indexStatus="indexed" if indexed else "pending",
+                                         level="semantic", kind="fact", persisted=True, dry_run=False)), 0.1
+
+            return measure_retention(write, snapshots.__next__)
+
+        arm("200 distinct indexed memories advance the baseline", len(retention_control()) == 200)
+        for label, fields in (("stale first publication", {"baseline": 1}),
+                              ("repeated memory", {"duplicate": True}),
+                              ("pending index", {"indexed": False})):
+            try:
+                retention_control(**fields)
             except Harness:
                 arm("reject " + label, True)
             else:
