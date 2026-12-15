@@ -1987,6 +1987,9 @@ def verify_hook_and_recovery(observations: dict[str, Any], imported: dict[str, A
                 elapsed = hooks[surface][state]
                 if type(elapsed) not in (int, float) or not 0 < elapsed <= limit:
                     raise ValueError(f"missing or over-budget hook timing for {surface} {state}")
+                delivery = hooks[surface].get(state.removesuffix("_seconds"))
+                if not isinstance(delivery, dict) or delivery.get("delivered") is not True:
+                    raise ValueError(f"missing hook lesson for {surface} {state}")
     recovery = observations.get("real_corpus_recovered_state")
     if recovery is not None:
         if not isinstance(recovery, dict) or recovery.get("authenticated") is not True:
@@ -2030,7 +2033,7 @@ def _recovery_reductions(recovery: dict[str, Any], mode: str) -> dict[str, int]:
     return changes
 
 
-def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> None:
+def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> dict[str, str]:
     """Require one successful observation per store and operation, including both pack attempts."""
     from real_shape_corpus.probe import recovery_pack_clock
 
@@ -2068,20 +2071,27 @@ def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> 
                 raise ValueError("missing positive recovery evidence control")
         expected[f"{store}.rebuild"] = "success"
         for query in query_ids:
-            expected[f"{store}.search.{query}"] = "success"
+            expected[f"{store}.search.{query}"] = ("success", "no_results")
             for attempt in (1, 2):
                 # Successful pack responses have no data.status.
                 expected[f"{store}.pack.{query}.{attempt}"] = None
     commands = recovery.get("commands")
     if not isinstance(commands, list) or len(commands) != len(expected):
         raise ValueError("incomplete recovery command coverage")
+    search_status = {}
     for command in commands:
         phase, seconds = command["phase"], command["seconds"]
-        if (phase not in expected or command["status"] != expected.pop(phase)
+        if not isinstance(phase, str) or phase not in expected:
+            raise ValueError("unexpected or repeated recovery command")
+        operation = phase.partition(".")[2].partition(".")[0]
+        status = expected.pop(phase)
+        allowed = status if operation == "search" else (status,)
+        if (command["status"] not in allowed
                 or not _is_strict_int(command["exit"]) or command["exit"] != 0 or "error_code" in command
                 or type(seconds) not in (float, int) or not 0 <= seconds < math.inf):
             raise ValueError("inconsistent recovery command outcome")
-        operation = phase.partition(".")[2].partition(".")[0]
+        if operation == "search":
+            search_status[phase] = command["status"]
         if operation in ("pack", "search"):
             required = pack_limits if operation == "pack" else search_profile
             actual = {key: command.get(key) for key in required}
@@ -2090,6 +2100,7 @@ def verify_recovery_commands(recovery: dict[str, Any], query_ids: list[str]) -> 
         if operation == "pack" and (not _is_strict_int(command.get("recency_minute"))
                                     or any(command.get(k) != v for k, v in clock.items())):
             raise ValueError("recovery pack clock disagrees with the fixed time")
+    return search_status
 
 
 def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], spans: int) -> None:
@@ -2101,7 +2112,7 @@ def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], 
         raise ValueError("recovery comparison is incomplete or diverged")
     if not _is_strict_int(recovery.get("source_spans_checked")) or recovery["source_spans_checked"] != spans:
         raise ValueError("recovery did not check the complete inspected source")
-    verify_recovery_commands(recovery, query_ids)
+    search_status = verify_recovery_commands(recovery, query_ids)
     required = {(query, mode) for query in query_ids for mode in ("none", "minimal")}
     rows = recovery.get("comparisons")
     if not isinstance(rows, list) or len(rows) != len(required):
@@ -2121,6 +2132,11 @@ def verify_recovery_comparisons(recovery: dict[str, Any], query_ids: list[str], 
         required.remove(key)
         source = row["source_digests"]
         search = row["search"]
+        for store, field in (("source", "source"), (key[1], "restored")):
+            count = search[field + "_count"]
+            if (search_status[f"{store}.search.{key[0]}"] != ("success" if count else "no_results")
+                    or (count == 0) != (search[field + "_digest"] == _judgment_digest([[], {}]))):
+                raise ValueError("recovery search status disagrees with results")
         # Rank agreement alone cannot establish that the same concepts or
         # versions survived. In particular, one lost and one gained concept
         # leave the total unchanged.
@@ -2278,13 +2294,13 @@ def _corpus_witnesses(report: dict[str, Any]) -> tuple[dict, list, dict, dict]:
     return manifest, judgments, by_id, bindings
 
 
-def verify_concept_coverage(report: dict[str, Any]) -> dict:
+def verify_concept_coverage(report: dict[str, Any]) -> tuple[dict, dict]:
     """Derive admission and observed coverage independently of the probe."""
     manifest, judgments, by_id, bindings = _corpus_witnesses(report)
     totals = _grade_evidence(report["per_query"], manifest["label_instances"], judgments, by_id, bindings)
     if _judgment_digest(totals) != _judgment_digest(report["metrics"]["eligible_concepts"]):
         raise ValueError("aggregate concept counts disagree with retained evidence")
-    return totals
+    return totals, bindings
 
 
 def _grade_evidence(queries: list, instances: dict, judgments: list, by_id: dict, bindings: dict) -> dict:
@@ -2374,7 +2390,7 @@ def _verify_concept_floors(totals: dict, checks: list) -> None:
             raise ValueError(f"insufficient or inconsistent {stage} concept coverage")
 
 
-def verify_measurements(report: dict, observations: dict) -> None:
+def verify_measurements(report: dict, observations: dict, bindings: dict | None = None) -> None:
     """Replay private CLI observations. The summary is a claim, never the input to scoring."""
     from real_shape_corpus import probe
 
@@ -2403,16 +2419,36 @@ def verify_measurements(report: dict, observations: dict) -> None:
         def pack(name, query):
             code, payload, seconds = measure(name, ["pack", query, "--max-tokens", str(maximum)])
             items = probe.measured_rows("pack", code, payload, "")
+            if bindings is not None:
+                probe.check_recovered_evidence(bindings, "pack", items)
             data = payload["data"]
             same(data["request"]["query"], query, "pack task")
+            same(data["pack"]["query"], query, "packed query")
             same(data["request"]["maxTokens"], maximum, "requested token budget")
             useful, used = probe.pack_token_counts(data, items, maximum)
-            return items, seconds, useful, used
+            return items, seconds, useful, used, data
 
         scenarios = {row["path"]: row["scenario"] for row in manifest["sessions"]}
         credited = packed = scenario_hits = 0
+        search_times = []
         for row, query in zip(rows, queries, strict=True):
-            items, seconds, useful, used = pack("pack." + query["id"], query["query"])
+            code, payload, elapsed = measure("search." + query["id"], ["search", query["query"], "--limit", "10"])
+            hits = probe.measured_rows("search", code, payload, "")
+            if len(hits) > 10:
+                raise ValueError("search exceeded the measured window")
+            locations = [probe.locate(hit, sources, counts) for hit in hits]
+            if bindings is not None and probe.check_recovered_evidence(bindings, "search", hits) != sum(
+                    loc is not None for loc in locations):
+                raise ValueError("unbound search result")
+            same(payload["data"]["query"], query["query"], "search task")
+            same(row["search_seconds"], elapsed, "search time")
+            search_times.append(elapsed)
+            same(row["search_top_locators"], locations[:5], "search locations")
+            same(row["search_top_10_labels"], [sorted(probe.labels_hit(loc, labels)) for loc in locations],
+                 "search rankings")
+            if "search_top_ids" in row:
+                same(row["search_top_ids"], [hit["docId"] for hit in hits[:5]], "search identities")
+            items, seconds, useful, used, _ = pack("pack." + query["id"], query["query"])
             same(row["pack_seconds"], seconds, "pack time")
             same([item["estimatedTokens"] for item in items],
                  [item["tokens"] for item in row["pack_items"]], "item token costs")
@@ -2421,10 +2457,11 @@ def verify_measurements(report: dict, observations: dict) -> None:
             if "pack_evidence_ids" in row:
                 same([item.get("evidenceSpanId") for item in items], row["pack_evidence_ids"], "evidence")
             relevant = {manifest["labels"][k]["slug"] for k in query["relevant"]}
-            scenario_hits += any(loc is not None and scenarios[loc[0]] in relevant
-                                 for loc in row["search_top_locators"])
+            scenario_hits += any(loc is not None and scenarios[loc[0]] in relevant for loc in locations[:5])
             credited += useful
             packed += used
+        same(metrics["search_latency"]["p50_seconds"], round(sorted(search_times)[len(queries) // 2], 3),
+             "median search time")
         same(metrics["scenario_hit_at_5"]["value"], round(scenario_hits / len(queries), 4), "scenario hits")
         if not packed or 20 * credited < 19 * packed:
             raise ValueError("insufficient useful pack tokens")
@@ -2446,22 +2483,20 @@ def verify_measurements(report: dict, observations: dict) -> None:
             first = queries[0]
             latency = metrics["TTFUC"]
             for state in ("cold_seconds", "warm_seconds"):
-                items, seconds, _, _ = pack("first_pack." + state, first["query"])
+                items, seconds, _, _, data = pack("first_pack." + state, first["query"])
                 same(latency[state], seconds, "first-use wall time")
+                same(latency[state.removesuffix("_seconds") + "_path"], probe.first_pack_path(data),
+                     "first-use retrieval path")
                 if not any(probe.labels_hit(probe.locate(item, sources, counts), labels)
                            & set(first["relevant"]) for item in items):
                     raise ValueError("first-use pack lacks relevant evidence")
             if latency.get("useful") is not True:
                 raise ValueError("missing first-use evidence")
         if "real_corpus_hook_budget" in observations:
-            task = queries[0]["query"]
             hooks = metrics["hooks"]
             same(hooks, observations["real_corpus_hook_budget"], "hook observation")
-            for surface, command in probe.timing_commands(task).items():
-                for state in ("cold_seconds", "warm_seconds"):
-                    _, payload, seconds = measure(surface + "." + state, command)
-                    probe.check_hook_result(payload["data"], surface, report["workspace"], task)
-                    same(hooks[surface][state], seconds, "hook wall time")
+            replay = probe.measure_hooks(measure, report["workspace"], report["import"]["spans"])
+            same(hooks, replay, "hook delivery and wall time")
         if remaining:
             raise ValueError("unexpected retained measurement")
     except (probe.Harness, OSError, KeyError, IndexError, TypeError, AttributeError) as exc:
@@ -2524,13 +2559,15 @@ def verify_corpus_receipt(
     missing = set(required) - ids
     if missing:
         raise ValueError(f"missing enforced corpus outcomes: {sorted(missing)}")
+    bindings = None
     if "eligible_concepts" in report["metrics"] or any(
             name.endswith("_concept_completeness") for name in ids):
         if (report["candidate_identity"].get("binary_sha256") != binary_sha
                 or report["grading"].get("probe_sha256") != _sha256_bytes(_committed_blob(
                     repo_root, source["gitCommit"], "scripts/real_shape_corpus/probe.py"))):
             raise ValueError("candidate executable or probe differs from the measured run")
-        _verify_concept_floors(verify_concept_coverage(report), checks)
+        totals, bindings = verify_concept_coverage(report)
+        _verify_concept_floors(totals, checks)
     if (
         not _is_strict_int(enforced.get("failed_count")) or enforced["failed_count"] != 0
         or enforced.get("failures") != []
@@ -2545,7 +2582,7 @@ def verify_corpus_receipt(
     if ({"real_corpus_pack_usefulness_utr", "real_corpus_hook_budget", "real_corpus_wcs_slope",
          "real_corpus_retention"} & ids
             or {"real_corpus_learn_quality", "real_corpus_latency"} & set(required)):
-        verify_measurements(report, observations)
+        verify_measurements(report, observations, bindings)
         if "real_corpus_latency" in observations:
             from real_shape_corpus.probe import timing_pair_ok
 
@@ -3345,6 +3382,22 @@ def self_test() -> int:
             measured["enforced_checks"]["enforced_count"] += 1
         verify_corpus_receipt(measured, populated, auxiliary, cand_repo)
         check("reconciled per-query timing at the exact budget passes", True)
+        negative = copy.deepcopy(measured)
+        recovery = negative["recovery"]
+        for command in recovery["commands"]:
+            if command["phase"].endswith(".search.two"):
+                command["status"] = "no_results"
+        for counts_checked in recovery["checked_evidence"].values():
+            counts_checked["search"] = 1
+        empty_digest = _judgment_digest([[], {}])
+        for row in recovery["comparisons"]:
+            if row["query_id"] == "two":
+                row["search"].update(source_count=0, restored_count=0, shared=0, source_evidence=0,
+                                     restored_evidence=0, source_digest=empty_digest, restored_digest=empty_digest)
+        verify_corpus_receipt(negative, populated, auxiliary, cand_repo)
+        check("negative search retained alongside a positive control", True)
+        next(c for c in recovery["commands"] if c["phase"] == "source.search.two")["status"] = "success"
+        corpus_refused("success cannot stand in for an empty search", negative)
         split = copy.deepcopy(measured)
         other = split["recovery"]["comparisons"][1]
         other["source_digests"] = other["restored_digests"] = dict(digests, ranked="e" * 64)
@@ -3446,8 +3499,9 @@ def self_test() -> int:
         diluted["enforced_checks"]["checks"][1]["observed"]["pack_exact_precision"] = round(2 / 41, 4)
         verify_corpus_grading(diluted, auxiliary)
         corpus_refused("correctly reported precision below the release floor", diluted)
-        hooks = {"spans": 5000, "session_start_orient": {"cold_seconds": 1, "warm_seconds": 0.3},
-                 "pre_edit_recall": {"cold_seconds": 0.8, "warm_seconds": 0.2}}
+        hooks = {"spans": 5000, **{surface: dict(cold_seconds=1, warm_seconds=0.3,
+                                               cold=dict(delivered=True), warm=dict(delivered=True))
+                                    for surface in ("session_start_orient", "pre_edit_recall")}}
         state = {job: _sha256_bytes(job.encode()) for job in ("ingest", "retrieve", "pack", "learn", "maintain")}
         state.update(corpus["import"]["admission"])
         extra = {"real_corpus_hook_budget": hooks,
@@ -3462,6 +3516,8 @@ def self_test() -> int:
         else:
             check("hook population matches the measured store", False)
         for label, path, value in (
+            ("empty cold orient", ("real_corpus_hook_budget", "session_start_orient", "cold"), {}),
+            ("empty repeat recall", ("real_corpus_hook_budget", "pre_edit_recall", "warm"), {"delivered": False}),
             ("slow cold orient", ("real_corpus_hook_budget", "session_start_orient", "cold_seconds"), 1.01),
             ("slow warm recall", ("real_corpus_hook_budget", "pre_edit_recall", "warm_seconds"), 0.31),
             ("restore admission drift", ("real_corpus_recovered_state", "restored", "admitted"), 0),

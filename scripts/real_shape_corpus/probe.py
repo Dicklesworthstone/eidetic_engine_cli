@@ -15,9 +15,10 @@ Add --qualify-retention to measure 200 publications after the retrieval and
 learning checks. A single run records three raw write timings at one scale.
 For write-cost scaling, retain real CASS runs with --keep --target-records
 1000 and 50000. Supply both summary.json paths to --wcs-runs on the matching
-5000 run. Use --enforce-latency for the first and repeated pack, orient and
-recall calls. Cold means first invocation on this imported store, with no
-attempt to evict the operating system's filesystem cache.
+5000 run. Use --enforce-latency for the first and repeated pack and the
+CLI calls used by the managed hooks. The hook lesson is added only after
+grading and recovery. Cold means first call for that surface, warm is an
+immediate repeat in another process. Filesystem caches are left intact.
 
 For model comparisons, use --queries evaluation --expect-fast-model-id ID.
 The index must identify that local neural model before and after the queries.
@@ -900,9 +901,26 @@ def checked_write(data, index):
     return data["memoryId"]
 
 
-def timing_commands(task):
-    return {"session_start_orient": ["orient", task, "--fast"],
-            "pre_edit_recall": ["recall", "--path", "src/lib.rs", "--budget-tokens", "400"]}
+HOOK_LESSON = "Check the release manifest checksum before publishing any package. ee-anchor:path:src/lib.rs"
+HOOK_TASK = "Validate the release manifest"
+
+
+def timing_commands():
+    # Mirror the standard budgets, field projection and task separator in
+    # src/hooks/installer.rs. The subprocess is launched in the isolated workspace.
+    fields = ["--format", "hook", "--fields", "command,ambientContext"]
+    return {
+        "session_start_orient": ["orient", "--workspace", ".", "--use-daemon", "--include-primer",
+                                 "--fast", "--candidate-pool", "20", *fields, "--max-tokens", "1072",
+                                 "--", HOOK_TASK],
+        "pre_edit_recall": ["recall", "--use-daemon", "--path=src/lib.rs", "--budget-tokens", "400", *fields],
+    }
+
+
+def measurement_argv(command, workspace):
+    if command[0] in ("orient", "recall"):
+        return command
+    return [*command, "--workspace", workspace, "--json"]
 
 
 def timing_pair_ok(pair, cold, warm):
@@ -911,18 +929,94 @@ def timing_pair_ok(pair, cold, warm):
         for key, limit in (("cold_seconds", cold), ("warm_seconds", warm)))
 
 
-def check_hook_result(data, surface, workspace, task):
-    if surface == "session_start_orient":
-        if (data.get("schema") != "ee.orient.v1" or data.get("mode") != "fast"
-                or data.get("task") != task or data.get("workspace") != workspace
-                or data.get("sideEffectFree") is not True):
-            raise Harness("unexpected orient observation")
+def first_pack_path(data):
+    slo = data["pack"].get("slo")
+    actuals = slo.get("actuals") if isinstance(slo, dict) else None
+    if (not isinstance(actuals, dict)
+            or not all(isinstance(data.get(k), str) and data[k].strip()
+                for k in ("servingPath", "retrievalPath", "embed_backend"))
+            or not all(type(actuals.get(k)) is int and actuals[k] >= 0
+                       for k in ("candidateCount", "scannedCount"))):
+        raise Harness("missing first-use retrieval diagnostics")
+    return dict(serving=data["servingPath"], retrieval=data["retrievalPath"],
+                embed_backend=data["embed_backend"], candidates=actuals["candidateCount"],
+                scanned=actuals["scannedCount"])
+
+
+def hook_delivery(payload, command, workspace, memory):
+    data = payload["data"]
+    context = data.get("ambientContext")
+    degraded = payload.get("degraded", [])
+    if (payload.get("schema") != "ee.response.v2" or payload.get("fields") != "command,ambientContext"
+            or command not in ("orient", "recall") or not isinstance(degraded, list)
+            or any(not isinstance(d, dict) or not isinstance(d.get("code"), str) for d in degraded)
+            or data.get("command") != command or not isinstance(context, dict)
+            or not isinstance(context.get("text"), str)):
+        raise Harness("missing managed hook context")
+    text = context["text"]
+    lines = text.splitlines()
+    if command == "orient":
+        if (f"Workspace: {workspace}" not in lines or type(context.get("budgetTokens")) is not int
+                or context["budgetTokens"] != 1072
+                or type(context.get("usedTokens")) is not int or not 0 < context["usedTokens"] <= 1072
+                or type(context.get("omittedBlocks")) is not int or context["omittedBlocks"] < 0):
+            raise Harness("orientation workspace or token budget mismatch")
+        # The lesson is also the newest memory. Recency or primer delivery
+        # alone cannot establish that the task retrieved it.
+        delivered = any(
+            line == "- " + HOOK_LESSON and i + 1 < len(lines)
+            and lines[i + 1].startswith(f"  Source: ee-mem://{memory}. Why: Relevance ")
+            and " via lexical match (" in lines[i + 1] for i, line in enumerate(lines))
     else:
-        recall = data.get("recall") or {}
-        query = recall.get("query") or {}
-        if (recall.get("schema") != "ee.recall.v1" or query.get("paths") != ["src/lib.rs"]
-                or query.get("budgetTokens") != 400 or not isinstance(recall.get("items"), list)):
-            raise Harness("unexpected recall observation")
+        delivered = any(
+            re.fullmatch(r"[1-9][0-9]*\. " + re.escape(memory) + r" · src/lib\.rs · semantic/fact · current", line)
+            and i + 1 < len(lines) and lines[i + 1].strip() == HOOK_LESSON
+            for i, line in enumerate(lines))
+    return dict(delivered=delivered, text_sha256=hashlib.sha256(text.encode()).hexdigest(),
+                degraded=sorted(degraded_codes(degraded)))
+
+
+def measure_hooks(measure, workspace, spans):
+    # An empty lookup is very fast. Only credit an actual lesson with its
+    # returned identity, and reject a command that echoes it on unrelated edits.
+    _, seed, _ = measure("hook_lesson", ["remember", HOOK_LESSON, "--level", "semantic",
+                                        "--kind", "fact", "--no-propose-candidates"])
+    data = seed["data"]
+    memory = data.get("memoryId")
+    if (not isinstance(memory, str) or not re.fullmatch(r"mem_[0-7][0-9A-HJKMNP-TV-Z]{25}", memory)
+            or data.get("content") != HOOK_LESSON or data.get("persisted") is not True
+            or data.get("dry_run") is not False or data.get("indexStatus") != "indexed"
+            or data.get("level") != "semantic" or data.get("kind") != "fact"):
+        raise Harness("hook lesson was not persisted and indexed")
+    result = dict(spans=spans, memory_id=memory, process="fresh_cli_per_call",
+                  cache="first_then_repeat_no_eviction", units="seconds")
+    commands = timing_commands()
+    for surface, command in commands.items():
+        pair = {}
+        for state in ("cold", "warm"):
+            name = surface + "." + state + "_seconds"
+            _, payload, elapsed = measure(name, command)
+            pair[state + "_seconds"] = elapsed
+            pair[state] = hook_delivery(payload, command[0], workspace, memory)
+        result[surface] = pair
+    unrelated = ["--path=src/unrelated.rs" if arg == "--path=src/lib.rs" else arg
+                 for arg in commands["pre_edit_recall"]]
+    _, control, _ = measure("unrelated_edit", unrelated)
+    hook_delivery(control, "recall", workspace, memory)
+    text = control["data"]["ambientContext"]["text"]
+    if memory in text or HOOK_LESSON in text:
+        raise Harness("unrelated edit received the hook lesson")
+    # Record the store's embedding identity separately from the lexical
+    # orientation and path-based recall that actually delivered the lesson.
+    _, status, _ = measure("hook_index", ["index", "status"])
+    embedding = status["data"].get("embedding")
+    if (not isinstance(embedding, dict) or embedding.get("schema") != "ee.embedding_posture.v1"
+            or type(embedding.get("semantic")) is not bool
+            or not all(isinstance(embedding.get(k), str) and embedding[k].strip()
+                       for k in ("fast_model_id", "mode", "source"))):
+        raise Harness("missing hook store embedding identity")
+    result["index_embedding"] = {k: embedding[k] for k in ("fast_model_id", "mode", "semantic", "source")}
+    return result
 
 
 def read_observations(path):
@@ -954,7 +1048,7 @@ def retained_measurements(report):
     def measure(name, command):
         sample = samples.pop(name)
         seconds = sample["seconds"]
-        if (sample["argv"] != [*command, "--workspace", report["workspace"], "--json"]
+        if (sample["argv"] != measurement_argv(command, report["workspace"])
                 or type(sample["exit"]) is not int or sample["exit"] != 0
                 or type(seconds) not in (int, float) or not 0 < seconds < math.inf):
             raise Harness("invalid command or wall time in retained observation")
@@ -1036,6 +1130,18 @@ def measured_data(command, code, payload, err):
     return data
 
 
+def search_outcome_ok(payload):
+    # Filtering every match is a legitimate negative. No usable retrieval
+    # lane can produce the same empty list, so also inspect the diagnostics.
+    data = payload["data"]
+    hits = data.get("results")
+    return (isinstance(hits, list) and type(data.get("resultCount")) is int
+            and data["resultCount"] == len(hits)
+            and data.get("status") == ("success" if hits else "no_results")
+            and data.get("errors", []) == []
+            and "search_unavailable" not in degraded_codes([payload.get("degraded"), data.get("degraded")]))
+
+
 def measured_rows(command, code, payload, err):
     data = measured_data(command, code, payload, err)
     if command == "pack":
@@ -1046,6 +1152,8 @@ def measured_rows(command, code, payload, err):
         if len(keys) != len(items):
             raise Harness("duplicate identity in pack selection")
         return items
+    if not search_outcome_ok(payload):
+        raise Harness("inconsistent or unavailable search result")
     checked_search(data)
     return data["results"]
 
@@ -1770,12 +1878,15 @@ def recovery_observation(phase, rc, body, seconds, *, clock=None, query=None):
         elif operation == "search":
             runtime = data.get("profileRuntime")
             if (not isinstance(runtime, dict) or runtime.get("activeProfile") != RECOVERY_PROFILE
-                    or runtime.get("source") != "workspace_config" or status != "success"):
+                    or runtime.get("source") != "workspace_config"):
                 receipt["error_code"] = "recovery_profile_mismatch"
                 return receipt, None
             receipt.update(operating_profile=runtime["activeProfile"], profile_source=runtime["source"])
             if not query or data.get("query") != query:
                 receipt["error_code"] = "recovery_query_mismatch"
+                return receipt, None
+            if not search_outcome_ok(body) or len(data["results"]) > 60:
+                receipt["error_code"] = "recovery_search_outcome_mismatch"
                 return receipt, None
         return receipt, data
     error = body.get("error") if isinstance(body, dict) else None
@@ -2207,10 +2318,12 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
            and timing_pair_ok(latency, 2, 0.4))
     if "hooks" in metrics or enforce_latency:
         hooks = metrics.get("hooks") or {}
-        record("real_corpus_hook_budget", latency_state, hooks, "first <= 1 s, repeat <= 0.3 s at 5k",
+        record("real_corpus_hook_budget", latency_state, hooks, "lesson delivered first <= 1 s, repeat <= 0.3 s at 5k",
                type(hooks.get("spans")) is int and hooks["spans"] == total_records
-               and 5000 <= total_records < 5100 and all(timing_pair_ok(hooks.get(k), 1, 0.3)
-                                                          for k in timing_commands("")))
+               and 5000 <= total_records < 5100
+               and all(timing_pair_ok(hooks.get(k), 1, 0.3)
+                       and all(isinstance(hooks[k].get(state), dict) and hooks[k][state].get("delivered") is True
+                               for state in ("cold", "warm")) for k in timing_commands()))
 
     wcs_slope = (metrics.get("WCS") or {}).get("slope")
     wcs_state = "enforce" if wcs_slope is not None else "report"
@@ -2513,7 +2626,7 @@ def main():
         per_query = []
 
         def measure(name, command):
-            argv = [*command, "--workspace", workspace, "--json"]
+            argv = measurement_argv(command, workspace)
             code, payload, seconds, err = run_ee(ee, argv, env, workspace)
             measured_data(command[0], code, payload, err)
             if args.keep:
@@ -2530,23 +2643,20 @@ def main():
                 rc, pk, elapsed = measure("first_pack." + state, ["pack", task, "--max-tokens", str(args.pack_tokens)])
                 items = measured_rows("pack", rc, pk, "")
                 pack_token_counts(pk["data"], items, args.pack_tokens)
+                if inventory is not None:
+                    check_recovered_evidence(inventory, "pack", items)
                 useful.append(any(labels_hit(locate(item, path_by_session, record_counts), equivalents)
                                   & set(first["relevant"]) for item in items))
                 first_use[state] = elapsed
+                first_use[state.removesuffix("_seconds") + "_path"] = first_pack_path(pk["data"])
             first_use["useful"] = all(useful)
-            hooks = {"spans": summary["import"]["spans"]}
-            for surface, command in timing_commands(task).items():
-                hooks[surface] = {}
-                for state in ("cold_seconds", "warm_seconds"):
-                    _, result, elapsed = measure(surface + "." + state, command)
-                    check_hook_result(result["data"], surface, workspace, task)
-                    hooks[surface][state] = elapsed
-            summary["metrics"]["hooks"] = hooks
-            event("first_use", pack=first_use, hooks=hooks)
+            event("first_use", pack=first_use)
         for q in queries:
-            search_code, sp, elapsed, err = run_ee(ee, ["search", q["query"], "--workspace", workspace, "--limit", "10", "--json"], env, workspace)
+            search_code, sp, elapsed = measure("search." + q["id"], ["search", q["query"], "--limit", "10"])
             search_times.append(elapsed)
-            hits = measured_rows("search", search_code, sp, err)
+            hits = measured_rows("search", search_code, sp, "")
+            if len(hits) > 10 or sp["data"].get("query") != q["query"]:
+                raise Harness("search returned a different task or exceeded the measured window")
             hit_locs = [locate(h, path_by_session, record_counts) for h in hits]
             if inventory is not None and check_recovered_evidence(inventory, "search", hits) != sum(
                     loc is not None for loc in hit_locs):
@@ -2776,6 +2886,11 @@ def main():
                 raise Harness("recovered selection differs from source", "recovery_selection_drift")
             if mode == "enforce" and summary["recovery"]["search_divergent"]:
                 raise Harness("recovered search differs from source", "recovery_search_drift")
+        if args.enforce_latency and not args.negative_control:
+            # Keep the positive edit control out of every retrieval, learning,
+            # write-cost and recovery population.
+            m["hooks"] = measure_hooks(measure, workspace, summary["import"]["spans"])
+            event("hook_delivery", **{k: m["hooks"][k] for k in timing_commands()})
         if args.qualify_retention:
             def snapshot():
                 state = retention_snapshot(workspace)
@@ -3284,7 +3399,8 @@ def self_test(ee=None, keep=False):
         limits = dict(request=request, pack=dict(query="task", snapshotIdentity=snapshot,
                       budget=dict(maxTokens=1600, usedTokens=130), selectionAudit=dict(budgetUsed=130)))
         profile = dict(activeProfile="workstation", source="workspace_config")
-        search_data = dict(status="success", profileRuntime=profile, query="task")
+        search_data = dict(status="success", profileRuntime=profile, query="task",
+                           resultCount=1, results=[dict(docId="ev_a", score=1, relevanceScore=1)])
 
         def observation(phase, payload):
             return recovery_observation(phase, 0, dict(success=True, data=payload), 1.0, clock=clock, query="task")
@@ -3327,6 +3443,19 @@ def self_test(ee=None, keep=False):
         for runtime in (None, dict(profile, source="host_probe"), dict(profile, activeProfile="portable")):
             observed, data = observation("none.search.q00", dict(search_data, profileRuntime=runtime))
             arm("reject unpinned recovery search", data is None and observed["error_code"] == "recovery_profile_mismatch")
+        empty = dict(search_data, status="no_results", results=[], resultCount=0)
+        observed, data = observation("source.search.q28", empty)
+        arm("a complete negative search remains comparable", data is empty and observed["status"] == "no_results")
+        for label, invalid in (
+            ("hits despite no_results", dict(search_data, status="no_results")),
+            ("success without results", dict(empty, status="success")),
+            ("boolean count", dict(empty, resultCount=False)),
+            ("index failure", dict(empty, status="index_error")),
+            ("failed retrieval", dict(empty, errors=["index_error"])),
+            ("search unavailable", dict(empty, degraded=[dict(code="search_unavailable")])),
+        ):
+            observed, data = observation("source.search.q28", invalid)
+            arm("reject " + label, data is None and observed["error_code"] == "recovery_search_outcome_mismatch")
         before = {"a": original, "b": quarantined}
         arm("unchanged restored inventory", not any(recovery_diff(before, before).values()))
         delta = recovery_diff(before, {"a": denied, "b": denied})
@@ -3597,7 +3726,7 @@ def self_test(ee=None, keep=False):
                             ("incomplete", [{"docId": "a", "score": 1}])]:
             try:
                 measured_rows("search", 0, {"success": True, "data": dict(
-                    results=hits, resultCount=len(hits))}, "")
+                    status="success", results=hits, resultCount=len(hits))}, "")
             except Harness:
                 arm(f"recovery search rejects {label} results", True)
             else:
@@ -3860,12 +3989,47 @@ def self_test(ee=None, keep=False):
                 arm("reject " + label, True)
             else:
                 arm("reject " + label, False)
+        memory = "mem_" + "0" * 26
+        why = f"  Source: ee-mem://{memory}. Why: "
+        lexical = why + "Relevance 1.0000 via lexical match (8.06)."
+        lesson = f"Workspace: /work\n- {HOOK_LESSON}\n"
+        recall = f"1. {memory} · src/lib.rs · semantic/fact · current\n   {HOOK_LESSON}"
+
+        def delivery(command, text, **overrides):
+            ambient = dict(text=text, budgetTokens=1072, usedTokens=120, omittedBlocks=0)
+            ambient.update(overrides)
+            payload = dict(schema="ee.response.v2", fields="command,ambientContext",
+                           data=dict(command=command, ambientContext=ambient))
+            return hook_delivery(payload, command, "/work", memory)["delivered"]
+
+        arm("lexical explanation credits the exact returned lesson", delivery("orient", lesson + lexical))
+        arm("recency cannot earn lexical credit", not delivery("orient", lesson + why + "Selected by recency."))
+        arm("an echoed task cannot earn lexical credit", not delivery("orient", "Workspace: /work\n" + HOOK_TASK))
+        arm("a different memory cannot earn lexical credit",
+            not delivery("orient", lesson + lexical.replace(memory, "mem_" + "1" * 26)))
+        arm("the exact grounded edit earns credit", delivery("recall", recall))
+        arm("empty edit is a miss", not delivery("recall", ""))
+        arm("wrong anchor is a miss", not delivery("recall", recall.replace("lib.rs", "other.rs")))
+        arm("missing lesson body is a miss", not delivery("recall", recall.splitlines()[0]))
+        for label, body, overrides in (
+            ("foreign hook workspace", lesson.replace("/work", "/elsewhere"), {}),
+            ("boolean utilization", lesson, dict(usedTokens=True)),
+            ("inflated budget", lesson, dict(budgetTokens=1072.0)),
+            ("overspent budget", lesson, dict(usedTokens=1073)),
+        ):
+            try:
+                delivery("orient", body + lexical, **overrides)
+            except Harness:
+                arm("reject " + label, True)
+            else:
+                arm("reject " + label, False)
         sample_metrics = {
             "UTR": token_ratio(19, 20),
             "TTFUC": {"pack_p50_seconds": 1.637, "pack_max_seconds": 2.469,
                       "cold_seconds": 2.0, "warm_seconds": 0.4, "useful": True},
-            "hooks": {"spans": 5000, "session_start_orient": {"cold_seconds": 1, "warm_seconds": 0.3},
-                      "pre_edit_recall": {"cold_seconds": 1, "warm_seconds": 0.3}},
+            "hooks": {"spans": 5000, **{k: dict(cold_seconds=1, warm_seconds=0.3,
+                                                  cold=dict(delivered=True), warm=dict(delivered=True))
+                                       for k in timing_commands()}},
             "recall_at_5": {"mean": 0.7583, "queries": 40, "distractors_in_top5": 0},
             "equivalent_recall_at_5": {"mean": 0.7583, "queries": 40, "distractors_in_top5": 0},
             "FAR": {"value": 0.0431, "packed_items": 1670, "distractor_items": 72, "relevant_items": 102, "target": "<= 0.05"},
@@ -3886,7 +4050,10 @@ def self_test(ee=None, keep=False):
             ("TTFUC", "warm_seconds", 0.40001, "latency"),
             ("TTFUC", "useful", False, "latency"),
             ("hooks", "spans", 4999, "hook_budget"),
-            ("hooks", "pre_edit_recall", {"cold_seconds": 0.1, "warm_seconds": 0.301}, "hook_budget"),
+            ("hooks", "pre_edit_recall", dict(sample_metrics["hooks"]["pre_edit_recall"], warm_seconds=0.301),
+             "hook_budget"),
+            ("hooks", "session_start_orient", dict(sample_metrics["hooks"]["session_start_orient"],
+                                                  cold=dict(delivered=False)), "hook_budget"),
             ("UTR", "value", True, "pack_usefulness_utr"),
             ("equivalent_recall_at_5", "distractors_in_top5", False, "top5_no_distractors"),
             ("PAP", "polluted", False, "learn_quality"),
@@ -3904,11 +4071,12 @@ def self_test(ee=None, keep=False):
             rejected = evaluate_enforced_metrics(altered, 123, 40)["failures"]
             arm(f"grade 100/{count} before rounding",
                 [f["check"] for f in rejected] == (["real_corpus_" + failed] if failed else []))
-        empty = {"success": True, "data": {"results": [], "resultCount": 0}}
+        empty = {"success": True, "data": {"status": "no_results", "results": [], "resultCount": 0}}
         arm("an explicit empty search is valid", measured_rows("search", 0, empty, "") == [])
         for label, command, code, payload in (
             ("failed search", "search", 1, empty),
-            ("boolean count", "search", 0, {"success": True, "data": {"results": [], "resultCount": False}}),
+            ("boolean count", "search", 0, dict(empty, data=dict(empty["data"], resultCount=False))),
+            ("no retrieval lane", "search", 0, dict(empty, degraded=[dict(code="search_unavailable")])),
             ("missing search results", "search", 0, {"success": True, "data": {}}),
             ("failed envelope", "search", 0, dict(empty, success=False)),
             ("missing pack items", "pack", 0, {"success": True, "data": {"pack": {}}}),
