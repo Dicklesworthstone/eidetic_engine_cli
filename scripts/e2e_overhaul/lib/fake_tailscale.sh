@@ -432,6 +432,13 @@ ft_run_responder() {
     run_id="$(_ft_now_ms).$$"
     local socket_path
     socket_path="$FT_SCENARIO_DIR/responders/r-${node_id}.${run_id}.sock"
+    # Darwin has 104 bytes including the terminator. Keep the scenario,
+    # logs and PID together even when the endpoint needs a shorter path.
+    if (LC_ALL=C; [ "${#socket_path}" -gt 103 ]); then
+        local socket_dir
+        socket_dir="$(mktemp -d /tmp/ee-ft.XXXXXXXX)" || return 1
+        socket_path="$socket_dir/hello.sock"
+    fi
     local pid_path="$FT_SCENARIO_DIR/responders/r-${node_id}.${run_id}.pid"
     local responder_stdout="$FT_SCENARIO_DIR/logs/responder-${node_id}.${run_id}.stdout.log"
     local responder_stderr="$FT_SCENARIO_DIR/logs/responder-${node_id}.${run_id}.stderr.log"
@@ -448,6 +455,7 @@ state_path = Path(os.environ["STATE_PATH"])
 server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 server.bind(socket_path)
 server.listen(1)
+print("listening", flush=True)
 while True:
     conn, _ = server.accept()
     with conn:
@@ -469,7 +477,21 @@ while True:
         conn.sendall(json.dumps(response, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n")
 PY
     local pid=$!
-    printf '%s\n' "$pid" > "$pid_path"
+    # A socket file appears at bind time, before connect can succeed. Never
+    # hand a caller an endpoint when the responder failed during startup.
+    local attempt
+    for ((attempt = 0; attempt < 100; attempt++)); do
+        [ -s "$responder_stdout" ] && break
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.05
+    done
+    if [ ! -s "$responder_stdout" ] || [ ! -S "$socket_path" ] ||
+        ! printf '%s\n' "$pid" > "$pid_path"; then
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+        printf 'fake_tailscale: responder startup failed, see %s\n' "$responder_stderr" >&2
+        return 1
+    fi
     FT_RESPONDER_PIDS="${FT_RESPONDER_PIDS}${FT_RESPONDER_PIDS:+ }$pid"
     FT_RESPONDER_SOCKETS="${FT_RESPONDER_SOCKETS}${FT_RESPONDER_SOCKETS:+ }$node_key=$socket_path"
     export FT_RESPONDER_PIDS

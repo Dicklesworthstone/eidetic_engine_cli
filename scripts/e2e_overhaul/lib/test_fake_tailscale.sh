@@ -111,26 +111,42 @@ fi
 ft_emit_event "probe" "true" "invalid_utf8 corruption injected" "$(_ft_hash "$WORK_DIR/corrupt-invalid-utf8.json")"
 _ft_rewrite_status
 
-socket_path="$(ft_run_responder "nodekey:peer0001")"
-for _ in 1 2 3 4 5; do
-    [ -S "$socket_path" ] && break
-    sleep 0.1
-done
-[ -S "$socket_path" ] || fail "hello responder socket was not created"
-hello_path="$WORK_DIR/hello.json"
-python3 - "$socket_path" > "$hello_path" <<'PY'
+check_hello() (
+    local expected_ids="$1"
+    local socket_path hello_path="$FT_SCENARIO_DIR/hello.json"
+    socket_path="$(ft_run_responder "nodekey:peer0001")"
+    trap 'ft_stop_responder "nodekey:peer0001"' EXIT
+    [ -S "$socket_path" ] || fail "hello responder socket was not created"
+    python3 - "$socket_path" "$expected_ids" > "$hello_path" <<'PY'
+import json
+import os
 import socket
 import sys
 
-sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-sock.connect(sys.argv[1])
-sock.sendall(b'{"schema":"ee.mesh.hello.request.v1","workspaceId":"w-alpha"}')
-print(sock.recv(65536).decode("utf-8").strip())
+if len(os.fsencode(sys.argv[1])) > 103:
+    raise SystemExit("hello socket path exceeds the portable limit")
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+    sock.settimeout(5)
+    sock.connect(sys.argv[1])
+    sock.sendall(b'{"schema":"ee.mesh.hello.request.v1","workspaceId":"w-alpha"}')
+    with sock.makefile("rb") as reader:
+        response = json.loads(reader.readline(65536))
+if response.get("workspaceIds") != sys.argv[2].split(","):
+    raise SystemExit("wrong workspace identities in hello")
+print(json.dumps(response))
 PY
-[ "$(json_get "$hello_path" schema)" = "ee.mesh.hello.v1" ] || fail "hello response schema mismatch"
-[ "$(json_get "$hello_path" accepted)" = "True" ] || fail "hello responder did not accept configured peer"
-ft_emit_event "hello" "true" "fake responder returned hello response" "$(_ft_hash "$(cat "$hello_path")")"
-ft_stop_responder "nodekey:peer0001"
+    [ "$(json_get "$hello_path" schema)" = "ee.mesh.hello.v1" ] || fail "hello response schema mismatch"
+    [ "$(json_get "$hello_path" accepted)" = "True" ] || fail "hello responder did not accept configured peer"
+    ft_emit_event "hello" "true" "fake responder returned hello response" "$(_ft_hash "$(cat "$hello_path")")"
+)
+
+check_hello w-alpha
+(
+    # Short in characters, overlong in bytes once the socket name is appended.
+    ft_init "$WORK_DIR/測試資料目錄測試資料目錄測試資料目錄" "long_socket_path"
+    ft_add_peer "nodekey:peer0001" "100.64.0.11" "peer-one" --workspace_ids=w-alpha,w-beta --respond=true
+    check_hello w-alpha,w-beta
+)
 
 bad_events="$WORK_DIR/bad-events.jsonl"
 old_event_file="$FT_EVENT_FILE"
