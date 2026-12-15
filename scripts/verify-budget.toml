@@ -5,22 +5,15 @@
 # regression_factor = 1.5 emits an advisory when elapsed time exceeds p50 * 1.5.
 # scripts/verify.sh fails the run when elapsed time exceeds p50 * 3.
 #
-# Non-benchmark p50 values must not EXCEED 608s, the 10-minute readiness
-# target plus the stages added since. This is a ceiling, not an equality. It
-# used to be an exact sum, which
-# meant adding any verify.sh stage forced someone to reduce another stage's p50
-# to keep the total -- i.e. to write down a number that was not the
-# measurement. A budget file that can only stay green by falsifying a latency
-# is worse than a loose one, so the equality was removed on 2026-09-16.
+# The default path has two independent ceilings. The four live team and
+# cache stages have 134s. All other default stages share the original 608s.
+# On 2026-12-15 the measured rows account for 134 + 607 = 741s of 742s.
+# Another 23 rows still lack measurements. A full run can take longer.
+# verification_drift_guard.rs checks each ceiling and the declared total.
 #
-# THIS LINE SAID 601 UNTIL 2026-10-19 and the enforced value was already 608.
-# `total_expected_seconds = 608` below is authoritative, and
-# verification_drift_guard.rs asserts both that figure and the <= 608 total,
-# so the drift was in the prose only -- but the prose is what a reader checks
-# their stage against before adding one. Other mentions of 601 further down are
-# CONTEMPORANEOUS RECORDS of decisions taken while the ceiling was 601 and are
-# deliberately left alone; this file is partly a log, and rewriting the numbers
-# inside a dated observation would destroy the thing that makes it evidence.
+# Earlier measurements below describe the budgets in force at the time.
+# The equality check was removed on 2026-09-16 so a faster stage can leave
+# room in the budget without anyone adjusting an unrelated measurement.
 #
 # SUPERSEDED THE NEXT DAY -- there are 42 seconds of headroom, not zero. Read
 # the opt-in-flag paragraph below before acting on the dated measurement that
@@ -194,7 +187,9 @@
 # `cargo fmt --check` drifted 3 -> 10 -> 56 -> 74 diffs in a single day while
 # gated solely in a disabled CI workflow. A cheaper placement does not exist:
 # this is the least expensive check in the set.
-total_expected_seconds = 608
+# 2026-12-15. Four existing live stages were missing from the manifest.
+# Their measurements follow Basic E2E Scripts. All four remain required.
+total_expected_seconds = 742
 total_regression_factor = 1.5
 
 # CANDIDATE BINARY (bd-reality-core-convergence-1azkt.5, bullet 1). The manifest
@@ -722,8 +717,10 @@ regression_factor = 1.5
 
 [[stage]]
 name = "Agent Pack Consumer Contract"
-# Five local runs of 18 cases took 0.09, 0.04, 0.05, 0.05 and 0.04 seconds.
-expected_seconds_p50 = 1
+# 2026-12-15, macOS, local 0.20.1 diagnostic executable. Five full runs of
+# all 22 cases including the live consumer took 1.916, 1.798, 1.762, 1.804
+# and 1.776 seconds. Static-only verification skips the live case.
+expected_seconds_p50 = 2
 regression_factor = 1.5
 
 [[stage]]
@@ -1128,6 +1125,35 @@ name = "Basic E2E Scripts"
 # rather than "the build moved into the e2e stage".
 # P50_PROVENANCE inherited_unverified_reason=never-timed-cargo-path-is-conditional declared_p50_s=20
 expected_seconds_p50 = 20
+regression_factor = 1.5
+
+# Three complete pinned runs on 2026-12-13, in order by revision
+# 80c4f54ca, 58d0c2544, 0da0d3fad. Each run used one executable for all
+# four stages. Seconds from the first step start to the complete event
+# (last ts - first ts + first elapsed_ms / 1000), median rounded up.
+# Excludes shell startup and teardown. No failed or partial runs counted.
+[[stage]]
+name = "Team Invite and Broker E2E"
+# mesh.invite.live, 17 events per run, 40.160 / 41.398 / 51.737s
+expected_seconds_p50 = 42
+regression_factor = 1.5
+
+[[stage]]
+name = "Team Removal and Replay E2E"
+# mesh.removal.live, 13 events per run, 30.790 / 32.984 / 39.223s
+expected_seconds_p50 = 33
+regression_factor = 1.5
+
+[[stage]]
+name = "Mesh Cache Integrity E2E"
+# mesh.cache.live, 12 events per run, 15.570 / 14.396 / 18.379s
+expected_seconds_p50 = 16
+regression_factor = 1.5
+
+[[stage]]
+name = "Peer Cache Expiry E2E"
+# mesh.cache.peer, 18 events per run, 40.030 / 42.356 / 51.221s
+expected_seconds_p50 = 43
 regression_factor = 1.5
 
 [[stage]]

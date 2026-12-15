@@ -1676,7 +1676,17 @@ fn verify_budget_manifest_has_p50_and_regression_factor_for_every_stage() {
         "verify-budget.toml should declare at least one [[stage]]"
     );
 
-    let mut non_benchmark_p50_total = 0;
+    // These four mandatory live stages were absent from the old 608s
+    // budget. Keep their measured allowance separate so the rest of the
+    // default path cannot consume it if a live stage goes missing.
+    let mut live_stages = BTreeSet::from([
+        "Team Invite and Broker E2E",
+        "Team Removal and Replay E2E",
+        "Mesh Cache Integrity E2E",
+        "Peer Cache Expiry E2E",
+    ]);
+    let mut live_seconds = 0;
+    let mut other_seconds = 0;
     let mut unmeasured = Vec::new();
     for block in &blocks {
         let name = block
@@ -1751,7 +1761,11 @@ fn verify_budget_manifest_has_p50_and_regression_factor_for_every_stage() {
         // run nobody performs. See `opt_in_gated_stage_names` for why this is
         // narrower than "anything record_gated_off touches".
         if !opt_in_gated.contains(name) {
-            non_benchmark_p50_total += p50;
+            if live_stages.remove(name) {
+                live_seconds += p50;
+            } else {
+                other_seconds += p50;
+            }
         }
     }
 
@@ -1774,14 +1788,23 @@ fn verify_budget_manifest_has_p50_and_regression_factor_for_every_stage() {
     // (601 was "600 plus the one stage added since"). Whoever adds the next
     // stage should expect to justify its seconds here in the same way.
     assert!(
-        non_benchmark_p50_total <= 608,
-        "non-benchmark p50 budgets total {non_benchmark_p50_total}s, over the 608s \
-         readiness ceiling. Re-measure and reduce a real stage cost -- do not \
-         retune a p50 to fit, because that turns this file into fiction."
+        live_stages.is_empty(),
+        "missing measured default live stages: {live_stages:?}"
     );
     assert!(
-        budget_manifest.contains("total_expected_seconds = 608"),
-        "manifest should document the total verification budget"
+        live_seconds <= 134 && other_seconds <= 608,
+        "live team and cache stages use {live_seconds}/134s, other default stages use \
+         {other_seconds}/608s. Re-measure and reduce real stage costs."
+    );
+    let manifest = budget_manifest
+        .parse::<toml_edit::DocumentMut>()
+        .expect("valid verification budget TOML");
+    assert_eq!(
+        manifest
+            .get("total_expected_seconds")
+            .and_then(toml_edit::Item::as_integer),
+        Some(608 + 134),
+        "the declared total must cover both readiness budgets"
     );
 
     // Unmeasured entries are an honest gap, but they are not free: each one is
