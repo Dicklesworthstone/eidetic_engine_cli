@@ -63,6 +63,11 @@ ee_clear_storage_overrides() {
         # On Bash 3.2, unsetting a command-prefix assignment to a function
         # can expose a second, inherited value with the same name.
         unset "$key" || exit 3
+        # In zsh HOME stays a special parameter even when unset, so
+        # typeset -p HOME can succeed without a value to clear.
+        if [[ "$key" == HOME && -z "${HOME+set}" ]]; then
+            continue
+        fi
         if typeset -p "$key" >/dev/null 2>&1; then
             unset "$key" || exit 3
             if typeset -p "$key" >/dev/null 2>&1; then

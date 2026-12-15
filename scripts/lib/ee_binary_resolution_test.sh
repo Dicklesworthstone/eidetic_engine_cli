@@ -100,6 +100,18 @@ fi
     assert_eq "$EE_EMBED_DOWNLOAD" off "function assignment cannot restore downloads"
 )
 
+if command -v zsh >/dev/null 2>&1; then
+    rc=0
+    EE_E2E_TMPDIR="$SCRATCH_ROOT" HOME="$SCRATCH_ROOT/host" EE_DATABASE_PATH="$SCRATCH_ROOT/parent.db" \
+        zsh -fc '
+            source "$1/scripts/lib/ee_binary_resolution.sh" || exit 1
+            _ee_isolate_version_probe
+            [[ "$HOME" == "$EE_E2E_TMPDIR"/ee-version.*/home && -d "$HOME" ]] || exit 1
+            [[ "$USERPROFILE" == "$HOME" && -d "$XDG_CONFIG_HOME" && -z "${EE_DATABASE_PATH+set}" ]]
+        ' _ "$REPO_ROOT" || rc=$?
+    assert_eq "$rc" 0 "zsh version probe isolates home and clears parent storage"
+fi
+
 for var in HOME USERPROFILE XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME EE_WORKSPACE EE_DATABASE_PATH EE_INDEX_DIR \
     XDG_RUNTIME_DIR EE_EMBED_BACKEND EE_EMBED_REMOTE_API_KEY EE_EMBED_MODEL_PATH EE_EMBED_DOWNLOAD; do
     rc=0
