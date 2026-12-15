@@ -28,22 +28,27 @@ fn trace_readme_invariant_harness(phase: &'static str, elapsed_ms: u64, degraded
     );
 }
 
-#[test]
-fn readme_invariant_manifest_schema_is_pinned() {
-    trace_readme_invariant_harness("input", 0, &[]);
+fn with_manifest_invariants(check: impl FnOnce(&toml_edit::ArrayOfTables)) {
     let document = match MANIFEST.parse::<DocumentMut>() {
         Ok(document) => document,
         Err(error) => panic!("manifest TOML parses: {error}"),
     };
-    assert_eq!(document["schema"].as_str(), Some("ee.readme_invariants.v1"));
+    assert_eq!(
+        document.get("schema").and_then(|item| item.as_str()),
+        Some("ee.readme_invariants.v1")
+    );
     assert!(
-        document["scrubber"]["denylist_regexes"]
-            .as_array()
+        document
+            .get("scrubber")
+            .and_then(|item| item.get("denylist_regexes"))
+            .and_then(|item| item.as_array())
             .is_some_and(|array| !array.is_empty()),
         "scrubber denylist must be explicit"
     );
-
-    let invariants = match document["invariant"].as_array_of_tables() {
+    let invariants = match document
+        .get("invariant")
+        .and_then(|item| item.as_array_of_tables())
+    {
         Some(invariants) => invariants,
         None => panic!("manifest has [[invariant]] entries"),
     };
@@ -51,35 +56,103 @@ fn readme_invariant_manifest_schema_is_pinned() {
         !invariants.is_empty(),
         "manifest must seed at least one invariant"
     );
+    check(invariants);
+}
 
-    let readme_lines: Vec<&str> = README.lines().collect();
-    let beads_index = load_beads_index();
-    let mut ids = HashSet::new();
-    let mut failures = Vec::new();
+/// Tracker-free authority test: validates manifest shape, IDs, classifications,
+/// non-tracker verifier structure, and content-hash identity without reading
+/// `.beads/issues.jsonl` so it passes on bundles that omit the tracker.
+#[test]
+fn readme_invariant_anchor_hashes_are_pinned() {
+    trace_readme_invariant_harness("input", 0, &[]);
+    with_manifest_invariants(|invariants| {
+        let readme_lines: Vec<&str> = README.lines().collect();
+        let hash_index = build_readme_hash_index(&readme_lines);
+        let mut ids = HashSet::new();
+        let mut failures = Vec::new();
+        let mut advisories = Vec::new();
 
-    for table in invariants {
-        if let Some(entry) = parse_invariant(table, &mut failures) {
-            validate_id(&entry, &mut ids, &mut failures);
-            validate_classification(&entry, &mut failures);
-            validate_anchor_hash(&entry, &readme_lines, &mut failures);
-            validate_verify(&entry, &beads_index, &mut failures);
+        for table in invariants {
+            if let Some(entry) = parse_invariant(table, &mut failures) {
+                validate_id(&entry, &mut ids, &mut failures);
+                validate_classification(&entry, &mut failures);
+                validate_anchor_hash(
+                    &entry,
+                    &readme_lines,
+                    &hash_index,
+                    &mut failures,
+                    &mut advisories,
+                );
+                validate_verify_without_tracker(&entry, &mut failures);
+            }
         }
-    }
 
-    trace_readme_invariant_harness(
-        "response",
-        0,
-        if failures.is_empty() {
-            &[]
-        } else {
-            &["readme_invariant_manifest_schema_drift"]
-        },
-    );
-    assert!(
-        failures.is_empty(),
-        "README invariant manifest failures:\n{}",
-        failures.join("\n")
-    );
+        for note in &advisories {
+            tracing::info!(
+                surface = "readme_invariant_harness",
+                advisory = %note,
+                "README invariant anchor hint shifted with unchanged text"
+            );
+        }
+        trace_readme_invariant_harness(
+            "response",
+            0,
+            if failures.is_empty() {
+                &[]
+            } else {
+                &["readme_invariant_manifest_schema_drift"]
+            },
+        );
+        assert!(
+            failures.is_empty(),
+            "README invariant manifest failures:\n{}",
+            failures.join("\n")
+        );
+    });
+}
+
+/// Tracker-bound defer-bead verification alongside the manifest invariants.
+#[test]
+fn readme_invariant_manifest_schema_is_pinned() {
+    trace_readme_invariant_harness("input", 0, &[]);
+    with_manifest_invariants(|invariants| {
+        let readme_lines: Vec<&str> = README.lines().collect();
+        let hash_index = build_readme_hash_index(&readme_lines);
+        let beads_index = load_beads_index();
+        let mut ids = HashSet::new();
+        let mut failures = Vec::new();
+        let mut advisories = Vec::new();
+
+        for table in invariants {
+            if let Some(entry) = parse_invariant(table, &mut failures) {
+                validate_id(&entry, &mut ids, &mut failures);
+                validate_classification(&entry, &mut failures);
+                validate_anchor_hash(
+                    &entry,
+                    &readme_lines,
+                    &hash_index,
+                    &mut failures,
+                    &mut advisories,
+                );
+                validate_verify(&entry, &beads_index, &mut failures);
+            }
+        }
+
+        trace_readme_invariant_harness(
+            "response",
+            0,
+            if failures.is_empty() {
+                &[]
+            } else {
+                &["readme_invariant_manifest_schema_drift"]
+            },
+        );
+        assert!(
+            failures.is_empty(),
+            "README invariant manifest failures:\n{}",
+            failures.join("\n")
+        );
+    });
 }
 
 fn parse_invariant<'a>(table: &'a Table, failures: &mut Vec<String>) -> Option<Invariant<'a>> {
@@ -162,37 +235,138 @@ fn validate_classification(entry: &Invariant<'_>, failures: &mut Vec<String>) {
     }
 }
 
-fn validate_anchor_hash(entry: &Invariant<'_>, readme_lines: &[&str], failures: &mut Vec<String>) {
-    let Some(line) = entry
-        .readme_line_anchor
-        .checked_sub(1)
-        .and_then(|index| readme_lines.get(index))
-    else {
+fn build_readme_hash_index(readme_lines: &[&str]) -> HashMap<String, Vec<usize>> {
+    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx0, line) in readme_lines.iter().enumerate() {
+        let canonical = canonical_anchor_text(line);
+        if canonical.is_empty() {
+            continue;
+        }
+        let digest = format!("blake3:{}", blake3::hash(canonical.as_bytes()).to_hex());
+        index.entry(digest).or_default().push(idx0 + 1);
+    }
+    index
+}
+
+fn is_valid_sentence_hash(hash: &str) -> bool {
+    let Some(hex) = hash.strip_prefix("blake3:") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_anchor_hash(
+    entry: &Invariant<'_>,
+    readme_lines: &[&str],
+    hash_index: &HashMap<String, Vec<usize>>,
+    failures: &mut Vec<String>,
+    advisories: &mut Vec<String>,
+) {
+    if entry.readme_line_anchor == 0 {
         failures.push(format!(
-            "{} points at missing README line {}",
-            entry.id, entry.readme_line_anchor
+            "{} has invalid 1-based readme_line_anchor 0",
+            entry.id
         ));
         return;
-    };
-
-    let canonical = canonical_anchor_text(line);
-    if canonical.is_empty() {
-        failures.push(format!(
-            "{} points at an empty README line {}",
-            entry.id, entry.readme_line_anchor
-        ));
     }
-    let expected = format!("blake3:{}", blake3::hash(canonical.as_bytes()).to_hex());
-    if entry.sentence_hash != expected {
+    if !is_valid_sentence_hash(&entry.sentence_hash) {
         failures.push(format!(
-            "{} hash mismatch: expected {expected} for {:?}, found {}",
-            entry.id, canonical, entry.sentence_hash
+            "{} has invalid sentence_hash format {:?}",
+            entry.id, entry.sentence_hash
         ));
+        return;
+    }
+    match hash_index.get(&entry.sentence_hash).map(Vec::as_slice) {
+        Some([actual]) => {
+            if *actual != entry.readme_line_anchor {
+                advisories.push(format!(
+                    "{} shifted from anchor {} to line {} (text unchanged; run scripts/check-readme-invariants.py --resync-anchors to refresh hint)",
+                    entry.id, entry.readme_line_anchor, actual
+                ));
+            }
+        }
+        None | Some([]) => {
+            let context = match entry
+                .readme_line_anchor
+                .checked_sub(1)
+                .and_then(|idx| readme_lines.get(idx))
+            {
+                Some(line) => format!(
+                    "; anchor line {} reads {:?}",
+                    entry.readme_line_anchor,
+                    canonical_anchor_text(line)
+                ),
+                None => format!(
+                    "; anchor line {} is past README end ({} lines)",
+                    entry.readme_line_anchor,
+                    readme_lines.len()
+                ),
+            };
+            failures.push(format!(
+                "{} anchor {} hash mismatch (text changed — the pinned text is gone: re-read the claim against its verify test, then re-pin it){}",
+                entry.id, entry.readme_line_anchor, context
+            ));
+        }
+        Some(matches) => {
+            let line_list = matches
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            failures.push(format!(
+                "{} sentence_hash {} is ambiguous: matched {} README lines ({})",
+                entry.id,
+                entry.sentence_hash,
+                matches.len(),
+                line_list
+            ));
+        }
     }
 }
 
 fn canonical_anchor_text(line: &str) -> String {
     line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn validate_verify_without_tracker(entry: &Invariant<'_>, failures: &mut Vec<String>) {
+    match inline_str(entry.verify, "type").as_deref() {
+        Some("test") => match inline_str(entry.verify, "path") {
+            Some(path) if path.starts_with("tests/") || path.starts_with("scripts/") => {
+                if let Some(missing) = missing_verifier_file(&path) {
+                    failures.push(format!(
+                        "{} test verifier path does not exist on disk: {missing}",
+                        entry.id
+                    ));
+                }
+            }
+            Some(path) => failures.push(format!(
+                "{} test verifier path must live under tests/ or scripts/: {}",
+                entry.id, path
+            )),
+            None => failures.push(format!("{} test verifier must set path", entry.id)),
+        },
+        Some("defer_bead") => {
+            match inline_str(entry.verify, "id") {
+                Some(id) if id.starts_with("bd-") => {}
+                Some(id) => failures.push(format!(
+                    "{} defer_bead verifier has invalid id {}",
+                    entry.id, id
+                )),
+                None => failures.push(format!("{} defer_bead verifier must set id", entry.id)),
+            }
+            if inline_str(entry.verify, "defer_until").is_none() {
+                failures.push(format!(
+                    "{} defer_bead verifier must set defer_until",
+                    entry.id
+                ));
+            }
+        }
+        Some(other) => failures.push(format!(
+            "{} has unsupported verifier type {}",
+            entry.id, other
+        )),
+        None => failures.push(format!("{} verifier must set type", entry.id)),
+    }
 }
 
 fn validate_verify(entry: &Invariant<'_>, beads: &BeadsIndex, failures: &mut Vec<String>) {
@@ -298,4 +472,139 @@ fn load_beads_index() -> BeadsIndex {
         }
     }
     BeadsIndex { by_id }
+}
+
+#[test]
+fn readme_invariant_anchor_hash_handles_shift_change_and_ambiguity() {
+    let verify = InlineTable::new();
+    let claim = "Every pack names its sources.";
+    let digest = format!("blake3:{}", blake3::hash(claim.as_bytes()).to_hex());
+    let entry_at = |anchor: usize, hash: &str| Invariant {
+        id: "rfm-001-sources".to_owned(),
+        readme_section: "Title".to_owned(),
+        readme_line_anchor: anchor,
+        sentence_hash: hash.to_owned(),
+        classification: "invariant".to_owned(),
+        verify: &verify,
+    };
+
+    // Exact match: 0 failures, 0 advisories.
+    let base_readme = ["# Title", "", claim, "", "Plain prose."];
+    let base_index = build_readme_hash_index(&base_readme);
+    let mut failures = Vec::new();
+    let mut advisories = Vec::new();
+    validate_anchor_hash(
+        &entry_at(3, &digest),
+        &base_readme,
+        &base_index,
+        &mut failures,
+        &mut advisories,
+    );
+    assert!(failures.is_empty(), "exact match failed: {failures:?}");
+    assert!(advisories.is_empty(), "exact match shifted: {advisories:?}");
+
+    // Pure line shift (one blank line inserted at line 1, landing stale hint on blank line):
+    // passes cleanly with 1 advisory naming line 4.
+    let shifted_blank = ["", "# Title", "", claim, "", "Plain prose."];
+    let shifted_blank_index = build_readme_hash_index(&shifted_blank);
+    failures.clear();
+    advisories.clear();
+    validate_anchor_hash(
+        &entry_at(3, &digest),
+        &shifted_blank,
+        &shifted_blank_index,
+        &mut failures,
+        &mut advisories,
+    );
+    assert!(
+        failures.is_empty(),
+        "pure blank-line shift must not fail: {failures:?}"
+    );
+    assert_eq!(advisories.len(), 1);
+    assert!(
+        advisories[0].contains("anchor 3 to line 4"),
+        "advisory should name old and new lines: {:?}",
+        advisories[0]
+    );
+
+    // Pure line shift when stale anchor hint is past EOF (lines above were deleted):
+    // passes cleanly with 1 advisory naming line 3.
+    failures.clear();
+    advisories.clear();
+    validate_anchor_hash(
+        &entry_at(99, &digest),
+        &base_readme,
+        &base_index,
+        &mut failures,
+        &mut advisories,
+    );
+    assert!(
+        failures.is_empty(),
+        "pure shift past EOF must not fail: {failures:?}"
+    );
+    assert_eq!(advisories.len(), 1);
+    assert!(advisories[0].contains("anchor 99 to line 3"));
+
+    // Edited claim text (0 matches): hard failure naming 'text changed'.
+    let edited_readme = ["# Title", "", "Every pack names most of its sources."];
+    let edited_index = build_readme_hash_index(&edited_readme);
+    failures.clear();
+    advisories.clear();
+    validate_anchor_hash(
+        &entry_at(3, &digest),
+        &edited_readme,
+        &edited_index,
+        &mut failures,
+        &mut advisories,
+    );
+    assert_eq!(failures.len(), 1);
+    assert!(
+        failures[0].contains("text changed"),
+        "changed text failure must report text changed: {:?}",
+        failures[0]
+    );
+
+    // Duplicated claim (ambiguous, even when original anchor matches one copy): hard failure.
+    let dup_readme = ["# Title", "", claim, "", claim];
+    let dup_index = build_readme_hash_index(&dup_readme);
+    failures.clear();
+    advisories.clear();
+    validate_anchor_hash(
+        &entry_at(3, &digest),
+        &dup_readme,
+        &dup_index,
+        &mut failures,
+        &mut advisories,
+    );
+    assert_eq!(failures.len(), 1);
+    assert!(
+        failures[0].contains("ambiguous"),
+        "duplicate claim failure must report ambiguous: {:?}",
+        failures[0]
+    );
+
+    // Invalid 0 anchor and malformed hash remain hard failures.
+    failures.clear();
+    advisories.clear();
+    validate_anchor_hash(
+        &entry_at(0, &digest),
+        &base_readme,
+        &base_index,
+        &mut failures,
+        &mut advisories,
+    );
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("invalid 1-based readme_line_anchor"));
+
+    failures.clear();
+    advisories.clear();
+    validate_anchor_hash(
+        &entry_at(3, "blake3:not-a-digest"),
+        &base_readme,
+        &base_index,
+        &mut failures,
+        &mut advisories,
+    );
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].contains("invalid sentence_hash format"));
 }
