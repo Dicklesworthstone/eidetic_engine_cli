@@ -17178,7 +17178,11 @@ mod tests {
                         .with_dry_run(dry_run),
                 );
                 let result = runner.run_job_type(JobType::GraphSnapshotPrune, None);
-                ensure(result.outcome, RunOutcome::Failed, "unsupported family fails")?;
+                ensure(
+                    result.outcome,
+                    RunOutcome::Failed,
+                    "unsupported family fails",
+                )?;
                 let details = result
                     .details
                     .ok_or_else(|| "missing unsupported-family result".to_owned())?;
@@ -17197,7 +17201,11 @@ mod tests {
                     Some(false),
                     "rejection is nonmutating",
                 )?;
-                ensure(database_path.exists(), false, "rejection never opens the store")?;
+                ensure(
+                    database_path.exists(),
+                    false,
+                    "rejection never opens the store",
+                )?;
             }
         }
         Ok(())
@@ -17236,7 +17244,11 @@ mod tests {
                         .insert_workspace(
                             workspace_id,
                             &CreateWorkspaceInput {
-                                path: temp.path().join(workspace_id).to_string_lossy().into_owned(),
+                                path: temp
+                                    .path()
+                                    .join(workspace_id)
+                                    .to_string_lossy()
+                                    .into_owned(),
                                 name: Some("graph-family-retention".to_owned()),
                             },
                         )
@@ -17263,7 +17275,7 @@ mod tests {
                                 } else {
                                     SCORE_WORKSPACE_ID.to_owned()
                                 },
-                                snapshot_version: usize_to_u64(index) + 1,
+                                snapshot_version: usize_to_u32(index + 1),
                                 schema_version: "ee.graph.snapshot.v1".to_owned(),
                                 graph_type: if index == 6 { other_type } else { graph_type },
                                 node_count: 2,
@@ -17311,7 +17323,11 @@ mod tests {
                 .with_time_limit(60_000);
             let mut preview = ManualRunner::new(options.clone().with_dry_run(true));
             let result = preview.run_job_type(JobType::GraphSnapshotPrune, None);
-            ensure(result.outcome, RunOutcome::Success, "family preview outcome")?;
+            ensure(
+                result.outcome,
+                RunOutcome::Success,
+                "family preview outcome",
+            )?;
             let details = result
                 .details
                 .ok_or_else(|| "missing prune preview".to_owned())?;
@@ -17320,15 +17336,31 @@ mod tests {
                 Some(graph_type.as_str()),
                 "selected family",
             )?;
-            ensure(details["candidateCount"].as_u64(), Some(1), "bounded preview")?;
-            ensure(details["prunedCount"].as_u64(), Some(0), "preview keeps rows")?;
+            ensure(
+                details["candidateCount"].as_u64(),
+                Some(1),
+                "bounded preview",
+            )?;
+            ensure(
+                details["prunedCount"].as_u64(),
+                Some(0),
+                "preview keeps rows",
+            )?;
             ensure(
                 details["lock"]["acquired"].as_bool(),
                 Some(false),
                 "preview takes no lock",
             )?;
-            ensure(details["lock"]["holderId"].is_null(), true, "preview has no holder")?;
-            ensure(details["retentionDays"].as_i64(), Some(7), "retention window")?;
+            ensure(
+                details["lock"]["holderId"].is_null(),
+                true,
+                "preview has no holder",
+            )?;
+            ensure(
+                details["retentionDays"].as_i64(),
+                Some(7),
+                "retention window",
+            )?;
             ensure(
                 details["lock"]["ttlSeconds"].as_u64(),
                 Some(300),
@@ -17338,7 +17370,11 @@ mod tests {
             for expected_count in [1, 1, 0] {
                 let mut runner = ManualRunner::new(options.clone());
                 let result = runner.run_job_type(JobType::GraphSnapshotPrune, None);
-                ensure(result.outcome, RunOutcome::Success, "family durable outcome")?;
+                ensure(
+                    result.outcome,
+                    RunOutcome::Success,
+                    "family durable outcome",
+                )?;
                 let details = result
                     .details
                     .ok_or_else(|| "missing prune result".to_owned())?;
