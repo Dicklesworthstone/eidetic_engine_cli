@@ -3335,7 +3335,12 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
     // truncated file fails the open below only after touching its sidecars.
     // Judge both from the header, before any open, so this never writes to them.
     if let Some((code, reason)) = unreadable_database_file(&database_path) {
-        let message = if code.id == error_codes::DATABASE_EMPTY.id {
+        let message = if code == error_codes::DATABASE_UNAVAILABLE {
+            format!(
+                "Database readiness check failed at {}: {reason}.",
+                database_path.display()
+            )
+        } else if code == error_codes::DATABASE_EMPTY {
             empty_database_message(workspace_path, &database_path)
         } else {
             format!(
@@ -3692,9 +3697,20 @@ pub(crate) fn database_unreadable(workspace_path: &Path) -> Option<(ErrorCode, S
 fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)> {
     use std::io::Read as _;
 
-    let metadata = std::fs::metadata(database_path).ok()?;
+    // Match the engine's path policy before interpreting any bytes. A
+    // redirected or unreadable path tells us nothing about store integrity.
+    let unavailable = |reason| Some((error_codes::DATABASE_UNAVAILABLE, reason));
+    match super::path_safety::path_has_symlink_component(database_path) {
+        Ok(true) => return unavailable("the database path traverses a symbolic link".to_owned()),
+        Err(error) => return unavailable(format!("cannot inspect the database path: {error}")),
+        Ok(false) => {}
+    }
+    let metadata = match std::fs::symlink_metadata(database_path) {
+        Ok(metadata) => metadata,
+        Err(error) => return unavailable(format!("cannot inspect the database file: {error}")),
+    };
     if !metadata.is_file() {
-        return None;
+        return unavailable("the database path is not a regular file".to_owned());
     }
     let len = metadata.len();
     if len == 0 {
@@ -3710,9 +3726,23 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
         ));
     }
     let mut header = [0_u8; 100];
-    std::fs::File::open(database_path)
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        use rustix::fs::OFlags;
+        // A link or FIFO substituted after the metadata check must not
+        // redirect the header read or block the entire report.
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    if let Err(error) = options
+        .open(database_path)
         .and_then(|mut file| file.read_exact(&mut header))
-        .ok()?;
+    {
+        return unavailable(format!("cannot read the database header: {error}"));
+    }
     if &header[..16] != b"SQLite format 3\0" {
         return Some((
             error_codes::DATABASE_CORRUPTED,
@@ -3753,9 +3783,9 @@ fn search_index_blocked_by_database(workspace_path: &Path) -> Option<CheckResult
         format!("Search index not inspected: {reason}; see the database check."),
         code,
     );
-    if code == error_codes::DATABASE_NOT_FOUND {
-        // EE-E200 normally suggests init. Only the database check can
-        // recommend the next step when prior store evidence survives.
+    if code == error_codes::DATABASE_NOT_FOUND || code == error_codes::DATABASE_UNAVAILABLE {
+        // Only the database check can recommend the next step when the
+        // selected path is inaccessible or prior store evidence survives.
         check.repair = None;
     }
     Some(check)
@@ -4198,10 +4228,6 @@ fn check_reranker_posture(workspace_path: Option<&Path>) -> CheckResult {
     let Some(workspace_path) = workspace_path else {
         return reranker_posture_check_result(None, Some("no workspace path"));
     };
-    let database_path = doctor_database_path(workspace_path);
-    if !database_path.is_file() {
-        return reranker_posture_check_result(None, Some("workspace database not found"));
-    }
     // bd-xa6ud / bd-wswg0: even a read-only open writes the store's sidecars and
     // can initialise a 0-byte file; this runs before check_database.
     if let Some((_, reason)) = database_unreadable(workspace_path) {
@@ -4211,6 +4237,10 @@ fn check_reranker_posture(workspace_path: Option<&Path>) -> CheckResult {
         );
     }
 
+    let database_path = doctor_database_path(workspace_path);
+    if !database_path.is_file() {
+        return reranker_posture_check_result(None, Some("workspace database not found"));
+    }
     let connection = match DbConnection::open_file_read_only(&database_path) {
         Ok(connection) => connection,
         Err(_error) => {
@@ -7387,6 +7417,78 @@ mod tests {
             assert!(!target.exists());
             assert!(!root.path().join(".ee/ee.db").exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_non_regular_store_blocks_dependent_probes() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = root.path();
+        let store = workspace.join(".ee");
+        let database = store.join("ee.db");
+        std::fs::create_dir_all(&database).map_err(|error| error.to_string())?;
+        let report = DoctorReport::gather_for_workspace(workspace);
+        for name in ["database", "search_index", "wal_pressure"] {
+            let check = report
+                .checks
+                .iter()
+                .find(|check| check.name == name)
+                .ok_or_else(|| format!("missing {name} check"))?;
+            assert!(check.message.contains("not a regular file"), "{check:?}");
+            if name == "database" {
+                assert_eq!(check.error_code, Some(error_codes::DATABASE_UNAVAILABLE));
+                assert_eq!(check.severity, CheckSeverity::Error);
+                assert_eq!(
+                    check.repair,
+                    error_codes::DATABASE_UNAVAILABLE.default_repair
+                );
+            } else {
+                assert!(check.message.contains("not inspected"), "{check:?}");
+                assert_eq!(check.repair, None);
+            }
+        }
+        let plan = report.to_fix_plan();
+        assert!(plan.steps.iter().any(|step| {
+            step.subsystem == "database" && step.fix_finding == Some("database_unavailable")
+        }));
+        assert!(!plan.steps.iter().any(|step| {
+            step.command.contains("ee init") || step.command.contains("ee index rebuild")
+        }));
+        assert!(database.is_dir());
+        assert!(!store.join("ee.db-wal").exists());
+        assert!(!store.join("ee.write.lock").exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_redirected_store_does_not_diagnose_the_target_header() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let target = root.path().join("external");
+        std::fs::create_dir(&target).map_err(|error| error.to_string())?;
+        let file = target.join("ee.db");
+        std::fs::write(&file, b"short").map_err(|error| error.to_string())?;
+        for link in [".ee", ".ee/ee.db"] {
+            let workspace = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let path = workspace.path().join(link);
+            if link == ".ee" {
+                symlink(&target, &path).map_err(|error| error.to_string())?;
+            } else {
+                std::fs::create_dir(workspace.path().join(".ee"))
+                    .map_err(|error| error.to_string())?;
+                symlink(&file, &path).map_err(|error| error.to_string())?;
+            }
+            let check = check_database(Some(workspace.path()));
+            assert_eq!(check.error_code, Some(error_codes::DATABASE_UNAVAILABLE));
+            assert!(check.message.contains("symbolic link"), "{check:?}");
+            assert!(path.is_symlink());
+        }
+        assert_eq!(
+            std::fs::read(file).map_err(|error| error.to_string())?,
+            b"short"
+        );
         Ok(())
     }
 
