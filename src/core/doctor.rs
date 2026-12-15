@@ -1911,17 +1911,13 @@ pub struct IntegrityDiagnosticsOptions {
 }
 
 impl IntegrityDiagnosticsOptions {
-    #[must_use]
-    pub fn resolved_database_path(&self) -> PathBuf {
+    pub fn resolved_database_path(
+        &self,
+    ) -> Result<PathBuf, crate::core::config_surface::ConfigSurfaceError> {
         crate::core::config_surface::resolve_workspace_database_path(
             &self.workspace_path,
             self.database_path.as_deref(),
         )
-        .unwrap_or_else(|_| {
-            self.database_path
-                .clone()
-                .unwrap_or_else(|| self.workspace_path.join(".ee").join("ee.db"))
-        })
     }
 }
 
@@ -2089,12 +2085,41 @@ pub struct IntegrityDiagnosticsReport {
 impl IntegrityDiagnosticsReport {
     #[must_use]
     pub fn gather(options: &IntegrityDiagnosticsOptions) -> Self {
-        let database_path = options.resolved_database_path();
         let mut checks = Vec::new();
         let mut degraded = Vec::new();
         let mut provenance_sample = None;
 
-        if !database_path.exists() {
+        let database_path = match options.resolved_database_path() {
+            Ok(path) => path,
+            Err(error) => {
+                let reason = database_resolution_failure(&error);
+                let repair = Some("ee doctor --workspace . --json");
+                checks.push(IntegrityDiagnosticCheck::error(
+                    "database_open",
+                    reason,
+                    repair,
+                ));
+                degraded.push(IntegrityDiagnosticDegradation {
+                    code: "integrity_database_resolution_failed",
+                    severity: "high",
+                    message: reason.to_owned(),
+                    repair,
+                });
+                // Only a tracked-store refusal identifies an actual database.
+                // A malformed configuration may name a different file entirely.
+                let refused = crate::core::config_surface::is_git_tracked_store_refusal(&error);
+                return Self::finalize(
+                    options,
+                    refused.map(Path::to_path_buf).unwrap_or_default(),
+                    checks,
+                    None,
+                    canary_for_open_failure(options),
+                    degraded,
+                );
+            }
+        };
+        let exists = database_path.try_exists();
+        if matches!(exists, Ok(false)) {
             let missing = missing_database_check(&options.workspace_path, &database_path);
             checks.push(IntegrityDiagnosticCheck::warning(
                 "database_exists",
@@ -2118,15 +2143,22 @@ impl IntegrityDiagnosticsReport {
             );
         }
 
-        checks.push(IntegrityDiagnosticCheck::ok(
-            "database_exists",
-            format!("Database found at {}.", database_path.display()),
-        ));
+        if exists.is_ok() {
+            checks.push(IntegrityDiagnosticCheck::ok(
+                "database_exists",
+                format!("Database found at {}.", database_path.display()),
+            ));
+        }
 
         // Even a read-only engine open may initialize an empty store or touch
         // its sidecars. Inspect the selected file before handing it to the
         // engine, including when --database selects a non-workspace path.
-        let opened = if let Some((code, reason)) = unreadable_database_file(&database_path) {
+        let opened = if let Err(error) = exists {
+            Err((
+                format!("Database left unopened: cannot inspect the selected path: {error}."),
+                error_codes::DATABASE_UNAVAILABLE.default_repair,
+            ))
+        } else if let Some((code, reason)) = unreadable_database_file(&database_path) {
             Err((
                 format!("Database left unopened: {reason}."),
                 code.default_repair,
@@ -2155,7 +2187,7 @@ impl IntegrityDiagnosticsReport {
                 degraded.push(IntegrityDiagnosticDegradation {
                     code: "integrity_database_open_failed",
                     severity: "high",
-                    message: "The database exists but could not be opened.".to_string(),
+                    message: "The selected database could not be opened.".to_string(),
                     repair,
                 });
                 let canary = canary_for_open_failure(options);
@@ -3313,9 +3345,19 @@ fn check_private_state_permissions(
 #[path = "doctor_database_failure.rs"]
 mod database_failure;
 
-pub(super) fn doctor_database_path(workspace_path: &Path) -> PathBuf {
+fn database_resolution_failure(
+    error: &crate::core::config_surface::ConfigSurfaceError,
+) -> &'static str {
+    if crate::core::config_surface::is_git_tracked_store_refusal(error).is_some() {
+        "Refusing to inspect a git-tracked workspace database or sidecar. Review the store before explicitly selecting a trusted database."
+    } else {
+        "Database path resolution failed. Check the storage configuration and filesystem boundary before retrying."
+    }
+}
+
+pub(super) fn doctor_database_path(workspace_path: &Path) -> Result<PathBuf, &'static str> {
     crate::core::config_surface::resolve_workspace_database_path(workspace_path, None)
-        .unwrap_or_else(|_| workspace_path.join(".ee").join("ee.db"))
+        .map_err(|error| database_resolution_failure(&error))
 }
 
 fn check_database(workspace_path: Option<&Path>) -> CheckResult {
@@ -3326,8 +3368,13 @@ fn check_database(workspace_path: Option<&Path>) -> CheckResult {
             error_codes::DATABASE_NOT_FOUND,
         );
     };
-    let database_path = doctor_database_path(workspace_path);
-    if !database_path.exists() {
+    let database_path = match doctor_database_path(workspace_path) {
+        Ok(path) => path,
+        Err(reason) => {
+            return CheckResult::error("database", reason, error_codes::DATABASE_UNAVAILABLE);
+        }
+    };
+    if matches!(database_path.try_exists(), Ok(false)) {
         return missing_database_check(workspace_path, &database_path);
     }
     // bd-wswg0 / bd-xa6ud: a zero-byte file opens as a valid empty database and
@@ -3474,7 +3521,7 @@ fn database_write_lock_held(workspace_path: &Path) -> std::io::Result<bool> {
     // directory or lock leaf. NONBLOCK also prevents a substituted FIFO from
     // turning the inspection itself into a hang.
     let canonical_workspace = workspace_path.canonicalize()?;
-    let database_path = doctor_database_path(workspace_path);
+    let database_path = doctor_database_path(workspace_path).map_err(std::io::Error::other)?;
     let directory = match database_path.parent() {
         Some(parent) => {
             if let Ok(rel) = parent.strip_prefix(workspace_path) {
@@ -3683,15 +3730,25 @@ fn empty_database_message(workspace_path: &Path, database_path: &Path) -> String
 /// of a prior store, do not report a missing index or zero WAL bytes just
 /// because the engine cannot inspect them without the main database.
 pub(crate) fn database_unreadable(workspace_path: &Path) -> Option<(ErrorCode, String)> {
-    let database_path = doctor_database_path(workspace_path);
-    if !database_path.exists() {
-        let reason = missing_store_recovery_reason(workspace_path, &database_path)?;
-        return Some((
-            error_codes::DATABASE_NOT_FOUND,
-            format!("the database is unavailable and {reason}"),
-        ));
+    probe_database_path(workspace_path).err()
+}
+
+// Return the exact path we checked so dependent probes never re-resolve it
+// through a best-effort default after a refusal or a configuration change.
+fn probe_database_path(workspace_path: &Path) -> Result<PathBuf, (ErrorCode, String)> {
+    let database_path = doctor_database_path(workspace_path)
+        .map_err(|reason| (error_codes::DATABASE_UNAVAILABLE, reason.to_owned()))?;
+    if matches!(database_path.try_exists(), Ok(false)) {
+        if let Some(reason) = missing_store_recovery_reason(workspace_path, &database_path) {
+            return Err((
+                error_codes::DATABASE_NOT_FOUND,
+                format!("the database is unavailable and {reason}"),
+            ));
+        }
+    } else if let Some(failure) = unreadable_database_file(&database_path) {
+        return Err(failure);
     }
-    unreadable_database_file(&database_path)
+    Ok(database_path)
 }
 
 fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)> {
@@ -3776,8 +3833,7 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
 
 /// The search index cannot be judged while the database is empty or unreadable.
 /// Report the database as the blocker instead of a missing index.
-fn search_index_blocked_by_database(workspace_path: &Path) -> Option<CheckResult> {
-    let (code, reason) = database_unreadable(workspace_path)?;
+fn search_index_blocked_by_database((code, reason): (ErrorCode, String)) -> CheckResult {
     let mut check = CheckResult::warning(
         "search_index",
         format!("Search index not inspected: {reason}; see the database check."),
@@ -3788,7 +3844,7 @@ fn search_index_blocked_by_database(workspace_path: &Path) -> Option<CheckResult
         // selected path is inaccessible or prior store evidence survives.
         check.repair = None;
     }
-    Some(check)
+    check
 }
 
 /// Presence-only scan of the foreign embedding-config env vars (never reads a
@@ -3994,18 +4050,21 @@ fn check_embedding_posture(
     // bd-xa6ud / bd-wswg0: even a read-only open can touch sidecars. This
     // check runs before check_database, so leave an empty or damaged store
     // untouched and report the posture as unavailable instead.
-    if let Some((_, reason)) = database_unreadable(workspace_path) {
-        return (
-            embedding_posture_unavailable_check(
-                &trap_present,
-                &format!("{reason}; see the database check"),
-            ),
-            None,
-        );
-    }
+    let database_path = match probe_database_path(workspace_path) {
+        Ok(path) => path,
+        Err((_, reason)) => {
+            return (
+                embedding_posture_unavailable_check(
+                    &trap_present,
+                    &format!("{reason}; see the database check"),
+                ),
+                None,
+            );
+        }
+    };
     let options = IndexStatusOptions {
         workspace_path: workspace_path.to_path_buf(),
-        database_path: None,
+        database_path: Some(database_path),
         index_dir: None,
     };
     if !options.resolve_database_path().exists() && !options.resolve_index_dir().exists() {
@@ -4230,14 +4289,15 @@ fn check_reranker_posture(workspace_path: Option<&Path>) -> CheckResult {
     };
     // bd-xa6ud / bd-wswg0: even a read-only open writes the store's sidecars and
     // can initialise a 0-byte file; this runs before check_database.
-    if let Some((_, reason)) = database_unreadable(workspace_path) {
-        return reranker_posture_check_result(
-            None,
-            Some(&format!("{reason}; see the database check")),
-        );
-    }
-
-    let database_path = doctor_database_path(workspace_path);
+    let database_path = match probe_database_path(workspace_path) {
+        Ok(path) => path,
+        Err((_, reason)) => {
+            return reranker_posture_check_result(
+                None,
+                Some(&format!("{reason}; see the database check")),
+            );
+        }
+    };
     if !database_path.is_file() {
         return reranker_posture_check_result(None, Some("workspace database not found"));
     }
@@ -4406,12 +4466,13 @@ fn check_search_index(workspace_path: Option<&Path>) -> CheckResult {
             error_codes::INDEX_NOT_FOUND,
         );
     };
-    if let Some(blocked) = search_index_blocked_by_database(workspace_path) {
-        return blocked;
-    }
+    let database_path = match probe_database_path(workspace_path) {
+        Ok(path) => path,
+        Err(blocked) => return search_index_blocked_by_database(blocked),
+    };
     let options = IndexStatusOptions {
         workspace_path: workspace_path.to_path_buf(),
-        database_path: None,
+        database_path: Some(database_path),
         index_dir: None,
     };
     if !options.resolve_database_path().exists() && !options.resolve_index_dir().exists() {
@@ -4547,7 +4608,12 @@ fn check_lexical_ram_tier_with_config(
     workspace_path: Option<&Path>,
     config: LexicalRamTierConfig,
 ) -> CheckResult {
-    let index_path = lexical_ram_tier_index_path(workspace_path);
+    let Some(index_path) = lexical_ram_tier_index_path(workspace_path) else {
+        return CheckResult::ok(
+            "lexical_ram_tier",
+            "Lexical RAM-tier pinning skipped because the storage path could not be resolved.",
+        );
+    };
     let result = pin_lexical_index_files(&index_path, &config);
     lexical_ram_tier_check_from_result(&result)
 }
@@ -4606,23 +4672,19 @@ fn lexical_ram_tier_config_for_doctor(workspace_path: Option<&Path>) -> LexicalR
     )
 }
 
-fn lexical_ram_tier_index_path(workspace_path: Option<&Path>) -> PathBuf {
-    workspace_path
-        .map(|path| {
-            let database_path = doctor_database_path(path);
-            crate::core::config_surface::resolve_workspace_index_dir(
-                path,
-                Some(&database_path),
-                None,
-            )
-            .unwrap_or_else(|_| path.join(".ee").join(DEFAULT_INDEX_SUBDIR))
-            .join("lexical")
-        })
-        .unwrap_or_else(|| {
+fn lexical_ram_tier_index_path(workspace_path: Option<&Path>) -> Option<PathBuf> {
+    let Some(path) = workspace_path else {
+        return Some(
             PathBuf::from(".ee")
                 .join(DEFAULT_INDEX_SUBDIR)
-                .join("lexical")
-        })
+                .join("lexical"),
+        );
+    };
+    let database_path = doctor_database_path(path).ok()?;
+    let index =
+        crate::core::config_surface::resolve_workspace_index_dir(path, Some(&database_path), None)
+            .ok()?;
+    Some(index.join("lexical"))
 }
 
 /// Inspect a stored MemoryLinks projection in one read transaction. This does
@@ -4640,13 +4702,15 @@ fn check_graph_snapshot(workspace_path: Option<&Path>) -> CheckResult {
             "Graph snapshot inspection is not applicable: this binary has no graph feature.",
         );
     }
-    if let Some((_, reason)) = database_unreadable(workspace_path) {
-        return CheckResult::ok(
-            "graph_snapshot",
-            format!("Graph snapshot not inspected: {reason}; see the database check."),
-        );
-    }
-    let database_path = doctor_database_path(workspace_path);
+    let database_path = match probe_database_path(workspace_path) {
+        Ok(path) => path,
+        Err((_, reason)) => {
+            return CheckResult::ok(
+                "graph_snapshot",
+                format!("Graph snapshot not inspected: {reason}; see the database check."),
+            );
+        }
+    };
     if !database_path.is_file() {
         return CheckResult::ok(
             "graph_snapshot",
@@ -7461,6 +7525,87 @@ mod tests {
             assert!(!target.exists());
             assert!(!root.path().join(".ee/ee.db").exists());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn doctor_and_integrity_respect_tracked_store_refusals() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let workspace = temp
+            .path()
+            .canonicalize()
+            .map_err(|error| error.to_string())?;
+        let store = workspace.join(".ee");
+        std::fs::create_dir(&store).map_err(|error| error.to_string())?;
+        let database = store.join("ee.db");
+        let connection = DbConnection::open_file(&database).map_err(|error| error.to_string())?;
+        connection.migrate().map_err(|error| error.to_string())?;
+        connection
+            .insert_workspace(
+                TEST_WORKSPACE_ID,
+                &crate::db::CreateWorkspaceInput {
+                    path: workspace.to_string_lossy().into_owned(),
+                    name: Some("diagnostic-path".to_owned()),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        connection.close().map_err(|error| error.to_string())?;
+        for args in [&["init", "-q"][..], &["add", "-f", "--", ".ee/ee.db"]] {
+            let status = std::process::Command::new("git")
+                .current_dir(&workspace)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args(["-c", "core.fsmonitor=false"])
+                .args(args)
+                .status()
+                .map_err(|error| error.to_string())?;
+            assert!(status.success());
+        }
+        let snapshot = || -> Result<_, String> {
+            let mut files = std::collections::BTreeMap::new();
+            for entry in std::fs::read_dir(&store).map_err(|error| error.to_string())? {
+                let entry = entry.map_err(|error| error.to_string())?;
+                if entry.path().is_file() {
+                    let bytes = std::fs::read(entry.path()).map_err(|error| error.to_string())?;
+                    files.insert(entry.file_name(), blake3::hash(&bytes));
+                }
+            }
+            Ok(files)
+        };
+        let before = snapshot()?;
+        let check = check_database(Some(&workspace));
+        assert_eq!(check.error_code, Some(error_codes::DATABASE_UNAVAILABLE));
+        assert!(check.message.contains("git-tracked"));
+        let index = check_search_index(Some(&workspace));
+        assert_eq!(index.error_code, check.error_code);
+        assert!(index.repair.is_none());
+        assert!(lexical_ram_tier_index_path(Some(&workspace)).is_none());
+        let manual = crate::core::doctor_fixers::fix_database_missing(&workspace);
+        assert_eq!(manual.finding_code, "database_unavailable");
+        assert_eq!(manual.path, workspace);
+        let mut options = IntegrityDiagnosticsOptions {
+            workspace_path: workspace,
+            database_path: None,
+            workspace_id: TEST_WORKSPACE_ID.to_owned(),
+            sample_size: 1,
+            create_canary: true,
+            dry_run: false,
+        };
+        let denied = IntegrityDiagnosticsReport::gather(&options);
+        assert_eq!(denied.status, IntegrityDiagnosticsStatus::Failed);
+        assert_eq!(denied.canary.status, IntegrityCanaryStatus::Skipped);
+        assert_eq!(denied.database_path, database);
+        assert_eq!(
+            denied.degraded[0].code,
+            "integrity_database_resolution_failed"
+        );
+        assert_eq!(snapshot()?, before);
+
+        options.database_path = Some(database);
+        options.dry_run = true;
+        let explicit = IntegrityDiagnosticsReport::gather(&options);
+        assert_eq!(explicit.canary.status, IntegrityCanaryStatus::DryRun);
         Ok(())
     }
 

@@ -90,6 +90,13 @@ pub fn fix_search_index_missing(workspace_root: &Path) -> FixerDispatch {
     }
 }
 
+// Manual guidance needs a display target. If selection failed, identify
+// the workspace without guessing a database that could be unsafe to open.
+fn database_guidance_path(workspace_root: &Path) -> PathBuf {
+    super::doctor::doctor_database_path(workspace_root)
+        .unwrap_or_else(|_| workspace_root.to_path_buf())
+}
+
 /// bd-wswg0 (EE-E206): the database file is empty (0 bytes), so the
 /// workspace's data is not present. Migrating or rebuilding over it would build
 /// a fresh store and hide the loss, so this records guidance only.
@@ -98,7 +105,7 @@ pub fn fix_database_empty(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_empty",
         "error",
-        super::doctor::doctor_database_path(workspace_root),
+        database_guidance_path(workspace_root),
         &[
             "Do not run `ee init` or a migration over the empty file. Preserve it and its sidecars together.",
             "List backups with `ee backup list --workspace .`.",
@@ -114,7 +121,7 @@ pub fn fix_database_corrupted(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_corrupted",
         "error",
-        super::doctor::doctor_database_path(workspace_root),
+        database_guidance_path(workspace_root),
         &[
             "Keep the damaged file and its sidecars together before any recovery attempt.",
             "Do not run `ee index rebuild` or a migration against the damaged store.",
@@ -130,7 +137,7 @@ pub fn fix_database_locked(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_locked",
         "error",
-        super::doctor::doctor_database_path(workspace_root),
+        database_guidance_path(workspace_root),
         &[
             "The database could not be inspected because a writer holds its lock; this is not evidence of data loss.",
             "Identify the active writer and wait for it to finish. If it is stuck, coordinate an orderly stop with its owner before retrying.",
@@ -146,7 +153,7 @@ pub fn fix_database_unavailable(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_unavailable",
         "error",
-        super::doctor::doctor_database_path(workspace_root),
+        database_guidance_path(workspace_root),
         &[
             "Database inspection failed, so neither readiness nor corruption has been established.",
             "Inspect the reported access, permission, storage or runtime failure and coordinate with any active writer.",
@@ -162,7 +169,7 @@ pub fn fix_database_migration_drift(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_migration_drift",
         "error",
-        super::doctor::doctor_database_path(workspace_root),
+        database_guidance_path(workspace_root),
         &[
             "The applied migration checksums differ from this binary's expected history; this does not establish database-file corruption.",
             "Preserve the database and all sidecars. Compare the binary revision and recorded migration history with the known source of this store.",
@@ -176,7 +183,9 @@ pub fn fix_database_migration_drift(workspace_root: &Path) -> FixerDispatch {
 /// even if a sidecar or an unreadable directory is the only remaining clue.
 #[must_use]
 pub fn fix_database_missing(workspace_root: &Path) -> FixerDispatch {
-    let path = super::doctor::doctor_database_path(workspace_root);
+    let Ok(path) = super::doctor::doctor_database_path(workspace_root) else {
+        return fix_database_unavailable(workspace_root);
+    };
     if let Some(reason) = super::doctor::missing_store_recovery_reason(workspace_root, &path) {
         FixerDispatch::manual(
             "database_missing",
