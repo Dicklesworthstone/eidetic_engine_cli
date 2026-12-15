@@ -1955,16 +1955,21 @@ def verify_real_cass_import(
 
 def verify_retention_samples(samples: list[dict[str, Any]], observed: dict[str, Any]) -> None:
     """A small retained set is meaningless if publishing stopped."""
+    from real_shape_corpus.probe import retention_inventory_ok
+
     if not isinstance(samples, list) or len(samples) != 200:
         raise ValueError("retention requires 200 consecutive writes")
     previous = -1
     peak = 0
     for number, item in enumerate(samples, 1):
+        if not isinstance(item, dict):
+            raise ValueError(f"missing publication at write {number}")
         generation, retained, elapsed = item.get("generation"), item.get("retained"), item.get("seconds")
         if (
             not _is_strict_int(item.get("write")) or item["write"] != number
-            or not _is_strict_int(generation) or generation <= previous
+            or not _is_strict_int(generation) or not previous < generation < 2 ** 64
             or not _is_strict_int(retained) or not 0 <= retained <= 2
+            or not retention_inventory_ok(item, samples[number - 2] if number > 1 else None)
             or type(elapsed) not in (float, int) or not 0 < elapsed < math.inf
         ):
             raise ValueError(f"invalid publication or retention at write {number}")
@@ -3307,7 +3312,9 @@ def self_test() -> int:
         corpus_refused("report-only duplicate cannot shadow a required check", forged)
         qualified = copy.deepcopy(corpus)
         qualified["metrics"]["retention"] = [
-            {"write": i, "retained": min(i, 2), "seconds": 0.1, "generation": i + 1}
+            {"write": i, "retained": min(i, 2), "seconds": 0.1, "generation": i + 1,
+             "retained_generations": [i, i - 1][:min(i, 2)], "index_logical_bytes": 1024,
+             "retained_logical_bytes": min(i, 2) * 1024}
             for i in range(1, 201)
         ]
         qualified["enforced_checks"]["checks"].append({
@@ -3329,7 +3336,9 @@ def self_test() -> int:
         forged = copy.deepcopy(qualified)
         forged["enforced_checks"]["checks"][-1]["observed"]["writes"] = 200.0
         check_series(forged, "retention rejects a non-integer observation")
-        for key, value in (("write", 1), ("generation", 3), ("retained", 3), ("seconds", False)):
+        for key, value in (("write", 1), ("generation", 3), ("retained", 3), ("seconds", False),
+                           ("retained_generations", [200, 198]), ("index_logical_bytes", True),
+                           ("retained_logical_bytes", 0)):
             forged = copy.deepcopy(qualified)
             forged["metrics"]["retention"][-1][key] = value
             check_series(forged, f"retention rejects bad {key} despite a pass flag")

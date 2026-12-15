@@ -12,7 +12,10 @@ malformed JSON).
     probe.py --self-test [--ee target/debug/ee]
 
 Add --qualify-retention to measure 200 publications after the retrieval and
-learning checks. A single run records three raw write timings at one scale.
+learning checks. Per-write logical bytes count each file path, including shared
+segments. They do not estimate reclaimable space. The isolated run holds no
+reader lease across writes and grants no retention exemptions.
+A single run records three raw write timings at one scale.
 For write-cost scaling, retain real CASS runs with --keep --target-records
 1000 and 50000. Supply both summary.json paths to --wcs-runs on the matching
 5000 run. Use --enforce-latency for the first and repeated pack and the
@@ -893,12 +896,21 @@ def write_workload(index):
     return f"Probe write-cost sample {index}: rotate the staging bucket credentials monthly."
 
 
-def checked_write(data, index):
+def indexed_memory_id(data):
+    memory = data.get("memoryId")
     if (data.get("persisted") is not True or data.get("dry_run") is not False
-            or data.get("content") != write_workload(index)
-            or not isinstance(data.get("memoryId"), str) or not data["memoryId"].strip()):
+            or data.get("indexStatus") != "indexed" or not isinstance(memory, str)
+            or not re.fullmatch(r"mem_[0-7][0-9A-HJKMNP-TV-Z]{25}", memory)):
+        raise Harness("write did not persist and index a memory")
+    return memory
+
+
+def checked_write(data, index):
+    # A queued write omits indexing costs and cannot be compared with a
+    # synchronous publication at another corpus size.
+    if data.get("content") != write_workload(index):
         raise Harness("write-cost observation did not persist the requested memory")
-    return data["memoryId"]
+    return indexed_memory_id(data)
 
 
 HOOK_LESSON = "Check the release manifest checksum before publishing any package. ee-anchor:path:src/lib.rs"
@@ -982,10 +994,8 @@ def measure_hooks(measure, workspace, spans):
     _, seed, _ = measure("hook_lesson", ["remember", HOOK_LESSON, "--level", "semantic",
                                         "--kind", "fact", "--no-propose-candidates"])
     data = seed["data"]
-    memory = data.get("memoryId")
-    if (not isinstance(memory, str) or not re.fullmatch(r"mem_[0-7][0-9A-HJKMNP-TV-Z]{25}", memory)
-            or data.get("content") != HOOK_LESSON or data.get("persisted") is not True
-            or data.get("dry_run") is not False or data.get("indexStatus") != "indexed"
+    memory = indexed_memory_id(data)
+    if (data.get("content") != HOOK_LESSON
             or data.get("level") != "semantic" or data.get("kind") != "fact"):
         raise Harness("hook lesson was not persisted and indexed")
     result = dict(spans=spans, memory_id=memory, process="fresh_cli_per_call",
@@ -2299,20 +2309,37 @@ def apply_plausible_irrelevant_control(metrics):
 
 def retention_snapshot(workspace):
     store = pathlib.Path(workspace) / ".ee"
-    metadata, _ = read_observations(store / "index" / "meta.json")
-    names = []
+
+    def generation(directory):
+        metadata, _ = read_observations(directory / "meta.json")
+        if not isinstance(metadata, dict) or metadata.get("schema") != "ee.index_metadata.v2":
+            raise Harness("missing published index metadata")
+        # Logical bytes count each named file once per generation. Never
+        # follow links or silently skip errors in an incomplete inventory.
+        pending = [directory]
+        size = 0
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.is_file(follow_symlinks=False):
+                        size += entry.stat(follow_symlinks=False).st_size
+                    else:
+                        raise Harness("unexpected entry in published index")
+        return dict(generation=metadata.get("generation"), logical_bytes=size)
+
     try:
+        state = {"index": generation(store / "index")}
         with os.scandir(store) as entries:
             for entry in entries:
                 if entry.name == "index.previous" or entry.name.startswith("index.previous."):
                     if not entry.is_dir(follow_symlinks=False):
                         raise Harness("unexpected retained index entry")
-                    names.append(entry.name)
+                    state[entry.name] = generation(pathlib.Path(entry.path))
     except OSError as exc:
         raise Harness("retained index inventory unreadable") from exc
-    if not isinstance(metadata, dict) or metadata.get("schema") != "ee.index_metadata.v2":
-        raise Harness("missing published index metadata")
-    return dict(generation=metadata.get("generation"), directories=sorted(names))
+    return state
 
 
 def retained_index_name(name):
@@ -2329,36 +2356,60 @@ def measure_retention(measure, snapshot):
     """Replay the same baseline and per-write observations in the capsule verifier."""
     def published(number):
         state = snapshot()
-        if not isinstance(state, dict):
+        if not isinstance(state, dict) or "index" not in state:
             raise Harness(f"missing retention inventory at publication {number}")
-        generation = state.get("generation")
-        names = state.get("directories")
-        if (type(generation) is not int or not 0 <= generation < 2 ** 64
-                or not isinstance(names, list) or not all(map(retained_index_name, names))
-                or names != sorted(set(names))):
-            raise Harness(f"invalid retention inventory at publication {number}")
-        return generation, len(names)
+        for name, row in state.items():
+            if ((name != "index" and not retained_index_name(name))
+                    or not isinstance(row, dict) or type(row.get("generation")) is not int
+                    or not 0 <= row["generation"] < 2 ** 64
+                    or type(row.get("logical_bytes")) is not int or row["logical_bytes"] <= 0):
+                raise Harness(f"invalid retention inventory at publication {number}")
+        live = state["index"]
+        old = [row for name, row in state.items() if name != "index"]
+        retained = sorted((row["generation"] for row in old), reverse=True)
+        if len(retained) != len(set(retained)) or any(g >= live["generation"] for g in retained):
+            raise Harness(f"duplicate or future retained generation at publication {number}")
+        return live, retained, sum(row["logical_bytes"] for row in old)
 
-    previous, _ = published(0)
+    previous, history, _ = published(0)
     samples, written = [], set()
     for number in range(1, 201):
         content = f"Generation retention sample {number}: verify the published index."
         _, payload, elapsed = measure(f"retention.{number}", [
             "remember", content, "--level", "semantic", "--kind", "fact"])
         data = payload["data"]
-        memory = data.get("memoryId")
-        if (data.get("persisted") is not True or data.get("dry_run") is not False
-                or data.get("indexStatus") != "indexed" or data.get("content") != content
-                or data.get("level") != "semantic" or data.get("kind") != "fact"
-                or not isinstance(memory, str) or not memory.strip() or memory in written):
+        memory = indexed_memory_id(data)
+        if (data.get("content") != content or data.get("level") != "semantic"
+                or data.get("kind") != "fact" or memory in written):
             raise Harness(f"retention write {number} did not index a distinct memory")
         written.add(memory)
-        generation, retained = published(number)
-        if generation <= previous:
+        live, retained, retained_bytes = published(number)
+        if live["generation"] <= previous["generation"]:
             raise Harness(f"retention write {number} did not advance the index")
-        samples.append(dict(write=number, generation=generation, retained=retained, seconds=elapsed))
-        previous = generation
+        # Directory suffixes are recycled. Only generation metadata tells
+        # whether an older entry displaced a more recent rollback point.
+        if retained != [previous["generation"], *history][:len(retained)]:
+            raise Harness(f"retention write {number} did not keep the newest generations")
+        samples.append(dict(write=number, generation=live["generation"], retained=len(retained),
+                            retained_generations=retained, index_logical_bytes=live["logical_bytes"],
+                            retained_logical_bytes=retained_bytes, seconds=elapsed))
+        previous, history = live, retained
     return samples
+
+
+def retention_inventory_ok(row, previous):
+    """Validate the reported sizes and newest-first generation identities."""
+    history = row.get("retained_generations")
+    size = row.get("retained_logical_bytes")
+    if (not isinstance(history, list) or len(history) != row["retained"]
+            or any(type(g) is not int or not 0 <= g < row["generation"] for g in history)
+            or history != sorted(set(history), reverse=True)
+            or type(row.get("index_logical_bytes")) is not int or row["index_logical_bytes"] <= 0
+            or type(size) is not int or size < 0 or bool(size) != bool(history)):
+        return False
+    if previous is None:
+        return True
+    return history == [previous["generation"], *previous["retained_generations"]][:len(history)]
 
 
 def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_latency=False):
@@ -2474,8 +2525,9 @@ def evaluate_enforced_metrics(metrics, total_records, query_count, enforce_laten
         samples = metrics["retention"]
         valid = isinstance(samples, list) and all(
             isinstance(row, dict) and type(row.get("write")) is int and row["write"] == number
-            and type(row.get("generation")) is int and row["generation"] >= 0
+            and type(row.get("generation")) is int and 0 <= row["generation"] < 2 ** 64
             and type(row.get("retained")) is int and row["retained"] >= 0
+            and retention_inventory_ok(row, samples[number - 2] if number > 1 else None)
             and type(row.get("seconds")) in (int, float) and 0 < row["seconds"] < math.inf
             for number, row in enumerate(samples, 1)
         )
@@ -4149,6 +4201,9 @@ def self_test(ee=None, keep=False):
         arm("constant medians yield zero write slope despite outliers", write_cost_slope(scales) == 0)
         arm("linear write cost yields unit slope",
             math.isclose(write_cost_slope([(n, [n / 1000] * 3) for n, _ in scales]), 1.0))
+        written = dict(persisted=True, dry_run=False, indexStatus="indexed",
+                       content=write_workload(0), memoryId="mem_" + "0" * 26)
+        arm("completed indexed write", checked_write(written, 0) == written["memoryId"])
         for label, invalid in (
             ("missing token costs", lambda: pack_token_counts(budget, [plain, {}], 40)),
             ("boolean token costs", lambda: pack_token_counts(budget, [plain, dict(noisy, estimatedTokens=True)], 40)),
@@ -4162,6 +4217,8 @@ def self_test(ee=None, keep=False):
             ("nonfinite sample", lambda: write_cost_slope([*scales[:2], (50001, [1, 1, math.inf])])),
             ("zero sample", lambda: write_cost_slope([*scales[:2], (50001, [1, 0, 1])])),
             ("missing write", lambda: checked_write(dict(persisted=False), 0)),
+            ("deferred write cost", lambda: checked_write(dict(written, indexStatus="pending"), 0)),
+            ("wrong write identity", lambda: checked_write(dict(written, memoryId="other"), 0)),
         ):
             try:
                 invalid()
@@ -4347,19 +4404,34 @@ def self_test(ee=None, keep=False):
                                 (".000", False), (".0001", False), (".backup", False)]:
             arm(f"retention directory index.previous{suffix}", retained_index_name("index.previous" + suffix) is allowed)
 
-        def retention_control(*, baseline=0, duplicate=False, indexed=True):
-            snapshots = iter(dict(generation=n, directories=[]) for n in [baseline, *range(1, 201)])
+        def retention_control(*, baseline=0, duplicate=False, indexed=True, altered=None):
+            def states():
+                yield {"index": dict(generation=baseline, logical_bytes=20)}
+                for number in range(1, 201):
+                    state = {"index": dict(generation=number, logical_bytes=20 + number),
+                             "index.previous": dict(generation=number - 1, logical_bytes=19 + number)}
+                    if number == 200 and altered:
+                        state["index.previous"].update(altered)
+                    yield state
 
             def write(name, command):
-                return 0, dict(data=dict(memoryId="same" if duplicate else name, content=command[1],
+                number = 1 if duplicate else int(name.split(".")[1])
+                return 0, dict(data=dict(memoryId=f"mem_{number:026d}", content=command[1],
                                          indexStatus="indexed" if indexed else "pending",
                                          level="semantic", kind="fact", persisted=True, dry_run=False)), 0.1
 
-            return measure_retention(write, snapshots.__next__)
+            return measure_retention(write, states().__next__)
 
-        arm("200 distinct indexed memories advance the baseline", len(retention_control()) == 200)
+        publications = retention_control()
+        arm("200 distinct indexed memories advance the baseline",
+            len(publications) == 200 and publications[-1]["retained_generations"] == [199]
+            and publications[-1]["index_logical_bytes"] == 220
+            and publications[-1]["retained_logical_bytes"] == 219)
         for label, fields in (("stale first publication", {"baseline": 1}),
                               ("repeated memory", {"duplicate": True}),
+                              ("stale rollback point", {"altered": dict(generation=198)}),
+                              ("future rollback point", {"altered": dict(generation=201)}),
+                              ("boolean logical size", {"altered": dict(logical_bytes=True)}),
                               ("pending index", {"indexed": False})):
             try:
                 retention_control(**fields)
@@ -4367,8 +4439,6 @@ def self_test(ee=None, keep=False):
                 arm("reject " + label, True)
             else:
                 arm("reject " + label, False)
-        publications = [{"write": index + 1, "generation": index + 1, "seconds": 0.1,
-                         "retained": min(index, 2)} for index in range(200)]
         for description, rows, expected in (
             ("200 advancing writes", publications, True),
             ("incomplete retention series", publications[:-1], False),
@@ -4376,6 +4446,8 @@ def self_test(ee=None, keep=False):
             ("third retained generation", publications[:-1] + [dict(publications[-1], retained=3)], False),
             ("wrong ordinal", publications[:-1] + [dict(publications[-1], write=199)], False),
             ("boolean count", publications[:-1] + [dict(publications[-1], retained=True)], False),
+            ("empty retained bytes", publications[:-1] + [dict(publications[-1], retained_logical_bytes=0)], False),
+            ("wrong retained identity", publications[:-1] + [dict(publications[-1], retained_generations=[197])], False),
             ("missing latency", publications[:-1] + [dict(publications[-1], seconds=None)], False),
         ):
             result = evaluate_enforced_metrics(dict(sample_metrics, retention=rows), 123, 40)
