@@ -130,7 +130,7 @@ pub fn fix_database_locked(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_locked",
         "error",
-        workspace_root.join(".ee").join("ee.db"),
+        super::doctor::doctor_database_path(workspace_root),
         &[
             "The database could not be inspected because a writer holds its lock; this is not evidence of data loss.",
             "Identify the active writer and wait for it to finish. If it is stuck, coordinate an orderly stop with its owner before retrying.",
@@ -146,7 +146,7 @@ pub fn fix_database_unavailable(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_unavailable",
         "error",
-        workspace_root.join(".ee").join("ee.db"),
+        super::doctor::doctor_database_path(workspace_root),
         &[
             "Database inspection failed, so neither readiness nor corruption has been established.",
             "Inspect the reported access, permission, storage or runtime failure and coordinate with any active writer.",
@@ -162,7 +162,7 @@ pub fn fix_database_migration_drift(workspace_root: &Path) -> FixerDispatch {
     FixerDispatch::manual(
         "database_migration_drift",
         "error",
-        workspace_root.join(".ee").join("ee.db"),
+        super::doctor::doctor_database_path(workspace_root),
         &[
             "The applied migration checksums differ from this binary's expected history; this does not establish database-file corruption.",
             "Preserve the database and all sidecars. Compare the binary revision and recorded migration history with the known source of this store.",
@@ -177,13 +177,13 @@ pub fn fix_database_migration_drift(workspace_root: &Path) -> FixerDispatch {
 #[must_use]
 pub fn fix_database_missing(workspace_root: &Path) -> FixerDispatch {
     let path = super::doctor::doctor_database_path(workspace_root);
-    if let Some(reason) = super::doctor::store_recovery_reason(workspace_root, &path) {
+    if let Some(reason) = super::doctor::missing_store_recovery_reason(workspace_root, &path) {
         FixerDispatch::manual(
             "database_missing",
             "warning",
             path,
             &[
-                &format!("Review the missing store because {reason}."),
+                &format!("Review the store because {reason}."),
                 "Do not run `ee init` or a migration. Preserve the store and its sidecars together.",
                 "List backups with `ee backup list --workspace .`. Verify any restore in a separate location before replacing anything.",
             ],
@@ -1199,7 +1199,13 @@ mod tests {
         assert!(text.contains("ee backup list --workspace ."), "{text}");
         assert!(!text.contains("ee init --workspace"), "{text}");
 
-        for entry in ["ee.db-wal", "ee.db-shm", "ee.db-journal", "backups"] {
+        for entry in [
+            "ee.db-wal",
+            "ee.db-shm",
+            "ee.db-journal",
+            "ee.db-fsqlite-ns-use",
+            "backups",
+        ] {
             let root = tempfile::tempdir().expect("tempdir");
             let store = root.path().join(".ee");
             std::fs::create_dir(&store).expect("store");
@@ -1210,6 +1216,18 @@ mod tests {
             assert!(text.contains("ee backup list --workspace ."), "{entry}");
             assert!(!text.contains("ee init --workspace"), "{entry}");
             assert!(!store.join("ee.db").exists());
+        }
+
+        // Simulate a store appearing after the detector reported it missing.
+        // The guidance must be based on the state at dispatch.
+        let store = never_used.path().join(".ee");
+        for bytes in [b"".as_slice(), b"new store"] {
+            let path = store.join("ee.db");
+            std::fs::write(&path, bytes).expect("appeared store");
+            let text = steps(&fix_database_missing(never_used.path()));
+            assert!(text.contains("occupied"), "{text}");
+            assert!(!text.contains("ee init --workspace"), "{text}");
+            assert_eq!(std::fs::read(&path).expect("preserved store"), bytes);
         }
     }
 

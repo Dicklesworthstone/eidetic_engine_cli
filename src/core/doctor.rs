@@ -3513,21 +3513,32 @@ fn doctor_index_status(
     get_index_status_with_connection(options, Some(&connection))
 }
 
-/// Return the first reason to preserve state for review. Even an empty WAL
-/// or an unreadable directory rules out assuming this is a fresh workspace.
-/// Neither proves that user data was lost or that a backup is recoverable.
-pub(super) fn store_recovery_reason(
+/// Recheck at dispatch time too. A writer can create the store between the
+/// missing-file probe and the manual fix, and exists() hides broken links.
+pub(super) fn missing_store_recovery_reason(
     workspace_path: &Path,
     database_path: &Path,
 ) -> Option<&'static str> {
+    match std::fs::symlink_metadata(database_path) {
+        Ok(_) => Some("the store path is occupied and should be checked again"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            store_recovery_reason(workspace_path, database_path)
+        }
+        Err(_) => Some("the store path cannot be inspected"),
+    }
+}
+
+/// Return the first reason to preserve state for review. Even an empty WAL
+/// or an unreadable directory rules out assuming this is a fresh workspace.
+/// Neither proves that user data was lost or that a backup is recoverable.
+fn store_recovery_reason(workspace_path: &Path, database_path: &Path) -> Option<&'static str> {
     use std::io::ErrorKind::NotFound;
 
-    match std::fs::symlink_metadata(database_path) {
-        Ok(metadata) if !metadata.is_file() => return Some("the store path is not a regular file"),
-        Err(error) if error.kind() != NotFound => {
-            return Some("the store path cannot be inspected");
-        }
-        _ => {}
+    let store = workspace_path.join(".ee");
+    match std::fs::symlink_metadata(&store) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == NotFound => {}
+        _ => return Some("the workspace store directory cannot be inspected safely"),
     }
     // Append to the entire filename, including any non-UTF-8 components.
     // Never open a sidecar, follow its symlink, or replay it to classify it.
@@ -3537,6 +3548,8 @@ pub(super) fn store_recovery_reason(
         ("-journal", "a rollback journal remains"),
         ("-wal-cert", "a WAL certificate remains"),
         ("-wal-cert-head", "a WAL certificate head remains"),
+        ("-fsqlite-ns-gate", "a database namespace gate remains"),
+        ("-fsqlite-ns-use", "a database namespace record remains"),
         (".fsqlite-migration-state", "a migration record remains"),
     ] {
         let mut sidecar = database_path.as_os_str().to_owned();
@@ -3555,11 +3568,12 @@ pub(super) fn store_recovery_reason(
         return Some("the configured search index path cannot be resolved");
     };
     for (path, reason) in [
-        (index, "the search index contains files"),
         (
-            workspace_path.join(".ee/backups"),
-            "the backup directory contains files",
+            index.with_added_extension("previous"),
+            "a retained search index contains files",
         ),
+        (index, "the search index contains files"),
+        (store.join("backups"), "the backup directory contains files"),
     ] {
         match std::fs::symlink_metadata(&path) {
             Err(error) if error.kind() == NotFound => continue,
@@ -3585,7 +3599,7 @@ fn missing_database_check(workspace_path: &Path, database_path: &Path) -> CheckR
         format!("Database file not found at {}.", database_path.display()),
         error_codes::DATABASE_NOT_FOUND,
     );
-    if let Some(reason) = store_recovery_reason(workspace_path, database_path) {
+    if let Some(reason) = missing_store_recovery_reason(workspace_path, database_path) {
         check.message = format!(
             "Database unavailable at {}. Recovery review is needed because {reason}. Preserve the store and its sidecars together. Do not run ee init. Inspect backups with ee backup list --workspace .",
             database_path.display()
@@ -7145,18 +7159,22 @@ mod tests {
             ("backups/", None),
             ("backups", Some("cannot be inspected")),
             ("backups/item", Some("backup directory")),
+            ("index.previous/item", Some("retained search index")),
             ("ee.db-wal", Some("WAL sidecar")),
             ("ee.db-shm", Some("shared-memory")),
             ("ee.db-journal", Some("rollback journal")),
             ("ee.db-wal-cert", Some("WAL certificate")),
+            ("ee.db-wal-cert-head", Some("WAL certificate head")),
+            ("ee.db-fsqlite-ns-gate", Some("namespace gate")),
+            ("ee.db-fsqlite-ns-use", Some("namespace record")),
             ("ee.db.fsqlite-migration-state", Some("migration record")),
         ] {
             let root = tempfile::tempdir().map_err(|error| error.to_string())?;
             let workspace = root.path();
             let store = workspace.join(".ee");
             std::fs::create_dir(&store).map_err(|error| error.to_string())?;
-            if entry.starts_with("backups/") {
-                std::fs::create_dir(store.join("backups")).map_err(|error| error.to_string())?;
+            if let Some((directory, _)) = entry.split_once('/') {
+                std::fs::create_dir(store.join(directory)).map_err(|error| error.to_string())?;
             }
             let file = !entry.is_empty() && !entry.ends_with('/');
             if file {
@@ -7234,6 +7252,34 @@ mod tests {
             std::fs::read(sidecar).map_err(|error| error.to_string())?,
             wal
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn doctor_dangling_store_links_require_review() -> TestResult {
+        for entry in [".ee", ".ee/ee.db", ".ee/ee.db-wal", ".ee/backups"] {
+            let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let link = root.path().join(entry);
+            if entry != ".ee" {
+                std::fs::create_dir(root.path().join(".ee")).map_err(|error| error.to_string())?;
+            }
+            let target = root.path().join("absent");
+            std::os::unix::fs::symlink(&target, &link).map_err(|error| error.to_string())?;
+            let check = check_database(Some(root.path()));
+            assert_eq!(check.error_code, Some(error_codes::DATABASE_NOT_FOUND));
+            assert_eq!(
+                check.repair,
+                Some("ee backup list --workspace ."),
+                "{entry}"
+            );
+            assert_eq!(
+                std::fs::read_link(&link).map_err(|error| error.to_string())?,
+                target
+            );
+            assert!(!target.exists());
+            assert!(!root.path().join(".ee/ee.db").exists());
+        }
         Ok(())
     }
 
