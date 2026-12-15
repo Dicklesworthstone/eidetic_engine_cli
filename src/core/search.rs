@@ -3073,8 +3073,8 @@ enum SearchCandidateFilter<'a> {
     Workspace {
         connection: &'a DbConnection,
         filters: SearchMemoryFilters<'a>,
-        memory_only: bool,
     },
+    Orientation(&'a DbConnection),
     Global(&'a BTreeSet<String>),
 }
 
@@ -3084,13 +3084,13 @@ impl SearchCandidateFilter<'_> {
             // The admitted global snapshot is complete. Once every eligible
             // row has been found, widening cannot add another matching row.
             Self::Global(ids) => requested.min(u32::try_from(ids.len()).unwrap_or(u32::MAX)),
-            Self::Unfiltered | Self::Workspace { .. } => requested,
+            Self::Unfiltered | Self::Workspace { .. } | Self::Orientation(_) => requested,
         }
     }
 
     fn lane(&self) -> &'static str {
         match self {
-            Self::Unfiltered | Self::Workspace { .. } => "workspace",
+            Self::Unfiltered | Self::Workspace { .. } | Self::Orientation(_) => "workspace",
             Self::Global(_) => "global",
         }
     }
@@ -3098,14 +3098,12 @@ impl SearchCandidateFilter<'_> {
     fn matches(&self, hit: &SearchHit) -> Result<bool, SearchError> {
         match self {
             Self::Unfiltered => Ok(true),
+            Self::Orientation(_) => Ok(hit.doc_id.starts_with("mem_")),
             Self::Workspace {
                 connection,
                 filters,
-                memory_only,
             } => {
-                if *memory_only && !hit.doc_id.starts_with("mem_") {
-                    Ok(false)
-                } else if filters.is_empty() {
+                if filters.is_empty() {
                     Ok(true)
                 } else {
                     typed_memory_hit_matches(connection, hit, filters.kind, filters.fields)
@@ -3123,10 +3121,10 @@ impl SearchCandidateFilter<'_> {
         options: &SearchOptions,
         hits: &[SearchHit],
     ) -> Option<BTreeSet<String>> {
-        let Self::Workspace { connection, .. } = self else {
-            return None;
+        let connection = match self {
+            Self::Workspace { connection, .. } | Self::Orientation(connection) => *connection,
+            Self::Unfiltered | Self::Global(_) => return None,
         };
-        let connection = *connection;
         // Strict scope is applied after the relevance floor. This probe only
         // counts eligible candidates; retaining rejected hits below ensures
         // the final gate still sees every relevant scope violation.
@@ -12503,10 +12501,10 @@ async fn run_search_inner_with_performance(
         })
     } else {
         let candidate_filter = match read_connection {
+            Some(connection) if memory_only => SearchCandidateFilter::Orientation(connection),
             Some(connection) => SearchCandidateFilter::Workspace {
                 connection,
                 filters: memory_filters,
-                memory_only,
             },
             None if memory_filters.is_empty() => SearchCandidateFilter::Unfiltered,
             None => {
@@ -17958,9 +17956,7 @@ async fn search_filtered_sync_with_performance(
     // A transcript-heavy workspace may have few matching memories. Bound
     // SessionStart to two doublings, even when no memory matches at all.
     let ceiling = match candidate_filter {
-        SearchCandidateFilter::Workspace {
-            memory_only: true, ..
-        } => matching_limit.saturating_mul(4).max(1),
+        SearchCandidateFilter::Orientation(_) => matching_limit.saturating_mul(4).max(1),
         _ => FILTERED_SEARCH_CANDIDATE_CEILING.max(matching_limit),
     };
     let mut candidate_limit = matching_limit.max(1);
