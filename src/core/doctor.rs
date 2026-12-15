@@ -398,6 +398,27 @@ impl DoctorReport {
         let host_calibration = gather_host_calibration_status(workspace_path);
         let flight_recorder = gather_flight_recorder_status(workspace_path);
         let (embedding_check, semantic_readiness) = check_embedding_posture(workspace_path);
+        let database = check_database(workspace_path);
+        let binding_error = database.error_code.filter(|code| {
+            *code == error_codes::WORKSPACE_IDENTITY_MISMATCH
+                || *code == error_codes::WORKSPACE_ROW_MISSING
+        });
+        // A missing index beside a different workspace's database is not an
+        // invitation to build one here. Leave the single recovery action on
+        // the database check and avoid inspecting another workspace's data.
+        let bound_probe = |name, probe: fn(Option<&Path>) -> CheckResult| {
+            if let Some(code) = binding_error {
+                let mut check = CheckResult::warning(
+                    name,
+                    "Not inspected until the workspace binding is resolved. See the database check.",
+                    code,
+                );
+                check.repair = None;
+                check
+            } else {
+                probe(workspace_path)
+            }
+        };
         // CORE vs ADVISORY tiering (ADR 0081, bd-1et0v.12). CORE checks
         // (runtime / workspace / database / search index) answer the single
         // question "can ee store and retrieve memory right now?" and drive the
@@ -422,18 +443,18 @@ impl DoctorReport {
             check_remote_embedding_endpoint(),
             check_reranker_posture(workspace_path),
             check_workspace(workspace_path),
-            check_database(workspace_path),
+            database,
             check_shard_fanout(workspace_path).advisory(),
             check_flight_recorder(&flight_recorder).advisory(),
-            check_search_index(workspace_path),
+            bound_probe("search_index", check_search_index),
             check_lexical_ram_tier(workspace_path).advisory(),
-            check_graph_snapshot(workspace_path).advisory(),
+            bound_probe("graph_snapshot", check_graph_snapshot).advisory(),
             check_graph_numa_pin(workspace_path).advisory(),
             check_daemon_socket_reachable(workspace_path).advisory(),
             check_rch_worker_pressure(&rch_worker_pressure).advisory(),
             check_rch_verify_ledger(&verification_ledger).advisory(),
             check_cass(workspace_path).advisory(),
-            check_wal_pressure(workspace_path).advisory(),
+            bound_probe("wal_pressure", check_wal_pressure).advisory(),
             check_model_staging_dirs().advisory(),
             check_state_directory_permissions(workspace_path),
             check_state_file_permissions(workspace_path),
@@ -7378,6 +7399,25 @@ mod tests {
             check.error_code,
             Some(error_codes::WORKSPACE_IDENTITY_MISMATCH)
         );
+        let report = DoctorReport::gather_for_workspace(root.path());
+        for name in ["search_index", "graph_snapshot", "wal_pressure"] {
+            assert!(report.checks.iter().any(|probe| {
+                probe.name == name && probe.error_code == check.error_code && probe.repair.is_none()
+            }));
+        }
+        let plan = report.to_fix_plan();
+        assert!(plan.steps.iter().any(|step| {
+            step.subsystem == "database"
+                && step.command == "ee workspace resolve --workspace . --json"
+                && step.fix_finding.is_none()
+        }));
+        assert!(!plan.steps.iter().any(|step| {
+            matches!(
+                step.subsystem,
+                "search_index" | "graph_snapshot" | "wal_pressure"
+            )
+        }));
+        assert!(!store.join("index").exists());
         let connection =
             DbConnection::open_file_read_only(&database).map_err(|error| error.to_string())?;
         let rows = connection

@@ -557,17 +557,25 @@ impl FixMode {
     }
 }
 
-/// A database that cannot be safely inspected cannot feed dependent repairs.
-/// Damage, absence, a held lock, unknown access failures and migration drift
-/// all block writes; only their guidance differs. Keep the legacy helper name
-/// for callers. `checks` yields each check's name and error code.
+/// A readable store can still belong to another workspace. Block dependent
+/// repairs until the database is both accessible and bound to this workspace.
+/// `checks` yields each check's name and error code.
 #[must_use]
 pub fn store_unreadable<'a>(checks: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> bool {
     checks.into_iter().any(|(name, code)| {
         name == "database"
             && matches!(
                 code,
-                Some("EE-E200" | "EE-E201" | "EE-E202" | "EE-E206" | "EE-E207" | "EE-E702")
+                Some(
+                    "EE-E103"
+                        | "EE-E200"
+                        | "EE-E201"
+                        | "EE-E202"
+                        | "EE-E204"
+                        | "EE-E206"
+                        | "EE-E207"
+                        | "EE-E702"
+                )
             )
     })
 }
@@ -1045,6 +1053,18 @@ mod tests {
         ]));
         assert!(!store_unreadable([("database", Some("EE-E700"))]));
         assert!(!store_unreadable([("search_index", Some("EE-E202"))]));
+        for binding_error in ["EE-E103", "EE-E204"] {
+            let blocked = store_unreadable([
+                ("database", Some(binding_error)),
+                ("search_index", Some("EE-E300")),
+            ]);
+            assert!(blocked);
+            assert_eq!(
+                fix_mode_for_check(Some("EE-E300"), "search_index", blocked),
+                (FixMode::Manual, None)
+            );
+            assert!(!store_unreadable([("search_index", Some(binding_error))]));
+        }
         for (code, name) in [
             (Some("EE-E300"), "search_index"),
             (Some("EE-E301"), "search_index"),
