@@ -335,7 +335,26 @@ pub fn plan_install(options: &InstallPlanOptions) -> InstallPlanReport {
         match load_manifest(manifest_path, &target_triple, &mut findings) {
             Ok(manifest) => {
                 manifest_status = "loaded".to_owned();
-                target_version = target_version.or(Some(manifest.release_version.clone()));
+                // A request constrains selection. It cannot relabel an older archive
+                // or change the version used for rollback and idempotency checks.
+                target_version = Some(manifest.release_version.clone());
+                for (flag, requested) in [
+                    ("--target-version", options.target_version.as_deref()),
+                    ("--pin", options.pinned_version.as_deref()),
+                ] {
+                    if let Some(requested) = requested
+                        && !same_release_version(requested, &manifest.release_version)
+                    {
+                        findings.push(InstallFinding::error(
+                            InstallFindingCode::TargetMismatch,
+                            format!(
+                                "{flag} '{requested}' does not match manifest release '{}'",
+                                manifest.release_version
+                            ),
+                            "Use the manifest for the requested release or correct the version.",
+                        ));
+                    }
+                }
                 let verification = manifest.verify(options.artifact_root.as_deref());
                 for finding in &verification.findings {
                     findings.push(map_release_finding(finding));
@@ -434,7 +453,11 @@ pub fn plan_install(options: &InstallPlanOptions) -> InstallPlanReport {
 
     if let Some(target_version) = target_version.as_deref()
         && compare_versions(&current_version, target_version) == Ordering::Greater
-        && !options.allow_downgrade
+        && !(options.allow_downgrade
+            && options
+                .pinned_version
+                .as_deref()
+                .is_some_and(|pin| same_release_version(pin, target_version)))
     {
         findings.push(InstallFinding::error(
             InstallFindingCode::WouldDowngrade,
@@ -526,6 +549,14 @@ pub fn plan_install(options: &InstallPlanOptions) -> InstallPlanReport {
         rollback: "side_path_before_replace".to_owned(),
         findings,
     }
+}
+
+// A tag and its bare version name the same release. Ordering alone would
+// also accept different build metadata or shortened numeric versions.
+fn same_release_version(requested: &str, release: &str) -> bool {
+    let requested = requested.strip_prefix('v').unwrap_or(requested);
+    let release = release.strip_prefix('v').unwrap_or(release);
+    !release.trim().is_empty() && requested == release
 }
 
 #[must_use]
@@ -3156,6 +3187,49 @@ version = "9.8.7"
                 .is_some_and(|message| message.contains("not found")),
             "symlink candidate should not be reported as a regular binary",
         )
+    }
+
+    #[test]
+    fn install_plan_checks_both_version_constraints_against_the_archive() -> TestResult {
+        let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let options = InstallPlanOptions {
+            manifest: Some(PathBuf::from(
+                "tests/fixtures/release_manifest/single_platform_dev.json",
+            )),
+            target_triple: Some("x86_64-unknown-linux-musl".to_owned()),
+            install_dir: Some(root.path().join("bin")),
+            allow_downgrade: true,
+            offline: true,
+            ..InstallPlanOptions::default()
+        };
+        for operation in [InstallOperation::Install, InstallOperation::Update] {
+            for (target, pin, mismatch, rollback) in [
+                (None, None, false, true),
+                (None, Some("9.9.9"), true, true),
+                (None, Some(""), true, true),
+                (Some("9.9.9"), Some("0.1.0-dev"), true, false),
+                (Some("0.1.0-dev"), Some("0.1.0-dev+other"), true, true),
+                (Some("0.1.0-dev"), Some("v0.1.0-dev"), false, false),
+            ] {
+                let report = plan_install(&InstallPlanOptions {
+                    operation,
+                    target_version: target.map(str::to_owned),
+                    pinned_version: pin.map(str::to_owned),
+                    ..options.clone()
+                });
+                let case = format!("{operation:?} target={target:?} pin={pin:?}");
+                ensure_equal(report.target_version.as_deref(), Some("0.1.0-dev"), &case)?;
+                let has = |code| report.findings.iter().any(|finding| finding.code == code);
+                ensure_equal(has(InstallFindingCode::TargetMismatch), mismatch, &case)?;
+                ensure_equal(has(InstallFindingCode::WouldDowngrade), rollback, &case)?;
+                ensure_equal(
+                    report.status == InstallPlanStatus::Blocked,
+                    mismatch || rollback,
+                    &case,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     #[test]
