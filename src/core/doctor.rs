@@ -885,9 +885,7 @@ struct DoctorMeshAutoEnrollmentProbe {
 impl DoctorMeshAutoEnrollmentProbe {
     fn gather(workspace_path: Option<&Path>) -> Self {
         let (mesh_enabled, mesh_enabled_source) = doctor_mesh_enabled(workspace_path);
-        let workspace_path = workspace_path
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| ".".to_owned());
+        let ws_path = workspace_path.unwrap_or_else(|| Path::new("."));
         let tailscale = mesh_enabled.then(gather_doctor_tailscale_local_report);
         let hello_responder = if mesh_enabled {
             HelloResponderStatusReport::from_environment(true).ok()
@@ -895,7 +893,7 @@ impl DoctorMeshAutoEnrollmentProbe {
             None
         };
         let (materialized_peer_group_count, materialized_peer_count) =
-            materialized_peer_group_counts(workspace_path.as_ref());
+            materialized_peer_group_counts(ws_path);
         let materialized_peer_group_consistent = mesh_enabled
             .then_some(materialized_peer_group_count == 1 && materialized_peer_count > 0);
 
@@ -907,8 +905,9 @@ impl DoctorMeshAutoEnrollmentProbe {
             discovery_cache_tailnet_changed,
             discovery_cache_degraded,
             cached_body_hash_degraded,
-        ) = if mesh_enabled {
-            let ws_path = Path::new(&workspace_path);
+        ) = if mesh_enabled && database_unreadable(ws_path).is_none() {
+            // Both the workspace binding and cached body lookup open the
+            // database. Even a read-only open can change recovery evidence.
             let workspace_id = crate::core::workspace::bound_workspace_id_from_path(ws_path);
             let now_epoch = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
             let observed_tailnet = tailscale
@@ -948,7 +947,7 @@ impl DoctorMeshAutoEnrollmentProbe {
         };
 
         Self {
-            workspace_path,
+            workspace_path: ws_path.display().to_string(),
             mesh_enabled,
             mesh_enabled_source,
             tailscale,
@@ -1071,8 +1070,7 @@ fn current_doctor_tailscale_platform() -> TailscalePlatform {
     }
 }
 
-fn materialized_peer_group_counts(workspace_path: &str) -> (u32, u32) {
-    let path = Path::new(workspace_path);
+fn materialized_peer_group_counts(path: &Path) -> (u32, u32) {
     let Some(config) = workspace_config(path) else {
         return (0, 0);
     };
@@ -3723,7 +3721,13 @@ fn unreadable_database_file(database_path: &Path) -> Option<(ErrorCode, String)>
     }
     let page_size = match u16::from_be_bytes([header[16], header[17]]) {
         1 => 65_536_u64,
-        size => u64::from(size),
+        size if size >= 512 && size.is_power_of_two() => u64::from(size),
+        size => {
+            return Some((
+                error_codes::DATABASE_CORRUPTED,
+                format!("the SQLite file header encodes an invalid page size ({size})"),
+            ));
+        }
     };
     let word = |at: usize| {
         u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
@@ -7409,6 +7413,28 @@ mod tests {
     }
 
     #[test]
+    fn doctor_validates_page_size_before_trusting_the_header_page_count() -> TestResult {
+        for encoded in [0_u16, 2, 256, 512, 1000, 4096, 32768, u16::MAX, 1] {
+            let root = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let path = root.path().join("fixture.db");
+            let mut image = vec![0_u8; 65_536];
+            image[..16].copy_from_slice(b"SQLite format 3\0");
+            image[16..18].copy_from_slice(&encoded.to_be_bytes());
+            image[28..32].copy_from_slice(&1_u32.to_be_bytes());
+            std::fs::write(&path, &image).map_err(|error| error.to_string())?;
+            let issue = unreadable_database_file(&path);
+            if matches!(encoded, 1 | 512 | 4096 | 32768) {
+                assert_eq!(issue, None, "encoded page size {encoded}");
+            } else {
+                let (code, reason) = issue.ok_or("expected invalid page size")?;
+                assert_eq!(code, error_codes::DATABASE_CORRUPTED);
+                assert!(reason.contains("invalid page size"), "{reason}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn doctor_local_store_bound_to_another_workspace_reports_identity_mismatch() -> TestResult {
         // pop-workspace-identity_mismatch. The store is readable and migrated,
         // but its only workspace row belongs to a different local root.
@@ -8353,7 +8379,14 @@ mod tests {
 
     #[test]
     fn integrity_diagnostics_preserve_damaged_custom_databases_before_open() -> TestResult {
-        for bytes in [&b""[..], &b"SQLite format 3"[..], &[0xa5; 100][..]] {
+        let mut invalid_page = [0_u8; 512];
+        invalid_page[..16].copy_from_slice(b"SQLite format 3\0");
+        for bytes in [
+            &b""[..],
+            &b"SQLite format 3"[..],
+            &[0xa5; 100][..],
+            &invalid_page[..],
+        ] {
             let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
             let path = temp.path().join("recovery.db");
             std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
