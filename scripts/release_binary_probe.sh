@@ -35,8 +35,14 @@
 #       [--expected-target <triple>] [--output <file>] [--json]
 #   scripts/release_binary_probe.sh --verify-release-dir <dir>
 #       [--allow-compile-only <triple>]... [--proof-capsule <file>]
-#       [--candidate-sha <commit> --candidate-version <version>]
+#   scripts/release_binary_probe.sh --verify-release-dir <dir>
+#       --proof-capsule <file> --dsr-manifest <file>
+#       --candidate-sha <commit> --candidate-version <version>
 #   scripts/release_binary_probe.sh --self-test
+#
+# Only the candidate form verifies the entire private DSR staging directory
+# against the committed target and stage policies. It grants no publication
+# approval. The first directory form checks individual smoke receipts only.
 #
 # Output (--json): one `ee.release_probe.v1` object on stdout, keyed by the
 # archive SHA-256 and the binary's self-reported gitCommit, with one row per
@@ -244,101 +250,13 @@ row() {
     fi
 }
 
-# jq over one captured response; prints nothing when the file is absent or
-# not JSON, so an empty world reads as a failure, never as a match.
-q() {
-    local _out=""
-    q_into _out "$1" "$2"
-    [ -n "$_out" ] && printf '%s\n' "$_out" || true
-}
-
+# Only the named field of one response counts. Compact JSON may contain
+# identical field names in debug metadata or excluded candidates.
 q_into() {
-    local _var="$1" name="$2" filter="$3" raw=""
+    local _var="$1" name="$2" filter="$3" _jq_val=""
     printf -v "$_var" '%s' ""
     [ -s "$CAP/$name.json" ] || return 0
-    IFS= read -r -d '' raw <"$CAP/$name.json" || true
-    raw="${raw%$'\n'}"
-    if [[ "$raw" != *$'\n'* && "$raw" == \{*\} ]]; then
-        case "$filter" in
-            '.data.memoryId // empty')
-                if [[ "$raw" =~ \"memoryId\":\"([^\"]*)\" ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '.data.ruleId // .data.id // empty')
-                if [[ "$raw" =~ \"ruleId\":\"([^\"]*)\" ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '.data.embed_backend // empty')
-                if [[ "$raw" =~ \"embed_backend\":\"([^\"]*)\" ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '.data.posture.overall // empty')
-                if [[ "$raw" =~ \"overall\":\"([^\"]*)\" ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '.data.posture // empty')
-                if [[ "$raw" =~ \"posture\":\"([^\"]*)\" ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '.data.application.createdMemoryId // empty')
-                if [[ "$raw" =~ \"createdMemoryId\":\"([^\"]*)\" ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '.data.build.targetTriple // empty')
-                if [[ "$raw" =~ \"targetTriple\":\"([^\"]*)\" ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '.data.abstained | tostring')
-                if [[ "$raw" =~ \"abstained\":(true|false) ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '[.data.citations[]?.memoryId] | join(",")')
-                if [[ "$raw" =~ \"citations\":\[\{\"memoryId\":\"([^\"]*)\"\}\] ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '.data.results[0] | (.docId // .memoryId // .id) // empty')
-                if [[ "$raw" =~ \"results\":\[\{\"(docId|memoryId|id)\":\"([^\"]*)\" ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[2]}"
-                    return 0
-                fi
-                ;;
-            '.data.resultCount // (.data.results // [] | length)')
-                if [[ "$raw" =~ \"resultCount\":([0-9]+) ]]; then
-                    printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-                    return 0
-                fi
-                ;;
-            '(.data.pack.items // []) | length')
-                if [[ "$raw" == *'"items":[]'* ]]; then
-                    printf -v "$_var" '%s' "0"
-                    return 0
-                elif [[ "$raw" == *'"items":[{"memoryId":"'* && "$raw" != *'},{'* ]]; then
-                    printf -v "$_var" '%s' "1"
-                    return 0
-                fi
-                ;;
-        esac
-    fi
-    local _jq_val=""
-    _jq_val="$(jq -r "$filter" "$CAP/$name.json" 2>/dev/null || true)"
+    _jq_val="$(jq -rs "select(length == 1) | .[0] | ($filter)" "$CAP/$name.json" 2>/dev/null)" || return 0
     printf -v "$_var" '%s' "$_jq_val"
 }
 
@@ -359,43 +277,17 @@ exit_into() {
     printf -v "$_var" '%s' "$_v"
 }
 
-exit_of() {
-    local _v=""
-    exit_into _v "$1"
-    printf '%s' "$_v"
-}
-
 ok_response() {
     [ -f "$CAP/$1.exit" ] && [ -s "$CAP/$1.json" ] || return 1
-    local ex="" raw=""
+    local ex=""
     IFS= read -r ex <"$CAP/$1.exit" || true
     [ "$ex" = "0" ] || return 1
-    IFS= read -r -d '' raw <"$CAP/$1.json" || true
-    if [[ "$raw" == *'"schema":"ee.response.v2"'* && "$raw" == *'"success":true'* ]]; then
-        return 0
-    fi
-    [ "$(q "$1" '(.schema == "ee.response.v2" and .success == true)')" = "true" ]
+    jq -es 'length == 1 and .[0].schema == "ee.response.v2" and .[0].success == true' \
+        "$CAP/$1.json" >/dev/null 2>&1
 }
 
 codes_into() {
-    local _var="$1" _name="$2" raw=""
-    printf -v "$_var" '%s' ""
-    [ -s "$CAP/$_name.json" ] || return 0
-    IFS= read -r -d '' raw <"$CAP/$_name.json" || true
-    if [[ "$raw" == *'"degraded":[]'* && "$raw" != *'"degraded":['*\{* ]]; then
-        return 0
-    fi
-    if [[ "$raw" =~ \"degraded\":\[\{\"code\":\"([^\"]+)\"\}\] && "$raw" != *'"data":{"degraded"'* ]]; then
-        printf -v "$_var" '%s' "${BASH_REMATCH[1]}"
-        return 0
-    fi
-    q_into "$_var" "$_name" '[(.degraded // [])[]?.code, (.data.degraded // [])[]?.code] | unique | join(",")'
-}
-
-codes_of() {
-    local _c=""
-    codes_into _c "$1"
-    [ -n "$_c" ] && printf '%s\n' "$_c" || true
+    q_into "$1" "$2" '[(.degraded // [])[]?.code, (.data.degraded // [])[]?.code] | unique | join(",")'
 }
 
 grade() {
@@ -616,7 +508,7 @@ grade() {
         "modelFetch=${mf_exit} status.degraded=[${st_codes}]" "$receipt_ok"
 
     # 11. The learn loop: evidence becomes a memory that a later pack uses.
-    local learned="" learn_hits=0 learn_ok=false step failed_learn="" lp_raw=""
+    local learned="" learn_hits=0 learn_ok=false step failed_learn=""
     for step in journal_1 journal_2 journal_3 distill curate_validate curate_apply learn_pack; do
         if ! ok_response "$step"; then
             exit_into ex_val "$step"
@@ -624,11 +516,9 @@ grade() {
         fi
     done
     q_into learned curate_apply '.data.application.createdMemoryId // empty'
-    if [ -n "$learned" ] && [ -s "$CAP/learn_pack.json" ]; then
-        read_raw_into lp_raw "$CAP/learn_pack.json"
-        if [[ "$lp_raw" == *"\"memoryId\":\"$learned\""* || "$lp_raw" == *"\"id\":\"$learned\""* ]]; then
-            learn_hits=1
-        fi
+    if [ -n "$learned" ] && jq -e --arg id "$learned" \
+        'any(.data.pack.items[]?; (.memoryId // .id) == $id)' "$CAP/learn_pack.json" >/dev/null 2>&1; then
+        learn_hits=1
     fi
     if [ -z "$failed_learn" ] && [ -n "$learned" ] && [ "${learn_hits:-0}" -ge 1 ] 2>/dev/null; then
         learn_ok=true
@@ -638,13 +528,13 @@ grade() {
         "failed=[${failed_learn% }] learned=${learned:-<none>} inLaterPack=${learn_hits:-0}" "$learn_ok"
 
     # 12. Concurrent writers: every simultaneous remember lands, with its own id.
-    local ids="" id="" w_failed="" w_distinct=0 w_listed=0 w_ok=false k cwrite_list_raw=""
-    read_raw_into cwrite_list_raw "$CAP/cwrite_list.json"
+    local ids="" id="" w_failed="" w_distinct=0 w_listed=0 w_ok=false k
     for ((k = 1; k <= CONCURRENT_WRITERS; k++)); do
         if ok_response "cwrite_$k"; then
             q_into id "cwrite_$k" '.data.memoryId // empty'
             case " $ids " in *" $id "*) ;; *) [ -n "$id" ] && ids="$ids $id" && w_distinct=$((w_distinct + 1)) ;; esac
-            if [ -n "$id" ] && [[ "$cwrite_list_raw" == *"\"id\":\"$id\""* ]]; then
+            if [ -n "$id" ] && jq -e --arg id "$id" \
+                'any(.data.memories[]?; .id == $id)' "$CAP/cwrite_list.json" >/dev/null 2>&1; then
                 w_listed=$((w_listed + 1))
             fi
         else
@@ -851,7 +741,7 @@ mutate() {
 self_test() {
     need jq
     local root failures=0 tmp_base="${TMPDIR:-/tmp}"
-    if [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && [[ "$tmp_base" == /Volumes/* ]] && [ -d /private/tmp ]; then
+    if [[ "$(uname -s 2>/dev/null || true)" == Darwin && "$tmp_base" == /Volumes/* && -d /private/tmp ]]; then
         tmp_base="/private/tmp"
     fi
     root="$(mktemp -d "${tmp_base}/ee-release-probe-selftest.XXXXXX")"
@@ -933,6 +823,12 @@ sys.exit(0 if probe["inventory"] == NATIVE_INVENTORY
 
     d="$(case_dir hash_backend)"; mutate "$d" search '.data.embed_backend = "hash_fallback"'
     expect "non-neural backend is incomplete" "$d" incomplete ""
+
+    d="$(case_dir nested_backend)"; mutate "$d" search 'del(.data.embed_backend) | .debug.embed_backend = "neural_local"'
+    expect "nested backend cannot satisfy precondition" "$d" incomplete ""
+
+    d="$(case_dir nested_success)"; mutate "$d" init '.success = false | .data.success = true'
+    expect "nested success cannot mask failure" "$d" fail "walking_skeleton"
 
     d="$(case_dir skeleton_exit)"; printf '1\n' >"$d/index_status.exit"
     expect "a skeleton step exiting 1" "$d" fail "walking_skeleton"
@@ -1022,6 +918,9 @@ sys.exit(0 if probe["inventory"] == NATIVE_INVENTORY
     d="$(case_dir learn_not_packed)"; mutate "$d" learn_pack '.data.pack.items = [{"memoryId":"mem_FIRST"}]'
     expect "learned memory absent from later pack" "$d" fail "learn_loop_applies"
 
+    d="$(case_dir learn_excluded)"; mutate "$d" learn_pack '.data.pack.items = [] | .data.excluded = [{"memoryId":"mem_LEARNED"}]'
+    expect "excluded memory is not packed" "$d" fail "learn_loop_applies"
+
     d="$(case_dir learn_nothing_created)"; mutate "$d" curate_apply '.data.application = {}'
     expect "curate apply created no memory" "$d" fail "learn_loop_applies"
 
@@ -1033,6 +932,9 @@ sys.exit(0 if probe["inventory"] == NATIVE_INVENTORY
 
     d="$(case_dir cwrite_lost)"; mutate "$d" cwrite_list '.data.memories |= map(select(.id != "mem_C3"))'
     expect "a concurrent write missing afterwards" "$d" fail "concurrent_writes_intact"
+
+    d="$(case_dir cwrite_metadata)"; mutate "$d" cwrite_list '.data.memories |= map(select(.id != "mem_C3")) | .debug.id = "mem_C3"'
+    expect "metadata cannot replace a lost write" "$d" fail "concurrent_writes_intact"
 
     d="$(case_dir cwrite_dup_id)"; mutate "$d" cwrite_2 '.data.memoryId = "mem_C1"'
     expect "two writers reported one id" "$d" fail "concurrent_writes_intact"
@@ -1188,15 +1090,35 @@ EOF
         printf '  FAIL  %-40s -> exit %s want 0\n' "verify-release-dir bound proof capsule" "$rc_out" >&2
         failures=$((failures + 1))
     fi
-    ( "$0" --verify-release-dir "$rdir_cap" --proof-capsule "$cap_good" \
-        --candidate-sha "$sha_good" --candidate-version 0.19.0 ) 2>"$root/missing-pack-stage.stderr"
+    # The smoke fixture above must never pass whole-candidate verification.
+    # Native near-tie refusals run against the full matrix in the capsule tests.
+    local candidate_args=(--verify-release-dir "$rdir_cap" --proof-capsule "$cap_good"
+        --candidate-sha "$sha_good" --candidate-version 0.19.0)
+    local manifest_args=(--dsr-manifest "$root/cap_manifest.json")
+    "$0" "${candidate_args[@]}" 2>"$root/missing-dsr.stderr"
     rc_out=$?
-    if [ "$rc_out" -eq 1 ] && grep -q 'requires a passing pack_near_tie_determinism check' \
-        "$root/missing-pack-stage.stderr"; then
-        printf '  ok    %-40s -> exit 1\n' "candidate requires near-tie stage" >&2
-    else
-        printf '  FAIL  %-40s -> exit %s want stage refusal\n' "candidate requires near-tie stage" "$rc_out" >&2
+    if [ "$rc_out" -ne 3 ] || ! grep -q -- '--dsr-manifest' "$root/missing-dsr.stderr"; then
+        printf '  FAIL  candidate missing DSR manifest -> exit %s want usage refusal\n' "$rc_out" >&2
         failures=$((failures + 1))
+    else
+        printf '  ok    candidate requires DSR manifest -> exit 3\n' >&2
+    fi
+    "$0" "${candidate_args[@]}" "${manifest_args[@]}" --allow-compile-only aarch64-apple-darwin \
+        2>"$root/override.stderr"
+    rc_out=$?
+    if [ "$rc_out" -ne 3 ] || ! grep -q -- '--allow-compile-only' "$root/override.stderr"; then
+        printf '  FAIL  candidate target override -> exit %s want usage refusal\n' "$rc_out" >&2
+        failures=$((failures + 1))
+    else
+        printf '  ok    candidate refuses target override -> exit 3\n' >&2
+    fi
+    "$0" "${candidate_args[@]}" "${manifest_args[@]}" 2>"$root/unbound-source.stderr"
+    rc_out=$?
+    if [ "$rc_out" -ne 1 ] || ! grep -q '^\[emit-proof-capsule\] VERIFY FAILED: could not read Cargo.toml from the candidate tree' "$root/unbound-source.stderr"; then
+        printf '  FAIL  candidate missing committed source -> exit %s want verifier refusal\n' "$rc_out" >&2
+        failures=$((failures + 1))
+    else
+        printf '  ok    candidate requires committed source -> exit 1\n' >&2
     fi
 
     local rdir_cap_bad_sha="$root/rel-capsule-bad-sha"
@@ -1326,6 +1248,16 @@ verify_release_dir() {
         printf 'release_binary_probe: proof capsule not found: %s\n' "$PROOF_CAPSULE" >&2
         exit 1
     fi
+    if [ -n "$CANDIDATE_SHA" ]; then
+        # Verify the complete inventory once, including archives missing from
+        # this directory. Only the committed policy may assign platform roles.
+        need python3
+        python3 "$ROOT/scripts/lib/emit_proof_capsule.py" \
+            --verify-capsule "$PROOF_CAPSULE" --expected-sha "$CANDIDATE_SHA" --verify-logs \
+            --dsr-manifest "$DSR_MANIFEST" --staging-dir "$dir" \
+            --expected-version "$CANDIDATE_VERSION" >&2 || exit 1
+        exit 0
+    fi
     local found=0 failures=0 capsule_verified=0 archive target probe_file sha got_sha got_verdict got_target got_schema got_checks got_commit
     for archive in "$dir"/ee-*.tar.xz; do
         [ -f "$archive" ] || continue
@@ -1335,23 +1267,6 @@ verify_release_dir() {
         if [ ! -s "$probe_file" ]; then
             printf 'release_binary_probe: missing release probe capture %s for %s\n' "$probe_file" "$archive" >&2
             failures=$((failures + 1))
-            continue
-        fi
-        if [ -n "$CANDIDATE_SHA" ]; then
-            if ! jq -e '[.checks[] | select(.id == "pack_near_tie_determinism")] |
-                length == 1 and .[0].kind == "check" and .[0].pass == true' "$probe_file" >/dev/null; then
-                printf 'release_binary_probe: %s requires a passing pack_near_tie_determinism check\n' "$probe_file" >&2
-                failures=$((failures + 1))
-                continue
-            fi
-            if python3 "$ROOT/scripts/lib/emit_proof_capsule.py" \
-                --verify-capsule "$PROOF_CAPSULE" --expected-sha "$CANDIDATE_SHA" --verify-logs \
-                --release-archive "$archive" --release-probe "$probe_file" \
-                --expected-version "$CANDIDATE_VERSION" >&2; then
-                capsule_verified=$((capsule_verified + 1))
-            else
-                failures=$((failures + 1))
-            fi
             continue
         fi
         sha="$(sha256_of "$archive")"
@@ -1430,7 +1345,7 @@ verify_release_dir() {
 # Main
 # --------------------------------------------------------------------------
 ARCHIVE="" SHA="" EXPECTED_TARGET="" OUTPUT_FILE="" VERIFY_RELEASE_DIR="" PROOF_CAPSULE=""
-CANDIDATE_SHA="" CANDIDATE_VERSION=""
+CANDIDATE_SHA="" CANDIDATE_VERSION="" DSR_MANIFEST=""
 ALLOW_COMPILE_ONLY=() MODEL_CACHE="" WORKDIR="" REPLAY="" JSON=0 SELF_TEST=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -1455,21 +1370,31 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --verify-release-dir)
+            [ -z "$VERIFY_RELEASE_DIR" ] || die_env "duplicate --verify-release-dir"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--verify-release-dir requires a non-empty directory path"
             VERIFY_RELEASE_DIR="$2"
             shift 2
             ;;
         --proof-capsule)
+            [ -z "$PROOF_CAPSULE" ] || die_env "duplicate --proof-capsule"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--proof-capsule requires a non-empty file path"
             PROOF_CAPSULE="$2"
             shift 2
             ;;
+        --dsr-manifest)
+            [ -z "$DSR_MANIFEST" ] || die_env "duplicate --dsr-manifest"
+            [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--dsr-manifest requires a non-empty file path"
+            DSR_MANIFEST="$2"
+            shift 2
+            ;;
         --candidate-sha)
+            [ -z "$CANDIDATE_SHA" ] || die_env "duplicate --candidate-sha"
             [ $# -ge 2 ] && [[ "$2" =~ ^[0-9a-f]{40}$ ]] || die_env "--candidate-sha requires a full lowercase commit SHA"
             CANDIDATE_SHA="$2"
             shift 2
             ;;
         --candidate-version)
+            [ -z "$CANDIDATE_VERSION" ] || die_env "duplicate --candidate-version"
             [ $# -ge 2 ] && [ -n "${2:-}" ] || die_env "--candidate-version requires the release version"
             CANDIDATE_VERSION="$2"
             shift 2
@@ -1501,15 +1426,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+if [ -n "$CANDIDATE_SHA" ] || [ -n "$CANDIDATE_VERSION" ] || [ -n "$DSR_MANIFEST" ]; then
+    [ -n "$VERIFY_RELEASE_DIR" ] && [ -n "$PROOF_CAPSULE" ] &&
+        [ -n "$CANDIDATE_SHA" ] && [ -n "$CANDIDATE_VERSION" ] && [ -n "$DSR_MANIFEST" ] ||
+        die_env "candidate verification requires --verify-release-dir, --proof-capsule, --candidate-sha, --candidate-version and --dsr-manifest"
+    [ -z "${ALLOW_COMPILE_ONLY[*]:-}" ] || die_env "--allow-compile-only cannot override the candidate policy"
+    [ "$SELF_TEST" = 0 ] && [ -z "$REPLAY" ] && [ -z "$ARCHIVE" ] ||
+        die_env "candidate verification cannot be combined with another probe mode"
+fi
 [ "$SELF_TEST" = 1 ] && self_test
 
 need jq
-if [ -n "$CANDIDATE_SHA" ] || [ -n "$CANDIDATE_VERSION" ]; then
-    [ -n "$VERIFY_RELEASE_DIR" ] && [ -n "$PROOF_CAPSULE" ] &&
-        [ -n "$CANDIDATE_SHA" ] && [ -n "$CANDIDATE_VERSION" ] ||
-        die_env "candidate verification requires --verify-release-dir, --proof-capsule, --candidate-sha and --candidate-version"
-    [ -z "${ALLOW_COMPILE_ONLY[*]:-}" ] || die_env "candidate artifact verification requires a native probe for every included archive"
-fi
 if [ -n "$VERIFY_RELEASE_DIR" ]; then
     verify_release_dir "$VERIFY_RELEASE_DIR" "${ALLOW_COMPILE_ONLY[@]+"${ALLOW_COMPILE_ONLY[@]}"}"
 fi

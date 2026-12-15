@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Emit, populate, and cryptographically verify ee.release_candidate_proof.v1 capsules.
 
-Supports three modes:
+Supports four modes:
 1. Skeleton mode (used by scripts/rch_run.sh for single-command dispatches):
    emit_proof_capsule.py --log L --base SHA --dirty N --host H --run-exit E
                          --command C --out PATH
@@ -27,7 +27,8 @@ Supports three modes:
    With --verify-rch-policy it requires the committed Rust stage inventory,
    with matching pinned RCH receipts and their retained terminal streams.
    With --dsr-manifest PATH --staging-dir PATH --expected-version VERSION, it
-   applies the Rust and archive target policies at DSR staging.
+   applies the committed Rust, auxiliary and archive policies at private DSR
+   staging. The Windows binding establishes packaging only.
 
 4. Self-test mode:
    emit_proof_capsule.py --self-test
@@ -262,7 +263,7 @@ def validate_native_probe(probe_bytes: bytes, captures: pathlib.Path) -> tuple[d
         observed = json.loads(observations[STAGE], parse_constant=_reject_json_constant,
                               object_pairs_hook=_unique_json_object)
         events = captures / "events.jsonl"
-        if events.is_symlink() or not events.is_file():
+        if captures.is_symlink() or events.is_symlink() or not events.is_file():
             raise ValueError("expected a regular near-tie event log")
         digest = _sha256_file(events)
         actual = grade(captures, require_complete=True)
@@ -288,6 +289,8 @@ def native_release_artifact_bindings(
     target = binary["target"]
     if archive.name != f"ee-{target}.tar.xz":
         raise ValueError(f"archive filename does not match target {target}")
+    if probe_path.is_symlink() or not probe_path.is_file():
+        raise ValueError("expected a regular native probe receipt")
     probe_bytes = probe_path.read_bytes()
     probe, digest = validate_native_probe(probe_bytes, probe_path.with_suffix(".near-tie"))
     identity = probe["binary"]
@@ -1184,7 +1187,10 @@ def validate(capsule: dict[str, Any]) -> list[str]:
     """Full recursive validation against the committed JSON Schema."""
     if not isinstance(capsule, dict):
         return ["capsule root must be a JSON object"]
-    schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
+    try:
+        schema = json.loads(SCHEMA.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_object)
+    except (OSError, ValueError) as exc:
+        return [f"could not read proof capsule schema: {exc}"]
     problems: list[str] = []
     _validate_node(capsule, schema, "$", problems)
     return problems
@@ -1743,11 +1749,20 @@ def verify_dsr_artifacts(
 ) -> list[str]:
     if policy.get("schema") != "ee.release_artifact_policy.v1":
         return ["candidate does not declare the required release target policy"]
-    native = policy["native"]
-    compile_only = policy["compile_only"]
+    native = policy.get("native")
+    compile_only = policy.get("compile_only")
+    # v1 describes five POSIX probes and one MSVC archive. The committed
+    # policy selects the targets. A missing receipt can never change a role.
+    if (
+        not isinstance(native, list) or len(native) != 5
+        or not all(isinstance(t, str) and re.fullmatch(r"[a-z0-9_]+(?:-[a-z0-9_]+)+", t) for t in native)
+        or not isinstance(compile_only, dict) or set(compile_only) != {"x86_64-pc-windows-msvc"}
+        or not all(isinstance(reason, str) and reason.strip() for reason in compile_only.values())
+    ):
+        return ["candidate has an incomplete or unsupported release target policy"]
     all_targets = set(native) | set(compile_only)
-    if not native or len(all_targets) != len(native) + len(compile_only) or not all(compile_only.values()):
-        return ["candidate has an ambiguous or incomplete release target policy"]
+    if len(all_targets) != len(native) + len(compile_only):
+        return ["candidate release target policy has a duplicate target"]
     if (
         manifest.get("schema_version") != "1.0.0"
         or manifest.get("tool") != "ee"
@@ -1761,9 +1776,10 @@ def verify_dsr_artifacts(
         return ["DSR manifest did not report a completed release build for the candidate source and version"]
 
     expected_archives = {f"ee-{target}.tar.xz": target for target in all_targets}
+    archive_suffixes = (".tar.xz", ".tar.gz", ".zip")
     staged = {
         path.name for path in staging_dir.glob("ee-*")
-        if path.is_file() and path.name.endswith((".tar.xz", ".tar.gz", ".zip"))
+        if path.name.endswith(archive_suffixes)
     }
     if staged != expected_archives.keys():
         missing = sorted(expected_archives.keys() - staged)
@@ -1773,18 +1789,33 @@ def verify_dsr_artifacts(
     if set(binaries) != all_targets or len(binaries) != len(capsule["binaries"]):
         return ["capsule must bind exactly one binary for every committed release target"]
 
+    for target in compile_only:
+        if {"probeSha256", "nearTieEventsSha256"} & binaries[target].keys():
+            return [f"compile-only target {target} cannot claim native evidence"]
+    expected_receipts = {
+        f"release-probe-{target}{suffix}" for target in native for suffix in (".json", ".near-tie")
+    }
+    for path in staging_dir.glob("release-probe-*"):
+        if path.name.endswith((".json", ".near-tie")) and path.name not in expected_receipts:
+            return [f"unexpected native evidence in staging: {path.name}"]
+
     manifest_by_name = {}
     for record in manifest["artifacts"]:
         name = record["name"]
+        if name.endswith(archive_suffixes) and name not in expected_archives:
+            return [f"DSR manifest has an unexpected archive: {name}"]
         if name in expected_archives:
             if name in manifest_by_name:
                 return [f"DSR manifest has duplicate records for {name}"]
             manifest_by_name[name] = record
+    missing = expected_archives.keys() - manifest_by_name.keys()
+    if missing:
+        return [f"DSR manifest missing candidate archives: {sorted(missing)}"]
 
     problems = []
     for name, target in sorted(expected_archives.items()):
         archive = staging_dir / name
-        record = manifest_by_name.get(name, {})
+        record = manifest_by_name[name]
         binary = binaries[target]
         reported_target = record.get("target_triple")
         # Native receipts independently report the triple. The Windows
@@ -1792,6 +1823,7 @@ def verify_dsr_artifacts(
         target_matches = reported_target == target or (reported_target is None and target in native)
         if (
             archive.is_symlink()
+            or not archive.is_file()
             or binary["version"] != version
             or not target_matches
             or record.get("archive_format") != "tar.xz"
@@ -1824,6 +1856,8 @@ def verify_dsr_staging(
     try:
         commit = capsule["source"]["commit"]
         budget = tomllib.loads(_committed_blob(repo_root, commit, "scripts/verify-budget.toml").decode())
+        if not manifest_path.is_file():
+            return ["DSR build manifest must be a regular file"]
         raw = manifest_path.read_bytes()
         if _sha256_bytes(raw) != capsule["runIdentifiers"].get("dsrManifestSha256"):
             return ["DSR build manifest bytes differ from the candidate capsule"]
@@ -2290,7 +2324,7 @@ def _grade_evidence(queries: list, instances: dict, judgments: list, by_id: dict
                 labels = [i["labels"] for i in q["pack_items"]]
             else:
                 ids, locs, labels = q["citation_ids"], q["citation_locators"], None
-                if type(q["concepts"]["abstained"]) is not bool:
+                if not isinstance(q["concepts"]["abstained"], bool):
                     raise ValueError("missing abstention decision")
             if (not isinstance(ids, list) or len(ids) != len(locs)
                     or (labels is not None and (len(ids) != len(labels) or len(set(ids)) != len(ids)))):
@@ -2637,7 +2671,7 @@ def _near_tie_test_captures(root: pathlib.Path, identity: dict) -> str:
         Capture, EXPIRY_QUERY, MODES, PHRASES, RUNS, SERIAL, STAGE, grade,
     )
 
-    writer = Capture(pathlib.Path(__file__), root.parent / "fixture-index", root)
+    writer = Capture(pathlib.Path(__file__), root.with_suffix(".fixture-index"), root)
     reference = "2026-01-01T00:00:00+00:00"
     minute = int(datetime.datetime.fromisoformat(reference).timestamp()) // 60
     expiry = "2026-01-01T00:20:00+00:00"
@@ -2717,6 +2751,7 @@ def self_test() -> int:
     import copy
     import shutil
     import tempfile
+    import tomllib
 
     failures = 0
 
@@ -3632,32 +3667,97 @@ def self_test() -> int:
         bound_manifest["binaries"].append({
             "path": str(win_bin), "archivePath": str(win_archive), "target": win_target, "version": "0.19.0",
         })
-        release = populate_candidate_capsule(bound_manifest, repo_root=cand_repo)
-        artifact_policy = {
-            "schema": "ee.release_artifact_policy.v1", "native": ["x86_64-unknown-linux-gnu"],
-            "compile_only": {win_target: "native probe unavailable"},
+        # Use the actual target inventory. Give every native target a distinct
+        # executable, archive, receipt and fully replayable command history.
+        artifact_policy = tomllib.loads((REPO / "scripts/verify-budget.toml").read_text())["release_artifacts"]
+        native_targets = {
+            "aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl",
         }
+        check("reviewed five native targets and one Windows packaging target",
+              set(artifact_policy["native"]) == native_targets and set(artifact_policy["compile_only"]) == {win_target})
+        for target in sorted(native_targets - {probe["binary"]["targetTriple"]}):
+            executable = root / f"candidate-{target}"
+            executable.write_bytes(target.encode())
+            path = root / f"ee-{target}.tar.xz"
+            with tarfile.open(path, mode="w:xz") as output:
+                output.add(executable, arcname="ee")
+            receipt_path = root / f"release-probe-{target}.json"
+            receipt = copy.deepcopy(probe)
+            receipt["binary"].update(targetTriple=target, sha256=_sha256_file(executable))
+            receipt["archive"]["sha256"] = _sha256_file(path)
+            stage = next(row for row in receipt["checks"] if row["id"] == "pack_near_tie_determinism")
+            stage["observed"] = _near_tie_test_captures(receipt_path.with_suffix(".near-tie"), receipt["binary"])
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            bound_manifest["binaries"].append({
+                "path": str(executable), "archivePath": str(path), "probePath": str(receipt_path),
+                "target": target, "version": "0.19.0",
+            })
         dsr_manifest = {
             "schema_version": "1.0.0", "tool": "ee", "version": "v0.19.0",
             "source": {"git_sha": sha_a}, "status": "success", "publishable": True,
             "build_purpose": "release", "artifacts": [],
         }
-        for path, target in ((archive, "x86_64-unknown-linux-gnu"), (win_archive, win_target)):
+        for entry in bound_manifest["binaries"]:
+            path = pathlib.Path(entry["archivePath"])
             dsr_manifest["artifacts"].append({
-                "name": path.name, "target_triple": target, "archive_format": "tar.xz",
+                "name": path.name, "target_triple": entry["target"], "archive_format": "tar.xz",
                 "size_bytes": path.stat().st_size, "sha256": _sha256_file(path),
             })
-        check("DSR staging verifies native and policy-exempt compiled archives",
-              not verify_dsr_artifacts(release, dsr_manifest, artifact_policy, root, "0.19.0"))
-        partial = dict(dsr_manifest, status="partial")
+        dsr_path = root / "dsr.json"
+        dsr_path.write_text(json.dumps(dsr_manifest), encoding="utf-8")
+        bound_manifest["dsrManifestPath"] = str(dsr_path)
+        release = populate_candidate_capsule(bound_manifest, repo_root=cand_repo)
+        check("six-target capsule validates with retained stage log and manifest digest",
+              not verify_capsule(release, sha_a, verify_logs=True, repo_root=cand_repo)
+              and release["runIdentifiers"].get("dsrManifestSha256") == _sha256_file(dsr_path))
+
+        def staging(*, cap=release, build=dsr_manifest, policy=artifact_policy, directory=root):
+            return "\n".join(verify_dsr_artifacts(cap, build, policy, directory, "0.19.0"))
+
+        check("DSR staging replays five probes and verifies compiled Windows bytes", not staging())
         check("DSR staging rejects a partial build",
-              bool(verify_dsr_artifacts(release, partial, artifact_policy, root, "0.19.0")))
-        check("DSR staging rejects omitted capsule target",
-              bool(verify_dsr_artifacts(bound, dsr_manifest, artifact_policy, root, "0.19.0")))
-        wrong_build = copy.deepcopy(dsr_manifest)
-        wrong_build["artifacts"][1]["target_triple"] = "x86_64-unknown-linux-gnu"
-        check("DSR staging checks compiled target attribution",
-              bool(verify_dsr_artifacts(release, wrong_build, artifact_policy, root, "0.19.0")))
+              "completed release build" in staging(build=dict(dsr_manifest, status="partial")))
+        check("DSR staging rejects omitted capsule target", "exactly one binary" in staging(cap=bound))
+        check("DSR staging rejects unknown policy revision",
+              "required release target policy" in staging(policy=dict(artifact_policy, schema="unknown")))
+        check("DSR staging rejects reassigned compile-only role", "unsupported" in staging(
+            policy=dict(artifact_policy, compile_only={"x86_64-unknown-linux-musl": "no probe"})))
+        targets = artifact_policy["native"]
+        check("DSR staging rejects duplicate target",
+              "duplicate target" in staging(policy=dict(artifact_policy, native=[*targets[:-1], targets[0]])))
+        artifacts = dsr_manifest["artifacts"]
+        win_record = next(row for row in artifacts if row["target_triple"] == win_target)
+        for label, records, expected in (
+            ("missing Windows row", [row for row in artifacts if row is not win_record], "missing candidate archives"),
+            ("duplicate Windows row", [*artifacts, win_record], "duplicate records"),
+            ("extra archive", [*artifacts, dict(win_record, name="ee-other.tar.xz")], "unexpected archive"),
+        ):
+            check(f"DSR staging rejects {label}", expected in staging(build=dict(dsr_manifest, artifacts=records)))
+        for field, value in (("target_triple", "x86_64-unknown-linux-gnu"), ("target_triple", None),
+                             ("size_bytes", 0), ("sha256", "0" * 64)):
+            records = [dict(row, **{field: value}) if row is win_record else row for row in artifacts]
+            check(f"DSR staging rejects wrong Windows {field}",
+                  f"archive binding for {win_target}" in staging(build=dict(dsr_manifest, artifacts=records)))
+        changed = copy.deepcopy(release)
+        windows = next(row for row in changed["binaries"] if row["target"] == win_target)
+        windows["sha256"] = "0" * 64
+        check("DSR staging rehashes ee.exe", "compiled executable SHA-256 differs" in staging(cap=changed))
+        windows.update(sha256=_sha256_file(win_bin), probeSha256="a" * 64, nearTieEventsSha256="b" * 64)
+        check("DSR staging rejects Windows native claim", "cannot claim native evidence" in staging(cap=changed))
+        subset = root / "partial-stage"
+        subset.mkdir()
+        for target in native_targets:
+            name = f"ee-{target}.tar.xz"
+            shutil.copyfile(root / name, subset / name)
+        check("DSR staging requires Windows archive", f"missing=['{win_archive.name}']" in staging(directory=subset))
+        without_stage = dict(probe, checks=[row for row in probe["checks"] if row is not near])
+        probe_path.write_text(json.dumps(without_stage), encoding="utf-8")
+        check("DSR staging requires native near-tie evidence",
+              "omitted mandatory checks: ['pack_near_tie_determinism']" in staging())
+        probe_path.write_text(json.dumps(probe), encoding="utf-8")
+        (root / f"release-probe-{win_target}.json").write_text(json.dumps(probe), encoding="utf-8")
+        check("DSR staging rejects stray Windows probe", "unexpected native evidence" in staging())
         for name, change in (
             ("failed check", lambda receipt: receipt["checks"][0].update({"pass": False})),
             ("unobserved backend", lambda receipt: receipt["checks"][0].update(observed="embed_backend=hash_fallback")),
@@ -3827,6 +3927,7 @@ def self_test() -> int:
             ],
             capture_output=True,
             text=True,
+            timeout=30,
         )
         check("CLI --populate-candidate rejects malformed JSON cleanly", proc_bad.returncode != 0)
         list_manifest = root / "list.json"
@@ -3841,6 +3942,7 @@ def self_test() -> int:
             ],
             capture_output=True,
             text=True,
+            timeout=30,
         )
         check("CLI --populate-candidate rejects non-object manifest cleanly", proc_list.returncode != 0)
 
@@ -3902,6 +4004,8 @@ def main() -> int:
     dsr_check = args.dsr_manifest is not None or args.staging_dir is not None
     if artifact_check and (not args.verify_capsule or not all(artifact_args) or dsr_check):
         parser.error("--release-archive, --release-probe and --expected-version require one another and --verify-capsule")
+    if dsr_check and (args.self_test or args.populate_candidate):
+        parser.error("DSR staging verification cannot be combined with another mode")
     if dsr_check and (not args.verify_capsule or not all(dsr_args)):
         parser.error("--dsr-manifest, --staging-dir and --expected-version require one another and --verify-capsule")
     if args.expected_version and not (artifact_check or dsr_check):
