@@ -21,68 +21,6 @@ fn target_tmp_dir() -> PathBuf {
     )
 }
 
-fn write_fake_ee(path: &Path) -> Result<(), String> {
-    let template = r#"#!/usr/bin/env bash
-set -uo pipefail
-
-if [ "${1:-}" = "--version" ]; then
-    printf 'ee __EE_VERSION__\n'
-    exit 0
-fi
-
-if [ "${1:-}" = "init" ]; then
-    workspace=""
-    while [ "$#" -gt 0 ]; do
-        case "${1:-}" in
-            --workspace)
-                workspace="${2:?missing workspace}"
-                shift 2
-                ;;
-            *)
-                shift
-                ;;
-        esac
-    done
-    if [ -z "$workspace" ]; then
-        echo "missing --workspace" >&2
-        exit 2
-    fi
-    mkdir -p "$workspace/.ee"
-    printf '{"schema":"ee.response.v2","success":true,"data":{"workspace":"%s"},"degraded":[]}\n' "$workspace"
-    exit 0
-fi
-
-echo "unexpected fake ee invocation: $*" >&2
-exit 64
-"#;
-    // The fixture declares the CURRENT source version rather than a sentinel.
-    // scripts/lib/ee_binary_resolution.sh refuses any binary whose --version
-    // differs from Cargo.toml ("refusing STALE binary"), and that refusal made
-    // epic_setup fail before this test could reach its own assertion: the
-    // script exited 2 from the guard instead of the 7 the test plants, so the
-    // retention manifest was never exercised. A sentinel version cannot be
-    // made to pass that guard, and the guard should NOT grow a fixture bypass
-    // -- its whole purpose is to stop assertions running against a binary that
-    // is not this source. Declaring the real version satisfies it honestly;
-    // the guard's own header notes it already accepts any binary reporting a
-    // matching version, so nothing is weakened here.
-    let source = template.replace("__EE_VERSION__", env!("CARGO_PKG_VERSION"));
-    fs::write(path, source).map_err(|error| format!("failed to write fake ee: {error}"))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(path)
-            .map_err(|error| format!("failed to stat fake ee: {error}"))?
-            .permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions)
-            .map_err(|error| format!("failed to chmod fake ee: {error}"))?;
-    }
-
-    Ok(())
-}
-
 #[test]
 fn shared_helper_defines_retention_manifest_and_guarded_cleanup() -> TestResult {
     let source = read_repo_file("scripts/e2e_overhaul/lib/shared.sh")?;
@@ -163,30 +101,38 @@ fn testing_strategy_documents_e2e_retention_contract() -> TestResult {
 
 #[test]
 fn keep_workspace_runtime_writes_manifest_and_preserves_workspace() -> TestResult {
-    let run_dir = target_tmp_dir().join(format!("j11-retention-{}", std::process::id()));
-    fs::create_dir_all(&run_dir)
-        .map_err(|error| format!("failed to create run dir {}: {error}", run_dir.display()))?;
-
-    let fake_ee = run_dir.join("fake-ee");
-    write_fake_ee(&fake_ee)?;
-
+    // Retained logs from a previous process must never satisfy this run.
+    let root = target_tmp_dir();
+    fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+    let run_dir = tempfile::Builder::new()
+        .prefix("j11-retention-")
+        .tempdir_in(root.canonicalize().map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())?
+        .keep();
     let test_log = run_dir.join("j1.jsonl");
-    let script = format!(
-        r#"set -uo pipefail
-source "{}/scripts/e2e_overhaul/lib/shared.sh"
+    let binary = env!("CARGO_BIN_EXE_ee");
+    let script = r#"set -uo pipefail
+source "$1" || exit 2
 epic_setup j11_retention_probe
 printf '%s\n' "$EPIC_RETENTION_MANIFEST"
 exit 7
-"#,
-        env!("CARGO_MANIFEST_DIR")
-    );
+"#;
 
+    let probe = run_dir.join("retention-probe.sh");
+    fs::write(&probe, script).map_err(|error| format!("write retention probe: {error}"))?;
     let output = Command::new("bash")
-        .arg("-c")
-        .arg(script)
-        .env("EE_BINARY", &fake_ee)
+        .arg(probe)
+        .arg(repo_file("scripts/e2e_overhaul/lib/shared.sh"))
+        .env("EE_BINARY", binary)
+        .env_remove("EE_BINARY_WITNESS")
+        .env_remove("EE_E2E_RETENTION_MANIFEST")
+        .env_remove("EE_E2E_SETUP_META_DIR")
+        .env("EE_EMBED_DOWNLOAD", "off")
+        // Debug init can exceed the shared helper's 60-second release budget.
+        .env("EE_E2E_INIT_TIMEOUT_SECONDS", "180")
         .env("EE_E2E_KEEP_WORKSPACE", "1")
         .env("EE_E2E_TMPDIR", &run_dir)
+        .env("EE_TEST_LOG_LEVEL", "normal")
         .env("EE_TEST_LOG_PATH", &test_log)
         .output()
         .map_err(|error| format!("failed to run retention smoke: {error}"))?;
@@ -228,16 +174,41 @@ exit 7
     let workspace = manifest["workspace"]
         .as_str()
         .ok_or_else(|| "manifest workspace must be a string".to_owned())?;
-    if !Path::new(workspace).is_dir() {
-        return Err(format!("retained workspace missing: {workspace}"));
-    }
-    if !Path::new(workspace).join(".ee").is_dir() {
+    let workspace = Path::new(workspace);
+    if workspace.parent() != Some(run_dir.as_path())
+        || workspace.join("e2e_retention_manifest.json") != Path::new(manifest_path)
+        || manifest["phase"] != "teardown"
+        || manifest["ee_binary"] != binary
+        || manifest["test_log_path"].as_str().map(Path::new) != Some(test_log.as_path())
+    {
         return Err(format!(
-            "fake ee init marker missing in retained workspace: {workspace}"
+            "retention manifest does not match this run: {manifest_path}"
         ));
     }
-    if !test_log.is_file() {
-        return Err(format!("J1 log was not retained at {}", test_log.display()));
+    let database = workspace.join(".ee/ee.db");
+    let metadata = fs::symlink_metadata(&database)
+        .map_err(|error| format!("retained database {}: {error}", database.display()))?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(format!(
+            "missing initialized database at {}",
+            database.display()
+        ));
+    }
+
+    let log = fs::read_to_string(&test_log)
+        .map_err(|error| format!("retained log {}: {error}", test_log.display()))?;
+    let mut saw_end = false;
+    for line in log.lines() {
+        let event: Value = serde_json::from_str(line)
+            .map_err(|error| format!("invalid retained log event: {error}"))?;
+        if event["schema"] != "ee.test_event.v1" || event["test_id"] != "j11_retention_probe" {
+            return Err("unexpected event in retained log".to_owned());
+        }
+        saw_end |= event["kind"] == "note"
+            && event["fields"]["message"] == "test_end: j11_retention_probe";
+    }
+    if !saw_end {
+        return Err("retained log is missing the teardown event".to_owned());
     }
 
     Ok(())
