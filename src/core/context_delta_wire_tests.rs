@@ -4,10 +4,16 @@ use crate::core::context_delta::{
 };
 use serde_json::json;
 
-fn raw(items: &str) -> String {
+fn raw_with_hashes(prior_hash: &str, new_hash: &str, items: &str) -> String {
     format!(
-        r#"{{"schema":"ee.context.delta.v2","success":true,"data":{{"priorPackHash":"prior","newPackHash":"next","baseDbGeneration":7,"newDbGeneration":8,"items":{items},"tokenSavings":{{"fullBytes":1000000,"deltaBytes":500,"savedBytes":999500,"savedPercent":99.95,"netPackTokens":100}},"serverDecision":{{"computedFromServerVerifiedPackRecord":false,"deltaChained":false,"format":"json"}}}},"degraded":[]}}"#
+        r#"{{"schema":"ee.context.delta.v2","success":true,"data":{{"priorPackHash":"{prior_hash}","newPackHash":"{new_hash}","baseDbGeneration":7,"newDbGeneration":8,"items":{items},"tokenSavings":{{"fullBytes":1000000,"deltaBytes":500,"savedBytes":999500,"savedPercent":99.95,"netPackTokens":100}},"serverDecision":{{"computedFromServerVerifiedPackRecord":false,"deltaChained":false,"format":"json"}}}},"degraded":[]}}"#
     )
+}
+
+fn raw(items: &str) -> String {
+    let base = prior();
+    let next = ContextDeltaPackSnapshot::new_canonical(8, 1_000_000, 100, base.items.clone(), None);
+    raw_with_hashes(&base.pack_hash, &next.pack_hash, items)
 }
 
 fn no_op_json() -> String {
@@ -15,12 +21,12 @@ fn no_op_json() -> String {
 }
 
 fn prior() -> ContextDeltaPackSnapshot {
-    ContextDeltaPackSnapshot::new(
-        "prior",
+    ContextDeltaPackSnapshot::new_canonical(
         7,
         1_000_000,
         100,
         vec![ContextDeltaItemSnapshot::new("mem_a").with_field("content", json!("old"))],
+        None,
     )
 }
 
@@ -31,8 +37,7 @@ fn decode(value: &JsonValue) -> Result<ContextDeltaEnvelope, ContextDeltaError> 
 #[test]
 fn kernel_output_decodes_and_applies_without_a_server_roundtrip() {
     let prior = prior();
-    let mut next = ContextDeltaPackSnapshot::new(
-        "next",
+    let mut next = ContextDeltaPackSnapshot::new_canonical(
         8,
         1_000_000,
         90,
@@ -42,10 +47,12 @@ fn kernel_output_decodes_and_applies_without_a_server_roundtrip() {
                 .with_field("source", json!({"uri": "cass-session://session#L2-4"})),
             ContextDeltaItemSnapshot::new("mem_a").with_field("content", json!("updated")),
         ],
+        None,
     );
     next.items[0]
         .fields
         .insert("optional".into(), JsonValue::Null);
+    next = next.with_canonical_pack_hash();
     let generated = compute_context_delta(&prior, &next, ContextDeltaOptions::new(None))
         .expect("generated delta");
     let encoded = serde_json::to_vec(&generated).expect("encode delta");
@@ -66,7 +73,7 @@ fn standard_serde_decoding_owns_input_without_requiring_a_static_buffer() {
     };
     assert_eq!(decoded.schema, CONTEXT_DELTA_SCHEMA_V2);
     assert_eq!(decoded.data.server_decision.format, "json");
-    assert_eq!(decoded.data.prior_pack_hash, "prior");
+    assert_eq!(decoded.data.prior_pack_hash, prior().pack_hash);
     let roundtrip = serde_json::to_vec(&decoded).expect("re-encode");
     assert_eq!(
         ContextDeltaEnvelope::from_json_slice(&roundtrip).expect("decode again"),
@@ -184,15 +191,26 @@ fn rejects_malformed_pairs_and_ambiguous_redaction_objects() {
 
 #[test]
 fn redacted_changes_apply_without_recovering_or_emitting_old_content() {
-    let input = raw(
-        r#"{"added":[],"removed":[],"modified":[{"id":"mem_a","fieldChanges":{"content":{"newValue":"[REDACTED]","oldValueOmitted":true,"reason":"policy_restricted"}}}]}"#,
-    );
     let mut prior = prior();
     prior.items[0]
         .fields
         .insert("content".into(), json!("private-old-body"));
+    prior = prior.with_canonical_pack_hash();
+    let expected_next = ContextDeltaPackSnapshot::new_canonical(
+        8,
+        1_000_000,
+        100,
+        vec![ContextDeltaItemSnapshot::new("mem_a").with_field("content", json!("[REDACTED]"))],
+        None,
+    );
+    let input = raw_with_hashes(
+        &prior.pack_hash,
+        &expected_next.pack_hash,
+        r#"{"added":[],"removed":[],"modified":[{"id":"mem_a","fieldChanges":{"content":{"newValue":"[REDACTED]","oldValueOmitted":true,"reason":"policy_restricted"}}}]}"#,
+    );
     let decoded = ContextDeltaEnvelope::from_json_slice(input.as_bytes()).unwrap();
     let applied = decoded.apply_to_snapshot(&prior).expect("one-way update");
+    assert_eq!(applied, expected_next);
     assert_eq!(applied.items[0].fields["content"], "[REDACTED]");
     assert_eq!(prior.items[0].fields["content"], "private-old-body");
     assert!(

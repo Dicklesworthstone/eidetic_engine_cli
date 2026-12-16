@@ -8,6 +8,11 @@ use serde_json::Value as JsonValue;
 mod ordered_items;
 
 pub const CONTEXT_DELTA_SCHEMA_V2: &str = "ee.context.delta.v2";
+/// Versioned canonical representation tag for context-delta pack snapshot identity.
+pub const CONTEXT_DELTA_SNAPSHOT_DIGEST_SCHEMA_V1: &str = "ee.context.delta.snapshot.v1";
+/// Versioned digest prefix emitted by full-pack canonical snapshots and required
+/// by delta reconstruction before accepting a reconstructed pack identity.
+pub const CONTEXT_DELTA_SNAPSHOT_DIGEST_PREFIX_V1: &str = "blake3:v1:";
 pub const CONTEXT_DELTA_PRIOR_UNKNOWN_CODE: &str = "context_delta_prior_unknown";
 pub const CONTEXT_DELTA_OVERSIZED_CODE: &str = "context_delta_larger_than_full";
 pub const CONTEXT_DELTA_FORMAT_UNSUPPORTED_CODE: &str = "context_delta_format_unsupported";
@@ -62,6 +67,76 @@ impl ContextDeltaPackSnapshot {
             policy_digest: None,
             server_verified_pack_record: false,
         }
+    }
+
+    /// Construct a snapshot whose `pack_hash` is computed locally from the
+    /// versioned canonical representation (`CONTEXT_DELTA_SNAPSHOT_DIGEST_SCHEMA_V1`).
+    #[must_use]
+    pub fn new_canonical(
+        db_generation: u64,
+        full_bytes: u64,
+        net_pack_tokens: u32,
+        items: Vec<ContextDeltaItemSnapshot>,
+        policy_digest: Option<String>,
+    ) -> Self {
+        let mut snapshot = Self {
+            pack_hash: String::new(),
+            db_generation,
+            full_bytes,
+            net_pack_tokens,
+            items,
+            policy_digest,
+            server_verified_pack_record: false,
+        };
+        snapshot.pack_hash = snapshot.compute_canonical_digest();
+        snapshot
+    }
+
+    /// Encode this snapshot's canonical representation (`ee.context.delta.snapshot.v1`).
+    ///
+    /// Both full-pack generation and local delta reconstruction serialize via
+    /// this function so identical item projections, ordering, token counts,
+    /// full byte counts, generations, and policy digests produce identical bytes.
+    #[must_use]
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        canonical_context_delta_snapshot_bytes(
+            self.db_generation,
+            self.full_bytes,
+            self.net_pack_tokens,
+            self.policy_digest.as_deref(),
+            &self.items,
+        )
+    }
+
+    /// Compute this snapshot's versioned canonical BLAKE3 digest (`blake3:v1:<64 hex>`).
+    #[must_use]
+    pub fn compute_canonical_digest(&self) -> String {
+        compute_canonical_context_delta_snapshot_digest(&self.canonical_bytes())
+    }
+
+    /// Recompute and bind `pack_hash` to this snapshot's versioned canonical digest.
+    #[must_use]
+    pub fn with_canonical_pack_hash(mut self) -> Self {
+        self.pack_hash = self.compute_canonical_digest();
+        self
+    }
+
+    /// Verify that `self.pack_hash` uses a supported digest version and matches
+    /// the locally recomputed canonical digest of `self`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ContextDeltaErrorKind::UnsupportedDigestVersion`] on missing,
+    /// unversioned, unknown-version, or truncated digests, or
+    /// [`ContextDeltaErrorKind::DigestMismatch`] if the payload disagrees with
+    /// `self.pack_hash`. Diagnostics never include private record bytes.
+    pub fn verify_canonical_identity(&self) -> Result<(), ContextDeltaError> {
+        validate_canonical_snapshot_digest_format(&self.pack_hash)?;
+        let expected = self.compute_canonical_digest();
+        if self.pack_hash != expected {
+            return Err(ContextDeltaError::digest_mismatch());
+        }
+        Ok(())
     }
 
     /// Bind an effective context profile policy digest to this snapshot so
@@ -466,17 +541,187 @@ where
     number.serialize(serializer)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContextDeltaErrorKind {
+    InvalidEnvelope,
+    ScopeMismatch,
+    BaselineMismatch,
+    InvalidEdit,
+    UnsupportedDigestVersion,
+    DigestMismatch,
+    Serialization,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContextDeltaError {
+    kind: ContextDeltaErrorKind,
     message: String,
 }
 
 impl ContextDeltaError {
+    pub(crate) fn with_kind(kind: ContextDeltaErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> ContextDeltaErrorKind {
+        self.kind
+    }
+
+    /// Whether the caller should discard the delta and request a fresh full pack.
+    #[must_use]
+    pub const fn requires_full_refresh(&self) -> bool {
+        !matches!(self.kind, ContextDeltaErrorKind::Serialization)
+    }
+
+    pub(crate) fn digest_mismatch() -> Self {
+        Self::with_kind(
+            ContextDeltaErrorKind::DigestMismatch,
+            "context delta cannot be applied: recomputed canonical pack digest does not match target digest; request a fresh full pack",
+        )
+    }
+
+    pub(crate) fn unsupported_digest_version(reason: &'static str) -> Self {
+        Self::with_kind(
+            ContextDeltaErrorKind::UnsupportedDigestVersion,
+            format!("context delta cannot be applied: {reason}; request a fresh full pack"),
+        )
+    }
+
     fn serialize(context: &str, error: serde_json::Error) -> Self {
         Self {
+            kind: ContextDeltaErrorKind::Serialization,
             message: format!("{context} could not be serialized: {error}"),
         }
     }
+}
+
+fn push_len_prefixed_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn push_labeled_bytes(out: &mut Vec<u8>, label: &str, bytes: &[u8]) {
+    push_len_prefixed_bytes(out, label.as_bytes());
+    push_len_prefixed_bytes(out, bytes);
+}
+
+fn write_canonical_json_bytes(value: &JsonValue, out: &mut Vec<u8>) {
+    match value {
+        JsonValue::Null => out.extend_from_slice(b"null"),
+        JsonValue::Bool(flag) => {
+            out.extend_from_slice(if *flag { b"true" } else { b"false" });
+        }
+        JsonValue::Number(number) => {
+            out.extend_from_slice(number.to_string().as_bytes());
+        }
+        JsonValue::String(text) => {
+            // serde_json::to_string on a &str never fails and emits canonical JSON escaping.
+            let encoded = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned());
+            out.extend_from_slice(encoded.as_bytes());
+        }
+        JsonValue::Array(elements) => {
+            out.push(b'[');
+            for (index, element) in elements.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_bytes(element, out);
+            }
+            out.push(b']');
+        }
+        JsonValue::Object(map) => {
+            out.push(b'{');
+            let mut entries: Vec<(&str, &JsonValue)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by_key(|(left, _)| *left);
+            for (index, (key, val)) in entries.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                let encoded_key = serde_json::to_string(key).unwrap_or_else(|_| "\"\"".to_owned());
+                out.extend_from_slice(encoded_key.as_bytes());
+                out.push(b':');
+                write_canonical_json_bytes(val, out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// Deterministic, versioned canonical byte representation for a context pack
+/// snapshot (`CONTEXT_DELTA_SNAPSHOT_DIGEST_SCHEMA_V1`).
+#[must_use]
+pub fn canonical_context_delta_snapshot_bytes(
+    db_generation: u64,
+    full_bytes: u64,
+    net_pack_tokens: u32,
+    policy_digest: Option<&str>,
+    items: &[ContextDeltaItemSnapshot],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256 + items.len() * 128);
+    push_labeled_bytes(
+        &mut out,
+        "schema",
+        CONTEXT_DELTA_SNAPSHOT_DIGEST_SCHEMA_V1.as_bytes(),
+    );
+    push_labeled_bytes(&mut out, "db_generation", &db_generation.to_le_bytes());
+    push_labeled_bytes(&mut out, "full_bytes", &full_bytes.to_le_bytes());
+    push_labeled_bytes(&mut out, "net_pack_tokens", &net_pack_tokens.to_le_bytes());
+    match policy_digest {
+        Some(digest) => {
+            out.push(1);
+            push_labeled_bytes(&mut out, "policy_digest", digest.as_bytes());
+        }
+        None => {
+            out.push(0);
+        }
+    }
+    push_labeled_bytes(&mut out, "items.count", &(items.len() as u64).to_le_bytes());
+    let mut json_scratch = Vec::new();
+    for item in items {
+        push_labeled_bytes(&mut out, "item.id", item.id.as_bytes());
+        push_labeled_bytes(
+            &mut out,
+            "item.fields.count",
+            &(item.fields.len() as u64).to_le_bytes(),
+        );
+        for (field_name, field_value) in &item.fields {
+            push_labeled_bytes(&mut out, "field.name", field_name.as_bytes());
+            json_scratch.clear();
+            write_canonical_json_bytes(field_value, &mut json_scratch);
+            push_labeled_bytes(&mut out, "field.value", &json_scratch);
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn compute_canonical_context_delta_snapshot_digest(canonical_bytes: &[u8]) -> String {
+    let digest = blake3::hash(canonical_bytes);
+    format!(
+        "{CONTEXT_DELTA_SNAPSHOT_DIGEST_PREFIX_V1}{}",
+        digest.to_hex()
+    )
+}
+
+pub(crate) fn validate_canonical_snapshot_digest_format(
+    digest: &str,
+) -> Result<(), ContextDeltaError> {
+    if let Some(hex) = digest.strip_prefix(CONTEXT_DELTA_SNAPSHOT_DIGEST_PREFIX_V1) {
+        if hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Ok(());
+        }
+        return Err(ContextDeltaError::unsupported_digest_version(
+            "truncated or malformed canonical pack digest",
+        ));
+    }
+    Err(ContextDeltaError::unsupported_digest_version(
+        "unsupported or unversioned canonical pack digest version",
+    ))
 }
 
 impl fmt::Display for ContextDeltaError {
@@ -633,10 +878,10 @@ fn stable_serialized_len_with_overhead(
         envelope.data.server_decision.fallback_reason =
             Some(ContextDeltaFallbackReason::ComputeBudgetExceeded);
     }
-    Err(ContextDeltaError {
-        message: "context delta emission size did not converge after 8 measurements; emit the full pack instead"
-            .to_owned(),
-    })
+    Err(ContextDeltaError::with_kind(
+        ContextDeltaErrorKind::Serialization,
+        "context delta emission size did not converge after 8 measurements; emit the full pack instead",
+    ))
 }
 
 fn token_savings(

@@ -283,8 +283,8 @@ mod tests {
         })
     }
 
-    fn snapshot(hash: &str, items: Vec<ContextDeltaItemSnapshot>) -> ContextDeltaPackSnapshot {
-        ContextDeltaPackSnapshot::new(hash, 0, 1_000_000, 100, items)
+    fn snapshot(_hash: &str, items: Vec<ContextDeltaItemSnapshot>) -> ContextDeltaPackSnapshot {
+        ContextDeltaPackSnapshot::new_canonical(0, 1_000_000, 100, items, None)
     }
 
     #[test]

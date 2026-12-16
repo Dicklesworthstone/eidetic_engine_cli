@@ -4,13 +4,14 @@
 //! The expected identities come from the client's retained baseline context,
 //! never from the arriving delta. Transport authentication remains external.
 
-use super::super::super::ContextDeltaPackSnapshot;
+use super::super::super::{ContextDeltaErrorKind, ContextDeltaPackSnapshot};
 use super::{ContextDeltaEnvelope, ContextDeltaError};
 
 fn scope_error(reason: &'static str) -> ContextDeltaError {
-    ContextDeltaError {
-        message: format!("context delta cannot be applied: {reason}; request a fresh full pack"),
-    }
+    ContextDeltaError::with_kind(
+        ContextDeltaErrorKind::ScopeMismatch,
+        format!("context delta cannot be applied: {reason}; request a fresh full pack"),
+    )
 }
 
 impl ContextDeltaEnvelope {
@@ -140,8 +141,7 @@ mod tests {
         ContextDeltaPackSnapshot,
         ContextDeltaEnvelope,
     ) {
-        let prior = ContextDeltaPackSnapshot::new(
-            "blake3:baseline",
+        let prior = ContextDeltaPackSnapshot::new_canonical(
             7,
             1_000_000,
             100,
@@ -151,13 +151,14 @@ mod tests {
                     .with_field("entityKind", json!("evidence_span"))
                     .with_field("content", json!("café\nquoted evidence")),
             ],
+            None,
         );
         let mut next = prior.clone();
-        next.pack_hash = "blake3:next".to_owned();
         next.db_generation = 8;
         next.items[0]
             .fields
             .insert("content".to_owned(), json!("updated alpha"));
+        next = next.with_canonical_pack_hash();
         let mut delta = compute_context_delta(&prior, &next, ContextDeltaOptions::new(None))
             .expect("compute scoped fixture");
         delta.data.workspace_id = Some(WORKSPACE.to_owned());
@@ -317,9 +318,12 @@ mod tests {
 
     #[test]
     fn scoped_same_generation_and_explicitly_absent_flags_are_supported() {
-        let (mut prior, mut next, mut delta) = fixture();
+        let (mut prior, mut next, _) = fixture();
         next.db_generation = prior.db_generation;
-        delta.data.new_db_generation = Some(prior.db_generation);
+        next = next.with_canonical_pack_hash();
+        let mut delta = compute_context_delta(&prior, &next, ContextDeltaOptions::new(None))
+            .expect("same-generation canonical delta");
+        delta.data.workspace_id = Some(WORKSPACE.to_owned());
         delta.data.prior_feature_flag_set_hash = None;
         delta.data.new_feature_flag_set_hash = None;
         prior
@@ -370,6 +374,7 @@ mod tests {
                 .with_field("content", json!("new memory"))
                 .with_field("metadata", json!({"optional": null})),
         );
+        second = second.with_canonical_pack_hash();
         let first_delivery = between(&client, &second);
         client
             .apply_json_delta_scoped(&bytes(&first_delivery), WORKSPACE, Some(FLAGS))
@@ -377,13 +382,13 @@ mod tests {
         assert_eq!(client, second);
 
         let mut third = second.clone();
-        third.pack_hash = "blake3:third".to_owned();
         third.db_generation += 1;
         third.items.remove(0);
         third.items.reverse();
         third.items[0]
             .fields
             .insert("content".to_owned(), json!("updated new memory"));
+        third = third.with_canonical_pack_hash();
         let second_delivery = between(&second, &third);
         client
             .apply_json_delta_scoped(&bytes(&second_delivery), WORKSPACE, Some(FLAGS))
@@ -411,9 +416,9 @@ mod tests {
         assert_eq!(client, second, "replay must not roll the baseline back");
 
         let mut third = second.clone();
-        third.pack_hash = "blake3:third".to_owned();
         third.db_generation += 1;
         third.items.clear();
+        third = third.with_canonical_pack_hash();
         let next_delivery = between(&second, &third);
         client
             .apply_json_delta_scoped(&bytes(&next_delivery), WORKSPACE, Some(FLAGS))
