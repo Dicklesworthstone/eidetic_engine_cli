@@ -8,15 +8,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value as JsonValue;
 
 use super::super::{
-    CONTEXT_DELTA_SCHEMA_V2, ContextDeltaEnvelope, ContextDeltaError, ContextDeltaFieldChange,
-    ContextDeltaItemSnapshot, ContextDeltaItems, ContextDeltaPackSnapshot,
+    CONTEXT_DELTA_SCHEMA_V2, ContextDeltaEnvelope, ContextDeltaError, ContextDeltaErrorKind,
+    ContextDeltaFieldChange, ContextDeltaItemSnapshot, ContextDeltaItems, ContextDeltaPackSnapshot,
+    validate_canonical_snapshot_digest_format,
 };
 use super::index_items;
 
-fn apply_error(reason: &'static str) -> ContextDeltaError {
-    ContextDeltaError {
-        message: format!("context delta cannot be applied: {reason}; request a fresh full pack"),
-    }
+fn apply_error(kind: ContextDeltaErrorKind, reason: &'static str) -> ContextDeltaError {
+    ContextDeltaError::with_kind(
+        kind,
+        format!("context delta cannot be applied: {reason}; request a fresh full pack"),
+    )
 }
 
 impl ContextDeltaItems {
@@ -50,28 +52,44 @@ impl ContextDeltaItems {
         let mut removed = BTreeSet::new();
         for id in &self.removed {
             if id.trim().is_empty() || !removed.insert(id.as_str()) {
-                return Err(apply_error("blank or duplicate removal identity"));
+                return Err(apply_error(
+                    ContextDeltaErrorKind::InvalidEdit,
+                    "blank or duplicate removal identity",
+                ));
             }
             if !prior_by_id.contains_key(id.as_str()) {
-                return Err(apply_error("removal target is absent from the baseline"));
+                return Err(apply_error(
+                    ContextDeltaErrorKind::InvalidEdit,
+                    "removal target is absent from the baseline",
+                ));
             }
         }
         for id in added_by_id.keys() {
             if prior_by_id.contains_key(*id) && !removed.contains(*id) {
-                return Err(apply_error("addition would overwrite a retained item"));
+                return Err(apply_error(
+                    ContextDeltaErrorKind::InvalidEdit,
+                    "addition would overwrite a retained item",
+                ));
             }
         }
         let mut modified_by_id = BTreeMap::new();
         for change in &self.modified {
             let id = change.id.as_str();
             if id.trim().is_empty() || modified_by_id.insert(id, change).is_some() {
-                return Err(apply_error("blank or duplicate modification identity"));
+                return Err(apply_error(
+                    ContextDeltaErrorKind::InvalidEdit,
+                    "blank or duplicate modification identity",
+                ));
             }
             if removed.contains(id) || added_by_id.contains_key(id) {
-                return Err(apply_error("an item cannot be both modified and replaced"));
+                return Err(apply_error(
+                    ContextDeltaErrorKind::InvalidEdit,
+                    "an item cannot be both modified and replaced",
+                ));
             }
             let Some(&(_, original)) = prior_by_id.get(id) else {
                 return Err(apply_error(
+                    ContextDeltaErrorKind::InvalidEdit,
                     "modification target is absent from the baseline",
                 ));
             };
@@ -79,12 +97,18 @@ impl ContextDeltaItems {
                 match update {
                     ContextDeltaFieldChange::Pair([old, _]) => {
                         if original.fields.get(field).unwrap_or(&JsonValue::Null) != old {
-                            return Err(apply_error("old field value does not match the baseline"));
+                            return Err(apply_error(
+                                ContextDeltaErrorKind::InvalidEdit,
+                                "old field value does not match the baseline",
+                            ));
                         }
                     }
                     ContextDeltaFieldChange::Redacted(redaction) => {
                         if !redaction.old_value_omitted {
-                            return Err(apply_error("redacted change must omit its old value"));
+                            return Err(apply_error(
+                                ContextDeltaErrorKind::InvalidEdit,
+                                "redacted change must omit its old value",
+                            ));
                         }
                     }
                 }
@@ -114,36 +138,48 @@ impl ContextDeltaItems {
 }
 
 impl ContextDeltaEnvelope {
-    /// Apply an in-process JSON delta to the exact named baseline snapshot.
+    /// Apply an in-process JSON delta to the exact named baseline snapshot and
+    /// verify the reconstructed canonical pack identity locally before returning.
     ///
-    /// Checks the v2 envelope, prior hash and available generation metadata
-    /// before applying any item operations. The returned snapshot is a local
-    /// reconstruction, never a server-verified ledger record. Its hash is the
-    /// envelope's claimed new pack hash: item snapshots are not the complete
-    /// canonical pack, so this method cannot recompute that hash.
+    /// Checks the v2 envelope, versioned canonical digest format, verified prior
+    /// baseline digest, generation metadata, and ordered item edits. Builds the
+    /// candidate snapshot, recomputes its versioned canonical digest locally
+    /// (`CONTEXT_DELTA_SNAPSHOT_DIGEST_SCHEMA_V1`), and compares it against
+    /// `self.data.new_pack_hash` before returning. A changed payload paired with
+    /// a copied or mismatched digest is always rejected without mutating `prior`.
     ///
-    /// Workspace and policy isolation remain the caller's responsibility:
-    /// `ContextDeltaPackSnapshot` carries neither a workspace ID nor policy
-    /// metadata. Do not accept an untrusted envelope merely because it claims
+    /// Workspace and policy isolation remain the caller's responsibility via
+    /// [`Self::apply_to_snapshot_scoped`]: `ContextDeltaPackSnapshot` carries no
+    /// workspace ID. Do not accept an untrusted envelope merely because it claims
     /// `computedFromServerVerifiedPackRecord=true`.
     ///
     /// # Errors
     ///
-    /// Rejects failed/fallback/non-JSON/chained envelopes, a wrong baseline,
-    /// missing generations, declared feature-flag drift, or invalid item edits.
+    /// Rejects failed/fallback/non-JSON/chained envelopes, a wrong or tampered
+    /// baseline, unsupported/unversioned/truncated digest versions, missing
+    /// generations, declared feature-flag drift, invalid item edits, or a
+    /// recomputed canonical digest mismatch (all with `requires_full_refresh() == true`
+    /// and zero private record bytes in diagnostics).
     pub fn apply_to_snapshot(
         &self,
         prior: &ContextDeltaPackSnapshot,
     ) -> Result<ContextDeltaPackSnapshot, ContextDeltaError> {
         if self.schema != CONTEXT_DELTA_SCHEMA_V2 || !self.success {
-            return Err(apply_error("not a successful context-delta v2 envelope"));
+            return Err(apply_error(
+                ContextDeltaErrorKind::InvalidEnvelope,
+                "not a successful context-delta v2 envelope",
+            ));
         }
         let decision = &self.data.server_decision;
         if decision.fallback_reason.is_some() {
-            return Err(apply_error("the server requested full-pack fallback"));
+            return Err(apply_error(
+                ContextDeltaErrorKind::InvalidEnvelope,
+                "the server requested full-pack fallback",
+            ));
         }
         if decision.format != "json" || decision.delta_chained {
             return Err(apply_error(
+                ContextDeltaErrorKind::InvalidEnvelope,
                 "only unchained JSON deltas are machine-applicable",
             ));
         }
@@ -151,28 +187,50 @@ impl ContextDeltaEnvelope {
             || self.data.new_pack_hash.trim().is_empty()
             || self.data.prior_pack_hash != prior.pack_hash
         {
-            return Err(apply_error("delta does not name this baseline pack"));
+            return Err(apply_error(
+                ContextDeltaErrorKind::BaselineMismatch,
+                "delta does not name this baseline pack",
+            ));
         }
+        validate_canonical_snapshot_digest_format(&prior.pack_hash)?;
+        validate_canonical_snapshot_digest_format(&self.data.new_pack_hash)?;
+        prior.verify_canonical_identity()?;
         let Some(base_generation) = self.data.base_db_generation else {
-            return Err(apply_error("baseline generation is absent"));
+            return Err(apply_error(
+                ContextDeltaErrorKind::BaselineMismatch,
+                "baseline generation is absent",
+            ));
         };
         if base_generation != prior.db_generation {
-            return Err(apply_error("baseline generation does not match"));
+            return Err(apply_error(
+                ContextDeltaErrorKind::BaselineMismatch,
+                "baseline generation does not match",
+            ));
         }
         let Some(new_generation) = self.data.new_db_generation else {
-            return Err(apply_error("new generation is absent"));
+            return Err(apply_error(
+                ContextDeltaErrorKind::InvalidEnvelope,
+                "new generation is absent",
+            ));
         };
         if self.data.prior_feature_flag_set_hash != self.data.new_feature_flag_set_hash {
-            return Err(apply_error("declared feature-flag sets differ"));
+            return Err(apply_error(
+                ContextDeltaErrorKind::ScopeMismatch,
+                "declared feature-flag sets differ",
+            ));
         }
         let items = self.data.items.apply_to_items(&prior.items)?;
-        Ok(ContextDeltaPackSnapshot::new(
-            self.data.new_pack_hash.clone(),
+        let candidate = ContextDeltaPackSnapshot::new_canonical(
             new_generation,
             self.data.token_savings.full_bytes,
             self.data.token_savings.net_pack_tokens,
             items,
-        ))
+            prior.policy_digest.clone(),
+        );
+        if candidate.pack_hash != self.data.new_pack_hash {
+            return Err(ContextDeltaError::digest_mismatch());
+        }
+        Ok(candidate)
     }
 }
 
@@ -190,12 +248,12 @@ mod tests {
     }
 
     fn baseline() -> ContextDeltaPackSnapshot {
-        ContextDeltaPackSnapshot::new(
-            "blake3:prior",
+        ContextDeltaPackSnapshot::new_canonical(
             7,
             1_000_000,
             120,
             vec![item("a", "alpha"), item("b", "bravo")],
+            None,
         )
     }
 
@@ -211,12 +269,12 @@ mod tests {
 
     fn envelope() -> (ContextDeltaPackSnapshot, ContextDeltaEnvelope) {
         let prior = baseline();
-        let new = ContextDeltaPackSnapshot::new(
-            "blake3:new",
+        let new = ContextDeltaPackSnapshot::new_canonical(
             8,
             1_000_000,
             110,
             vec![item("a", "updated alpha"), item("b", "bravo")],
+            None,
         );
         let delta = compute_context_delta(&prior, &new, ContextDeltaOptions::new(None))
             .expect("compute fixture");
@@ -226,8 +284,7 @@ mod tests {
     #[test]
     fn public_application_reconstructs_exact_items_and_snapshot_metadata() {
         let prior = baseline();
-        let mut new = ContextDeltaPackSnapshot::new(
-            "blake3:new",
+        let mut new = ContextDeltaPackSnapshot::new_canonical(
             8,
             1_000_000,
             99,
@@ -236,13 +293,16 @@ mod tests {
                 item("new", "new evidence"),
                 item("a", "alpha"),
             ],
+            None,
         );
         new.items[2].fields.clear();
+        new = new.with_canonical_pack_hash();
         let delta = compute_context_delta(&prior, &new, ContextDeltaOptions::new(None))
             .expect("compute reorder/replacement fixture");
         let original = prior.clone();
         let actual = delta.apply_to_snapshot(&prior).expect("apply public delta");
         assert_eq!(actual, new);
+        assert_eq!(actual.canonical_bytes(), new.canonical_bytes());
         assert_eq!(prior, original);
     }
 
@@ -250,7 +310,8 @@ mod tests {
     fn reconstructing_a_verified_ledger_does_not_mint_new_verification_authority() {
         let prior = baseline().with_server_verified_pack_record();
         let mut new = baseline();
-        new.pack_hash = "blake3:new".to_owned();
+        new.db_generation = 8;
+        new = new.with_canonical_pack_hash();
         let delta = compute_context_delta(&prior, &new, ContextDeltaOptions::new(None))
             .expect("verified baseline fixture");
         assert!(
@@ -264,6 +325,81 @@ mod tests {
             .expect("local reconstruction");
         assert!(!applied.server_verified_pack_record);
         assert_eq!(applied, new);
+    }
+
+    #[test]
+    fn rejects_tampered_target_digest_copied_digest_and_unsupported_versions() {
+        let (prior, valid_delta) = envelope();
+
+        // 1. Tamper only the claimed target digest (same valid v1 format).
+        let mut wrong_digest = valid_delta.clone();
+        let flipped_last = if valid_delta.data.new_pack_hash.ends_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        let mut altered = valid_delta.data.new_pack_hash.clone();
+        altered.pop();
+        altered.push(flipped_last);
+        wrong_digest.data.new_pack_hash = altered;
+        let err = wrong_digest
+            .apply_to_snapshot(&prior)
+            .expect_err("tampered target digest must fail");
+        assert_eq!(err.kind(), ContextDeltaErrorKind::DigestMismatch);
+        assert!(err.requires_full_refresh());
+        assert!(!err.to_string().contains("updated alpha"));
+        assert!(!err.to_string().contains(&valid_delta.data.new_pack_hash));
+
+        // 2. Tamper the payload while retaining the original claimed digest (or copying prior's).
+        let mut tampered_payload = valid_delta.clone();
+        tampered_payload.data.items.modified[0]
+            .field_changes
+            .insert(
+                "content".to_owned(),
+                ContextDeltaFieldChange::Pair([json!("alpha"), json!("private-injected-secret")]),
+            );
+        let err = tampered_payload
+            .apply_to_snapshot(&prior)
+            .expect_err("tampered payload with original digest must fail");
+        assert_eq!(err.kind(), ContextDeltaErrorKind::DigestMismatch);
+        assert!(err.requires_full_refresh());
+        assert!(!err.to_string().contains("private-injected-secret"));
+
+        // 3. Copied prior digest on a changed payload must fail.
+        let mut copied_prior = valid_delta.clone();
+        copied_prior.data.new_pack_hash = prior.pack_hash.clone();
+        let err = copied_prior
+            .apply_to_snapshot(&prior)
+            .expect_err("copied prior digest on changed payload must fail");
+        assert_eq!(err.kind(), ContextDeltaErrorKind::DigestMismatch);
+
+        // 4. Truncated and unsupported digest versions must fail closed.
+        for bad_digest in [
+            format!("blake3:v1:{}", "a".repeat(63)),
+            format!("blake3:v1:{}", "A".repeat(64)),
+            format!("blake3:v2:{}", "a".repeat(64)),
+            format!("blake3:{}", "a".repeat(64)),
+            format!("sha256:{}", "a".repeat(64)),
+        ] {
+            let mut bad = valid_delta.clone();
+            bad.data.new_pack_hash = bad_digest.clone();
+            let err = bad
+                .apply_to_snapshot(&prior)
+                .expect_err("truncated/unsupported digest version must fail");
+            assert_eq!(
+                err.kind(),
+                ContextDeltaErrorKind::UnsupportedDigestVersion,
+                "digest={bad_digest}"
+            );
+            assert!(err.requires_full_refresh());
+            assert!(!err.to_string().contains(&bad_digest));
+        }
+
+        // Prior baseline remains valid and usable after all failures.
+        let applied = valid_delta
+            .apply_to_snapshot(&prior)
+            .expect("prior remains usable after rejections");
+        assert_eq!(applied.pack_hash, valid_delta.data.new_pack_hash);
     }
 
     #[test]

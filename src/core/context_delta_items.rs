@@ -9,7 +9,10 @@
 
 use std::collections::BTreeMap;
 
-use super::{ContextDeltaError, ContextDeltaItemSnapshot, ContextDeltaItems, diff_item_fields};
+use super::{
+    ContextDeltaError, ContextDeltaErrorKind, ContextDeltaItemSnapshot, ContextDeltaItems,
+    diff_item_fields,
+};
 
 #[path = "context_delta_apply.rs"]
 mod apply;
@@ -35,11 +38,12 @@ fn index_items<'a>(
         if let Some(problem) = problem {
             // IDs and fields may contain private source data. Diagnose only
             // the input side and position, never interpolate the raw item.
-            return Err(ContextDeltaError {
-                message: format!(
+            return Err(ContextDeltaError::with_kind(
+                ContextDeltaErrorKind::InvalidEdit,
+                format!(
                     "{side} context snapshot has a {problem} at position {position}; emit the full pack instead"
                 ),
-            });
+            ));
         }
     }
     Ok(index)

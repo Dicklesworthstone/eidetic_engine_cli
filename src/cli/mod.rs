@@ -46350,6 +46350,36 @@ fn context_delta_snapshot_from_response(
         .hash
         .clone()
         .unwrap_or_else(|| "absent".to_string());
+    context_delta_snapshot_from_response_with_meta(response, pack_hash, 0, full_json.len() as u64)
+}
+
+/// Project a full [`ContextResponse`] into a [`ContextDeltaPackSnapshot`] bound
+/// to its versioned canonical digest (`CONTEXT_DELTA_SNAPSHOT_DIGEST_SCHEMA_V1`).
+///
+/// Full-pack builders and delta appliers share this representation so applying
+/// a delta yields identical canonical bytes, item ordering, and digest to a
+/// fresh build over the same eligible records.
+#[must_use]
+pub fn context_delta_canonical_snapshot_from_response(
+    response: &ContextResponse,
+    db_generation: u64,
+    full_bytes: u64,
+) -> ContextDeltaPackSnapshot {
+    context_delta_snapshot_from_response_with_meta(
+        response,
+        String::new(),
+        db_generation,
+        full_bytes,
+    )
+    .with_canonical_pack_hash()
+}
+
+fn context_delta_snapshot_from_response_with_meta(
+    response: &ContextResponse,
+    pack_hash: String,
+    db_generation: u64,
+    full_bytes: u64,
+) -> ContextDeltaPackSnapshot {
     let items = response
         .data
         .pack
@@ -46375,8 +46405,8 @@ fn context_delta_snapshot_from_response(
         .collect();
     ContextDeltaPackSnapshot::new(
         pack_hash,
-        0,
-        full_json.len() as u64,
+        db_generation,
+        full_bytes,
         response.data.pack.used_tokens,
         items,
     )

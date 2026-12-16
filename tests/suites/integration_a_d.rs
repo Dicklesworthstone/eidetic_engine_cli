@@ -121,6 +121,8 @@ mod conformal_coverage;
 mod consensus_conflict_unit;
 #[path = "../consolidation_maintain_e2e.rs"]
 mod consolidation_maintain_e2e;
+#[path = "../context_delta_identity_verification.rs"]
+mod context_delta_identity_verification;
 #[path = "../context_delta_response_degradation_merge.rs"]
 mod context_delta_response_degradation_merge;
 #[path = "../context_delta_schema_docs.rs"]

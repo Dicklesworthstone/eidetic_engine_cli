@@ -15,9 +15,10 @@ use serde_json::Value as JsonValue;
 
 use super::super::{
     CONTEXT_DELTA_SCHEMA_V2, ContextDeltaDegradation, ContextDeltaEnvelope, ContextDeltaError,
-    ContextDeltaFallbackReason, ContextDeltaFieldChange, ContextDeltaFieldChangeRedaction,
-    ContextDeltaItemSnapshot, ContextDeltaItems, ContextDeltaModifiedItem, ContextDeltaPayload,
-    ContextDeltaRedactionReason, ContextDeltaServerDecision, ContextDeltaTokenSavings,
+    ContextDeltaErrorKind, ContextDeltaFallbackReason, ContextDeltaFieldChange,
+    ContextDeltaFieldChangeRedaction, ContextDeltaItemSnapshot, ContextDeltaItems,
+    ContextDeltaModifiedItem, ContextDeltaPayload, ContextDeltaRedactionReason,
+    ContextDeltaServerDecision, ContextDeltaTokenSavings,
 };
 
 /// Unlike a normal map deserializer, a protocol map must not silently accept
@@ -322,14 +323,16 @@ impl ContextDeltaEnvelope {
         max_bytes: usize,
     ) -> Result<Self, ContextDeltaError> {
         if bytes.len() > max_bytes {
-            return Err(ContextDeltaError {
-                message:
-                    "context delta exceeds the client input-byte limit; request a fresh full pack"
-                        .to_owned(),
-            });
+            return Err(ContextDeltaError::with_kind(
+                ContextDeltaErrorKind::InvalidEnvelope,
+                "context delta exceeds the client input-byte limit; request a fresh full pack",
+            ));
         }
-        serde_json::from_slice(bytes).map_err(|_| ContextDeltaError {
-            message: "invalid context-delta v2 JSON; request a fresh full pack".to_owned(),
+        serde_json::from_slice(bytes).map_err(|_| {
+            ContextDeltaError::with_kind(
+                ContextDeltaErrorKind::InvalidEnvelope,
+                "invalid context-delta v2 JSON; request a fresh full pack",
+            )
         })
     }
 }
