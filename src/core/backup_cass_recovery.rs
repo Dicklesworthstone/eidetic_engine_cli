@@ -7,13 +7,13 @@
 use super::{Rows, recovery_error, storage_error};
 use crate::core::backup::{
     BackupCassEvidenceChunk, BackupCassEvidenceRecord, BackupCassSessionChunk,
-    BackupCassSessionRecord, BackupRestoredDerivedAssetReport, read_restored_derived_json,
-    restored_cass_chunks,
+    BackupCassSessionExclusionChunk, BackupCassSessionRecord, BackupRestoredDerivedAssetReport,
+    read_restored_derived_json, restored_cass_chunks,
 };
 use crate::db::{DbConnection, StoredSession};
 use crate::models::DomainError;
 
-const CASS_TABLES: &[&str] = &["sessions", "evidence_spans"];
+const CASS_TABLES: &[&str] = &["sessions", "evidence_spans", "session_exclusions"];
 
 pub(super) struct CassExpectation {
     workspace_id: String,
@@ -27,7 +27,11 @@ impl CassExpectation {
     ) -> Result<Self, DomainError> {
         let mut rows = Rows::default();
         let mut source_workspace: Option<String> = None;
-        for kind in ["cass_sessions", "cass_evidence_spans"] {
+        for kind in [
+            "cass_sessions",
+            "cass_evidence_spans",
+            "cass_session_exclusions",
+        ] {
             let chunks = restored_cass_chunks(assets, kind);
             for (index, asset) in chunks.into_iter().enumerate() {
                 let expected_index = u32::try_from(index)
@@ -47,6 +51,19 @@ impl CassExpectation {
                         // Only the explicit portable-locator/workspace projection
                         // is permitted. Do not silently resurrect source paths.
                         rows.insert_session(&row.into_restored(workspace_id.to_owned()))?;
+                    }
+                } else if kind == "cass_session_exclusions" {
+                    let chunk: BackupCassSessionExclusionChunk = serde_json::from_value(value)
+                        .map_err(|_| recovery_error("Invalid recovered session exclusion rows"))?;
+                    if chunk.schema != "ee.backup.derived.cass_session_exclusions.v1"
+                        || chunk.chunk_index != expected_index
+                    {
+                        return Err(recovery_error("Invalid recovered session exclusion chunk"));
+                    }
+                    for mut row in chunk.session_exclusions {
+                        check_scope(&mut source_workspace, &row.workspace_id)?;
+                        row.workspace_id = workspace_id.to_owned();
+                        rows.insert("session_exclusions", &row.session_id, &row)?;
                     }
                 } else {
                     let chunk: BackupCassEvidenceChunk = serde_json::from_value(value)
@@ -97,6 +114,14 @@ impl CassExpectation {
                             .filter(|row| row.workspace_id == self.workspace_id)
                             .ok_or_else(|| content_error(table))?;
                         serde_json::to_vec(&session_projection(&row)).map_err(storage_error)?
+                    }
+                    "session_exclusions" => {
+                        let row = db
+                            .get_session_exclusion(&self.workspace_id, &id)
+                            .map_err(storage_error)?
+                            .filter(|row| row.workspace_id == self.workspace_id)
+                            .ok_or_else(|| content_error(table))?;
+                        serde_json::to_vec(&row).map_err(storage_error)?
                     }
                     _ => {
                         // Use the complete source row, never an admitted-only

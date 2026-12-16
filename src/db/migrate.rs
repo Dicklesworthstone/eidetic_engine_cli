@@ -1722,6 +1722,7 @@ fn ordered_copy_tables(
         "pack_records",
         "memory_links",
         "sessions",
+        "session_exclusions",
         "evidence_spans",
         // Native pack rows validate both the owner and the rule or session evidence
         // with insertion triggers. Copy them only after all source parents exist.

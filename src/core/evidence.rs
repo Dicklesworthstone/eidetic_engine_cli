@@ -13,8 +13,11 @@ pub use crate::db::EvidenceSecurityRescreenReport;
 #[path = "evidence_session.rs"]
 mod session;
 pub use session::{
-    EVIDENCE_SESSION_WITHDRAW_SCHEMA_V1, EvidenceSessionWithdrawOptions,
-    EvidenceSessionWithdrawReport, withdraw_cass_session_evidence,
+    EVIDENCE_SESSION_EXCLUDE_SCHEMA_V1, EVIDENCE_SESSION_RESTORE_SCHEMA_V1,
+    EVIDENCE_SESSION_WITHDRAW_SCHEMA_V1, EvidenceSessionExcludeOptions,
+    EvidenceSessionExcludeReport, EvidenceSessionRestoreOptions, EvidenceSessionRestoreReport,
+    EvidenceSessionTarget, EvidenceSessionWithdrawOptions, EvidenceSessionWithdrawReport,
+    exclude_cass_session_durably, restore_cass_session_eligibility, withdraw_cass_session_evidence,
 };
 
 pub const EVIDENCE_WITHDRAW_SCHEMA_V1: &str = "ee.evidence.withdraw.v1";
@@ -166,11 +169,55 @@ fn storage_error(error: DbError) -> DomainError {
     )
 }
 
-struct WithdrawalTransactionError(DomainError);
+struct WithdrawalTransactionError {
+    domain: DomainError,
+    retryable: bool,
+}
+
+impl WithdrawalTransactionError {
+    fn domain(domain: DomainError) -> Self {
+        Self {
+            domain,
+            retryable: false,
+        }
+    }
+}
+
+fn is_retryable_contention(error: &DbError) -> bool {
+    let DbError::SqlModel { source, .. } = error else {
+        return false;
+    };
+    let contains_contention = |message: &str| {
+        let lower = message.to_ascii_lowercase();
+        lower.contains("database is busy")
+            || lower.contains("database is locked")
+            || lower.contains("snapshot conflict")
+    };
+    match source.as_ref() {
+        sqlmodel_core::Error::Connection(connection) => {
+            matches!(
+                connection.kind,
+                sqlmodel_core::error::ConnectionErrorKind::Connect
+            ) && contains_contention(&connection.message)
+        }
+        sqlmodel_core::Error::Query(query) => match query.kind {
+            sqlmodel_core::error::QueryErrorKind::Deadlock
+            | sqlmodel_core::error::QueryErrorKind::Serialization => true,
+            sqlmodel_core::error::QueryErrorKind::Database
+            | sqlmodel_core::error::QueryErrorKind::Timeout => contains_contention(&query.message),
+            _ => false,
+        },
+        _ => false,
+    }
+}
 
 impl From<DbError> for WithdrawalTransactionError {
     fn from(error: DbError) -> Self {
-        Self(storage_error(error))
+        let retryable = is_retryable_contention(&error);
+        Self {
+            domain: storage_error(error),
+            retryable,
+        }
     }
 }
 
@@ -207,6 +254,14 @@ fn withdrawal_error(error: CassEvidenceWithdrawalError, resource: &str, id: &str
             message: "Evidence withdrawal requires a nonempty reason of at most 4096 bytes."
                 .to_owned(),
             repair: None,
+        },
+        CassEvidenceWithdrawalError::UnauthorizedRestore => DomainError::PolicyDenied {
+            message: "Restoring a durably excluded session requires an explicit non-empty authorizer identity."
+                .to_owned(),
+            repair: Some(
+                "Pass --authorized-by <approver> and --reason <reason> to auditably restore session eligibility."
+                    .to_owned(),
+            ),
         },
     }
 }
@@ -345,9 +400,32 @@ fn with_evidence_store<T>(
         }
     } else {
         match write_boundary {
-            EvidenceWriteBoundary::Transaction => connection
-                .with_transaction_error(|| decide().map_err(WithdrawalTransactionError))
-                .map_err(|error: WithdrawalTransactionError| error.0),
+            EvidenceWriteBoundary::Transaction => {
+                const MAX_ATTEMPTS: usize = 16;
+                let mut last_error: Option<DomainError> = None;
+                for attempt in 0..MAX_ATTEMPTS {
+                    match connection.with_transaction_error(|| {
+                        decide().map_err(WithdrawalTransactionError::domain)
+                    }) {
+                        Ok(report) => return Ok(report),
+                        Err(error) if error.retryable && attempt + 1 < MAX_ATTEMPTS => {
+                            last_error = Some(error.domain);
+                            let delay_ms = (1_u64 << attempt.min(6)).min(50);
+                            crate::db::sleep_retry_delay_or_cancel(
+                                crate::db::DbOperation::BeginTransaction,
+                                std::time::Duration::from_millis(delay_ms),
+                            )
+                            .map_err(storage_error)?;
+                        }
+                        Err(error) => return Err(error.domain),
+                    }
+                }
+                Err(last_error.unwrap_or_else(|| DomainError::Storage {
+                    message: "Failed to serialize evidence transaction under write contention."
+                        .to_owned(),
+                    repair: Some("ee doctor --json".to_owned()),
+                }))
+            }
             EvidenceWriteBoundary::OwnerFence => {
                 connection.with_write_owner_fence(storage_error, decide)
             }

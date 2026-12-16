@@ -11048,15 +11048,19 @@ impl<'a> SearchExclusionTextProvider<'a> {
             {
                 return Ok(None);
             }
-            return connection.get_session(doc_id).map(|session| {
-                session
-                    .filter(|session| session.workspace_id == self.workspace_id)
-                    .map(|session| {
-                        crate::search::session_to_document(&session)
-                            .content()
-                            .to_owned()
-                    })
-            });
+            let Some(session) = connection.get_session(doc_id)? else {
+                return Ok(None);
+            };
+            if session.workspace_id != self.workspace_id
+                || connection.is_stored_session_excluded(&self.workspace_id, &session)?
+            {
+                return Ok(None);
+            }
+            return Ok(Some(
+                crate::search::session_to_document(&session)
+                    .content()
+                    .to_owned(),
+            ));
         }
         if doc_id.starts_with("art_") {
             return connection.get_artifact(doc_id).map(|artifact| {
@@ -18771,10 +18775,10 @@ fn live_admitted_evidence_spans_with_connection(
             canonical_ids
                 .into_iter()
                 .filter_map(|doc_id| {
-                    let span = connection.get_evidence_span(doc_id).ok()??;
-                    let session = connection.get_session(&span.session_id).ok()??;
-                    span.is_search_admitted_for_session(&workspace_id, &session)
-                        .then(|| (doc_id.to_owned(), span))
+                    connection
+                        .get_search_admitted_evidence_span(doc_id, &workspace_id)
+                        .ok()?
+                        .map(|span| (doc_id.to_owned(), span))
                 })
                 .collect()
         }

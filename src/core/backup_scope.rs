@@ -83,6 +83,7 @@ fn scope(table: &str) -> Option<Scope> {
         | "tripwires"
         | "evidence_spans"
         | "sessions"
+        | "session_exclusions"
         | "import_ledger"
         | "pack_baselines"
         | "pack_candidate_impressions"

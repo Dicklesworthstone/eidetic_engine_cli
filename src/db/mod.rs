@@ -57,6 +57,9 @@ pub mod read_pool;
 mod search_index_job_posture;
 pub mod shard;
 
+pub use evidence_lifecycle::{
+    StoredSessionExclusion, cass_session_source_identity_hash, stored_session_source_identity_hash,
+};
 pub(crate) use evidence_lifecycle::{CassEvidenceWithdrawal, CassEvidenceWithdrawalError};
 pub use evidence_reader_projection::EvidenceReaderProjection;
 pub(crate) use search_index_job_posture::SearchIndexJobPosture;
@@ -144,6 +147,12 @@ pub mod audit_actions {
     /// An operator withdrew one CASS source from future retrieval and derivation.
     /// Source bytes and historical packs are retained.
     pub const EVIDENCE_WITHDRAW: &str = "evidence.withdraw";
+    /// An operator durably excluded a CASS session identity from retained use
+    /// and future imports until an explicit audited restore.
+    pub const EVIDENCE_SESSION_EXCLUDE: &str = "evidence.session_exclude";
+    /// An authorized operator explicitly restored a durably excluded CASS
+    /// session identity so future imports may re-enter.
+    pub const EVIDENCE_SESSION_RESTORE: &str = "evidence.session_restore";
 
     /// Beta-Bernoulli posterior updated on a feedback/outcome event
     /// (N7.1 / ADR 0032). Details carry prior (alpha, beta), event
@@ -12796,6 +12805,80 @@ END;
     "blake3:v136_revalidate_candidate_type_2026_12_05",
 );
 
+/// V137: Durable, workspace-scoped CASS session exclusion policy (GH#101).
+/// Keyed by canonical `(workspace_id, session_id)` plus privacy-safe
+/// `source_identity_hash` so exclusions survive restarts, reimports, extended
+/// transcripts, index rebuilds, cache checks, and backup recovery until an
+/// explicit audited restore transitions status to `'restored'`.
+pub const V137_SESSION_EXCLUSIONS: Migration = Migration::new(
+    137,
+    "session_exclusions",
+    r#"
+CREATE TABLE session_exclusions (
+    workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    session_id TEXT NOT NULL CHECK (session_id GLOB 'sess_*'),
+    source_identity_hash TEXT NOT NULL CHECK (source_identity_hash GLOB 'blake3:*'),
+    status TEXT NOT NULL DEFAULT 'excluded' CHECK (status IN ('excluded', 'restored')),
+    reason TEXT NOT NULL,
+    actor TEXT,
+    excluded_at TEXT NOT NULL,
+    excluded_audit_id TEXT NOT NULL,
+    restored_at TEXT,
+    restored_actor TEXT,
+    restored_reason TEXT,
+    restored_audit_id TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (workspace_id, session_id)
+);
+
+CREATE INDEX idx_session_exclusions_workspace_source
+    ON session_exclusions(workspace_id, source_identity_hash, status);
+
+CREATE INDEX idx_session_exclusions_workspace_status
+    ON session_exclusions(workspace_id, status, session_id);
+
+CREATE TRIGGER trg_workspace_generations_session_exclusions_insert
+AFTER INSERT ON session_exclusions
+BEGIN
+    INSERT OR IGNORE INTO workspace_generations (workspace_id, generation, updated_at)
+    VALUES (NEW.workspace_id, 0, NEW.updated_at);
+
+    UPDATE workspace_generations
+       SET generation = generation + 1,
+           updated_at = NEW.updated_at
+     WHERE workspace_id = NEW.workspace_id;
+END;
+
+CREATE TRIGGER trg_workspace_generations_session_exclusions_update
+AFTER UPDATE ON session_exclusions
+BEGIN
+    INSERT OR IGNORE INTO workspace_generations (workspace_id, generation, updated_at)
+    VALUES (NEW.workspace_id, 0, NEW.updated_at);
+
+    UPDATE workspace_generations
+       SET generation = generation + 1,
+           updated_at = NEW.updated_at
+     WHERE workspace_id = NEW.workspace_id;
+
+    UPDATE workspace_generations
+       SET generation = generation + 1,
+           updated_at = NEW.updated_at
+     WHERE workspace_id = OLD.workspace_id
+       AND OLD.workspace_id <> NEW.workspace_id;
+END;
+
+CREATE TRIGGER trg_workspace_generations_session_exclusions_delete
+AFTER DELETE ON session_exclusions
+BEGIN
+    UPDATE workspace_generations
+       SET generation = generation + 1,
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     WHERE workspace_id = OLD.workspace_id;
+END;
+"#,
+    "blake3:v137_session_exclusions_2026_12_16",
+);
+
 /// All migrations in version order.
 pub const MIGRATIONS: &[Migration] = &[
     V001_INIT_SCHEMA,
@@ -12934,6 +13017,7 @@ pub const MIGRATIONS: &[Migration] = &[
     V134_MEMORY_SENTINEL_JSON_VALUE_COMPARE,
     V135_RECORDER_LINKS,
     V136_REVALIDATE_CANDIDATE_TYPE,
+    V137_SESSION_EXCLUSIONS,
 ];
 
 fn compiled_migration(version: u32) -> Option<&'static Migration> {
@@ -15682,23 +15766,32 @@ impl DbConnection {
         Ok(selected)
     }
 
-    /// Count CASS session source rows without materializing workspace metadata.
+    /// Count eligible CASS session source rows without materializing workspace metadata.
     pub fn count_sessions_for_workspace(&self, workspace_id: &str) -> Result<u32> {
-        let rows = self.query_for(
-            DbOperation::Query,
-            "SELECT COUNT(*) FROM sessions WHERE workspace_id = ?1",
-            &[Value::Text(workspace_id.to_owned())],
-        )?;
-        let count = rows.first().map_or(Ok(0_i64), |row| {
-            required_i64(row, 0, DbOperation::Query, "session_count")
+        let exclusions = self.active_session_exclusions_for_workspace(workspace_id)?;
+        if exclusions.is_empty() {
+            let rows = self.query_for(
+                DbOperation::Query,
+                "SELECT COUNT(*) FROM sessions WHERE workspace_id = ?1",
+                &[Value::Text(workspace_id.to_owned())],
+            )?;
+            let count = rows.first().map_or(Ok(0_i64), |row| {
+                required_i64(row, 0, DbOperation::Query, "session_count")
+            })?;
+            return u32::try_from(count).map_err(|_| DbError::MalformedRow {
+                operation: DbOperation::Query,
+                message: format!("session_count {count} must fit u32"),
+            });
+        }
+        let mut eligible = 0_u32;
+        self.visit_sessions_for_workspace_in_current_snapshot(workspace_id, |_| {
+            eligible = eligible.saturating_add(1);
+            Ok(())
         })?;
-        u32::try_from(count).map_err(|_| DbError::MalformedRow {
-            operation: DbOperation::Query,
-            message: format!("session_count {count} must fit u32"),
-        })
+        Ok(eligible)
     }
 
-    /// Visit session metadata in bounded keyset pages while the caller holds
+    /// Visit eligible session metadata in bounded keyset pages while the caller holds
     /// the corpus source transaction. Use the durable document ID for both
     /// ordering and pagination. Restore replaces private CASS locators with
     /// portable ones, so ordering by locator changes lexical insertion order
@@ -15708,6 +15801,7 @@ impl DbConnection {
         workspace_id: &str,
         mut visitor: impl FnMut(StoredSession) -> Result<()>,
     ) -> Result<SessionReadScan> {
+        let exclusions = self.active_session_exclusions_for_workspace(workspace_id)?;
         let mut cursor: Option<String> = None;
         let mut scan = SessionReadScan::default();
         loop {
@@ -15743,6 +15837,9 @@ impl DbConnection {
             for row in &rows {
                 let session = stored_session_from_row(row)?;
                 cursor = Some(session.id.clone());
+                if exclusions.contains_session(&session) {
+                    continue;
+                }
                 visitor(session)?;
             }
             if page_len < usize::try_from(INDEX_SOURCE_READ_PAGE_SIZE).unwrap_or(usize::MAX) {
@@ -16248,6 +16345,7 @@ pub struct HydratedEvidenceSpan {
     pub span: StoredEvidenceSpan,
     pub session: Option<StoredSession>,
     pub recorded_verdict: Option<String>,
+    pub session_excluded: bool,
 }
 
 impl HydratedEvidenceSpan {
@@ -16255,26 +16353,28 @@ impl HydratedEvidenceSpan {
     /// producers remain eligible without entering direct search or packs.
     #[must_use]
     pub fn is_derivation_admitted(&self, expected_workspace_id: &str) -> bool {
-        self.session.as_ref().is_some_and(|session| {
-            self.span.is_derivation_admitted_with_recorded_verdict(
-                expected_workspace_id,
-                session,
-                self.recorded_verdict.as_deref(),
-            )
-        })
+        !self.session_excluded
+            && self.session.as_ref().is_some_and(|session| {
+                self.span.is_derivation_admitted_with_recorded_verdict(
+                    expected_workspace_id,
+                    session,
+                    self.recorded_verdict.as_deref(),
+                )
+            })
     }
 
     /// Search admission against the live session, reusing the recorded
     /// verdict when it still binds this exact row.
     #[must_use]
     pub fn is_search_admitted(&self, expected_workspace_id: &str) -> bool {
-        self.session.as_ref().is_some_and(|session| {
-            self.span.is_search_admitted_with_recorded_verdict(
-                expected_workspace_id,
-                session,
-                self.recorded_verdict.as_deref(),
-            )
-        })
+        !self.session_excluded
+            && self.session.as_ref().is_some_and(|session| {
+                self.span.is_search_admitted_with_recorded_verdict(
+                    expected_workspace_id,
+                    session,
+                    self.recorded_verdict.as_deref(),
+                )
+            })
     }
 
     /// Direct pack admission: search admission plus the explicit pack
@@ -18769,7 +18869,11 @@ impl DbConnection {
             return Ok(None);
         }
         let session = self.get_session(&span.session_id)?;
-        let recorded_verdict = if session.is_some() {
+        let session_excluded = match session.as_ref() {
+            Some(session) => self.is_stored_session_excluded(&span.workspace_id, session)?,
+            None => self.is_cass_session_excluded(&span.workspace_id, &span.session_id, None)?,
+        };
+        let recorded_verdict = if session.is_some() && !session_excluded {
             self.recorded_admission_verdicts(&[id])?.remove(id)
         } else {
             None
@@ -18778,6 +18882,7 @@ impl DbConnection {
             span,
             session,
             recorded_verdict,
+            session_excluded,
         }))
     }
 
@@ -18795,6 +18900,8 @@ impl DbConnection {
         const CHUNK: usize = 128;
 
         let mut loaded = Vec::with_capacity(ids.len());
+        let mut exclusions_by_workspace =
+            std::collections::BTreeMap::<String, evidence_lifecycle::WorkspaceSessionExclusionSet>::new();
         for chunk in ids.chunks(CHUNK) {
             if chunk.is_empty() {
                 continue;
@@ -18822,10 +18929,26 @@ impl DbConnection {
             let mut recorded = self.recorded_admission_verdicts(chunk)?;
             for span in spans {
                 let recorded_verdict = recorded.remove(&span.id);
+                let session = sessions.get(&span.session_id).cloned();
+                let exclusions = match exclusions_by_workspace.get(&span.workspace_id) {
+                    Some(set) => set,
+                    None => {
+                        let loaded_set =
+                            self.active_session_exclusions_for_workspace(&span.workspace_id)?;
+                        exclusions_by_workspace
+                            .entry(span.workspace_id.clone())
+                            .or_insert(loaded_set)
+                    }
+                };
+                let session_excluded = match session.as_ref() {
+                    Some(session) => exclusions.contains_session(session),
+                    None => exclusions.contains_session_id(&span.session_id),
+                };
                 loaded.push(HydratedEvidenceSpan {
-                    session: sessions.get(&span.session_id).cloned(),
+                    session,
                     span,
-                    recorded_verdict,
+                    recorded_verdict: (!session_excluded).then_some(recorded_verdict).flatten(),
+                    session_excluded,
                 });
             }
         }
@@ -19137,6 +19260,7 @@ impl DbConnection {
                 .record_many(&producer, &eligibility, false, count);
             scan.rows_read = scan.rows_read.saturating_add(u64::from(count));
         }
+        let exclusions = self.active_session_exclusions_for_workspace(workspace_id)?;
         let mut cursor = None;
         let mut rowid_cursor = None;
         let mut session_cache = std::collections::HashMap::new();
@@ -19181,11 +19305,12 @@ impl DbConnection {
                     evidence_id: row.span.id.clone(),
                 });
                 let validated = row.session.as_ref().is_some_and(|session| {
-                    row.span.is_search_admitted_with_recorded_verdict(
-                        workspace_id,
-                        session,
-                        row.recorded_verdict.as_deref(),
-                    )
+                    !exclusions.contains_session(session)
+                        && row.span.is_search_admitted_with_recorded_verdict(
+                            workspace_id,
+                            session,
+                            row.recorded_verdict.as_deref(),
+                        )
                 });
                 scan.admission.record(
                     &row.span.producer_kind,
@@ -62141,6 +62266,7 @@ UPDATE memories
                 span: span.clone(),
                 session,
                 recorded_verdict: Some(binding.clone()),
+                session_excluded: false,
             };
             ensure(
                 !hydrated.is_derivation_admitted(WORKSPACE),

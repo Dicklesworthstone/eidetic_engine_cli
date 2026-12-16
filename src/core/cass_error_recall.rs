@@ -156,7 +156,9 @@ pub(crate) fn record_session_error_recall_in_current_snapshot(
     let Some(session) = connection.get_session(session_id)? else {
         return Ok(CassErrorRecallReport::default());
     };
-    if session.workspace_id != workspace_id {
+    if session.workspace_id != workspace_id
+        || connection.is_stored_session_excluded(workspace_id, &session)?
+    {
         return Ok(CassErrorRecallReport::default());
     }
     let (cards, spans): (Vec<_>, Vec<_>) = connection

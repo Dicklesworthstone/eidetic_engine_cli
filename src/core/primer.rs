@@ -820,11 +820,12 @@ fn run_primer_with_global_lane_at(
             global_store_lane_hash(&global_rows, global_lane_degraded.as_ref())
         )
     };
-    // Seal and review-only writes do not advance workspace generations. Bind
-    // admission before cache lookup, and version the key so pre-admission cached
-    // responses cannot reappear after every seal or review hold is resolved.
+    // Seal, review-only, and durable session-exclusion policies bind admission
+    // before cache lookup so stale cached primers cannot survive exclusion changes.
+    let session_exclusion_state_hash =
+        connection.active_session_exclusions_state_hash(workspace_id)?;
     let cache_config_hash = format!(
-        "{cache_config_hash}+seals:{seal_authority_hash}+graph:{centrality_state_hash}+validity:{validity_state_hash}+review:{review_authority_hash}+instruction_authority:v1"
+        "{cache_config_hash}+seals:{seal_authority_hash}+graph:{centrality_state_hash}+validity:{validity_state_hash}+review:{review_authority_hash}+session_exclusions:{session_exclusion_state_hash}+instruction_authority:v1"
     );
 
     if !refresh

@@ -3104,11 +3104,12 @@ impl EffectManifest {
                     "evidence withdraw",
                     vec![
                         "evidence_spans",
+                        "session_exclusions",
                         "search_index_jobs",
                         "workspace_generations",
                         "audit_log",
                     ],
-                    "Deny a retained CASS source for future retrieval and derivation, atomically auditing the withdrawal and queuing session reindexing",
+                    "Deny a retained CASS source or session for future retrieval and derivation, or durably exclude/restore a CASS session identity, atomically auditing the change and queuing session reindexing",
                 );
                 withdrawal.idempotency = IdempotencyClass::Idempotent;
                 withdrawal.mutation_contract.idempotency_key =
@@ -5010,6 +5011,7 @@ mod tests {
             withdrawal.write_surfaces.db_tables,
             vec![
                 "evidence_spans",
+                "session_exclusions",
                 "search_index_jobs",
                 "workspace_generations",
                 "audit_log",
