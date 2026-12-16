@@ -263,7 +263,24 @@ pub fn plan_shard_fanout_migration_from_database(
     });
 
     if let Some(source) = source.as_ref() {
+        if plan.source_database_hash.is_none() {
+            return Err(storage_error(
+                "Could not compute the shard migration source digest.".to_owned(),
+                Some("Check the source file and retry the migration preview.".to_owned()),
+            ));
+        }
         annotate_workspace_row_counts(source, &mut plan)?;
+        if shard::inspect_rollback_image(&plan).is_err() {
+            plan.blockers.push(shard::ShardFanoutDegradation::new(
+                "shard_fanout_rollback_conflict",
+                "high",
+                "The rollback path is unsafe or its image cannot be verified against the source.",
+                "Preserve the source, rollback image and sidecars. Inspect the planned rollback path before retrying.",
+            ));
+            // A later source write can invalidate both the rollback digest and
+            // old catalog receipts. Preserve the actionable plan-level blocker.
+            return Ok(plan);
+        }
     } else {
         plan.blockers.push(shard::ShardFanoutDegradation::new(
             "shard_fanout_source_missing",
@@ -369,17 +386,16 @@ pub fn apply_shard_fanout_migration(
             Some(blocker.repair.to_owned()),
         ));
     }
-    create_dir_all(shard_root)?;
-    if let Some(parent) = catalog_path.parent() {
-        create_dir_all(parent)?;
-    }
-
     let preserved_source = match shard::preserve_shard_fanout_source_database(plan) {
         Ok(report) => report,
         Err(error) => {
             return Err(domain_error_for_preserve_failure(plan, &error));
         }
     };
+    create_dir_all(shard_root)?;
+    if let Some(parent) = catalog_path.parent() {
+        create_dir_all(parent)?;
+    }
 
     // A later commit to the legacy database must not change the source of a
     // partially completed fan-out. Both discovery and ATTACH use the verified
@@ -1102,9 +1118,9 @@ pub(crate) fn shard_copy_matches_receipt(
 
     let shard_path = report.shard_path.as_deref()?;
     let catalog_path = &report.catalog_path;
-    if super::unreadable_database_file(catalog_path).is_some()
-        || super::unreadable_database_file(shard_path).is_some()
-    {
+    // Only the catalog goes through the engine. A readable empty or
+    // truncated shard is itself evidence of drift, even without a header.
+    if super::unreadable_database_file(catalog_path).is_some() {
         return None;
     }
     let (catalog, catalog_meta) = open_copy_probe(catalog_path, CATALOG_LIMIT)?;
@@ -1147,12 +1163,13 @@ pub(crate) fn shard_copy_matches_receipt(
 }
 
 fn open_copy_probe(path: &Path, limit: u64) -> Option<(File, fs::Metadata)> {
+    super::validate_file_database_open_path(path, DbOperation::OpenReadOnly).ok()?;
     if !destination_exists(path).ok()? {
         return None;
     }
     let file = super::open_database_probe(path).ok()?;
     let meta = file.metadata().ok()?;
-    (meta.is_file() && (1..=limit).contains(&meta.len())).then_some((file, meta))
+    (meta.is_file() && meta.len() <= limit).then_some((file, meta))
 }
 
 fn copy_probe_unchanged(path: &Path, before: &fs::Metadata) -> bool {
@@ -1834,7 +1851,7 @@ fn create_dir_all(path: &Path) -> Result<(), DomainError> {
 }
 
 fn blake3_file_hash(path: &Path) -> io::Result<(String, u64)> {
-    blake3_reader_hash(File::open(path)?)
+    blake3_reader_hash(super::open_database_probe(path)?)
 }
 
 fn blake3_reader_hash(mut file: impl Read) -> io::Result<(String, u64)> {
@@ -1999,6 +2016,42 @@ mod tests {
                 repair: "set EE_SHARDS_DIR or pass --shards-dir",
             }],
         }
+    }
+
+    #[test]
+    fn apply_rechecks_a_rollback_created_after_preview_before_creating_directories() -> TestResult {
+        let temp = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let root = temp.path().canonicalize().map_err(|e| e.to_string())?;
+        let source = root.join("ee.db");
+        let destination = root.join("copies");
+        let db = DbConnection::open_file(&source).map_err(|error| error.to_string())?;
+        apply_schema_migrations_deterministically(&db).map_err(|error| error.to_string())?;
+        db.wal_checkpoint(WalCheckpointMode::Truncate)
+            .map_err(|e| e.to_string())?;
+        drop(db);
+        let plan = plan_shard_fanout_migration_from_database(
+            source.clone(),
+            Some(destination.join("shards")),
+        )
+        .map_err(|error| error.to_string())?;
+        assert!(plan.blockers.is_empty(), "{:?}", plan.blockers);
+        let image = &plan.preserved_source_database_path;
+        fs::write(image, b"other generation").map_err(|e| e.to_string())?;
+        let error = apply_shard_fanout_migration(&plan).expect_err("late rollback conflict");
+        assert!(
+            error.to_string().contains("does not match source"),
+            "{error}"
+        );
+        assert!(!destination.exists());
+        assert_eq!(
+            fs::read(image).map_err(|e| e.to_string())?,
+            b"other generation"
+        );
+        assert_eq!(
+            blake3_file_hash(&source).map_err(|e| e.to_string())?.0,
+            plan.source_database_hash.ok_or("missing source hash")?
+        );
+        Ok(())
     }
 
     #[test]

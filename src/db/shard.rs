@@ -791,20 +791,70 @@ pub fn plan_shard_fanout_migration(
     }
 }
 
+/// Check the exact rollback image that apply would reuse. The planner and
+/// writer both run this check because the file can change after a preview.
+pub(super) fn inspect_rollback_image(
+    plan: &ShardFanoutMigrationPlan,
+) -> Result<Option<(String, u64)>, ShardFanoutPreserveSourceError> {
+    let source_path = &plan.source_database_path;
+    let preserved_path = &plan.preserved_source_database_path;
+    let invalid = |message: String| ShardFanoutPreserveSourceError::PreservedRead {
+        path: preserved_path.clone(),
+        message,
+    };
+    if source_path == preserved_path
+        || *preserved_path != preserved_legacy_database_path(source_path)
+    {
+        return Err(invalid(
+            "rollback requires an independent image at the planned sibling path".to_owned(),
+        ));
+    }
+    ensure_standalone_database(preserved_path)?;
+    let metadata = match fs::symlink_metadata(preserved_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(invalid(error.to_string())),
+    };
+    if !metadata.is_file() {
+        return Err(invalid("preserved path is not a regular file".to_owned()));
+    }
+    let source =
+        fs::metadata(source_path).map_err(|error| ShardFanoutPreserveSourceError::SourceRead {
+            path: source_path.clone(),
+            message: error.to_string(),
+        })?;
+    // A hard link matches the digest even as the live store changes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() != 1 || (metadata.dev(), metadata.ino()) == (source.dev(), source.ino())
+        {
+            return Err(invalid(
+                "rollback requires an independent database file".to_owned(),
+            ));
+        }
+    }
+    let source_hash = plan.source_database_hash.as_ref().ok_or_else(|| {
+        invalid("cannot verify the rollback image without a source digest".to_owned())
+    })?;
+    let (preserved_hash, bytes) =
+        blake3_file_hash(preserved_path).map_err(|error| invalid(error.to_string()))?;
+    if source_hash != &preserved_hash || source.len() != bytes {
+        return Err(ShardFanoutPreserveSourceError::PreservedSourceMismatch {
+            source_path: source_path.clone(),
+            preserved_path: preserved_path.clone(),
+            source_hash: source_hash.clone(),
+            preserved_hash,
+        });
+    }
+    Ok(Some((preserved_hash, bytes)))
+}
+
 pub fn preserve_shard_fanout_source_database(
     plan: &ShardFanoutMigrationPlan,
 ) -> Result<ShardFanoutPreservedSourceReport, ShardFanoutPreserveSourceError> {
     let source_path = &plan.source_database_path;
     let preserved_path = &plan.preserved_source_database_path;
-    if source_path == preserved_path
-        || *preserved_path != preserved_legacy_database_path(source_path)
-    {
-        return Err(ShardFanoutPreserveSourceError::PreservedRead {
-            path: preserved_path.clone(),
-            message: "rollback requires an independent image at the planned sibling path"
-                .to_owned(),
-        });
-    }
     let source_metadata = fs::metadata(source_path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => ShardFanoutPreserveSourceError::MissingSource {
             path: source_path.clone(),
@@ -833,7 +883,6 @@ pub fn preserve_shard_fanout_source_database(
                 message: error.to_string(),
             })?;
     ensure_standalone_database(source_path)?;
-    ensure_standalone_database(preserved_path)?;
     let (source_hash, source_size_bytes) = blake3_file_hash(source_path).map_err(|error| {
         ShardFanoutPreserveSourceError::SourceRead {
             path: source_path.clone(),
@@ -853,31 +902,9 @@ pub fn preserve_shard_fanout_source_database(
         path: preserved_path.clone(),
         message: error.to_string(),
     };
-    let copied = match fs::symlink_metadata(preserved_path) {
-        Ok(metadata) => {
-            if !metadata.is_file() {
-                return Err(ShardFanoutPreserveSourceError::PreservedRead {
-                    path: preserved_path.clone(),
-                    message: "preserved path is not a regular file".to_owned(),
-                });
-            }
-            // A hard link matches the digest even as the live store changes.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.nlink() != 1
-                    || (metadata.dev(), metadata.ino())
-                        == (source_metadata.dev(), source_metadata.ino())
-                {
-                    return Err(ShardFanoutPreserveSourceError::PreservedRead {
-                        path: preserved_path.clone(),
-                        message: "rollback requires an independent database file".to_owned(),
-                    });
-                }
-            }
-            false
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+    let (copied, (preserved_hash, preserved_size_bytes)) = match inspect_rollback_image(plan)? {
+        Some(image) => (false, image),
+        None => {
             // Only expose a complete, verified image at the permanent name.
             // An interrupted copy leaves the name available for a clean retry.
             let parent = preserved_path
@@ -885,7 +912,7 @@ pub fn preserve_shard_fanout_source_database(
                 .filter(|path| !path.as_os_str().is_empty())
                 .unwrap_or(Path::new("."));
             let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(write_error)?;
-            let mut source = File::open(source_path).map_err(write_error)?;
+            let mut source = super::open_database_probe(source_path).map_err(write_error)?;
             io::copy(&mut source, staged.as_file_mut()).map_err(write_error)?;
             staged.as_file().sync_all().map_err(write_error)?;
             let (staged_hash, staged_bytes) =
@@ -899,6 +926,7 @@ pub fn preserve_shard_fanout_source_database(
                 });
             }
             ensure_standalone_database(source_path)?;
+            ensure_standalone_database(preserved_path)?;
             staged
                 .persist_noclobber(preserved_path)
                 .map_err(|error| write_error(error.error))?;
@@ -906,38 +934,22 @@ pub fn preserve_shard_fanout_source_database(
             File::open(parent)
                 .and_then(|directory| directory.sync_all())
                 .map_err(write_error)?;
-            true
-        }
-        Err(error) => {
-            return Err(ShardFanoutPreserveSourceError::PreservedRead {
-                path: preserved_path.clone(),
-                message: error.to_string(),
-            });
+            let image = inspect_rollback_image(plan)?.ok_or_else(|| {
+                ShardFanoutPreserveSourceError::PreservedRead {
+                    path: preserved_path.clone(),
+                    message: "rollback image disappeared after publication".to_owned(),
+                }
+            })?;
+            (true, image)
         }
     };
-
-    let (preserved_hash, preserved_size_bytes) =
-        blake3_file_hash(preserved_path).map_err(|error| {
-            ShardFanoutPreserveSourceError::PreservedRead {
-                path: preserved_path.clone(),
-                message: error.to_string(),
-            }
-        })?;
-    if source_hash != preserved_hash || source_size_bytes != preserved_size_bytes {
-        return Err(ShardFanoutPreserveSourceError::PreservedSourceMismatch {
-            source_path: source_path.clone(),
-            preserved_path: preserved_path.clone(),
-            source_hash,
-            preserved_hash,
-        });
-    }
 
     Ok(ShardFanoutPreservedSourceReport {
         schema: SHARD_FANOUT_PRESERVE_SOURCE_SCHEMA_V1,
         source_path: source_path.clone(),
         preserved_path: preserved_path.clone(),
         copied,
-        source_hash: source_hash.clone(),
+        source_hash,
         preserved_hash,
         source_size_bytes,
         preserved_size_bytes,
@@ -956,14 +968,44 @@ const HEADER_ONLY_WAL_BYTES: u64 = 32;
 pub(super) fn ensure_standalone_database(
     database: &Path,
 ) -> Result<(), ShardFanoutPreserveSourceError> {
-    for suffix in ["-wal", "-journal"] {
+    let has_main = match fs::symlink_metadata(database) {
+        Ok(meta) => meta.is_file(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(ShardFanoutPreserveSourceError::SourceRead {
+                path: database.to_path_buf(),
+                message: error.to_string(),
+            });
+        }
+    };
+    for suffix in ["-wal", "-journal", "-shm"] {
         let mut sidecar = database.as_os_str().to_owned();
         sidecar.push(suffix);
         let path = PathBuf::from(sidecar);
         match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() == 0 => {}
+            // Even a zero-byte sidecar can belong to a different generation.
+            // Never open or publish a new database over an orphan.
+            Ok(_) if !has_main => {
+                return Err(ShardFanoutPreserveSourceError::SourceRead {
+                    path,
+                    message: "orphan database sidecar. Preserve it and inspect the missing database before retrying".to_owned(),
+                });
+            }
+            Ok(meta) if meta.is_file() && (meta.len() == 0 || suffix == "-shm") => {}
             Ok(meta)
-                if suffix == "-wal" && meta.is_file() && meta.len() == HEADER_ONLY_WAL_BYTES => {}
+                if suffix == "-wal" && meta.is_file() && meta.len() == HEADER_ONLY_WAL_BYTES => {
+                    // The shared probe checks the checksum and page size against
+                    // the main file. A damaged main image can still be hashed
+                    // by Doctor, but an unreadable WAL cannot authorize an open.
+                    if let Some((super::error_codes::DATABASE_UNAVAILABLE, reason)) =
+                        super::unreadable_database_file(database)
+                    {
+                        return Err(ShardFanoutPreserveSourceError::SourceRead {
+                            path,
+                            message: format!("cannot verify WAL sidecar: {reason}"),
+                        });
+                    }
+                }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Ok(_) => return Err(ShardFanoutPreserveSourceError::SourceRead {
                 path,
@@ -1406,7 +1448,7 @@ fn sqlite_identifier(value: &str) -> String {
 }
 
 fn blake3_file_hash(path: &Path) -> io::Result<(String, u64)> {
-    let mut file = File::open(path)?;
+    let mut file = super::open_database_probe(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buffer = [0_u8; 64 * 1024];
     let mut bytes = 0_u64;
@@ -1949,6 +1991,22 @@ mod tests {
     }
 
     #[test]
+    fn orphan_sidecars_never_count_as_vacant_destinations() -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let database = temp.path().join(format!("test{suffix}.db"));
+            assert!(super::ensure_standalone_database(&database).is_ok());
+            let sidecar = temp.path().join(format!("test{suffix}.db{suffix}"));
+            std::fs::write(&sidecar, [])?;
+            let error = super::ensure_standalone_database(&database).expect_err("orphan");
+            assert!(error.to_string().contains("orphan"), "{error}");
+            assert!(!database.exists());
+            assert_eq!(sidecar.metadata()?.len(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_truncate_checkpoint_leaves_a_standalone_database_but_frames_do_not() -> TestResult {
         let temp = temp_root("ee-shard-standalone")?;
         let path = temp.path().join("ee.db");
@@ -1984,6 +2042,20 @@ mod tests {
             .map_err(|error| error.to_string())?;
         drop(file);
         super::ensure_standalone_database(&path).map_err(|error| error.to_string())?;
+
+        // The length alone is insufficient. Preserve a bad checksum in place.
+        let damaged = temp.path().join("damaged.db");
+        std::fs::copy(&path, &damaged).map_err(|error| error.to_string())?;
+        let damaged_wal = temp.path().join("damaged.db-wal");
+        let mut header = std::fs::read(&wal).map_err(|error| error.to_string())?;
+        header[31] ^= 1;
+        std::fs::write(&damaged_wal, &header).map_err(|e| e.to_string())?;
+        let error = super::ensure_standalone_database(&damaged).expect_err("WAL checksum");
+        assert!(error.to_string().contains("WAL sidecar"), "{error}");
+        assert_eq!(
+            std::fs::read(&damaged_wal).map_err(|e| e.to_string())?,
+            header
+        );
 
         // The header-only allowance is for the WAL; a rollback journal of the
         // same length still needs replay.

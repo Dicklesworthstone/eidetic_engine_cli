@@ -32,7 +32,7 @@ Labels, fields and the coverage rule are defined in
 
 - **Label:** GUIDANCE-ONLY (report only)
 - **Severity:** P0. Scored P0 as `pop-shard-content_drift`.
-- **Detector:** With fan-out requested, `ee doctor --only shard_fanout --json` or `--full` reports advisory `EE-E212` and `shard_fanout_target_hash_mismatch` when the selected copy differs from its completed receipt. Unreadable, unstable or oversized files (catalog over 8 MiB or shard over 64 MiB) leave the comparison inconclusive. Legacy routing stays in effect.
+- **Detector:** With fan-out requested, `ee doctor --only shard_fanout --json` or `--full` reports advisory `EE-E212` and `shard_fanout_target_hash_mismatch` when the selected copy differs from its completed receipt. Doctor hashes readable bytes even if the shard is empty or truncated. Unreadable, unstable or oversized files (catalog over 8 MiB or shard over 64 MiB) leave the comparison inconclusive. Legacy routing stays in effect.
 - **Real trigger:** Checkpoint a synthetic source, copy it with `ee migrate shard-fanout` under a private `EE_SHARDS_DIR`, then append text to exactly one memory in the shard.
 - **Repair:** Preserve both copies and inspect the difference. Doctor leaves the shard alone.
 - **Undo:** No repair runs. The fixture compares the shard and catalog digests after inspection and `--fix`.
